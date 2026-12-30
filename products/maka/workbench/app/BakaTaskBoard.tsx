@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { computed, List, platform, reduceMotion, signal, Text, View } from 'nsh';
+import { computed, effect, List, platform, reduceMotion, signal, Text, untracked, View } from 'nsh';
 import { MenuItem, MenuSeparator } from 'nsh/base';
 import { handoffLabel } from './BakaTaskHeader';
 import type { BakaWorkbench, WorkItem } from './bakaWorkbench';
@@ -166,6 +166,17 @@ function TaskRow(props: {
   const titleLines = props.compact ? 1 : 2;
   const clipped = signal(false);
   const computerClipped = signal(false);
+  const itemKey = computed(() => item().id);
+  let lastItemKey = untracked(itemKey);
+  effect(() => {
+    const key = itemKey();
+    if (key === lastItemKey) return;
+    lastItemKey = key;
+    untracked(() => {
+      clipped.set(false);
+      computerClipped.set(false);
+    });
+  });
   const selected = computed(
     () =>
       work.active() &&
@@ -464,54 +475,67 @@ function WorkBucketList(props: {
       scrollbarInset={props.scrollbarInset}
       fadingEdgeLength={{ end: 12 }}
     >
-      {(row) => (
-        <Each of={[row()]} key={(entry) => entry.key}>
-          {(entry) => {
-            const kind = entry().kind;
-            if (kind === 'header') {
-              const bucket = (entry() as Extract<WorkListRow, { kind: 'header' }>).bucket;
-              const section = sections[bucket];
-              const count = () => {
-                const current = entry();
-                return current.kind === 'header' ? current.count : 0;
-              };
-              const open = () => !props.collapsed().has(bucket);
-              return (
-                <GroupHeader
-                  bucket={bucket}
-                  label={section.label()}
-                  count={count()}
-                  open={open()}
+      {(row) => {
+        const header = () => {
+          const current = row();
+          return current.kind === 'header' ? current : null;
+        };
+        const placeholder = () => {
+          const current = row();
+          return current.kind === 'placeholder' ? current : null;
+        };
+        const workRow = () => {
+          const current = row();
+          return current.kind === 'item' ? current : null;
+        };
+        return (
+          <View>
+            <If when={header()}>
+              {(entry) => {
+                const bucket = () => entry().bucket;
+                const section = () => sections[bucket()];
+                const count = () => entry().count;
+                const open = () => !props.collapsed().has(bucket());
+                return (
+                  <GroupHeader
+                    bucket={bucket()}
+                    label={section().label()}
+                    count={count()}
+                    open={open()}
+                    compact={props.compact}
+                    visible={props.visible}
+                    surface={props.surface}
+                    toggle={() => props.toggleBucket(bucket())}
+                  />
+                );
+              }}
+            </If>
+            <If when={placeholder()}>
+              {(entry) => {
+                const placeholderHeight = () =>
+                  props.compact
+                    ? sidebarItemHeight(props.work, entry().previous)
+                    : hasBoardSubtitle(props.work, entry().previous)
+                      ? boardSubtitleRowHeight
+                      : boardRowHeight;
+                return <View style={{ height: placeholderHeight(), pointerEvents: 'none' }} />;
+              }}
+            </If>
+            <If when={workRow()}>
+              {(entry) => (
+                <TaskRow
+                  work={props.work}
+                  item={() => entry().item}
                   compact={props.compact}
-                  visible={props.visible}
-                  surface={props.surface}
-                  toggle={() => props.toggleBucket(bucket)}
+                  visible={() =>
+                    (props.visible?.() ?? true) && !props.collapsed().has(entry().bucket)
+                  }
                 />
-              );
-            }
-            if (kind === 'placeholder') {
-              const previous = () =>
-                (entry() as Extract<WorkListRow, { kind: 'placeholder' }>).previous;
-              const placeholderHeight = () =>
-                props.compact
-                  ? sidebarItemHeight(props.work, previous())
-                  : hasBoardSubtitle(props.work, previous())
-                    ? boardSubtitleRowHeight
-                    : boardRowHeight;
-              return <View style={{ height: placeholderHeight(), pointerEvents: 'none' }} />;
-            }
-            const itemBucket = () => (entry() as Extract<WorkListRow, { kind: 'item' }>).bucket;
-            return (
-              <TaskRow
-                work={props.work}
-                item={() => (entry() as Extract<WorkListRow, { kind: 'item' }>).item}
-                compact={props.compact}
-                visible={() => (props.visible?.() ?? true) && !props.collapsed().has(itemBucket())}
-              />
-            );
-          }}
-        </Each>
-      )}
+              )}
+            </If>
+          </View>
+        );
+      }}
     </List>
   );
 }

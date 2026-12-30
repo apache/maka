@@ -82,7 +82,7 @@ function createLibrary(): Library {
     failure,
     requestEdit: pendingEdit.request,
     takePendingEdit: pendingEdit.take,
-    save(next) {
+    save(next, report) {
       const owned = next.filter((entry) => entry.kind === 'link' || entry.kind === 'snippet');
       items.set(owned);
       void runQuickLibraryStorageOp(async () => {
@@ -100,7 +100,10 @@ function createLibrary(): Library {
           }
         }
         await Storage.setItem(KEY, JSON.stringify([...owned, ...unmigratedNotes]));
-      }).catch((reason) => failure.set(reason));
+      }).catch((reason) => {
+        failure.set(reason);
+        report?.(reason);
+      });
     },
   };
 }
@@ -163,7 +166,10 @@ function LibraryTool(props: { input: QuickToolInput; library: Library; kind: Lib
   const deleteItem = (item: LibraryItem) => {
     const current = library.items();
     if (!current) return;
-    library.save(current.filter((other) => other.id !== item.id));
+    library.save(
+      current.filter((other) => other.id !== item.id),
+      input.report,
+    );
   };
   const itemActions = (item: LibraryItem, expandedUrl?: string) => async () =>
     libraryItemActions(item, {

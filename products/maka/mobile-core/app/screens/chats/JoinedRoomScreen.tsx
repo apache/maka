@@ -224,6 +224,7 @@ export function JoinedRoomScreen(props: {
     if (!message) return tr('Reply');
     if (isOwnRoomMessage(message, membershipId)) return tr('You');
     const author = message.author;
+    if (author.kind === 'scheduled') return tr('Scheduled');
     if (author.kind === 'guest_human') return author.displayName;
     if (author.kind === 'guest_agent') {
       const owner = resolveGuestAgentOwner(

@@ -46,6 +46,8 @@ mod dictation_polish_undo;
 mod dictation_settings_page;
 #[path = "workbench_ui/docx_document_viewer.rs"]
 mod docx_document_viewer;
+#[path = "workbench_ui/frontend_list_parse.rs"]
+mod frontend_list_parse;
 #[path = "workbench_ui/gpu_canvas_e2e.rs"]
 mod gpu_canvas_e2e;
 #[path = "workbench_ui/hold_dictation.rs"]
@@ -86,10 +88,14 @@ mod role_scheduled_tool_cards;
 mod room_composer_delivery;
 #[path = "workbench_ui/room_join.rs"]
 mod room_join;
+#[path = "workbench_ui/room_non_first_page.rs"]
+mod room_non_first_page;
 #[path = "workbench_ui/room_plugin_surface.rs"]
 mod room_plugin_surface;
 #[path = "workbench_ui/room_space_escape.rs"]
 mod room_space_escape;
+#[path = "workbench_ui/room_switch_perf.rs"]
+mod room_switch_perf;
 #[path = "workbench_ui/session_inspector_changes.rs"]
 mod session_inspector_changes;
 #[path = "workbench_ui/settings_scroll_persistence.rs"]

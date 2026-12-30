@@ -99,6 +99,7 @@ mod queue;
 pub(crate) mod quick_tools_tools;
 mod recall;
 mod runs;
+mod runtime_snapshot;
 pub(crate) mod sample;
 mod scheduler;
 mod session_groups;
@@ -1911,26 +1912,39 @@ impl Owner {
             Some(catalog) => catalog.clone(),
             None => self.mcp_projects.catalog(basis.mcp_revision.as_deref())?,
         };
-        let selected = self.select_catalog_tools(
+        Ok(self.select_run_tools(
             &catalog.tools,
-            Some(session),
+            session,
             basis.allowed_tools.as_deref(),
             editing,
-        );
+            basis.model.is_some(),
+            basis.memory_admission,
+        ))
+    }
+    fn select_run_tools(
+        &self,
+        catalog: &crate::tools::Declarations,
+        session: &str,
+        allowed_tools: Option<&[String]>,
+        editing: Option<maka_agent_facts::execution::EditingTools>,
+        is_model: bool,
+        memory_admission: maka_agent_facts::memory::MemoryAdmission,
+    ) -> crate::tools::Declarations {
+        let selected = self.select_catalog_tools(catalog, Some(session), allowed_tools, editing);
         let mut excluded = Vec::new();
-        if basis.model.is_none() {
+        if !is_model {
             excluded.push(compaction::TOOL);
         }
         if !self.is_baka_memory_session(session)
-            || basis.memory_admission == maka_agent_facts::memory::MemoryAdmission::Excluded
+            || memory_admission == maka_agent_facts::memory::MemoryAdmission::Excluded
         {
             excluded.extend(self.baka_memory_tool_names());
         }
-        Ok(if excluded.is_empty() {
+        if excluded.is_empty() {
             selected
         } else {
             selected.excluding(&excluded)
-        })
+        }
     }
     fn baka_memory_tool_names(&self) -> impl Iterator<Item = &str> {
         self.tool_basis
@@ -1976,6 +1990,17 @@ impl Owner {
         }
     }
 }
+pub(super) fn host_capability_excluded_tools(
+    host_capabilities: HostCapabilities,
+) -> &'static [&'static str] {
+    match (host_capabilities.desktop, host_capabilities.browser) {
+        (true, true) => &[],
+        (false, true) => &["Desktop"],
+        (true, false) => &["Browser"],
+        (false, false) => &["Desktop", "Browser"],
+    }
+}
+
 pub(crate) fn is_external_selection(selection: &maka_agent_facts::executor::Selection) -> bool {
     selection.executor == "external"
         && selection

@@ -769,6 +769,8 @@ fn projected_author(
         RoomAuthor::RemoteHuman {
             root_id: root.into(),
         }
+    } else if id == "scheduled" {
+        RoomAuthor::Scheduled
     } else {
         RoomAuthor::Remote {
             root_id: root.into(),
@@ -1625,6 +1627,7 @@ impl Owner {
                 &page.historical_members,
             ),
             members: projected_members(&page.members),
+            layout: page.layout,
         })
     }
 
@@ -1902,6 +1905,33 @@ mod tests {
                 .iter()
                 .all(|m| m.session_id != "agent_deadbeef"),
             "active projected_members must remain free of historical archived members"
+        );
+    }
+
+    #[test]
+    fn projected_scheduled_author_decodes_as_scheduled() {
+        let msg = ProjectedMessage {
+            id: "m_scheduled".into(),
+            sequence: 1,
+            at: 10,
+            author: "scheduled".into(),
+            author_name: None,
+            author_owner_name: None,
+            author_avatar_id: None,
+            text: "reminder".into(),
+            reply_to: None,
+            edited_at: None,
+            deleted_at: None,
+            mentions: Vec::new(),
+            deliveries: Vec::new(),
+            reactions: Vec::new(),
+            attachments: Vec::new(),
+            pinned: false,
+        };
+        let index = ProjectedMemberIndex::with_historical(&[], &[]);
+        assert_eq!(
+            projected_author("root", &msg, &index),
+            RoomAuthor::Scheduled
         );
     }
 }

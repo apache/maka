@@ -42,6 +42,12 @@ import { hasActiveInlineDictation, localizeDictationError } from './InlineDictat
 import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import { toast } from './toastStore';
+import {
+  createStreamingDictationTracker,
+  emptyLiveDictationPreview,
+  slicePreviewTailForViewport,
+  type LiveDictationPreview,
+} from './streamingDictationCore';
 import { C, floatingStyle, fontSizes, PILL, radius } from './ui';
 
 export { hasActiveHoldDictation };
@@ -57,6 +63,7 @@ export function isHoldDictationListeningEnabled(): boolean {
 
 type Recording = Pick<ReturnType<typeof host.messageDictation>, 'level' | 'cancel' | 'finish'> & {
   start(): Promise<boolean>;
+  nextEvent?: () => Promise<unknown | null>;
 };
 
 export type HoldOverlayPhase = 'idle' | 'starting' | 'recording' | 'transcribing';
@@ -83,6 +90,8 @@ function createHoldDictationController() {
   const overlayPhase = signal<HoldOverlayPhase>('idle');
   const levels = signal<number[]>(Array<number>(BAR_COUNT).fill(0));
   const seconds = signal(0);
+  const livePreview = signal<LiveDictationPreview>(emptyLiveDictationPreview());
+  const streamTracker = createStreamingDictationTracker({ maxChars: 240 });
   const anchor = signal<{ x: number; y: number } | null>(null);
   const windowId = signal<string>('main');
 
@@ -112,6 +121,8 @@ function createHoldDictationController() {
     recorder = null;
     activeTarget = null;
     capturedSnapshot = null;
+    streamTracker.rollback();
+    livePreview.set(streamTracker.reset());
     anchor.set(null);
     seconds.set(0);
     levels.set(Array<number>(BAR_COUNT).fill(0));
@@ -137,6 +148,7 @@ function createHoldDictationController() {
       start: async () =>
         native.start(await dictationPreferences.recordingConnection(), quickLauncher),
       level: () => native.level(),
+      nextEvent: () => native.nextEvent(),
       cancel: () => native.cancel(),
       finish: () => native.finish(),
     };
@@ -209,7 +221,27 @@ function createHoldDictationController() {
             return;
           }
           const began = Date.now();
+          livePreview.set(streamTracker.reset());
           overlayPhase.set('recording');
+          if (native.nextEvent) {
+            void (async () => {
+              while (token === sessionToken && recorder === native) {
+                let raw: unknown;
+                try {
+                  raw = await native.nextEvent!();
+                } catch {
+                  break;
+                }
+                if (token !== sessionToken || recorder !== native) break;
+                if (raw === null || raw === undefined) break;
+                const updated = streamTracker.applyRaw(raw);
+                if (updated) {
+                  livePreview.set(updated);
+                  if (updated.finalized || updated.cancelled) break;
+                }
+              }
+            })();
+          }
           let sampling = false;
           pollTimer = setInterval(async () => {
             if (sampling || token !== sessionToken || recorder !== native) return;
@@ -295,6 +327,7 @@ function createHoldDictationController() {
     active: () => overlayPhase() !== 'idle',
     levels,
     seconds,
+    livePreview,
     anchor,
     windowId,
     pointerDown(
@@ -409,6 +442,7 @@ export function HoldDictationCapsule(props: {
   phase: () => HoldOverlayPhase;
   levels: () => number[];
   seconds: () => number;
+  preview?: () => LiveDictationPreview;
   testID?: string;
 }): JSX.Element {
   const label = () => {
@@ -423,6 +457,19 @@ export function HoldDictationCapsule(props: {
   };
   const elapsed = () =>
     Math.floor(props.seconds() / 60) + ':' + String(props.seconds() % 60).padStart(2, '0');
+  const currentPreview = () => props.preview?.() ?? emptyLiveDictationPreview();
+  const hasLivePreview = () =>
+    (props.phase() === 'recording' || props.phase() === 'transcribing') && currentPreview().hasText;
+  // Use a fixed capsule width while previewing so short initial phrases or switching to
+  // transcribing never self-lock the text budget narrow or cause horizontal width jitter.
+  const capsulePreviewWidth = 420;
+  const previewTextBudgetPx = capsulePreviewWidth - 24;
+  const visiblePreview = () =>
+    slicePreviewTailForViewport(currentPreview().stableText, currentPreview().unstableTail, {
+      widthPx: previewTextBudgetPx,
+      fontSizePx: fontSizes.secondary,
+      maxLines: 2,
+    });
 
   return (
     <View
@@ -430,55 +477,114 @@ export function HoldDictationCapsule(props: {
       accessibilityElementsHidden
       style={{
         ...floatingStyle(),
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 8,
-        height: CAPSULE_HEIGHT,
-        borderRadius: radius(PILL),
+        flexDirection: 'column',
+        alignItems: hasLivePreview() ? 'stretch' : 'center',
+        width: hasLivePreview() ? capsulePreviewWidth : undefined,
+        minHeight: CAPSULE_HEIGHT,
+        borderRadius: hasLivePreview() ? radius(14) : radius(PILL),
         padding: 0,
         paddingHorizontal: 12,
+        paddingVertical: hasLivePreview() ? 8 : 0,
+        gap: hasLivePreview() ? 6 : 0,
       }}
     >
-      <If when={props.phase() === 'recording'}>
-        <View
-          testID="hold-dictation-dot"
-          style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: C.danger }}
-        />
+      <If when={hasLivePreview()}>
+        <View testID="hold-dictation-live-preview">
+          <Text
+            testID="hold-dictation-live-text"
+            style={{
+              fontSize: fontSizes.secondary,
+              lineHeight: 19,
+              color: C.text,
+            }}
+          >
+            <If when={visiblePreview().stableText.length > 0}>
+              <Text testID="hold-dictation-preview-stable" style={{ color: C.text }}>
+                {visiblePreview().stableText}
+              </Text>
+            </If>
+            <If when={visiblePreview().unstableTail.length > 0}>
+              <Text testID="hold-dictation-preview-unstable" style={{ color: C.muted }}>
+                {visiblePreview().unstableTail}
+              </Text>
+            </If>
+          </Text>
+        </View>
       </If>
-      <If when={props.phase() === 'starting' || props.phase() === 'transcribing'}>
-        <LoadingIndicator size={13} label={label()} />
-      </If>
-      <Text style={{ fontSize: fontSizes.secondary, fontWeight: '500', color: C.text }}>
-        {label()}
-      </Text>
-      <If when={props.phase() === 'recording'}>
-        <Text style={{ fontSize: fontSizes.small, color: C.muted }}>{elapsed()}</Text>
+      <View
+        testID="hold-dictation-status-bar"
+        style={{
+          flexDirection: 'row',
+          flexWrap: hasLivePreview() ? 'wrap' : 'nowrap',
+          alignItems: 'center',
+          columnGap: 8,
+          rowGap: 4,
+          minHeight: hasLivePreview() ? 24 : CAPSULE_HEIGHT,
+          paddingVertical: hasLivePreview() ? 2 : 0,
+        }}
+      >
         <View
           style={{
             flexDirection: 'row',
             alignItems: 'center',
-            gap: 2,
-            height: 18,
-            overflow: 'hidden',
+            gap: 8,
+            flexShrink: 0,
           }}
         >
-          {() =>
-            props.levels().map((v) => (
-              <View
-                style={{
-                  width: 2,
-                  height: Math.max(3, Math.round(v * 16)),
-                  borderRadius: 1,
-                  backgroundColor: C.danger,
-                }}
-              />
-            ))
-          }
+          <If when={props.phase() === 'recording'}>
+            <View
+              testID="hold-dictation-dot"
+              style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: C.danger }}
+            />
+          </If>
+          <If when={props.phase() === 'starting' || props.phase() === 'transcribing'}>
+            <LoadingIndicator size={13} label={label()} />
+          </If>
+          <Text style={{ fontSize: fontSizes.secondary, fontWeight: '500', color: C.text }}>
+            {label()}
+          </Text>
+          <If when={props.phase() === 'recording'}>
+            <Text style={{ fontSize: fontSizes.small, color: C.muted }}>{elapsed()}</Text>
+            <View
+              testID="hold-dictation-waveform"
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 2,
+                height: 18,
+                overflow: 'hidden',
+              }}
+            >
+              {() =>
+                props.levels().map((v) => (
+                  <View
+                    style={{
+                      width: 2,
+                      height: Math.max(3, Math.round(v * 16)),
+                      borderRadius: 1,
+                      backgroundColor: C.danger,
+                    }}
+                  />
+                ))
+              }
+            </View>
+          </If>
         </View>
-        <Text style={{ fontSize: fontSizes.small, color: C.secondary }}>
-          {tr('Release to insert · Esc to cancel')}
-        </Text>
-      </If>
+        <If when={props.phase() === 'recording'}>
+          <Text
+            testID="hold-dictation-hint"
+            style={{
+              fontSize: fontSizes.small,
+              lineHeight: 16,
+              color: C.secondary,
+              flexShrink: 1,
+              minWidth: 0,
+            }}
+          >
+            {tr('Release to insert · Esc to cancel')}
+          </Text>
+        </If>
+      </View>
     </View>
   );
 }
@@ -520,6 +626,7 @@ export function HoldDictationOverlay(props: { windowId?: string }): JSX.Element 
           phase={holdDictation.overlayPhase}
           levels={holdDictation.levels}
           seconds={holdDictation.seconds}
+          preview={holdDictation.livePreview}
         />
       </Overlay>
     </If>

@@ -396,6 +396,176 @@ pub fn normalize_mime(mime: &str) -> Option<String> {
     .then_some(mime)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageHeaderProbe {
+    pub mime: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub bytes_per_pixel: usize,
+    pub jpeg_samples: usize,
+}
+
+pub fn probe_preparable_image_header(encoded: &[u8]) -> Result<ImageHeaderProbe, &'static str> {
+    let mime = match crate::attachment::sniff_mime(encoded) {
+        Some(mime @ ("image/png" | "image/jpeg" | "image/gif" | "image/webp")) => mime,
+        _ => return Err("image format cannot be prepared"),
+    };
+    let size = imagesize::blob_size(encoded).map_err(|_| "image dimensions are unreadable")?;
+    let width = u32::try_from(size.width).map_err(|_| "image width overflows u32")?;
+    let height = u32::try_from(size.height).map_err(|_| "image height overflows u32")?;
+    if width == 0 || height == 0 {
+        return Err("image dimensions must be nonzero");
+    }
+    let bytes_per_pixel = if mime == "image/png" {
+        let depth = *encoded
+            .get(24)
+            .ok_or("PNG probe requires the 26-byte header")?;
+        let color = *encoded
+            .get(25)
+            .ok_or("PNG probe requires the 26-byte header")?;
+        // EXPAND resolves packed samples/palettes and tRNS. A header-only probe
+        // reserves a possible transparency channel for grayscale/RGB originals.
+        let samples = match color {
+            0 | 4 => 2,
+            2 | 6 | 3 => 4,
+            _ => return Err("invalid PNG color type"),
+        };
+        let sample_bytes = match depth {
+            1 | 2 | 4 | 8 => 1,
+            16 if color != 3 => 2,
+            _ => return Err("invalid PNG sample depth"),
+        };
+        samples * sample_bytes
+    } else {
+        4
+    };
+    let jpeg_samples = if mime == "image/jpeg" {
+        jpeg_samples(encoded)?
+    } else {
+        0
+    };
+    Ok(ImageHeaderProbe {
+        mime,
+        width,
+        height,
+        bytes_per_pixel,
+        jpeg_samples,
+    })
+}
+
+// SOF component sampling factors determine the progressive coefficient allocation.
+fn jpeg_samples(encoded: &[u8]) -> Result<usize, &'static str> {
+    let mut position = 2usize;
+    while position < encoded.len() {
+        if encoded[position] != 0xff {
+            return Err("invalid JPEG marker");
+        }
+        while encoded.get(position) == Some(&0xff) {
+            position += 1;
+        }
+        let marker = *encoded.get(position).ok_or("incomplete JPEG header")?;
+        position += 1;
+        if matches!(marker, 0x01 | 0xd0..=0xd9) {
+            continue;
+        }
+        let bytes = encoded
+            .get(position..position + 2)
+            .ok_or("incomplete JPEG header")?;
+        let length = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
+        if length < 2 {
+            return Err("invalid JPEG segment length");
+        }
+        let end = position
+            .checked_add(length)
+            .ok_or("JPEG header length overflow")?;
+        let segment = encoded
+            .get(position..end)
+            .ok_or("JPEG probe prefix does not include the SOF segment")?;
+        if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+            let components = usize::from(*segment.get(7).ok_or("incomplete JPEG SOF")?);
+            if !(1..=4).contains(&components) {
+                return Err("unsupported JPEG component count");
+            }
+            let mut samples = 0;
+            for index in 0..components {
+                let factor = *segment
+                    .get(9 + index * 3)
+                    .ok_or("incomplete JPEG component")?;
+                let (horizontal, vertical) = (usize::from(factor >> 4), usize::from(factor & 15));
+                if !(1..=4).contains(&horizontal) || !(1..=4).contains(&vertical) {
+                    return Err("invalid JPEG sampling factor");
+                }
+                samples += horizontal * vertical;
+            }
+            return Ok(samples);
+        }
+        position = end;
+    }
+    Err("JPEG probe prefix does not include the SOF segment")
+}
+
+pub fn bytes_compatible_with_av_mime(bytes: &[u8]) -> bool {
+    match crate::attachment::sniff_binary_mime(bytes) {
+        None => true,
+        Some(sniffed) => sniffed.starts_with("audio/") || sniffed.starts_with("video/"),
+    }
+}
+
+pub fn omitted_cell_media_notice(kind: &str, mime_type: Option<&str>, reason: &str) -> String {
+    match mime_type {
+        Some(mime) => format!("[Omitted invalid cell {kind} ({mime}): {reason}]"),
+        None => format!("[Omitted invalid cell {kind}: {reason}]"),
+    }
+}
+
+pub fn decode_strict_base64(data: &str) -> Result<Vec<u8>, &'static str> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let bytes = STANDARD
+        .decode(data)
+        .map_err(|_| "invalid base64 media data")?;
+    if bytes.is_empty() {
+        return Err("media data is empty");
+    }
+    if STANDARD.encode(&bytes) != data {
+        return Err("non-canonical base64 media data");
+    }
+    Ok(bytes)
+}
+
+pub fn validate_image_base64(data: &str, mime: &str) -> Result<(String, Vec<u8>), &'static str> {
+    let mime_type = normalize_mime(mime).ok_or("unsafe tool image MIME")?;
+    let bytes = decode_strict_base64(data)?;
+    let probe = probe_preparable_image_header(&bytes)?;
+    if probe.mime != mime_type {
+        return Err("tool image bytes do not match declared MIME");
+    }
+    Ok((mime_type, bytes))
+}
+
+pub fn validate_audio_base64(data: &str, mime: &str) -> Result<(String, Vec<u8>), &'static str> {
+    let mime_type = crate::attachment::normalize_media_mime(mime);
+    if !super::audio::valid_mime(&mime_type) {
+        return Err("unsafe tool audio MIME");
+    }
+    let bytes = decode_strict_base64(data)?;
+    if !bytes_compatible_with_av_mime(&bytes) {
+        return Err("media MIME does not match bytes");
+    }
+    Ok((mime_type, bytes))
+}
+
+pub fn validate_video_base64(data: &str, mime: &str) -> Result<(String, Vec<u8>), &'static str> {
+    let mime_type = crate::attachment::normalize_media_mime(mime);
+    if !super::audio::valid_video_mime(&mime_type) {
+        return Err("unsafe tool video MIME");
+    }
+    let bytes = decode_strict_base64(data)?;
+    if !bytes_compatible_with_av_mime(&bytes) {
+        return Err("media MIME does not match bytes");
+    }
+    Ok((mime_type, bytes))
+}
+
 /// The T2 identity and part position make exact retries stable without a new
 /// media authority. Bytes and descriptor are submitted in the same EventWrite.
 fn bytes_match_avif_brand(bytes: &[u8]) -> bool {
@@ -417,12 +587,12 @@ fn bytes_match_avif_brand(bytes: &[u8]) -> bool {
 }
 
 fn bytes_match_image_mime(bytes: &[u8], mime: &str) -> bool {
-    let header_matches = if mime == "image/avif" {
+    if mime == "image/avif" {
         bytes_match_avif_brand(bytes)
+            && imagesize::blob_size(bytes).is_ok_and(|dim| dim.width > 0 && dim.height > 0)
     } else {
-        crate::attachment::sniff_mime(bytes) == Some(mime)
-    };
-    header_matches && imagesize::blob_size(bytes).is_ok_and(|dim| dim.width > 0 && dim.height > 0)
+        probe_preparable_image_header(bytes).is_ok_and(|probe| probe.mime == mime)
+    }
 }
 
 pub(super) fn image_artifact(

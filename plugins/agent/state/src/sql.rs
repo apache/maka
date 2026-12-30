@@ -756,52 +756,34 @@ impl Targets {
         }
     }
 }
-/// Only open obligations and explicitly referenced settled entities enter the
-/// mutation working set. Closed history is not scanned/copied on each callback.
-pub(crate) fn load(
-    c: &Connection,
-    run: RunId,
-    facts: &[&Fact],
-    all: bool,
-) -> Result<RunView, StoreError> {
-    load_with_admission(c, run, facts, all).map(|(view, _)| view)
+struct HeaderRow {
+    schema_version: u32,
+    admission_sequence: u64,
+    revision: u64,
+    control_version: u64,
+    stopped: bool,
+    terminal: Option<String>,
+    tokens: u64,
+    retries: u32,
+    retry_due_at: Option<i64>,
+    retry_pending: Option<String>,
+    current_step: Option<String>,
+    current_attempt: Option<String>,
+    cancelled_by_risk: bool,
+    replans: String,
+    baseline: Option<String>,
+    external: Option<String>,
+    stop_request: Option<String>,
+    stop_assessed: Option<String>,
+    retry_phase: String,
+    finish_requested: bool,
+    proactive_summary: Option<String>,
+    output_limit_continuations: u32,
+    retry_streak: String,
 }
 
-fn load_with_admission(
-    c: &Connection,
-    run: RunId,
-    facts: &[&Fact],
-    all: bool,
-) -> Result<(RunView, u64), StoreError> {
-    let (spec, spec_ref) = spec(c, run)?;
-    let mut view = RunView::admitted(run, spec)?;
-    view.spec_ref = Some(spec_ref);
-    struct HeaderRow {
-        schema_version: u32,
-        admission_sequence: u64,
-        revision: u64,
-        control_version: u64,
-        stopped: bool,
-        terminal: Option<String>,
-        tokens: u64,
-        retries: u32,
-        retry_due_at: Option<i64>,
-        retry_pending: Option<String>,
-        current_step: Option<String>,
-        current_attempt: Option<String>,
-        cancelled_by_risk: bool,
-        replans: String,
-        baseline: Option<String>,
-        external: Option<String>,
-        stop_request: Option<String>,
-        stop_assessed: Option<String>,
-        retry_phase: String,
-        finish_requested: bool,
-        proactive_summary: Option<String>,
-        output_limit_continuations: u32,
-        retry_streak: String,
-    }
-    let raw = c
+fn read_header_row(c: &Connection, run: RunId) -> Result<Option<HeaderRow>, StoreError> {
+    Ok(c
         .prepare_cached(
             "SELECT schema_version,admission_sequence,revision,control_version,stopped,terminal,tokens,retries,retry_due_at,retry_pending,current_step,current_attempt,cancelled_by_risk,replans,baseline,external,stop_request,stop_assessed,retry_phase,finish_requested,proactive_summary,output_limit_continuations,retry_streak FROM agent_runs WHERE run=?",
         )?
@@ -832,13 +814,14 @@ fn load_with_admission(
                 retry_streak: r.get(22)?,
             })
         })
-        .optional()?
-        .ok_or_else(|| invalid("Run indexes are absent; explicit rebuild required"))?;
-    if raw.schema_version != HEADER_SCHEMA_VERSION {
-        return Err(invalid(
-            "Run indexes have an old projection schema; rebuild required",
-        ));
-    }
+        .optional()?)
+}
+
+fn apply_header_row(
+    view: &mut RunView,
+    raw: HeaderRow,
+    external: Option<fold::ExternalTask>,
+) -> Result<u64, StoreError> {
     view.retry_phase = identity(raw.retry_phase)?;
     view.finish_requested = raw.finish_requested;
     view.proactive_summary = raw.proactive_summary.map(identity).transpose()?;
@@ -860,12 +843,149 @@ fn load_with_admission(
         .baseline
         .map(|body| serde_json::from_str(&body))
         .transpose()?;
-    view.external = raw
-        .external
-        .map(|body| serde_json::from_str(&body))
-        .transpose()?;
+    view.external = external;
     view.stop_request = raw.stop_request.map(identity).transpose()?;
     view.stop_assessed = raw.stop_assessed.map(identity).transpose()?;
+    Ok(raw.admission_sequence)
+}
+
+pub(crate) fn load_live_observation_view(
+    c: &Connection,
+    run: RunId,
+    spec: RunSpec,
+    spec_ref: ContentRef,
+    target_revision: u64,
+) -> Result<Option<RunView>, StoreError> {
+    let Some(mut raw) = read_header_row(c, run)? else {
+        return Ok(None);
+    };
+    if raw.schema_version != HEADER_SCHEMA_VERSION || raw.revision != target_revision {
+        return Ok(None);
+    }
+    let external: Option<fold::ExternalTask> = raw
+        .external
+        .take()
+        .map(|body| serde_json::from_str(&body))
+        .transpose()?;
+    if matches!(spec.backend, BackendSpec::Executor { .. })
+        && external
+            .as_ref()
+            .is_some_and(|task| task.observed > 0 && !task.observation_projected)
+    {
+        return Ok(None);
+    }
+    let mut view = RunView::admitted(run, spec)?;
+    view.spec_ref = Some(spec_ref);
+    let admission_sequence = apply_header_row(&mut view, raw, external)?;
+    if view.terminal.is_some() {
+        return Ok(Some(view));
+    }
+    let mut attempt_targets = BTreeSet::new();
+    for attempt in [
+        view.current_attempt,
+        view.retry_pending,
+        view.proactive_summary,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        attempt_targets.insert(attempt.to_string());
+    }
+    for (key, value) in
+        compressed_projection_rows::<Attempt>(c, "agent_attempts", run, &attempt_targets, false)?
+    {
+        view.attempts.insert(identity(key)?, value);
+    }
+    let needs_charged_retries = view.retries > 0
+        && !view.stopped
+        && view.retry_pending.is_none()
+        && matches!(
+            view.retry_streak,
+            fold::RetryStreak::Regular { charged }
+                | fold::RetryStreak::AfterFallbackTransition { charged }
+                if charged > 0
+        )
+        && view
+            .current_attempt
+            .and_then(|id| view.attempts.get(&id))
+            .is_none_or(|attempt| attempt.observed == 0);
+    if needs_charged_retries
+        && let Some(namespace_id) =
+            crate::namespace::find_owner_id(c, &view.spec.owner, &view.spec.session_id)?
+    {
+        let charged: BTreeSet<String> = c
+            .prepare_cached("SELECT attempt FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='retry_charged' AND kind NOT IN ('cell','external_task_observed','external_effect') AND run=? AND sequence>=? AND sequence<=(SELECT sequence FROM agent_facts WHERE run=? AND revision=?) ORDER BY sequence")?
+            .query_map(
+                params![
+                    namespace_id,
+                    run.to_string(),
+                    signed(admission_sequence)?,
+                    run.to_string(),
+                    signed(view.revision)?
+                ],
+                |r| r.get(0),
+            )?
+            .collect::<Result<Vec<String>, _>>()?
+            .into_iter()
+            .filter(|id| !attempt_targets.contains(id))
+            .collect();
+        if !charged.is_empty() {
+            for (key, value) in
+                compressed_projection_rows::<Attempt>(c, "agent_attempts", run, &charged, false)?
+            {
+                view.attempts.insert(identity(key)?, value);
+            }
+        }
+    }
+    for (key, value) in
+        projection_rows::<Blocker>(c, "agent_blockers", run, &BTreeSet::new(), false)?
+    {
+        view.blockers.insert(identity(key)?, value);
+    }
+    for (key, value) in projection_rows::<Wait>(c, "agent_waits", run, &BTreeSet::new(), false)? {
+        view.waits.insert(identity(key)?, value);
+    }
+    for (key, value) in
+        compressed_projection_rows::<Tool>(c, "agent_tools", run, &BTreeSet::new(), false)?
+    {
+        view.tools.insert(key, value);
+    }
+    Ok(Some(view))
+}
+
+/// Only open obligations and explicitly referenced settled entities enter the
+/// mutation working set. Closed history is not scanned/copied on each callback.
+pub(crate) fn load(
+    c: &Connection,
+    run: RunId,
+    facts: &[&Fact],
+    all: bool,
+) -> Result<RunView, StoreError> {
+    load_with_admission(c, run, facts, all).map(|(view, _)| view)
+}
+
+fn load_with_admission(
+    c: &Connection,
+    run: RunId,
+    facts: &[&Fact],
+    all: bool,
+) -> Result<(RunView, u64), StoreError> {
+    let (spec, spec_ref) = spec(c, run)?;
+    let mut view = RunView::admitted(run, spec)?;
+    view.spec_ref = Some(spec_ref);
+    let mut raw = read_header_row(c, run)?
+        .ok_or_else(|| invalid("Run indexes are absent; explicit rebuild required"))?;
+    if raw.schema_version != HEADER_SCHEMA_VERSION {
+        return Err(invalid(
+            "Run indexes have an old projection schema; rebuild required",
+        ));
+    }
+    let external = raw
+        .external
+        .take()
+        .map(|body| serde_json::from_str(&body))
+        .transpose()?;
+    let admission_sequence = apply_header_row(&mut view, raw, external)?;
     if !all
         && !facts.is_empty()
         && facts.iter().all(|fact| {
@@ -880,7 +1000,7 @@ fn load_with_admission(
         {
             view.blockers.insert(identity(key)?, value);
         }
-        return Ok((view, raw.admission_sequence));
+        return Ok((view, admission_sequence));
     }
     if let Some(task) = &mut view.external {
         task.effects = crate::external_effects::load_run(c, run, facts, all)?;
@@ -930,7 +1050,7 @@ fn load_with_admission(
                     params![
                         namespace_id,
                         run.to_string(),
-                        signed(raw.admission_sequence)?,
+                        signed(admission_sequence)?,
                         run.to_string(),
                         signed(view.revision)?
                     ],
@@ -1006,7 +1126,7 @@ fn load_with_admission(
     {
         view.approvals.insert(identity(key)?, value);
     }
-    Ok((view, raw.admission_sequence))
+    Ok((view, admission_sequence))
 }
 fn compressed_projection_rows<T: DeserializeOwned>(
     c: &Connection,
@@ -1134,6 +1254,16 @@ struct ExternalHeader<'a> {
     admitted: bool,
     binding: &'a Option<ContentRef>,
     observed: u64,
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    active_tools: &'a std::collections::BTreeSet<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_usage: &'a Option<maka_agent_facts::executor::ContextUsage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_time_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn_usage: &'a Option<maka_agent_facts::executor::TurnUsage>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    observation_projected: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_title: &'a Option<String>,
     closed: &'a Option<fold::ExternalClosure>,
@@ -1142,6 +1272,9 @@ struct ExternalHeader<'a> {
     steering: &'a Option<crate::external_steering::ExternalSteering>,
 }
 fn external_header(task: &fold::ExternalTask) -> Result<String, serde_json::Error> {
+    static EMPTY_TOOLS: std::sync::LazyLock<std::collections::BTreeSet<String>> =
+        std::sync::LazyLock::new(std::collections::BTreeSet::new);
+    let projected = task.observation_projected;
     serde_json::to_string(&ExternalHeader {
         task: task.task,
         descriptor: &task.descriptor,
@@ -1149,6 +1282,19 @@ fn external_header(task: &fold::ExternalTask) -> Result<String, serde_json::Erro
         admitted: task.admitted,
         binding: &task.binding,
         observed: task.observed,
+        active_tools: if projected {
+            &task.active_tools
+        } else {
+            &EMPTY_TOOLS
+        },
+        context_usage: if projected {
+            &task.context_usage
+        } else {
+            &None
+        },
+        model_time_ms: if projected { task.model_time_ms } else { None },
+        turn_usage: if projected { &task.turn_usage } else { &None },
+        observation_projected: projected,
         session_title: &task.session_title,
         closed: &task.closed,
         cleanup: &task.cleanup,
@@ -2636,7 +2782,9 @@ fn commit_changes(
         )?;
         match &recorded.fact {
             Fact::StopRequested { diagnostic, .. } => {
-                crate::queue::stop_completions(c, &view.spec.session_id, run, recorded.at)?;
+                if diagnostic != crate::queue::STEERING_INTERRUPT {
+                    crate::queue::stop_completions(c, &view.spec.session_id, run, recorded.at)?;
+                }
                 if diagnostic == crate::queue::GOAL_CONTROL_STOP {
                     crate::queue::release_steering(c, &view.spec.session_id, run, recorded.at)?;
                 }

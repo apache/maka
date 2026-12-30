@@ -68,6 +68,7 @@ pub enum RoomAuthor {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         owner_name: Option<String>,
     },
+    Scheduled,
 }
 
 impl std::fmt::Display for RoomAuthor {
@@ -95,6 +96,7 @@ impl std::fmt::Display for RoomAuthor {
                 ),
                 None => write!(f, "Guest agent {display_name:?} ({membership_id})"),
             },
+            Self::Scheduled => f.write_str("Scheduled"),
         }
     }
 }
@@ -445,6 +447,8 @@ pub struct RoomState {
     pub owner_avatar_id: Option<String>,
     pub members: Vec<RoomMember>,
     pub pinned: Vec<RoomMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<maka_room_runtime::RoomLayout>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

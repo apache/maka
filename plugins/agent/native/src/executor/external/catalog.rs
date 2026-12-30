@@ -377,6 +377,7 @@ mod tests {
             binary_mtime_secs: mtime_secs,
             binary_mtime_nanos: 0,
             binary_size: 4096,
+            content_digest: None,
             config_digest: "b".repeat(64),
         }
     }

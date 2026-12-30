@@ -443,7 +443,11 @@ async function acp(id, method, params) {
         await event('session/update', { sessionId: thread, update });
       }
     }
-    if (job.label !== 'ACP-followup' && job.label !== 'ACP-baka-cancel') {
+    if (
+      job.label !== 'ACP-followup' &&
+      job.label !== 'ACP-baka-cancel' &&
+      job.label !== 'ACP-baka-ack-cancel'
+    ) {
       await event('session/update', {
         sessionId: thread,
         update: {
@@ -466,9 +470,13 @@ async function acp(id, method, params) {
       return job.label === 'ACP-nested' ? nested : Promise.all([nested, exec(hold)]);
     }
     if (
-      ['ACP-baka-choice', 'ACP-baka-sleep', 'ACP-baka-overrun', 'ACP-baka-cancel'].includes(
-        job.label,
-      )
+      [
+        'ACP-baka-choice',
+        'ACP-baka-sleep',
+        'ACP-baka-overrun',
+        'ACP-baka-cancel',
+        'ACP-baka-ack-cancel',
+      ].includes(job.label)
     ) {
       const message =
         job.label === 'ACP-baka-choice'
@@ -481,10 +489,23 @@ async function acp(id, method, params) {
               },
             }
           : { text: 'All done.' };
+      if (job.label === 'ACP-baka-ack-cancel') {
+        await event('session/update', {
+          sessionId: thread,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'sleep-call-1',
+            name: 'mcp_maka_sleep',
+            title: 'Run mcp_maka_sleep',
+            status: 'in_progress',
+          },
+        });
+      }
       const result = await callTool('sleep', {
         reply: { messageId: job.label, messages: [message] },
       });
       await record('slept', { text: result.content[0].text });
+      if (job.label === 'ACP-baka-ack-cancel') return;
       if (job.label === 'ACP-baka-cancel') {
         await event('session/update', {
           sessionId: thread,
@@ -745,7 +766,7 @@ async function acp(id, method, params) {
   if (method === 'session/cancel' && params.sessionId === thread) {
     if (['ACP-handoff', 'ACP-manual'].includes(job.label))
       return record('cancel_pending', { thread });
-    if (job.label === 'ACP-baka-cancel') {
+    if (job.label === 'ACP-baka-cancel' || job.label === 'ACP-baka-ack-cancel') {
       await record('cancel');
       return reply(turn, { stopReason: 'cancelled', usage: sleepUsage });
     }
@@ -930,6 +951,16 @@ createInterface({ input: socket }).on('line', (line) => {
       }
       if (command.action === 'release_cancel' && ['ACP-handoff', 'ACP-manual'].includes(job?.label))
         return reply(turn, { stopReason: 'cancelled' });
+      if (command.action === 'ack_sleep' && job?.label === 'ACP-baka-ack-cancel') {
+        return event('session/update', {
+          sessionId: thread,
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'sleep-call-1',
+            status: 'completed',
+          },
+        });
+      }
       if (command.action === 'challenge' && job && !finished)
         return record('challenge', { nonce: command.nonce, thread, turn });
       if (

@@ -26,8 +26,6 @@ import {
 } from './sessionScrollPositionCore';
 
 export {
-  captureRoomReadingPosition,
-  computeRoomRestoreScrollY,
   isMissingHistoryAnchorError,
   isTransientHistoryReadError,
   needsPrefixFillForRestore,
@@ -45,6 +43,10 @@ export function whenSessionScrollIdle(): Promise<void> {
 }
 
 export function isConversationReadingPositionKnown(sessionId: string): boolean {
+  return store.isKnown(sessionId);
+}
+
+export function isRoomReadingPositionKnown(sessionId: string): boolean {
   return store.isKnown(sessionId);
 }
 

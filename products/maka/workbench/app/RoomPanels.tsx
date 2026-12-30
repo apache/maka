@@ -786,6 +786,8 @@ export function roomAuthorName(
       return joined ? name('human') : roomRootLabel([], author.rootId);
     case 'human':
       return joined ? name('human') : tr('You');
+    case 'scheduled':
+      return tr('Scheduled');
     default:
       return name(roomAuthorMember(message, joined)!);
   }
@@ -1275,10 +1277,12 @@ export function RoomMembersModal(props: {
           if (!alive || !head.sessionId) return;
           let title = tr('Local Baka');
           try {
-            const observed = await props.host.query('agent', 'observe', {
-              sessionId: head.sessionId,
-            });
-            if (observed.session.title) title = observed.session.title;
+            const meta = (
+              await props.host.query('agent', 'sessionMetadata', {
+                sessionIds: [head.sessionId],
+              })
+            ).sessions[0];
+            if (meta?.title) title = meta.title;
           } catch {
             // Keep fallback label.
           }

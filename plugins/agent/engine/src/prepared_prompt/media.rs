@@ -137,9 +137,12 @@ struct Work {
     probe: codec::ImageProbe,
     format: Option<image::ImageFormat>,
     media_type: TextSource,
+    original_mime: String,
     codec: Option<codec::CodecPlan>,
     output: codec::Geometry,
     pending: Arc<PendingImage>,
+    degradable: bool,
+    omitted: Arc<OnceLock<String>>,
 }
 struct MaterializedImage {
     geometry: codec::Geometry,
@@ -174,6 +177,7 @@ enum Materialization {
 }
 pub(super) struct MediaView {
     works: Vec<Work>,
+    omitted: Vec<(source::Key, String)>,
     has_transforms: bool,
     base: Arc<dyn MessageSource>,
     identity: String,
@@ -193,8 +197,13 @@ impl MediaView {
     }
     fn smaller(&self) -> Result<Option<Arc<Self>>, RunError> {
         let mut works = Vec::with_capacity(self.works.len());
+        let mut omitted = self.omitted.clone();
         let mut changed = false;
         for item in &self.works {
+            if let Some(notice) = item.omitted.get() {
+                omitted.push((item.key, notice.clone()));
+                continue;
+            }
             let materialized = item
                 .pending
                 .0
@@ -246,23 +255,29 @@ impl MediaView {
                 probe: item.probe,
                 format: item.format,
                 media_type,
+                original_mime: item.original_mime.clone(),
                 codec,
                 output,
                 pending,
+                degradable: item.degradable,
+                omitted: Arc::new(OnceLock::new()),
             });
         }
         if !changed {
             return Ok(None);
         }
-        let identity = crate::digest(&(
-            &self.identity,
-            works
-                .iter()
-                .map(|work| (work.key, work.output.width, work.output.height))
-                .collect::<Vec<_>>(),
-        ))?;
+        let dims = works
+            .iter()
+            .map(|work| (work.key, work.output.width, work.output.height))
+            .collect::<Vec<_>>();
+        let identity = if omitted.is_empty() {
+            crate::digest(&(&self.identity, dims))?
+        } else {
+            crate::digest(&(&self.identity, &omitted, dims))?
+        };
         Ok(Some(Arc::new(Self {
             works,
+            omitted,
             has_transforms: true,
             base: self.base.clone(),
             identity,
@@ -284,6 +299,10 @@ impl MediaView {
             _ = cancellation.cancelled() => return Err(RunError::Cancelled),
             phase = self.materialization.lock() => phase,
         };
+        if self.works.is_empty() {
+            *phase = Materialization::Ready;
+            return Ok(());
+        }
         match *phase {
             Materialization::Ready => return Ok(()),
             Materialization::SealPending => {}
@@ -295,7 +314,7 @@ impl MediaView {
                     if cancellation.is_cancelled() {
                         return Err(RunError::Cancelled);
                     }
-                    if item.pending.0.get().is_some() {
+                    if item.pending.0.get().is_some() || item.omitted.get().is_some() {
                         continue;
                     }
                     let Some(plan) = &item.codec else {
@@ -316,7 +335,7 @@ impl MediaView {
                     let cancelled = cancellation.clone();
                     // The arena worker is physically awaited even after cancellation; its
                     // directory lease owns the complete decoder/encoder peak until drain.
-                    let (range, output) = self
+                    let outcome = self
                         .arena
                         .with_writer(move |writer| {
                             // Keep the typed codec result inside the arena result so the
@@ -354,7 +373,19 @@ impl MediaView {
                             }
                         })
                         .await
-                        .map_err(RunError::Preparation)??;
+                        .map_err(RunError::Preparation)?;
+                    let (range, output) = match outcome {
+                        Ok(materialized) => materialized,
+                        Err(RunError::InvalidImage(reason)) if item.degradable => {
+                            let notice =
+                                omitted_unreadable_image_notice(&item.original_mime, &reason);
+                            item.omitted
+                                .set(notice)
+                                .map_err(|_| failure("image was omitted twice"))?;
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
                     item.pending
                         .0
                         .set(MaterializedImage {
@@ -435,11 +466,16 @@ async fn read_text(value: &TextSource, budget: Arc<dyn SourceBudget>) -> Result<
     }
     String::from_utf8(bytes).map_err(failure)
 }
+fn omitted_unreadable_image_notice(mime: &str, reason: &str) -> String {
+    format!("[Omitted unreadable image ({mime}): {reason}]")
+}
+
 async fn visit_content(
     source: &dyn RecipeSource<ContentRecipe>,
     message: usize,
     group: usize,
-    visit: &mut impl FnMut(source::Key, MediaSource, Option<JsonSource>) -> Result<(), RunError>,
+    degradable: bool,
+    visit: &mut impl FnMut(source::Key, MediaSource, Option<JsonSource>, bool) -> Result<(), RunError>,
 ) -> Result<(), RunError> {
     let mut cursor = source.open(0);
     let mut index = 0;
@@ -449,7 +485,8 @@ async fn visit_content(
             provider_options,
         } = part
         {
-            visit((message, group, index), media, provider_options)?;
+            let degradable = degradable || media.degradable;
+            visit((message, group, index), media, provider_options, degradable)?;
         }
         index += 1;
     }
@@ -457,15 +494,17 @@ async fn visit_content(
 }
 async fn visit_images(
     source: &dyn MessageSource,
-    visit: &mut impl FnMut(source::Key, MediaSource, Option<JsonSource>) -> Result<(), RunError>,
+    visit: &mut impl FnMut(source::Key, MediaSource, Option<JsonSource>, bool) -> Result<(), RunError>,
 ) -> Result<(), RunError> {
     let mut cursor = source.open(0);
     let mut message = 0;
     while let Some(value) = cursor.next().await.map_err(failure)? {
         match value {
-            MessageRecipe::User { content, .. } => {
-                visit_content(content.as_ref(), message, 0, visit).await?
-            }
+            MessageRecipe::User {
+                content,
+                degradable_media,
+                ..
+            } => visit_content(content.as_ref(), message, 0, degradable_media, visit).await?,
             MessageRecipe::Assistant { content, .. } => {
                 let mut parts = content.open(0);
                 let mut group = 0;
@@ -475,7 +514,7 @@ async fn visit_images(
                         ..
                     }) = part
                     {
-                        visit_content(content.as_ref(), message, group, visit).await?;
+                        visit_content(content.as_ref(), message, group, true, visit).await?;
                     }
                     group += 1;
                 }
@@ -485,7 +524,7 @@ async fn visit_images(
                 let mut group = 0;
                 while let Some(result) = results.next().await.map_err(failure)? {
                     if let ToolOutputRecipe::Content(content) = result.output {
-                        visit_content(content.as_ref(), message, group, visit).await?;
+                        visit_content(content.as_ref(), message, group, true, visit).await?;
                     }
                     group += 1;
                 }
@@ -514,7 +553,7 @@ pub(super) async fn prepare(
     let work = resources.acquire_work().await.map_err(failure)?;
     let budget = work.budget();
     let mut count = 0usize;
-    visit_images(base.as_ref(), &mut |_, _, _| {
+    visit_images(base.as_ref(), &mut |_, _, _, _| {
         count = add(count, 1)?;
         Ok(())
     })
@@ -525,7 +564,7 @@ pub(super) async fn prepare(
     let directory_bytes = count
         .checked_mul(
             std::mem::size_of::<Work>()
-                + std::mem::size_of::<(source::Key, MediaSource, Option<JsonSource>)>()
+                + std::mem::size_of::<(source::Key, MediaSource, Option<JsonSource>, bool)>()
                 + std::mem::size_of::<(source::Key, source::Replacement)>()
                 + std::mem::size_of::<PendingImage>()
                 + 2 * std::mem::size_of::<ContentRecipe>()
@@ -540,8 +579,8 @@ pub(super) async fn prepare(
         .plan_directory(directory_bytes)
         .map_err(failure)?;
     let mut inputs = Vec::with_capacity(count);
-    visit_images(base.as_ref(), &mut |key, media, options| {
-        inputs.push((key, media, options));
+    visit_images(base.as_ref(), &mut |key, media, options, degradable| {
+        inputs.push((key, media, options, degradable));
         Ok(())
     })
     .await?;
@@ -549,8 +588,9 @@ pub(super) async fn prepare(
     let mut total = 0u64;
     let mut per_message = BTreeMap::<usize, u64>::new();
     let mut works = Vec::new();
+    let mut omitted = Vec::new();
     let mut peak = 0;
-    for (key, media, options) in inputs {
+    for (key, media, options, degradable) in inputs {
         if cancellation.is_cancelled() {
             return Err(RunError::Cancelled);
         }
@@ -563,6 +603,27 @@ pub(super) async fn prepare(
                 "selected route does not support image input; original image is preserved",
             ));
         }
+        let read = media
+            .bytes
+            .open(budget.clone())
+            .read_chunk(budget.allocate(32 * 1024).await.map_err(failure)?)
+            .await
+            .map_err(failure)?;
+        let probe = match probe_source(
+            &media.bytes,
+            &read.buffer.as_ref()[..read.bytes_read],
+            budget.clone(),
+        )
+        .await
+        {
+            Ok(probe) => probe,
+            Err(RunError::InvalidImage(reason)) if degradable => {
+                omitted.push((key, omitted_unreadable_image_notice(&mime, &reason)));
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        drop(read);
         total += 1;
         let message_count = per_message.entry(key.0).or_default();
         *message_count += 1;
@@ -575,19 +636,6 @@ pub(super) async fn prepare(
                 "image count exceeds the selected route's declared request/message limit; original images are preserved",
             ));
         }
-        let read = media
-            .bytes
-            .open(budget.clone())
-            .read_chunk(budget.allocate(32 * 1024).await.map_err(failure)?)
-            .await
-            .map_err(failure)?;
-        let probe = probe_source(
-            &media.bytes,
-            &read.buffer.as_ref()[..read.bytes_read],
-            budget.clone(),
-        )
-        .await?;
-        drop(read);
         let output = geometry(probe.geometry, &limits)?;
         let length = media
             .bytes
@@ -663,18 +711,31 @@ pub(super) async fn prepare(
             probe,
             format,
             media_type,
+            original_mime: mime,
             codec: if transform { plan } else { None },
             output,
             pending,
+            degradable,
+            omitted: Arc::new(OnceLock::new()),
         });
     }
-    if works.is_empty() {
+    if works.is_empty() && omitted.is_empty() {
         return Ok(());
     }
-    let identity = crate::digest(&(prompt.body.identity(), &provider.image_input, 2000u32))?;
-    let has_transforms = works.iter().any(|work| work.codec.is_some());
+    let identity = if omitted.is_empty() {
+        crate::digest(&(prompt.body.identity(), &provider.image_input, 2000u32))?
+    } else {
+        crate::digest(&(
+            prompt.body.identity(),
+            &provider.image_input,
+            &omitted,
+            2000u32,
+        ))?
+    };
+    let has_transforms = !omitted.is_empty() || works.iter().any(|work| work.codec.is_some());
     let view = Arc::new(MediaView {
         works,
+        omitted,
         has_transforms,
         base: base.clone(),
         identity: identity.clone(),
@@ -694,7 +755,7 @@ pub(super) async fn prepare(
 }
 
 fn install(prompt: &mut PreparedPrompt, view: Arc<MediaView>) {
-    let replacements = view
+    let mut replacements: BTreeMap<source::Key, source::Replacement> = view
         .works
         .iter()
         .map(|item| {
@@ -708,10 +769,14 @@ fn install(prompt: &mut PreparedPrompt, view: Arc<MediaView>) {
                         media,
                         provider_options: item.options.clone(),
                     },
+                    omitted: item.degradable.then(|| item.omitted.clone()),
                 },
             )
         })
         .collect();
+    for (key, notice) in &view.omitted {
+        replacements.insert(*key, source::Replacement::text(notice.clone()));
+    }
     let mapped = source::mapped(view.base.clone(), Arc::new(replacements), view.clone());
     let normalization = prompt.body.normalization().cloned();
     let original_body = prompt.body.clone();

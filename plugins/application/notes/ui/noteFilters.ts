@@ -220,6 +220,28 @@ export function sortNotes<T extends FilterableNote>(notes: readonly T[], sortBy:
   return copy;
 }
 
+export function searchPersonalNotes<T extends FilterableNote>(
+  notes: readonly T[],
+  query: string,
+  limit = Infinity,
+): T[] {
+  if (limit <= 0) return [];
+  const q = query.trim().toLowerCase();
+  if (!q) return notes.slice(0, limit);
+  const matches: T[] = [];
+  for (const note of notes) {
+    if (
+      note.title.toLowerCase().includes(q) ||
+      note.tags.some((t) => t.toLowerCase().includes(q)) ||
+      note.content?.toLowerCase().includes(q)
+    ) {
+      matches.push(note);
+      if (matches.length === limit) break;
+    }
+  }
+  return matches;
+}
+
 /** Combine search query, status/priority/tag filters, and sorting without mutating input. */
 export function filterAndSortNotes<T extends FilterableNote>(
   notes: readonly T[],

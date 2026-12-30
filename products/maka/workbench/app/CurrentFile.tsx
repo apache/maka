@@ -1588,7 +1588,12 @@ function SourceEditorView(props: {
     if (!store || !isWorkspacePath(targetPath)) return [];
     return store
       .notes(model.target.sessionId)
-      .filter((n) => n.path.bytesBase64 === targetPath.bytesBase64 && n.area === undefined);
+      .filter(
+        (n) =>
+          n.path.bytesBase64 === targetPath.bytesBase64 &&
+          n.area === undefined &&
+          !n.diffTarget?.worktreePath,
+      );
   });
 
   const decorations = computed<EditorDecoration[]>(() => {

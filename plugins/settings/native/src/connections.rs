@@ -122,12 +122,25 @@ pub(crate) async fn transcribe(
 }
 
 pub(crate) async fn voice_assets_status(
+    store: &ConfigurationStore,
     voice_assets: &crate::dictation::voice_assets_service::VoiceAssetsCoordinator,
     input: Value,
 ) -> Result<Value, String> {
     let read: VoiceAssetsStatusInput =
         serde_json::from_value(input).map_err(|_| "settings_input_invalid")?;
-    let status = voice_assets.status(read.verify).await?;
+    let runtime_policy = store
+        .runtime_policy()
+        .await
+        .map_err(|_| "settings_store_unavailable".to_string())?;
+    let active_model_id = match runtime_policy.policy.dictation.target {
+        Some(maka_agent_facts::configuration::policy::DictationTarget::LocalNative {
+            model_id,
+        }) => model_id,
+        _ => None,
+    };
+    let status = voice_assets
+        .status_for_model(active_model_id, read.verify)
+        .await?;
     encode(status)
 }
 

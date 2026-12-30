@@ -282,6 +282,13 @@ fn service_tool(name: &str, method: &str) -> Value {
     .expect("service tool")
 }
 
+pub(crate) struct ExtraService {
+    pub(crate) import_name: String,
+    pub(crate) contract: maka_plugin_core::contract::Contract,
+    pub(crate) handler: Arc<dyn maka_host_runtime::application::Handler>,
+    pub(crate) tools: Vec<Value>,
+}
+
 pub(crate) struct Boundary {
     pub(crate) services: NativeServices,
     pub(super) host: Arc<Host>,
@@ -356,6 +363,26 @@ impl Boundary {
             external,
             false,
             false,
+        )
+        .await
+    }
+
+    pub(crate) async fn open_with_extra_service(
+        mock: MockAiServer,
+        extra_service: ExtraService,
+    ) -> Self {
+        Self::open_full_with_options(
+            mock,
+            false,
+            "danger_full_access",
+            None,
+            None,
+            false,
+            false,
+            None,
+            None,
+            None,
+            Some(extra_service),
         )
         .await
     }
@@ -462,6 +489,36 @@ impl Boundary {
         decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
         model_observation: Option<crate::model::Observation>,
         rooms: Option<Arc<dyn crate::owner::joined_rooms::RoomNetwork>>,
+    ) -> Self {
+        Self::open_full_with_options(
+            mock,
+            baka,
+            access,
+            sandbox,
+            external,
+            scheduled_tasks,
+            recall,
+            decisions,
+            model_observation,
+            rooms,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_full_with_options(
+        mock: MockAiServer,
+        baka: bool,
+        access: &str,
+        sandbox: Option<SandboxMode>,
+        external: Option<Value>,
+        scheduled_tasks: bool,
+        recall: bool,
+        decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
+        model_observation: Option<crate::model::Observation>,
+        rooms: Option<Arc<dyn crate::owner::joined_rooms::RoomNetwork>>,
+        extra_service: Option<ExtraService>,
     ) -> Self {
         let temp = tempfile::tempdir().expect("tempdir");
         let ws_dir = temp.path().join("workspace");
@@ -599,6 +656,7 @@ impl Boundary {
             decisions,
             model_observation,
             rooms,
+            extra_service,
         )
         .await;
         Self {
@@ -650,6 +708,7 @@ impl Boundary {
         decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
         model_observation: Option<crate::model::Observation>,
         rooms: Option<Arc<dyn crate::owner::joined_rooms::RoomNetwork>>,
+        extra_service: Option<ExtraService>,
     ) -> (Arc<Host>, NativeServices, Arc<super::Owner>) {
         let (tx, rx) = oneshot::channel::<NativeServices>();
         let tx = Arc::new(AsyncMutex::new(Some(tx)));
@@ -919,6 +978,72 @@ impl Boundary {
             });
             packages.push(dec_pkg);
         }
+        let extra_tools = if let Some(extra) = extra_service {
+            let impl_name = format!("test.{}", extra.import_name);
+            let export_name = extra.import_name.clone();
+            let export_contract = extra.contract.clone();
+            let handler = extra.handler;
+            native
+                .insert(
+                    impl_name.clone(),
+                    Arc::new(move |_, _| {
+                        let handler = handler.clone();
+                        let export_name = export_name.clone();
+                        let export_contract = export_contract.clone();
+                        Box::pin(async move {
+                            NativeActivation {
+                                exports: Ok(BTreeMap::from([(
+                                    export_name,
+                                    maka_plugin_core::runtime::Published {
+                                        contract: export_contract,
+                                        value: handler,
+                                    },
+                                )])),
+                                owner: Arc::new(()),
+                            }
+                        })
+                    }),
+                )
+                .expect("insert extra service");
+            let pkg = package(
+                &impl_name,
+                EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: impl_name.clone(),
+                    },
+                    configuration: json!({"type": "object"}).into(),
+                    imports: BTreeMap::new(),
+                    exports: BTreeMap::from([(
+                        extra.import_name.clone(),
+                        Export {
+                            contract: extra.contract.clone(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                },
+            );
+            imports.insert(
+                extra.import_name.clone(),
+                Import {
+                    contract: extra.contract,
+                    cardinality: Cardinality::One,
+                },
+            );
+            bindings[&extra.import_name] = json!([{
+                "kind": "instance",
+                "path": [&extra.import_name],
+                "export": &extra.import_name
+            }]);
+            instances[&extra.import_name] = json!({
+                "key": Uuid::new_v4(),
+                "usePackage": "host",
+                "package": { "source": "pinned", "package": pkg.application_ref() }
+            });
+            packages.push(pkg);
+            extra.tools
+        } else {
+            Vec::new()
+        };
         let agent_pkg = package(
             "test.agent",
             EntryDeclaration {
@@ -981,6 +1106,7 @@ impl Boundary {
                 ("RoomSpaceObserve", "roomSpaceObserve"),
                 ("ListChildren", "sessionList"),
                 ("PostToRoom", "sessionSend"),
+                ("AgentRole", "agentRole"),
                 ("SessionManage", "sessionManage"),
                 ("SessionRespond", "respond"),
                 ("RawSend", "send"),
@@ -996,6 +1122,14 @@ impl Boundary {
             }
             for (name, service, method, input, result) in [
                 ("Shell", "processes", "execute", "shell", "json"),
+                (
+                    "BackgroundTaskHealth",
+                    "processes",
+                    "health",
+                    "json",
+                    "json",
+                ),
+                ("ProcessStop", "processes", "stop", "json", "json"),
                 ("Read", "files", "read", "json", "image"),
                 ("SaveFile", "files", "write", "json", "json"),
             ] {
@@ -1007,6 +1141,9 @@ impl Boundary {
         }
         if recall {
             values["recall"] = json!(true);
+        }
+        if !extra_tools.is_empty() {
+            values["tools"].as_array_mut().unwrap().extend(extra_tools);
         }
         if let Some(external) = external {
             values["external"] = external;
@@ -1110,6 +1247,7 @@ impl Boundary {
             None,
             None,
             None,
+            None,
         )
         .await;
         self.revision += 1;
@@ -1117,6 +1255,31 @@ impl Boundary {
         self.services = services;
         self.owner = owner;
         seeded
+    }
+
+    pub(crate) async fn reactivate_with_extra_service(&mut self, extra_service: ExtraService) {
+        self.host.shutdown().await.expect("shutdown prior host");
+        let (store, state) = Self::open_state(self.root.clone()).await;
+        let (host, services, owner) = Self::activate(
+            store,
+            state,
+            self.deployment,
+            self.revision,
+            &self.access,
+            self.baka,
+            None,
+            false,
+            self.recall,
+            None,
+            None,
+            None,
+            Some(extra_service),
+        )
+        .await;
+        self.revision += 1;
+        self.host = host;
+        self.services = services;
+        self.owner = owner;
     }
 
     pub(super) async fn reactivate_external_with_seed<T>(
@@ -1138,6 +1301,37 @@ impl Boundary {
             external,
             false,
             self.recall,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        self.revision += 1;
+        self.host = host;
+        self.services = services;
+        self.owner = owner;
+        seeded
+    }
+
+    pub(crate) async fn reactivate_scheduled_with_seed<T>(
+        &mut self,
+        seed: impl AsyncFnOnce(&AgentStore, &Arc<RootStore>, Uuid, &str) -> T,
+    ) -> T {
+        self.host.shutdown().await.expect("shutdown prior host");
+        let (store, state) = Self::open_state(self.root.clone()).await;
+        let seeded = seed(&state, &store, self.deployment, &self.ws_path).await;
+        let (host, services, owner) = Self::activate(
+            store,
+            state,
+            self.deployment,
+            self.revision,
+            &self.access,
+            self.baka,
+            None,
+            true,
+            self.recall,
+            None,
             None,
             None,
             None,

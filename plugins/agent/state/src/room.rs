@@ -18,6 +18,7 @@
  */
 
 pub mod core;
+pub use core::strip_guest_layout;
 pub mod guest;
 pub mod invite;
 pub mod lifecycle;
@@ -287,6 +288,16 @@ impl RoomStore {
     ) -> Result<Option<RoomMessage>, StoreError> {
         self.data
             .query(Get {
+                owner: self.owner.clone(),
+                session: session.to_owned(),
+                message_id: message_id.to_owned(),
+            })
+            .await
+    }
+
+    pub async fn has_message(&self, session: &str, message_id: &str) -> Result<bool, StoreError> {
+        self.data
+            .query(HasMessage {
                 owner: self.owner.clone(),
                 session: session.to_owned(),
                 message_id: message_id.to_owned(),
@@ -1299,6 +1310,21 @@ struct Get {
     message_id: String,
 }
 
+struct HasMessage {
+    owner: RunOwner,
+    session: String,
+    message_id: String,
+}
+
+impl Query for HasMessage {
+    type Output = bool;
+
+    fn execute(self, c: &Connection) -> Result<bool, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        Ok(message_sequence(c, &owner, &self.session, &self.message_id)?.is_some())
+    }
+}
+
 struct Capture(RunOwner, String);
 
 impl Query for Capture {
@@ -1663,7 +1689,14 @@ impl Query for StateQuery {
 
     fn execute(self, c: &Connection) -> Result<RoomState, StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
-        core::require_chat(c, &owner, &self.session)?;
+        let layout = core::layout(c, &owner, &self.session)?;
+        if !layout
+            .spaces
+            .iter()
+            .any(|space| space.package.as_str() == maka_room_runtime::CHAT_PACKAGE)
+        {
+            return Err(invalid("Chat is not mounted in this Room"));
+        }
         let (topic, owner_display_name, owner_avatar_id): (String, Option<String>, Option<String>) = c.query_row(
             "SELECT topic, owner_display_name, owner_avatar_id FROM agent_rooms WHERE owner=? AND session=?",
             params![owner, self.session],
@@ -1693,6 +1726,7 @@ impl Query for StateQuery {
             owner_avatar_id,
             members,
             pinned,
+            layout: Some(layout),
         })
     }
 }
@@ -2601,7 +2635,7 @@ fn enrich_messages(
     )?;
     // Claim only explicit reply_to responses so a reply to message m2 never cross-attributes to m1.
     let mut reply_stmt = c.prepare_cached(
-        "SELECT message FROM agent_room_messages
+        "SELECT message FROM agent_room_messages INDEXED BY agent_room_messages_reply_to
          WHERE owner=?1 AND session=?2 AND sequence>?3 AND deleted_at IS NULL
            AND reply_to=?4
            AND json_extract(body_json, '$.author.execution.sessionId')=?5
@@ -2619,7 +2653,7 @@ fn enrich_messages(
     )?;
 
     let mut remote_reply_stmt = c.prepare_cached(
-        "SELECT message FROM agent_room_messages
+        "SELECT message FROM agent_room_messages INDEXED BY agent_room_messages_reply_to
          WHERE owner=?1 AND session=?2 AND sequence>?3 AND deleted_at IS NULL
            AND reply_to=?4
            AND json_extract(body_json, '$.author.kind')='remote'
@@ -2770,7 +2804,7 @@ fn enrich_messages(
                         )> = c
                             .prepare_cached(
                                 "SELECT acknowledged,status='cancelled',terminal,
-                                    (SELECT message FROM agent_room_messages WHERE owner=?1 AND session=?2 AND reply_to=?3 AND deleted_at IS NULL
+                                    (SELECT message FROM agent_room_messages INDEXED BY agent_room_messages_reply_to WHERE owner=?1 AND session=?2 AND reply_to=?3 AND deleted_at IS NULL
                                         AND body_json->>'$.author.kind'='guest_agent' AND body_json->>'$.author.membershipId'=?4 ORDER BY sequence LIMIT 1)
                                  FROM agent_room_membership_outbox WHERE membership_id=?4 AND op_id=?5",
                             )?

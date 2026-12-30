@@ -320,6 +320,11 @@ import {
   bakaLiveSteps,
   actionLabel,
   currentThinkingSummary,
+  currentRunningAction,
+  isPriorityWorkStatus,
+  liveActivitySegment,
+  liveHistoryTurn,
+  liveStartedAt,
 } from './bakaActivity';
 
 type ActivityEntry =
@@ -556,7 +561,13 @@ function CollapsibleActivity(props: {
     detail: string;
     waiting: boolean;
     runningTools: number;
-    workStatus: ReturnType<typeof currentWorkStatus>;
+    workStatus: ReturnType<typeof currentWorkStatus> | 'Stopping reply…';
+    lightweight?: boolean;
+    startedAt?: number;
+    active?: boolean;
+    action?: string;
+    actionIcon?: 'terminal' | 'puzzle';
+    extraActivity?: readonly ActivityEntry[];
   };
   history?: {
     summary?: ActivitySummary;
@@ -566,15 +577,24 @@ function CollapsibleActivity(props: {
     onToggle: () => void;
     onRetry: () => void;
   };
+  expanded?: boolean;
+  onToggle?: () => void;
   renderBody?: (entry: Accessor<ActivityBody>) => JSX.Element;
 }) {
-  const localExpanded = signal(false);
+  const clock = signal<number | undefined>(undefined);
+  const ticking = computed(() => props.live?.active && props.live.startedAt != null);
+  effect(() => {
+    if (!ticking()) return;
+    clock.set(Date.now());
+    const timer = setInterval(() => clock.set(Date.now()), 1000);
+    cleanup(() => clearInterval(timer));
+  });
   const canExpand = () => !!props.history || props.activity.length > (props.live?.compact ? 1 : 0);
-  const expanded = () => props.history?.expanded ?? (canExpand() && localExpanded());
+  const expanded = () => props.history?.expanded ?? (canExpand() && !!props.expanded);
   const toggle = () => {
     hapticSelection();
     if (props.history) props.history.onToggle();
-    else localExpanded.update((value) => !value);
+    else props.onToggle?.();
   };
   const summary = computed(() =>
     props.history ? props.history.summary : summarizeActivity(props.activity),
@@ -591,7 +611,14 @@ function CollapsibleActivity(props: {
   };
   const steps = computed<readonly ActivityEntry[]>(() => {
     const turn = props.history?.bakaTurn;
-    if (!turn) return props.activity;
+    if (!turn) {
+      if (!props.live?.extraActivity) return props.activity;
+      const entries = new Map(props.activity.map((entry) => [entry.key, entry]));
+      for (const entry of props.live.extraActivity) {
+        if (!entries.has(entry.key)) entries.set(entry.key, entry);
+      }
+      return [...entries.values()];
+    }
     if (!expanded()) return [];
     return bakaHistorySteps(
       coalesceHistoryRows([...turn.activity, ...(props.history?.detail?.value ?? [])]),
@@ -607,34 +634,56 @@ function CollapsibleActivity(props: {
       : [],
   );
   const summaryText = () => {
-    if (props.live) return tr(props.live.workStatus);
+    if (props.live) {
+      const status = props.live.workStatus;
+      if (props.live.lightweight && !isPriorityWorkStatus(status)) return tr('Working…');
+      return tr(status);
+    }
     if (props.history?.bakaTurn) return tr('Activity');
     const counts = summary();
-    if (!counts?.tools) return tr('Thought process');
-    return counts.thoughts
+    if (!counts?.tools) return platform.os === 'ios' ? tr('Activity') : tr('Thought process');
+    return platform.os !== 'ios' && counts.thoughts
       ? tr('Thought process · {count, plural, one {# tool} other {# tools}}', {
           count: counts.tools,
         })
       : tr('Used {count, plural, one {# tool} other {# tools}}', { count: counts.tools });
   };
 
+  const lightweight = () =>
+    platform.os === 'ios' &&
+    !props.history?.bakaTurn &&
+    (props.live?.lightweight || (!props.live && !!props.history));
+  const elapsedText = () => {
+    const start = props.live?.startedAt;
+    const now = clock();
+    const elapsed = start != null && now != null ? now - start : 0;
+    return props.live?.lightweight && elapsed >= 1000 ? formatDuration(elapsed) : '';
+  };
+  const label = () => (elapsedText() ? `${summaryText()} · ${elapsedText()}` : summaryText());
+
   return (
     <If when={visible()}>
       <View style={{ marginBottom: 8 }}>
         <View
           role={canExpand() ? 'button' : undefined}
-          accessibilityLabel={summaryText()}
+          accessibilityLabel={label()}
           accessibilityState={canExpand() ? { expanded: expanded() } : undefined}
           onPress={canExpand() ? toggle : undefined}
           class={canExpand() ? 'active:opacity-70' : ''}
           style={{
             alignSelf: 'flex-start',
             minHeight: canExpand() ? spacing.rowMinHeight : 32,
-            paddingHorizontal: 10,
+            marginBottom:
+              lightweight() && !expanded() && (props.live?.action || props.live?.detail)
+                ? canExpand()
+                  ? -8
+                  : -2
+                : 0,
+            paddingHorizontal: lightweight() ? 0 : 10,
             paddingVertical: 5,
             borderRadius: 8,
             borderCurve: 'continuous',
-            backgroundColor: token('inline-card'),
+            backgroundColor: lightweight() ? 'transparent' : token('inline-card'),
             flexDirection: 'row',
             alignItems: 'center',
             gap: 6,
@@ -650,7 +699,7 @@ function CollapsibleActivity(props: {
           >
             <ThinkingMark
               size={20}
-              surface="inline-card"
+              surface={lightweight() ? 'canvas' : 'inline-card'}
               state={() =>
                 props.live?.waiting
                   ? 'waiting'
@@ -667,7 +716,22 @@ function CollapsibleActivity(props: {
                 </Text>
               }
             >
-              <ShimmerText text={summaryText()} style={type.footnote} surface="inline-card" />
+              <ShimmerText
+                text={summaryText()}
+                style={type.footnote}
+                surface={lightweight() ? 'canvas' : 'inline-card'}
+              />
+            </If>
+            <If when={elapsedText()}>
+              <Text
+                style={{
+                  ...type.footnote,
+                  color: token('muted-foreground'),
+                  fontVariant: ['tabular-nums'],
+                }}
+              >
+                · {elapsedText()}
+              </Text>
             </If>
           </If>
           <If when={canExpand()}>
@@ -675,14 +739,30 @@ function CollapsibleActivity(props: {
           </If>
         </View>
 
+        <If when={!expanded() && props.live?.lightweight && props.live.action}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingLeft: 26 }}>
+            <Icon
+              name={props.live?.actionIcon ?? 'puzzle'}
+              size={14}
+              color={token('muted-foreground')}
+            />
+            <Text style={{ ...type.footnote, color: token('muted-foreground'), flex: 1 }}>
+              {props.live?.action}
+            </Text>
+          </View>
+        </If>
         <If when={!expanded() && props.live?.detail}>
           <Text
             style={{
               ...type.footnote,
               color: token('muted-foreground'),
-              numberOfLines: 2,
+              numberOfLines:
+                props.live?.lightweight && platform.idiom === 'pad' && windowSize().width >= 600
+                  ? 3
+                  : 2,
               textOverflow: 'ellipsis',
               marginTop: 4,
+              paddingLeft: props.live?.lightweight ? 26 : 0,
             }}
           >
             {props.live?.detail}
@@ -951,6 +1031,7 @@ export function ChatScreen(
   const session = () => ctrl.observation()?.session ?? props.item.session;
   const homeTitle = () => (pending ? undefined : session().homeRoomTitle);
   const side = () => !!session().branch?.side;
+  const hostOnline = () => isHostConnected(rootId);
   const hostName = () => hostById(rootId)?.hostName ?? props.item.hostName;
   const isBaka = computed(
     () =>
@@ -1212,7 +1293,6 @@ export function ChatScreen(
       : turns(),
   );
   const isRunning = () => ctrl.runTarget() !== null;
-  const hostOnline = () => isHostConnected(rootId);
   let reconnecting = false;
   effect(() => {
     if (!props.active() || lifecycle() !== 'active') return;
@@ -1910,11 +1990,19 @@ export function ChatScreen(
     const preview = ctrl.livePreview();
     if (preview.runId !== ctrl.runTarget()?.runId) return [];
     if (isBaka()) return bakaLiveSteps(preview, tr);
-    return preview.activity.map((entry) =>
+    const entries: ActivityEntry[] = preview.activity.map((entry) =>
       entry.kind === 'thinking'
         ? entry
-        : { kind: 'tool', key: entry.key, label: tr(actionLabel(entry.tool.name)), isError: false },
+        : {
+            kind: 'tool',
+            key: platform.os === 'ios' ? 'tool:' + entry.tool.toolUseId : entry.key,
+            label: tr(actionLabel(entry.tool.name)),
+            isError: false,
+          },
     );
+    return platform.os === 'ios'
+      ? [...new Map(entries.map((entry) => [entry.key, entry])).values()]
+      : entries;
   });
   const workStatus = computed(() => {
     const run = ctrl.observation()?.run;
@@ -1924,6 +2012,49 @@ export function ChatScreen(
       .some(({ execution }) => execution.runId === run.runId);
     if (ctrl.stoppingTarget()?.phase === 'pending') return 'Stopping reply…' as const;
     return currentWorkStatus(run, ctrl.livePreview(), waiting);
+  });
+
+  const liveTurn = computed(() =>
+    platform.os === 'ios' &&
+    !isBaka() &&
+    workStatus() &&
+    ctrl.runTarget()?.runId === ctrl.observation()?.run?.runId
+      ? liveHistoryTurn(turns(), ctrl.observation()?.run)
+      : undefined,
+  );
+  const liveStart = computed(() => liveStartedAt(historyRows(), ctrl.observation()?.run));
+  const liveProps = computed(() => {
+    const status = workStatus();
+    if (!status) return undefined;
+    const preview = ctrl.livePreview();
+    const run = ctrl.observation()?.run;
+    const ordinaryIos = platform.os === 'ios' && !isBaka();
+    const sameRun = run && run.runId === ctrl.runTarget()?.runId;
+    const action =
+      ordinaryIos && sameRun && preview.runId === run.runId
+        ? currentRunningAction(status, preview)
+        : undefined;
+    const activeTool = action ? preview.tools.findLast((tool) => tool.running) : undefined;
+    return {
+      compact: isBaka(),
+      workStatus: status,
+      detail: isBaka()
+        ? ''
+        : currentThinkingSummary(status, preview, ctrl.runTarget()?.runId, historyRows()),
+      waiting: status === 'Waiting for your response',
+      runningTools:
+        !ordinaryIos || preview.runId === run?.runId
+          ? preview.tools.filter((tool) => tool.running).length
+          : 0,
+      lightweight: ordinaryIos,
+      startedAt: ordinaryIos && sameRun ? liveStart() : undefined,
+      active: ordinaryIos && props.active() && lifecycle() === 'active',
+      action: action ? tr(action) : undefined,
+      actionIcon:
+        activeTool?.name === 'Shell' || activeTool?.name === 'exec'
+          ? ('terminal' as const)
+          : ('puzzle' as const),
+    };
   });
 
   const availableHeight = signal(windowSize().height);
@@ -2089,6 +2220,7 @@ export function ChatScreen(
     generation,
     active: props.active,
     enabled: ctrl.isRoom,
+    roomState: ctrl.roomState,
     guest: false,
   });
   const tocOpen = signal(false);
@@ -2249,6 +2381,25 @@ export function ChatScreen(
       return next;
     });
   const expandedTurns = signal<ReadonlySet<string>>(new Set());
+  const footerExpanded = signal<string | undefined>(undefined);
+  const liveSegment = () => {
+    const run = ctrl.observation()?.run;
+    if (!run || !workStatus()) return undefined;
+    return liveActivitySegment(turns(), run);
+  };
+  effect(() => {
+    const expanded = footerExpanded();
+    if (!expanded) return;
+    const segment = liveSegment();
+    if (expanded !== segment) {
+      footerExpanded.set(undefined);
+      return;
+    }
+    const turn = liveTurn();
+    if (!turn) return;
+    expandedTurns.update((previous) => new Set([...previous, turn.activityKey]));
+    footerExpanded.set(undefined);
+  });
   const activityReads = signal<Record<string, ActivityRead | undefined>>({});
   effect(() => {
     expandedTurns();
@@ -2840,13 +2991,21 @@ export function ChatScreen(
     turn: DisplayTurn;
     onLocate: (target: SentTarget) => void;
   }) => {
-    const key = props.turn.key;
+    const key = () => props.turn.key;
     const candidate = computed(() => selection.candidate(props.turn));
-    let row: ViewRef;
+    const rowNode = signal<ViewRef | null>(null);
     let mounted = true;
     cleanup(() => {
       mounted = false;
-      if (messageRows.get(key) === row) messageRows.delete(key);
+    });
+    effect(() => {
+      const node = rowNode();
+      const rowKey = key();
+      if (!node) return;
+      messageRows.set(rowKey, node);
+      cleanup(() => {
+        if (messageRows.get(rowKey) === node) messageRows.delete(rowKey);
+      });
     });
     const share = computed(() => {
       if (ctrl.isRoom() || editingLayout() || props.turn.role !== 'assistant') return;
@@ -2882,17 +3041,16 @@ export function ChatScreen(
     return (
       <View
         ref={(view) => {
-          row = view;
-          messageRows.set(key, view);
+          rowNode.set(view);
         }}
         style={{ flexDirection: 'row' }}
       >
-        <If when={selection.active() ? candidate() : undefined}>
+        <If when={editingLayout() ? candidate() : undefined}>
           {(message) => (
             <MessageCheckbox
               sender={props.turn.role === 'user' ? tr('You') : assistantName()}
-              position={selection.index(key)! + 1}
-              overlay={!editingLayout()}
+              position={selection.index(key())! + 1}
+              overlay={false}
               selected={selection.selected(message())}
               disabled={selection.busy()}
               onPress={() => selection.toggle(message())}
@@ -2920,6 +3078,18 @@ export function ChatScreen(
             />
           </SwipeReply>
         </View>
+        <If when={selection.active() && !editingLayout() ? candidate() : undefined}>
+          {(message) => (
+            <MessageCheckbox
+              sender={props.turn.role === 'user' ? tr('You') : assistantName()}
+              position={selection.index(key())! + 1}
+              overlay
+              selected={selection.selected(message())}
+              disabled={selection.busy()}
+              onPress={() => selection.toggle(message())}
+            />
+          )}
+        </If>
       </View>
     );
   };
@@ -2933,6 +3103,7 @@ export function ChatScreen(
     onSelectMessages?: () => void;
   }) => {
     let row: ViewRef;
+    const compactReply = () => platform.os === 'ios' && !ctrl.isRoom() && !isBaka();
     const publishOutline = (value: ReplyOutline) => {
       const target = { ...value, row };
       outline.set(target);
@@ -2959,10 +3130,15 @@ export function ChatScreen(
           <View
             ref={(node) => (row = node)}
             onLayout={({ bounds }) => measureHead(bounds.size.height)}
-            style={{ width: '100%', gap: 4 }}
+            style={{
+              width: '100%',
+              gap: 4,
+            }}
           >
             <ReplyActions
               sender={assistantName()}
+              bottomMenu={compactReply()}
+              preserveMenuSpace={strokeMode() === 'starting' && props.hasReply}
               senderInset={selection.active() && !editingLayout() ? spacing.rowMinHeight : 0}
               menuEnabled={canShowSenderMenu({
                 selecting: selection.active(),
@@ -2987,6 +3163,11 @@ export function ChatScreen(
             >
               <CollapsibleActivity
                 activity={activity()}
+                live={
+                  liveTurn()?.activityKey === props.turn.activityKey
+                    ? { ...liveProps()!, extraActivity: liveActivity() }
+                    : undefined
+                }
                 history={{
                   summary: historyActivitySummary(props.turn),
                   bakaTurn: isBaka() ? props.turn : undefined,
@@ -3737,6 +3918,8 @@ export function ChatScreen(
       statusBar={roomSpace.fullscreen() ? { hidden: true } : undefined}
       animation={props.bakaHome ? 'none' : undefined}
       hidesBottomBarWhenPushed
+      headerTransparent={useLiquidGlass()}
+      headerBackgroundOnScroll={useLiquidGlass()}
       headerShadowVisible={false}
       ios={nativeHeader()}
       header={
@@ -5094,27 +5277,17 @@ export function ChatScreen(
               {/* Live Streaming Preview */}
               <If when={hasLivePreview()}>
                 <View style={{ width: '100%', gap: 4 }}>
-                  <If when={workStatus()}>
-                    {(status) => (
-                      <CollapsibleActivity
-                        activity={liveActivity()}
-                        live={{
-                          compact: isBaka(),
-                          workStatus: status(),
-                          detail: isBaka()
-                            ? ''
-                            : currentThinkingSummary(
-                                status(),
-                                ctrl.livePreview(),
-                                ctrl.runTarget()?.runId,
-                                historyRows(),
-                              ),
-                          waiting: status() === 'Waiting for your response',
-                          runningTools: ctrl.livePreview().tools.filter((tool) => tool.running)
-                            .length,
-                        }}
-                      />
-                    )}
+                  <If when={workStatus() && !liveTurn()}>
+                    <CollapsibleActivity
+                      activity={liveActivity()}
+                      live={liveProps()}
+                      expanded={footerExpanded() === liveSegment() && !!liveSegment()}
+                      onToggle={() =>
+                        footerExpanded.set(
+                          footerExpanded() === liveSegment() ? undefined : liveSegment(),
+                        )
+                      }
+                    />
                   </If>
                   <If when={ctrl.livePreview().body.trim().length > 0}>
                     <View selectable ios={{ detectSelectionData: true }}>
@@ -5209,68 +5382,77 @@ export function ChatScreen(
             </View>
           }
         >
-          {(item, index) => (
-            <Each of={[item()]} key={(row) => row.key}>
-              {(row) => (
-                <View testID={'chat-row:' + index() + ':' + row().key}>
-                  <If when={searchHit()?.rowKey === row().key || highlighted() === row().key}>
-                    <View
-                      accessible
-                      accessibilityLabel={
-                        searchHit()?.rowKey === row().key
-                          ? matchLabel(searchHit(), hasMoreBefore())
-                          : tr('Original message')
-                      }
-                      accessibilityState={{ selected: true }}
-                      style={{
-                        pointerEvents: 'none',
-                        position: 'absolute',
-                        top: -5,
-                        bottom: -5,
-                        left: -6,
-                        right: -6,
-                        borderColor: token('glass-accent'),
-                        borderRadius: spacing.groupRadius,
-                        borderWidth: 2,
-                        borderLeftWidth: 4,
-                      }}
-                    />
-                  </If>
-                  <If
-                    when={row().kind === 'room'}
-                    else={
-                      <If
-                        when={(row() as DisplayTurn).goalObjective !== undefined}
-                        else={
-                          <If
-                            when={(row() as DisplayTurn).bakaText}
-                            else={
-                              <AgentTranscriptItem
-                                turn={row() as DisplayTurn}
-                                onLocate={locateQuote}
-                              />
-                            }
-                          >
-                            {(text) => (
-                              <ReplyMarkdown
-                                body={text()}
-                                selectable
-                                options={{ preserveLineBreaks: true }}
-                                styles={{ paragraph: { ...type.body, color: token('foreground') } }}
-                                onShareFile={shareWorkspaceFile}
-                                media={imagesFor((row() as DisplayTurn).first)}
-                                onLink={onLink}
-                              />
-                            )}
-                          </If>
-                        }
-                      >
-                        <GoalContinuation objective={(row() as DisplayTurn).goalObjective!} />
-                      </If>
+          {(row, index) => {
+            const roomRow = () => {
+              const current = row();
+              return current.kind === 'room' ? current : null;
+            };
+            const turnRow = () => {
+              const current = row();
+              return current.kind === 'room' ? null : current;
+            };
+            return (
+              <View testID={'chat-row:' + index() + ':' + row().key}>
+                <If when={searchHit()?.rowKey === row().key || highlighted() === row().key}>
+                  <View
+                    accessible
+                    accessibilityLabel={
+                      searchHit()?.rowKey === row().key
+                        ? matchLabel(searchHit(), hasMoreBefore())
+                        : tr('Original message')
                     }
-                  >
+                    accessibilityState={{ selected: true }}
+                    style={{
+                      pointerEvents: 'none',
+                      position: 'absolute',
+                      top: -5,
+                      bottom: -5,
+                      left: -6,
+                      right: -6,
+                      borderColor: token('glass-accent'),
+                      borderRadius: spacing.groupRadius,
+                      borderWidth: 2,
+                      borderLeftWidth: 4,
+                    }}
+                  />
+                </If>
+                <If
+                  when={roomRow()}
+                  else={
+                    <If when={turnRow()}>
+                      {(turn) => (
+                        <If
+                          when={turn().goalObjective !== undefined}
+                          else={
+                            <If
+                              when={turn().bakaText}
+                              else={<AgentTranscriptItem turn={turn()} onLocate={locateQuote} />}
+                            >
+                              {(text) => (
+                                <ReplyMarkdown
+                                  body={text()}
+                                  selectable
+                                  options={{ preserveLineBreaks: true }}
+                                  styles={{
+                                    paragraph: { ...type.body, color: token('foreground') },
+                                  }}
+                                  onShareFile={shareWorkspaceFile}
+                                  media={imagesFor(turn().first)}
+                                  onLink={onLink}
+                                />
+                              )}
+                            </If>
+                          }
+                        >
+                          <GoalContinuation objective={turn().goalObjective!} />
+                        </If>
+                      )}
+                    </If>
+                  }
+                >
+                  {(room) => (
                     <View>
-                      <If when={firstUnread() === row().key}>
+                      <If when={firstUnread() === room().key}>
                         <View
                           style={{
                             flexDirection: 'row',
@@ -5298,11 +5480,9 @@ export function ChatScreen(
                         </View>
                       </If>
                       <SwipeReply
-                        at={(row() as RoomTranscriptRow).message.at}
-                        canReply={
-                          !roomDisabled() && (row() as RoomTranscriptRow).message.deletedAt == null
-                        }
-                        onReply={() => startReply((row() as RoomTranscriptRow).message)}
+                        at={room().message.at}
+                        canReply={!roomDisabled() && room().message.deletedAt == null}
+                        onReply={() => startReply(room().message)}
                       >
                         <RoomTranscriptItem
                           rootId={rootId}
@@ -5310,33 +5490,31 @@ export function ChatScreen(
                           ownerAvatarId={ctrl.roomState()?.ownerAvatarId}
                           onLink={onLink}
                           onShareFile={shareWorkspaceFile}
-                          motionKey={sendMotionKey(rootId, sessionId, row().key)}
-                          details={detailsAction(row().key)}
-                          message={(row() as RoomTranscriptRow).message}
+                          motionKey={sendMotionKey(rootId, sessionId, room().key)}
+                          details={detailsAction(room().key)}
+                          message={room().message}
                           members={transcriptMembers()}
                           pinned={
-                            ctrl.roomState()
-                              ? pinIds().has(row().key)
-                              : !!(row() as RoomTranscriptRow).message.pinned
+                            ctrl.roomState() ? pinIds().has(room().key) : !!room().message.pinned
                           }
                           disabled={roomDisabled()}
-                          reply={replyFor((row() as RoomTranscriptRow).message.replyTo)}
+                          reply={replyFor(room().message.replyTo)}
                           replyName={replyName}
                           onJump={(id) => void jumpTo(id)}
                           onReply={startReply}
                           change={(action) => void ctrl.changeRoom(action)}
                           onPreview={openRemotePreview}
-                          expanded={expandedUserMessages().has(row().key)}
-                          onToggle={() => toggleUserMessage(row().key)}
+                          expanded={expandedUserMessages().has(room().key)}
+                          onToggle={() => toggleUserMessage(room().key)}
                         />
                       </SwipeReply>
                     </View>
-                  </If>
-                  <MessageCaption row={row()} />
-                </View>
-              )}
-            </Each>
-          )}
+                  )}
+                </If>
+                <MessageCaption row={row()} />
+              </View>
+            );
+          }}
         </List>
 
         <If when={searching()}>

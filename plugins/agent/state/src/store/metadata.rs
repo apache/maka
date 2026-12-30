@@ -87,9 +87,7 @@ impl Store {
         if session.is_empty() {
             return Err(invalid("missing message backend session"));
         }
-        self.data
-            .query_barrier(LatestMessageBackend(owner, session))
-            .await
+        self.data.query(LatestMessageBackend(owner, session)).await
     }
 
     /// Frozen durable references only. The Native catalog owner must separately

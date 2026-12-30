@@ -22,7 +22,11 @@ import test from 'node:test';
 import { buildPdfQuote } from '../app/stageFileQuote.ts';
 import {
   appendRoomPrompt,
+  applyRoomWatchUpdate,
   buildRoomMentionChoices,
+  canHydrateRoomTailFromCache,
+  estimateRoomHistoryPageChars,
+  shouldOpenRoomAtUnread,
   extractInlineMentionIds,
   extractInlineRoleMentions,
   formatGuestAgentName,
@@ -612,4 +616,102 @@ test('reply auto-mentions stay isolated from manual mentions across cancel, swit
     }),
     { extraMentions: [], replyAutoMention: null },
   );
+});
+
+test('canHydrateRoomTailFromCache allows tail hydration unless saved reading anchor sits off-tail', () => {
+  const tailPage = {
+    items: [
+      {
+        id: 'm1',
+        sequence: 1,
+        at: 1000,
+        author: { kind: 'human' },
+        content: { text: 'hello', attachments: [] },
+        mentions: [],
+        deliveries: [],
+      },
+      {
+        id: 'm2',
+        sequence: 2,
+        at: 2000,
+        author: { kind: 'human' },
+        content: { text: 'world', attachments: [] },
+        mentions: [],
+        deliveries: [],
+      },
+    ],
+    through: 2,
+    before: null,
+    after: null,
+  };
+  assert.equal(canHydrateRoomTailFromCache(null, null), false);
+  assert.equal(canHydrateRoomTailFromCache(tailPage, null), true);
+  assert.equal(canHydrateRoomTailFromCache(tailPage, { messageId: 'm2', nearTail: true }), true);
+  assert.equal(
+    canHydrateRoomTailFromCache(tailPage, { messageId: 'm-older', nearTail: true }),
+    false,
+  );
+  assert.equal(canHydrateRoomTailFromCache(tailPage, { messageId: 'm1', nearTail: false }), false);
+  assert.ok(estimateRoomHistoryPageChars(tailPage) > 100);
+});
+
+test('shouldOpenRoomAtUnread jumps only when the first unread message starts above the viewport', () => {
+  assert.equal(shouldOpenRoomAtUnread(-1, { index: 5, offset: 0 }), false);
+  assert.equal(shouldOpenRoomAtUnread(5, null), false);
+  assert.equal(shouldOpenRoomAtUnread(3, { index: 5, offset: 0 }), true);
+  assert.equal(shouldOpenRoomAtUnread(5, { index: 5, offset: 12 }), true);
+  assert.equal(shouldOpenRoomAtUnread(5, { index: 5, offset: 0 }), false);
+  assert.equal(shouldOpenRoomAtUnread(5, { index: 5, offset: -10 }), false);
+  assert.equal(shouldOpenRoomAtUnread(7, { index: 5, offset: 24 }), false);
+});
+
+test('applyRoomWatchUpdate calibrates metadata when initial revision is unset even at matching through', async () => {
+  const initial = { through: 10, revision: null };
+  let refreshCalls = 0;
+  let appendArgs = null;
+  const okSameThrough = await applyRoomWatchUpdate(
+    initial,
+    { through: 10, revision: 4 },
+    {
+      hasAfterCursor: () => false,
+      loadedThrough: () => 10,
+      onThrough: () => {},
+      onUnseenDelta: () => {},
+      appendNew: async (refreshExisting, targetThrough) => {
+        appendArgs = { refreshExisting, targetThrough };
+        return true;
+      },
+      refreshExisting: async () => {
+        refreshCalls += 1;
+        return true;
+      },
+    },
+  );
+  assert.equal(okSameThrough, true);
+  assert.equal(refreshCalls, 1);
+  assert.equal(appendArgs, null);
+  assert.deepEqual(initial, { through: 10, revision: 4 });
+
+  // When a newer message and edit landed in the concurrent window, appendNew refreshes existing rows too.
+  const behind = { through: 10, revision: null };
+  let loaded = 10;
+  const okBehind = await applyRoomWatchUpdate(
+    behind,
+    { through: 12, revision: 5 },
+    {
+      hasAfterCursor: () => false,
+      loadedThrough: () => loaded,
+      onThrough: () => {},
+      onUnseenDelta: () => {},
+      appendNew: async (refreshExisting, targetThrough) => {
+        appendArgs = { refreshExisting, targetThrough };
+        loaded = targetThrough;
+        return true;
+      },
+      refreshExisting: async () => true,
+    },
+  );
+  assert.equal(okBehind, true);
+  assert.deepEqual(appendArgs, { refreshExisting: true, targetThrough: 12 });
+  assert.deepEqual(behind, { through: 12, revision: 5 });
 });

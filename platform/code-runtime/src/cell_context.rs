@@ -429,7 +429,7 @@ impl CellContext {
             .map_err(|error| self.state_failure(error))
     }
 
-    pub fn emit(&self, output: CellOutput) -> Result<(), CellDiagnostic> {
+    pub fn emit(&self, mut output: CellOutput) -> Result<(), CellDiagnostic> {
         let verification = match &output {
             CellOutput::Image { image } => Some(self.0.authorized_images.verify(image)),
             CellOutput::Audio { audio } => Some(self.0.authorized_images.verify_media(
@@ -457,21 +457,32 @@ impl CellContext {
                 }
             });
         }
-        if let CellOutput::Media { content, .. } = &output {
-            let allowed = match content {
-                maka_agent_facts::capability::ContentBlock::Image { .. }
-                | maka_agent_facts::capability::ContentBlock::Audio { .. } => true,
+        if let CellOutput::Media { content, .. } = &mut output {
+            let validated = match content {
+                maka_agent_facts::capability::ContentBlock::Image { data, mime_type } => {
+                    maka_agent_facts::tool_output::validate_image_base64(data, mime_type)
+                        .map(|(normalized, _)| *mime_type = normalized)
+                }
+                maka_agent_facts::capability::ContentBlock::Audio { data, mime_type } => {
+                    maka_agent_facts::tool_output::validate_audio_base64(data, mime_type)
+                        .map(|(normalized, _)| *mime_type = normalized)
+                }
                 maka_agent_facts::capability::ContentBlock::Resource {
-                    mime_type: Some(mime),
-                    blob: Some(_),
+                    mime_type: Some(mime_type),
+                    blob: Some(data),
                     ..
-                } if mime.starts_with("video/") => true,
-                _ => false,
+                } if maka_agent_facts::attachment::normalize_media_mime(mime_type)
+                    .starts_with("video/") =>
+                {
+                    maka_agent_facts::tool_output::validate_video_base64(data, mime_type)
+                        .map(|(normalized, _)| *mime_type = normalized)
+                }
+                _ => Err("expected image, audio, or video content"),
             };
-            if !allowed {
+            if let Err(message) = validated {
                 return Err(CellDiagnostic::new(
                     crate::CellDiagnosticKind::ExecutionError,
-                    "expected image, audio, or video content",
+                    message,
                 ));
             }
         }
@@ -612,4 +623,143 @@ fn cell_output_bytes(output: &CellOutput) -> usize {
         },
     };
     OUTPUT_SLOT_OVERHEAD.saturating_add(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CellDiagnosticKind;
+    use maka_agent_facts::capability::ContentBlock;
+
+    const VALID_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+    #[test]
+    fn emit_rejects_empty_and_corrupt_media_without_poisoning_output() {
+        let context = CellContext::new(CellStore::temporary().unwrap(), vec![]).unwrap();
+
+        let empty_jpeg = context
+            .emit(CellOutput::Media {
+                content: ContentBlock::Image {
+                    data: String::new(),
+                    mime_type: "image/jpeg".into(),
+                },
+                detail: None,
+            })
+            .expect_err("empty jpeg must be rejected");
+        assert_eq!(empty_jpeg.kind, CellDiagnosticKind::ExecutionError);
+
+        let truncated_jpeg = context
+            .emit(CellOutput::Media {
+                content: ContentBlock::Image {
+                    data: "/9j/4AAQ".into(),
+                    mime_type: "image/jpeg".into(),
+                },
+                detail: None,
+            })
+            .expect_err("truncated jpeg without dimensions must be rejected");
+        assert_eq!(truncated_jpeg.kind, CellDiagnosticKind::ExecutionError);
+
+        let mismatched_mime = context
+            .emit(CellOutput::Media {
+                content: ContentBlock::Image {
+                    data: VALID_PNG_B64.into(),
+                    mime_type: "image/jpeg".into(),
+                },
+                detail: None,
+            })
+            .expect_err("png bytes declared as jpeg must be rejected");
+        assert_eq!(mismatched_mime.kind, CellDiagnosticKind::ExecutionError);
+
+        let empty_audio = context
+            .emit(CellOutput::Media {
+                content: ContentBlock::Audio {
+                    data: String::new(),
+                    mime_type: "audio/wav".into(),
+                },
+                detail: None,
+            })
+            .expect_err("empty audio must be rejected");
+        assert_eq!(empty_audio.kind, CellDiagnosticKind::ExecutionError);
+
+        let truncated_png = context
+            .emit(CellOutput::Media {
+                content: ContentBlock::Image {
+                    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB".into(),
+                    mime_type: "image/png".into(),
+                },
+                detail: None,
+            })
+            .expect_err("24-byte truncated png without depth/color must be rejected");
+        assert_eq!(truncated_png.kind, CellDiagnosticKind::ExecutionError);
+
+        let avif_b64 = "AAAAGGZ0eXBhdmlmAAAAAGF2aWZtaWYxAAAAMG1ldGEAAAAAAAAAJOppcnAAAAAcaXBjbxAAABRpc3BlAAAAAAAAAAEAAAAB";
+        let unsupported_avif = context
+            .emit(CellOutput::Media {
+                content: ContentBlock::Image {
+                    data: avif_b64.into(),
+                    mime_type: "image/avif".into(),
+                },
+                detail: None,
+            })
+            .expect_err("non-preparable avif must be rejected");
+        assert_eq!(unsupported_avif.kind, CellDiagnosticKind::ExecutionError);
+
+        let png_as_audio = context
+            .emit(CellOutput::Media {
+                content: ContentBlock::Audio {
+                    data: VALID_PNG_B64.into(),
+                    mime_type: "audio/wav".into(),
+                },
+                detail: None,
+            })
+            .expect_err("png bytes declared as audio/wav must be rejected");
+        assert_eq!(png_as_audio.kind, CellDiagnosticKind::ExecutionError);
+
+        let png_as_video = context
+            .emit(CellOutput::Media {
+                content: ContentBlock::Resource {
+                    uri: "maka://inline-video".into(),
+                    mime_type: Some("video/mp4".into()),
+                    text: None,
+                    blob: Some(VALID_PNG_B64.into()),
+                },
+                detail: None,
+            })
+            .expect_err("png bytes declared as video/mp4 must be rejected");
+        assert_eq!(png_as_video.kind, CellDiagnosticKind::ExecutionError);
+
+        let empty_video = context
+            .emit(CellOutput::Media {
+                content: ContentBlock::Resource {
+                    uri: "maka://inline-video".into(),
+                    mime_type: Some("video/mp4".into()),
+                    text: None,
+                    blob: Some(String::new()),
+                },
+                detail: None,
+            })
+            .expect_err("empty video must be rejected");
+        assert_eq!(empty_video.kind, CellDiagnosticKind::ExecutionError);
+
+        assert!(context.take_output().is_empty());
+
+        context
+            .emit(CellOutput::Media {
+                content: ContentBlock::Image {
+                    data: VALID_PNG_B64.into(),
+                    mime_type: "IMAGE/PNG".into(),
+                },
+                detail: None,
+            })
+            .expect("valid png should succeed");
+        let outputs = context.take_output();
+        assert_eq!(outputs.len(), 1);
+        assert!(matches!(
+            &outputs[0],
+            CellOutput::Media {
+                content: ContentBlock::Image { mime_type, .. },
+                ..
+            } if mime_type == "image/png"
+        ));
+    }
 }

@@ -155,6 +155,20 @@ test('createLegacyQuickNotesMigrator deduplicates concurrent callers and skips w
   assert.equal(calls, 1);
 });
 
+test('Quick Notes preserves body rules after a closed header and leaves headerless text intact', () => {
+  const body = '    first\n---\nlast\n';
+  for (const header of ['---\n---\n', '---\ntitle: Plan\n...\n', '\uFEFF---\n---\n']) {
+    for (const eol of ['\n', '\r\n']) {
+      const note = (header + '\n' + body).replaceAll('\n', eol);
+      assert.equal(stripFrontmatterForCopy(note), body);
+      assert.equal(stripFrontmatter(note), body.trim());
+    }
+  }
+  for (const text of ['\n' + body, '---\ntitle: unfinished\n', '\uFEFFplain text']) {
+    assert.equal(stripFrontmatterForCopy(text), text);
+  }
+});
+
 test('quick-notes helpers strip frontmatter, format details, and enforce bounded LRU preview cache', () => {
   assert.equal(
     stripFrontmatter('---\ntitle: Plan\ntags: [work]\n---\n\n# Plan\n\nBody text'),

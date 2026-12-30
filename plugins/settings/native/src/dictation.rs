@@ -21,6 +21,7 @@ pub mod assets;
 pub mod batch_adapter;
 pub mod local_asr;
 pub mod pipeline;
+pub mod qwen3_asr;
 pub mod silero_vad;
 pub mod streaming;
 mod transcribers;

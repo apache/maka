@@ -375,6 +375,7 @@ export function RoomTranscriptItem(
 ) {
   const sender = () => {
     if (isOwnRoomMessage(props.message, props.membershipId)) return null;
+    if (props.message.author.kind === 'scheduled') return 'scheduled';
     return roomAuthorMember(props.message, !!props.membershipId) ?? 'human';
   };
   const recipient = (id: string) => {
@@ -385,6 +386,7 @@ export function RoomTranscriptItem(
     const id = sender();
     if (!id) return tr('You');
     const author = props.message.author;
+    if (author.kind === 'scheduled') return tr('Scheduled');
     if (author.kind === 'guest_human') return author.displayName;
     if (author.kind === 'guest_agent') {
       const owner = resolveGuestAgentOwner(

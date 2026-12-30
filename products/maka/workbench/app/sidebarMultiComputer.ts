@@ -987,29 +987,33 @@ type ComputerTarget = {
 
 export type NewConversationRoute =
   | { readonly kind: 'on-root'; readonly rootId: string }
-  | { readonly kind: 'multi' }
   | { readonly kind: 'surface' };
 
-/**
- * Single source of truth for routing top-level "New conversation" triggers
- * (sidebar button, Cmd+N, and native menu) across local, remote/WSL, and web.
- */
 export function resolveNewConversationRoute(input: {
   computerFilter: string | null;
   activeRootId: string | null;
   localRootId: string | null;
   roots: readonly Pick<RootInfo, 'rootId' | 'connected' | 'endpoints'>[];
   isWeb?: boolean;
-}): NewConversationRoute {
+}): NewConversationRoute | null {
   const { computerFilter: filter, activeRootId, localRootId, roots, isWeb } = input;
-  if (filter && (filter !== localRootId || activeRootId !== localRootId)) {
+  if (filter) {
+    if (!isWeb && filter === localRootId && activeRootId === localRootId) {
+      return { kind: 'surface' };
+    }
     return { kind: 'on-root', rootId: filter };
   }
-  const connected = roots.filter((r) => r.connected && r.endpoints.includes('agent'));
-  if (isWeb || (filter === null && (connected.length > 1 || localRootId === null))) {
-    return { kind: 'multi' };
+  const target = resolveMultiComputerTargetRoot({
+    computerFilter: null,
+    activeRootId,
+    localRootId,
+    roots,
+  });
+  if (!target) return null;
+  if (!isWeb && target === localRootId && activeRootId === localRootId) {
+    return { kind: 'surface' };
   }
-  return { kind: 'surface' };
+  return { kind: 'on-root', rootId: target };
 }
 
 export function resolveSidebarSearch(input: ComputerTarget, mounted: boolean) {
@@ -1044,7 +1048,12 @@ export function recallDestination(
   return { ...target, anchor: { messageId: anchorMessageId, position: anchorPosition, through } };
 }
 
-export function resolveMultiComputerTargetRoot(input: ComputerTarget): string | null {
+export function resolveMultiComputerTargetRoot(input: {
+  computerFilter: string | null;
+  activeRootId: string | null;
+  localRootId: string | null;
+  roots: readonly Pick<RootInfo, 'rootId' | 'connected' | 'endpoints'>[];
+}): string | null {
   const { computerFilter, activeRootId, localRootId, roots } = input;
   const usable = (id: string | null): string | null => {
     if (!id) return null;

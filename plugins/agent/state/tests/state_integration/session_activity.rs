@@ -1013,3 +1013,615 @@ async fn latest_runs_and_pending_all_return_exact_batch_results_and_respect_owne
 
     root.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn queued_followup_admission_allows_rebound_tool_selection_but_rejects_authority_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, store) = open_store(&temp.path().join("state")).await;
+    root.create_session("s_rebind", "s_rebind", &json!({"title": "s_rebind"}), 100)
+        .await
+        .unwrap();
+    let owner = serde_json::from_value(
+        json!({"deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]}),
+    )
+    .unwrap();
+    let (mut spec, input) = material(
+        &owner,
+        "s_rebind",
+        Trigger::Message {
+            message_id: "m_rebind".into(),
+        },
+    );
+    spec.allowed_tools = Some(vec!["UpgradeTool".into()]);
+    enqueue(
+        &store,
+        spec.clone(),
+        input,
+        "m_rebind",
+        (None, Placement::Followup),
+    )
+    .await;
+    let queued = store.queue().read("s_rebind".into()).await.unwrap();
+    let rebound_tools = ContentBlob::json(&json!({"version": 2})).unwrap();
+
+    let mut escalated = spec.clone();
+    escalated.allowed_tools = Some(vec!["UpgradeTool".into(), "BrandNewTool".into()]);
+    escalated.tool_selection = rebound_tools.reference().clone();
+    let error = store
+        .admit(
+            Admission::new(escalated, UnixMillis(101), vec![rebound_tools.clone()]).with_queue(
+                Consume {
+                    session: "s_rebind".into(),
+                    requests: vec![RequestId("m_rebind".into())],
+                    expected_revision: queued.revision,
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error.underlying(), maka_event_log::StoreError::InvalidTransition(reason)
+        if reason == "Run admission does not match frozen followup request"),
+        "{error}"
+    );
+
+    let mut rebound = spec;
+    rebound.tool_selection = rebound_tools.reference().clone();
+    let commit = store
+        .admit(
+            Admission::new(rebound, UnixMillis(102), vec![rebound_tools.clone()]).with_queue(
+                Consume {
+                    session: "s_rebind".into(),
+                    requests: vec![RequestId("m_rebind".into())],
+                    expected_revision: queued.revision,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let bytes = store
+        .content(commit.facts[0].run, rebound_tools.reference().clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        json!({"version": 2})
+    );
+    root.close().await.unwrap();
+}
+#[tokio::test]
+async fn consumed_worker_reports_follows_steering_interrupt_handoff_and_ignores_manual_stop() {
+    use maka_agent_facts::message::finished_run_identity;
+    use maka_agent_state::queue::{Followup, PreparedEnqueue};
+
+    let temp = tempfile::tempdir().unwrap();
+    let (root, store) = open_store(&temp.path().join("state")).await;
+    for session in ["s_baka", "s_worker_handoff", "s_worker_manual"] {
+        root.create_session(session, session, &json!({"title": session}), 100)
+            .await
+            .unwrap();
+    }
+    let owner = serde_json::from_value(
+        json!({"deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]}),
+    )
+    .unwrap();
+    let terminate = |run, terminal, at| {
+        let store = store.clone();
+        async move {
+            let claim = store.claim(run).await.unwrap();
+            let view = store.frontier(run).await.unwrap();
+            store
+                .append(
+                    &claim,
+                    (&view).into(),
+                    vec![Change::new(
+                        Fact::RunTerminated {
+                            terminal,
+                            diagnostic: None,
+                        },
+                        UnixMillis(at),
+                    )],
+                    vec![],
+                )
+                .await
+                .unwrap();
+        }
+    };
+
+    let (wh_spec, wh_input) = material(
+        &owner,
+        "s_worker_handoff",
+        Trigger::Message {
+            message_id: "w1".into(),
+        },
+    );
+    let worker_handoff_run = store
+        .admit(Admission::new(wh_spec, UnixMillis(101), vec![wh_input]))
+        .await
+        .unwrap()
+        .facts[0]
+        .run;
+    terminate(worker_handoff_run, Terminal::Completed, 102).await;
+
+    let report_id = finished_run_identity("s_worker_handoff", worker_handoff_run);
+    let (spec1, input1) = material(
+        &owner,
+        "s_baka",
+        Trigger::Message {
+            message_id: report_id.clone(),
+        },
+    );
+    enqueue(
+        &store,
+        spec1.clone(),
+        input1.clone(),
+        &report_id,
+        (None, Placement::Followup),
+    )
+    .await;
+    let rev1 = store.queue().revision("s_baka".into()).await.unwrap();
+    let run1 = store
+        .admit(
+            Admission::new(spec1, UnixMillis(110), vec![input1]).with_queue(Consume {
+                session: "s_baka".into(),
+                requests: vec![RequestId(report_id)],
+                expected_revision: rev1,
+            }),
+        )
+        .await
+        .unwrap()
+        .facts[0]
+        .run;
+
+    let writer = root.data_writer().unwrap();
+    let interrupt_and_admit = |interrupted_run, req_id: &str, at: i64| {
+        let writer = writer.clone();
+        let store = store.clone();
+        let owner = owner.clone();
+        let req_id = req_id.to_owned();
+        async move {
+            let (spec, input) = material(
+                &owner,
+                "s_baka",
+                Trigger::Message {
+                    message_id: format!("m_{req_id}"),
+                },
+            );
+            let msg: MessageInput = "steering interrupt".to_owned().into();
+            let source = ContentBlob::json(&RootSourceMessage {
+                message: DeliveredMessage {
+                    message_id: format!("m_{req_id}"),
+                    origin: None,
+                    submitted_content_digest: msg.content_digest().unwrap(),
+                    content: msg.clone(),
+                },
+                unprepared_content: msg,
+                submitted_placement: SubmittedPlacement::NextTurn,
+                disposition: MessageDisposition::Followup,
+                submitted_intent: None,
+                from_channel: false,
+            })
+            .unwrap();
+            let rev = store.queue().revision("s_baka".into()).await.unwrap();
+            writer
+                .write(PreparedEnqueue {
+                    session: "s_baka".into(),
+                    command: QueueCommand {
+                        id: FactId::new(),
+                        at: UnixMillis(at),
+                        expected_revision: rev,
+                        edit: QueueEdit::Enqueue {
+                            request: Box::new(PreparedRequest {
+                                id: RequestId(req_id.clone()),
+                                message_id: format!("m_{req_id}"),
+                                enqueue_memory_epoch: None,
+                                source: source.reference().clone(),
+                                resources: input.reference().clone(),
+                                spec: spec.clone(),
+                                required_tools: Default::default(),
+                            }),
+                            placement: Placement::Followup,
+                        },
+                    },
+                    contents: vec![input.clone(), source],
+                    followup: Some(Followup::Interrupt {
+                        run: interrupted_run,
+                        stop: FactId::new(),
+                    }),
+                })
+                .await
+                .unwrap();
+            terminate(interrupted_run, Terminal::Cancelled, at + 1).await;
+            let rev_after = store.queue().revision("s_baka".into()).await.unwrap();
+            store
+                .admit(
+                    Admission::new(spec, UnixMillis(at + 2), vec![input]).with_queue(Consume {
+                        session: "s_baka".into(),
+                        requests: vec![RequestId(req_id)],
+                        expected_revision: rev_after,
+                    }),
+                )
+                .await
+                .unwrap()
+                .facts[0]
+                .run
+        }
+    };
+
+    let run2 = interrupt_and_admit(run1, "handoff_1", 120).await;
+    let run3 = interrupt_and_admit(run2, "handoff_2", 130).await;
+    assert!(
+        store
+            .queue()
+            .consumed_worker_reports(
+                "s_baka".into(),
+                vec![("s_worker_handoff".into(), worker_handoff_run)],
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+        "report stays unconsumed while the interrupted handoff chain is still running"
+    );
+    terminate(run3, Terminal::Completed, 140).await;
+    assert!(
+        store
+            .queue()
+            .consumed_worker_reports(
+                "s_baka".into(),
+                vec![("s_worker_handoff".into(), worker_handoff_run)],
+            )
+            .await
+            .unwrap()
+            .contains(&worker_handoff_run),
+        "completed successor across steering_interrupt handoff must consume the worker report"
+    );
+
+    // Control: a manual user Stop followed by a fresh message (interrupted_run IS NULL) must not
+    // consume the report handled by the manually cancelled run.
+    let (wm_spec, wm_input) = material(
+        &owner,
+        "s_worker_manual",
+        Trigger::Message {
+            message_id: "w2".into(),
+        },
+    );
+    let worker_manual_run = store
+        .admit(Admission::new(wm_spec, UnixMillis(150), vec![wm_input]))
+        .await
+        .unwrap()
+        .facts[0]
+        .run;
+    terminate(worker_manual_run, Terminal::Completed, 151).await;
+    let manual_report_id = finished_run_identity("s_worker_manual", worker_manual_run);
+    let (spec_m, input_m) = material(
+        &owner,
+        "s_baka",
+        Trigger::Message {
+            message_id: manual_report_id.clone(),
+        },
+    );
+    enqueue(
+        &store,
+        spec_m.clone(),
+        input_m.clone(),
+        &manual_report_id,
+        (None, Placement::Followup),
+    )
+    .await;
+    let rev_m = store.queue().revision("s_baka".into()).await.unwrap();
+    let run_manual = store
+        .admit(
+            Admission::new(spec_m, UnixMillis(160), vec![input_m]).with_queue(Consume {
+                session: "s_baka".into(),
+                requests: vec![RequestId(manual_report_id)],
+                expected_revision: rev_m,
+            }),
+        )
+        .await
+        .unwrap()
+        .facts[0]
+        .run;
+    root.data_writer()
+        .unwrap()
+        .write(store.stop_run_statement(
+            run_manual,
+            FactId::new(),
+            UnixMillis(161),
+            StopRequester::User,
+        ))
+        .await
+        .unwrap();
+    terminate(run_manual, Terminal::Cancelled, 162).await;
+
+    let (spec_new, input_new) = material(
+        &owner,
+        "s_baka",
+        Trigger::Message {
+            message_id: "unrelated_topic".into(),
+        },
+    );
+    enqueue(
+        &store,
+        spec_new.clone(),
+        input_new.clone(),
+        "unrelated_topic",
+        (None, Placement::Followup),
+    )
+    .await;
+    let rev_new = store.queue().revision("s_baka".into()).await.unwrap();
+    let run_new = store
+        .admit(
+            Admission::new(spec_new, UnixMillis(170), vec![input_new]).with_queue(Consume {
+                session: "s_baka".into(),
+                requests: vec![RequestId("unrelated_topic".into())],
+                expected_revision: rev_new,
+            }),
+        )
+        .await
+        .unwrap()
+        .facts[0]
+        .run;
+    terminate(run_new, Terminal::Completed, 171).await;
+    assert!(
+        !store
+            .queue()
+            .consumed_worker_reports(
+                "s_baka".into(),
+                vec![("s_worker_manual".into(), worker_manual_run)],
+            )
+            .await
+            .unwrap()
+            .contains(&worker_manual_run),
+        "a fresh message after manual Stop has no interrupted_run edge and must not settle the report"
+    );
+
+    root.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn steering_interrupt_preserves_pending_completion_for_followup_admission() {
+    use maka_agent_state::queue::{Followup, MessageResolution, PreparedEnqueue};
+
+    let temp = tempfile::tempdir().unwrap();
+    let (root, store) = open_store(&temp.path().join("state")).await;
+    for session in ["s_parent", "s_parent_session_stop", "s_worker"] {
+        root.create_session(session, session, &json!({"title": session}), 100)
+            .await
+            .unwrap();
+    }
+    let owner = serde_json::from_value(
+        json!({"deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]}),
+    )
+    .unwrap();
+
+    let (caller_spec, caller_input) = material(
+        &owner,
+        "s_parent",
+        Trigger::Message {
+            message_id: "m_caller".into(),
+        },
+    );
+    let caller_run = store
+        .admit(Admission::new(
+            caller_spec,
+            UnixMillis(101),
+            vec![caller_input],
+        ))
+        .await
+        .unwrap()
+        .facts[0]
+        .run;
+    let caller_view = store.frontier(caller_run).await.unwrap();
+
+    let (mut comp_spec, comp_input) = material(
+        &owner,
+        "s_parent",
+        Trigger::Message {
+            message_id: "comp_1".into(),
+        },
+    );
+    comp_spec.permission_basis = caller_view.spec.permission_basis;
+    enqueue(
+        &store,
+        comp_spec.clone(),
+        comp_input.clone(),
+        "comp_1",
+        (
+            Some(MessageOrigin::SessionCompletion {
+                session_id: "s_worker".into(),
+                message_id: "m_worker_1".into(),
+            }),
+            Placement::Completion { caller: caller_run },
+        ),
+    )
+    .await;
+
+    let (steer_spec, steer_input) = material(
+        &owner,
+        "s_parent",
+        Trigger::Message {
+            message_id: "m_steer".into(),
+        },
+    );
+    let steer_msg: MessageInput = "interrupt caller".to_owned().into();
+    let steer_source = ContentBlob::json(&RootSourceMessage {
+        message: DeliveredMessage {
+            message_id: "m_steer".into(),
+            origin: None,
+            submitted_content_digest: steer_msg.content_digest().unwrap(),
+            content: steer_msg.clone(),
+        },
+        unprepared_content: steer_msg,
+        submitted_placement: SubmittedPlacement::NextTurn,
+        disposition: MessageDisposition::Followup,
+        submitted_intent: None,
+        from_channel: false,
+    })
+    .unwrap();
+    let rev = store.queue().revision("s_parent".into()).await.unwrap();
+    root.data_writer()
+        .unwrap()
+        .write(PreparedEnqueue {
+            session: "s_parent".into(),
+            command: QueueCommand {
+                id: FactId::new(),
+                at: UnixMillis(110),
+                expected_revision: rev,
+                edit: QueueEdit::Enqueue {
+                    request: Box::new(PreparedRequest {
+                        id: RequestId("steer_1".into()),
+                        message_id: "m_steer".into(),
+                        enqueue_memory_epoch: None,
+                        source: steer_source.reference().clone(),
+                        resources: steer_input.reference().clone(),
+                        spec: steer_spec.clone(),
+                        required_tools: Default::default(),
+                    }),
+                    placement: Placement::Followup,
+                },
+            },
+            contents: vec![steer_input.clone(), steer_source],
+            followup: Some(Followup::Interrupt {
+                run: caller_run,
+                stop: FactId::new(),
+            }),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store
+            .queue()
+            .resolve_message("s_parent".into(), "comp_1".into())
+            .await
+            .unwrap(),
+        MessageResolution::Pending,
+        "steering_interrupt must not cancel queued SessionCompletion entries"
+    );
+    assert!(
+        store
+            .queue()
+            .preserves_completions_after_stop(caller_run)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store.queue().is_holding("s_parent".into()).await.unwrap(),
+        "steering_interrupt must not enter user-Stop hold"
+    );
+
+    let claim = store.claim(caller_run).await.unwrap();
+    let stopped_caller = store.frontier(caller_run).await.unwrap();
+    store
+        .append(
+            &claim,
+            (&stopped_caller).into(),
+            vec![Change::new(
+                Fact::RunTerminated {
+                    terminal: Terminal::Cancelled,
+                    diagnostic: None,
+                },
+                UnixMillis(111),
+            )],
+            vec![],
+        )
+        .await
+        .unwrap();
+    drop(claim);
+
+    let rev_after = store.queue().revision("s_parent".into()).await.unwrap();
+    let comp_run = store
+        .admit(
+            Admission::new(comp_spec, UnixMillis(120), vec![comp_input]).with_queue(Consume {
+                session: "s_parent".into(),
+                requests: vec![RequestId("comp_1".into())],
+                expected_revision: rev_after,
+            }),
+        )
+        .await
+        .unwrap()
+        .facts[0]
+        .run;
+    assert_eq!(
+        store
+            .queue()
+            .resolve_message("s_parent".into(), "comp_1".into())
+            .await
+            .unwrap(),
+        MessageResolution::Delivered {
+            run: comp_run,
+            shared: false,
+        }
+    );
+
+    // Control: a non-user, non-steering Stop still retracts pending completions.
+    let (other_spec, other_input) = material(
+        &owner,
+        "s_parent_session_stop",
+        Trigger::Message {
+            message_id: "m_other_caller".into(),
+        },
+    );
+    let other_run = store
+        .admit(Admission::new(
+            other_spec,
+            UnixMillis(130),
+            vec![other_input],
+        ))
+        .await
+        .unwrap()
+        .facts[0]
+        .run;
+    let other_view = store.frontier(other_run).await.unwrap();
+    let (mut other_comp, other_comp_input) = material(
+        &owner,
+        "s_parent_session_stop",
+        Trigger::Message {
+            message_id: "comp_2".into(),
+        },
+    );
+    other_comp.permission_basis = other_view.spec.permission_basis;
+    enqueue(
+        &store,
+        other_comp,
+        other_comp_input,
+        "comp_2",
+        (
+            Some(MessageOrigin::SessionCompletion {
+                session_id: "s_worker".into(),
+                message_id: "m_worker_2".into(),
+            }),
+            Placement::Completion { caller: other_run },
+        ),
+    )
+    .await;
+    root.data_writer()
+        .unwrap()
+        .write(store.stop_run_statement(
+            other_run,
+            FactId::new(),
+            UnixMillis(131),
+            StopRequester::Session {
+                session_id: "s_peer".into(),
+            },
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .queue()
+            .resolve_message("s_parent_session_stop".into(), "comp_2".into())
+            .await
+            .unwrap(),
+        MessageResolution::Cancelled
+    );
+    assert!(
+        !store
+            .queue()
+            .preserves_completions_after_stop(other_run)
+            .await
+            .unwrap()
+    );
+
+    root.close().await.unwrap();
+}

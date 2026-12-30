@@ -996,7 +996,7 @@ export function Workbench(props: {
             ? motion.overlayExit
             : dockDuration / 2;
     void opacity.timing(opening ? 1 : 0, { duration, easing: curve }).then(({ finished }) => {
-      if (finished && !opening) presentation.set('closed');
+      if (finished && !opening && mode() === 'closed') presentation.set('closed');
     });
   });
   const sidebarPanel = () => (

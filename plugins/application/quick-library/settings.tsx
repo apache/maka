@@ -56,7 +56,7 @@ export type Library = {
   failure: Signal<unknown>;
   requestEdit(id: string, kind: LibraryKind): () => void;
   takePendingEdit(kind: LibraryKind): string | null;
-  save(next: readonly LibraryItem[]): void;
+  save(next: readonly LibraryItem[], report?: (reason: unknown) => void): void;
 };
 
 const sections: readonly { kind: LibraryKind; title(): string; value(): string }[] = [

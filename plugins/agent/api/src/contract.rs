@@ -2118,6 +2118,8 @@ pub struct RoomStateView {
     pub owner_avatar_id: Option<String>,
     pub members: Vec<maka_agent_facts::room::RoomMember>,
     pub pinned: Vec<RoomMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<maka_room_runtime::RoomLayout>,
 }
 
 impl From<maka_agent_facts::room::RoomState> for RoomStateView {
@@ -2129,6 +2131,7 @@ impl From<maka_agent_facts::room::RoomState> for RoomStateView {
             owner_avatar_id: state.owner_avatar_id,
             members: state.members,
             pinned: state.pinned.into_iter().map(RoomMessage::from).collect(),
+            layout: state.layout,
         }
     }
 }
@@ -2693,6 +2696,7 @@ pub fn contract() -> Contract {
                 ("memories".into(), method::<MemoriesRead, MemoryPage>(MethodMode::Query)),
                 ("memory".into(), method::<MemoryRead, Option<MemoryRecord>>(MethodMode::Query)),
                 ("changeMemory".into(), method::<MemoryChange, MemoryResult>(MethodMode::Mutation)),
+                ("manageMemoryList".into(), method::<ManageMemoryList, ManageMemoryResult>(MethodMode::Query)),
                 ("manageMemory".into(), method::<ManageMemory, ManageMemoryResult>(MethodMode::Mutation)),
                 ("saveRole".into(), method::<RoleSave, RoleResult>(MethodMode::Mutation)),
                 ("deleteRole".into(), method::<RoleDelete, RoleResult>(MethodMode::Mutation)),
@@ -2897,7 +2901,7 @@ pub fn contract() -> Contract {
                 ),
                 (
                     "selectWorkspace".into(),
-                    method::<DirectoryPath, Option<Workspace>>(MethodMode::Mutation),
+                    method::<DirectoryPath, Option<Workspace>>(MethodMode::Query),
                 ),
                 (
                     "observe".into(),
@@ -2927,6 +2931,10 @@ pub fn contract() -> Contract {
                 (
                     "roomState".into(),
                     method::<RoomStateRead, RoomStateView>(MethodMode::Query),
+                ),
+                (
+                    "roomCore".into(),
+                    method::<RoomStateRead, maka_agent_facts::room::RoomCore>(MethodMode::Query),
                 ),
                 (
                     "roomSearch".into(),

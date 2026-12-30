@@ -79,28 +79,6 @@ impl RootStore {
         T: DeserializeOwned + Send + 'static,
         S: Statement,
     {
-        let (record, change) = self
-            .sessions_archive_statement(request, writer, statement)
-            .await?;
-        Ok((record, writer.prepare(change)))
-    }
-
-    pub async fn sessions_archive_statement<T, S>(
-        &self,
-        request: SessionArchive<'_>,
-        writer: &DataWriter,
-        statement: S,
-    ) -> Result<
-        (
-            SessionRecord<T>,
-            impl Statement<Output = S::Output> + use<T, S>,
-        ),
-        StoreError,
-    >
-    where
-        T: DeserializeOwned + Send + 'static,
-        S: Statement,
-    {
         let SessionArchive {
             id,
             expected,
@@ -152,7 +130,7 @@ impl RootStore {
             .await?;
         let configuration: T = serde_json::from_value(preview.configuration.clone())?;
         let record = (*preview).clone().map_configuration(|_| configuration);
-        let change = RetirementChange {
+        let change = writer.prepare(RetirementChange {
             choice: Choice::Archive {
                 preview,
                 expected,
@@ -162,7 +140,7 @@ impl RootStore {
             },
             statement,
             custody,
-        };
+        });
         Ok((record, change))
     }
 
