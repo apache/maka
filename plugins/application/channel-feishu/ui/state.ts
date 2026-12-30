@@ -73,14 +73,14 @@ export interface FeishuChannelAccount {
   readonly pairings: readonly FeishuPairingRecord[];
 }
 
-export interface BotInstallationOption {
+export interface BakaInstallationOption {
   readonly id: string[];
   readonly name: string;
 }
 
 interface ChannelQuerySnapshot {
   readonly channels: readonly FeishuChannelAccount[];
-  readonly installations: readonly BotInstallationOption[];
+  readonly installations: readonly BakaInstallationOption[];
 }
 
 type ChannelUpdated =
@@ -141,7 +141,7 @@ export function createFeishuSettingsStore(
   host?: Pick<UiHost, 'settingsMutation'> | undefined,
 ) {
   const accounts = signal<readonly FeishuChannelAccount[]>([]);
-  const installations = signal<readonly BotInstallationOption[]>([]);
+  const installations = signal<readonly BakaInstallationOption[]>([]);
   const profiles = signal<Record<string, FeishuAccountProfile>>({});
   const loading = signal(true);
   const busy = signal(false);
@@ -236,6 +236,7 @@ export function createFeishuSettingsStore(
     );
   };
 
+  let loadedOnce = false;
   const load = async (silent = false): Promise<void> => {
     if (disposed) return;
     if (!settings) {
@@ -261,6 +262,7 @@ export function createFeishuSettingsStore(
       );
       accounts.set(own);
       installations.set(snapshot.installations ?? []);
+      loadedOnce = true;
 
       const validIds = new Set(own.map((ch) => ch.id));
       const nextProfiles: Record<string, FeishuAccountProfile> = {};
@@ -274,7 +276,7 @@ export function createFeishuSettingsStore(
 
       const editId = editingAccountId();
       if (editId && !validIds.has(editId)) resetForm();
-      if (!silent) errorKey.set(null);
+      if (!silent || errorKey() === 'error.loadFailed') errorKey.set(null);
     } catch {
       if (!disposed && !silent) errorKey.set('error.loadFailed');
     } finally {
@@ -614,7 +616,8 @@ export function createFeishuSettingsStore(
     mount() {
       mountedCount += 1;
       if (mountedCount === 1) {
-        void load(false);
+        if (loadedOnce) errorKey.set(null);
+        void load(loadedOnce);
         refreshTimer = setInterval(() => {
           if (!busy() && !disposed) void load(true);
         }, REFRESH_INTERVAL_MS);

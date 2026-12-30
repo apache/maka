@@ -224,4 +224,17 @@ impl NativeCallAccess for Call {
                 .map_err(ToolError::Failed)
         })
     }
+    fn read_external_history<'a>(
+        &'a self,
+        _task_id: &'a str,
+        _request: &'a maka_agent_facts::read::ReadRequest,
+        _budget: usize,
+        _context: &'a Context,
+    ) -> BoxFuture<'a, Result<maka_agent_facts::read::ReadPage, ToolError>> {
+        Box::pin(async {
+            Err(ToolError::Failed(
+                "External canonical history is unavailable in this session".into(),
+            ))
+        })
+    }
 }

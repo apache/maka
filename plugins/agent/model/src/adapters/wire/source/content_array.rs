@@ -29,6 +29,7 @@ use maka_agent_facts::{
         RecipeSource, SourceBudget, SourceBytes, SourceRead,
     },
 };
+use maka_provider_protocol::responses::request::PromptCacheBreakpoint;
 use std::{collections::BTreeMap, io, sync::Arc};
 #[derive(Clone)]
 pub(super) enum Codec {
@@ -37,6 +38,8 @@ pub(super) enum Codec {
     Responses {
         media_transport: MediaTransportCapabilities,
         staged: Option<Arc<BTreeMap<usize, String>>>,
+        namespace: &'static str,
+        trailing_cache_breakpoint: Option<PromptCacheBreakpoint>,
     },
 }
 struct ContentArray {
@@ -89,6 +92,8 @@ impl ByteSource for ContentArray {
     fn open(&self, budget: Arc<dyn SourceBudget>) -> Box<dyn ByteCursor> {
         Box::new(Cursor {
             parts: self.parts.open(0),
+            parts_len: self.parts.len(),
+            part_index: 0,
             codec: self.codec.clone(),
             language: self.language,
             budget,
@@ -102,6 +107,8 @@ impl ByteSource for ContentArray {
 }
 struct Cursor {
     parts: Box<dyn RecipeCursor<ContentRecipe>>,
+    parts_len: usize,
+    part_index: usize,
     codec: Codec,
     language: Language,
     budget: Arc<dyn SourceBudget>,
@@ -152,6 +159,8 @@ impl ByteCursor for Cursor {
                         Codec::Responses {
                             media_transport,
                             ref staged,
+                            namespace,
+                            trailing_cache_breakpoint,
                         } => {
                             let staged_id = if matches!(part, ContentRecipe::Media { .. }) {
                                 let ord = self.media_ordinal;
@@ -162,8 +171,13 @@ impl ByteCursor for Cursor {
                             } else {
                                 None
                             };
+                            let fallback_breakpoint = (self.part_index + 1 == self.parts_len)
+                                .then_some(trailing_cache_breakpoint)
+                                .flatten();
                             responses::render_content_part(
                                 part,
+                                namespace,
+                                fallback_breakpoint,
                                 media_transport,
                                 staged_id,
                                 self.budget.clone(),
@@ -172,6 +186,7 @@ impl ByteCursor for Cursor {
                         }
                     }
                     .map_err(|error: ModelError| io::Error::other(error))?;
+                    self.part_index += 1;
                     if !self.first {
                         fragments.insert(0, F::literal(b","));
                     }

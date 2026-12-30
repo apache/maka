@@ -49,11 +49,14 @@ use windows::{
         UI::{
             Controls::RichEdit::{
                 CHARFORMAT2W, CHARFORMATW, CHARRANGE, EM_EXGETSEL, EM_EXSETSEL, EM_GETSCROLLPOS,
-                EM_SETSCROLLPOS, ITextServices2, PARAFORMAT, PARAFORMAT2, TXTBACK_TRANSPARENT,
-                TXTBACKSTYLE, TXTBIT_CLIENTRECTCHANGE, TXTBIT_RICHTEXT, TXTNS_FITTOCONTENT,
-                TXTVIEW_ACTIVE,
+                EM_REDO, EM_SETSCROLLPOS, EM_STOPGROUPTYPING, ITextServices2, PARAFORMAT,
+                PARAFORMAT2, TXTBACK_TRANSPARENT, TXTBACKSTYLE, TXTBIT_CLIENTRECTCHANGE,
+                TXTBIT_RICHTEXT, TXTNS_FITTOCONTENT, TXTVIEW_ACTIVE,
             },
-            Input::Ime::{HIMC, ImmGetContext, ImmReleaseContext},
+            Input::Ime::{
+                CFS_POINT, COMPOSITIONFORM, HIMC, ImmGetContext, ImmReleaseContext,
+                ImmSetCompositionWindow,
+            },
             WindowsAndMessaging::{
                 HCURSOR, KillTimer, SetTimer, WM_CHAR, WM_IME_CHAR, WM_IME_ENDCOMPOSITION,
                 WM_IME_STARTCOMPOSITION, WM_PASTE, WM_TIMER, WM_UNICHAR,
@@ -63,7 +66,126 @@ use windows::{
     core::{BOOL, GUID, HRESULT, IUnknown, Interface, PCWSTR, w},
 };
 
-use crate::geom::Mat4;
+use crate::{cxx_guard::guarded, geom::Mat4};
+
+// --- The calls into the services ------------------------------------------------------------
+//
+// Each goes through [`guarded`]: the services and their TOM interfaces throw C++ exceptions
+// (`cxx_guard.rs`), which must end at a C++ `catch`, never in a Rust `catch_unwind` (that aborts
+// the process) nor through a frame of a non-unwinding ABI. The binding's methods are
+// `extern "system"`, which may not unwind, so each vtable entry is called as the same function of
+// the `"system-unwind"` ABI.
+
+/// Calls a COM vtable entry of `msftedit.dll` behind [`guarded`] using the
+/// `"system-unwind"` ABI, type-checking the entry against its `extern "system"`
+/// signature before transmuting.
+macro_rules! guarded_vtable {
+    ($what:expr, $entry:expr, ($($arg:ident: $ty:ty = $val:expr),* $(,)?) -> $ret:ty $(,)?) => {{
+        let entry: unsafe extern "system" fn($($ty),*) -> $ret = $entry;
+        $(let $arg: $ty = $val;)*
+        let call = std::mem::transmute::<
+            unsafe extern "system" fn($($ty),*) -> $ret,
+            unsafe extern "system-unwind" fn($($ty),*) -> $ret,
+        >(entry);
+        guarded($what, || call($($arg),*))
+    }};
+}
+
+/// `ITextServices::TxSendMessage` on `services`: its result, or `None` when the services threw.
+fn send_raw(
+    services: *mut c_void,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<(HRESULT, LRESULT)> {
+    // SAFETY: `services` is a live `ITextServices2` (callers hold it).
+    let entry = unsafe {
+        Interface::vtable(ITextServices2::from_raw_borrowed(&services)?)
+            .base__
+            .TxSendMessage
+    };
+    let mut result = LRESULT(0);
+    // SAFETY: live services with a local out value.
+    let hr = unsafe {
+        guarded_vtable!(
+            "TxSendMessage",
+            entry,
+            (
+                this: *mut c_void = services,
+                msg: u32 = msg,
+                wparam: WPARAM = wparam,
+                lparam: LPARAM = lparam,
+                out: *mut LRESULT = &mut result,
+            ) -> HRESULT,
+        )
+    };
+    match hr {
+        Some(hr) => Some((hr, result)),
+        None => {
+            log::error!("RichEdit message 0x{msg:x} failed");
+            None
+        }
+    }
+}
+
+/// A vtable entry of `services` that takes nothing but the object (`OnTxUIActivate`, ...).
+fn call0(
+    services: *mut c_void,
+    what: &str,
+    entry: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+) -> Option<HRESULT> {
+    // SAFETY: live services object.
+    unsafe { guarded_vtable!(what, entry, (this: *mut c_void = services) -> HRESULT) }
+}
+
+/// The text of `services` (`TxGetText`); `None` when the call failed or the services threw.
+fn try_get_text_raw(services: *mut c_void) -> Option<Vec<u16>> {
+    // SAFETY: `services` is a live `ITextServices2`.
+    let entry = unsafe {
+        Interface::vtable(ITextServices2::from_raw_borrowed(&services)?)
+            .base__
+            .TxGetText
+    };
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    // SAFETY: live services with an out BSTR, ours once the call returns.
+    let hr = unsafe {
+        guarded_vtable!(
+            "TxGetText",
+            entry,
+            (this: *mut c_void = services, out: *mut *mut c_void = &mut raw) -> HRESULT,
+        )
+    };
+    // SAFETY: the BSTR the services allocated (or null), freed when dropped.
+    let bstr = unsafe { windows::core::BSTR::from_raw(raw as *const u16) };
+    hr?.ok().ok()?;
+    Some(bstr.to_vec())
+}
+
+/// `ITextDocument::Range` behind [`guarded`].
+fn tom_range(
+    doc: &windows::Win32::UI::Controls::RichEdit::ITextDocument,
+    start: i32,
+    end: i32,
+) -> Option<windows::Win32::UI::Controls::RichEdit::ITextRange> {
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    // SAFETY: live `ITextDocument` with a writable out-pointer.
+    let hr = unsafe {
+        guarded_vtable!(
+            "ITextDocument::Range",
+            Interface::vtable(doc).Range,
+            (
+                this: *mut c_void = doc.as_raw(),
+                cp_active: i32 = start,
+                cp_anchor: i32 = end,
+                out: *mut *mut c_void = &mut raw,
+            ) -> HRESULT,
+        )
+    }?;
+    hr.ok().ok()?;
+    // SAFETY: non-null owned `ITextRange` returned by `ITextDocument::Range`.
+    (!raw.is_null())
+        .then(|| unsafe { windows::Win32::UI::Controls::RichEdit::ITextRange::from_raw(raw) })
+}
 
 /// `EN_CHANGE`: the text changed.
 const EN_CHANGE: u32 = 0x0300;
@@ -73,10 +195,12 @@ const EN_SELCHANGE: u32 = 0x0702;
 const EN_STARTCOMPOSITION: u32 = 0x0713;
 /// `EN_ENDCOMPOSITION` (RichEdit 8).
 const EN_ENDCOMPOSITION: u32 = 0x0714;
+/// `EM_EMPTYUNDOBUFFER`.
+const EM_EMPTYUNDOBUFFER: u32 = 0x00CD;
 
 /// What `msftedit.dll` gives: the factory and the interfaces' IIDs.
 struct Lib {
-    create: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT,
+    create: unsafe extern "system-unwind" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT,
     services2: GUID,
     host: GUID,
     host2: GUID,
@@ -105,7 +229,7 @@ fn lib() -> Option<&'static Lib> {
             Some(Lib {
                 create: std::mem::transmute::<
                     unsafe extern "system" fn() -> isize,
-                    unsafe extern "system" fn(
+                    unsafe extern "system-unwind" fn(
                         *mut c_void,
                         *mut c_void,
                         *mut *mut c_void,
@@ -355,11 +479,18 @@ pub(crate) struct Notes {
     /// `NOTES_LATER` still wakes `process()` to flush any deferred updates
     /// (`pending` values or `pending_gdi` font switches) without emitting
     /// spurious composition events.
-    composition_ended_unseen: bool,
+    pub(crate) composition_ended_unseen: bool,
+    /// UTF-16 `(start, end)` of committed composition text recorded
+    /// synchronously on `EN_ENDCOMPOSITION`, before any coalesced next
+    /// `EN_STARTCOMPOSITION`.
+    pub(crate) composition_ended_span: Option<(u32, u32)>,
     /// Native UTF-16 range inserted or replaced by non-composing edit messages
     /// (`WM_CHAR`, `WM_UNICHAR`, `WM_IME_CHAR`, `WM_PASTE`, `EM_REPLACESEL`)
     /// since the last `take_notes()`, computed in O(1) from pre/post `EM_EXGETSEL`.
     pub(crate) inserted: Option<(u32, u32)>,
+    /// The text change came from `EM_UNDO` or `EM_REDO`, which must restore
+    /// earlier text (including an over-length programmatic value) verbatim.
+    pub(crate) from_undo_redo: bool,
 }
 
 impl Notes {
@@ -370,6 +501,8 @@ impl Notes {
             && self.composition_start.is_none()
             && !self.composition_end
             && !self.composition_ended_unseen
+            && self.composition_ended_span.is_none()
+            && !self.from_undo_redo
     }
 }
 
@@ -377,6 +510,10 @@ impl Notes {
 /// they sent outside its messages ([`notes_later`]); their own ids are
 /// small.
 const NOTES_LATER: u32 = u32::MAX;
+
+/// The timer id [`place_ime`] is called back with, after the field moved
+/// or got the focus.
+const MOVED_LATER: u32 = u32::MAX - 1;
 
 /// Our `ITextHost2`.
 #[repr(C)]
@@ -401,13 +538,17 @@ struct Host {
     /// `EN_ENDCOMPOSITION`, before the deferred `NOTES_LATER` timer reaches
     /// `InputState::process`.
     en_composing: Cell<bool>,
-    /// UTF-16 start offset recorded synchronously on `EN_STARTCOMPOSITION`
-    /// and consumed on `EN_ENDCOMPOSITION` to capture the exact committed span
-    /// even when compositions coalesce or end before `take_notes()`.
-    active_comp_start: Cell<Option<u32>>,
+    /// UTF-16 `(start, after)` recorded synchronously on `EN_STARTCOMPOSITION`
+    /// (`after` counted from the end of the text) and consumed on
+    /// `EN_ENDCOMPOSITION` to capture the exact committed span even when
+    /// compositions coalesce or end before `take_notes()`.
+    active_comp: Cell<Option<(u32, u32)>>,
     /// Set synchronously while an IMM32 composition message sequence
     /// (`WM_IME_STARTCOMPOSITION` .. `WM_IME_ENDCOMPOSITION`) is active.
     ime_composing: Cell<bool>,
+    /// Between `set_focus(true)` and `set_focus(false)`: the services are UI
+    /// active and hold the focus, so a drop has to take it back first.
+    ui_active: Cell<bool>,
     /// The services (not counted: they hold the host), for timers and the
     /// queries notifications make. Null once they are released.
     services: Cell<*mut c_void>,
@@ -516,8 +657,9 @@ impl Editor {
             caret: Cell::new(Caret::default()),
             notes: Cell::new(Notes::default()),
             en_composing: Cell::new(false),
-            active_comp_start: Cell::new(None),
+            active_comp: Cell::new(None),
             ime_composing: Cell::new(false),
+            ui_active: Cell::new(false),
             services: Cell::new(std::ptr::null_mut()),
             drawing: Cell::new(false),
             visual_dirty: Cell::new(true),
@@ -535,7 +677,10 @@ impl Editor {
         let mut unknown: *mut c_void = std::ptr::null_mut();
         // SAFETY: the factory takes no outer object, our host (a valid
         // ITextHost2 with a count of its own) and an out pointer.
-        let hr = unsafe { (lib.create)(std::ptr::null_mut(), host.cast(), &mut unknown) };
+        let hr = guarded("CreateTextServices", || unsafe {
+            (lib.create)(std::ptr::null_mut(), host.cast(), &mut unknown)
+        })
+        .unwrap_or(windows::Win32::Foundation::E_FAIL);
         if hr.is_err() || unknown.is_null() {
             log::error!("CreateTextServices failed: {hr:?}");
             // SAFETY: our own reference.
@@ -565,8 +710,17 @@ impl Editor {
             host,
         };
         let mut client = editor.props().client;
-        // SAFETY: in-place activation with the client rectangle.
-        let _ = unsafe { editor.services.OnTxInPlaceActivate(&mut client) };
+        let raw = editor.services.as_raw();
+        // SAFETY: in-place activation with the client rectangle on live services.
+        unsafe {
+            guarded_vtable!(
+                "OnTxInPlaceActivate",
+                Interface::vtable(&*editor.services)
+                    .base__
+                    .OnTxInPlaceActivate,
+                (this: *mut c_void = raw, rect: *mut RECT = &mut client) -> HRESULT,
+            );
+        }
         Some(editor)
     }
 
@@ -672,9 +826,27 @@ impl Editor {
             // do not let a synchronous `EN_CHANGE` from RichEdit look like an
             // undelivered user edit blocking pending backend migration.
             self.not_an_edit(|| {
-                // SAFETY: a plain call; the services read the props again.
-                let _ = unsafe { self.services.OnTxPropertyBitsChange(mask, new | changes) };
+                // The services re-read the host's properties, lay out text, and
+                // reposition the caret; guard against internal `SafeIntException`
+                // on extreme rectangles.
+                let raw = self.services.as_raw();
+                // SAFETY: live services.
+                unsafe {
+                    guarded_vtable!(
+                        "OnTxPropertyBitsChange",
+                        Interface::vtable(&*self.services)
+                            .base__
+                            .OnTxPropertyBitsChange,
+                        (this: *mut c_void = raw, mask: u32 = mask, bits: u32 = new | changes)
+                            -> HRESULT,
+                    );
+                }
             });
+            // Later: this may run inside the window's paint, and the input
+            // method answers with messages to the window.
+            if (mask & TXTBIT_CLIENTRECTCHANGE) != 0 && self.host().ui_active.get() {
+                call_later(self.host, MOVED_LATER);
+            }
         }
     }
 
@@ -748,7 +920,8 @@ impl Editor {
         if let Some(empty) = self.host().text_empty.get() {
             return empty;
         }
-        let Some(units) = try_text_of(&self.services, self.host().props.borrow().bits) else {
+        let Some(units) = try_text_of(self.services.as_raw(), self.host().props.borrow().bits)
+        else {
             return false;
         };
         let empty = units.is_empty();
@@ -765,21 +938,34 @@ impl Editor {
             core::Interface,
         };
         let doc = self.services.cast::<ITextDocument>().ok();
+        let undo = |doc: &ITextDocument, count: i32| {
+            let mut out = 0;
+            // SAFETY: valid live `ITextDocument` queried from `self.services`.
+            unsafe {
+                guarded_vtable!(
+                    "ITextDocument::Undo",
+                    Interface::vtable(doc).Undo,
+                    (this: *mut c_void = doc.as_raw(), count: i32 = count, out: *mut i32 = &mut out)
+                        -> HRESULT,
+                );
+            }
+        };
         if let Some(doc) = &doc {
-            // SAFETY: valid COM interface queried from live `self.services`.
-            let _ = unsafe { doc.Undo(tomSuspend.0) };
+            undo(doc, tomSuspend.0);
         }
         f();
         if let Some(doc) = &doc {
-            // SAFETY: pairs with `tomSuspend` above.
-            let _ = unsafe { doc.Undo(tomResume.0) };
+            undo(doc, tomResume.0);
         }
     }
 
     /// Sets `CFM_LCID` on only the UTF-16 range `start..end` via TOM without
     /// touching selection, keyboard layout, or the user's undo stack.
     pub(crate) fn set_range_lcid(&self, start: u32, end: u32, lcid: u32) {
-        use windows::{Win32::UI::Controls::RichEdit::ITextDocument, core::Interface};
+        use windows::{
+            Win32::UI::Controls::RichEdit::{ITextDocument, ITextFont},
+            core::Interface,
+        };
         if start >= end {
             return;
         }
@@ -788,11 +974,30 @@ impl Editor {
         };
         self.not_an_edit(|| {
             self.without_undo(|| {
-                // SAFETY: valid live COM interface queried from `self.services`.
-                if let Ok(range) = unsafe { doc.Range(start as i32, end as i32) }
-                    && let Ok(font) = unsafe { range.GetFont() }
-                {
-                    let _ = unsafe { font.SetLanguageID(lcid as i32) };
+                let Some(range) = tom_range(&doc, start as i32, end as i32) else {
+                    return;
+                };
+                let mut font_raw: *mut c_void = std::ptr::null_mut();
+                // SAFETY: live `ITextRange` with a writable out-pointer.
+                let hr = unsafe {
+                    guarded_vtable!(
+                        "ITextRange::GetFont",
+                        Interface::vtable(&range).GetFont,
+                        (this: *mut c_void = range.as_raw(), out: *mut *mut c_void = &mut font_raw)
+                            -> HRESULT,
+                    )
+                };
+                if hr.is_some_and(|h| h.is_ok()) && !font_raw.is_null() {
+                    // SAFETY: owned `ITextFont` returned by `ITextRange::GetFont`.
+                    let font = unsafe { ITextFont::from_raw(font_raw) };
+                    // SAFETY: live `ITextFont`.
+                    unsafe {
+                        guarded_vtable!(
+                            "ITextFont::SetLanguageID",
+                            Interface::vtable(&font).SetLanguageID,
+                            (this: *mut c_void = font.as_raw(), lcid: i32 = lcid as i32) -> HRESULT,
+                        );
+                    }
                 }
             });
         });
@@ -803,8 +1008,8 @@ impl Editor {
     pub(crate) fn set_range_face(&self, start: u32, end: u32, face: &str, reset: bool) {
         use windows::{
             Win32::UI::Controls::RichEdit::{
-                ITextDocument, ITextRange2, tomBIG5, tomDefaultCharRep, tomGB2312, tomHangul,
-                tomShiftJIS,
+                ITextDocument, ITextFont2, ITextRange2, tomBIG5, tomDefaultCharRep, tomGB2312,
+                tomHangul, tomShiftJIS,
             },
             core::{BSTR, Interface},
         };
@@ -817,21 +1022,74 @@ impl Editor {
         let name = BSTR::from(face);
         self.not_an_edit(|| {
             self.without_undo(|| {
-                // SAFETY: valid live COM interface queried from `self.services`.
-                let Ok(range) = (unsafe { doc.Range(start as i32, end as i32) }) else {
+                let Some(range) = tom_range(&doc, start as i32, end as i32) else {
                     return;
                 };
-                let Ok(font) = (unsafe { range.cast::<ITextRange2>().and_then(|r| r.GetFont2()) })
-                else {
+                let Ok(range2) = range.cast::<ITextRange2>() else {
                     return;
                 };
-                let took = || unsafe { font.GetName() }.is_ok_and(|n| n == face);
-                if reset {
-                    // SAFETY: as above. Undo an earlier repertoire move: let
-                    // RichEdit bind the run from its text again.
-                    let _ = unsafe { font.SetCharRep(tomDefaultCharRep.0) };
+                let mut font_raw: *mut c_void = std::ptr::null_mut();
+                // SAFETY: live `ITextRange2` with a writable out-pointer.
+                let hr = unsafe {
+                    guarded_vtable!(
+                        "ITextRange2::GetFont2",
+                        Interface::vtable(&range2).GetFont2,
+                        (
+                            this: *mut c_void = range2.as_raw(),
+                            out: *mut *mut c_void = &mut font_raw,
+                        ) -> HRESULT,
+                    )
+                };
+                if !hr.is_some_and(|h| h.is_ok()) || font_raw.is_null() {
+                    return;
                 }
-                let _ = unsafe { font.SetName(&name) };
+                // SAFETY: owned `ITextFont2` returned by `ITextRange2::GetFont2`.
+                let font = unsafe { ITextFont2::from_raw(font_raw) };
+                let set_char_rep = |rep: i32| {
+                    // SAFETY: live `ITextFont2`.
+                    unsafe {
+                        guarded_vtable!(
+                            "ITextFont2::SetCharRep",
+                            Interface::vtable(&font).SetCharRep,
+                            (this: *mut c_void = font.as_raw(), value: i32 = rep) -> HRESULT,
+                        );
+                    }
+                };
+                let set_name = || {
+                    // SAFETY: `BSTR` is `#[repr(transparent)]` over its raw ABI pointer and
+                    // `name` stays alive across the call.
+                    let raw_bstr: *mut c_void = unsafe { std::mem::transmute_copy(&name) };
+                    // SAFETY: live `ITextFont2` and live BSTR pointer.
+                    unsafe {
+                        guarded_vtable!(
+                            "ITextFont::SetName",
+                            Interface::vtable(&font).base__.SetName,
+                            (this: *mut c_void = font.as_raw(), bstr: *mut c_void = raw_bstr)
+                                -> HRESULT,
+                        );
+                    }
+                };
+                let took = || {
+                    let mut raw: *mut c_void = std::ptr::null_mut();
+                    // SAFETY: live `ITextFont2` with a writable out BSTR pointer.
+                    let hr = unsafe {
+                        guarded_vtable!(
+                            "ITextFont::GetName",
+                            Interface::vtable(&font).base__.GetName,
+                            (this: *mut c_void = font.as_raw(), out: *mut *mut c_void = &mut raw)
+                                -> HRESULT,
+                        )
+                    };
+                    // SAFETY: owned BSTR allocated by TOM (or null), freed on drop.
+                    let current = unsafe { BSTR::from_raw(raw as *const u16) };
+                    hr.is_some_and(|h| h.is_ok()) && current == face
+                };
+                if reset {
+                    // Undo an earlier repertoire move: let RichEdit bind the
+                    // run from its text again.
+                    set_char_rep(tomDefaultCharRep.0);
+                }
+                set_name();
                 if took() || reset {
                     return;
                 }
@@ -839,21 +1097,30 @@ impl Editor {
                 // the run's character repertoire (e.g. Shift JIS for a Japanese
                 // face) and ignores the new name. Move the run to a repertoire
                 // the fallback face covers, then set the name again.
-                // SAFETY: as above.
-                let original = unsafe { font.GetCharRep() }.unwrap_or(tomDefaultCharRep.0);
+                let mut original = tomDefaultCharRep.0;
+                // SAFETY: live `ITextFont2` with a writable out-pointer.
+                let hr = unsafe {
+                    guarded_vtable!(
+                        "ITextFont2::GetCharRep",
+                        Interface::vtable(&font).GetCharRep,
+                        (this: *mut c_void = font.as_raw(), out: *mut i32 = &mut original)
+                            -> HRESULT,
+                    )
+                };
+                let original = if hr.is_some_and(|h| h.is_ok()) {
+                    original
+                } else {
+                    tomDefaultCharRep.0
+                };
                 for rep in [tomGB2312, tomBIG5, tomShiftJIS, tomHangul] {
-                    // SAFETY: as above.
-                    unsafe {
-                        let _ = font.SetCharRep(rep.0);
-                        let _ = font.SetName(&name);
-                    }
+                    set_char_rep(rep.0);
+                    set_name();
                     if took() {
                         return;
                     }
                 }
                 // No repertoire took the face: leave the run as it was.
-                // SAFETY: as above.
-                let _ = unsafe { font.SetCharRep(original) };
+                set_char_rep(original);
             });
         });
     }
@@ -862,18 +1129,14 @@ impl Editor {
     /// without reading the document text.
     pub(crate) fn raw_selection(&self) -> (u32, u32) {
         let mut range = CHARRANGE::default();
-        let mut result = LRESULT(0);
-        // SAFETY: valid `CHARRANGE` out-pointer for `EM_EXGETSEL`.
-        let hr = unsafe {
-            (Interface::vtable(&*self.services).base__.TxSendMessage)(
-                self.services.as_raw(),
-                EM_EXGETSEL,
-                WPARAM(0),
-                LPARAM(&mut range as *mut CHARRANGE as isize),
-                &mut result,
-            )
-        };
-        if hr == S_OK {
+        let handled = send_raw(
+            self.services.as_raw(),
+            EM_EXGETSEL,
+            WPARAM(0),
+            LPARAM(&mut range as *mut CHARRANGE as isize),
+        )
+        .is_some_and(|(hr, _)| hr == S_OK);
+        if handled {
             (range.cpMin.max(0) as u32, range.cpMax.max(0) as u32)
         } else {
             (0, 0)
@@ -884,43 +1147,56 @@ impl Editor {
     /// it (else the window's default handling applies).
     pub(crate) fn send(&self, msg: u32, wparam: usize, lparam: isize) -> (LRESULT, bool) {
         const EM_REPLACESEL: u32 = 0x00C2;
+        const EM_UNDO: u32 = 0x00C7;
+        #[cfg(test)]
+        tests::note_key_down(msg, wparam, lparam);
+        let host = self.host();
         if msg == WM_IME_STARTCOMPOSITION {
-            self.host().ime_composing.set(true);
+            let _ = send_raw(
+                self.services.as_raw(),
+                EM_STOPGROUPTYPING,
+                WPARAM(0),
+                LPARAM(0),
+            );
+            host.ime_composing.set(true);
         }
         let track_insert = matches!(
             msg,
             WM_CHAR | WM_UNICHAR | WM_IME_CHAR | WM_PASTE | EM_REPLACESEL
         ) && !self.is_composing();
         let before = track_insert.then(|| self.raw_selection());
-        let mut result = LRESULT(0);
-        // SAFETY: the vtable's call with an out value; S_FALSE (not
-        // handled) is a success the binding would hide.
-        let hr = unsafe {
-            (Interface::vtable(&*self.services).base__.TxSendMessage)(
-                self.services.as_raw(),
-                msg,
-                WPARAM(wparam),
-                LPARAM(lparam),
-                &mut result,
-            )
-        };
+        // S_FALSE (not handled) is a success the binding would hide; a message
+        // the services threw out of was not handled.
+        let (result, handled) =
+            match send_raw(self.services.as_raw(), msg, WPARAM(wparam), LPARAM(lparam)) {
+                Some((hr, result)) => (result, hr == S_OK),
+                None => (LRESULT(0), false),
+            };
         if msg == WM_IME_ENDCOMPOSITION {
-            self.host().ime_composing.set(false);
+            host.ime_composing.set(false);
         }
         if let Some((start, _)) = before
             && !self.is_composing()
         {
             let (_, end) = self.raw_selection();
             if end > start {
-                let mut notes = self.host().notes.get();
+                let mut notes = host.notes.get();
+                notes.from_undo_redo = false;
                 notes.inserted = Some(match notes.inserted {
                     Some((s, e)) => (s.min(start), e.max(end)),
                     None => (start, end),
                 });
-                self.host().notes.set(notes);
+                host.notes.set(notes);
             }
         }
-        (result, hr == S_OK)
+        if matches!(msg, EM_UNDO | EM_REDO) && result.0 != 0 {
+            let mut notes = host.notes.get();
+            if notes.changed {
+                notes.from_undo_redo = true;
+                host.notes.set(notes);
+            }
+        }
+        (result, handled)
     }
 
     /// Whether RichEdit has notifications waiting to be delivered (`NOTES_LATER`).
@@ -938,6 +1214,12 @@ impl Editor {
     /// agent's `compose`).
     #[cfg(any(test, feature = "dev"))]
     pub(crate) fn start_composition(&self) {
+        let _ = send_raw(
+            self.services.as_raw(),
+            EM_STOPGROUPTYPING,
+            WPARAM(0),
+            LPARAM(0),
+        );
         // SAFETY: `self.host` is a live `Host` for the lifetime of `self`.
         unsafe {
             let _ = tx_notify(
@@ -989,19 +1271,26 @@ impl Editor {
                 cx: himetric(width),
                 cy: himetric(height),
             };
-            let result = self.services.TxGetNaturalSize2(
-                1,
-                dc,
-                HDC::default(),
-                std::ptr::null_mut(),
-                TXTNS_FITTOCONTENT.0 as u32,
-                &extent,
-                &mut width,
-                &mut height,
-                &mut ascent,
-            );
+            let hr = guarded_vtable!(
+                "TxGetNaturalSize2",
+                Interface::vtable(&*self.services).TxGetNaturalSize2,
+                (
+                    this: *mut c_void = self.services.as_raw(),
+                    aspect: u32 = 1,
+                    draw_dc: HDC = dc,
+                    target_dc: HDC = HDC::default(),
+                    target_dev: *mut windows::Win32::System::Com::DVTARGETDEVICE =
+                        std::ptr::null_mut(),
+                    mode: u32 = TXTNS_FITTOCONTENT.0 as u32,
+                    extent: *const SIZE = &extent,
+                    width: *mut i32 = &mut width,
+                    height: *mut i32 = &mut height,
+                    ascent: *mut i32 = &mut ascent,
+                ) -> HRESULT,
+            )
+            .unwrap_or(windows::Win32::Foundation::E_FAIL);
             ReleaseDC(Some(hwnd), dc);
-            result?;
+            hr.ok()?;
         }
         Ok(LineMetrics { height, ascent })
     }
@@ -1031,7 +1320,7 @@ impl Editor {
         if self.host().fail_next_get_text.replace(false) {
             return None;
         }
-        try_text_of(&self.services, self.host().props.borrow().bits)
+        try_text_of(self.services.as_raw(), self.host().props.borrow().bits)
     }
 
     /// The text (plain, lines broken by `\r`, as the services keep it).
@@ -1049,8 +1338,17 @@ impl Editor {
         self.host().visual_dirty.set(true);
         self.host().bump_text();
         let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-        // SAFETY: a NUL-terminated string that outlives the call.
-        let ok = unsafe { self.services.TxSetText(PCWSTR(wide.as_ptr())) }.is_ok();
+        let raw = self.services.as_raw();
+        // SAFETY: a NUL-terminated string that outlives the call. A text the
+        // services threw out of was not set.
+        let ok = unsafe {
+            guarded_vtable!(
+                "TxSetText",
+                Interface::vtable(&*self.services).base__.TxSetText,
+                (this: *mut c_void = raw, text: PCWSTR = PCWSTR(wide.as_ptr())) -> HRESULT,
+            )
+        }
+        .is_some_and(|hr| hr.is_ok());
         if ok {
             self.host().text_empty.set(Some(text.is_empty()));
         }
@@ -1111,6 +1409,176 @@ impl Editor {
         self.try_selection(len).unwrap_or((0, 0))
     }
 
+    /// Undoes back to `expected_before` (UTF-16 with `\n` line breaks) and
+    /// replays only the fitted replacement `fit` across `orig_start..orig_end`,
+    /// preserving earlier undo entries while preventing Undo from resurrecting
+    /// the clipped edit. Zero-room no-op clips return `false` immediately so
+    /// `delete_range` clears the undo buffer rather than leaving discarded
+    /// preedit/commit entries on RichEdit's redo stack (which destabilizes
+    /// subsequent `EM_REPLACESEL` undo recording in `msftedit.dll`).
+    ///
+    /// Returns `false` after replaying `EM_REDO` when `expected_before` cannot
+    /// be reached within the undo bound. If `EM_REDO` fails to restore the
+    /// exact pre-undo text, rewrites the clipped text directly, clears the undo
+    /// buffer, and returns `true` so `delete_range` never runs on shifted text.
+    pub(crate) fn replace_via_undo(
+        &self,
+        expected_before: &[u16],
+        orig_start: u32,
+        orig_end: u32,
+        fit: &str,
+    ) -> bool {
+        const EM_CANUNDO: u32 = 0x00C6;
+        const EM_UNDO: u32 = 0x00C7;
+        const EM_REPLACESEL: u32 = 0x00C2;
+        const MAX_UNDO_STEPS: usize = 64;
+        if orig_start == orig_end && fit.is_empty() {
+            return false;
+        }
+        let saved_notes = self.host().notes.get();
+        let _drawing = self.drawing();
+        let matches = |units: &[u16]| {
+            units.len() == expected_before.len()
+                && units.iter().zip(expected_before).all(|(&a, &b)| {
+                    (if a == u16::from(b'\r') {
+                        u16::from(b'\n')
+                    } else {
+                        a
+                    }) == b
+                })
+        };
+        let orig_units = self.text_units();
+        let mut undone = 0usize;
+        let mut matched = false;
+        while undone < MAX_UNDO_STEPS && self.send(EM_CANUNDO, 0, 0).0.0 != 0 {
+            let (res, _) = self.send(EM_UNDO, 0, 0);
+            if res.0 == 0 {
+                break;
+            }
+            undone += 1;
+            if matches(&self.text_units()) {
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            for _ in 0..undone {
+                let _ = self.send(EM_REDO, 0, 0);
+            }
+            if self.text_units() != orig_units {
+                let s = (orig_start as usize).min(expected_before.len());
+                let e = (orig_end as usize).clamp(s, expected_before.len());
+                let mut clipped = Vec::with_capacity(expected_before.len() - (e - s) + fit.len());
+                clipped.extend_from_slice(&expected_before[..s]);
+                clipped.extend(fit.encode_utf16());
+                clipped.extend_from_slice(&expected_before[e..]);
+                let clipped_text = String::from_utf16_lossy(&clipped).replace('\n', "\r");
+                let _ = self.try_set_text(&clipped_text);
+                let _ = self.send(EM_EMPTYUNDOBUFFER, 0, 0);
+                let caret = orig_start.saturating_add(fit.encode_utf16().count() as u32);
+                let _ = self.try_set_selection(caret, caret);
+                self.invalidate_empty();
+                self.host().notes.set(saved_notes);
+                return true;
+            }
+            self.host().notes.set(saved_notes);
+            return false;
+        }
+        let _ = self.send(EM_STOPGROUPTYPING, 0, 0);
+        let _ = self.try_set_selection(orig_start, orig_end);
+        let wide: Vec<u16> = fit
+            .replace('\n', "\r")
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let _ = self.send(EM_REPLACESEL, 1, wide.as_ptr() as isize);
+        self.invalidate_empty();
+        self.host().notes.set(saved_notes);
+        true
+    }
+
+    /// Deletes the UTF-16 range `start..end` without pushing an undo entry
+    /// (clearing the undo buffer so undo cannot resurrect clipped text or
+    /// apply stale offsets), preserving formatting on surrounding runs and
+    /// suppressing self-inflicted `Notes` updates.
+    ///
+    /// When `move_caret` is `true`, replaces via `EM_EXSETSEL` +
+    /// `EM_REPLACESEL(0, "")`, leaving the caret at `start`. When `false`
+    /// (a newer composition is already active after `end`), deletes through
+    /// `ITextRange::Delete` so the active selection stays untouched, falling
+    /// back to saving and restoring the shifted selection if TOM is absent.
+    pub(crate) fn delete_range(&self, start: u32, end: u32, move_caret: bool) {
+        use windows::{
+            Win32::UI::Controls::RichEdit::{ITextDocument, tomCharacter},
+            core::Interface,
+        };
+        const EM_REPLACESEL: u32 = 0x00C2;
+        if start >= end {
+            return;
+        }
+        let saved_notes = self.host().notes.get();
+        let _drawing = self.drawing();
+        let empty = [0u16];
+        let deleted_via_tom = if !move_caret {
+            if let Ok(doc) = self.services.cast::<ITextDocument>()
+                && let Some(range) = tom_range(&doc, start as i32, end as i32)
+            {
+                let mut delta = 0i32;
+                // SAFETY: live `ITextRange` with a writable out-pointer; with
+                // count 0, `Delete` removes the range's text regardless of unit.
+                let hr = unsafe {
+                    guarded_vtable!(
+                        "ITextRange::Delete",
+                        Interface::vtable(&range).Delete,
+                        (
+                            this: *mut c_void = range.as_raw(),
+                            unit: i32 = tomCharacter.0,
+                            count: i32 = 0,
+                            delta: *mut i32 = &mut delta,
+                        ) -> HRESULT,
+                    )
+                };
+                hr.is_some_and(|h| h.is_ok())
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !deleted_via_tom {
+            let saved_sel = (!move_caret).then(|| self.raw_selection());
+            let mut range = CHARRANGE {
+                cpMin: start.min(i32::MAX as u32) as i32,
+                cpMax: end.min(i32::MAX as u32) as i32,
+            };
+            let _ = self.send(EM_EXSETSEL, 0, &mut range as *mut _ as isize);
+            let _ = self.send(EM_REPLACESEL, 0, empty.as_ptr() as isize);
+            if let Some((sel_start, sel_end)) = saved_sel {
+                let removed = end - start;
+                let shift = |offset: u32| {
+                    if offset <= start {
+                        offset
+                    } else if offset >= end {
+                        offset - removed
+                    } else {
+                        start
+                    }
+                };
+                let _ = self.try_set_selection(shift(sel_start), shift(sel_end));
+            }
+        }
+        let _ = self.send(EM_EMPTYUNDOBUFFER, 0, 0);
+        let removed = end - start;
+        if let Some((cs, ca)) = self.host().active_comp.get()
+            && cs >= start
+        {
+            let new_cs = if cs >= end { cs - removed } else { start };
+            self.host().active_comp.set(Some((new_cs, ca)));
+        }
+        self.invalidate_empty();
+        self.host().notes.set(saved_notes);
+    }
+
     /// Selects the whole document text without rich text's implicit trailing
     /// paragraph mark.
     pub(crate) fn select_all(&self) {
@@ -1166,40 +1634,231 @@ impl Editor {
     /// Sets the selection to `start..end` via TOM while keeping a backward
     /// selection's active start (`tomSelStartActive`) intact.
     fn set_selection_preserving_active_end(&self, start: u32, end: u32) -> bool {
-        use windows::Win32::UI::Controls::RichEdit::{ITextDocument, tomSelStartActive};
+        use windows::Win32::UI::Controls::RichEdit::{
+            ITextDocument, ITextSelection, tomSelStartActive,
+        };
         if start == end {
             return self.try_set_selection(start, end);
         }
         let Ok(doc) = self.services.cast::<ITextDocument>() else {
             return false;
         };
-        // SAFETY: valid live COM interface queried from `self.services`.
-        let Ok(sel) = (unsafe { doc.GetSelection() }) else {
-            return false;
+        let mut sel_raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: live `ITextDocument` with a writable out-pointer.
+        let hr = unsafe {
+            guarded_vtable!(
+                "ITextDocument::GetSelection",
+                Interface::vtable(&doc).GetSelection,
+                (this: *mut c_void = doc.as_raw(), out: *mut *mut c_void = &mut sel_raw) -> HRESULT,
+            )
         };
-        // SAFETY: valid live `ITextSelection` returned by `GetSelection`.
-        let start_active =
-            unsafe { sel.GetFlags() }.is_ok_and(|flags| (flags & tomSelStartActive.0) != 0);
+        if !hr.is_some_and(|h| h.is_ok()) || sel_raw.is_null() {
+            return false;
+        }
+        // SAFETY: owned `ITextSelection` returned by `GetSelection`.
+        let sel = unsafe { ITextSelection::from_raw(sel_raw) };
+        let mut flags = 0;
+        // SAFETY: live `ITextSelection` with a writable out-pointer.
+        let start_active = unsafe {
+            guarded_vtable!(
+                "ITextSelection::GetFlags",
+                Interface::vtable(&sel).GetFlags,
+                (this: *mut c_void = sel.as_raw(), out: *mut i32 = &mut flags) -> HRESULT,
+            )
+        }
+        .is_some_and(|h| h.is_ok() && (flags & tomSelStartActive.0) != 0);
         let (anchor, active) = if start_active {
             (end as i32, start as i32)
         } else {
             (start as i32, end as i32)
         };
-        // SAFETY: valid live `ITextSelection`; `SetRange(cpanchor, cpactive)`
-        // keeps the active end on the same side as before.
-        unsafe { sel.SetRange(anchor, active) }.is_ok()
+        // SAFETY: live `ITextSelection`; `SetRange(cpanchor, cpactive)` keeps
+        // the active end on the same side as before.
+        unsafe {
+            guarded_vtable!(
+                "ITextRange::SetRange",
+                Interface::vtable(&sel).base__.SetRange,
+                (this: *mut c_void = sel.as_raw(), cp_active: i32 = anchor, cp_anchor: i32 = active)
+                    -> HRESULT,
+            )
+        }
+        .is_some_and(|h| h.is_ok())
     }
 
     /// The vertical scroll: minimum, maximum, position and page (pixels).
     pub(crate) fn vscroll(&self) -> (i32, i32, i32, i32) {
         let (mut min, mut max, mut pos, mut page) = (0, 0, 0, 0);
         let mut enabled = BOOL(0);
-        // SAFETY: local out values.
-        let _ = unsafe {
-            self.services
-                .TxGetVScroll(&mut min, &mut max, &mut pos, &mut page, &mut enabled)
-        };
+        let raw = self.services.as_raw();
+        // SAFETY: live services with local out values.
+        unsafe {
+            guarded_vtable!(
+                "TxGetVScroll",
+                Interface::vtable(&*self.services).base__.TxGetVScroll,
+                (
+                    this: *mut c_void = raw,
+                    min: *mut i32 = &mut min,
+                    max: *mut i32 = &mut max,
+                    pos: *mut i32 = &mut pos,
+                    page: *mut i32 = &mut page,
+                    enabled: *mut BOOL = &mut enabled,
+                ) -> HRESULT,
+            );
+        }
         (min, max, pos, page)
+    }
+
+    /// Nearest insertion position in the displayed text. The RichEdit
+    /// form of EM_CHARFROMPOS takes a POINTL, not packed 16-bit coordinates.
+    pub(crate) fn character_at(&self, x: i32, y: i32) -> Option<u32> {
+        let point = POINTL { x, y };
+        let (at, handled) = self.send(
+            windows::Win32::UI::Controls::EM_CHARFROMPOS,
+            0,
+            (&raw const point) as isize,
+        );
+        handled.then_some(())?;
+        u32::try_from(at.0).ok()
+    }
+
+    /// Display line containing a character, counting soft wraps. The EX
+    /// message accepts offsets beyond the first 64K of the document.
+    pub(crate) fn line_at(&self, at: u32) -> Option<u32> {
+        let (line, handled) = self.send(
+            windows::Win32::UI::Controls::RichEdit::EM_EXLINEFROMCHAR,
+            0,
+            at as isize,
+        );
+        handled.then_some(())?;
+        u32::try_from(line.0).ok()
+    }
+
+    pub(crate) fn line_start(&self, line: u32) -> Option<u32> {
+        let (at, handled) = self.send(windows::Win32::UI::Controls::EM_LINEINDEX, line as usize, 0);
+        handled.then_some(())?;
+        u32::try_from(at.0).ok()
+    }
+
+    /// A range within one display line, in RichEdit client pixels. Measuring
+    /// the range itself keeps the trailing edge on this line even when the
+    /// insertion point at `end` belongs to the next line.
+    pub(crate) fn range_rect(&self, start: u32, end: u32, whole_row: bool) -> Option<RECT> {
+        use windows::Win32::UI::Controls::RichEdit::{
+            ITextDocument, ITextRange2, tomAllowOffClient, tomClientCoord, tomConstants, tomStart,
+        };
+        let doc = self.services.cast::<ITextDocument>().ok()?;
+        let span = tom_range(&doc, start.try_into().ok()?, end.try_into().ok()?)?;
+        let span2 = span.cast::<ITextRange2>().ok()?;
+        let mut rect = RECT::default();
+        let mut hit = 0;
+        // SAFETY: temporary range on this thread's live document, with distinct
+        // out parameters. This never changes the selection.
+        let hr = unsafe {
+            guarded_vtable!(
+                "ITextRange2::GetRect",
+                Interface::vtable(&span2).GetRect,
+                (
+                    this: *mut c_void = span2.as_raw(),
+                    rtype: i32 = tomClientCoord.0 | tomAllowOffClient.0,
+                    left: *mut i32 = &mut rect.left,
+                    top: *mut i32 = &mut rect.top,
+                    right: *mut i32 = &mut rect.right,
+                    bottom: *mut i32 = &mut rect.bottom,
+                    hit: *mut i32 = &mut hit,
+                ) -> HRESULT,
+            )
+        }?;
+        hr.ok().ok()?;
+        if rect.left > rect.right {
+            std::mem::swap(&mut rect.left, &mut rect.right);
+        }
+        // In a bidi paragraph the logical ends of a line can be on the same
+        // side. GetRect then misses the opposite edge. Include the first
+        // glyph's right edge and the final insertion point when it is on this
+        // row (never the next wrapped row).
+        if whole_row {
+            use windows::Win32::Graphics::Gdi::TA_RIGHT;
+            for edge in [tomStart.0 | TA_RIGHT.0 as i32, 0] {
+                let flags = tomConstants(tomClientCoord.0 | tomAllowOffClient.0 | edge);
+                let (mut x, mut y) = (0, 0);
+                // SAFETY: live `ITextRange` with distinct out parameters.
+                let ok = unsafe {
+                    guarded_vtable!(
+                        "ITextRange::GetPoint",
+                        Interface::vtable(&span).GetPoint,
+                        (
+                            this: *mut c_void = span.as_raw(),
+                            flags: tomConstants = flags,
+                            x: *mut i32 = &mut x,
+                            y: *mut i32 = &mut y,
+                        ) -> HRESULT,
+                    )
+                }
+                .is_some_and(|h| h.is_ok());
+                if ok && y >= rect.top && y < rect.bottom {
+                    rect.left = rect.left.min(x);
+                    rect.right = rect.right.max(x);
+                }
+            }
+        }
+        Some(rect)
+    }
+
+    /// Forces RichEdit to finish line breaking before reading scroll limits
+    /// or off-screen line positions.
+    pub(crate) fn ensure_layout(&self) {
+        self.send(windows::Win32::UI::Controls::EM_GETLINECOUNT, 0, 0);
+    }
+
+    /// The current scroll offset in RichEdit client pixels.
+    pub(crate) fn scroll_pos(&self) -> POINT {
+        let mut scroll = POINT::default();
+        self.send(EM_GETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
+        scroll
+    }
+
+    /// Sets the scroll offset in RichEdit client pixels and returns the
+    /// clamped position RichEdit settled on.
+    pub(crate) fn set_scroll_pos(&self, mut pos: POINT) -> POINT {
+        self.send(EM_SETSCROLLPOS, 0, &mut pos as *mut _ as isize);
+        self.scroll_pos()
+    }
+
+    /// Vertical bounds `(top, bottom)` of the display line containing `at`,
+    /// in RichEdit client pixels, without clipping off-screen lines.
+    pub(crate) fn point_vertical_bounds(&self, at: u32) -> Option<(i32, i32)> {
+        use windows::Win32::{
+            Graphics::Gdi::{TA_BOTTOM, TA_TOP},
+            UI::Controls::RichEdit::{
+                ITextDocument, tomAllowOffClient, tomClientCoord, tomConstants, tomStart,
+            },
+        };
+        let doc = self.services.cast::<ITextDocument>().ok()?;
+        let pos = at.try_into().ok()?;
+        let span = tom_range(&doc, pos, pos)?;
+        let get_y = |edge: i32| -> Option<i32> {
+            let flags = tomConstants(tomClientCoord.0 | tomAllowOffClient.0 | tomStart.0 | edge);
+            let (mut x, mut y) = (0, 0);
+            // SAFETY: temporary range on this thread's live document, with
+            // distinct out parameters. This never changes the selection.
+            let hr = unsafe {
+                guarded_vtable!(
+                    "ITextRange::GetPoint",
+                    Interface::vtable(&span).GetPoint,
+                    (
+                        this: *mut c_void = span.as_raw(),
+                        flags: tomConstants = flags,
+                        x: *mut i32 = &mut x,
+                        y: *mut i32 = &mut y,
+                    ) -> HRESULT,
+                )
+            }?;
+            hr.ok().ok()?;
+            Some(y)
+        };
+        let top = get_y(TA_TOP.0 as i32)?;
+        let bottom = get_y(TA_BOTTOM.0 as i32)?;
+        (bottom > top).then_some((top, bottom))
     }
 
     /// The top left of the character at `at` (UTF-16; the text's length:
@@ -1217,13 +1876,15 @@ impl Editor {
     /// Scrolls the text sideways so the character at `at` is at the client
     /// rectangle's left edge, as near as the text lets it.
     pub(crate) fn scroll_to_left_edge(&self, at: u32) {
-        let dx = self.position(at).x - self.props().client.left;
+        // Saturating: a client rectangle far off the window (a field laid out
+        // at an extreme position) must not overflow.
+        let dx = self.position(at).x.saturating_sub(self.props().client.left);
         if dx == 0 {
             return;
         }
         let mut scroll = POINT::default();
         self.send(EM_GETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
-        scroll.x = (scroll.x + dx).max(0);
+        scroll.x = scroll.x.saturating_add(dx).max(0);
         self.send(EM_SETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
     }
 
@@ -1237,9 +1898,9 @@ impl Editor {
             page
         } else {
             let c = self.props().client;
-            c.bottom - c.top
+            c.bottom.saturating_sub(c.top)
         };
-        (max - page).max(min).max(0)
+        max.saturating_sub(page).max(min).max(0)
     }
 
     /// Draws the text into `target` (an `ID2D1RenderTarget` whose
@@ -1254,17 +1915,23 @@ impl Editor {
             bottom: bounds.bottom,
         };
         let _drawing = self.drawing();
-        // SAFETY: the vtable's call with a live render target and
-        // rectangle; a null update rectangle draws everything.
+        let raw = self.services.as_raw();
+        // SAFETY: a live render target and rectangle; a null update rectangle
+        // draws everything. A draw the services threw out of drew nothing.
         let hr = unsafe {
-            (Interface::vtable(&*self.services).TxDrawD2D)(
-                self.services.as_raw(),
-                target,
-                &mut rc,
-                std::ptr::null_mut(),
-                TXTVIEW_ACTIVE.0,
+            guarded_vtable!(
+                "TxDrawD2D",
+                Interface::vtable(&*self.services).TxDrawD2D,
+                (
+                    this: *mut c_void = raw,
+                    target: *mut c_void = target,
+                    bounds: *mut RECTL = &mut rc,
+                    update: *mut RECT = std::ptr::null_mut(),
+                    view: i32 = TXTVIEW_ACTIVE.0,
+                ) -> HRESULT,
             )
-        };
+        }
+        .unwrap_or(windows::Win32::Foundation::E_FAIL);
         if hr.is_err() {
             log::debug!("TxDrawD2D failed: {hr:?}");
         }
@@ -1336,22 +2003,30 @@ impl Editor {
                     right: bounds.right,
                     bottom: bounds.bottom,
                 };
-                self.services
-                    .TxDraw(
-                        windows::Win32::System::Com::DVASPECT_CONTENT,
-                        0,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        dc,
-                        HDC::default(),
-                        &mut rc,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        0,
-                        0,
-                        TXTVIEW_ACTIVE.0,
-                    )
-                    .is_ok()
+                // Behind the C++ barrier (`cxx_guard.rs`), as every call into
+                // the services: a pass the services threw out of drew nothing.
+                guarded_vtable!(
+                    "TxDraw",
+                    Interface::vtable(&*self.services).base__.TxDraw,
+                    (
+                        this: *mut c_void = self.services.as_raw(),
+                        aspect: windows::Win32::System::Com::DVASPECT =
+                            windows::Win32::System::Com::DVASPECT_CONTENT,
+                        index: i32 = 0,
+                        aspect_ptr: *mut c_void = std::ptr::null_mut(),
+                        target_dev: *mut windows::Win32::System::Com::DVTARGETDEVICE =
+                            std::ptr::null_mut(),
+                        draw_dc: HDC = dc,
+                        target_dc: HDC = HDC::default(),
+                        bounds: *mut RECTL = &mut rc,
+                        wbounds: *mut RECTL = std::ptr::null_mut(),
+                        update: *mut RECT = std::ptr::null_mut(),
+                        continue_fn: isize = 0,
+                        continue_param: u32 = 0,
+                        view: i32 = TXTVIEW_ACTIVE.0,
+                    ) -> HRESULT,
+                )
+                .is_some_and(|hr| hr.is_ok())
             };
 
             let result = if draw_pass(0x00, pixels) {
@@ -1408,16 +2083,18 @@ impl Editor {
     /// focus message, as a window would get them).
     pub(crate) fn set_focus(&self, focused: bool) {
         self.host().visual_dirty.set(true);
-        // SAFETY: plain calls.
-        unsafe {
-            if focused {
-                let _ = self.services.OnTxUIActivate();
-                self.send(windows::Win32::UI::WindowsAndMessaging::WM_SETFOCUS, 0, 0);
-            } else {
-                self.send(windows::Win32::UI::WindowsAndMessaging::WM_KILLFOCUS, 0, 0);
-                let _ = self.services.OnTxUIDeactivate();
-                self.host().ime_composing.set(false);
-            }
+        let raw = self.services.as_raw();
+        let vtbl = Interface::vtable(&*self.services);
+        self.host().ui_active.set(focused);
+        if focused {
+            call0(raw, "OnTxUIActivate", vtbl.base__.OnTxUIActivate);
+            self.send(windows::Win32::UI::WindowsAndMessaging::WM_SETFOCUS, 0, 0);
+            // The window's input method was last told of another field's place.
+            call_later(self.host, MOVED_LATER);
+        } else {
+            self.send(windows::Win32::UI::WindowsAndMessaging::WM_KILLFOCUS, 0, 0);
+            call0(raw, "OnTxUIDeactivate", vtbl.base__.OnTxUIDeactivate);
+            self.host().ime_composing.set(false);
         }
     }
 }
@@ -1425,6 +2102,15 @@ impl Editor {
 impl Drop for Editor {
     fn drop(&mut self) {
         let host = self.host;
+        // A field dropped while it holds the focus (its window closing, the
+        // field replaced mid-edit) loses it first, as a window would: the
+        // text services and the input frameworks behind them (TSF, the IME)
+        // otherwise keep a focused, UI-active context whose services are
+        // about to go. Before the timers are killed, so a timer the focus
+        // change sets is killed with the rest.
+        if self.host().ui_active.get() {
+            self.set_focus(false);
+        }
         // `try_with`: an editor dropped during thread teardown, after the
         // timers' list, must not abort the process (#1767); the thread's
         // timers go with it.
@@ -1440,8 +2126,14 @@ impl Drop for Editor {
             })
         });
         self.host().services.set(std::ptr::null_mut());
-        // SAFETY: plain call before the services go.
-        let _ = unsafe { self.services.OnTxInPlaceDeactivate() };
+        // Before the services go.
+        call0(
+            self.services.as_raw(),
+            "OnTxInPlaceDeactivate",
+            Interface::vtable(&*self.services)
+                .base__
+                .OnTxInPlaceDeactivate,
+        );
         // SAFETY: dropped once, here; nothing uses the services after.
         unsafe { std::mem::ManuallyDrop::drop(&mut self.services) };
         // SAFETY: the reference `new` gave the editor.
@@ -1654,32 +2346,38 @@ unsafe extern "system" fn tx_set_scroll_range(_: This, _: i32, _: i32, _: i32, _
 }
 
 unsafe extern "system" fn tx_set_scroll_pos(this: This, _: i32, _: i32, _: BOOL) -> BOOL {
-    // The text scrolled: drawn again (and the field reports it).
-    // SAFETY: a live host.
-    let host = unsafe { host(this) };
-    host.visual_dirty.set(true);
-    if !host.drawing.get() {
-        (host.invalidate)();
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // The text scrolled: drawn again (and the field reports it).
+        // SAFETY: a live host.
+        let host = unsafe { host(this) };
+        host.visual_dirty.set(true);
+        if !host.drawing.get() {
+            (host.invalidate)();
+        }
+    }));
     BOOL(1)
 }
 
 unsafe extern "system" fn tx_invalidate_rect(this: This, _: *const RECT, _: BOOL) {
-    // SAFETY: a live host.
-    let host = unsafe { host(this) };
-    if !host.drawing.get() {
-        host.visual_dirty.set(true);
-        (host.invalidate)();
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: a live host.
+        let host = unsafe { host(this) };
+        if !host.drawing.get() {
+            host.visual_dirty.set(true);
+            (host.invalidate)();
+        }
+    }));
 }
 
 unsafe extern "system" fn tx_view_change(this: This, _: BOOL) {
-    // SAFETY: a live host.
-    let host = unsafe { host(this) };
-    if !host.drawing.get() {
-        host.visual_dirty.set(true);
-        (host.invalidate)();
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: a live host.
+        let host = unsafe { host(this) };
+        if !host.drawing.get() {
+            host.visual_dirty.set(true);
+            (host.invalidate)();
+        }
+    }));
 }
 
 unsafe extern "system" fn tx_create_caret(this: This, _: HBITMAP, width: i32, height: i32) -> BOOL {
@@ -1693,31 +2391,35 @@ unsafe extern "system" fn tx_create_caret(this: This, _: HBITMAP, width: i32, he
 }
 
 unsafe extern "system" fn tx_show_caret(this: This, show: BOOL) -> BOOL {
-    // SAFETY: a live host.
-    let host = unsafe { host(this) };
-    let mut c = host.caret.get();
-    if c.shown != show.as_bool() {
-        c.shown = show.as_bool();
-        host.caret.set(c);
-        if !host.drawing.get() {
-            (host.invalidate)();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: a live host.
+        let host = unsafe { host(this) };
+        let mut c = host.caret.get();
+        if c.shown != show.as_bool() {
+            c.shown = show.as_bool();
+            host.caret.set(c);
+            if !host.drawing.get() {
+                (host.invalidate)();
+            }
         }
-    }
+    }));
     BOOL(1)
 }
 
 unsafe extern "system" fn tx_set_caret_pos(this: This, x: i32, y: i32) -> BOOL {
-    // SAFETY: a live host.
-    let host = unsafe { host(this) };
-    let mut c = host.caret.get();
-    if (c.x, c.y) != (x, y) {
-        c.x = x;
-        c.y = y;
-        host.caret.set(c);
-        if !host.drawing.get() {
-            (host.invalidate)();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: a live host.
+        let host = unsafe { host(this) };
+        let mut c = host.caret.get();
+        if (c.x, c.y) != (x, y) {
+            c.x = x;
+            c.y = y;
+            host.caret.set(c);
+            if !host.drawing.get() {
+                (host.invalidate)();
+            }
         }
-    }
+    }));
     BOOL(1)
 }
 
@@ -1763,42 +2465,56 @@ pub(crate) fn fire_notes_timer_for_host(host_ptr: usize) -> bool {
 }
 
 unsafe extern "system" fn timer_proc(_: HWND, _: u32, id: usize, _: u32) {
-    let Some((host_ptr, re_id)) = TIMERS
-        .try_with(|t| t.borrow().iter().find(|e| e.0 == id).map(|e| (e.1, e.2)))
-        .ok()
-        .flatten()
-    else {
-        return;
-    };
-    // SAFETY: timers are killed before their host's editor goes, so `host_ptr`
-    // is live; `_keep_alive` retains an owning COM reference across dispatch so
-    // `Box<Host>` and `host.after_timer` stay alive even if the callback swaps
-    // and drops the owning `Editor` before returning.
-    unsafe {
-        let _keep_alive = HostRef::retain(host_ptr);
-        let host = &*host_ptr;
-        let services = host.services.get();
-        if re_id == NOTES_LATER {
-            // Once: the notes are the field's to take from here.
-            let _ = TIMERS.try_with(|t| t.borrow_mut().retain(|e| e.0 != id));
-            let _ = KillTimer(None, id);
-            // Nothing left when the field took them after a message of its
-            // own meanwhile.
-            if !services.is_null() && !host.notes.get().is_empty() {
-                (host.after_timer)();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some((host_ptr, re_id)) = TIMERS
+            .try_with(|t| t.borrow().iter().find(|e| e.0 == id).map(|e| (e.1, e.2)))
+            .ok()
+            .flatten()
+        else {
+            return;
+        };
+        // SAFETY: timers are killed before their host's editor goes, so `host_ptr`
+        // is live; `_keep_alive` retains an owning COM reference across dispatch so
+        // `Box<Host>` and `host.after_timer` stay alive even if the callback swaps
+        // and drops the owning `Editor` before returning.
+        unsafe {
+            let _keep_alive = HostRef::retain(host_ptr);
+            let host = &*host_ptr;
+            let services = host.services.get();
+            if re_id == NOTES_LATER {
+                // Once: the notes are the field's to take from here.
+                let _ = TIMERS.try_with(|t| t.borrow_mut().retain(|e| e.0 != id));
+                let _ = KillTimer(None, id);
+                // Nothing left when the field took them after a message of its
+                // own meanwhile.
+                if !services.is_null() && !host.notes.get().is_empty() {
+                    (host.after_timer)();
+                }
+                return;
             }
-            return;
+            if re_id == MOVED_LATER {
+                let _ = TIMERS.try_with(|t| t.borrow_mut().retain(|e| e.0 != id));
+                let _ = KillTimer(None, id);
+                if !services.is_null() {
+                    place_ime(host);
+                }
+                return;
+            }
+            if services.is_null() {
+                return;
+            }
+            let services_ref = ITextServices2::from_raw_borrowed(&services)
+                .expect("services")
+                .clone();
+            send_raw(
+                services_ref.as_raw(),
+                WM_TIMER,
+                WPARAM(re_id as usize),
+                LPARAM(0),
+            );
+            (host.after_timer)();
         }
-        if services.is_null() {
-            return;
-        }
-        let services = ITextServices2::from_raw_borrowed(&services)
-            .expect("services")
-            .clone();
-        let mut result = LRESULT(0);
-        let _ = services.TxSendMessage(WM_TIMER, WPARAM(re_id as usize), LPARAM(0), &mut result);
-        (host.after_timer)();
-    }
+    }));
 }
 
 unsafe extern "system" fn tx_set_timer(this: This, id: u32, ms: u32) -> BOOL {
@@ -1830,12 +2546,55 @@ unsafe extern "system" fn tx_set_timer(this: This, id: u32, ms: u32) -> BOOL {
 /// field's: its composition, and the text it commits, waited for the next
 /// key the field sent (a commit showed only once another key was typed).
 fn notes_later(host: *const Host) {
+    call_later(host, NOTES_LATER);
+}
+
+/// Tells the input method where the caret is, between compositions.
+///
+/// The services tell it of an edit, never that their client rectangle
+/// moved, and it has no reason to ask until the next composition starts.
+/// Microsoft Pinyin opens its candidates in a process of its own then, at
+/// times before the new place got there: they showed where the last
+/// composition ended. While one composes, the services place it.
+fn place_ime(host: &Host) {
+    if !host.ui_active.get() || host.en_composing.get() || host.ime_composing.get() {
+        return;
+    }
+    let caret = host.caret.get();
+    if caret.height == 0 {
+        // The services have placed none yet.
+        return;
+    }
+    let at = POINT {
+        x: caret.x,
+        y: caret.y,
+    };
+    let Some(at) = host.client_transform.get().client_to_window(at) else {
+        return;
+    };
+    let hwnd = host.shown_in.get();
+    // SAFETY: plain calls on a window of this thread and its context, which
+    // is released after use; the form is fully initialized.
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.is_invalid() {
+            return;
+        }
+        let form = COMPOSITIONFORM {
+            dwStyle: CFS_POINT,
+            ptCurrentPos: at,
+            rcArea: RECT::default(),
+        };
+        let _ = ImmSetCompositionWindow(himc, &form);
+        let _ = ImmReleaseContext(hwnd, himc);
+    }
+}
+
+/// Calls `host` back with timer `id` (one of ours) once the thread is back
+/// in its message loop, unless such a call is already waiting.
+fn call_later(host: *const Host, id: u32) {
     // `try_with`: none during thread teardown (#1767).
-    let pending = TIMERS.try_with(|t| {
-        t.borrow()
-            .iter()
-            .any(|&(_, h, re)| h == host && re == NOTES_LATER)
-    });
+    let pending = TIMERS.try_with(|t| t.borrow().iter().any(|&(_, h, re)| h == host && re == id));
     if !matches!(pending, Ok(false)) {
         return;
     }
@@ -1843,7 +2602,7 @@ fn notes_later(host: *const Host) {
     // `Editor`'s drop kills it with the services' timers.
     let sys = unsafe { SetTimer(None, 0, 0, Some(timer_proc)) };
     if sys != 0 {
-        let _ = TIMERS.try_with(|t| t.borrow_mut().push((sys, host, NOTES_LATER)));
+        let _ = TIMERS.try_with(|t| t.borrow_mut().push((sys, host, id)));
     }
 }
 
@@ -1872,12 +2631,14 @@ unsafe extern "system" fn tx_scroll_window_ex(
     _: *mut RECT,
     _: u32,
 ) {
-    // SAFETY: a live host.
-    let host = unsafe { host(this) };
-    host.visual_dirty.set(true);
-    if !host.drawing.get() {
-        (host.invalidate)();
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: a live host.
+        let host = unsafe { host(this) };
+        host.visual_dirty.set(true);
+        if !host.drawing.get() {
+            (host.invalidate)();
+        }
+    }));
 }
 
 unsafe extern "system" fn tx_set_capture(_: This, _: BOOL) {
@@ -1941,18 +2702,27 @@ unsafe extern "system" fn tx_deactivate(_: This, _: i32) -> HRESULT {
 }
 
 unsafe extern "system" fn tx_get_client_rect(this: This, rect: *mut RECT) -> HRESULT {
-    // SAFETY: a live host and an out value.
+    if rect.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: a live host and a non-null out value.
     unsafe { *rect = host(this).props.borrow().client };
     S_OK
 }
 
 unsafe extern "system" fn tx_get_view_inset(_: This, rect: *mut RECT) -> HRESULT {
-    // SAFETY: an out value.
+    if rect.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: a non-null out value.
     unsafe { *rect = RECT::default() };
     S_OK
 }
 
 unsafe extern "system" fn tx_get_char_format(this: This, out: *mut *const CHARFORMATW) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
     // SAFETY: the host outlives the services, and its props stay where
     // they are (boxed); the services read the format before it changes
     // (the change is announced after it is made).
@@ -1961,6 +2731,9 @@ unsafe extern "system" fn tx_get_char_format(this: This, out: *mut *const CHARFO
 }
 
 unsafe extern "system" fn tx_get_para_format(this: This, out: *mut *const PARAFORMAT) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
     // SAFETY: as above.
     unsafe { *out = &host(this).props.borrow().para_format as *const PARAFORMAT2 as *const _ };
     S_OK
@@ -1990,18 +2763,15 @@ unsafe extern "system" fn tx_get_back_style(_: This, style: *mut TXTBACKSTYLE) -
 /// The text of `services`, whose host's property bits are `bits`: rich
 /// text always ends with a paragraph mark of its own, which is not the
 /// field's text and is left out. Returns `None` when `TxGetText` fails.
-fn try_text_of(services: &ITextServices2, bits: u32) -> Option<Vec<u16>> {
-    let mut bstr = windows::core::BSTR::new();
-    // SAFETY: an out BSTR we own.
-    unsafe { services.TxGetText(&mut bstr) }.ok()?;
-    let mut units = bstr.to_vec();
+fn try_text_of(services: *mut c_void, bits: u32) -> Option<Vec<u16>> {
+    let mut units = try_get_text_raw(services)?;
     if bits & TXTBIT_RICHTEXT != 0 && units.last() == Some(&u16::from(b'\r')) {
         units.pop();
     }
     Some(units)
 }
 
-fn text_of(services: &ITextServices2, bits: u32) -> Vec<u16> {
+fn text_of(services: *mut c_void, bits: u32) -> Vec<u16> {
     try_text_of(services, bits).unwrap_or_default()
 }
 
@@ -2049,91 +2819,81 @@ unsafe extern "system" fn tx_get_property_bits(this: This, mask: u32, out: *mut 
 }
 
 unsafe extern "system" fn tx_notify(this: This, code: u32, _: *mut c_void) -> HRESULT {
-    // SAFETY: a live host.
-    let host = unsafe { host(this) };
-    let mut notes = host.notes.get();
-    match code {
-        EN_CHANGE => {
-            notes.changed = true;
-            host.visual_dirty.set(true);
-            host.bump_text();
-        }
-        EN_SELCHANGE => {
-            notes.selection = true;
-            host.visual_dirty.set(true);
-        }
-        EN_STARTCOMPOSITION => {
-            host.visual_dirty.set(true);
-            host.bump_text();
-            let services = host.services.get();
-            if !services.is_null() {
-                host.en_composing.set(true);
-                // SAFETY: queries the services answer from a notification
-                // (the selection and the length; nothing changes).
-                unsafe {
-                    let services = ITextServices2::from_raw_borrowed(&services).expect("services");
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: a live host.
+        let host = unsafe { host(this) };
+        let mut notes = host.notes.get();
+        match code {
+            EN_CHANGE => {
+                notes.changed = true;
+                host.visual_dirty.set(true);
+                host.bump_text();
+            }
+            EN_SELCHANGE => {
+                notes.selection = true;
+                host.visual_dirty.set(true);
+            }
+            EN_STARTCOMPOSITION => {
+                host.visual_dirty.set(true);
+                host.bump_text();
+                let services = host.services.get();
+                if !services.is_null() {
+                    host.en_composing.set(true);
+                    // Queries the services answer from a notification (the
+                    // selection and the length; nothing changes).
                     let mut range = CHARRANGE::default();
-                    let mut r = LRESULT(0);
-                    let _ = services.TxSendMessage(
+                    send_raw(
+                        services,
                         EM_EXGETSEL,
                         WPARAM(0),
                         LPARAM(&mut range as *mut _ as isize),
-                        &mut r,
                     );
                     let len = text_of(services, host.props.borrow().bits).len() as u32;
                     let at = |cp: i32| (cp.max(0) as u32).min(len);
                     let start = at(range.cpMin);
-                    host.active_comp_start.set(Some(start));
-                    notes.composition_start = Some((start, at(range.cpMax), len));
+                    let end = at(range.cpMax);
+                    host.active_comp.set(Some((start, len.saturating_sub(end))));
+                    notes.composition_start = Some((start, end, len));
                 }
             }
-        }
-        EN_ENDCOMPOSITION => {
-            host.en_composing.set(false);
-            host.visual_dirty.set(true);
-            host.bump_text();
-            if let Some(start) = host.active_comp_start.take() {
-                let services = host.services.get();
-                if !services.is_null() {
-                    let mut range = CHARRANGE::default();
-                    let mut r = LRESULT(0);
-                    // SAFETY: queries the selection at the exact end of the
-                    // composition, before any subsequent composition starts.
-                    unsafe {
-                        let services =
-                            ITextServices2::from_raw_borrowed(&services).expect("services");
-                        let _ = services.TxSendMessage(
-                            EM_EXGETSEL,
-                            WPARAM(0),
-                            LPARAM(&mut range as *mut _ as isize),
-                            &mut r,
-                        );
-                    }
-                    let end = range.cpMax.max(0) as u32;
-                    if end > start {
-                        notes.inserted = Some(match notes.inserted {
+            EN_ENDCOMPOSITION => {
+                host.en_composing.set(false);
+                host.visual_dirty.set(true);
+                host.bump_text();
+                if let Some((start, after)) = host.active_comp.take() {
+                    let services = host.services.get();
+                    if !services.is_null() {
+                        let len = text_of(services, host.props.borrow().bits).len() as u32;
+                        let end = len.saturating_sub(after).max(start).min(len);
+                        if end > start {
+                            notes.inserted = Some(match notes.inserted {
+                                Some((s, e)) => (s.min(start), e.max(end)),
+                                None => (start, end),
+                            });
+                        }
+                        notes.composition_ended_span = Some(match notes.composition_ended_span {
                             Some((s, e)) => (s.min(start), e.max(end)),
                             None => (start, end),
                         });
                     }
                 }
+                // A composition that started since the field last looked ended
+                // unseen: its commit stays in the text as a plain edit.
+                if notes.composition_start.take().is_none() {
+                    notes.composition_end = true;
+                } else {
+                    notes.composition_ended_unseen = true;
+                }
             }
-            // A composition that started since the field last looked ended
-            // unseen: its commit stays in the text as a plain edit.
-            if notes.composition_start.take().is_none() {
-                notes.composition_end = true;
-            } else {
-                notes.composition_ended_unseen = true;
-            }
+            _ => return,
         }
-        _ => return S_OK,
-    }
-    host.notes.set(notes);
-    // Not while drawing, nor once the editor is going (its timers are
-    // killed before the services are deactivated, which may notify).
-    if !host.drawing.get() && !host.services.get().is_null() {
-        notes_later(host);
-    }
+        host.notes.set(notes);
+        // Not while drawing, nor once the editor is going (its timers are
+        // killed before the services are deactivated, which may notify).
+        if !host.drawing.get() && !host.services.get().is_null() {
+            notes_later(host);
+        }
+    }));
     S_OK
 }
 
@@ -2206,14 +2966,16 @@ unsafe extern "system" fn tx_show_drop_caret(_: This, _: BOOL, _: HDC, _: *mut R
 }
 
 unsafe extern "system" fn tx_destroy_caret(this: This) -> HRESULT {
-    // SAFETY: a live host.
-    let host = unsafe { host(this) };
-    let mut c = host.caret.get();
-    if c.shown {
-        c.shown = false;
-        host.caret.set(c);
-        (host.invalidate)();
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: a live host.
+        let host = unsafe { host(this) };
+        let mut c = host.caret.get();
+        if c.shown {
+            c.shown = false;
+            host.caret.set(c);
+            (host.invalidate)();
+        }
+    }));
     S_OK
 }
 
@@ -2254,7 +3016,7 @@ fn vertical_dpi(dc: HDC) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::rc::Rc;
 
     use windows::Win32::UI::{
@@ -2266,6 +3028,23 @@ mod tests {
 
     /// `EM_REPLACESEL`.
     const EM_REPLACESEL: u32 = 0x00C2;
+
+    thread_local! {
+        static KEY_DOWNS: RefCell<Vec<(usize, isize)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Records a key down sent to the services.
+    pub(super) fn note_key_down(msg: u32, wparam: usize, lparam: isize) {
+        if msg == windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN {
+            KEY_DOWNS.with_borrow_mut(|k| k.push((wparam, lparam)));
+        }
+    }
+
+    /// The key downs (`wParam`, `lParam`) this thread's editors got since the
+    /// last call.
+    pub(crate) fn take_key_downs() -> Vec<(usize, isize)> {
+        KEY_DOWNS.take()
+    }
 
     /// Runs the thread's message loop for `ms`.
     fn pump(ms: u64) {
@@ -2518,6 +3297,102 @@ mod tests {
     }
 
     #[test]
+    fn the_input_method_hears_where_the_field_moved_to() {
+        use windows::Win32::UI::{
+            Input::Ime::ImmGetCompositionWindow,
+            WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP},
+        };
+
+        // SAFETY: a hidden window of this thread, destroyed below.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WS_POPUP,
+                0,
+                0,
+                400,
+                300,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("test hwnd")
+        };
+        // Where the window's input method was last told to compose.
+        let told = || {
+            let mut form = COMPOSITIONFORM::default();
+            // SAFETY: the window's context, released after use.
+            unsafe {
+                let himc = ImmGetContext(hwnd);
+                assert!(!himc.is_invalid(), "the window has an input context");
+                let set = ImmGetCompositionWindow(himc, &mut form).as_bool();
+                let _ = ImmReleaseContext(hwnd, himc);
+                (set && form.dwStyle == CFS_POINT)
+                    .then_some((form.ptCurrentPos.x, form.ptCurrentPos.y))
+            }
+        };
+        let at = |x: i32, y: i32| RECT {
+            left: x,
+            top: y,
+            right: x + 100,
+            bottom: y + 20,
+        };
+        let place = |e: &Editor, x: i32, y: i32| {
+            let old = e.props().client;
+            e.shift_caret(x - old.left, y - old.top);
+            e.update(|p| p.client = at(x, y), TXTBIT_CLIENTRECTCHANGE);
+            pump(60);
+        };
+        let make = |x: i32, y: i32| {
+            Editor::new(
+                hwnd,
+                Props {
+                    client: at(x, y),
+                    bits: TXTBIT_RICHTEXT,
+                    ..Props::default()
+                },
+                Box::new(|| {}),
+                Box::new(|| {}),
+            )
+            .expect("RichEdit")
+        };
+        let caret = |e: &Editor| (e.caret().x, e.caret().y);
+
+        let e = make(200, 40);
+        place(&e, 210, 40);
+        assert_eq!(told(), None, "a field without the focus says nothing");
+        e.set_focus(true);
+        pump(60);
+        assert_eq!(told(), Some(caret(&e)));
+        let before = caret(&e);
+        place(&e, 30, 80);
+        assert_eq!(caret(&e), (before.0 - 180, before.1 + 40));
+        assert_eq!(told(), Some(caret(&e)), "the field moved");
+
+        // The services place a composition themselves.
+        let before = told();
+        e.start_composition();
+        place(&e, 90, 80);
+        assert_eq!(told(), before);
+        e.end_composition();
+
+        // Another field of the window gets the focus, where it already was.
+        let other = make(20, 200);
+        e.set_focus(false);
+        other.set_focus(true);
+        pump(60);
+        assert_eq!(told(), Some(caret(&other)));
+
+        drop(other);
+        drop(e);
+        // SAFETY: the window made above.
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    #[test]
     fn client_transform_maps_zoomed_points_and_round_trips() {
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
@@ -2638,6 +3513,80 @@ mod tests {
         drop(e);
         // SAFETY: destroys the test window we created above.
         let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    /// Clamped off-screen and inverted client rectangles never overflow
+    /// `scroll_to_left_edge` or `scroll_limit`, and extreme `i32` bounds in
+    /// `props().client` saturate cleanly instead of panicking.
+    #[test]
+    fn clamped_and_inverted_client_rectangles_saturate_scroll_arithmetic() {
+        use windows::Win32::UI::Controls::RichEdit::{
+            TXTBIT_CLIENTRECTCHANGE, TXTBIT_EXTENTCHANGE, TXTBIT_SCROLLBARCHANGE,
+        };
+        let bound = 32_000;
+        for rect in [
+            RECT {
+                left: bound,
+                top: bound,
+                right: bound + 200,
+                bottom: bound + 30,
+            },
+            RECT {
+                left: -bound,
+                top: -bound,
+                right: -bound + 200,
+                bottom: -bound + 30,
+            },
+            RECT {
+                left: 0,
+                top: 0,
+                right: bound,
+                bottom: 30,
+            },
+            RECT {
+                left: 300,
+                top: 40,
+                right: 10,
+                bottom: 10,
+            },
+        ] {
+            let (e, _) = editor();
+            type_in(&e, "clamped client scroll arithmetic check");
+            e.set_focus(true);
+            e.update(
+                |p| p.client = rect,
+                TXTBIT_CLIENTRECTCHANGE | TXTBIT_EXTENTCHANGE | TXTBIT_SCROLLBARCHANGE,
+            );
+            let end = e.text_units().len() as u32;
+            let _ = e.position(end);
+            e.scroll_to_left_edge(3);
+            assert!(e.scroll_limit() >= 0, "{rect:?}");
+            assert_eq!(e.text_units().len() as u32, end, "{rect:?}");
+            e.set_focus(false);
+        }
+
+        // Verify direct `i32` saturation in `scroll_limit` and
+        // `scroll_to_left_edge` without passing unguarded `i32::MAX` bounds
+        // into `OnTxPropertyBitsChange`.
+        let (e, _) = editor();
+        type_in(&e, "direct saturation check");
+        e.host().props.borrow_mut().client = RECT {
+            left: i32::MAX,
+            top: i32::MAX,
+            right: i32::MIN,
+            bottom: i32::MIN,
+        };
+        assert!(e.scroll_limit() >= 0);
+        e.scroll_to_left_edge(3);
+
+        e.host().props.borrow_mut().client = RECT {
+            left: 0,
+            top: i32::MIN,
+            right: 200,
+            bottom: i32::MAX,
+        };
+        assert_eq!(e.scroll_limit(), 0);
+        e.host().props.borrow_mut().client = RECT::default();
     }
 
     #[test]
@@ -2864,5 +3813,60 @@ mod tests {
                 assert_eq!(e.raw_selection(), (0, 2));
             }
         }
+    }
+
+    /// A client rectangle at the edge of `i32` causes `msftedit.dll` to throw
+    /// `SafeIntException` inside `OnTxPropertyBitsChange` and layout/caret
+    /// queries (`CDisplaySL::PointFromTp`); behind the C++ barrier the calls
+    /// fail safely, the process survives, and the text stays intact.
+    #[test]
+    fn an_overflowing_client_rect_in_richedit_is_contained_by_the_cxx_barrier() {
+        use windows::Win32::UI::Controls::RichEdit::{
+            TXTBIT_CLIENTRECTCHANGE, TXTBIT_EXTENTCHANGE, TXTBIT_SCROLLBARCHANGE,
+        };
+        let (e, _) = editor();
+        type_in(&e, "overflow check text");
+        let end = e.text_units().len() as u32;
+        assert!(end > 0);
+        e.set_focus(true);
+        e.update(
+            |p| {
+                p.client = RECT {
+                    left: i32::MAX,
+                    top: i32::MAX,
+                    right: i32::MAX,
+                    bottom: i32::MAX,
+                };
+            },
+            TXTBIT_CLIENTRECTCHANGE | TXTBIT_EXTENTCHANGE | TXTBIT_SCROLLBARCHANGE,
+        );
+        let _ = e.position(end);
+        let _ = e.range_rect(0, end, true);
+        assert_eq!(e.text_units().len() as u32, end);
+        e.set_focus(false);
+    }
+
+    /// A field dropped while it holds the focus loses it first: the services
+    /// see the kill-focus and the UI deactivation before they are released,
+    /// and nothing they set meanwhile outlives the editor.
+    #[test]
+    fn a_focused_editor_drops_cleanly() {
+        for compose in [false, true] {
+            let (e, _) = editor();
+            type_in(&e, "focus held at the drop");
+            e.set_focus(true);
+            if compose {
+                e.send(WM_IME_STARTCOMPOSITION, 0, 0);
+            }
+            assert!(e.host().ui_active.get());
+            drop(e);
+        }
+        let (e, _) = editor();
+        e.set_focus(true);
+        e.set_focus(false);
+        assert!(
+            !e.host().ui_active.get(),
+            "an unfocused field has nothing to give back"
+        );
     }
 }

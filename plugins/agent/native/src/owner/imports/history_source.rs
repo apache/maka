@@ -110,6 +110,7 @@ impl Owner {
             automatic_memory_epoch: None,
             memory_admission: maka_agent_facts::memory::MemoryAdmission::Excluded,
             memory_projection: None,
+            work_facts_delta: None,
             system_prompt: system.reference().clone(),
             tool_selection: tools.reference().clone(),
             input: input.reference().clone(),

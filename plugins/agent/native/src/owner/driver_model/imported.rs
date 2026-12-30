@@ -20,11 +20,65 @@
 //! Imported historical observations read only through their bound copied snapshot.
 use super::*;
 use maka_agent_facts::{
-    history_snapshot::{HistoricalRole, ImportedPart, ImportedProviderMetadata},
+    history_snapshot::{HistoricalRole, ImportedPart},
     language::Language,
 };
 use maka_agent_state::{artifacts::SessionScope, session_history::snapshot::Snapshot};
-use std::io::BufReader;
+use maka_model::prompt::{AssistantPart, ToolOutput};
+use std::{collections::BTreeSet, io::BufReader};
+
+// Old OpenCode captures can have the entire tool output in this opaque field.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderHeader {
+    version: u32,
+    source: maka_agent_facts::import::Source,
+    #[serde(rename = "metadata")]
+    _metadata: serde::de::IgnoredAny,
+}
+
+/// The calls of a custom tool in an imported chat.
+///
+/// Codex keeps the kind of a call in the original item. The request to the provider is
+/// built from Maka's own `toolKind`, for the call and for its result.
+#[derive(Default)]
+struct CustomCalls(BTreeSet<String>);
+
+impl CustomCalls {
+    fn mark(&mut self, part: &mut AssistantPart) {
+        let AssistantPart::ToolCall {
+            tool_call_id,
+            provider_options,
+            ..
+        } = part
+        else {
+            return;
+        };
+        match provider_options {
+            Some(options)
+                if options["openai"]["responsesReplay"]["fields"]["type"] == "custom_tool_call" =>
+            {
+                options["openai"]["toolKind"] = json!("custom");
+                self.0.insert(tool_call_id.clone());
+            }
+            // Some providers use their ids again.
+            _ => {
+                self.0.remove(tool_call_id);
+            }
+        }
+    }
+
+    fn result(&self, call_id: String, name: String, output: ToolOutput) -> Message {
+        let custom = self.0.contains(&call_id);
+        let mut message = Message::tool(call_id, name, output);
+        if let Message::Tool { content, .. } = &mut message
+            && custom
+        {
+            content[0].provider_options = Some(json!({"openai": {"toolKind": "custom"}}));
+        }
+        message
+    }
+}
 
 impl DriverModel {
     pub(super) async fn imported_messages(
@@ -36,6 +90,7 @@ impl DriverModel {
         language: Language,
         messages: &mut preparation::PromptBuilder,
     ) -> Result<(), RunError> {
+        let mut custom = CustomCalls::default();
         let mut after = None;
         loop {
             let page = snapshot.model_messages(after, 256).await?;
@@ -44,7 +99,7 @@ impl DriverModel {
                     return Err(RunError::Cancelled);
                 }
                 if let Some(reference) = &message.provider_metadata {
-                    let metadata: ImportedProviderMetadata = snapshot
+                    let metadata: ProviderHeader = snapshot
                         .with_imported_content(ordinal, reference, |reader| {
                             Ok(serde_json::from_reader(BufReader::new(reader)))
                         })
@@ -69,23 +124,33 @@ impl DriverModel {
                     if self.cancellation.is_cancelled() {
                         return Err(RunError::Cancelled);
                     }
-                    if message.role == HistoricalRole::Tool
-                        && let Some((call_id, name, output)) = self
-                            .archived_imported_tool_result(
+                    if message.role == HistoricalRole::Tool {
+                        let (call_id, name, projection, is_error) = imported_tool(
+                            snapshot,
+                            path,
+                            ordinal,
+                            part_ordinal as u64,
+                            reference,
+                            &self.resources,
+                            &self.cancellation,
+                        )
+                        .await?;
+                        let output = preparation::project_durable_projection(
+                            preparation::MediaSource::Snapshot {
                                 snapshot,
-                                &scope,
-                                path,
-                                ordinal,
-                                part_ordinal as u64,
-                                reference,
-                                language,
-                                modalities,
-                            )
-                            .await?
-                    {
+                                scope: scope.clone().into(),
+                            },
+                            &projection,
+                            is_error,
+                            language,
+                            self.media_projection(modalities),
+                            &self.resources,
+                            &self.cancellation,
+                        )
+                        .await?;
                         flush_assistant(messages, &mut assistant).await?;
                         messages
-                            .append(Message::tool(call_id, name, output))
+                            .append(custom.result(call_id, name, output))
                             .await?;
                         continue;
                     }
@@ -115,6 +180,7 @@ impl DriverModel {
                                 language,
                                 self.media_projection(modalities),
                                 false,
+                                None,
                                 None,
                                 &self.resources,
                                 &self.cancellation,
@@ -148,41 +214,15 @@ impl DriverModel {
                                     "imported model part requires assistant historical role".into(),
                                 ));
                             }
-                            if let Some(part) = target.part(&part, "", None)? {
+                            if let Some(mut part) = target.imported_part(&part)? {
+                                custom.mark(&mut part);
                                 assistant.push(part);
                             }
                         }
-                        ImportedPart::ToolReturn {
-                            call_id,
-                            name,
-                            result,
-                        } => {
-                            if message.role != HistoricalRole::Tool {
-                                return Err(RunError::InvalidInput(
-                                    "imported tool return requires tool historical role".into(),
-                                ));
-                            }
-                            result.validate().map_err(|reason| {
-                                RunError::InvalidInput(format!(
-                                    "invalid imported tool return: {reason}"
-                                ))
-                            })?;
-                            flush_assistant(messages, &mut assistant).await?;
-                            let output = preparation::project_returned_tool_from(
-                                preparation::MediaSource::Snapshot {
-                                    snapshot,
-                                    scope: scope.clone().into(),
-                                },
-                                &result.body,
-                                language,
-                                self.media_projection(modalities),
-                                &self.resources,
-                                &self.cancellation,
-                            )
-                            .await?;
-                            messages
-                                .append(Message::tool(call_id, name, output))
-                                .await?;
+                        ImportedPart::ToolReturn { .. } => {
+                            return Err(RunError::InvalidInput(
+                                "imported tool return requires tool historical role".into(),
+                            ));
                         }
                     }
                 }

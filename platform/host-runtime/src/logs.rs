@@ -463,7 +463,7 @@ mod tests {
         let backup = source.path().with_file_name("host.stderr.log.1");
 
         let mut first = source.open_capture_with_limit(64).unwrap();
-        first.write_all(&vec![b'a'; 96]).unwrap();
+        first.write_all(&[b'a'; 96]).unwrap();
         drop(first);
 
         let mut active_writer = source.open_capture_with_limit(64).unwrap();

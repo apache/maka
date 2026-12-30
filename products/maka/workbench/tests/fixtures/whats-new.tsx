@@ -25,7 +25,7 @@ import { createToastStore } from '../../app/toastStore';
 import { Button, C } from '../../app/ui';
 import { WhatsNewOverlay, WhatsNewSidebarCard } from '../../app/WhatsNew';
 import { createWhatsNewController } from '../../app/whatsNewState';
-import { isBrowserDocked, isCompactViewport } from '../../app/Workbench';
+import { DEFAULT_SIDEBAR_WIDTH, isBrowserDocked, isCompactViewport } from '../../app/Workbench';
 
 const LONG_NOTES = [
   '- Added PDF preview',
@@ -43,10 +43,9 @@ function Fixture() {
   const sidebarExpanded = signal(false);
   const mode = signal<'conversations' | 'rooms'>('conversations');
   const heavyChrome = signal(false);
-  const convDockHeight = signal<number | null>(null);
-  const convDockWidth = signal<number | null>(null);
-  const roomDockHeight = signal<number | null>(null);
-  const roomDockWidth = signal<number | null>(null);
+  const dockHeight = signal<number | null>(null);
+  const dockWidth = signal<number | null>(null);
+
   const toastStore = createToastStore();
   let activeToastId: string | null = null;
 
@@ -94,24 +93,25 @@ function Fixture() {
     true,
   );
 
-  const controller = createWhatsNewController({ updater, getLocale: uiLocale, settleMs: 0 });
+  const controller = createWhatsNewController({
+    updater,
+    getLocale: uiLocale,
+    settleMs: 0,
+  });
   const sidebarDocked = () => isBrowserDocked({ expanded: sidebarExpanded() });
   const mobileDrawerOpen = () => isCompactViewport() && sidebarExpanded();
 
-  const renderSidebar = (kind: 'conversations' | 'rooms') => {
-    const dockHeight = kind === 'conversations' ? convDockHeight : roomDockHeight;
-    const dockWidth = kind === 'conversations' ? convDockWidth : roomDockWidth;
-    const footerLabel = kind === 'conversations' ? 'Sidebar Settings' : 'Rooms Settings';
-    return (
+  return (
+    <View style={{ flex: 1, flexDirection: 'row', minHeight: 0 }}>
       <View
         style={{
-          width: 220,
+          width: DEFAULT_SIDEBAR_WIDTH,
           minHeight: 0,
           flexDirection: 'column',
           padding: 12,
           gap: 8,
           backgroundColor: C.chrome,
-          display: sidebarDocked() && mode() === kind ? 'flex' : 'none',
+          display: sidebarDocked() ? 'flex' : 'none',
         }}
       >
         <If when={heavyChrome()}>
@@ -128,30 +128,31 @@ function Fixture() {
         >
           <Scroll style={{ flex: 1, minHeight: 32 }}>
             <View style={{ gap: 6 }}>
-              <Text>{`${kind} item 1`}</Text>
-              <Text>{`${kind} item 2`}</Text>
-              <Text>{`${kind} item 3`}</Text>
+              <Text>Rooms</Text>
+              <Text>Conversations</Text>
+              <Text>{mode() === 'rooms' ? 'Room selected' : 'Conversation selected'}</Text>
             </View>
           </Scroll>
           <WhatsNewSidebarCard
             controller={controller}
-            eligible={() => sidebarDocked() && mode() === kind}
+            eligible={sidebarDocked}
             availableHeight={dockHeight}
             availableWidth={dockWidth}
           />
         </View>
-        <Button accessibilityLabel={footerLabel} onPress={() => {}} style={{ height: 32 }}>
-          <Text>{footerLabel}</Text>
+        <Button accessibilityLabel="Sidebar Settings" onPress={() => {}} style={{ height: 32 }}>
+          <Text>Settings</Text>
         </Button>
       </View>
-    );
-  };
-
-  return (
-    <View style={{ flex: 1, flexDirection: 'row', minHeight: 0 }}>
-      {renderSidebar('conversations')}
-      {renderSidebar('rooms')}
-      <View style={{ flex: 1, minWidth: 0, padding: 16, gap: 8, alignItems: 'flex-start' }}>
+      <View
+        style={{
+          flex: 1,
+          minWidth: 0,
+          padding: 16,
+          gap: 8,
+          alignItems: 'flex-start',
+        }}
+      >
         <Text>{`dismissed:${dismissedCount()}`}</Text>
         <Text>{`stateCalls:${stateCalls()}`}</Text>
         <Text>{`mode:${mode()}`}</Text>

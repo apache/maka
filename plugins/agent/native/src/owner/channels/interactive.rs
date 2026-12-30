@@ -877,6 +877,8 @@ fn parse_approval_command(body: &str) -> Option<ApprovalCommand> {
         | "session"
         | "allow session"
         | "allow for session"
+        | "本次对话允许"
+        | "对话允许"
         | "本次会话允许"
         | "会话允许"
         | "本次工作階段允許" => Some(ApprovalCommand::AllowSession),
@@ -1466,16 +1468,18 @@ mod tests {
             other => panic!("unexpected allow decision: {other:?}"),
         }
 
-        match parse_inbound_reply("3", &active, &[], now) {
-            ReplyDecision::Respond {
-                answer:
-                    InteractionAnswer::Permissions {
-                        decision: PermissionDecision::Allow { scope, .. },
-                    },
-                confirmation: ConfirmationKind::Approved,
-                ..
-            } => assert_eq!(scope, PermissionScope::Session),
-            other => panic!("unexpected session allow decision: {other:?}"),
+        for session_cmd in ["3", "本次对话允许", "对话允许", "本次会话允许"] {
+            match parse_inbound_reply(session_cmd, &active, &[], now) {
+                ReplyDecision::Respond {
+                    answer:
+                        InteractionAnswer::Permissions {
+                            decision: PermissionDecision::Allow { scope, .. },
+                        },
+                    confirmation: ConfirmationKind::Approved,
+                    ..
+                } => assert_eq!(scope, PermissionScope::Session, "for {session_cmd:?}"),
+                other => panic!("unexpected session allow decision for {session_cmd:?}: {other:?}"),
+            }
         }
 
         match parse_inbound_reply("deny", &active, &[], now) {
@@ -1768,7 +1772,7 @@ mod tests {
         )]);
         let form_active = addressable(form.clone(), false, true);
         assert_eq!(
-            parse_inbound_reply("hello makabot", &form_active, &[], now),
+            parse_inbound_reply("hello makabaka", &form_active, &[], now),
             ReplyDecision::NotInteractive
         );
         assert_eq!(
@@ -1797,7 +1801,7 @@ mod tests {
         )]);
         let sys_active = addressable(sys, false, true);
         assert_eq!(
-            parse_inbound_reply("hello makabot", &sys_active, &[], now),
+            parse_inbound_reply("hello makabaka", &sys_active, &[], now),
             ReplyDecision::NotInteractive
         );
         assert!(matches!(
@@ -1952,7 +1956,7 @@ mod tests {
                 None,
                 false,
             ),
-            build_pending_prompt(question_record("bot", "req-q-active", 1), None, None, true),
+            build_pending_prompt(question_record("baka", "req-q-active", 1), None, None, true),
         ]);
         let mixed_active = vec![
             AddressablePrompt {
@@ -1983,7 +1987,7 @@ mod tests {
     fn active_turn_question_enforces_bare_reply_delivery_and_time_gate() {
         let now = Instant::now();
         let q = assign_short_ids(vec![build_pending_prompt(
-            question_record("bot", "req-q-gate", 1),
+            question_record("baka", "req-q-gate", 1),
             None,
             None,
             true,
@@ -2028,7 +2032,7 @@ mod tests {
             ("quick_tools", crate::owner::quick_tools_tools::UPDATE),
         ] {
             let record = InteractionRecord {
-                execution: exec("bot", "turn-settings"),
+                execution: exec("baka", "turn-settings"),
                 request_id: format!("req-{service}"),
                 created_at: 100,
                 request: InteractionRequest::ServiceApproval {

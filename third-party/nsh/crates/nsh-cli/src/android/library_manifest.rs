@@ -544,8 +544,26 @@ fn join(have: &mut Element, more: Element, have_from: &str, more_from: &str) -> 
             }
         }
     }
+    if permission {
+        let (a, b) = (
+            have.attribute("android:usesPermissionFlags"),
+            more.attribute("android:usesPermissionFlags"),
+        );
+        if a != b {
+            bail!(
+                "{have_from} and {more_from} both declare {} with different \
+                 `android:usesPermissionFlags` ({} and {}): set it in the app's nsh.json \
+                 `android.permissions` to choose",
+                have.describe(),
+                crate::package::describe_android_permission_flags(a),
+                crate::package::describe_android_permission_flags(b),
+            );
+        }
+    }
     for (key, value) in &more.attributes {
-        if widest.is_some_and(|(wide, _)| wide == key) {
+        if widest.is_some_and(|(wide, _)| wide == key)
+            || (permission && key == "android:usesPermissionFlags")
+        {
             continue;
         }
         match have.attribute(key) {
@@ -577,11 +595,29 @@ fn set(element: &mut Element, key: &str, value: String) {
     }
 }
 
+/// Sets whether the `<uses-feature>` `element` is required, which is what
+/// leaving the attribute out says.
+fn require(element: &mut Element, required: bool) {
+    let key = "android:required";
+    element.attributes.retain(|(k, _)| k != key);
+    if !required {
+        element
+            .attributes
+            .push((key.to_owned(), "false".to_owned()));
+    }
+}
+
 /// What [`super::manifest_xml`] adds to the manifest, as text.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Additions {
-    /// After NSH's permissions: the libraries' permissions and features.
+    /// After NSH's and the app's explicit permissions: merged crate and
+    /// library permissions and features.
     pub(super) top: String,
+    /// Whether crate-owned permissions from `apk.permissions` and all of
+    /// `apk.features` were merged into `top` alongside AAR libraries (so
+    /// `manifest_xml` emits only NSH built-ins and explicit app permissions
+    /// before `top`).
+    pub(super) merged_crate_permissions: bool,
     /// In `<queries>`, after NSH's text actions.
     pub(super) queries: String,
     /// In `<application>`, after NSH's activity.
@@ -638,9 +674,43 @@ pub(super) fn additions(
         }
         Ok(out)
     };
+    let fixed = super::fixed_permissions(apk);
+    let receiver = super::receiver_permission(apk.package);
     let mut top = Vec::new();
     let mut queries = Vec::new();
     let mut application = Vec::new();
+    // Crate-owned permissions merge as peer dependencies alongside AAR
+    // libraries: `maxSdkVersion` widens across crates and AARs, and differing
+    // `usesPermissionFlags` fail until the app chooses in `nsh.json`.
+    for (permission, owner) in super::crate_permissions(apk) {
+        let mut attributes = vec![("android:name".to_owned(), permission.name.clone())];
+        if let Some(max_sdk) = permission.max_sdk_version {
+            attributes.push(("android:maxSdkVersion".to_owned(), max_sdk.to_string()));
+        }
+        if let Some(flags) = &permission.uses_permission_flags {
+            attributes.push(("android:usesPermissionFlags".to_owned(), flags.clone()));
+        }
+        let element = Element {
+            name: "uses-permission".to_owned(),
+            attributes,
+            children: Vec::new(),
+        };
+        let from = format!("{owner} (`[package.metadata.nsh]` `android.permissions`)");
+        add(&mut top, element, &from)?;
+    }
+    for feature in apk.features {
+        let mut element = Element {
+            name: "uses-feature".to_owned(),
+            attributes: vec![("android:name".to_owned(), feature.name.clone())],
+            children: Vec::new(),
+        };
+        require(&mut element, feature.required);
+        let from = match &feature.owner {
+            Some(owner) => format!("{owner} (`[package.metadata.nsh]` `android.features`)"),
+            None => "nsh.json `android.features`".to_owned(),
+        };
+        add(&mut top, element, &from)?;
+    }
     for element in crates(apk.queries)? {
         add(&mut queries, element, CRATES)?;
     }
@@ -649,6 +719,15 @@ pub(super) fn additions(
     }
     for (parts, from) in libraries {
         for element in parts.top {
+            // NSH built-ins and explicit app (`nsh.json`) permissions take
+            // precedence over AAR libraries and settle clashes between them.
+            if element.name == "uses-permission"
+                && element
+                    .attribute("android:name")
+                    .is_some_and(|name| name == receiver || fixed.iter().any(|d| d.name == name))
+            {
+                continue;
+            }
             add(&mut top, element, &from)?;
         }
         for element in parts.queries {
@@ -658,26 +737,32 @@ pub(super) fn additions(
             add(&mut application, element, &from)?;
         }
     }
-    let declared = super::declared_permissions(apk);
-    let receiver = super::receiver_permission(apk.package);
-    let mut additions = Additions::default();
+    // Merged as any other, for what else a library says of the feature (its
+    // version); whether the app requires it is the app's to say.
+    for feature in apk.features.iter().filter(|f| f.owner.is_none()) {
+        for merging in &mut top {
+            let element = &mut merging.element;
+            if element.name == "uses-feature"
+                && element.attribute("android:name") == Some(feature.name.as_str())
+            {
+                require(element, feature.required);
+            }
+        }
+    }
+    let mut additions = Additions {
+        merged_crate_permissions: true,
+        ..Additions::default()
+    };
     for merging in &top {
         let element = &merging.element;
         let name = element.attribute("android:name");
-        let nsh_declares = match element.name.as_str() {
-            "uses-permission" => {
-                name.is_some_and(|name| name == receiver || declared.iter().any(|d| d == name))
-            }
-            // androidx's receiver permission, as NSH declares it; one
-            // declared otherwise stays, a conflict rather than a guess.
-            "permission" => {
-                name == Some(receiver.as_str())
-                    && element.attributes.len() == 2
-                    && element.attribute("android:protectionLevel") == Some("signature")
-                    && element.children.is_empty()
-            }
-            _ => false,
-        };
+        // androidx's receiver permission, as NSH declares it; one
+        // declared otherwise stays, a conflict rather than a guess.
+        let nsh_declares = element.name == "permission"
+            && name == Some(receiver.as_str())
+            && element.attributes.len() == 2
+            && element.attribute("android:protectionLevel") == Some("signature")
+            && element.children.is_empty();
         if !nsh_declares {
             element.write(&mut additions.top, 4);
         }
@@ -1255,7 +1340,7 @@ mod tests {
             screen_orientation: None,
             activity: "com.example.Main",
             dev: false,
-            cleartext: false,
+            cleartext: super::super::Cleartext::Default,
             backup: true,
             extract_native_libs: None,
             notifications: false,
@@ -1266,6 +1351,8 @@ mod tests {
             library_cache: std::path::Path::new("."),
             manifest_placeholders: None,
             permissions: &[],
+            permission_owners: None,
+            features: &[],
             queries: &[],
             application: &[],
             schemes: &[],
@@ -1283,5 +1370,227 @@ mod tests {
             res: None,
             signing: super::super::Signing::Debug,
         }
+    }
+
+    #[test]
+    fn library_permission_is_not_duplicated_when_declared_with_attributes() {
+        let mut parts = Parts::default();
+        parts.top.push(element(
+            r#"<uses-permission android:name="android.permission.BLUETOOTH_SCAN" />"#,
+        ));
+        parts.top.push(element(
+            r#"<uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />"#,
+        ));
+        // App provenance (`permission_owners: None`): app's explicit declaration
+        // wins over the AAR library and avoids duplicating BLUETOOTH_SCAN.
+        let permissions = [crate::package::AndroidPermission {
+            name: "android.permission.BLUETOOTH_SCAN".into(),
+            max_sdk_version: None,
+            uses_permission_flags: Some("neverForLocation".into()),
+        }];
+        let mut apk = test_apk();
+        apk.permissions = &permissions;
+        let placeholders = Placeholders::new(apk.package, None);
+        let added = additions(&apk, &placeholders, vec![(parts, FROM.into())]).unwrap();
+        assert!(!added.top.contains("BLUETOOTH_SCAN"), "{}", added.top);
+        assert!(added.top.contains("BLUETOOTH_CONNECT"), "{}", added.top);
+    }
+
+    #[test]
+    fn features_join_the_libraries_and_the_app_says_which_are_required() {
+        let feature = |name: &str, required, owner: Option<&str>| crate::package::AndroidFeature {
+            name: name.into(),
+            required,
+            owner: owner.map(str::to_owned),
+        };
+        let features = [
+            feature("android.hardware.camera", false, None),
+            feature("android.hardware.nfc", true, None),
+            feature("android.hardware.location", false, Some("maps")),
+            feature("android.hardware.microphone", false, Some("maps")),
+        ];
+        let mut apk = test_apk();
+        apk.features = &features;
+        let placeholders = Placeholders::new(apk.package, None);
+        let written = |libraries| {
+            let added = additions(&apk, &placeholders, libraries).unwrap();
+            super::super::manifest_xml(&apk, &added, false)
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with("<uses-feature"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            written(Vec::new()),
+            [
+                r#"<uses-feature android:name="android.hardware.camera" android:required="false" />"#,
+                r#"<uses-feature android:name="android.hardware.nfc" />"#,
+                r#"<uses-feature android:name="android.hardware.location" android:required="false" />"#,
+                r#"<uses-feature android:name="android.hardware.microphone" android:required="false" />"#,
+            ]
+        );
+
+        // The library requires three of them: the app's word on the camera
+        // stands, the crate's on the location does not.
+        let mut parts = Parts::default();
+        for xml in [
+            r#"<uses-feature android:name="android.hardware.camera" android:version="2" />"#,
+            r#"<uses-feature android:name="android.hardware.nfc" android:required="false" />"#,
+            r#"<uses-feature android:name="android.hardware.location" />"#,
+            r#"<uses-feature android:glEsVersion="0x00030000" android:required="true" />"#,
+        ] {
+            parts.top.push(element(xml));
+        }
+        assert_eq!(
+            written(vec![(parts, FROM.into())]),
+            [
+                r#"<uses-feature android:name="android.hardware.camera" android:version="2" android:required="false" />"#,
+                r#"<uses-feature android:name="android.hardware.nfc" />"#,
+                r#"<uses-feature android:name="android.hardware.location" />"#,
+                r#"<uses-feature android:name="android.hardware.microphone" android:required="false" />"#,
+                r#"<uses-feature android:glEsVersion="0x00030000" android:required="true" />"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn crate_and_aar_permissions_widen_bounds_and_require_app_choice_on_flag_conflict() {
+        use std::collections::BTreeMap;
+
+        use crate::package::AndroidPermission;
+
+        // 1. Crate caps ACCESS_FINE_LOCATION at API 30, while AAR requires it
+        //    unbounded (and caps BLUETOOTH at 32 vs crate's 30): dependency
+        //    bounds widen rather than letting the narrower crate cap win.
+        let crate_perms = [
+            AndroidPermission {
+                name: "android.permission.ACCESS_FINE_LOCATION".into(),
+                max_sdk_version: Some(30),
+                uses_permission_flags: None,
+            },
+            AndroidPermission {
+                name: "android.permission.BLUETOOTH".into(),
+                max_sdk_version: Some(30),
+                uses_permission_flags: None,
+            },
+        ];
+        let owners = BTreeMap::from([
+            (
+                "android.permission.ACCESS_FINE_LOCATION".to_owned(),
+                "ble".to_owned(),
+            ),
+            ("android.permission.BLUETOOTH".to_owned(), "ble".to_owned()),
+        ]);
+        let mut aar = Parts::default();
+        aar.top.push(element(
+            r#"<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />"#,
+        ));
+        aar.top.push(element(
+            r#"<uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="32" />"#,
+        ));
+        let mut apk = test_apk();
+        apk.permissions = &crate_perms;
+        apk.permission_owners = Some(&owners);
+        let placeholders = Placeholders::new(apk.package, None);
+        let added = additions(&apk, &placeholders, vec![(aar, FROM.into())]).unwrap();
+        assert!(added.merged_crate_permissions);
+        let manifest = super::super::manifest_xml(&apk, &added, false);
+        assert_eq!(
+            manifest
+                .matches(
+                    r#"<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />"#
+                )
+                .count(),
+            1,
+            "{manifest}"
+        );
+        assert!(!manifest.contains(r#"ACCESS_FINE_LOCATION" android:maxSdkVersion"#));
+        assert_eq!(
+            manifest
+                .matches(
+                    r#"<uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="32" />"#
+                )
+                .count(),
+            1,
+            "{manifest}"
+        );
+
+        // 2. Crate declares BLUETOOTH_SCAN with neverForLocation, while AAR
+        //    omits usesPermissionFlags: fails naming both until app chooses.
+        let scan_crate = [AndroidPermission {
+            name: "android.permission.BLUETOOTH_SCAN".into(),
+            max_sdk_version: None,
+            uses_permission_flags: Some("neverForLocation".into()),
+        }];
+        let scan_owners = BTreeMap::from([(
+            "android.permission.BLUETOOTH_SCAN".to_owned(),
+            "ble".to_owned(),
+        )]);
+        let mut scan_aar = Parts::default();
+        scan_aar.top.push(element(
+            r#"<uses-permission android:name="android.permission.BLUETOOTH_SCAN" />"#,
+        ));
+        let mut conflict_apk = test_apk();
+        conflict_apk.permissions = &scan_crate;
+        conflict_apk.permission_owners = Some(&scan_owners);
+        let err = additions(&conflict_apk, &placeholders, vec![(scan_aar, FROM.into())])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ble") && err.contains(FROM) && err.contains("usesPermissionFlags"),
+            "{err}"
+        );
+
+        // 3. Two AARs disagreeing on usesPermissionFlags fail unless the app
+        //    explicitly declares the permission in nsh.json.
+        let aar_a = || {
+            let mut parts = Parts::default();
+            parts.top.push(element(
+                r#"<uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />"#,
+            ));
+            parts
+        };
+        let aar_b = || {
+            let mut parts = Parts::default();
+            parts.top.push(element(
+                r#"<uses-permission android:name="android.permission.BLUETOOTH_SCAN" />"#,
+            ));
+            parts
+        };
+        let err = additions(
+            &test_apk(),
+            &placeholders,
+            vec![(aar_a(), "one.aar".into()), (aar_b(), "two.aar".into())],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("one.aar")
+                && err.contains("two.aar")
+                && err.contains("usesPermissionFlags"),
+            "{err}"
+        );
+
+        // Explicit app override settles the AAR clash and keeps app attributes.
+        let mut settled_apk = test_apk();
+        settled_apk.permissions = &scan_crate;
+        settled_apk.permission_owners = None;
+        let added = additions(
+            &settled_apk,
+            &placeholders,
+            vec![(aar_a(), "one.aar".into()), (aar_b(), "two.aar".into())],
+        )
+        .unwrap();
+        let manifest = super::super::manifest_xml(&settled_apk, &added, false);
+        assert_eq!(
+            manifest
+                .matches(
+                    r#"<uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />"#
+                )
+                .count(),
+            1,
+            "{manifest}"
+        );
     }
 }

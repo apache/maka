@@ -293,6 +293,18 @@ The rest of the Rust face is the builder's.
   platform's engine streams it (HTTP ranges, buffering, its own cache). One
   check in the core (`allows_media`, the same as `Prop::Source` for a video).
   The disk cache does not apply to players.
+- Players open neither a `data:` URI nor a `blob:` URL (`core/audio_source.rs`,
+  not on the web): the runtime takes a `blob:` URL's bytes in the constructor,
+  so revoking it later changes nothing, and the core holds the `Open` and the
+  commands after it. The first `preload` or `play` writes the bytes to a
+  temporary file off the engine thread (`core/temp_media.rs`, shared with
+  `<Video>`); then the platform gets `Open` with its path and what was asked
+  meanwhile (the last settings, the last of successive seeks). The file goes
+  with `dispose` or the core. A malformed URI is `not-supported`, a failed
+  write `failed`, and the next `play()` tries again. An `AudioBackend` gets
+  `src` as written.
+- `Sound.load` of a `blob:` URL takes the blob's bytes in the call and loads
+  them as bytes the app gave.
 - Threads: every command goes in the commit's batch; every event comes back
   on the root as `EventKind::Audio`, dispatched to the sound's or player's
   listeners in the next JS turn (`Callback::post`).
@@ -301,8 +313,8 @@ The rest of the Rust face is the builder's.
 
 | Platform | `Sound` | `AudioPlayer` | Notes |
 |---|---|---|---|
-| iOS, macOS | `AVAudioEngine` with one `AVAudioPlayerNode` per playback over a shared mixer; `AVAudioFile` / `AVAudioPCMBuffer` decoded once at `Load` | `AVPlayer`, the class `Video` uses in `native.rs`, with no layer | one `AVAudioEngine` per NSH engine (`AppView` / `NshAppView`), made with the first sound's decode on its background queue (making it opens the output device), started at the first play, stopped two seconds after the last voice finishes or stops (the next play starts it again), and stopped with the NSH engine; sounds' plays, stops and unloads run on a serial queue of the engine's own (`Sounds`), so the main thread only hands them over and a play never holds up a frame; `AVAudioSession` `.ambient` (mixes with others, honours the silent switch) set once on iOS at the first sound only if the category is still `.soloAmbient`; an existing non-default category is preserved; a player pauses on `UIApplication.didEnterBackground` |
-| Android | `SoundPool` (one per NSH engine, max 32 streams), `load` from a temp file or an `AssetFileDescriptor`; the duration read from the container with `MediaExtractor` before `load` (`SoundPool` reports none) — under the 5 s cap its own decoded-size limit (about 1.5 MiB) is never hit | `MediaPlayer`, the class `VideoBox.java` uses, with its `AudioFocusRequest` handling repeated | `Audio.java` next to `VideoBox.java`; events through the same JNI event map (`Native.java`'s key list updated) |
+| iOS, macOS | `AVAudioEngine` with one `AVAudioPlayerNode` per playback over a shared mixer; `AVAudioFile` / `AVAudioPCMBuffer` decoded once at `Load` | `AVPlayer`, the class `Video` uses in `native.rs`, with no layer | one `AVAudioEngine` per NSH engine (`AppView` / `NshAppView`), made with the first sound's decode on its background queue (making it opens the output device), started at the first play, stopped two seconds after the last voice finishes or stops (the next play starts it again), and stopped with the NSH engine; sounds' plays, stops and unloads run on a serial queue of the engine's own (`Sounds`), so the main thread only hands them over and a play never holds up a frame; `AVAudioSession` `.ambient` (mixes with others, honours the silent switch) set once on iOS at the first sound only if the category is still `.soloAmbient`; an existing non-default category is preserved; a player pauses on `UIApplication.didEnterBackground`; `AVPlayer` also pauses by itself (headphones unplugged, a call), and the player's `state` follows |
+| Android | `SoundPool` (one per NSH engine, max 32 streams), `load` from a temp file or an `AssetFileDescriptor`; the duration read from the container with `MediaExtractor` before `load`, off the UI thread as writing the file is (`SoundPool` reports none) — under the 5 s cap its own decoded-size limit (about 1.5 MiB) is never hit | `MediaPlayer`, the class `VideoBox.java` uses, with its `AudioFocusRequest` handling repeated | `Audio.java` next to `VideoBox.java`; events through the same JNI event map (`Native.java`'s key list updated) |
 | Windows | `XAudio2` (one engine per NSH engine; `IXAudio2SourceVoice` per playback over a mastering voice), Media Foundation's `IMFSourceReader` decodes to PCM at `Load`, on one decoding thread for the process | `IMFMediaEngine`, the class `native/video.rs` uses, audio-only (no video output) | |
 | Linux | GStreamer (`sound.rs`): decoded once off the main thread (`decodebin` into 48 kHz stereo floats, cut at the length allowed), played from memory by one live pipeline per engine, an `appsrc` per voice into an `audiomixer` pad (its volume; another rate resamples the samples once) | `gtk::MediaFile`, as `native.rs`'s video; GTK media streams have no rate, so a player's `rate` is ignored there | the `gstreamer`, `gstreamer-app` and `gstreamer-audio` crates (GTK already plays media through GStreamer; the review of #955 showed a stream per play could not keep `Sound`'s promise of decoding once and starting within a frame); GTK has no buffering signal, so `buffer` is reported only while a play waits for its load |
 | GPUI | not yet: `Environment::audio` off | not yet | |
@@ -323,6 +335,10 @@ not yet resumed. The platform reopens on the default device when it can and
 keeps the sounds loaded; `play` stays `void`, and an `AudioPlayer` that loses
 its output reports `error` `failed` once and goes `idle` rather than
 throwing. Only `available()` tells an app the platform cannot play at all.
+On Apple platforms `AVAudioEngine` raises an exception for some of these (an
+engine that runs without an IO cycle, while a Mac wakes up briefly):
+`nsh-platform-apple/src/sound_calls.m` catches it, and the engine stops until
+the next play.
 
 `AudioPlayer` on iOS, macOS, Android and Windows is **new code on the same
 engine classes `Video` uses**; `Video`'s view-bound code is not refactored

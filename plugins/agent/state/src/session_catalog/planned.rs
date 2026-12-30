@@ -148,6 +148,8 @@ impl PlannedCatalog {
         let mut record = Record {
             metadata,
             is_room: false,
+            home_room: None,
+            room_activity: RoomParticipantActivity::Idle,
             room_revision: None,
             has_active_children: false,
             ancestor_ids: Vec::new(),

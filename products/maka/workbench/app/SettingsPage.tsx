@@ -33,7 +33,8 @@ import {
   type JSX,
 } from 'nsh';
 import type { InputRef, ScrollRef, TextStyle, ViewRef } from 'nsh';
-import { Checkbox, Input, Select, Switch, Tab, Tabs } from 'nsh/base';
+import { Checkbox, Select, Switch, Tab, Tabs } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { Icon } from './Icon';
 import { DialogFooter, DialogHeader, hasOpenModalSurface, ModalDialog } from './ModalDialog';
@@ -68,6 +69,7 @@ import {
   menuRowStyle,
   motion,
   PILL,
+  prettyTextClass,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
@@ -77,6 +79,10 @@ import {
   controlShadow,
   SearchClearButton,
   stateLayer,
+  SWITCH_THUMB_CLASS,
+  SWITCH_TRACK_CLASS,
+  switchThumbStyle,
+  switchTrackStyle,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -122,9 +128,9 @@ export function useSettingsWide() {
 }
 const inset = settingsInset;
 const rowBoxStyle = {
-  minHeight: terminal ? 16 : 46,
+  minHeight: terminal ? 16 : 48,
   paddingHorizontal: inset,
-  paddingVertical: terminal ? 0 : 10,
+  paddingVertical: terminal ? 0 : 8,
 } as const;
 const rowStyle = {
   ...rowBoxStyle,
@@ -156,8 +162,6 @@ export const settingsSectionCardStyle = () =>
     ? { borderRadius: 0, ...raisedShadow() }
     : {
         backgroundColor: C.surface,
-        borderWidth: lineWidth(),
-        borderColor: C.lineSoft,
         borderRadius: radius(12),
       };
 /** Elevated interactive control fill resting inside a `C.surface` settings card. */
@@ -502,6 +506,7 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
 export function SettingsLede(props: { children: string }) {
   return (
     <Text
+      class={prettyTextClass}
       style={{
         ...descriptionStyle,
         color: C.muted,
@@ -578,6 +583,7 @@ export function SettingsSection(props: {
             </If>
             <If when={props.subtitle}>
               <Text
+                class={prettyTextClass}
                 style={{
                   ...descriptionStyle,
                   color: C.muted,
@@ -607,6 +613,7 @@ export function SettingsSection(props: {
       </View>
       <If when={props.note}>
         <Text
+          class={prettyTextClass}
           style={{
             ...descriptionStyle,
             color: props.noteWarns ? C.warning : C.muted,
@@ -688,7 +695,9 @@ function renderSettingsRow(
         {props.label}
       </Text>
       <If when={props.description}>
-        <Text style={{ ...descriptionStyle, color: C.muted }}>{props.description}</Text>
+        <Text class={prettyTextClass} style={{ ...descriptionStyle, color: C.muted }}>
+          {props.description}
+        </Text>
       </If>
       {props.detail}
     </View>
@@ -815,19 +824,10 @@ export function SettingsSwitchControl(props: {
         justifyContent: 'center',
         cursor: props.disabled || terminal ? undefined : 'pointer',
       }}
-      trackClass="w-[32px] h-[16px] p-[3px] flex-row items-center"
-      trackStyle={{
-        borderRadius: radius(PILL),
-        backgroundColor: props.checked && !props.disabled ? C.accent : C.pressed,
-        ...(terminal ? {} : { transition: `colors ${motion.hoverIn}ms ${motion.ease}` }),
-      }}
-      thumbClass="size-[10px] checked:translate-x-[16px] transition-transform duration-200 ease-[cubic-bezier(0.34,1.36,0.64,1)] motion-reduce:transition-none"
-      thumbStyle={{
-        // Inside the track's 3pt padding, so the two corners stay concentric.
-        borderRadius: Math.max(0, radius(PILL) - 3),
-        backgroundColor:
-          props.checked && !props.disabled ? C.onAccent : isDark() ? C.secondary : C.background,
-      }}
+      trackClass={SWITCH_TRACK_CLASS}
+      trackStyle={switchTrackStyle(props.checked, props.disabled)}
+      thumbClass={SWITCH_THUMB_CLASS}
+      thumbStyle={switchThumbStyle(props.checked, props.disabled)}
       hoverStyle={terminal || props.disabled ? undefined : { opacity: 0.85 }}
       activeStyle={terminal || props.disabled ? undefined : { opacity: 0.72 }}
       focusVisibleStyle={
@@ -914,7 +914,9 @@ export function SettingsSelect(props: {
       <View style={[{ flex: 1, minWidth: 0, gap: textGap }, { pointerEvents: 'none' }]}>
         <Text style={{ ...labelStyle, color: C.text }}>{props.label}</Text>
         <If when={props.description}>
-          <Text style={{ ...descriptionStyle, color: C.muted }}>{props.description}</Text>
+          <Text class={prettyTextClass} style={{ ...descriptionStyle, color: C.muted }}>
+            {props.description}
+          </Text>
         </If>
       </View>
       <Select
@@ -1476,7 +1478,9 @@ export function SettingsInput(props: {
       >
         <Text style={{ ...labelStyle, color: C.text }}>{props.label}</Text>
         <If when={props.description}>
-          <Text style={{ ...descriptionStyle, color: C.muted }}>{props.description}</Text>
+          <Text class={prettyTextClass} style={{ ...descriptionStyle, color: C.muted }}>
+            {props.description}
+          </Text>
         </If>
       </View>
       <View
@@ -1557,6 +1561,7 @@ export function SettingsInput(props: {
                 props.commit?.();
               }}
               masked={isMasked()}
+              holdToDictate={!props.masked}
               readonly={props.readonly || props.disabled}
               autoCapitalize="none"
               autoCorrect={false}
@@ -1626,7 +1631,9 @@ export function SettingsInput(props: {
           <Text style={{ ...descriptionStyle, color: C.danger }}>{props.error}</Text>
         </If>
         <If when={!props.error && props.note}>
-          <Text style={{ ...descriptionStyle, color: C.muted }}>{props.note}</Text>
+          <Text class={prettyTextClass} style={{ ...descriptionStyle, color: C.muted }}>
+            {props.note}
+          </Text>
         </If>
         <If when={!props.error && props.action}>
           <View style={{ flexDirection: 'row', alignItems: 'center' }}>

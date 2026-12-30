@@ -5,7 +5,10 @@
  * them too (ops 407, 408 and 409), for the core's components and the language
  * it reports. The browser's own `Intl` formats every language, so the
  * bundle's language data stays unused here. */
-export function createI18n(reactive, invoke, env) {
+export function createI18n(reactive, invoke, env, wake) {
+  // Queues work for the core, which only a pump of the engine takes: the app may be in a timer of the browser's,
+  // which nothing pumps after.
+  const write = (op, args) => { const result = invoke(op, args); wake(); return result; };
   let translations = Object.create(null);
   const version = reactive.signal(0);
   /** `key`'s text in `locale`, each shorter tag, then English. */
@@ -35,12 +38,12 @@ export function createI18n(reactive, invoke, env) {
       return text.replace(/%\{([^{}]+)\}/g, (pattern, name) => Object.hasOwn(args, name) ? String(args[name]) : pattern);
     },
     setLocale(locale) {
-      if (locale == null) { invoke(408, [null]); return; }
+      if (locale == null) { write(408, [null]); return; }
       let tag;
       try { [tag] = Intl.getCanonicalLocales(locale); } catch { tag = undefined; }
       if (typeof locale !== "string" || !tag) throw new RangeError('setLocale: expected a BCP 47 language tag ("zh-CN") or null');
       env.showLocale(tag);
-      invoke(408, [tag]);
+      write(408, [tag]);
     },
     availableLocales: () => { version(); return Object.keys(translations).sort(); },
     addTranslations(map) {
@@ -74,7 +77,7 @@ export function createI18n(reactive, invoke, env) {
       }
       translations = next;
       version.update(value => value + 1);
-      invoke(409, [JSON.stringify(added)]);
+      write(409, [JSON.stringify(added)]);
     },
   };
   return {
@@ -93,7 +96,7 @@ export function createI18n(reactive, invoke, env) {
       }
       translations = next;
       version.update(value => value + 1);
-      invoke(407, [json]);
+      write(407, [json]);
     },
   };
 }

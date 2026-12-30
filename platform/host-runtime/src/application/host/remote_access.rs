@@ -24,7 +24,8 @@ pub use maka_config::access::PairingInviteState;
 pub use maka_config::remote_access::{
     RelayAuthUpdate, RemoteAccessConfig, RemoteAccessUpdate, RemoteRelayUpdate, RemoteTransport,
 };
-use maka_remote_pairing::{RelayEndpoint, directory::ServerDeviceRole};
+use maka_remote_pairing::RelayEndpoint;
+pub use maka_remote_pairing::directory::ServerDeviceRole;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::{
@@ -330,6 +331,165 @@ impl BuiltinServerStatus {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct HostManagementReader(Arc<std::sync::OnceLock<std::sync::Weak<super::Host>>>);
+
+impl HostManagementReader {
+    pub(super) fn bind(&self, host: &Arc<super::Host>) {
+        let _ = self.0.set(Arc::downgrade(host));
+    }
+
+    /// Evaluate live Host management authority consistent with `Host::can_manage_host`.
+    pub async fn can_manage_host(
+        &self,
+        authority: &crate::application::HostCallerAuthority,
+    ) -> Result<bool> {
+        let Some(host) = self.0.get().and_then(std::sync::Weak::upgrade) else {
+            return Ok(false);
+        };
+        let host_authority = match authority {
+            crate::application::HostCallerAuthority::Local => super::Authority::Local,
+            crate::application::HostCallerAuthority::AuthenticatedPeer(peer_id) => {
+                super::Authority::AuthenticatedPeer {
+                    peer_id: peer_id.clone(),
+                }
+            }
+        };
+        host.can_manage_host(&host_authority).await
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct BuiltinServerReader(std::sync::Weak<Mutex<RuntimeState>>);
+
+impl Runtime {
+    pub(super) fn builtin_server_reader(&self) -> BuiltinServerReader {
+        BuiltinServerReader(Arc::downgrade(&self.state))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BuiltinServerTlsMode {
+    Disabled,
+    Automatic,
+    Custom,
+}
+
+impl BuiltinServerConfig {
+    pub fn parsed_bind_ip(&self) -> Option<std::net::IpAddr> {
+        self.bind_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+    }
+
+    pub fn effective_bind_ip(&self) -> std::result::Result<std::net::IpAddr, String> {
+        match self.bind_mode {
+            BuiltinServerBindMode::LocalOnly => {
+                Ok(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+            }
+            BuiltinServerBindMode::Network => {
+                Ok(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+            }
+            BuiltinServerBindMode::Custom => {
+                let raw = self
+                    .bind_ip
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Custom bind mode requires a valid IP address".to_owned())?;
+                raw.parse::<std::net::IpAddr>()
+                    .map_err(|_| format!("Invalid bind IP address: {raw}"))
+            }
+        }
+    }
+
+    pub fn has_custom_tls(&self) -> bool {
+        self.tls_cert_path.is_some() || self.tls_key_path.is_some()
+    }
+
+    pub fn tls_mode_for_bind_ip(&self, bind_ip: Option<std::net::IpAddr>) -> BuiltinServerTlsMode {
+        if self.allow_insecure_http || self.bind_mode == BuiltinServerBindMode::LocalOnly {
+            return BuiltinServerTlsMode::Disabled;
+        }
+        let custom_tls = self.has_custom_tls();
+        if bind_ip.is_some_and(|ip| ip.is_loopback()) && !custom_tls {
+            BuiltinServerTlsMode::Disabled
+        } else if custom_tls {
+            BuiltinServerTlsMode::Custom
+        } else {
+            BuiltinServerTlsMode::Automatic
+        }
+    }
+
+    pub fn tls_mode(&self) -> BuiltinServerTlsMode {
+        self.tls_mode_for_bind_ip(self.effective_bind_ip().ok())
+    }
+
+    pub fn uses_https_for_bind_ip(&self, bind_ip: std::net::IpAddr) -> bool {
+        self.tls_mode_for_bind_ip(Some(bind_ip)) != BuiltinServerTlsMode::Disabled
+    }
+
+    pub fn uses_https(&self) -> bool {
+        self.effective_bind_ip()
+            .is_ok_and(|bind_ip| self.uses_https_for_bind_ip(bind_ip))
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuiltinServerSummary {
+    enabled: bool,
+    state: BuiltinServerState,
+    bind_mode: BuiltinServerBindMode,
+    bind_ip: Option<std::net::IpAddr>,
+    api_port: u16,
+    relay_port: u16,
+    quic_port: Option<u16>,
+    advertise_host: Option<String>,
+    extra_hosts: Vec<String>,
+    tls_mode: BuiltinServerTlsMode,
+    allow_insecure_http: bool,
+    web_enabled: bool,
+    mirror_enabled: bool,
+    relay_auth_configured: bool,
+    notify_webhook_configured: bool,
+}
+
+impl BuiltinServerReader {
+    pub fn summary(&self) -> Option<BuiltinServerSummary> {
+        let state = self.0.upgrade()?;
+        let state = state.lock().unwrap();
+        let status = state.builtin_server.as_ref()?;
+        let config = &status.config;
+        let bind_ip = config.parsed_bind_ip();
+        let tls_mode = config.tls_mode();
+        let host = |s: &String| {
+            let trimmed = s.trim();
+            maka_network::is_bare_host(trimmed).then(|| trimmed.to_owned())
+        };
+        Some(BuiltinServerSummary {
+            enabled: config.enabled,
+            state: status.state,
+            bind_mode: config.bind_mode,
+            bind_ip,
+            api_port: config.api_port,
+            relay_port: config.relay_port,
+            quic_port: config.quic_port,
+            advertise_host: config.advertise_host.as_ref().and_then(host),
+            extra_hosts: config.extra_hosts.iter().filter_map(host).collect(),
+            tls_mode,
+            allow_insecure_http: config.allow_insecure_http,
+            web_enabled: config.web_enabled,
+            mirror_enabled: config.mirror_enabled,
+            relay_auth_configured: status.has_relay_auth_token,
+            notify_webhook_configured: config.notify_webhook.is_some(),
+        })
+    }
+}
+
 pub enum RemoteAccessCommand {
     Update {
         update: RemoteAccessUpdate,
@@ -377,7 +537,7 @@ pub(super) struct Runtime {
     directory_generation: AtomicU64,
     room_relays_watch: watch::Sender<u64>,
     server_roster: Mutex<Option<ServerRoster>>,
-    state: Mutex<RuntimeState>,
+    state: Arc<Mutex<RuntimeState>>,
 }
 
 impl Default for Runtime {
@@ -389,7 +549,7 @@ impl Default for Runtime {
             directory_generation: AtomicU64::new(0),
             room_relays_watch,
             server_roster: Mutex::new(None),
-            state: Mutex::new(RuntimeState::default()),
+            state: Arc::default(),
         }
     }
 }
@@ -406,7 +566,7 @@ struct RuntimeState {
     cli_overrides: CliOverrides,
     sas_generation: u64,
     sas: Option<SasNotice>,
-    builtin_server: BuiltinServerStatus,
+    builtin_server: Option<BuiltinServerStatus>,
     external_server: Option<ExternalServerStatus>,
 }
 
@@ -953,7 +1113,7 @@ impl Host {
     }
 
     pub fn set_builtin_server_status(&self, status: BuiltinServerStatus) {
-        self.remote_access.state.lock().unwrap().builtin_server = status.redacted();
+        self.remote_access.state.lock().unwrap().builtin_server = Some(status.redacted());
     }
 
     pub fn set_external_server_status(&self, status: Option<ExternalServerStatus>) {
@@ -968,7 +1128,8 @@ impl Host {
             .lock()
             .unwrap()
             .builtin_server
-            .clone())
+            .clone()
+            .unwrap_or_default())
     }
 
     pub(super) fn clear_peer_sas(&self, peer: &PeerId) {
@@ -1181,13 +1342,14 @@ impl Host {
             None => None,
         };
         let state = self.remote_access.state.lock().unwrap();
+        let builtin_status = state.builtin_server.clone().unwrap_or_default();
         let directory_role = if state.external_server.is_some() {
             DirectoryRole::Joined
-        } else if state.builtin_server.blocked_reason
+        } else if builtin_status.blocked_reason
             == Some(BuiltinServerBlockedReason::InvalidMembership)
         {
             DirectoryRole::InvalidMembership
-        } else if state.builtin_server.config.enabled {
+        } else if builtin_status.config.enabled {
             DirectoryRole::Builtin
         } else {
             DirectoryRole::None
@@ -1264,9 +1426,81 @@ impl Host {
                 .filter(|notice| now.saturating_sub(notice.at) < 120_000)
                 .cloned(),
             error,
-            builtin_status: state.builtin_server.clone(),
+            builtin_status,
             cli_overrides: state.cli_overrides,
             external_server: state.external_server.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_server_config_trims_bind_ip_and_shares_tls_mode_with_https_check() {
+        let custom_loopback = BuiltinServerConfig {
+            bind_mode: BuiltinServerBindMode::Custom,
+            bind_ip: Some(" 127.0.0.1 ".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            custom_loopback.parsed_bind_ip(),
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+        );
+        assert_eq!(
+            custom_loopback.effective_bind_ip(),
+            Ok(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+        );
+        assert_eq!(custom_loopback.tls_mode(), BuiltinServerTlsMode::Disabled);
+        assert!(!custom_loopback.uses_https());
+
+        let custom_loopback_tls = BuiltinServerConfig {
+            tls_cert_path: Some("/cert.pem".into()),
+            ..custom_loopback.clone()
+        };
+        assert_eq!(custom_loopback_tls.tls_mode(), BuiltinServerTlsMode::Custom);
+        assert!(custom_loopback_tls.uses_https());
+
+        let custom_loopback_insecure = BuiltinServerConfig {
+            allow_insecure_http: true,
+            ..custom_loopback_tls
+        };
+        assert_eq!(
+            custom_loopback_insecure.tls_mode(),
+            BuiltinServerTlsMode::Disabled
+        );
+        assert!(!custom_loopback_insecure.uses_https());
+
+        let network_default = BuiltinServerConfig::default();
+        assert_eq!(network_default.tls_mode(), BuiltinServerTlsMode::Automatic);
+        assert!(network_default.uses_https());
+
+        let state = Arc::new(Mutex::new(RuntimeState::default()));
+        state.lock().unwrap().builtin_server = Some(BuiltinServerStatus {
+            config: BuiltinServerConfig {
+                enabled: true,
+                bind_mode: BuiltinServerBindMode::Custom,
+                bind_ip: Some(" 127.0.0.1 ".into()),
+                advertise_host: Some("api_key_secret".into()),
+                extra_hosts: vec![
+                    " 192.168.1.9 ".into(),
+                    "::1".into(),
+                    "api_key_secret".into(),
+                    "user:pw@invalid".into(),
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let reader = BuiltinServerReader(Arc::downgrade(&state));
+        let summary = serde_json::to_value(reader.summary().expect("summary")).unwrap();
+        assert_eq!(summary["bindIp"], "127.0.0.1");
+        assert_eq!(summary["tlsMode"], "disabled");
+        assert!(summary["advertiseHost"].is_null());
+        assert_eq!(
+            summary["extraHosts"],
+            serde_json::json!(["192.168.1.9", "::1"])
+        );
     }
 }

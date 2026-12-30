@@ -390,7 +390,7 @@ impl Headless {
         let (sets, before) = (history.sets, history.shown.clone());
         history.depth = at;
         let mut popped = 0;
-        while at + popped < have && self.go_back(true) {
+        while at + popped < have && self.go_back() {
             popped += 1;
         }
         let kept = at + popped < have;

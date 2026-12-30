@@ -999,8 +999,8 @@ impl TerminalController {
             } else {
                 let typed = if text.starts_with(sent.as_str()) {
                     text[sent.len()..].to_owned()
-                } else if sent.starts_with(text) {
-                    "\x7f".repeat(sent[text.len()..].chars().count())
+                } else if let Some(rest) = sent.strip_prefix(text) {
+                    "\x7f".repeat(rest.chars().count())
                 } else {
                     let shared: usize = sent
                         .chars()

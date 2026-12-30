@@ -137,12 +137,12 @@ pub(super) fn lookup_with_encoding(
     }))
 }
 pub(super) fn original(c: &Connection, source: &CopySource) -> Result<Material, StoreError> {
-    let (scope, id) = match &source.proof {
-        SourceProof::Session { scope, id, .. } => (ArtifactReadScope::from(scope.clone()), id),
-        SourceProof::Run { scope, id, .. } => (ArtifactReadScope::from(scope.clone()), id),
-    };
-    let material = lookup(c, &scope, id)?
-        .ok_or_else(|| invalid("copy source no longer has original canonical evidence"))?;
+    let material = match &source.proof {
+        SourceProof::Session { scope, id, .. } => lookup(c, &scope.clone().into(), id)?,
+        SourceProof::Run { scope, id, .. } => lookup(c, &scope.clone().into(), id)?,
+        SourceProof::Snapshot { scope, id, .. } => imported(c, scope, id, false)?,
+    }
+    .ok_or_else(|| invalid("copy source no longer has original canonical evidence"))?;
     if material.record != source.record || material.proof != source.proof {
         return Err(StoreError::EventConflict);
     }
@@ -152,100 +152,128 @@ pub(super) struct Resolve {
     pub scope: SessionScope,
     pub id_or_prefix: String,
 }
-fn prefix_end(prefix: &str) -> Option<String> {
-    for (offset, character) in prefix.char_indices().rev() {
-        let next = match character {
-            '\u{10ffff}' => continue,
-            '\u{d7ff}' => '\u{e000}',
-            _ => char::from_u32(u32::from(character) + 1)
-                .expect("nonmaximum Unicode scalar has a successor outside the surrogate gap"),
-        };
-        let mut end = prefix[..offset].to_owned();
-        end.push(next);
-        return Some(end);
+pub(super) fn imported(
+    c: &Connection,
+    scope: &SessionScope,
+    key: &str,
+    prefix: bool,
+) -> Result<Option<Material>, StoreError> {
+    let mut candidates =
+        crate::session_history::snapshot::imported_artifacts(c, &scope.owner, &scope.session, key)?
+            .into_iter();
+    let Some(item) = candidates.next() else {
+        return Ok(None);
+    };
+    let id = &item.record.artifact.id;
+    if !prefix && id != key {
+        return Ok(None);
     }
-    None
+    if let Some(other) = candidates.next() {
+        if other.record.artifact.id == *id {
+            return Err(invalid("snapshot artifact identity is ambiguous"));
+        }
+        if id != key {
+            return Err(invalid("artifact id prefix is ambiguous"));
+        }
+    }
+    Ok(Some(Material {
+        rowid: item.rowid,
+        proof: SourceProof::Snapshot {
+            scope: scope.clone(),
+            id: id.clone(),
+            adoption: item.adoption,
+            snapshot: item.snapshot,
+        },
+        record: item.record,
+        provenance: None,
+    }))
 }
+
 impl Query for Resolve {
     type Output = Option<Artifact>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         identity(&self.scope.session)?;
-        identity(&self.id_or_prefix)?;
+        let key = &self.id_or_prefix;
+        identity(key)?;
         let owner = serde_json::to_string(&self.scope.owner)?;
-        let exact:Option<String>=c.query_row("SELECT artifact FROM agent_artifacts INDEXED BY agent_artifacts_owner WHERE owner=? AND session=? AND artifact=?",params![owner,self.scope.session,self.id_or_prefix],|row|row.get(0)).optional()?;
-        let id = match exact {
-            Some(id) => id,
-            None => {
-                let ids = if let Some(end) = prefix_end(&self.id_or_prefix) {
-                    c.prepare_cached("SELECT artifact FROM agent_artifacts INDEXED BY agent_artifacts_owner WHERE owner=? AND session=? AND artifact>=? AND artifact<? ORDER BY artifact LIMIT 2")?.query_map(params![owner,self.scope.session,self.id_or_prefix,end],|row|row.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?
-                } else {
-                    c.prepare_cached("SELECT artifact FROM agent_artifacts INDEXED BY agent_artifacts_owner WHERE owner=? AND session=? AND artifact>=? ORDER BY artifact LIMIT 2")?.query_map(params![owner,self.scope.session,self.id_or_prefix],|row|row.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?
-                };
-                let mut ids = ids.into_iter();
-                let Some(id) = ids.next() else {
-                    return Ok(None);
-                };
-                if ids.next().is_some() {
-                    return Err(invalid("artifact id prefix is ambiguous"));
-                }
-                id
-            }
+        let mut statement = c.prepare_cached(
+            "SELECT artifact FROM agent_artifacts INDEXED BY agent_artifacts_owner
+             WHERE owner=? AND session=? AND artifact>=? ORDER BY artifact LIMIT 2",
+        )?;
+        let mut live = statement.query_map(params![owner, self.scope.session, key], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let first = live.next().transpose()?.filter(|id| id.starts_with(key));
+        let historical = imported(c, &self.scope, key, first.as_ref() != Some(key))?;
+        let Some(id) = first else {
+            return Ok(historical.map(|item| item.record.artifact));
         };
-        let session_scope = ArtifactReadScope::from(self.scope.clone());
-        if let Some(material) = lookup(c, &session_scope, &id)? {
-            return Ok(Some(material.record.artifact));
+        if id != *key {
+            if let Some(item) = &historical
+                && item.record.artifact.id == *key
+            {
+                return Ok(Some(item.record.artifact.clone()));
+            }
+            if live
+                .next()
+                .transpose()?
+                .is_some_and(|next| next.starts_with(key))
+                || historical
+                    .as_ref()
+                    .is_some_and(|item| item.record.artifact.id != id)
+            {
+                return Err(invalid("artifact id prefix is ambiguous"));
+            }
         }
-        // Tool metadata remains owned by its original canonical producer. This
-        // verification does not turn the selected descriptor into a byte grant.
-        let scope =
-            ArtifactReadScope::from(producer_scope(c, self.scope, &id)?.ok_or_else(|| {
-                invalid("artifact index has no original canonical registration or producer")
-            })?);
-        let material = lookup(c, &scope, &id)?
-            .ok_or_else(|| invalid("artifact original producer evidence is unavailable"))?;
+        let material = local(c, &self.scope, &id)?.ok_or_else(|| {
+            invalid("artifact index has no original canonical registration or producer")
+        })?;
+        if historical.is_some_and(|item| item.record != material.record) {
+            return Err(StoreError::EventConflict);
+        }
         Ok(Some(material.record.artifact))
     }
 }
+
+pub(super) enum Scope {
+    Bound(ArtifactReadScope),
+    Reference(SessionScope),
+}
+impl Scope {
+    fn get(&self, c: &Connection, id: &str) -> Result<Option<Material>, StoreError> {
+        match self {
+            Self::Bound(scope) => lookup(c, scope, id),
+            Self::Reference(scope) => match local(c, scope, id)? {
+                Some(material) => Ok(Some(material)),
+                None => imported(c, scope, id, false),
+            },
+        }
+    }
+}
+
 pub(super) struct Get {
-    pub scope: ArtifactReadScope,
+    pub scope: Scope,
     pub id: String,
 }
 impl Query for Get {
     type Output = Option<PublishedArtifact>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        Ok(lookup(c, &self.scope, &self.id)?.map(|item| item.record))
+        Ok(self.scope.get(c, &self.id)?.map(|item| item.record))
     }
 }
 pub(super) struct Source {
-    pub scope: ArtifactReadScope,
+    pub scope: Scope,
     pub id: String,
     pub root: DataWriter,
 }
 impl Query for Source {
     type Output = Option<CopySource>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        Ok(lookup(c, &self.scope, &self.id)?.map(|item| CopySource {
+        Ok(self.scope.get(c, &self.id)?.map(|item| CopySource {
             record: item.record,
             proof: item.proof,
             root: self.root,
         }))
-    }
-}
-pub(super) struct ReferenceSource {
-    pub scope: SessionScope,
-    pub id: String,
-    pub root: DataWriter,
-}
-impl Query for ReferenceSource {
-    type Output = Option<CopySource>;
-    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        let scope = reference_scope(c, self.scope, &self.id)?;
-        Source {
-            scope,
-            id: self.id,
-            root: self.root,
-        }
-        .execute(c)
     }
 }
 pub(super) struct ListProducedForRun {
@@ -296,51 +324,14 @@ pub(super) fn producer_scope(
     }))
 }
 
-fn reference_scope(
-    c: &Connection,
-    scope: SessionScope,
-    id: &str,
-) -> Result<ArtifactReadScope, StoreError> {
-    Ok(match producer_scope(c, scope.clone(), id)? {
-        Some(run) => run.into(),
-        None => scope.into(),
-    })
-}
-pub(super) struct ReferenceDescriptor {
-    pub scope: SessionScope,
-    pub id: String,
-}
-impl Query for ReferenceDescriptor {
-    type Output = Option<PublishedArtifact>;
-    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        Get {
-            scope: reference_scope(c, self.scope, &self.id)?,
-            id: self.id,
-        }
-        .execute(c)
-    }
-}
-pub(super) struct ReferenceChunk {
-    pub scope: SessionScope,
-    pub id: String,
-    pub offset: u64,
-    pub limit: u32,
-}
-impl Query for ReferenceChunk {
-    type Output = Option<ArtifactChunk>;
-    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        let scope = reference_scope(c, self.scope, &self.id)?;
-        Chunk {
-            scope,
-            id: self.id,
-            offset: self.offset,
-            limit: self.limit,
-        }
-        .execute(c)
+fn local(c: &Connection, scope: &SessionScope, id: &str) -> Result<Option<Material>, StoreError> {
+    match producer_scope(c, scope.clone(), id)? {
+        Some(run) => lookup(c, &run.into(), id),
+        None => lookup(c, &scope.clone().into(), id),
     }
 }
 pub(super) struct Chunk {
-    pub scope: ArtifactReadScope,
+    pub scope: Scope,
     pub id: String,
     pub offset: u64,
     pub limit: u32,
@@ -351,7 +342,7 @@ impl Query for Chunk {
         if !(1..=1_048_576).contains(&self.limit) {
             return Err(invalid("artifact chunk limit must be 1..=1048576"));
         }
-        let Some(material) = lookup(c, &self.scope, &self.id)? else {
+        let Some(material) = self.scope.get(c, &self.id)? else {
             return Ok(None);
         };
         let total = material.record.payload.bytes;
@@ -375,27 +366,8 @@ impl Query for Chunk {
         }))
     }
 }
-pub(super) struct ReferenceWithContent<F> {
-    pub scope: SessionScope,
-    pub id: String,
-    pub read: F,
-}
-impl<T: Send + 'static, F: FnOnce(&Artifact, &mut dyn Read) -> T + Send + 'static> Query
-    for ReferenceWithContent<F>
-{
-    type Output = Option<T>;
-    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        let scope = reference_scope(c, self.scope, &self.id)?;
-        WithContent {
-            scope,
-            id: self.id,
-            read: self.read,
-        }
-        .execute(c)
-    }
-}
 pub(super) struct WithContent<F> {
-    pub scope: ArtifactReadScope,
+    pub scope: Scope,
     pub id: String,
     pub read: F,
 }
@@ -404,7 +376,7 @@ impl<T: Send + 'static, F: FnOnce(&Artifact, &mut dyn Read) -> T + Send + 'stati
 {
     type Output = Option<T>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        let Some(material) = lookup(c, &self.scope, &self.id)? else {
+        let Some(material) = self.scope.get(c, &self.id)? else {
             return Ok(None);
         };
         let mut blob = maka_event_log::content::open_by_id(c, material.rowid)?;
@@ -419,28 +391,8 @@ impl<T: Send + 'static, F: FnOnce(&Artifact, &mut dyn Read) -> T + Send + 'stati
     }
 }
 
-pub(super) struct ReferenceWithPublishedContent<F> {
-    pub scope: SessionScope,
-    pub id: String,
-    pub read: F,
-}
-impl<T: Send + 'static, F: FnOnce(&PublishedArtifact, &mut dyn Read) -> T + Send + 'static> Query
-    for ReferenceWithPublishedContent<F>
-{
-    type Output = Option<T>;
-    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        let scope = reference_scope(c, self.scope, &self.id)?;
-        WithPublishedContent {
-            scope,
-            id: self.id,
-            read: self.read,
-        }
-        .execute(c)
-    }
-}
-
 pub(super) struct WithPublishedContent<F> {
-    pub scope: ArtifactReadScope,
+    pub scope: Scope,
     pub id: String,
     pub read: F,
 }
@@ -449,7 +401,7 @@ impl<T: Send + 'static, F: FnOnce(&PublishedArtifact, &mut dyn Read) -> T + Send
 {
     type Output = Option<T>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        let Some(material) = lookup(c, &self.scope, &self.id)? else {
+        let Some(material) = self.scope.get(c, &self.id)? else {
             return Ok(None);
         };
         let mut blob = maka_event_log::content::open_by_id(c, material.rowid)?;

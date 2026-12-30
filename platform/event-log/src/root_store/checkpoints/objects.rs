@@ -193,6 +193,20 @@ impl Objects {
                 Err(error) => return Err(error.into()),
             }
         }
+        if request
+            .publication
+            .workspace
+            .as_ref()
+            .is_some_and(|capture| capture.include_git)
+        {
+            let path = self.staging(request, "git")?;
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path)?,
+                Ok(_) => return Err(invalid("invalid Git staging directory")),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         File::open(self.directory.join("staging"))?.sync_all()?;
         Ok(())
     }

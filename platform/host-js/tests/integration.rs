@@ -1371,12 +1371,22 @@ async fn management_install_and_auto_wire_host_ui_and_tool_provider_entries() {
                 .unwrap();
             call.start().await.unwrap();
             match call.receive().await.unwrap() {
-                Reply::Finished { result, cleanup } => {
+                Reply::Finished {
+                    result: Ok(val),
+                    cleanup,
+                } => {
                     cleanup.unwrap();
-                    let val = result.unwrap();
                     if val["listed"]["tools"].as_array().is_some_and(|t| !t.is_empty()) {
                         break val;
                     }
+                }
+                Reply::Finished {
+                    result: Err(err),
+                    cleanup,
+                } if err == "unknown request import provider"
+                    || err == "Host request was revoked" =>
+                {
+                    cleanup.unwrap();
                 }
                 Reply::BindingRetired { cleanup, .. } => {
                     cleanup.unwrap();
@@ -1467,12 +1477,22 @@ async fn management_install_and_auto_wire_host_ui_and_tool_provider_entries() {
                 .unwrap();
             call.start().await.unwrap();
             match call.receive().await.unwrap() {
-                Reply::Finished { result, cleanup } => {
+                Reply::Finished {
+                    result: Ok(val),
+                    cleanup,
+                } => {
                     cleanup.unwrap();
-                    let val = result.unwrap();
                     if val["listed"]["tools"].as_array().is_some_and(|t| !t.is_empty()) {
                         break val;
                     }
+                }
+                Reply::Finished {
+                    result: Err(err),
+                    cleanup,
+                } if err == "unknown request import provider"
+                    || err == "Host request was revoked" =>
+                {
+                    cleanup.unwrap();
                 }
                 Reply::BindingRetired { cleanup, .. } => {
                     cleanup.unwrap();
@@ -4119,6 +4139,57 @@ const pluginDir = path.join(repo, 'plugins', 'application', 'stage-browser');
     )
     .expect("control contract");
 
+    let mgmt_pkg = make_package(
+        "test.stage_browser.management",
+        Declaration {
+            host: Some(EntryDeclaration {
+                implementation: Implementation::Native {
+                    implementation: maka_host_runtime::application::management::DEPLOYMENT_MANAGER
+                        .into(),
+                },
+                configuration:
+                    json!({"type": "object", "properties": {}, "additionalProperties": false})
+                        .into(),
+                imports: BTreeMap::new(),
+                exports: BTreeMap::from([(
+                    "Management".into(),
+                    Export {
+                        contract:
+                            maka_plugin_core::deployment::management::deployment_manager_contract(),
+                        availability: Availability::Required,
+                    },
+                )]),
+            }),
+            hosts: BTreeMap::new(),
+            ui: None,
+            composition: None,
+        },
+        vec![],
+    );
+    let mgmt_gateway_pkg = make_package(
+        "test.stage_browser.mgmt_gateway",
+        Declaration {
+            host: Some(EntryDeclaration {
+                implementation: Implementation::Native {
+                    implementation: "test.stage_browser.gateway.native".into(),
+                },
+                configuration: json!({"type": "object"}).into(),
+                imports: BTreeMap::from([(
+                    "management".into(),
+                    Import {
+                        contract:
+                            maka_plugin_core::deployment::management::deployment_manager_contract(),
+                        cardinality: Cardinality::One,
+                    },
+                )]),
+                exports: BTreeMap::new(),
+            }),
+            hosts: BTreeMap::new(),
+            ui: None,
+            composition: None,
+        },
+        vec![],
+    );
     let gateway_pkg = make_package(
         "test.stage_browser.gateway",
         Declaration {
@@ -4132,14 +4203,14 @@ const pluginDir = path.join(repo, 'plugins', 'application', 'stage-browser');
                         "tools".into(),
                         Import {
                             contract: tools_contract,
-                            cardinality: Cardinality::One,
+                            cardinality: Cardinality::Optional,
                         },
                     ),
                     (
                         "control".into(),
                         Import {
                             contract: control_contract,
-                            cardinality: Cardinality::One,
+                            cardinality: Cardinality::Optional,
                         },
                     ),
                 ]),
@@ -4179,6 +4250,9 @@ const pluginDir = path.join(repo, 'plugins', 'application', 'stage-browser');
         .unwrap(),
     );
     let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+    let stage_browser_key = Uuid::new_v4();
+    let mgmt_key = Uuid::new_v4();
+    let mgmt_gateway_key = Uuid::new_v4();
     let gateway_key = Uuid::new_v4();
     let deployment = Uuid::new_v4();
     let source = store
@@ -4187,8 +4261,21 @@ const pluginDir = path.join(repo, 'plugins', 'application', 'stage-browser');
             0,
             serde_json::from_value(json!({
                 "instances": {
+                    "management": {
+                        "key": mgmt_key,
+                        "package": {"source": "pinned", "package": mgmt_pkg.application_ref()},
+                        "usePackage": "host"
+                    },
+                    "mgmt-gateway": {
+                        "key": mgmt_gateway_key,
+                        "package": {"source": "pinned", "package": mgmt_gateway_pkg.application_ref()},
+                        "usePackage": "host",
+                        "bindings": {
+                            "management": [{"kind": "instance", "path": ["management"], "export": "Management"}]
+                        }
+                    },
                     "stage-browser": {
-                        "key": Uuid::new_v4(),
+                        "key": stage_browser_key,
                         "package": {"source": "pinned", "package": stage_browser_pkg.application_ref()},
                         "usePackage": "host"
                     },
@@ -4205,13 +4292,21 @@ const pluginDir = path.join(repo, 'plugins', 'application', 'stage-browser');
             }))
             .unwrap(),
             vec![],
-            vec![stage_browser_pkg, gateway_pkg],
+            vec![mgmt_pkg, mgmt_gateway_pkg, stage_browser_pkg, gateway_pkg],
         )
         .await
         .unwrap();
 
     let configuration = Configuration::PublicHost {
         endpoints: serde_json::from_value(json!({
+            "management": {
+                "consumer": [mgmt_gateway_key],
+                "import": "management",
+                "grant": {
+                    "methods": ["instances", "setEnabled"],
+                    "recovery": false
+                }
+            },
             "tools": {
                 "consumer": [gateway_key],
                 "import": "tools",
@@ -4224,7 +4319,7 @@ const pluginDir = path.join(repo, 'plugins', 'application', 'stage-browser');
                 "consumer": [gateway_key],
                 "import": "control",
                 "grant": {
-                    "methods": ["snapshot", "pollOpenRequests"],
+                    "methods": ["snapshot", "watchOpenRequests"],
                     "recovery": false
                 }
             }
@@ -4242,7 +4337,7 @@ const pluginDir = path.join(repo, 'plugins', 'application', 'stage-browser');
         deployment,
         native,
         Some(maka_host_js::factory(Default::default())),
-        configuration,
+        configuration.clone(),
         Options {
             lifecycle_mode: LifecycleMode::Ephemeral,
             ..Default::default()
@@ -4269,7 +4364,7 @@ const pluginDir = path.join(repo, 'plugins', 'application', 'stage-browser');
         async move { host.serve(local, None, stop).await }
     });
 
-    let client = Client::connect(&address, None).await.unwrap();
+    let mut client = Client::connect(&address, None).await.unwrap();
 
     async fn call_query(
         client: &Client,
@@ -4359,25 +4454,36 @@ const pluginDir = path.join(repo, 'plugins', 'application', 'stage-browser');
     .await
     .unwrap();
     assert_eq!(opened["isError"], json!(false));
-    assert_eq!(opened["content"]["ok"], json!(true));
+    assert_eq!(opened["content"]["ok"], json!(false));
+    assert_eq!(opened["content"]["openedInStage"], json!(false));
+    assert_eq!(opened["content"]["queued"], json!(true));
+    assert_eq!(opened["content"]["reason"], json!("no_active_stage_ui"));
     assert_eq!(
         opened["content"]["url"],
         json!("https://example.com/stage-browser-abi")
     );
 
-    let polled = call_query(
-        &client,
-        "control",
-        "pollOpenRequests",
-        json!({
-            "afterSeq": 0,
-            "bootId": boot_id,
-            "timeoutMs": 1000
-        }),
-    )
-    .await
-    .unwrap();
-    let requests = polled["requests"].as_array().expect("requests array");
+    let mut sub = client
+        .call(
+            "control",
+            "watchOpenRequests".into(),
+            json!({
+                "afterSeq": 0,
+                "bootId": boot_id,
+            }),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    sub.start().await.unwrap();
+    assert!(matches!(sub.receive().await.unwrap(), Reply::Subscribed));
+    let initial_event = match sub.pull().await.unwrap() {
+        Reply::Item { value } => value,
+        other => panic!("expected initial subscription item, got {other:?}"),
+    };
+    let requests = initial_event["requests"]
+        .as_array()
+        .expect("requests array");
     assert_eq!(requests.len(), 1);
     assert_eq!(
         requests[0]["url"],
@@ -4386,6 +4492,76 @@ const pluginDir = path.join(repo, 'plugins', 'application', 'stage-browser');
     assert_eq!(requests[0]["title"], json!("ABI Check"));
     assert_eq!(requests[0]["newTab"], json!(true));
     assert_eq!(requests[0]["sessionId"], json!("sess-abi"));
+
+    // An active watchOpenRequests subscription is a passive observation: idle checks
+    // allowing observations (used by desktop auto-updater) must still report idle.
+    let epoch = client.epoch();
+    assert!(
+        Client::is_idle(&address, epoch, true).await.unwrap(),
+        "active stage-browser subscription must not block passive-observation idle checks"
+    );
+    assert!(
+        !Client::is_idle(&address, epoch, false).await.unwrap(),
+        "strict idle check without allow_observations must still observe the active stream"
+    );
+
+    // While subscribed, BrowserOpen delivers immediately and reports ok: true.
+    let live_opened = call_mutation(
+        &client,
+        "tools",
+        "callTool",
+        json!({
+            "name": "BrowserOpen",
+            "arguments": {
+                "url": "https://example.com/stage-browser-live",
+                "title": "Live Delivery",
+                "newTab": false
+            },
+            "sessionId": "sess-abi"
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(live_opened["isError"], json!(false));
+    assert_eq!(live_opened["content"]["ok"], json!(true));
+    assert_eq!(live_opened["content"]["openedInStage"], json!(true));
+
+    let live_event = match sub.pull().await.unwrap() {
+        Reply::Item { value } => value,
+        other => panic!("expected live subscription item, got {other:?}"),
+    };
+    assert_eq!(
+        live_event["requests"][0]["url"],
+        json!("https://example.com/stage-browser-live")
+    );
+
+    // Cancelling the subscription must immediately deregister the subscriber (no ghost waiter).
+    let cancel_reply = tokio::time::timeout(Duration::from_secs(3), sub.cancel())
+        .await
+        .expect("subscription cancel must not wait for a timeout")
+        .unwrap();
+    assert!(matches!(cancel_reply, Reply::Finished { .. }));
+
+    let after_disconnect = call_mutation(
+        &client,
+        "tools",
+        "callTool",
+        json!({
+            "name": "BrowserOpen",
+            "arguments": { "url": "https://example.com/after-disconnect" },
+            "sessionId": "sess-abi"
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(after_disconnect["isError"], json!(false));
+    assert_eq!(after_disconnect["content"]["ok"], json!(false));
+    assert_eq!(after_disconnect["content"]["openedInStage"], json!(false));
+    assert_eq!(after_disconnect["content"]["queued"], json!(true));
+    assert_eq!(
+        after_disconnect["content"]["reason"],
+        json!("no_active_stage_ui")
+    );
 
     let blocked = call_mutation(
         &client,
@@ -4402,8 +4578,174 @@ const pluginDir = path.join(repo, 'plugins', 'application', 'stage-browser');
     assert_eq!(blocked["isError"], json!(true));
     assert_eq!(blocked["content"]["reason"], json!("unsupported_scheme"));
 
+    // Re-open an active subscription, then disable and re-enable stage-browser while
+    // the subscription is active: disable must complete promptly without stalling and
+    // re-enable must resume delivering live BrowserOpen requests on a fresh bootId.
+    let mut sub2 = client
+        .call(
+            "control",
+            "watchOpenRequests".into(),
+            json!({
+                "afterSeq": 3,
+                "bootId": boot_id,
+            }),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    sub2.start().await.unwrap();
+    assert!(matches!(sub2.receive().await.unwrap(), Reply::Subscribed));
+    assert!(matches!(sub2.pull().await.unwrap(), Reply::Item { .. }));
+
+    let instances_resp = call_query(&client, "management", "instances", json!({"kind": "start"}))
+        .await
+        .unwrap();
+    let stage_instance_id = instances_resp["instances"]
+        .as_array()
+        .expect("instances array")
+        .iter()
+        .find(|entry| entry["path"] == json!(["stage-browser"]))
+        .expect("stage-browser instance")["instance"]
+        .clone();
+
+    let rev0 = instances_resp["source"]["revision"].as_u64().unwrap();
+    let disabled_resp = tokio::time::timeout(
+        Duration::from_secs(3),
+        call_mutation(
+            &client,
+            "management",
+            "setEnabled",
+            json!({
+                "expectedRevision": rev0,
+                "instance": stage_instance_id,
+                "enabled": false
+            }),
+        ),
+    )
+    .await
+    .expect("disabling stage-browser with active subscription must not stall")
+    .unwrap();
+    assert_eq!(disabled_resp["status"], json!("committed"));
+    let closed_reply = tokio::time::timeout(Duration::from_secs(3), sub2.pull())
+        .await
+        .expect("active subscription must close promptly when plugin is disabled")
+        .unwrap();
+    assert!(matches!(
+        closed_reply,
+        Reply::Finished { .. } | Reply::Aborted { .. } | Reply::BindingRetired { .. }
+    ));
+    drop(sub2);
+
+    let rev1 = disabled_resp["value"]["revision"].as_u64().unwrap();
+    let reenabled_resp = tokio::time::timeout(
+        Duration::from_secs(3),
+        call_mutation(
+            &client,
+            "management",
+            "setEnabled",
+            json!({
+                "expectedRevision": rev1,
+                "instance": stage_instance_id,
+                "enabled": true
+            }),
+        ),
+    )
+    .await
+    .expect("re-enabling stage-browser must complete promptly")
+    .unwrap();
+    assert_eq!(reenabled_resp["status"], json!("committed"));
+
+    // Re-enabled stage-browser reconciles asynchronously; wait until watchOpenRequests
+    // attaches to the replacement activation and yields a fresh bootId.
+    let (mut sub3, reenabled_initial) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if client.refresh().await.is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            }
+            let mut sub = match client
+                .call(
+                    "control",
+                    "watchOpenRequests".into(),
+                    json!({
+                        "afterSeq": 3,
+                        "bootId": boot_id,
+                    }),
+                    Default::default(),
+                )
+                .await
+            {
+                Ok(sub) => sub,
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    continue;
+                }
+            };
+            if sub.start().await.is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            }
+            match sub.receive().await {
+                Ok(Reply::Subscribed) => {
+                    if let Ok(Reply::Item { value }) = sub.pull().await {
+                        break (sub, value);
+                    }
+                }
+                Ok(Reply::BindingRetired { cleanup, .. }) => {
+                    cleanup.unwrap();
+                }
+                _ => {}
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("re-enabled stage-browser must accept watchOpenRequests promptly");
+    assert_ne!(
+        reenabled_initial["bootId"].as_str().unwrap(),
+        boot_id,
+        "re-enabled stage-browser must establish a fresh bootId"
+    );
+
+    let reopened = call_mutation(
+        &client,
+        "tools",
+        "callTool",
+        json!({
+            "name": "BrowserOpen",
+            "arguments": { "url": "https://example.com/after-reenable" },
+            "sessionId": "sess-abi"
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reopened["isError"], json!(false));
+    assert_eq!(reopened["content"]["ok"], json!(true));
+    assert_eq!(reopened["content"]["openedInStage"], json!(true));
+    let reopened_event = match sub3.pull().await.unwrap() {
+        Reply::Item { value } => value,
+        other => panic!("expected live item after re-enable, got {other:?}"),
+    };
+    assert_eq!(
+        reopened_event["requests"][0]["url"],
+        json!("https://example.com/after-reenable")
+    );
+
+    // Passive-observation idle retirement tears down the plugin and host immediately.
+    let retired = tokio::time::timeout(
+        Duration::from_secs(3),
+        Client::retire_if_idle_allowing_observations(&address, epoch),
+    )
+    .await
+    .expect("idle retirement with active stage-browser subscription must not stall")
+    .unwrap();
+    assert!(retired);
+    drop(sub3);
     drop(client);
-    stop.cancel();
-    server.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("host server must shut down promptly after idle retirement")
+        .unwrap()
+        .unwrap();
     store.drain().await;
 }

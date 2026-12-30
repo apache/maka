@@ -43,3 +43,35 @@ export async function revealFromLauncher(
   if (launcher.opened() && !(await launcher.close())) return;
   reveal();
 }
+
+export const AUTO_COPY_APP_PATH_STORAGE_KEY = 'maka.permissions.autoCopyAppPath';
+
+const MACOS_APP_BUNDLE_PATH = /^\/(?:[^/\u0000-\u001f\u007f]+\/)*[^/\u0000-\u001f\u007f]+\.app$/i;
+
+export function permissionBundlePath(
+  subject: 'desktop' | 'host',
+  desktop: { readonly supported: boolean; readonly bundlePath?: string | null } | null | undefined,
+  host:
+    | {
+        readonly local: boolean;
+        readonly status?: {
+          readonly supported?: boolean;
+          readonly bundlePath?: string | null;
+        } | null;
+      }
+    | null
+    | undefined,
+): string | null {
+  const raw =
+    subject === 'desktop'
+      ? desktop?.supported
+        ? desktop.bundlePath
+        : null
+      : host?.local && host.status?.supported === true
+        ? host.status.bundlePath
+        : null;
+  if (typeof raw !== 'string' || raw !== raw.trim()) return null;
+  return MACOS_APP_BUNDLE_PATH.test(raw) ? raw : null;
+}
+
+export const parseAutoCopyAppPathPreference = (raw: string | null | undefined) => raw === 'true';

@@ -17,18 +17,26 @@
  * under the License.
  */
 
+mod continue_session;
 mod interactive;
+mod spec_fallback;
 
+pub(in crate::owner) use self::continue_session::is_direct_message_target;
 pub(in crate::owner) use self::interactive::is_desktop_only_settings_approval;
 
+use self::continue_session::{
+    ChannelRouteStore, execute_channel_command, extract_desktop_run_reply,
+    format_bound_session_unavailable, load_continuable_session, parse_channel_command,
+};
 use self::interactive::{AddressablePrompt, AssignedPrompt, InteractiveTracker, ReplyDecision};
-use super::{BotOutboxRead, Owner};
+use super::{BakaOutboxRead, Owner};
 use maka_agent_api::contract::{
-    AttachmentRejection, AttachmentUploadResult, BotMessage, BotOpened, BotRejection,
+    AttachmentRejection, AttachmentUploadResult, BakaMessage, BakaOpened, BakaRejection,
     InteractionRejection, InteractionResult, SendRejection, SendResult,
 };
 use maka_agent_facts::{
     configuration::ModelSelection,
+    durable::{RunId, Terminal},
     executor::BackendPreference,
     interaction::{InteractionAnswer, InteractionRequest},
     language::Language,
@@ -61,6 +69,15 @@ use uuid::Uuid;
 
 const BRIDGE_FALLBACK_POLL: Duration = Duration::from_secs(5);
 
+struct BakaChoiceReply<'a> {
+    session_id: &'a str,
+    sequence: u64,
+    choice_id: &'a str,
+    selected_option_ids: &'a [String],
+    note: Option<&'a str>,
+    inbox_operation_id: Uuid,
+}
+
 fn derive_upload_operation_id(inbox_operation_id: Uuid, index: usize) -> Uuid {
     let mut hasher = Sha256::new();
     hasher.update(b"maka.channel.upload.v1\0");
@@ -89,7 +106,11 @@ fn combine_text_and_notes(text: &str, notes: &[String]) -> String {
 
 enum TurnState {
     Pending,
-    Running { turn_id: String, terminal: bool },
+    Running {
+        run: RunId,
+        turn_id: String,
+        terminal: Option<Terminal>,
+    },
     Aborted,
 }
 
@@ -193,8 +214,6 @@ impl SupervisorBackoff {
 #[serde(rename_all = "camelCase")]
 struct ChannelWorkerSessionMeta {
     #[serde(default)]
-    parent_session_id: Option<String>,
-    #[serde(default)]
     title: String,
 }
 
@@ -214,11 +233,11 @@ fn log_feedback(
     );
 }
 
-fn bot_rejection_label(reason: BotRejection) -> &'static str {
+fn baka_rejection_label(reason: BakaRejection) -> &'static str {
     match reason {
-        BotRejection::Disabled => "disabled",
-        BotRejection::CreationRejected => "creation_rejected",
-        BotRejection::NoWorkspace => "no_workspace",
+        BakaRejection::Disabled => "disabled",
+        BakaRejection::CreationRejected => "creation_rejected",
+        BakaRejection::NoWorkspace => "no_workspace",
     }
 }
 
@@ -232,15 +251,15 @@ fn send_rejection_label(reason: SendRejection) -> &'static str {
     }
 }
 
-fn parse_bot_opened(value: Value) -> Result<String, BackendError> {
-    match serde_json::from_value::<BotOpened>(value) {
-        Ok(BotOpened::Opened { session_id, .. }) => Ok(session_id),
-        Ok(BotOpened::Rejected { reason }) => Err(BackendError::Terminal(format!(
-            "channel_bot_rejected: {}",
-            bot_rejection_label(reason)
+fn parse_baka_opened(value: Value) -> Result<String, BackendError> {
+    match serde_json::from_value::<BakaOpened>(value) {
+        Ok(BakaOpened::Opened { session_id, .. }) => Ok(session_id),
+        Ok(BakaOpened::Rejected { reason }) => Err(BackendError::Terminal(format!(
+            "channel_baka_rejected: {}",
+            baka_rejection_label(reason)
         ))),
         Err(error) => Err(BackendError::Terminal(format!(
-            "channel_bot_response_invalid: {error}"
+            "channel_baka_response_invalid: {error}"
         ))),
     }
 }
@@ -315,7 +334,7 @@ async fn wait_root_change(rx: Option<&mut RootSubscription>) -> bool {
 
 impl Owner {
     pub(super) fn start_channels(self: &Arc<Self>) {
-        if !self.settings.bot {
+        if !self.settings.baka {
             return;
         }
         let owner = self.clone();
@@ -446,10 +465,11 @@ impl Owner {
         let mut config_changes = self.configuration.subscribe_changes();
         let mut queue_changes = Some(self.store.subscribe_topic(CommitTopic::Queue));
         let mut run_changes = Some(self.store.subscribe_topic(CommitTopic::RunFinished));
-        let mut bot_watch_changes = Some(self.store.subscribe_topic(CommitTopic::BotWatches));
-        let mut bot_changes = Some(self.bot_changes());
+        let mut baka_watch_changes = Some(self.store.subscribe_topic(CommitTopic::BakaWatches));
+        let mut baka_changes = Some(self.baka_changes());
         let mut interaction_changes = self.durable.interactions().subscribe().ok();
         let mut interactive_tracker = InteractiveTracker::default();
+        let route_store = ChannelRouteStore::new(self.store.clone(), self.prefix.clone());
         while !stop.is_cancelled() {
             if let Some(rx) = config_changes.as_mut() {
                 rx.borrow_and_update();
@@ -460,10 +480,10 @@ impl Owner {
             if let Some(rx) = run_changes.as_mut() {
                 rx.borrow_and_update();
             }
-            if let Some(rx) = bot_watch_changes.as_mut() {
+            if let Some(rx) = baka_watch_changes.as_mut() {
                 rx.borrow_and_update();
             }
-            if let Some(rx) = bot_changes.as_mut() {
+            if let Some(rx) = baka_changes.as_mut() {
                 rx.borrow_and_update();
             }
             if let Some(rx) = interaction_changes.as_mut() {
@@ -480,7 +500,12 @@ impl Owner {
                 .sync_pending_interactions(&account, &mut interactive_tracker)
                 .await;
             let interactive_reply = self
-                .dispatch_interactive_replies(&account, &stop, &mut interactive_tracker)
+                .dispatch_interactive_replies(
+                    &account,
+                    &route_store,
+                    &stop,
+                    &mut interactive_tracker,
+                )
                 .await;
             // Drain all queued interactive replies and never dispatch a queued inbox item
             // newer than what dispatch_interactive_replies inspected in this iteration.
@@ -489,9 +514,17 @@ impl Owner {
                     outcome @ (DispatchOutcome::Waiting | DispatchOutcome::Idle),
                     max_inspected,
                 )) => {
-                    let inbound = self
-                        .dispatch_pending_once(&account, max_inspected, &stop)
+                    let command_outcome = self
+                        .dispatch_channel_commands(&account, &route_store, max_inspected, &stop)
                         .await;
+                    let inbound = match command_outcome {
+                        Ok(DispatchOutcome::Progressed) => Ok(DispatchOutcome::Progressed),
+                        Ok(DispatchOutcome::Idle | DispatchOutcome::Waiting) => {
+                            self.dispatch_pending_once(&account, &route_store, max_inspected, &stop)
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    };
                     (Ok(outcome), inbound)
                 }
                 Ok((DispatchOutcome::Progressed, _)) => {
@@ -534,8 +567,8 @@ impl Owner {
                 || config_changes.is_none()
                 || queue_changes.is_none()
                 || run_changes.is_none()
-                || bot_watch_changes.is_none()
-                || bot_changes.is_none()
+                || baka_watch_changes.is_none()
+                || baka_changes.is_none()
                 || interaction_changes.is_none();
             tokio::select! {
                 _ = stop.cancelled() => break,
@@ -554,14 +587,14 @@ impl Owner {
                         run_changes = None;
                     }
                 }
-                alive = wait_root_change(bot_watch_changes.as_mut()) => {
+                alive = wait_root_change(baka_watch_changes.as_mut()) => {
                     if !alive {
-                        bot_watch_changes = None;
+                        baka_watch_changes = None;
                     }
                 }
-                alive = wait_watch(bot_changes.as_mut()) => {
+                alive = wait_watch(baka_changes.as_mut()) => {
                     if !alive {
-                        bot_changes = None;
+                        baka_changes = None;
                     }
                 }
                 alive = wait_watch(interaction_changes.as_mut()) => {
@@ -659,15 +692,15 @@ impl Owner {
         result
     }
 
-    async fn channel_open_bot(
+    async fn channel_open_baka(
         &self,
         operation: Uuid,
         stop: &CancellationToken,
     ) -> Result<String, BackendError> {
         let opened = self
-            .channel_mutation("openBot", json!({}), operation, stop)
+            .channel_mutation("openBaka", json!({}), operation, stop)
             .await?;
-        parse_bot_opened(opened)
+        parse_baka_opened(opened)
     }
 
     async fn channel_default_backend(
@@ -860,7 +893,7 @@ impl Owner {
         &self,
         account: &WorkerAccount,
         session_id: &str,
-        chunk: &BotMessage,
+        chunk: &BakaMessage,
     ) -> Result<Option<(String, Vec<ChannelAttachmentRef>)>, String> {
         let caps = ChannelMediaCapabilities::for_kind(&account.channel_kind);
         let mut staged: Vec<ChannelAttachmentRef> = Vec::new();
@@ -990,9 +1023,10 @@ impl Owner {
                 }
             }
         }
-        let body = super::bot::combine_bot_message_text_and_choices(
+        let channel_text = spec_fallback::format_channel_text(&chunk.text);
+        let body = super::baka::combine_baka_message_text_and_choices(
             chunk.sequence,
-            &chunk.text,
+            &channel_text,
             chunk.choices.as_ref(),
         );
         let text = combine_text_and_notes(&body, &degraded_notes);
@@ -1021,8 +1055,9 @@ impl Owner {
                     return Ok(TurnState::Aborted);
                 };
                 Ok(TurnState::Running {
+                    run,
                     turn_id: view.spec.turn_id,
-                    terminal: view.terminal.is_some(),
+                    terminal: view.terminal,
                 })
             }
             MessageResolution::Pending => Ok(TurnState::Pending),
@@ -1057,9 +1092,82 @@ impl Owner {
         Ok(DispatchOutcome::Progressed)
     }
 
+    async fn dispatch_channel_commands(
+        &self,
+        account: &WorkerAccount,
+        route_store: &ChannelRouteStore,
+        max_inspected_sequence: i64,
+        stop: &CancellationToken,
+    ) -> Result<DispatchOutcome, String> {
+        let deployment = self.data_source.deployment;
+        let queued = self
+            .configuration
+            .channel_queued_inbox(deployment, account.id, account.generation, 0, 64)
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut blocked_senders: HashSet<(String, String)> = HashSet::new();
+        for pending in queued {
+            if pending.sequence > max_inspected_sequence {
+                break;
+            }
+            let sender_key = (pending.conversation_id.clone(), pending.sender_id.clone());
+            if pending.session_id.is_some() {
+                continue;
+            }
+            if !pending.attachments.is_empty() {
+                blocked_senders.insert(sender_key);
+                continue;
+            }
+            let Some(command) = parse_channel_command(&pending.text) else {
+                blocked_senders.insert(sender_key);
+                continue;
+            };
+            if blocked_senders.contains(&sender_key) {
+                continue;
+            }
+            let authorized = self
+                .configuration
+                .channel_authorized(
+                    deployment,
+                    account.id,
+                    account.generation,
+                    pending.conversation_id.clone(),
+                    pending.sender_id.clone(),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            if !authorized {
+                return self
+                    .fail_channel_inbox(
+                        account,
+                        &pending,
+                        InboxFinalStatus::Rejected,
+                        "sender_unauthorized",
+                    )
+                    .await;
+            }
+            let language = self.channel_language().await;
+            let reply_text = execute_channel_command(
+                self,
+                route_store,
+                account,
+                &pending,
+                command,
+                language,
+                stop,
+            )
+            .await?;
+            return self
+                .complete_interactive_inbox(account, &pending, reply_text)
+                .await;
+        }
+        Ok(DispatchOutcome::Idle)
+    }
+
     async fn dispatch_pending_once(
         &self,
         account: &WorkerAccount,
+        route_store: &ChannelRouteStore,
         max_inspected_sequence: i64,
         stop: &CancellationToken,
     ) -> Result<DispatchOutcome, String> {
@@ -1074,7 +1182,7 @@ impl Owner {
         };
         if pending.submitted.is_none() && pending.sequence > max_inspected_sequence {
             // A queued message arrived after dispatch_interactive_replies took its snapshot;
-            // yield so the next iteration inspects it before sending to MakaBot.
+            // yield so the next iteration inspects it before sending to MakaBaka.
             return Ok(DispatchOutcome::Progressed);
         }
         let authorized = self
@@ -1115,26 +1223,79 @@ impl Owner {
             log_feedback(account, pending.sequence, FeedbackStage::Typing, None);
         }
         if pending.session_id.is_none() {
-            let mut open_op = *pending.operation_id.as_bytes();
-            open_op[0] ^= 0x80;
-            let session = match self.channel_open_bot(Uuid::from_bytes(open_op), stop).await {
-                Ok(session) => session,
-                Err(BackendError::Terminal(reason)) => {
-                    return self
-                        .fail_channel_inbox(account, &pending, InboxFinalStatus::Failed, &reason)
-                        .await;
+            let routed_desktop = if is_direct_message_target(
+                &account.channel_kind,
+                &pending.conversation_id,
+                &pending.sender_id,
+                &pending.reply_target,
+            ) {
+                let (revision, mut state) = route_store
+                    .load(account.id, &pending.conversation_id, &pending.sender_id)
+                    .await?;
+                if let Some(target_id) = state.target_session_id.clone() {
+                    if load_continuable_session(self, &target_id).await?.is_some() {
+                        Some(target_id)
+                    } else {
+                        state.target_session_id = None;
+                        route_store
+                            .save(
+                                account.id,
+                                &pending.conversation_id,
+                                &pending.sender_id,
+                                revision,
+                                &state,
+                            )
+                            .await?;
+                        let language = self.channel_language().await;
+                        return self
+                            .complete_interactive_inbox(
+                                account,
+                                &pending,
+                                format_bound_session_unavailable(language),
+                            )
+                            .await;
+                    }
+                } else {
+                    None
                 }
-                Err(BackendError::Transient(reason)) => return Err(reason),
+            } else {
+                None
             };
-            let head = self
-                .bot_outbox(&BotOutboxRead {
-                    session_id: Some(session.clone()),
-                    after: 0,
-                    before: None,
-                    tail: false,
-                    limit: 0,
-                })
-                .await?;
+
+            let (session, initial_cursor) = if let Some(desktop_session) = routed_desktop {
+                (desktop_session, 0u64)
+            } else {
+                let mut open_op = *pending.operation_id.as_bytes();
+                open_op[0] ^= 0x80;
+                let session = match self
+                    .channel_open_baka(Uuid::from_bytes(open_op), stop)
+                    .await
+                {
+                    Ok(session) => session,
+                    Err(BackendError::Terminal(reason)) => {
+                        return self
+                            .fail_channel_inbox(
+                                account,
+                                &pending,
+                                InboxFinalStatus::Failed,
+                                &reason,
+                            )
+                            .await;
+                    }
+                    Err(BackendError::Transient(reason)) => return Err(reason),
+                };
+                let head = self
+                    .baka_outbox(&BakaOutboxRead {
+                        session_id: Some(session.clone()),
+                        after: 0,
+                        before: None,
+                        tail: false,
+                        limit: 0,
+                    })
+                    .await?;
+                (session, head.through)
+            };
+
             if !self
                 .configuration
                 .channel_inbox_prepare(
@@ -1143,7 +1304,7 @@ impl Owner {
                     account.generation,
                     pending.sequence,
                     session.clone(),
-                    head.through,
+                    initial_cursor,
                 )
                 .await
                 .map_err(|error| error.to_string())?
@@ -1151,7 +1312,7 @@ impl Owner {
                 return Ok(DispatchOutcome::Idle);
             }
             pending.session_id = Some(session);
-            pending.outbox_cursor = head.through;
+            pending.outbox_cursor = initial_cursor;
         }
         if pending.submitted.is_none() {
             let session = pending
@@ -1195,7 +1356,7 @@ impl Owner {
         // When the head inbox is waiting (e.g. a queued IM message behind an active desktop Run),
         // also advance any later already-dispatched inboxes (such as a steered choice reply) so
         // their live Run replies are forwarded without head-of-line blocking; channel_outbox_enqueue
-        // guarantees per-(recipient, session, bot_outbox_sequence) delivery-fact idempotency.
+        // guarantees per-(recipient, session, baka_outbox_sequence) delivery-fact idempotency.
         let later_dispatched = self
             .configuration
             .channel_dispatched_inboxes(
@@ -1247,22 +1408,94 @@ impl Owner {
             .submitted
             .as_ref()
             .ok_or("channel_submission_missing")?;
-        let (turn_id, terminal) = match self.channel_turn_state(session, message_id).await? {
-            TurnState::Pending => return Ok(DispatchOutcome::Waiting),
-            TurnState::Running { turn_id, terminal } => (turn_id, terminal),
-            TurnState::Aborted => {
-                return self
-                    .fail_channel_inbox(
-                        account,
-                        pending,
-                        InboxFinalStatus::Failed,
-                        "bot_turn_aborted",
+        let (run, turn_id, terminal_state) =
+            match self.channel_turn_state(session, message_id).await? {
+                TurnState::Pending => return Ok(DispatchOutcome::Waiting),
+                TurnState::Running {
+                    run,
+                    turn_id,
+                    terminal,
+                } => (run, turn_id, terminal),
+                TurnState::Aborted => {
+                    return self
+                        .fail_channel_inbox(
+                            account,
+                            pending,
+                            InboxFinalStatus::Failed,
+                            "baka_turn_aborted",
+                        )
+                        .await;
+                }
+            };
+        let terminal = terminal_state.is_some();
+        self.baka.load().await.map_err(|error| error.to_string())?;
+        if !self.baka.is_or_was(session).await? {
+            let Some(settled) = terminal_state else {
+                return Ok(DispatchOutcome::Waiting);
+            };
+            // channel_outbox_enqueue deduplicates submitted turns by
+            // (account, conversation, sender, session, baka_outbox_sequence); using the
+            // monotonic inbox sequence keeps retries idempotent across turns on the same session.
+            let reply_seq = u64::try_from(pending.sequence).unwrap_or(1).max(1);
+            if pending.outbox_cursor < reply_seq {
+                let allowed = self
+                    .configuration
+                    .channel_authorized(
+                        deployment,
+                        account.id,
+                        account.generation,
+                        pending.conversation_id.clone(),
+                        pending.sender_id.clone(),
                     )
-                    .await;
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if !allowed {
+                    return self
+                        .fail_channel_inbox(
+                            account,
+                            pending,
+                            InboxFinalStatus::Rejected,
+                            "sender_unauthorized",
+                        )
+                        .await;
+                }
+                let language = self.channel_language().await;
+                let reply_text =
+                    extract_desktop_run_reply(self, session, run, settled, language).await?;
+                let enqueued = self
+                    .configuration
+                    .channel_outbox_enqueue(
+                        deployment,
+                        account.id,
+                        account.generation,
+                        pending.sequence,
+                        reply_seq,
+                        reply_text,
+                        Vec::new(),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if !enqueued {
+                    return Ok(DispatchOutcome::Idle);
+                }
+                pending.outbox_cursor = reply_seq;
             }
-        };
+            self.configuration
+                .channel_inbox_advance(
+                    deployment,
+                    account.id,
+                    account.generation,
+                    pending.sequence,
+                    pending.outbox_cursor,
+                    Some(InboxFinalStatus::Completed),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            log_feedback(account, pending.sequence, FeedbackStage::Completed, None);
+            return Ok(DispatchOutcome::Progressed);
+        }
         let outbox = self
-            .bot_outbox(&BotOutboxRead {
+            .baka_outbox(&BakaOutboxRead {
                 session_id: Some(session.clone()),
                 after: pending.outbox_cursor,
                 before: None,
@@ -1386,8 +1619,8 @@ impl Owner {
         &self,
         account: &WorkerAccount,
     ) -> Result<DispatchOutcome, String> {
-        self.bot.load().await.map_err(|error| error.to_string())?;
-        let Some(bot_session) = self.bot.session() else {
+        self.baka.load().await.map_err(|error| error.to_string())?;
+        let Some(baka_session) = self.baka.session() else {
             return Ok(DispatchOutcome::Idle);
         };
         let deployment = self.data_source.deployment;
@@ -1397,7 +1630,7 @@ impl Owner {
                 deployment,
                 account.id,
                 account.generation,
-                bot_session.clone(),
+                baka_session.clone(),
             )
             .await
             .map_err(|error| error.to_string())?
@@ -1406,8 +1639,8 @@ impl Owner {
         };
         let min_cursor = if targets.unanchored > 0 {
             let head = self
-                .bot_outbox(&BotOutboxRead {
-                    session_id: Some(bot_session.clone()),
+                .baka_outbox(&BakaOutboxRead {
+                    session_id: Some(baka_session.clone()),
                     after: 0,
                     before: None,
                     tail: false,
@@ -1420,7 +1653,7 @@ impl Owner {
                     deployment,
                     account.id,
                     account.generation,
-                    bot_session.clone(),
+                    baka_session.clone(),
                     head.through,
                 )
                 .await
@@ -1436,8 +1669,8 @@ impl Owner {
             cursor
         };
         let outbox = self
-            .bot_outbox(&BotOutboxRead {
-                session_id: Some(bot_session.clone()),
+            .baka_outbox(&BakaOutboxRead {
+                session_id: Some(baka_session.clone()),
                 after: min_cursor,
                 before: None,
                 tail: false,
@@ -1460,8 +1693,8 @@ impl Owner {
                     prev_proactive
                 } else {
                     let flag = self
-                        .bot
-                        .is_proactive_call(&bot_session, &chunk.message_id)
+                        .baka
+                        .is_proactive_call(&baka_session, &chunk.message_id)
                         .await?;
                     last_call = Some((chunk.message_id.as_str(), flag));
                     flag
@@ -1471,7 +1704,7 @@ impl Owner {
                 continue;
             }
             let Some((text, staged_attachments)) = self
-                .prepare_channel_outbound(account, &bot_session, chunk)
+                .prepare_channel_outbound(account, &baka_session, chunk)
                 .await?
             else {
                 return Ok(DispatchOutcome::Idle);
@@ -1488,7 +1721,7 @@ impl Owner {
                     deployment,
                     account.id,
                     account.generation,
-                    bot_session.clone(),
+                    baka_session.clone(),
                     chunk.sequence,
                     text,
                     staged_attachments,
@@ -1520,7 +1753,7 @@ impl Owner {
                     deployment,
                     account.id,
                     account.generation,
-                    bot_session,
+                    baka_session,
                     through,
                 )
                 .await
@@ -1542,53 +1775,6 @@ impl Owner {
         }
     }
 
-    async fn room_triggered(&self, run: maka_agent_facts::durable::RunId) -> Result<bool, String> {
-        use maka_agent_facts::{durable::Trigger, input::RunInput, message::MessageOrigin};
-        let mut pending = vec![run];
-        let mut seen = BTreeSet::new();
-        while let Some(run) = pending.pop() {
-            if !seen.insert(run) {
-                continue;
-            }
-            let Some(view) = self
-                .durable
-                .find_run(run)
-                .await
-                .map_err(|e| e.to_string())?
-            else {
-                continue;
-            };
-            match view.spec.trigger {
-                Trigger::Continuation { source } | Trigger::CheckpointHandoff { source } => {
-                    pending.push(source)
-                }
-                Trigger::Message { .. } => {
-                    if let RunInput::Message {
-                        source_messages, ..
-                    } = self
-                        .run_content(run, &view.spec.input)
-                        .await
-                        .map_err(|e| e.to_string())?
-                    {
-                        for source in source_messages {
-                            match source.message.origin {
-                                Some(
-                                    MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. },
-                                ) => return Ok(true),
-                                Some(MessageOrigin::Session { execution, .. }) => {
-                                    pending.push(execution.run_id)
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(false)
-    }
-
     async fn collect_channel_prompts(
         &self,
         account: &WorkerAccount,
@@ -1608,7 +1794,8 @@ impl Owner {
                     match self.channel_turn_state(&session_id, &message_id).await? {
                         TurnState::Running {
                             turn_id,
-                            terminal: false,
+                            terminal: None,
+                            ..
                         } => Some(ActiveTurn {
                             session_id,
                             turn_id,
@@ -1635,30 +1822,28 @@ impl Owner {
                 active_turn_keys: HashSet::new(),
             });
         }
-        self.bot.load().await.map_err(|error| error.to_string())?;
+        self.baka.load().await.map_err(|error| error.to_string())?;
 
-        let bot_session = self.bot.session();
+        let baka_session = self.baka.session();
         let active_session = active_turn
             .as_ref()
             .map(|active| active.session_id.as_str());
         let mut candidate_workers = BTreeSet::new();
-        if bot_session.is_some() {
+        if baka_session.is_some() {
             for record in &pending_records {
                 let session_id = record.execution.session_id.as_str();
-                if bot_session.as_deref() != Some(session_id) && active_session != Some(session_id)
+                if baka_session.as_deref() != Some(session_id) && active_session != Some(session_id)
                 {
                     candidate_workers.insert(record.execution.session_id.clone());
                 }
             }
         }
         let mut worker_titles: HashMap<String, Option<String>> = HashMap::new();
-        if let Some(bot) = &bot_session
-            && !candidate_workers.is_empty()
-        {
+        if !candidate_workers.is_empty() {
             let mut watched_candidates = Vec::new();
             for worker in candidate_workers {
                 if self
-                    .bot
+                    .baka
                     .has_watch(&worker)
                     .await
                     .map_err(|error| error.to_string())?
@@ -1673,11 +1858,9 @@ impl Owner {
                     .await
                     .map_err(|_| "agent_store_unavailable")?;
                 for (worker, stored) in stored_sessions {
-                    if !stored.archived
-                        && stored.configuration.parent_session_id.as_deref() == Some(bot.as_str())
-                    {
-                        let title = (!stored.configuration.title.trim().is_empty())
-                            .then(|| stored.configuration.title);
+                    if !stored.archived {
+                        let raw_title = stored.configuration.title;
+                        let title = (!raw_title.trim().is_empty()).then_some(raw_title);
                         worker_titles.insert(worker, title);
                     }
                 }
@@ -1693,9 +1876,12 @@ impl Owner {
                 continue;
             }
             let session_id = record.execution.session_id.as_str();
-            let (is_worker, worker_title) = if bot_session.as_deref() == Some(session_id)
-                || active_session == Some(session_id)
-            {
+            let matches_active_turn = active_turn.as_ref().is_some_and(|active| {
+                active.session_id == record.execution.session_id
+                    && active.turn_id == record.execution.turn_id
+            });
+            let is_baka_session = baka_session.as_deref() == Some(session_id);
+            let (is_worker, worker_title) = if is_baka_session || matches_active_turn {
                 (false, None)
             } else if let Some(title) = worker_titles.get(session_id) {
                 (true, title.clone())
@@ -1732,10 +1918,6 @@ impl Owner {
                     answer,
                 ));
             }
-            let matches_active_turn = active_turn.as_ref().is_some_and(|active| {
-                active.session_id == record.execution.session_id
-                    && active.turn_id == record.execution.turn_id
-            });
             raw_prompts.push((
                 is_worker,
                 interactive::build_pending_prompt(
@@ -1799,7 +1981,10 @@ impl Owner {
                 if let Some(active) = &active_turn {
                     targets.insert((active.conversation_id.clone(), active.sender_id.clone()));
                 }
-            } else {
+            } else if baka_session.as_deref()
+                == Some(item.prompt.record.execution.session_id.as_str())
+                || worker_titles.contains_key(item.prompt.record.execution.session_id.as_str())
+            {
                 for recipient in &proactive_recipients {
                     targets.insert((
                         recipient.conversation_id.clone(),
@@ -1954,16 +2139,19 @@ impl Owner {
         }
     }
 
-    async fn channel_respond_bot_choice(
+    async fn channel_respond_baka_choice(
         &self,
-        session_id: &str,
-        sequence: u64,
-        choice_id: &str,
-        selected_option_ids: &[String],
-        note: Option<&str>,
-        inbox_operation_id: Uuid,
+        reply: BakaChoiceReply<'_>,
         stop: &CancellationToken,
-    ) -> Result<crate::contract::BotChoiceRespondResult, BackendError> {
+    ) -> Result<crate::contract::BakaChoiceRespondResult, BackendError> {
+        let BakaChoiceReply {
+            session_id,
+            sequence,
+            choice_id,
+            selected_option_ids,
+            note,
+            inbox_operation_id,
+        } = reply;
         let mut payload = json!({
             "sessionId": session_id,
             "sequence": sequence,
@@ -1976,11 +2164,11 @@ impl Owner {
         // Reuse `pending.operation_id` directly so `channel_inbox_contains_operation`
         // returns true and the enqueued user decision message retains `from_channel = true`.
         let raw = self
-            .channel_mutation("respondBotChoice", payload, inbox_operation_id, stop)
+            .channel_mutation("respondBakaChoice", payload, inbox_operation_id, stop)
             .await?;
         serde_json::from_value(raw).map_err(|error| {
             BackendError::Terminal(format!(
-                "channel_respond_bot_choice_response_invalid: {error}"
+                "channel_respond_baka_choice_response_invalid: {error}"
             ))
         })
     }
@@ -2047,6 +2235,7 @@ impl Owner {
     async fn dispatch_interactive_replies(
         &self,
         account: &WorkerAccount,
+        route_store: &ChannelRouteStore,
         stop: &CancellationToken,
         tracker: &mut InteractiveTracker,
     ) -> Result<(DispatchOutcome, i64), String> {
@@ -2086,8 +2275,14 @@ impl Owner {
             .collect();
         tracker.prune_settled(&live_keys, &live_targets, now);
         let language = self.channel_language().await;
+        let baka_session = if collected.assigned.is_empty() {
+            None
+        } else {
+            self.baka.session()
+        };
         let mut delivery_cache: HashMap<(String, String, String), Option<InteractionDelivery>> =
             HashMap::new();
+        let mut route_target_cache: HashMap<(String, String), Option<String>> = HashMap::new();
 
         let mut page = first_page;
         loop {
@@ -2099,7 +2294,11 @@ impl Owner {
                 if !pending.attachments.is_empty() {
                     continue;
                 }
+                if pending.session_id.is_none() && parse_channel_command(&pending.text).is_some() {
+                    continue;
+                }
                 let key = (pending.conversation_id.clone(), pending.sender_id.clone());
+                let mut current_route_target: Option<&Option<String>> = None;
                 let mut addressable = Vec::new();
                 for item in &collected.assigned {
                     let targeted = collected
@@ -2109,6 +2308,37 @@ impl Owner {
                     if !targeted {
                         continue;
                     }
+                    let route_target = match current_route_target {
+                        Some(target) => target,
+                        None => {
+                            if !route_target_cache.contains_key(&key) {
+                                let loaded = if is_direct_message_target(
+                                    &account.channel_kind,
+                                    &pending.conversation_id,
+                                    &pending.sender_id,
+                                    &pending.reply_target,
+                                ) {
+                                    route_store
+                                        .load(
+                                            account.id,
+                                            &pending.conversation_id,
+                                            &pending.sender_id,
+                                        )
+                                        .await?
+                                        .1
+                                        .target_session_id
+                                } else {
+                                    None
+                                };
+                                route_target_cache.insert(key.clone(), loaded);
+                            }
+                            let target = route_target_cache
+                                .get(&key)
+                                .expect("route_target_cache inserted");
+                            current_route_target = Some(target);
+                            target
+                        }
+                    };
                     let cache_key = (
                         pending.conversation_id.clone(),
                         pending.sender_id.clone(),
@@ -2132,44 +2362,62 @@ impl Owner {
                         delivery_cache.insert(cache_key, status);
                         status
                     };
-                    let bare_reply_eligible = matches!(
-                        delivery,
-                        Some(InteractionDelivery::Delivered { delivered_at })
-                            if pending.updated_at >= delivered_at
-                                && pending.updated_at >= item.prompt.record.created_at
-                    );
+                    let matches_current_route = match route_target.as_deref() {
+                        Some(bound_session) => {
+                            item.prompt.record.execution.session_id == bound_session
+                        }
+                        None => {
+                            baka_session.as_deref()
+                                == Some(item.prompt.record.execution.session_id.as_str())
+                                || item.prompt.worker_title.is_some()
+                        }
+                    };
+                    let bare_reply_eligible = matches_current_route
+                        && matches!(
+                            delivery,
+                            Some(InteractionDelivery::Delivered { delivered_at })
+                                if pending.updated_at >= delivered_at
+                                    && pending.updated_at >= item.prompt.record.created_at
+                        );
                     addressable.push(AddressablePrompt {
                         assigned: item.clone(),
-                        is_active_turn: collected.active_turn_keys.contains(&item.prompt.dedup_key),
+                        is_active_turn: matches_current_route
+                            && collected.active_turn_keys.contains(&item.prompt.dedup_key),
                         bare_reply_eligible,
                     });
                 }
                 // Route explicit `D<sequence> ...` inline choice card replies through the
-                // shared Host `respondBotChoice` path ONLY when:
+                // shared Host `respondBakaChoice` path ONLY when:
                 // 1. It does not collide with an active interactive short ID;
-                // 2. `D<sequence>` matches an actual existing choice card in Bot outbox;
+                // 2. `D<sequence>` matches an actual existing choice card in Baka outbox;
                 // 3. The body carries an explicit option token or `other <note>` subcommand
                 //    (ordinary chat like "D3 怎么画柱状图" passes straight through to normal IM chat).
-                if let Some(cmd) = super::bot::parse_bot_choice_im_command(&pending.text) {
+                if let Some(cmd) = super::baka::parse_baka_choice_im_command(&pending.text) {
                     let collides_active_interactive = addressable
                         .iter()
                         .any(|item| item.assigned.short_id == cmd.raw_prefix);
                     if !collides_active_interactive {
-                        self.bot.load().await.map_err(|error| error.to_string())?;
-                        let matched_card = match self.bot.session() {
-                            Some(bot_session) => self
-                                .bot
-                                .outbox_message(&bot_session, cmd.sequence)
-                                .await?
-                                .and_then(|msg| msg.choices)
-                                .map(|prompt| (bot_session, prompt)),
+                        self.baka.load().await.map_err(|error| error.to_string())?;
+                        let matched_card = match self.baka.session() {
+                            Some(baka_session) => {
+                                let _ = self
+                                    .sweep_expired_baka_choices_for_session(&baka_session)
+                                    .await?;
+                                self.baka
+                                    .outbox_message(&baka_session, cmd.sequence)
+                                    .await?
+                                    .and_then(|msg| msg.choices)
+                                    .map(|prompt| (baka_session, prompt))
+                            }
                             None => None,
                         };
-                        if let Some((bot_session, prompt)) = matched_card {
+                        if let Some((baka_session, prompt)) = matched_card {
                             let parsed =
-                                super::bot::parse_bot_choice_im_selection(&prompt, &cmd.body);
-                            if !matches!(parsed, super::bot::BotChoiceImSelection::NotAChoiceReply)
-                            {
+                                super::baka::parse_baka_choice_im_selection(&prompt, &cmd.body);
+                            if !matches!(
+                                parsed,
+                                super::baka::BakaChoiceImSelection::NotAChoiceReply
+                            ) {
                                 let authorized = self
                                     .configuration
                                     .channel_authorized(
@@ -2193,15 +2441,15 @@ impl Owner {
                                         .map(|outcome| (outcome, after_sequence));
                                 }
                                 match parsed {
-                                    super::bot::BotChoiceImSelection::InvalidSyntax => {
+                                    super::baka::BakaChoiceImSelection::InvalidSyntax => {
                                         let reply_text = if let Some(existing) = &prompt.resolution
                                         {
-                                            super::bot::format_bot_choice_im_already_resolved(
+                                            super::baka::format_baka_choice_im_already_resolved(
                                                 cmd.sequence,
                                                 existing,
                                             )
                                         } else {
-                                            super::bot::format_bot_choice_im_invalid(
+                                            super::baka::format_baka_choice_im_invalid(
                                                 cmd.sequence,
                                                 &prompt,
                                             )
@@ -2213,8 +2461,8 @@ impl Owner {
                                             .await
                                             .map(|outcome| (outcome, after_sequence));
                                     }
-                                    super::bot::BotChoiceImSelection::NotAChoiceReply => {}
-                                    super::bot::BotChoiceImSelection::Valid {
+                                    super::baka::BakaChoiceImSelection::NotAChoiceReply => {}
+                                    super::baka::BakaChoiceImSelection::Valid {
                                         selected_option_ids,
                                         note,
                                     } => {
@@ -2242,8 +2490,8 @@ impl Owner {
                                             pending.outbox_cursor
                                         } else {
                                             let head = self
-                                                .bot_outbox(&BotOutboxRead {
-                                                    session_id: Some(bot_session.clone()),
+                                                .baka_outbox(&BakaOutboxRead {
+                                                    session_id: Some(baka_session.clone()),
                                                     after: 0,
                                                     before: None,
                                                     tail: false,
@@ -2257,7 +2505,7 @@ impl Owner {
                                                     account.id,
                                                     account.generation,
                                                     pending.sequence,
-                                                    bot_session.clone(),
+                                                    baka_session.clone(),
                                                     head.through,
                                                 )
                                                 .await
@@ -2268,26 +2516,28 @@ impl Owner {
                                             head.through
                                         };
                                         match self
-                                            .channel_respond_bot_choice(
-                                                &bot_session,
-                                                cmd.sequence,
-                                                &prompt.id,
-                                                &selected_option_ids,
-                                                note.as_deref(),
-                                                pending.operation_id,
+                                            .channel_respond_baka_choice(
+                                                BakaChoiceReply {
+                                                    session_id: &baka_session,
+                                                    sequence: cmd.sequence,
+                                                    choice_id: &prompt.id,
+                                                    selected_option_ids: &selected_option_ids,
+                                                    note: note.as_deref(),
+                                                    inbox_operation_id: pending.operation_id,
+                                                },
                                                 stop,
                                             )
                                             .await
                                         {
                                             Ok(
-                                                crate::contract::BotChoiceRespondResult::Resolved {
+                                                crate::contract::BakaChoiceRespondResult::Resolved {
                                                     message_id,
                                                     ..
                                                 },
                                             ) => {
                                                 // Always hand `message_id` to the standard inbox tracking
                                                 // path; `channel_outbox_enqueue` deduplicates by actual
-                                                // delivery fact (recipient, session, bot_outbox_sequence)
+                                                // delivery fact (recipient, session, baka_outbox_sequence)
                                                 // regardless of inbox ordering or Steer-now promotion.
                                                 let marked = self
                                                     .configuration
@@ -2296,7 +2546,7 @@ impl Owner {
                                                         account.id,
                                                         account.generation,
                                                         pending.sequence,
-                                                        bot_session,
+                                                        baka_session,
                                                         message_id,
                                                         outbox_cursor,
                                                     )
@@ -2312,13 +2562,13 @@ impl Owner {
                                                 ));
                                             }
                                             Ok(
-                                                crate::contract::BotChoiceRespondResult::AlreadyResolved {
+                                                crate::contract::BakaChoiceRespondResult::AlreadyResolved {
                                                     resolution,
                                                     ..
                                                 },
                                             ) => {
                                                 let reply_text =
-                                                    super::bot::format_bot_choice_im_already_resolved(
+                                                    super::baka::format_baka_choice_im_already_resolved(
                                                         cmd.sequence,
                                                         &resolution,
                                                     );
@@ -2330,7 +2580,7 @@ impl Owner {
                                                     .map(|outcome| (outcome, after_sequence));
                                             }
                                             Ok(
-                                                crate::contract::BotChoiceRespondResult::Rejected {
+                                                crate::contract::BakaChoiceRespondResult::Rejected {
                                                     ..
                                                 },
                                             )
@@ -2591,37 +2841,37 @@ mod tests {
     }
 
     #[test]
-    fn parse_bot_opened_and_send_result_classify_typed_contracts() {
+    fn parse_baka_opened_and_send_result_classify_typed_contracts() {
         assert_eq!(
-            parse_bot_opened(
-                serde_json::to_value(BotOpened::Opened {
-                    session_id: "s-bot-1".into(),
+            parse_baka_opened(
+                serde_json::to_value(BakaOpened::Opened {
+                    session_id: "s-baka-1".into(),
                     created: true,
                 })
-                .expect("serialize BotOpened")
+                .expect("serialize BakaOpened")
             ),
-            Ok("s-bot-1".into())
+            Ok("s-baka-1".into())
         );
         assert_eq!(
-            parse_bot_opened(
-                serde_json::to_value(BotOpened::Rejected {
-                    reason: BotRejection::NoWorkspace,
+            parse_baka_opened(
+                serde_json::to_value(BakaOpened::Rejected {
+                    reason: BakaRejection::NoWorkspace,
                 })
-                .expect("serialize BotOpened::Rejected")
+                .expect("serialize BakaOpened::Rejected")
             ),
             Err(BackendError::Terminal(
-                "channel_bot_rejected: no_workspace".into()
+                "channel_baka_rejected: no_workspace".into()
             ))
         );
         assert!(matches!(
-            parse_bot_opened(json!({ "session": { "id": "wrong-shape" } })),
+            parse_baka_opened(json!({ "session": { "id": "wrong-shape" } })),
             Err(BackendError::Terminal(_))
         ));
 
         assert_eq!(
             parse_send_result(
                 serde_json::to_value(SendResult::Queued {
-                    session_id: "s-bot-1".into(),
+                    session_id: "s-baka-1".into(),
                     message_id: "m-1".into(),
                     revision: 1,
                     completion: None,
@@ -2633,7 +2883,7 @@ mod tests {
         assert_eq!(
             parse_send_result(
                 serde_json::to_value(SendResult::Rejected {
-                    session_id: "s-bot-1".into(),
+                    session_id: "s-baka-1".into(),
                     reason: SendRejection::OriginalOperationUnsettled,
                     skills: None,
                 })
@@ -2646,7 +2896,7 @@ mod tests {
         assert_eq!(
             parse_send_result(
                 serde_json::to_value(SendResult::Rejected {
-                    session_id: "s-bot-1".into(),
+                    session_id: "s-baka-1".into(),
                     reason: SendRejection::ModelUnavailable,
                     skills: None,
                 })
@@ -2660,7 +2910,7 @@ mod tests {
 
     #[test]
     fn proactive_message_origin_allowlist_covers_all_variants() {
-        use super::super::bot::is_proactive_message_origin;
+        use super::super::baka::is_proactive_message_origin;
         use maka_agent_facts::{
             durable::{ExecutionIdentity, RunId},
             message::MessageOrigin,
@@ -2696,8 +2946,9 @@ mod tests {
         )));
 
         assert!(is_proactive_message_origin(Some(
-            &MessageOrigin::BotWorker {
+            &MessageOrigin::BakaWorker {
                 session_id: "w-1".into(),
+                run_id: None,
             }
         )));
         assert!(is_proactive_message_origin(Some(
@@ -2898,18 +3149,7 @@ mod tests {
             .lock()
             .unwrap()
             .push(request.tools.iter().map(|t| t.name.clone()).collect());
-        let latest = request
-            .messages
-            .iter()
-            .rev()
-            .find(|message| {
-                message.role == NormalizedRole::User
-                    && !message
-                        .text
-                        .trim_start()
-                        .starts_with(crate::owner::bot::OPEN_CHOICES_TRANSIENT_PREFIX)
-            })
-            .map_or("", |message| message.text.as_str());
+        let latest = crate::owner::settings_test_support::last_baka_user(request);
         let last = request.messages.last();
         if latest.contains(r#""kind":"room_space""#) {
             return TurnPlan::text("Observed").finish(FinishReason::Stop);
@@ -3117,7 +3357,14 @@ mod tests {
         if latest.contains("need approval") {
             return tool_call(format!("confirm-single-{n}"), "SessionList", json!({}));
         }
-        for title in ["alpha", "beta", "steered", "clean", "choice_proactive"] {
+        for title in [
+            "alpha",
+            "beta",
+            "steered",
+            "clean",
+            "choice_proactive",
+            "spec_proactive",
+        ] {
             if latest.contains(&format!("compute worker {title}")) {
                 return TurnPlan::text(format!("worker {title} computed"))
                     .with_usage(Usage::new(24, 8))
@@ -3156,7 +3403,7 @@ mod tests {
                 json!({ "id": "manual_dns", "reason": "Handled automatically" }),
             );
         }
-        if latest.contains("check quiet open tail") {
+        if latest.contains("check choices") {
             return tool_call(format!("sleep-quiet-{n}"), "sleep", json!({}));
         }
         if latest.contains("send inline choice single") {
@@ -3218,11 +3465,16 @@ mod tests {
             );
         }
         if latest.contains("[Decision D") {
-            let summary = latest.lines().collect::<Vec<_>>().join(" | ");
+            let body = crate::owner::settings_test_support::strip_user_message_id_header(latest);
+            let summary = body.lines().collect::<Vec<_>>().join(" | ");
             return send_user(n, "choice-ack", &[&format!("recorded: {summary}")]);
         }
         if latest.contains("D3 怎么画柱状图") {
             return send_user(n, "d3-chart", &["d3 bar chart tutorial reply"]);
+        }
+        if latest.contains("hold for Room Space wakes") {
+            script.hold().await;
+            return TurnPlan::text("Ready").finish(FinishReason::Stop);
         }
         if latest.contains("hold active run for steer now test") {
             script.hold().await;
@@ -3246,9 +3498,12 @@ mod tests {
             script.hold().await;
             return send_user(n, "inflight", &["private in-flight reply"]);
         }
-        for kind in ["bot_worker", "session_completion"] {
+        for kind in ["baka_worker", "session_completion"] {
             if !latest.contains(&format!(r#""kind":"{kind}""#)) {
                 continue;
+            }
+            if latest.contains(r#""view":"status_only""#) {
+                return tool_call(format!("sleep-attention-{n}"), "sleep", json!({}));
             }
             let steered = request.messages.iter().any(|message| {
                 message.role == NormalizedRole::User
@@ -3257,6 +3512,20 @@ mod tests {
             if steered && script.steered_wakes.fetch_add(1, Ordering::SeqCst) == 0 {
                 script.hold().await;
                 return tool_call(format!("list-step1-{n}"), "SessionList", json!({}));
+            }
+            if latest.contains("worker spec_proactive computed") {
+                let text = concat!(
+                    "定时任务报告：\n\n",
+                    "```spec\n",
+                    "{\"op\":\"add\",\"path\":\"/root\",\"value\":\"tabs\"}\n",
+                    "{\"op\":\"add\",\"path\":\"/elements/tabs\",\"value\":{\"type\":\"Tabs\",\"props\":{\"defaultValue\":\"summary\",\"tabs\":[{\"label\":\"摘要\",\"value\":\"summary\"},{\"label\":\"进度\",\"value\":\"progress\"}]},\"children\":[\"t_sum\",\"t_prog\"]}}\n",
+                    "{\"op\":\"add\",\"path\":\"/elements/t_sum\",\"value\":{\"type\":\"TabContent\",\"props\":{\"value\":\"summary\"},\"children\":[\"sum_txt\"]}}\n",
+                    "{\"op\":\"add\",\"path\":\"/elements/sum_txt\",\"value\":{\"type\":\"Text\",\"props\":{\"text\":\"全部批处理任务已完成\"}}}\n",
+                    "{\"op\":\"add\",\"path\":\"/elements/t_prog\",\"value\":{\"type\":\"TabContent\",\"props\":{\"value\":\"progress\"},\"children\":[\"bar\"]}}\n",
+                    "{\"op\":\"add\",\"path\":\"/elements/bar\",\"value\":{\"type\":\"ProgressBar\",\"props\":{\"label\":\"归档进度\",\"progress\":8,\"total\":10}}}\n",
+                    "```"
+                );
+                return send_user(n, "proactive-spec", &[text]);
             }
             if latest.contains("worker choice_proactive computed") {
                 return tool_call(
@@ -3305,21 +3574,69 @@ mod tests {
                 }),
             );
         }
+        if latest.contains("send spec dashboard") {
+            let text = concat!(
+                "集群巡检完成：\n\n",
+                "```spec\n",
+                "{\"op\":\"add\",\"path\":\"/root\",\"value\":\"dash\"}\n",
+                "{\"op\":\"add\",\"path\":\"/elements/dash\",\"value\":{\"type\":\"Stack\",\"children\":[\"grid\",\"card\",\"tbl\"]}}\n",
+                "{\"op\":\"add\",\"path\":\"/elements/grid\",\"value\":{\"type\":\"Grid\",\"props\":{\"columns\":2},\"children\":[\"m1\",\"m2\"]}}\n",
+                "{\"op\":\"add\",\"path\":\"/elements/m1\",\"value\":{\"type\":\"Metric\",\"props\":{\"label\":\"活跃会话\",\"value\":{\"$state\":\"/sessions\"},\"change\":\"+12%\",\"trend\":\"up\"}}}\n",
+                "{\"op\":\"add\",\"path\":\"/elements/m2\",\"value\":{\"type\":\"Metric\",\"props\":{\"label\":\"P95 延迟\",\"value\":\"42 ms\",\"trend\":\"down\"}}}\n",
+                "{\"op\":\"add\",\"path\":\"/elements/card\",\"value\":{\"type\":\"Card\",\"props\":{\"title\":\"核心服务\"},\"children\":[\"st1\",\"st2\"]}}\n",
+                "{\"op\":\"add\",\"path\":\"/elements/st1\",\"value\":{\"type\":\"StatusLine\",\"props\":{\"label\":\"Gateway\",\"status\":\"success\",\"detail\":\"OK\"}}}\n",
+                "{\"op\":\"add\",\"path\":\"/elements/st2\",\"value\":{\"type\":\"StatusLine\",\"props\":{\"label\":\"Worker\",\"status\":\"warning\",\"detail\":\"42 queued\"}}}\n",
+                "{\"op\":\"add\",\"path\":\"/elements/tbl\",\"value\":{\"type\":\"Table\",\"props\":{\"columns\":[\"Node\",\"State\"],\"rows\":[[\"us-1\",\"Ready\"],[\"ap-1\",\"Warm\"]]}}}\n",
+                "{\"op\":\"add\",\"path\":\"/state/sessions\",\"value\":128}\n",
+                "```\n\n",
+                "```json\n",
+                "{\"raw\": true}\n",
+                "```"
+            );
+            return tool_call(
+                format!("send-spec-dashboard-{n}"),
+                "SendUser",
+                json!({
+                    "messageId": format!("spec-dash-{n}"),
+                    "messages": [{
+                        "text": text,
+                        "choices": {
+                            "id": "dash_action",
+                            "prompt": "Scale worker pool?",
+                            "mode": "single",
+                            "allowOther": false,
+                            "options": [
+                                { "id": "scale", "label": "Scale to 4" },
+                                { "id": "keep", "label": "Keep current" }
+                            ]
+                        }
+                    }]
+                }),
+            );
+        }
         if latest.contains("hello real owner") {
             return send_user(
                 n,
-                "bot-msg",
+                "baka-msg",
                 &["part 1 from real owner", "part 2 from real owner"],
             );
         }
         if latest.contains("second turn") {
-            return send_user(n, "bot-msg", &["reply two from real owner"]);
+            return send_user(n, "baka-msg", &["reply two from real owner"]);
         }
         if latest.contains("desktop") {
             return send_user(n, "desktop", &["desktop reply stays off IM"]);
         }
         if latest.contains("inbound") {
             return send_user(n, "inbound", &["inbound reply"]);
+        }
+        if !request.tools.iter().any(|t| t.name == "SendUser") {
+            if latest.contains("hold-private-session-turn") {
+                script.hold().await;
+            }
+            return TurnPlan::text(format!("desktop-session-reply: {latest}"))
+                .with_usage(Usage::new(16, 8))
+                .finish(FinishReason::Stop);
         }
         send_user(n, "fallback", &["fallback reply"])
     }
@@ -3423,7 +3740,7 @@ mod tests {
                 );
             }
             let agent_pkg = test_pkg(
-                "test.agent.bot",
+                "test.agent.baka",
                 Declaration {
                     host: Some(EntryDeclaration {
                         implementation: Implementation::Native {
@@ -3519,13 +3836,13 @@ mod tests {
             let gateway_key = Uuid::from_u128(0x6A7E);
             let questions_key = Uuid::from_u128(0x0A5C);
             let mut instances = serde_json::Map::new();
-            let mut bot_instance = json!({
+            let mut baka_instance = json!({
                 "key": agent_key,
                 "package": { "source": "pinned", "package": agent_pkg.application_ref() },
                 "usePackage": "host",
                 "configuration": {
                     "values": {
-                        "bot": true,
+                        "baka": true,
                         "assistant": { "home": home.to_string_lossy() },
                         "permissions": { "access": "read_only", "requestPermissions": false },
                         "tools": tools
@@ -3533,7 +3850,7 @@ mod tests {
                 }
             });
             if interactive {
-                bot_instance["bindings"] = json!({
+                baka_instance["bindings"] = json!({
                     "questions": [{
                         "kind": "instance",
                         "path": ["questions"],
@@ -3549,7 +3866,7 @@ mod tests {
                     }),
                 );
             }
-            instances.insert("bot".into(), bot_instance);
+            instances.insert("baka".into(), baka_instance);
             instances.insert(
                 "gateway".into(),
                 json!({
@@ -3557,7 +3874,7 @@ mod tests {
                     "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
                     "usePackage": "host",
                     "bindings": {
-                        "agent": [{ "kind": "instance", "path": ["bot"], "export": crate::EXPORT }]
+                        "agent": [{ "kind": "instance", "path": ["baka"], "export": crate::EXPORT }]
                     }
                 }),
             );
@@ -3583,13 +3900,13 @@ mod tests {
                         "import": "agent",
                         "grant": {
                             "methods": [
-                                "openBot",
+                                "openBaka",
                                 "create",
                                 "sessionList",
                                 "send",
                                 "work",
-                                "botOutbox",
-                                "respondBotChoice",
+                                "bakaOutbox",
+                                "respondBakaChoice",
                                 "pendingInteractions",
                                 "interaction",
                                 "respond"
@@ -3798,15 +4115,15 @@ mod tests {
             )
         }
 
-        async fn send(&self, services: &NativeServices, bot: &str, message: &str) {
-            let id = self.post(services, bot, message, "queue").await;
-            wait_bot_run_completed(services, bot, &id).await;
+        async fn send(&self, services: &NativeServices, baka: &str, message: &str) {
+            let id = self.post(services, baka, message, "queue").await;
+            wait_baka_run_completed(services, baka, &id).await;
         }
 
         async fn post(
             &self,
             services: &NativeServices,
-            bot: &str,
+            baka: &str,
             message: &str,
             delivery: &str,
         ) -> String {
@@ -3814,14 +4131,14 @@ mod tests {
                 services,
                 "send",
                 json!({
-                    "sessionId": bot,
+                    "sessionId": baka,
                     "message": message,
                     "delivery": delivery,
                     "backend": self.backend,
                 }),
             )
             .await;
-            parse_send_result(sent).expect("send to bot")
+            parse_send_result(sent).expect("send to baka")
         }
 
         async fn revision(&self, id: Uuid) -> u64 {
@@ -3943,6 +4260,44 @@ mod tests {
             match self.admit(id, generation, who, text, token).await {
                 Admission::Accepted { sequence, .. } => sequence,
                 other => panic!("expected accepted inbound for {who}, got {other:?}"),
+            }
+        }
+
+        async fn accepted_dm(
+            &self,
+            id: Uuid,
+            generation: u64,
+            who: &str,
+            text: &str,
+            token: &str,
+        ) -> i64 {
+            let conversation_id = format!("conv-{who}");
+            match self
+                .config
+                .channel_admit(
+                    self.deployment,
+                    TEST_PROVIDER.into(),
+                    id,
+                    generation,
+                    Incoming {
+                        conversation_id: conversation_id.clone(),
+                        sender_id: format!("user-{who}"),
+                        external_message_id: format!("{who}-{token}"),
+                        text: text.into(),
+                        attachments: Vec::new(),
+                        reply_target: json!({
+                            "kind": "telegram",
+                            "chatId": conversation_id,
+                            "chatType": "private",
+                            "token": token,
+                        }),
+                    },
+                )
+                .await
+                .expect("admit DM inbound")
+            {
+                Admission::Accepted { sequence, .. } => sequence,
+                other => panic!("expected accepted DM inbound for {who}, got {other:?}"),
             }
         }
 
@@ -4188,32 +4543,36 @@ mod tests {
             .expect("gateway reply")
     }
 
-    async fn open_bot(services: &NativeServices) -> String {
-        parse_bot_opened(gateway_mutate(services, "openBot", json!({})).await).expect("openBot")
+    async fn open_baka(services: &NativeServices) -> String {
+        parse_baka_opened(gateway_mutate(services, "openBaka", json!({})).await).expect("openBaka")
     }
 
-    async fn bot_through(services: &NativeServices, bot: &str) -> u64 {
+    async fn baka_through(services: &NativeServices, baka: &str) -> u64 {
         gateway_query(
             services,
-            "botOutbox",
-            json!({ "sessionId": bot, "after": 0, "limit": 0 }),
+            "bakaOutbox",
+            json!({ "sessionId": baka, "after": 0, "limit": 0 }),
         )
         .await["through"]
             .as_u64()
-            .expect("bot outbox head")
+            .expect("baka outbox head")
     }
 
-    async fn wait_bot_outbox_past(services: &NativeServices, bot: &str, through: u64) {
+    async fn wait_baka_outbox_past(services: &NativeServices, baka: &str, through: u64) {
         tokio::time::timeout(Duration::from_secs(20), async {
-            while bot_through(services, bot).await <= through {
+            while baka_through(services, baka).await <= through {
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
         })
         .await
-        .expect("timed out waiting for a new bot outbox entry");
+        .expect("timed out waiting for a new baka outbox entry");
     }
 
-    async fn wait_bot_run_completed(services: &NativeServices, session_id: &str, message_id: &str) {
+    async fn wait_baka_run_completed(
+        services: &NativeServices,
+        session_id: &str,
+        message_id: &str,
+    ) {
         let target = json!({ "kind": "message", "messageId": message_id });
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
@@ -4230,14 +4589,14 @@ mod tests {
                     }
                     assert!(
                         matches!(state, "admitted" | "running" | "waiting"),
-                        "unexpected bot run state: {work}"
+                        "unexpected baka run state: {work}"
                     );
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .expect("timed out waiting for bot run completion");
+        .expect("timed out waiting for baka run completion");
     }
 
     async fn retire(host: &Host) {
@@ -4260,8 +4619,8 @@ mod tests {
         let mock = start_mock(script.clone()).await;
         let h = Harness::new(&mock).await;
         let (host, services, owner) = h.open_host_with_owner().await;
-        let bot = open_bot(&services).await;
-        let workspace = json!({"kind":"session","sessionId":bot});
+        let baka = open_baka(&services).await;
+        let workspace = json!({"kind":"session","sessionId":baka});
         let layout: maka_room_runtime::RoomLayout = serde_json::from_value(json!({
             "primary":"table", "bindings":[], "spaces":[
                 {"id":"table","package":"test.table","entry":"play","config":{},"authority":"home"},
@@ -4304,7 +4663,12 @@ mod tests {
                     const target = arg.params.target;
                     if (arg.action === 'explicit') return {reply, wake:[target, target, 'missing', arg.seatId]};
                     const wake = arg.action === 'broadcast' ? [...ids] : [target];
-                    const events = Object.fromEntries(wake.map(id => [id, [{kind:'turn_changed', payload:42}]]));
+                    if (arg.action === 'burst') {
+                        const batch = Array(65).fill({kind:'move', payload:42});
+                        return {reply, events:Object.fromEntries([...ids].map(id => [id, batch]))};
+                    }
+                    const count = arg.action === 'direct' ? 65 : 1;
+                    const events = Object.fromEntries(wake.map(id => [id, Array(count).fill({kind:'turn_changed', payload:42})]));
                     return {reply, events, wake};
                 }
             }};
@@ -4324,6 +4688,16 @@ mod tests {
             .await
             .unwrap();
         let mut seats = Vec::new();
+        let mut joins = Vec::new();
+        let join = async |seat: &SpaceSeatDescriptor, session: &str| {
+            let target = AgentTarget::Local {
+                session: session.to_owned(),
+            };
+            let removal = rooms
+                .subscribe_agent_removal(room, "home", &target)
+                .unwrap();
+            instance.ensure_agent_joined(seat, target, removal).await
+        };
         for session in &sessions {
             let actor_id = agent_id(room, session);
             let seat = SpaceSeatDescriptor {
@@ -4333,16 +4707,9 @@ mod tests {
                 display_name: session.clone(),
                 kind: "agent".into(),
             };
-            instance
-                .ensure_agent_joined(
-                    &seat,
-                    AgentTarget::Local {
-                        session: session.clone(),
-                    },
-                )
-                .await
-                .unwrap();
+            let joined = join(&seat, session).await.unwrap();
             seats.push(seat);
+            joins.push(joined);
         }
         let act = |action: &str| {
             instance.act_raw(
@@ -4356,7 +4723,7 @@ mod tests {
         h.post(
             &services,
             &sessions[1],
-            "hold active run for steer now test",
+            "hold for Room Space wakes",
             "queue",
         )
         .await;
@@ -4368,32 +4735,87 @@ mod tests {
             .unwrap()
             .run;
         let queue = owner.durable.queue();
-        let steers = || queue.steering(sessions[1].clone(), active);
+        let wakes = || async {
+            let pending = queue.read(sessions[1].clone()).await.unwrap();
+            for entry in &pending.entries {
+                assert!(matches!(
+                    entry.placement,
+                    maka_agent_state::queue::Placement::Steering { run, .. } if run == active
+                ));
+                assert_eq!(
+                    entry.request.spec.memory_admission,
+                    maka_agent_facts::memory::MemoryAdmission::Disabled
+                );
+            }
+            pending.entries
+        };
         let revision = |i: usize| queue.revision(sessions[i].clone());
         let tail = rooms.capture(room).await.unwrap();
+        let take = |i: usize| {
+            instance
+                .take_events(&seats[i].seat_id, joins[i])
+                .unwrap()
+                .into_parts()
+        };
         assert_eq!(act("explicit").await.unwrap()["ok"], true);
-        assert_eq!(steers().await.unwrap().entries.len(), 1);
+        assert_eq!(take(1), (Default::default(), 0));
+        assert_eq!(wakes().await.len(), 1);
         assert_eq!(revision(0).await.unwrap(), 0);
         assert_eq!(revision(2).await.unwrap(), 0);
         assert_eq!(act("direct").await.unwrap()["ok"], true);
-        assert_eq!(steers().await.unwrap().entries.len(), 2);
+        assert_eq!(wakes().await.len(), 2);
         assert_eq!(revision(2).await.unwrap(), 0);
-        assert_eq!(
-            instance.take_events(&seats[1].seat_id)[0].payload,
-            json!(42)
-        );
-        assert!(instance.take_events(&seats[2].seat_id).is_empty());
+        let (events, dropped) = take(1);
+        assert_eq!((events.len(), dropped), (64, 1));
+        assert!(events.iter().all(|event| event.payload == json!(42)));
+        assert_eq!(take(2), (Default::default(), 0));
         assert_eq!(act("broadcast").await.unwrap()["ok"], true);
         assert_eq!(revision(0).await.unwrap(), 0);
-        assert_eq!(steers().await.unwrap().entries.len(), 3);
+        let queued = wakes().await;
+        assert_eq!(queued.len(), 3);
         script.release.notify_one();
         assert!(revision(2).await.unwrap() > 0);
-        assert_eq!(
-            instance.take_events(&seats[0].seat_id)[0].name,
-            "turn_changed"
-        );
+        for i in 0..3 {
+            let (events, dropped) = take(i);
+            assert_eq!((events.len(), dropped), (1, 0));
+            assert_eq!(events[0].name, "turn_changed");
+        }
         assert_eq!(rooms.capture(room).await.unwrap(), tail);
         assert_space_wake(&owner, &sessions[2], room, &seats[2].seat_id).await;
+        for wake in queued {
+            wait_baka_run_completed(&services, &sessions[1], &wake.request.message_id).await;
+        }
+        assert_eq!(act("burst").await.unwrap()["ok"], true);
+        let bob = vec![sessions[1].clone()];
+        assert_eq!(
+            data.write(rooms.remove_members_statement(room.into(), bob.clone()))
+                .await
+                .unwrap(),
+            bob
+        );
+        assert_eq!(
+            data.write(rooms.add_members_statement(room.into(), bob.clone(), UnixMillis(1)))
+                .await
+                .unwrap(),
+            bob
+        );
+        for i in 0..3 {
+            let current = join(&seats[i], &sessions[i]).await.unwrap();
+            if i == 1 {
+                assert!(instance.take_events(&seats[i].seat_id, joins[i]).is_err());
+            } else {
+                assert_eq!(current, joins[i]);
+            }
+            let (events, dropped) = instance
+                .take_events(&seats[i].seat_id, current)
+                .unwrap()
+                .into_parts();
+            assert_eq!(
+                (events.len(), dropped),
+                if i == 1 { (0, 0) } else { (64, 1) }
+            );
+        }
+        assert_eq!(rooms.capture(room).await.unwrap(), tail);
         retire(&host).await;
         h.finish(mock).await;
     }
@@ -4445,8 +4867,8 @@ mod tests {
         let mock = start_mock(Arc::new(Script::default())).await;
         let h = Harness::new(&mock).await;
         let (host, services, owner) = h.open_host_with_owner().await;
-        let bot = open_bot(&services).await;
-        let session = bot.as_str();
+        let baka = open_baka(&services).await;
+        let session = baka.as_str();
         gateway_mutate(
             &services,
             "selectBackend",
@@ -4481,6 +4903,7 @@ mod tests {
             at: 2,
         };
         data.write(update(Change::Activate {
+            new_agent: false,
             join_id: join.join_id,
             routes_json: None,
         }))
@@ -4531,8 +4954,8 @@ mod tests {
         let h = Harness::new_interactive(&mock).await;
         script.backend.set(h.backend.clone()).unwrap();
         let (host, services) = h.open_host().await;
-        let bot = open_bot(&services).await;
-        let room=gateway_mutate(&services,"create",json!({"kind":"room","title":"Private Room","labels":[],"workspace":{"kind":"session","sessionId":bot}})).await;
+        let baka = open_baka(&services).await;
+        let room=gateway_mutate(&services,"create",json!({"kind":"room","title":"Private Room","labels":[],"workspace":{"kind":"session","sessionId":baka}})).await;
         let (ch, generation) = h.add_account().await;
         h.pair(ch, "pro", PairingDecision::Approved, Some(true))
             .await;
@@ -4540,12 +4963,12 @@ mod tests {
             .accepted(ch, generation, "pro", "inbound inflight", "tok-im")
             .await;
         script.wait_held(1).await;
-        let post=gateway_mutate(&services,"send",json!({"sessionId":room["session"]["id"],"message":"spawn worker question","mentions":[bot],"delivery":"steer"})).await;
+        let post=gateway_mutate(&services,"send",json!({"sessionId":room["session"]["id"],"message":"spawn worker question","mentions":[baka],"delivery":"steer"})).await;
         let message = post["deliveries"][0]["messageId"].as_str().unwrap();
         let work = gateway_query(
             &services,
             "work",
-            json!({"sessionId":bot,"target":{"kind":"message","messageId":message}}),
+            json!({"sessionId":baka,"target":{"kind":"message","messageId":message}}),
         )
         .await;
         assert_eq!(work["kind"], "pending", "{work}");
@@ -4561,7 +4984,7 @@ mod tests {
                     let children = gateway_query(
                         &services,
                         "sessionList",
-                        json!({"scope":"children","parentSessionId":bot}),
+                        json!({"scope":"children","parentSessionId":baka}),
                     )
                     .await;
                     if let Some(worker) = children["sessions"][0]["id"].as_str() {
@@ -4583,6 +5006,28 @@ mod tests {
             })
             .await
             .expect("Room worker question available on desktop");
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let woke = script
+                        .recorded_requests
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|messages| {
+                            messages.iter().any(|(role, text)| {
+                                *role == NormalizedRole::User
+                                    && text.contains(r#""kind":"baka_worker""#)
+                                    && text.contains(r#""view":"status_only""#)
+                            })
+                        });
+                    if woke {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("Baka wake must observe the Room worker question");
             h.assert_quiet(ch, generation, "Room question leaked to IM")
                 .await;
             let reply=gateway_mutate(&services,"respond",json!({"sessionId":worker,"requestId":request_id,"answer":{"kind":"question","answers":[answer]}})).await;
@@ -4593,7 +5038,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn real_owner_channel_bridge_dispatches_open_bot_send_bot_outbox_to_channel_outbox() {
+    async fn real_owner_channel_bridge_dispatches_open_baka_send_baka_outbox_to_channel_outbox() {
         let script = Arc::new(Script::default());
         let mock = start_mock(script).await;
         let h = Harness::new(&mock).await;
@@ -4637,10 +5082,10 @@ mod tests {
         let h = Harness::new(&mock).await;
         let _ = script.backend.set(h.backend.clone());
         let (host, services) = h.open_host().await;
-        let bot = open_bot(&services).await;
+        let baka = open_baka(&services).await;
 
-        h.send(&services, &bot, "historical desktop prompt").await;
-        assert_eq!(bot_through(&services, &bot).await, 1);
+        h.send(&services, &baka, "historical desktop prompt").await;
+        assert_eq!(baka_through(&services, &baka).await, 1);
 
         let (ch, generation) = h.add_account().await;
         for (who, proactive) in [
@@ -4688,20 +5133,20 @@ mod tests {
         h.ack(ch, generation, replies[1].id, None).await;
         h.ack_feedback(ch, generation, optout).await;
 
-        h.send(&services, &bot, "desktop private conversation")
+        h.send(&services, &baka, "desktop private conversation")
             .await;
         h.assert_quiet(ch, generation, "interactive Desktop SendUser reached IM")
             .await;
 
-        let through = bot_through(&services, &bot).await;
+        let through = baka_through(&services, &baka).await;
         h.accepted(ch, generation, "denied", "inbound denied-inflight", "tok-d")
             .await;
         script.wait_held(1).await;
         h.pair(ch, "denied", PairingDecision::Denied, None).await;
         script.release.notify_one();
-        wait_bot_outbox_past(&services, &bot, through).await;
+        wait_baka_outbox_past(&services, &baka, through).await;
 
-        let through = bot_through(&services, &bot).await;
+        let through = baka_through(&services, &baka).await;
         h.accepted(
             removed,
             removed_generation,
@@ -4713,11 +5158,11 @@ mod tests {
         script.wait_held(2).await;
         h.remove(removed).await;
         script.release.notify_one();
-        wait_bot_outbox_past(&services, &bot, through).await;
+        wait_baka_outbox_past(&services, &baka, through).await;
         h.assert_quiet(ch, generation, "in-flight denied/removed reply leaked")
             .await;
 
-        h.send(&services, &bot, "spawn worker alpha").await;
+        h.send(&services, &baka, "spawn worker alpha").await;
         let alpha = h
             .wait_pull(ch, generation, |items, _| !items.is_empty())
             .await;
@@ -4728,7 +5173,7 @@ mod tests {
         );
         assert_eq!(alpha[0].sender_id, "user-approved");
         assert_eq!(alpha[0].inbox_sequence, None);
-        assert_eq!(alpha[0].text, "proactive bot_worker done");
+        assert_eq!(alpha[0].text, "proactive baka_worker done");
         assert_eq!(alpha[0].reply_target, target("approved", "tok-rot-1"));
         h.ack(
             ch,
@@ -4740,11 +5185,11 @@ mod tests {
 
         retire(&host).await;
         let (host, services) = h.open_host().await;
-        h.send(&services, &bot, "desktop after restart").await;
+        h.send(&services, &baka, "desktop after restart").await;
         h.assert_quiet(ch, generation, "restart redelivered or leaked a turn")
             .await;
 
-        h.send(&services, &bot, "spawn worker beta").await;
+        h.send(&services, &baka, "spawn worker beta").await;
         let beta = h
             .wait_pull(ch, generation, |items, _| !items.is_empty())
             .await;
@@ -4770,7 +5215,7 @@ mod tests {
         let h = Harness::new(&mock).await;
         let _ = script.backend.set(h.backend.clone());
         let (host, services) = h.open_host().await;
-        let bot = open_bot(&services).await;
+        let baka = open_baka(&services).await;
 
         let (ch, generation) = h.add_account().await;
         h.pair(ch, "steer", PairingDecision::Approved, Some(true))
@@ -4781,19 +5226,19 @@ mod tests {
         let init = h.wait_completed(ch, generation, &[first]).await;
         h.ack(ch, generation, init[0].id, None).await;
 
-        h.send(&services, &bot, "spawn worker steered").await;
+        h.send(&services, &baka, "spawn worker steered").await;
         script.wait_held(1).await;
         let steer = h
-            .post(&services, &bot, "desktop steering on step 2", "steer")
+            .post(&services, &baka, "desktop steering on step 2", "steer")
             .await;
         script.release.notify_one();
-        wait_bot_run_completed(&services, &bot, &steer).await;
+        wait_baka_run_completed(&services, &baka, &steer).await;
         assert_eq!(script.steering_seen.load(Ordering::SeqCst), 1);
         assert_eq!(script.steered_reply.load(Ordering::SeqCst), 1);
         let outbox = gateway_query(
             &services,
-            "botOutbox",
-            json!({ "sessionId": bot, "after": 0, "limit": 20 }),
+            "bakaOutbox",
+            json!({ "sessionId": baka, "after": 0, "limit": 20 }),
         )
         .await;
         assert!(
@@ -4802,7 +5247,7 @@ mod tests {
                 .expect("messages array")
                 .iter()
                 .any(|m| m["text"] == "private reply to desktop steering"),
-            "expected the steered SendUser in bot_outbox: {outbox}"
+            "expected the steered SendUser in baka_outbox: {outbox}"
         );
         h.assert_quiet(
             ch,
@@ -4811,13 +5256,13 @@ mod tests {
         )
         .await;
 
-        h.send(&services, &bot, "spawn worker clean").await;
+        h.send(&services, &baka, "spawn worker clean").await;
         let clean = h
             .wait_pull(ch, generation, |items, _| !items.is_empty())
             .await;
         assert_eq!(clean.len(), 1);
         assert_eq!(clean[0].inbox_sequence, None);
-        assert_eq!(clean[0].text, "proactive bot_worker done");
+        assert_eq!(clean[0].text, "proactive baka_worker done");
 
         retire(&host).await;
         h.finish(mock).await;
@@ -4878,11 +5323,11 @@ mod tests {
             h.admit(ch, generation, "blocked", "allow", "tok-b").await,
             Admission::Denied
         );
-        let bot = open_bot(&services_reopened).await;
+        let baka = open_baka(&services_reopened).await;
         let pending_before = gateway_query(
             &services_reopened,
             "pendingInteractions",
-            json!({ "sessionId": bot }),
+            json!({ "sessionId": baka }),
         )
         .await;
         assert_eq!(
@@ -4903,7 +5348,7 @@ mod tests {
         let pending_after_ambiguous = gateway_query(
             &services_reopened,
             "pendingInteractions",
-            json!({ "sessionId": bot }),
+            json!({ "sessionId": baka }),
         )
         .await;
         assert_eq!(
@@ -4946,7 +5391,7 @@ mod tests {
                     .iter()
                     .any(|item| item.inbox_sequence == Some(chat_seq)
                         && item.text == "fallback reply"),
-                "post-approval normal chat {normal_word:?} must reach Bot without stale hijack: {chat_items:?}"
+                "post-approval normal chat {normal_word:?} must reach Baka without stale hijack: {chat_items:?}"
             );
             for item in &chat_items {
                 h.ack(ch, generation, item.id, None).await;
@@ -4989,7 +5434,7 @@ mod tests {
         let h = Harness::new_interactive(&mock).await;
         let _ = script.backend.set(h.backend.clone());
         let (host, services) = h.open_host().await;
-        let bot = open_bot(&services).await;
+        let baka = open_baka(&services).await;
 
         let (ch, generation) = h.add_account().await;
         h.pair(ch, "pro", PairingDecision::Approved, Some(true))
@@ -5009,7 +5454,7 @@ mod tests {
         }
         h.ack_feedback(ch, generation, init_opt).await;
 
-        h.send(&services, &bot, "spawn worker question").await;
+        h.send(&services, &baka, "spawn worker question").await;
 
         let q1 = h
             .wait_pull(ch, generation, |items, _| {
@@ -5084,7 +5529,7 @@ mod tests {
                 .iter()
                 .any(|item| item.inbox_sequence == Some(normal_chat_seq)
                     && item.text == "inbound reply"),
-            "background worker question must not hijack free-text chat to MakaBot: {normal_chat_items:?}"
+            "background worker question must not hijack free-text chat to MakaBaka: {normal_chat_items:?}"
         );
         for item in &normal_chat_items {
             h.ack(ch, generation, item.id, None).await;
@@ -5165,11 +5610,11 @@ mod tests {
         h.ack(ch, generation, disambig[0].id, None).await;
         h.ack_feedback(ch, generation, bare_seq).await;
 
-        let bot = open_bot(&services).await;
+        let baka = open_baka(&services).await;
         let pending_two = gateway_query(
             &services,
             "pendingInteractions",
-            json!({ "sessionId": bot }),
+            json!({ "sessionId": baka }),
         )
         .await;
         assert_eq!(
@@ -5193,7 +5638,7 @@ mod tests {
         let remaining = gateway_query(
             &services,
             "pendingInteractions",
-            json!({ "sessionId": bot }),
+            json!({ "sessionId": baka }),
         )
         .await;
         let entries = remaining["entries"].as_array().expect("entries");
@@ -5207,7 +5652,7 @@ mod tests {
             &services,
             "respond",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "requestId": remaining_req_id,
                 "answer": { "kind": "service_approval", "decision": "deny" }
             }),
@@ -5254,11 +5699,11 @@ mod tests {
         let id_a = extract_short_id(&prompt_a[0].text);
         h.ack(ch, generation, prompt_a[0].id, None).await;
 
-        let bot = open_bot(&services).await;
+        let baka = open_baka(&services).await;
         let pending_a = gateway_query(
             &services,
             "pendingInteractions",
-            json!({ "sessionId": bot }),
+            json!({ "sessionId": baka }),
         )
         .await;
         let req_a_id = pending_a["entries"][0]["requestId"]
@@ -5270,7 +5715,7 @@ mod tests {
             &services,
             "respond",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "requestId": req_a_id,
                 "answer": { "kind": "service_approval", "decision": "allow" }
             }),
@@ -5314,7 +5759,7 @@ mod tests {
         let pending_b_still = gateway_query(
             &services,
             "pendingInteractions",
-            json!({ "sessionId": bot }),
+            json!({ "sessionId": baka }),
         )
         .await;
         assert_eq!(
@@ -5422,7 +5867,7 @@ mod tests {
         let h = Harness::new_interactive(&mock).await;
         let _ = script.backend.set(h.backend.clone());
         let (host, services) = h.open_host().await;
-        let bot = open_bot(&services).await;
+        let baka = open_baka(&services).await;
         let (ch, generation) = h.add_account().await;
         h.pair(ch, "pro", PairingDecision::Approved, Some(true))
             .await;
@@ -5436,7 +5881,7 @@ mod tests {
         }
         h.ack_feedback(ch, generation, init).await;
 
-        h.send(&services, &bot, "spawn worker bg-approvals").await;
+        h.send(&services, &baka, "spawn worker bg-approvals").await;
         let prompts = h
             .wait_pull(ch, generation, |items, _| {
                 items.iter().filter(|i| i.inbox_sequence.is_none()).count() >= 2
@@ -5523,13 +5968,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn real_owner_channel_bridge_drains_burst_interactive_replies_without_leaking_to_bot() {
+    async fn real_owner_channel_bridge_drains_burst_interactive_replies_without_leaking_to_baka() {
         let script = Arc::new(Script::default());
         let mock = start_mock(script.clone()).await;
         let h = Harness::new_interactive(&mock).await;
         let _ = script.backend.set(h.backend.clone());
         let (host, services) = h.open_host().await;
-        let bot = open_bot(&services).await;
+        let baka = open_baka(&services).await;
         let (ch, generation) = h.add_account().await;
         h.pair(ch, "burst", PairingDecision::Approved, Some(true))
             .await;
@@ -5543,7 +5988,7 @@ mod tests {
         }
         h.ack_feedback(ch, generation, init).await;
 
-        h.send(&services, &bot, "spawn worker bg-approvals").await;
+        h.send(&services, &baka, "spawn worker bg-approvals").await;
         let prompts = h
             .wait_pull(ch, generation, |items, _| {
                 items.iter().filter(|i| i.inbox_sequence.is_none()).count() >= 2
@@ -5589,7 +6034,7 @@ mod tests {
         assert_eq!(
             script.leaked_interactive_commands.load(Ordering::SeqCst),
             0,
-            "burst interactive replies must never leak to MakaBot via dispatch_pending_once"
+            "burst interactive replies must never leak to MakaBaka via dispatch_pending_once"
         );
 
         retire(&host).await;
@@ -5629,11 +6074,11 @@ mod tests {
             .iter()
             .find(|i| i.inbox_sequence.is_none())
             .expect("question prompt enqueued");
-        let bot = open_bot(&services).await;
+        let baka = open_baka(&services).await;
         let pending_before_ack = gateway_query(
             &services,
             "pendingInteractions",
-            json!({ "sessionId": bot }),
+            json!({ "sessionId": baka }),
         )
         .await;
         assert_eq!(
@@ -5651,7 +6096,7 @@ mod tests {
         let pending_after_ack = gateway_query(
             &services,
             "pendingInteractions",
-            json!({ "sessionId": bot }),
+            json!({ "sessionId": baka }),
         )
         .await;
         assert_eq!(
@@ -5685,7 +6130,7 @@ mod tests {
         let mock = start_mock(script.clone()).await;
         let h = Harness::new_interactive(&mock).await;
         let (host, services) = h.open_host().await;
-        let bot = open_bot(&services).await;
+        let baka = open_baka(&services).await;
         let (ch, generation) = h.add_account().await;
         h.pair(ch, "pro", PairingDecision::Approved, Some(true))
             .await;
@@ -5700,14 +6145,14 @@ mod tests {
         h.ack_feedback(ch, generation, init).await;
 
         let settings_msg = h
-            .post(&services, &bot, "update desktop settings", "queue")
+            .post(&services, &baka, "update desktop settings", "queue")
             .await;
         let req_id = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let pending = gateway_query(
                     &services,
                     "pendingInteractions",
-                    json!({ "sessionId": bot }),
+                    json!({ "sessionId": baka }),
                 )
                 .await;
                 if let Some(entry) = pending["entries"].as_array().and_then(|arr| arr.first()) {
@@ -5721,7 +6166,7 @@ mod tests {
             }
         })
         .await
-        .expect("SettingsUpdate ServiceApproval pending on bot");
+        .expect("SettingsUpdate ServiceApproval pending on baka");
 
         // Proactive IM must NOT receive the desktop settings diff card.
         h.assert_quiet(
@@ -5737,7 +6182,7 @@ mod tests {
         let still_pending = gateway_query(
             &services,
             "pendingInteractions",
-            json!({ "sessionId": bot }),
+            json!({ "sessionId": baka }),
         )
         .await;
         assert_eq!(
@@ -5751,14 +6196,14 @@ mod tests {
             &services,
             "respond",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "requestId": req_id,
                 "answer": { "kind": "service_approval", "decision": "deny" }
             }),
         )
         .await;
         assert_eq!(desktop_deny["kind"], "recorded");
-        wait_bot_run_completed(&services, &bot, &settings_msg).await;
+        wait_baka_run_completed(&services, &baka, &settings_msg).await;
         let _ = h.wait_completed(ch, generation, &[im_allow]).await;
 
         retire(&host).await;
@@ -6015,45 +6460,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn real_owner_bot_choice_respond_prevents_reselect_rejects_invalid_and_handles_concurrency()
+    async fn real_owner_baka_choice_respond_prevents_reselect_rejects_invalid_and_handles_concurrency()
      {
         let script = Arc::new(Script::default());
         let mock = start_mock(script.clone()).await;
         let h = Harness::new(&mock).await;
         let (host, services) = h.open_host().await;
-        let bot = open_bot(&services).await;
+        let baka = open_baka(&services).await;
 
         // Produce choice #1 (single, allowOther=true) and choice #2 (multi, allowOther=false)
         let sent1 = gateway_mutate(
             &services,
             "send",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "message": "send inline choice single",
                 "backend": h.backend,
             }),
         )
         .await;
-        wait_bot_outbox_past(&services, &bot, 0).await;
-        wait_bot_run_completed(&services, &bot, sent1["messageId"].as_str().unwrap()).await;
+        wait_baka_outbox_past(&services, &baka, 0).await;
+        wait_baka_run_completed(&services, &baka, sent1["messageId"].as_str().unwrap()).await;
 
         let sent2 = gateway_mutate(
             &services,
             "send",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "message": "send inline choice only multi",
                 "backend": h.backend,
             }),
         )
         .await;
-        wait_bot_outbox_past(&services, &bot, 1).await;
-        wait_bot_run_completed(&services, &bot, sent2["messageId"].as_str().unwrap()).await;
+        wait_baka_outbox_past(&services, &baka, 1).await;
+        wait_baka_run_completed(&services, &baka, sent2["messageId"].as_str().unwrap()).await;
 
         let outbox_before = gateway_query(
             &services,
-            "botOutbox",
-            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+            "bakaOutbox",
+            json!({ "sessionId": baka, "after": 0, "limit": 10 }),
         )
         .await;
         assert_eq!(outbox_before["through"], 2);
@@ -6065,14 +6510,14 @@ mod tests {
         // Invalid option, mismatched id, single-mode multi-select, and disallowed note all fail
         // without resolving the card.
         for bad_payload in [
-            json!({ "sessionId": bot, "sequence": 1, "choiceId": "wrong", "selectedOptionIds": ["canary"] }),
-            json!({ "sessionId": bot, "sequence": 1, "choiceId": "D1", "selectedOptionIds": ["nonexistent"] }),
-            json!({ "sessionId": bot, "sequence": 1, "choiceId": "D1", "selectedOptionIds": ["canary", "full"] }),
-            json!({ "sessionId": bot, "sequence": 2, "choiceId": "qa_targets", "selectedOptionIds": [] }),
-            json!({ "sessionId": bot, "sequence": 2, "choiceId": "qa_targets", "selectedOptionIds": ["unit"], "note": "not allowed" }),
+            json!({ "sessionId": baka, "sequence": 1, "choiceId": "wrong", "selectedOptionIds": ["canary"] }),
+            json!({ "sessionId": baka, "sequence": 1, "choiceId": "D1", "selectedOptionIds": ["nonexistent"] }),
+            json!({ "sessionId": baka, "sequence": 1, "choiceId": "D1", "selectedOptionIds": ["canary", "full"] }),
+            json!({ "sessionId": baka, "sequence": 2, "choiceId": "qa_targets", "selectedOptionIds": [] }),
+            json!({ "sessionId": baka, "sequence": 2, "choiceId": "qa_targets", "selectedOptionIds": ["unit"], "note": "not allowed" }),
         ] {
             assert!(
-                gateway_mutate_result(&services, "respondBotChoice", bad_payload)
+                gateway_mutate_result(&services, "respondBakaChoice", bad_payload)
                     .await
                     .is_err()
             );
@@ -6082,9 +6527,9 @@ mod tests {
         let calls_before = script.calls.load(Ordering::SeqCst);
         let res1 = gateway_mutate(
             &services,
-            "respondBotChoice",
+            "respondBakaChoice",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "sequence": 1,
                 "choiceId": "D1",
                 "selectedOptionIds": ["canary"],
@@ -6099,11 +6544,11 @@ mod tests {
         assert!(res1["resolution"]["turnId"].as_str().is_some(), "{res1}");
 
         // Outbox head exposes choiceResolution update without advancing readThrough,
-        // and the Bot wakes up to handle the decision message.
+        // and the Baka wakes up to handle the decision message.
         let head_after = gateway_query(
             &services,
-            "botOutbox",
-            json!({ "sessionId": bot, "after": 0, "limit": 0 }),
+            "bakaOutbox",
+            json!({ "sessionId": baka, "after": 0, "limit": 0 }),
         )
         .await;
         assert_eq!(head_after["readThrough"], 0);
@@ -6111,8 +6556,8 @@ mod tests {
         assert_eq!(head_after["choiceResolution"]["sequence"], 1);
         assert_eq!(head_after["choiceResolution"]["choiceId"], "D1");
 
-        wait_bot_outbox_past(&services, &bot, 2).await;
-        wait_bot_run_completed(&services, &bot, res1["messageId"].as_str().unwrap()).await;
+        wait_baka_outbox_past(&services, &baka, 2).await;
+        wait_baka_run_completed(&services, &baka, res1["messageId"].as_str().unwrap()).await;
 
         // History projection serves the persisted human-facing display_text while keeping
         // the top QuoteRef intact and leaving the structured LLM message untouched.
@@ -6120,7 +6565,7 @@ mod tests {
             &services,
             "history",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "position": { "kind": "tail" },
             }),
         )
@@ -6143,12 +6588,12 @@ mod tests {
         let calls_after_first = script.calls.load(Ordering::SeqCst);
         assert!(calls_after_first > calls_before);
 
-        // Repeat submission returns already_resolved with original resolution and does NOT wake Bot again.
+        // Repeat submission returns already_resolved with original resolution and does NOT wake Baka again.
         let repeat = gateway_mutate(
             &services,
-            "respondBotChoice",
+            "respondBakaChoice",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "sequence": 1,
                 "choiceId": "D1",
                 "selectedOptionIds": ["full"]
@@ -6168,9 +6613,9 @@ mod tests {
         let p2 = |ids: Value| {
             gateway_mutate(
                 &services,
-                "respondBotChoice",
+                "respondBakaChoice",
                 json!({
-                    "sessionId": bot,
+                    "sessionId": baka,
                     "sequence": 2,
                     "choiceId": "qa_targets",
                     "selectedOptionIds": ids
@@ -6194,43 +6639,43 @@ mod tests {
         for dup in already {
             assert_eq!(dup["resolution"], resolved[0]["resolution"]);
         }
-        wait_bot_run_completed(&services, &bot, resolved[0]["messageId"].as_str().unwrap()).await;
+        wait_baka_run_completed(&services, &baka, resolved[0]["messageId"].as_str().unwrap()).await;
 
         retire(&host).await;
         h.finish(mock).await;
     }
 
     #[tokio::test]
-    async fn real_owner_bot_choice_send_failure_keeps_card_unresolved_for_retry() {
+    async fn real_owner_baka_choice_send_failure_keeps_card_unresolved_for_retry() {
         let script = Arc::new(Script::default());
         let mock = start_mock(script).await;
         let h = Harness::new(&mock).await;
         let (host, services) = h.open_host().await;
 
-        let ws_moved = h._dir.path().join("bot-choice-home-moved");
-        let bot = parse_bot_opened(gateway_mutate(&services, "openBot", json!({})).await)
-            .expect("openBot");
+        let ws_moved = h._dir.path().join("baka-choice-home-moved");
+        let baka = parse_baka_opened(gateway_mutate(&services, "openBaka", json!({})).await)
+            .expect("openBaka");
 
         let sent = gateway_mutate(
             &services,
             "send",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "message": "send inline choice single",
                 "backend": h.backend,
             }),
         )
         .await;
-        wait_bot_outbox_past(&services, &bot, 0).await;
-        wait_bot_run_completed(&services, &bot, sent["messageId"].as_str().unwrap()).await;
+        wait_baka_outbox_past(&services, &baka, 0).await;
+        wait_baka_run_completed(&services, &baka, sent["messageId"].as_str().unwrap()).await;
 
-        // Temporarily make Bot's $HOME workspace unavailable so send fails with SendRejection::WorkspaceUnavailable.
+        // Temporarily make Baka's $HOME workspace unavailable so send fails with SendRejection::WorkspaceUnavailable.
         std::fs::rename(&h.home, &ws_moved).expect("move workspace away");
         let rejected = gateway_mutate(
             &services,
-            "respondBotChoice",
+            "respondBakaChoice",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "sequence": 1,
                 "choiceId": "D1",
                 "selectedOptionIds": ["canary"]
@@ -6243,8 +6688,8 @@ mod tests {
         // Crucial: card must remain unresolved after a failed send so user can retry.
         let outbox_still_open = gateway_query(
             &services,
-            "botOutbox",
-            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+            "bakaOutbox",
+            json!({ "sessionId": baka, "after": 0, "limit": 10 }),
         )
         .await;
         assert!(
@@ -6260,9 +6705,9 @@ mod tests {
         std::fs::rename(&ws_moved, &h.home).expect("restore workspace");
         let retried = gateway_mutate(
             &services,
-            "respondBotChoice",
+            "respondBakaChoice",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "sequence": 1,
                 "choiceId": "D1",
                 "selectedOptionIds": ["full"]
@@ -6271,7 +6716,7 @@ mod tests {
         .await;
         assert_eq!(retried["kind"], "resolved", "{retried}");
         assert_eq!(retried["resolution"]["selectedOptionIds"], json!(["full"]));
-        wait_bot_run_completed(&services, &bot, retried["messageId"].as_str().unwrap()).await;
+        wait_baka_run_completed(&services, &baka, retried["messageId"].as_str().unwrap()).await;
 
         retire(&host).await;
         h.finish(mock).await;
@@ -6284,7 +6729,7 @@ mod tests {
         let h = Harness::new(&mock).await;
         let _ = script.backend.set(h.backend.clone());
         let (host, services) = h.open_host().await;
-        let bot = open_bot(&services).await;
+        let baka = open_baka(&services).await;
         let (ch, generation) = h.add_account().await;
         h.pair(ch, "pro", PairingDecision::Approved, Some(true))
             .await;
@@ -6298,7 +6743,7 @@ mod tests {
         }
         h.ack_feedback(ch, generation, init).await;
 
-        h.send(&services, &bot, "spawn worker choice_proactive")
+        h.send(&services, &baka, "spawn worker choice_proactive")
             .await;
         let pushed = h
             .wait_pull(ch, generation, |items, _| !items.is_empty())
@@ -6341,7 +6786,7 @@ mod tests {
         let h = Harness::new_interactive(&mock).await;
         let _ = script.backend.set(h.backend.clone());
         let (host, services) = h.open_host().await;
-        let bot = open_bot(&services).await;
+        let baka = open_baka(&services).await;
         let (ch, generation) = h.add_account().await;
         h.pair(ch, "coexist", PairingDecision::Approved, Some(true))
             .await;
@@ -6386,7 +6831,7 @@ mod tests {
         h.ack_feedback(ch, generation, seq_choice2).await;
 
         // 3. Trigger a pending interactive question (active turn AskUserQuestion) so an interactive
-        //    prompt and open Bot choice cards coexist simultaneously.
+        //    prompt and open Baka choice cards coexist simultaneously.
         let seq_q = h
             .accepted(ch, generation, "coexist", "ask held question", "tok-co3")
             .await;
@@ -6405,7 +6850,7 @@ mod tests {
             .expect("interactive question prompt");
         h.ack(ch, generation, q_prompt.id, None).await;
 
-        // 4. Reply with explicit "D1 1 watch p99": must settle choice card D1 via respondBotChoice,
+        // 4. Reply with explicit "D1 1 watch p99": must settle choice card D1 via respondBakaChoice,
         //    attach to standard inbox tracking (steering into the live Run Q), and leave the
         //    pending interactive question untouched!
         let seq_d1 = h
@@ -6425,14 +6870,14 @@ mod tests {
             }
         })
         .await
-        .expect("D1 reply should be dispatched via respondBotChoice");
+        .expect("D1 reply should be dispatched via respondBakaChoice");
 
         // Verify D1 is durably resolved in outbox (desktop convergence), D2 is still open,
         // and the pending interactive question is STILL pending.
         let outbox_mid = gateway_query(
             &services,
-            "botOutbox",
-            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+            "bakaOutbox",
+            json!({ "sessionId": baka, "after": 0, "limit": 10 }),
         )
         .await;
         assert_eq!(
@@ -6447,7 +6892,7 @@ mod tests {
         let pending_q = gateway_query(
             &services,
             "pendingInteractions",
-            json!({ "sessionId": bot }),
+            json!({ "sessionId": baka }),
         )
         .await;
         assert_eq!(
@@ -6471,8 +6916,8 @@ mod tests {
 
         let outbox_after = gateway_query(
             &services,
-            "botOutbox",
-            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+            "bakaOutbox",
+            json!({ "sessionId": baka, "after": 0, "limit": 10 }),
         )
         .await;
         assert!(
@@ -6482,7 +6927,7 @@ mod tests {
         let pending_q_after = gateway_query(
             &services,
             "pendingInteractions",
-            json!({ "sessionId": bot }),
+            json!({ "sessionId": baka }),
         )
         .await;
         assert!(
@@ -6527,38 +6972,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn real_owner_bot_choice_two_different_cards_concurrent_submit_no_revision_conflict() {
+    async fn real_owner_baka_choice_two_different_cards_concurrent_submit_no_revision_conflict() {
         let script = Arc::new(Script::default());
         let mock = start_mock(script).await;
         let h = Harness::new(&mock).await;
         let (host, services) = h.open_host().await;
-        let bot = open_bot(&services).await;
+        let baka = open_baka(&services).await;
 
         let s1 = gateway_mutate(
             &services,
             "send",
-            json!({ "sessionId": bot, "message": "send inline choice single", "backend": h.backend }),
+            json!({ "sessionId": baka, "message": "send inline choice single", "backend": h.backend }),
         )
         .await;
-        wait_bot_outbox_past(&services, &bot, 0).await;
-        wait_bot_run_completed(&services, &bot, s1["messageId"].as_str().unwrap()).await;
+        wait_baka_outbox_past(&services, &baka, 0).await;
+        wait_baka_run_completed(&services, &baka, s1["messageId"].as_str().unwrap()).await;
 
         let s2 = gateway_mutate(
             &services,
             "send",
-            json!({ "sessionId": bot, "message": "send inline choice only multi", "backend": h.backend }),
+            json!({ "sessionId": baka, "message": "send inline choice only multi", "backend": h.backend }),
         )
         .await;
-        wait_bot_outbox_past(&services, &bot, 1).await;
-        wait_bot_run_completed(&services, &bot, s2["messageId"].as_str().unwrap()).await;
+        wait_baka_outbox_past(&services, &baka, 1).await;
+        wait_baka_run_completed(&services, &baka, s2["messageId"].as_str().unwrap()).await;
 
-        // Concurrently submit TWO DIFFERENT choice cards in the same Bot session.
+        // Concurrently submit TWO DIFFERENT choice cards in the same Baka session.
         let (r1, r2) = tokio::join!(
             gateway_mutate_result(
                 &services,
-                "respondBotChoice",
+                "respondBakaChoice",
                 json!({
-                    "sessionId": bot,
+                    "sessionId": baka,
                     "sequence": 1,
                     "choiceId": "D1",
                     "selectedOptionIds": ["canary"],
@@ -6566,9 +7011,9 @@ mod tests {
             ),
             gateway_mutate_result(
                 &services,
-                "respondBotChoice",
+                "respondBakaChoice",
                 json!({
-                    "sessionId": bot,
+                    "sessionId": baka,
                     "sequence": 2,
                     "choiceId": "qa_targets",
                     "selectedOptionIds": ["unit", "e2e"],
@@ -6591,8 +7036,8 @@ mod tests {
         // Head ring buffer retains both resolutions in ascending revision order.
         let head = gateway_query(
             &services,
-            "botOutbox",
-            json!({ "sessionId": bot, "after": 0, "limit": 0 }),
+            "bakaOutbox",
+            json!({ "sessionId": baka, "after": 0, "limit": 0 }),
         )
         .await;
         let ring = head["choiceResolutions"]
@@ -6607,46 +7052,47 @@ mod tests {
             .collect();
         assert_eq!(seqs, std::collections::HashSet::from([1, 2]));
 
-        wait_bot_run_completed(&services, &bot, r1["messageId"].as_str().unwrap()).await;
-        wait_bot_run_completed(&services, &bot, r2["messageId"].as_str().unwrap()).await;
+        wait_baka_run_completed(&services, &baka, r1["messageId"].as_str().unwrap()).await;
+        wait_baka_run_completed(&services, &baka, r2["messageId"].as_str().unwrap()).await;
 
         retire(&host).await;
         h.finish(mock).await;
     }
 
     #[tokio::test]
-    async fn real_owner_bot_choice_steering_and_followup_refresh_head_and_set_turn_id_accurately() {
+    async fn real_owner_baka_choice_steering_and_followup_refresh_head_and_set_turn_id_accurately()
+    {
         let script = Arc::new(Script::default());
         let mock = start_mock(script.clone()).await;
         let h = Harness::new(&mock).await;
         let (host, services) = h.open_host().await;
-        let bot = open_bot(&services).await;
+        let baka = open_baka(&services).await;
 
         // Create two open choice cards (D1 at seq 1, D2 at seq 2).
         let s1 = gateway_mutate(
             &services,
             "send",
-            json!({ "sessionId": bot, "message": "send inline choice single", "backend": h.backend }),
+            json!({ "sessionId": baka, "message": "send inline choice single", "backend": h.backend }),
         )
         .await;
-        wait_bot_outbox_past(&services, &bot, 0).await;
-        wait_bot_run_completed(&services, &bot, s1["messageId"].as_str().unwrap()).await;
+        wait_baka_outbox_past(&services, &baka, 0).await;
+        wait_baka_run_completed(&services, &baka, s1["messageId"].as_str().unwrap()).await;
 
         let s2 = gateway_mutate(
             &services,
             "send",
-            json!({ "sessionId": bot, "message": "send inline choice only multi", "backend": h.backend }),
+            json!({ "sessionId": baka, "message": "send inline choice only multi", "backend": h.backend }),
         )
         .await;
-        wait_bot_outbox_past(&services, &bot, 1).await;
-        wait_bot_run_completed(&services, &bot, s2["messageId"].as_str().unwrap()).await;
+        wait_baka_outbox_past(&services, &baka, 1).await;
+        wait_baka_run_completed(&services, &baka, s2["messageId"].as_str().unwrap()).await;
 
         // 1. Idle session -> Followup delivery: both `messageId` and `turnId` are recorded.
         let followup_res = gateway_mutate(
             &services,
-            "respondBotChoice",
+            "respondBakaChoice",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "sequence": 1,
                 "choiceId": "D1",
                 "selectedOptionIds": ["full"],
@@ -6662,23 +7108,28 @@ mod tests {
             followup_res["resolution"]["turnId"].as_str().is_some(),
             "followup resolution must persist turnId: {followup_res}"
         );
-        wait_bot_run_completed(&services, &bot, followup_res["messageId"].as_str().unwrap()).await;
+        wait_baka_run_completed(
+            &services,
+            &baka,
+            followup_res["messageId"].as_str().unwrap(),
+        )
+        .await;
 
         // 2. Active Run held in flight -> Steering delivery: succeeds without EventConflict,
         //    persists stable `messageId`, and omits `turnId` (never writes a nonexistent turnId).
         let held = gateway_mutate(
             &services,
             "send",
-            json!({ "sessionId": bot, "message": "hold active run for choice", "backend": h.backend }),
+            json!({ "sessionId": baka, "message": "hold active run for choice", "backend": h.backend }),
         )
         .await;
         script.wait_held(1).await;
 
         let steered_res = gateway_mutate_result(
             &services,
-            "respondBotChoice",
+            "respondBakaChoice",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "sequence": 2,
                 "choiceId": "qa_targets",
                 "selectedOptionIds": ["unit"],
@@ -6698,21 +7149,21 @@ mod tests {
 
         // Release the held Run and verify everything settles cleanly.
         script.release.notify_one();
-        wait_bot_run_completed(&services, &bot, held["messageId"].as_str().unwrap()).await;
-        wait_bot_run_completed(&services, &bot, steered_res["messageId"].as_str().unwrap()).await;
+        wait_baka_run_completed(&services, &baka, held["messageId"].as_str().unwrap()).await;
+        wait_baka_run_completed(&services, &baka, steered_res["messageId"].as_str().unwrap()).await;
 
         retire(&host).await;
         h.finish(mock).await;
     }
 
     #[tokio::test]
-    async fn real_owner_channel_bridge_preserves_from_channel_and_forwards_bot_followup_after_choice_reply()
+    async fn real_owner_channel_bridge_preserves_from_channel_and_forwards_baka_followup_after_choice_reply()
      {
         let script = Arc::new(Script::default());
         let mock = start_mock(script).await;
         let h = Harness::new(&mock).await;
         let (host, services) = h.open_host().await;
-        let bot = open_bot(&services).await;
+        let baka = open_baka(&services).await;
         let (ch, generation) = h.add_account().await;
         h.pair(ch, "followup", PairingDecision::Approved, None)
             .await;
@@ -6737,9 +7188,9 @@ mod tests {
         h.ack_feedback(ch, generation, seq_card).await;
 
         // 2. IM user settles D1 via "D1 1 watch p99":
-        //    - MUST settle via respondBotChoice using pending.operation_id (preserving from_channel);
+        //    - MUST settle via respondBakaChoice using pending.operation_id (preserving from_channel);
         //    - MUST hand off message_id to channel_inbox_submitted so dispatch_pending_once forwards
-        //      the Bot's real SendUser follow-up reply back to IM!
+        //      the Baka's real SendUser follow-up reply back to IM!
         let seq_reply = h
             .accepted(ch, generation, "followup", "D1 1 watch p99", "tok-f2")
             .await;
@@ -6751,7 +7202,7 @@ mod tests {
                     && item.text.contains("Selected: Canary 10% (canary)")
                     && item.text.contains("Note: watch p99")
             }),
-            "expected Bot's real SendUser follow-up to be forwarded back to IM: {followup_items:?}"
+            "expected Baka's real SendUser follow-up to be forwarded back to IM: {followup_items:?}"
         );
         for item in &followup_items {
             h.ack(ch, generation, item.id, None).await;
@@ -6762,8 +7213,8 @@ mod tests {
         //    for that decision message carries `fromChannel: true`.
         let outbox = gateway_query(
             &services,
-            "botOutbox",
-            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+            "bakaOutbox",
+            json!({ "sessionId": baka, "after": 0, "limit": 10 }),
         )
         .await;
         let decision_msg_id = outbox["messages"][0]["choices"]["resolution"]["messageId"]
@@ -6822,7 +7273,7 @@ mod tests {
         let mock = start_mock(script).await;
         let h = Harness::new(&mock).await;
         let (host, services) = h.open_host().await;
-        let bot = open_bot(&services).await;
+        let baka = open_baka(&services).await;
         let (ch, generation) = h.add_account().await;
         h.pair(ch, "chat", PairingDecision::Approved, None).await;
 
@@ -6892,8 +7343,8 @@ mod tests {
 
         let outbox_still_open = gateway_query(
             &services,
-            "botOutbox",
-            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+            "bakaOutbox",
+            json!({ "sessionId": baka, "after": 0, "limit": 10 }),
         )
         .await;
         let card_d3 = outbox_still_open["messages"]
@@ -6907,7 +7358,7 @@ mod tests {
             "ordinary chat must leave D3 unresolved: {card_d3}"
         );
 
-        // 4. Explicit "D3 other 自定义方案" settles D3 as note-only and forwards Bot's follow-up back to IM.
+        // 4. Explicit "D3 other 自定义方案" settles D3 as note-only and forwards Baka's follow-up back to IM.
         let seq_other = h
             .accepted(ch, generation, "chat", "D3 other 自定义方案", "tok-d5")
             .await;
@@ -6918,12 +7369,12 @@ mod tests {
                     && item.text.contains("recorded: [Decision D3]")
                     && item.text.contains("Note: 自定义方案")
             }),
-            "explicit 'D3 other ...' must settle D3 and forward Bot reply to IM: {items_other:?}"
+            "explicit 'D3 other ...' must settle D3 and forward Baka reply to IM: {items_other:?}"
         );
         let outbox_settled = gateway_query(
             &services,
-            "botOutbox",
-            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+            "bakaOutbox",
+            json!({ "sessionId": baka, "after": 0, "limit": 10 }),
         )
         .await;
         let card_d3_settled = outbox_settled["messages"]
@@ -6951,8 +7402,8 @@ mod tests {
         let mock = start_mock(script.clone()).await;
         let h = Harness::new(&mock).await;
         let (host, services) = h.open_host().await;
-        let bot = open_bot(&services).await;
-        let (ch, generation) = h.add_account().await;
+        let baka = open_baka(&services).await;
+        let (ch, generation) = h.add_account_kind("telegram").await;
         h.pair(ch, "steerq", PairingDecision::Approved, None).await;
 
         // 1. Desktop creates open choice card D1 at sequence 1.
@@ -6960,21 +7411,21 @@ mod tests {
             &services,
             "send",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "message": "send inline choice single",
                 "backend": h.backend,
             }),
         )
         .await;
-        wait_bot_outbox_past(&services, &bot, 0).await;
-        wait_bot_run_completed(&services, &bot, card_send["messageId"].as_str().unwrap()).await;
+        wait_baka_outbox_past(&services, &baka, 0).await;
+        wait_baka_run_completed(&services, &baka, card_send["messageId"].as_str().unwrap()).await;
 
         // 2. Desktop starts Run A ("hold active run for steer choice") and pauses in flight.
         let run_a = gateway_mutate(
             &services,
             "send",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "message": "hold active run for steer choice",
                 "backend": h.backend,
             }),
@@ -6985,7 +7436,7 @@ mod tests {
         // 3. IM sends ordinary message B ("queued message B"). Channel bridge submits it with
         //    delivery="queue", so it is `dispatched` in channel_inbox with TurnState::Pending.
         let seq_b = h
-            .accepted(ch, generation, "steerq", "queued message B", "tok-sq1")
+            .accepted_dm(ch, generation, "steerq", "queued message B", "tok-sq1")
             .await;
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -7006,10 +7457,10 @@ mod tests {
         .expect("queued message B should be submitted behind Run A");
 
         // 4. IM sends "D1 1" while Run A is still active and seq_b is pending behind Run A.
-        //    respondBotChoice steers into Run A; channel bridge MUST attach it to standard
+        //    respondBakaChoice steers into Run A; channel bridge MUST attach it to standard
         //    inbox tracking (NOT early-complete based on seq_b being submitted).
         let seq_choice = h
-            .accepted(ch, generation, "steerq", "D1 1", "tok-sq2")
+            .accepted_dm(ch, generation, "steerq", "D1 1", "tok-sq2")
             .await;
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -7031,7 +7482,7 @@ mod tests {
         //    then queued message B runs as its own Turn B and sends "reply to queued B".
         script.release.notify_one();
         let delivered = h.wait_completed(ch, generation, &[seq_b, seq_choice]).await;
-        wait_bot_run_completed(&services, &bot, run_a["messageId"].as_str().unwrap()).await;
+        wait_baka_run_completed(&services, &baka, run_a["messageId"].as_str().unwrap()).await;
 
         assert!(
             delivered.iter().any(|item| {
@@ -7060,8 +7511,8 @@ mod tests {
         let mock = start_mock(script.clone()).await;
         let h = Harness::new(&mock).await;
         let (host, services) = h.open_host().await;
-        let bot = open_bot(&services).await;
-        let (ch, generation) = h.add_account().await;
+        let baka = open_baka(&services).await;
+        let (ch, generation) = h.add_account_kind("telegram").await;
         h.pair(ch, "dedup", PairingDecision::Approved, None).await;
 
         // 1. Desktop creates open choice card D1 at sequence 1.
@@ -7069,18 +7520,18 @@ mod tests {
             &services,
             "send",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "message": "send inline choice single",
                 "backend": h.backend,
             }),
         )
         .await;
-        wait_bot_outbox_past(&services, &bot, 0).await;
-        wait_bot_run_completed(&services, &bot, card_send["messageId"].as_str().unwrap()).await;
+        wait_baka_outbox_past(&services, &baka, 0).await;
+        wait_baka_run_completed(&services, &baka, card_send["messageId"].as_str().unwrap()).await;
 
         // 2. IM user starts Run A ("hold active run for steer choice") and pauses in flight.
         let seq_a = h
-            .accepted(
+            .accepted_dm(
                 ch,
                 generation,
                 "dedup",
@@ -7091,7 +7542,9 @@ mod tests {
         script.wait_held(1).await;
 
         // 3. Same IM user replies "D1 1", which steers into the SAME Run A (same turn_id + recipient).
-        let seq_choice = h.accepted(ch, generation, "dedup", "D1 1", "tok-dd2").await;
+        let seq_choice = h
+            .accepted_dm(ch, generation, "dedup", "D1 1", "tok-dd2")
+            .await;
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let dispatched = h
@@ -7137,11 +7590,11 @@ mod tests {
         let h = Harness::new(&mock).await;
 
         // 1. Host 1: create card D1 at sequence 1 and let the real agent channel worker execute
-        //    respondBotChoice under seq_crash's real operation_id so RootStore holds the genuine
-        //    agent-consumer caller intent + settled Resolved { message_id } receipt and Bot
+        //    respondBakaChoice under seq_crash's real operation_id so RootStore holds the genuine
+        //    agent-consumer caller intent + settled Resolved { message_id } receipt and Baka
         //    outbox seq 2 holds the real follow-up reply.
         let (host1, services1) = h.open_host().await;
-        let bot = open_bot(&services1).await;
+        let baka = open_baka(&services1).await;
         let (ch, generation) = h.add_account().await;
         h.pair(ch, "crash", PairingDecision::Approved, None).await;
 
@@ -7149,14 +7602,14 @@ mod tests {
             &services1,
             "send",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "message": "send inline choice single",
                 "backend": h.backend,
             }),
         )
         .await;
-        wait_bot_outbox_past(&services1, &bot, 0).await;
-        wait_bot_run_completed(&services1, &bot, card_send["messageId"].as_str().unwrap()).await;
+        wait_baka_outbox_past(&services1, &baka, 0).await;
+        wait_baka_run_completed(&services1, &baka, card_send["messageId"].as_str().unwrap()).await;
 
         let seq_crash = h
             .accepted(ch, generation, "crash", "D1 1 crash-recovery", "tok-cr1")
@@ -7173,8 +7626,8 @@ mod tests {
         retire(&host1).await;
 
         // 2. While Host is down, rewind ONLY channel_inbox/channel_outbox for seq_crash to the
-        //    exact post-crash state between respondBotChoice commit and channel_inbox_submitted:
-        //    status='queued', session_id=bot, outbox_cursor=1, agent_message_id=NULL — while D1
+        //    exact post-crash state between respondBakaChoice commit and channel_inbox_submitted:
+        //    status='queued', session_id=baka, outbox_cursor=1, agent_message_id=NULL — while D1
         //    already has prompt.resolution=Some(...) and RootStore has the settled caller intent.
         let config_db = rusqlite::Connection::open(
             h._dir.path().join("root").join("configuration-rust.sqlite"),
@@ -7204,7 +7657,7 @@ mod tests {
 
         // 3. Boot Host 2: channel worker MUST NOT pre-short-circuit on prompt.resolution;
         //    it must hit lookup_intent/recover for seq_crash's operation_id, replay
-        //    Resolved { message_id }, attach channel_inbox_submitted, and deliver Bot's real
+        //    Resolved { message_id }, attach channel_inbox_submitted, and deliver Baka's real
         //    follow-up reply (outbox seq 2) to IM!
         let (host2, _services2) = h.open_host().await;
         let recovered = h.wait_completed(ch, generation, &[seq_crash]).await;
@@ -7215,7 +7668,7 @@ mod tests {
                     && item.text.contains("Selected: Canary 10% (canary)")
                     && item.text.contains("Note: crash-recovery")
             }),
-            "crash recovery must replay Resolved and forward real Bot reply, not already-resolved: {recovered:?}"
+            "crash recovery must replay Resolved and forward real Baka reply, not already-resolved: {recovered:?}"
         );
         for item in &recovered {
             h.ack(ch, generation, item.id, None).await;
@@ -7244,31 +7697,31 @@ mod tests {
         let mock = start_mock(script.clone()).await;
         let h = Harness::new(&mock).await;
         let (host, services) = h.open_host().await;
-        let bot = open_bot(&services).await;
-        let (ch, generation) = h.add_account().await;
+        let baka = open_baka(&services).await;
+        let (ch, generation) = h.add_account_kind("telegram").await;
         h.pair(ch, "steernow", PairingDecision::Approved, None)
             .await;
 
-        // 1. Desktop creates open choice card D1 at bot_outbox_sequence = 1.
+        // 1. Desktop creates open choice card D1 at baka_outbox_sequence = 1.
         let card_send = gateway_mutate(
             &services,
             "send",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "message": "send inline choice single",
                 "backend": h.backend,
             }),
         )
         .await;
-        wait_bot_outbox_past(&services, &bot, 0).await;
-        wait_bot_run_completed(&services, &bot, card_send["messageId"].as_str().unwrap()).await;
+        wait_baka_outbox_past(&services, &baka, 0).await;
+        wait_baka_run_completed(&services, &baka, card_send["messageId"].as_str().unwrap()).await;
 
         // 2. Desktop starts Run A and holds at Hold #1.
         let run_a = gateway_mutate(
             &services,
             "send",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "message": "hold active run for steer now test",
                 "backend": h.backend,
             }),
@@ -7278,7 +7731,7 @@ mod tests {
 
         // 3. IM sends ordinary queued message B (inbox seq 1, delivery="queue" -> TurnState::Pending).
         let seq_b = h
-            .accepted(ch, generation, "steernow", "steer-now queued B", "tok-sn1")
+            .accepted_dm(ch, generation, "steernow", "steer-now queued B", "tok-sn1")
             .await;
         let msg_b_id = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -7300,7 +7753,7 @@ mod tests {
 
         // 4. Same IM recipient sends "D1 1" (inbox seq 2), steered into Run A ahead of queued B.
         let seq_choice = h
-            .accepted(ch, generation, "steernow", "D1 1", "tok-sn2")
+            .accepted_dm(ch, generation, "steernow", "D1 1", "tok-sn2")
             .await;
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -7318,7 +7771,7 @@ mod tests {
         .await
         .expect("D1 1 should be dispatched into Run A");
 
-        // 5. Release Hold #1: Run A consumes steered D1 1, emits SendUser X (bot_outbox_sequence=2),
+        // 5. Release Hold #1: Run A consumes steered D1 1, emits SendUser X (baka_outbox_sequence=2),
         //    and holds at Hold #2 while seq_choice forwards X to IM ahead of queued B!
         script.release.notify_one();
         tokio::time::timeout(Duration::from_secs(20), script.after_x.notified())
@@ -7347,12 +7800,12 @@ mod tests {
         );
 
         // 6. Promote queued message B into the still-running Run A via real Steer-now (editQueue Promote).
-        let queue = gateway_query(&services, "queue", json!({ "sessionId": bot })).await;
+        let queue = gateway_query(&services, "queue", json!({ "sessionId": baka })).await;
         let promoted = gateway_mutate(
             &services,
             "editQueue",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "expectedRevision": queue["revision"],
                 "edit": {
                     "kind": "promote",
@@ -7366,12 +7819,12 @@ mod tests {
             "Steer-now promote of queued B must commit: {promoted}"
         );
 
-        // 7. Release Hold #2: Run A drains promoted B, emits SendUser Y (bot_outbox_sequence=3),
+        // 7. Release Hold #2: Run A drains promoted B, emits SendUser Y (baka_outbox_sequence=3),
         //    and terminates. Both seq_b and seq_choice must complete, with X delivered EXACTLY ONCE
         //    and Y delivered EXACTLY ONCE!
         script.release_after_x.notify_one();
         let delivered = h.wait_completed(ch, generation, &[seq_b, seq_choice]).await;
-        wait_bot_run_completed(&services, &bot, run_a["messageId"].as_str().unwrap()).await;
+        wait_baka_run_completed(&services, &baka, run_a["messageId"].as_str().unwrap()).await;
 
         let x_items: Vec<_> = delivered
             .iter()
@@ -7384,12 +7837,12 @@ mod tests {
         assert_eq!(
             x_items.len(),
             1,
-            "X (bot_outbox_sequence=2) must be delivered strictly ONCE after Steer-now promotion: {delivered:?}"
+            "X (baka_outbox_sequence=2) must be delivered strictly ONCE after Steer-now promotion: {delivered:?}"
         );
         assert_eq!(
             y_items.len(),
             1,
-            "Y (bot_outbox_sequence=3) must be delivered strictly ONCE after Steer-now promotion: {delivered:?}"
+            "Y (baka_outbox_sequence=3) must be delivered strictly ONCE after Steer-now promotion: {delivered:?}"
         );
 
         retire(&host).await;
@@ -7415,7 +7868,7 @@ mod tests {
         let mock = start_mock(script).await;
         let h = Harness::new(&mock).await;
         let (host, services, owner) = h.open_host_with_owner().await;
-        let bot = open_bot(&services).await;
+        let baka = open_baka(&services).await;
 
         let (ch_a, gen_a) = h.add_account().await;
         let (ch_b, gen_b) = h.add_account().await;
@@ -7449,18 +7902,18 @@ mod tests {
             .expect("account B")
             .clone();
 
-        let bot_stored = h
+        let baka_stored = h
             .store
-            .get_session::<StoredSessionConfiguration>(&bot)
+            .get_session::<StoredSessionConfiguration>(&baka)
             .await
-            .expect("get bot")
-            .expect("bot exists")
+            .expect("get baka")
+            .expect("baka exists")
             .configuration;
 
         let make_session = |title: &str, parent: Option<&str>, watch: bool| {
             let h_store = h.store.clone();
             let owner = owner.clone();
-            let base = bot_stored.clone();
+            let base = baka_stored.clone();
             let title = title.to_owned();
             let parent = parent.map(ToOwned::to_owned);
             async move {
@@ -7474,7 +7927,7 @@ mod tests {
                     .expect("create session");
                 if watch {
                     owner
-                        .bot
+                        .baka
                         .storage
                         .batch(vec![Mutation {
                             key: format!("watch/{id}"),
@@ -7488,15 +7941,15 @@ mod tests {
             }
         };
 
-        // Seed 12 watched Bot workers (plus archived and unrelated sessions) with 0 pending interactions.
+        // Seed 12 watched Baka workers (plus archived and unrelated sessions) with 0 pending interactions.
         let mut idle_workers = Vec::new();
         for idx in 0..12 {
-            idle_workers.push(make_session(&format!("Idle Worker {idx}"), Some(&bot), true).await);
+            idle_workers.push(make_session(&format!("Idle Worker {idx}"), Some(&baka), true).await);
         }
-        let w_child = make_session("Worker Alpha", Some(&bot), true).await;
-        let w_child_2 = make_session("Worker Beta", Some(&bot), true).await;
-        let w_unwatched = make_session("Worker Unwatched", Some(&bot), false).await;
-        let w_archived = make_session("Worker Archived", Some(&bot), true).await;
+        let w_child = make_session("Worker Alpha", Some(&baka), true).await;
+        let w_child_2 = make_session("Worker Beta", Some(&baka), true).await;
+        let w_unwatched = make_session("Worker Unwatched", Some(&baka), false).await;
+        let w_archived = make_session("Worker Archived", Some(&baka), true).await;
         h.store
             .set_session_archived::<StoredSessionConfiguration>(&w_archived, true, 1_010)
             .await
@@ -7530,6 +7983,7 @@ mod tests {
                     session.clone(),
                     crate::owner::PreparingRun {
                         run: maka_agent_facts::durable::RunId::new(),
+                        client_mcp: None,
                         cancellation: CancellationToken::new(),
                         completion,
                     },
@@ -7579,6 +8033,7 @@ mod tests {
                     mcp_revision: None,
                     compaction_prompt: None,
                     memory_projection: None,
+                    work_facts_delta: None,
                     memory_admission: Default::default(),
                     automatic_memory_epoch: None,
                     system_prompt: reference.clone(),
@@ -7643,7 +8098,7 @@ mod tests {
             }],
         };
 
-        let bot_run = admit_and_hold(&bot, 200).await;
+        let baka_run = admit_and_hold(&baka, 200).await;
         let child_run = admit_and_hold(&w_child, 201).await;
         let child_2_run = admit_and_hold(&w_child_2, 202).await;
         let unwatched_run = admit_and_hold(&w_unwatched, 203).await;
@@ -7651,11 +8106,11 @@ mod tests {
         let unrelated_run = admit_and_hold(&s_unrelated, 205).await;
 
         establish(
-            bot_run,
-            &bot,
-            "req_bot",
+            baka_run,
+            &baka,
+            "req_baka",
             300,
-            question("bot", "Bot question?"),
+            question("baka", "Baka question?"),
         )
         .await;
         establish(
@@ -7699,7 +8154,7 @@ mod tests {
         )
         .await;
 
-        // 2. Multi-pending collection includes Bot + watched child workers with titles,
+        // 2. Multi-pending collection includes Baka + watched child workers with titles,
         //    and excludes archived, unwatched, and unrelated sessions.
         let prompts_a = owner
             .collect_channel_prompts(&account_a)
@@ -7719,7 +8174,7 @@ mod tests {
         assert_eq!(
             ids_a,
             vec![
-                (bot.as_str(), "req_bot", None),
+                (baka.as_str(), "req_baka", None),
                 (w_child.as_str(), "req_child_1", Some("Worker Alpha")),
                 (w_child_2.as_str(), "req_child_2", Some("Worker Beta")),
             ]
@@ -7747,7 +8202,7 @@ mod tests {
         }
 
         for session in [
-            &bot,
+            &baka,
             &w_child,
             &w_child_2,
             &w_unwatched,
@@ -7826,7 +8281,7 @@ mod tests {
         let mock = start_mock(script.clone()).await;
         let h = Harness::new(&mock).await;
         let (host, services, owner) = h.open_host_with_owner().await;
-        let bot = open_bot(&services).await;
+        let baka = open_baka(&services).await;
         let (ch, generation) = h.add_account().await;
         h.pair(ch, "alice", PairingDecision::Approved, Some(true))
             .await;
@@ -7846,18 +8301,19 @@ mod tests {
             .find(|a| a.id == ch && a.generation == generation)
             .expect("account");
 
-        // Start a real live Bot turn (held mid-turn by the mock script) so seq_later resolves to
+        // Start a real live Baka turn (held mid-turn by the mock script) so seq_later resolves to
         // TurnState::Running { turn_id, terminal: false }, while seq_head is queued behind it
         // (TurnState::Pending -> head_outcome == DispatchOutcome::Waiting).
-        let later_msg = h.post(&services, &bot, "inflight", "queue").await;
+        let later_msg = h.post(&services, &baka, "inflight", "queue").await;
         script.wait_held(1).await;
-        let head_msg = h.post(&services, &bot, "head queued", "queue").await;
+        let head_msg = h.post(&services, &baka, "head queued", "queue").await;
 
         let TurnState::Running {
             turn_id: later_turn_id,
-            terminal: false,
+            terminal: None,
+            ..
         } = owner
-            .channel_turn_state(&bot, &later_msg)
+            .channel_turn_state(&baka, &later_msg)
             .await
             .expect("later turn state")
         else {
@@ -7874,7 +8330,7 @@ mod tests {
             .await;
         assert!(
             h.config
-                .channel_inbox_prepare(h.deployment, ch, generation, seq_head, bot.clone(), 0)
+                .channel_inbox_prepare(h.deployment, ch, generation, seq_head, baka.clone(), 0)
                 .await
                 .expect("prepare head")
         );
@@ -7885,7 +8341,7 @@ mod tests {
                     ch,
                     generation,
                     seq_head,
-                    bot.clone(),
+                    baka.clone(),
                     head_msg,
                     0,
                 )
@@ -7894,7 +8350,7 @@ mod tests {
         );
         assert!(
             h.config
-                .channel_inbox_prepare(h.deployment, ch, generation, seq_later, bot.clone(), 0)
+                .channel_inbox_prepare(h.deployment, ch, generation, seq_later, baka.clone(), 0)
                 .await
                 .expect("prepare later")
         );
@@ -7905,7 +8361,7 @@ mod tests {
                     ch,
                     generation,
                     seq_later,
-                    bot.clone(),
+                    baka.clone(),
                     later_msg,
                     0,
                 )
@@ -7913,29 +8369,29 @@ mod tests {
                 .expect("submit later")
         );
 
-        // Seed 2 Bot outbox entries for bot:
+        // Seed 2 Baka outbox entries for baka:
         // - seq 1 belongs to another turn -> calls channel_inbox_advance(seq_later, 1, None)
         // - seq 2 belongs to later_turn_id -> calls channel_outbox_enqueue(seq_later, 2, ...)
         let head_record = owner
-            .bot
+            .baka
             .storage
-            .read(format!("outbox/{bot}/head"))
+            .read(format!("outbox/{baka}/head"))
             .await
             .expect("read outbox head");
         owner
-            .bot
+            .baka
             .storage
             .batch(vec![
                 Mutation {
-                    key: format!("outbox/{bot}/head"),
+                    key: format!("outbox/{baka}/head"),
                     expected_revision: head_record.map(|r| r.revision),
                     data: Data::Present(json!({ "through": 2 })),
                 },
                 Mutation {
-                    key: format!("outbox/{bot}/message/{:020}", 1u64),
+                    key: format!("outbox/{baka}/message/{:020}", 1u64),
                     expected_revision: None,
                     data: Data::Present(
-                        serde_json::to_value(BotMessage {
+                        serde_json::to_value(BakaMessage {
                             discovery: None,
                             sequence: 1,
                             message_id: "m-other".into(),
@@ -7945,15 +8401,17 @@ mod tests {
                             choices: None,
                             at: 1_000,
                             turn_id: Some("other-turn".into()),
+                            handoff: None,
+                            reply_to_message_id: None,
                         })
-                        .expect("bot message 1"),
+                        .expect("baka message 1"),
                     ),
                 },
                 Mutation {
-                    key: format!("outbox/{bot}/message/{:020}", 2u64),
+                    key: format!("outbox/{baka}/message/{:020}", 2u64),
                     expected_revision: None,
                     data: Data::Present(
-                        serde_json::to_value(BotMessage {
+                        serde_json::to_value(BakaMessage {
                             discovery: None,
                             sequence: 2,
                             message_id: "m-later".into(),
@@ -7963,13 +8421,15 @@ mod tests {
                             choices: None,
                             at: 1_001,
                             turn_id: Some(later_turn_id),
+                            handoff: None,
+                            reply_to_message_id: None,
                         })
-                        .expect("bot message 2"),
+                        .expect("baka message 2"),
                     ),
                 },
             ])
             .await
-            .expect("seed bot outbox messages");
+            .expect("seed baka outbox messages");
 
         // Deterministically simulate concurrent completion of seq_later right after chunk 1
         // advances outbox_cursor to 1, so chunk 2's channel_outbox_enqueue returns Ok(false)
@@ -7989,8 +8449,9 @@ mod tests {
             ))
             .expect("install trigger");
 
+        let route_store = ChannelRouteStore::new(owner.store.clone(), owner.prefix.clone());
         let outcome = owner
-            .dispatch_pending_once(&account, seq_later, &CancellationToken::new())
+            .dispatch_pending_once(&account, &route_store, seq_later, &CancellationToken::new())
             .await
             .expect("dispatch_pending_once");
 
@@ -8029,7 +8490,7 @@ mod tests {
         let mock = start_mock(script.clone()).await;
         let h = Harness::new(&mock).await;
         let (host, services, owner) = h.open_host_with_owner().await;
-        let bot = open_bot(&services).await;
+        let baka = open_baka(&services).await;
 
         // Same channel account with two paired recipients: Alice (private active turn) and Bob
         // (proactive notifications enabled + reply_target populated).
@@ -8062,8 +8523,8 @@ mod tests {
             .find(|a| a.id == ch && a.generation == generation)
             .expect("account");
 
-        // Start Alice's private live turn on Bot (held mid-turn by mock script).
-        let alice_msg = h.post(&services, &bot, "inflight", "queue").await;
+        // Start Alice's private live turn on Baka (held mid-turn by mock script).
+        let alice_msg = h.post(&services, &baka, "inflight", "queue").await;
         script.wait_held(1).await;
         let gate = owner.producer_gate.lock().await;
         let seq_alice = h
@@ -8071,7 +8532,7 @@ mod tests {
             .await;
         assert!(
             h.config
-                .channel_inbox_prepare(h.deployment, ch, generation, seq_alice, bot.clone(), 0)
+                .channel_inbox_prepare(h.deployment, ch, generation, seq_alice, baka.clone(), 0)
                 .await
                 .expect("prepare alice")
         );
@@ -8082,7 +8543,7 @@ mod tests {
                     ch,
                     generation,
                     seq_alice,
-                    bot.clone(),
+                    baka.clone(),
                     alice_msg.clone(),
                     0,
                 )
@@ -8092,7 +8553,7 @@ mod tests {
 
         let alice_run = owner
             .durable
-            .latest_run(bot.clone())
+            .latest_run(baka.clone())
             .await
             .expect("latest_run")
             .expect("alice run exists");
@@ -8117,7 +8578,7 @@ mod tests {
                     (&view).into(),
                     InteractionRecord {
                         execution: maka_agent_facts::durable::ExecutionIdentity {
-                            session_id: bot.clone(),
+                            session_id: baka.clone(),
                             turn_id: view.spec.turn_id.clone(),
                             run_id: alice_run,
                         },
@@ -8183,7 +8644,7 @@ mod tests {
             .durable
             .interactions()
             .commit_outcome(
-                &bot,
+                &baka,
                 "req_alice_private",
                 InteractionOutcome::QuestionAnswer {
                     answers: vec![Some("Approve".into())],
@@ -8192,7 +8653,7 @@ mod tests {
             )
             .await
             .expect("answer Alice question on desktop");
-        // Release the held model response and wait until Alice's Bot run reaches a terminal
+        // Release the held model response and wait until Alice's Baka run reaches a terminal
         // state while producer_gate keeps seq_alice dispatched in channel_inbox.
         script.release.notify_one();
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -8311,48 +8772,88 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn real_owner_bot_action_queue_ephemeral_tail_dismiss_and_continue_run() {
+    async fn real_owner_baka_choice_snapshots_survive_tool_continuation_and_dismissal() {
+        use crate::owner::settings_test_support::assert_choice_receipt;
+
+        fn snapshots(messages: &[(NormalizedRole, String)]) -> Vec<Value> {
+            messages
+                .iter()
+                .filter(|(role, text)| {
+                    *role == NormalizedRole::User && text.contains("<open_choices>")
+                })
+                .map(|(_, text)| {
+                    let (origin, body) = text.split_once('\n').unwrap();
+                    assert!(origin.ends_with(r#"{"kind":"work_facts_delta"}]"#));
+                    let data = body
+                        .strip_prefix("<open_choices>\n")
+                        .unwrap()
+                        .strip_suffix("\n</open_choices>")
+                        .unwrap();
+                    serde_json::from_str(data).unwrap()
+                })
+                .collect()
+        }
+
         let script = Arc::new(Script::default());
         let mock = start_mock(script.clone()).await;
         let h = Harness::new(&mock).await;
         let (host, services) = h.open_host().await;
-        let bot = open_bot(&services).await;
+        let baka = open_baka(&services).await;
+        let turn = async |message: &str| {
+            let start = script.recorded_requests.lock().unwrap().len();
+            let sent = gateway_mutate(
+                &services,
+                "send",
+                json!({"sessionId": baka, "message": message, "backend": h.backend}),
+            )
+            .await;
+            wait_baka_run_completed(&services, &baka, sent["messageId"].as_str().unwrap()).await;
+            start
+        };
+        let open = async || {
+            gateway_query(
+                &services,
+                "bakaOutbox",
+                json!({"sessionId": baka, "limit": 0}),
+            )
+            .await["openChoices"]
+                .take()
+        };
 
-        // Turn 1: empty openChoices injects 0 tokens; Bot holds DismissChoice and sends 1-option card.
-        let s1 = gateway_mutate(
-            &services,
-            "send",
-            json!({ "sessionId": bot, "message": "send single action card", "backend": h.backend }),
-        )
-        .await;
-        wait_bot_outbox_past(&services, &bot, 0).await;
-        wait_bot_run_completed(&services, &bot, s1["messageId"].as_str().unwrap()).await;
+        let first = turn("send single action card").await;
+        wait_baka_outbox_past(&services, &baka, 0).await;
+        let cards = open().await;
+        assert_eq!(cards[0]["sequence"], 1);
+        assert_eq!(cards[0]["choices"]["id"], "manual_dns");
+        assert_eq!(cards[0]["choices"]["allowOther"], false);
+        assert_eq!(
+            cards[0]["choices"]["options"],
+            json!([{"id":"done","label":"Done"}])
+        );
+        let mut history = vec![cards];
         {
             let reqs = script.recorded_requests.lock().unwrap();
             let tools = script.recorded_tools.lock().unwrap();
-            assert!(tools[0].iter().any(|t| t == "DismissChoice"));
-            assert!(
-                !reqs[0]
-                    .iter()
-                    .any(|(_, t)| t.contains(crate::owner::bot::OPEN_CHOICES_TRANSIENT_PREFIX))
-            );
+            assert!(tools[first].iter().any(|t| t == "DismissChoice"));
+            assert!(snapshots(&reqs[first]).is_empty());
+            let receipt = reqs[first + 1].last().unwrap();
+            assert_eq!(receipt.0, NormalizedRole::Tool);
+            assert_choice_receipt(&receipt.1, "manual_dns", 1);
         }
 
-        // Manual continueRun while an open choice card exists must skip ephemeral tail on the
-        // replay-claim admission step and succeed cleanly.
-        let observed = gateway_query(&services, "observe", json!({ "sessionId": bot })).await;
+        let observed = gateway_query(&services, "observe", json!({ "sessionId": baka })).await;
         let source_run = observed["latestRunId"].as_str().expect("latestRunId");
         let execution = gateway_query(
             &services,
             "execution",
-            json!({ "sessionId": bot, "runId": source_run }),
+            json!({ "sessionId": baka, "runId": source_run }),
         )
         .await;
         let continued = gateway_mutate(
             &services,
             "continueRun",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "sourceRunId": source_run,
                 "sourceHighWater": execution["execution"]["highWater"],
                 "model": h.backend,
@@ -8369,7 +8870,7 @@ mod tests {
             let ex = gateway_query(
                 &services,
                 "execution",
-                json!({ "sessionId": bot, "runId": cont_run_id }),
+                json!({ "sessionId": baka, "runId": cont_run_id }),
             )
             .await;
             let state = ex["execution"]["state"]["kind"].as_str().unwrap_or("");
@@ -8382,56 +8883,64 @@ mod tests {
         }
         assert!(cont_done, "continueRun did not complete in time");
 
-        // Turn 2: non-empty openChoices injects ephemeral tail on Initial step, closes via
-        // DismissChoice, and preserves wire_prefix reuse on ToolContinuation.
-        let _ = crate::owner::driver_model::take_session_prefix_stats(&bot);
-        let req_before_s2 = script.recorded_requests.lock().unwrap().len();
-        let s2 = gateway_mutate(
-            &services,
-            "send",
-            json!({ "sessionId": bot, "message": "dismiss dns via tool", "backend": h.backend }),
-        )
-        .await;
-        wait_bot_run_completed(&services, &bot, s2["messageId"].as_str().unwrap()).await;
+        assert!(
+            script.recorded_requests.lock().unwrap()[first..]
+                .iter()
+                .all(|request| snapshots(request).is_empty())
+        );
+        let _ = crate::owner::driver_model::take_session_prefix_stats(&baka);
+        let dismiss = turn("dismiss dns via tool").await;
         {
             let reqs = script.recorded_requests.lock().unwrap();
-            let init_tail = reqs[req_before_s2].last().expect("turn 2 tail");
-            assert_eq!(init_tail.0, NormalizedRole::User);
+            let initial = &reqs[dismiss];
+            let continuation = &reqs[dismiss + 1];
+            let tail = initial.last().unwrap();
+            assert_eq!(tail.0, NormalizedRole::User);
+            assert!(tail.1.ends_with("</open_choices>"));
+            assert_eq!(snapshots(initial), history);
+            assert!(continuation.starts_with(initial));
+            assert_eq!(snapshots(continuation), history);
+            let result = continuation.last().unwrap();
+            assert_eq!(result.0, NormalizedRole::Tool);
             assert!(
-                init_tail
+                result
                     .1
-                    .contains(crate::owner::bot::OPEN_CHOICES_TRANSIENT_PREFIX)
-                    && init_tail.1.contains("id=manual_dns seq=1"),
-                "{init_tail:?}"
-            );
-            assert!(
-                !reqs[req_before_s2 + 1]
-                    .iter()
-                    .any(|(_, t)| t.contains(crate::owner::bot::OPEN_CHOICES_TRANSIENT_PREFIX))
+                    .contains("Dismissed open choice 'manual_dns' (seq 1)")
             );
         }
-        let prefix_stats = crate::owner::driver_model::take_session_prefix_stats(&bot);
+        let prefix_stats = crate::owner::driver_model::take_session_prefix_stats(&baka);
         assert!(
             prefix_stats.wire_hits >= 1 && prefix_stats.wire_misses == 0,
-            "ephemeral open_choices tail must hit wire_prefix without misses: {prefix_stats:?}"
+            "choice snapshot must hit wire_prefix without misses: {prefix_stats:?}"
         );
 
-        // Turn 3: publish a fresh card with reused id, then dismiss via user RPC without waking Bot.
-        let s3 = gateway_mutate(
-            &services,
-            "send",
-            json!({ "sessionId": bot, "message": "send single action card", "backend": h.backend }),
-        )
-        .await;
-        wait_bot_outbox_past(&services, &bot, 1).await;
-        wait_bot_run_completed(&services, &bot, s3["messageId"].as_str().unwrap()).await;
+        let reused = turn("send single action card").await;
+        wait_baka_outbox_past(&services, &baka, 1).await;
+        history.push(json!([]));
+        {
+            let reqs = script.recorded_requests.lock().unwrap();
+            assert_eq!(snapshots(&reqs[reused]), history);
+            assert_eq!(snapshots(&reqs[reused + 1]), history);
+            let receipt = reqs[reused + 1].last().unwrap();
+            assert_eq!(receipt.0, NormalizedRole::Tool);
+            assert_choice_receipt(&receipt.1, "manual_dns", 2);
+        }
+        let cards = open().await;
+        assert_eq!(cards[0]["sequence"], 2);
+        assert_eq!(cards[0]["choices"]["id"], "manual_dns");
+        history.push(cards);
+        let shown = turn("check choices").await;
+        assert_eq!(
+            snapshots(&script.recorded_requests.lock().unwrap()[shown]),
+            history
+        );
 
         let calls_before_rpc = script.calls.load(Ordering::SeqCst);
         let dismissed = gateway_mutate(
             &services,
-            "dismissBotChoice",
+            "dismissBakaChoice",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "sequence": 2,
                 "choiceId": "manual_dns",
                 "reason": "Handled manually"
@@ -8442,12 +8951,12 @@ mod tests {
         assert_eq!(dismissed["resolution"]["dismissedBy"], "user");
         assert_eq!(script.calls.load(Ordering::SeqCst), calls_before_rpc);
 
-        // Answering a dismissed card returns already_resolved with dismissedBy set (never wakes Bot).
+        // Answering a dismissed card returns already_resolved with dismissedBy set (never wakes Baka).
         let late_resp = gateway_mutate(
             &services,
-            "respondBotChoice",
+            "respondBakaChoice",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "sequence": 2,
                 "choiceId": "manual_dns",
                 "selectedOptionIds": ["done"]
@@ -8458,14 +8967,2465 @@ mod tests {
         assert_eq!(late_resp["resolution"]["dismissedBy"], "user");
         assert_eq!(script.calls.load(Ordering::SeqCst), calls_before_rpc);
 
+        assert!(open().await.as_array().is_none_or(Vec::is_empty));
+        history.push(json!([]));
+        let closed = turn("check choices after dismissal").await;
+        let unchanged = turn("check choices again").await;
+        {
+            let reqs = script.recorded_requests.lock().unwrap();
+            assert_eq!(snapshots(&reqs[closed]), history);
+            assert_eq!(snapshots(&reqs[unchanged]), history);
+            assert!(
+                reqs[unchanged]
+                    .last()
+                    .unwrap()
+                    .1
+                    .ends_with("check choices again")
+            );
+        }
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_degrades_spec_blocks_for_channels_without_mutating_baka_outbox()
+     {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let _ = script.backend.set(h.backend.clone());
+        let (host, services) = h.open_host().await;
+        let baka = open_baka(&services).await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "im", PairingDecision::Approved, Some(true))
+            .await;
+
+        // 1. Reply path: composite spec dashboard + verbatim json fence + inline choice card
+        let seq = h
+            .accepted(ch, generation, "im", "send spec dashboard", "tok-spec-1")
+            .await;
+        let items = h.wait_completed(ch, generation, &[seq]).await;
+        assert_eq!(items.len(), 1);
+        let channel_text = &items[0].text;
+        assert!(channel_text.contains("集群巡检完成："), "{channel_text}");
+        assert!(!channel_text.contains("```spec"), "{channel_text}");
+        assert!(!channel_text.contains("\"op\":\"add\""), "{channel_text}");
+        assert!(
+            channel_text.contains("- 活跃会话: 128 (+12% ↑)"),
+            "{channel_text}"
+        );
+        assert!(
+            channel_text.contains("- P95 延迟: 42 ms (↓)"),
+            "{channel_text}"
+        );
+        assert!(channel_text.contains("[核心服务]"), "{channel_text}");
+        assert!(channel_text.contains("✓ Gateway: OK"), "{channel_text}");
+        assert!(
+            channel_text.contains("⚠ Worker: 42 queued"),
+            "{channel_text}"
+        );
+        assert!(
+            channel_text
+                .contains("| Node | State |\n| --- | --- |\n| us-1 | Ready |\n| ap-1 | Warm |"),
+            "{channel_text}"
+        );
+        assert!(
+            channel_text.contains("```json\n{\"raw\": true}\n```"),
+            "non-spec fenced block must remain verbatim: {channel_text}"
+        );
+        assert!(
+            channel_text.contains("[Decision D1 / dash_action] Scale worker pool? (Single choice)"),
+            "{channel_text}"
+        );
+        h.ack(ch, generation, items[0].id, None).await;
+        h.ack_feedback(ch, generation, seq).await;
+
+        // 2. Proactive push path: Tabs + TabContent + ProgressBar degraded cleanly
+        h.send(&services, &baka, "spawn worker spec_proactive")
+            .await;
+        let pushed = h
+            .wait_pull(ch, generation, |items, _| !items.is_empty())
+            .await;
+        assert_eq!(pushed.len(), 1, "{pushed:?}");
+        assert_eq!(pushed[0].inbox_sequence, None);
+        let proactive_text = &pushed[0].text;
+        assert!(
+            proactive_text.contains("定时任务报告："),
+            "{proactive_text}"
+        );
+        assert!(!proactive_text.contains("```spec"), "{proactive_text}");
+        assert!(
+            !proactive_text.contains("\"op\":\"add\""),
+            "{proactive_text}"
+        );
+        assert!(
+            proactive_text.contains("### 摘要\n全部批处理任务已完成"),
+            "{proactive_text}"
+        );
+        assert!(
+            proactive_text.contains("### 进度\n归档进度: [████████░░] 80% (8/10)"),
+            "{proactive_text}"
+        );
+
+        // 3. Native Baka outbox (used by Desktop / TUI) retains the untouched original spec blocks
         let outbox = gateway_query(
             &services,
-            "botOutbox",
-            json!({ "sessionId": bot, "after": 0, "limit": 0 }),
+            "bakaOutbox",
+            json!({ "sessionId": baka, "after": 0, "limit": 20 }),
         )
         .await;
-        assert!(outbox["openChoices"].as_array().map_or(true, Vec::is_empty));
+        let messages = outbox["messages"]
+            .as_array()
+            .expect("bakaOutbox messages array");
+        assert!(
+            messages.iter().any(|m| {
+                m["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("```spec") && t.contains("\"op\":\"add\""))
+            }),
+            "native Baka outbox must keep raw spec block untouched: {outbox}"
+        );
 
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_baka_choice_auto_expire_policy_change_sweeps_without_waking_baka() {
+        use maka_agent_facts::configuration::policy::BakaChoiceAutoExpire;
+
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let (host, services, owner) = h.open_host_with_owner().await;
+        let baka = open_baka(&services).await;
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let old_at = now_ms - 30 * 60 * 60 * 1_000;
+        let fresh_at = now_ms - 5 * 60 * 1_000;
+        let mk_prompt = |id: &str| crate::contract::BakaChoicePrompt {
+            id: id.into(),
+            prompt: format!("Decision {id}"),
+            mode: crate::contract::BakaChoiceMode::Single,
+            options: vec![crate::contract::BakaChoiceOption {
+                id: "yes".into(),
+                label: "Yes".into(),
+                description: None,
+            }],
+            allow_other: false,
+            resolution: None,
+        };
+        let prefix = baka
+            .rsplit_once('_')
+            .map(|(head, _)| format!("{head}_"))
+            .expect("baka session prefix");
+        let storage = maka_host_runtime::storage::Storage::new(
+            h.store.clone(),
+            prefix,
+            maka_plugin_core::storage::Namespace::new(
+                "maka.baka",
+                maka_plugin_core::scope::Scope::Profile,
+            )
+            .unwrap(),
+        );
+        let data = h.store.data_writer().unwrap();
+        let mut mutations = Vec::new();
+        for (seq, id, at) in [(1u64, "old_card", old_at), (2u64, "fresh_card", fresh_at)] {
+            mutations.push(maka_plugin_core::storage::Mutation {
+                key: format!("outbox/{baka}/message/{seq:020}"),
+                expected_revision: None,
+                data: maka_plugin_core::storage::Data::Present(
+                    serde_json::to_value(crate::contract::BakaMessage {
+                        discovery: None,
+                        sequence: seq,
+                        message_id: format!("m-{seq}"),
+                        index: 0,
+                        text: format!("Msg {seq}"),
+                        attachments: Vec::new(),
+                        choices: Some(mk_prompt(id)),
+                        at,
+                        turn_id: Some(format!("turn-{seq}")),
+                        handoff: None,
+                        reply_to_message_id: None,
+                    })
+                    .unwrap(),
+                ),
+            });
+        }
+        mutations.push(maka_plugin_core::storage::Mutation {
+            key: format!("outbox/{baka}/head"),
+            expected_revision: None,
+            data: maka_plugin_core::storage::Data::Present(json!({ "through": 2 })),
+        });
+        data.write(storage.prepare_statement(mutations, &data).unwrap())
+            .await
+            .unwrap();
+
+        let calls_before = script.calls.load(Ordering::SeqCst);
+        let before = gateway_query(
+            &services,
+            "bakaOutbox",
+            json!({ "sessionId": baka, "after": 0, "limit": 10 }),
+        )
+        .await;
+        assert_eq!(
+            before["openChoices"].as_array().unwrap().len(),
+            2,
+            "{before}"
+        );
+        assert_eq!(script.calls.load(Ordering::SeqCst), calls_before);
+
+        let mut baka_changes = owner.baka_changes();
+        baka_changes.borrow_and_update();
+
+        let rev = h.config.runtime_policy().await.unwrap().revision;
+        assert_eq!(
+            h.config
+                .set_baka_choice_auto_expire(rev, BakaChoiceAutoExpire::After24h)
+                .await
+                .unwrap(),
+            maka_agent_facts::configuration::policy::RuntimePolicyMutationResult::Committed {
+                revision: rev + 1
+            }
+        );
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let persisted = loop {
+            if let Some(msg) = owner.baka.outbox_message(&baka, 1).await.unwrap()
+                && msg
+                    .choices
+                    .as_ref()
+                    .and_then(|c| c.resolution.as_ref())
+                    .is_some()
+            {
+                break msg;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "expected background watcher to persist expired card without lazy bakaOutbox sweep"
+            );
+            tokio::time::timeout(remaining, baka_changes.changed())
+                .await
+                .expect("expected baka_changes notification from background expiry watcher")
+                .expect("baka_changes channel closed");
+        };
+        let persisted_res = persisted
+            .choices
+            .as_ref()
+            .and_then(|c| c.resolution.as_ref())
+            .expect("persisted resolution");
+        assert_eq!(
+            persisted_res.dismissed_by,
+            Some(crate::contract::BakaChoiceDismissActor::System)
+        );
+        assert_eq!(persisted_res.note.as_deref(), Some("Expired after 24h"));
+        assert_eq!(persisted_res.message_id, None);
+        assert_eq!(persisted_res.turn_id, None);
+
+        let after = gateway_query(
+            &services,
+            "bakaOutbox",
+            json!({ "sessionId": baka, "after": 0, "limit": 10 }),
+        )
+        .await;
+        assert_eq!(after["openChoices"].as_array().unwrap().len(), 1, "{after}");
+        assert_eq!(after["openChoices"][0]["sequence"], 2);
+        assert_eq!(after["openChoices"][0]["choices"]["id"], "fresh_card");
+        let expired_msg = &after["messages"][0];
+        assert_eq!(expired_msg["sequence"], 1);
+        assert_eq!(
+            expired_msg["choices"]["resolution"]["dismissedBy"],
+            "system"
+        );
+        assert_eq!(
+            expired_msg["choices"]["resolution"]["note"],
+            "Expired after 24h"
+        );
+        assert!(expired_msg["choices"]["resolution"]["messageId"].is_null());
+        assert!(expired_msg["choices"]["resolution"]["turnId"].is_null());
+
+        let rev_after = after["choiceResolution"]["revision"].as_u64().unwrap();
+        let again = gateway_query(
+            &services,
+            "bakaOutbox",
+            json!({ "sessionId": baka, "after": 0, "limit": 10 }),
+        )
+        .await;
+        assert_eq!(
+            again["choiceResolution"]["revision"].as_u64(),
+            Some(rev_after)
+        );
+        assert_eq!(
+            script.calls.load(Ordering::SeqCst),
+            calls_before,
+            "auto-expiring choices must never wake the Baka"
+        );
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_baka_choice_respond_rejects_expired_card_without_waking_baka() {
+        use maka_agent_facts::configuration::policy::BakaChoiceAutoExpire;
+
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let rev = h.config.runtime_policy().await.unwrap().revision;
+        assert_eq!(
+            h.config
+                .set_baka_choice_auto_expire(rev, BakaChoiceAutoExpire::After24h)
+                .await
+                .unwrap(),
+            maka_agent_facts::configuration::policy::RuntimePolicyMutationResult::Committed {
+                revision: rev + 1
+            }
+        );
+        let (host, services, owner) = h.open_host_with_owner().await;
+        let baka = open_baka(&services).await;
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let old_at = now_ms - 30 * 60 * 60 * 1_000;
+        let prefix = baka
+            .rsplit_once('_')
+            .map(|(head, _)| format!("{head}_"))
+            .expect("baka session prefix");
+        let storage = maka_host_runtime::storage::Storage::new(
+            h.store.clone(),
+            prefix,
+            maka_plugin_core::storage::Namespace::new(
+                "maka.baka",
+                maka_plugin_core::scope::Scope::Profile,
+            )
+            .unwrap(),
+        );
+        let data = h.store.data_writer().unwrap();
+        let prompt = crate::contract::BakaChoicePrompt {
+            id: "stale_card".into(),
+            prompt: "Stale decision".into(),
+            mode: crate::contract::BakaChoiceMode::Single,
+            options: vec![crate::contract::BakaChoiceOption {
+                id: "yes".into(),
+                label: "Yes".into(),
+                description: None,
+            }],
+            allow_other: false,
+            resolution: None,
+        };
+        let mutations = vec![
+            maka_plugin_core::storage::Mutation {
+                key: format!("outbox/{baka}/message/{:020}", 1u64),
+                expected_revision: None,
+                data: maka_plugin_core::storage::Data::Present(
+                    serde_json::to_value(crate::contract::BakaMessage {
+                        discovery: None,
+                        sequence: 1,
+                        message_id: "m-1".into(),
+                        index: 0,
+                        text: "Stale msg".into(),
+                        attachments: Vec::new(),
+                        choices: Some(prompt),
+                        at: old_at,
+                        turn_id: Some("turn-1".into()),
+                        handoff: None,
+                        reply_to_message_id: None,
+                    })
+                    .unwrap(),
+                ),
+            },
+            maka_plugin_core::storage::Mutation {
+                key: format!("outbox/{baka}/head"),
+                expected_revision: None,
+                data: maka_plugin_core::storage::Data::Present(json!({ "through": 1 })),
+            },
+        ];
+        data.write(storage.prepare_statement(mutations, &data).unwrap())
+            .await
+            .unwrap();
+
+        let before_msg = owner.baka.outbox_message(&baka, 1).await.unwrap().unwrap();
+        assert!(before_msg.choices.unwrap().resolution.is_none());
+
+        let calls_before = script.calls.load(Ordering::SeqCst);
+        let response = gateway_mutate(
+            &services,
+            "respondBakaChoice",
+            json!({
+                "sessionId": baka,
+                "sequence": 1,
+                "choiceId": "stale_card",
+                "selectedOptionIds": ["yes"],
+            }),
+        )
+        .await;
+        assert_eq!(response["kind"], "already_resolved", "{response}");
+        assert_eq!(response["sequence"], 1);
+        assert_eq!(response["choiceId"], "stale_card");
+        assert_eq!(response["resolution"]["dismissedBy"], "system");
+        assert_eq!(response["resolution"]["note"], "Expired after 24h");
+        assert!(response["resolution"]["messageId"].is_null());
+        assert!(response["resolution"]["turnId"].is_null());
+        assert!(response["choiceResolutionRevision"].as_u64().is_some());
+
+        let persisted = owner.baka.outbox_message(&baka, 1).await.unwrap().unwrap();
+        let persisted_res = persisted
+            .choices
+            .unwrap()
+            .resolution
+            .expect("expired card should be persisted as dismissed");
+        assert_eq!(
+            persisted_res.dismissed_by,
+            Some(crate::contract::BakaChoiceDismissActor::System)
+        );
+        assert_eq!(persisted_res.note.as_deref(), Some("Expired after 24h"));
+        assert!(owner.baka.open_choices(&baka).await.unwrap().is_empty());
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            script.calls.load(Ordering::SeqCst),
+            calls_before,
+            "responding to an expired card must never enqueue a message or wake the Baka"
+        );
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[test]
+    fn channel_command_parsing_and_dm_boundary_matrix() {
+        use continue_session::{ChannelCommand, format_relative_time};
+
+        assert_eq!(
+            parse_channel_command("/continue"),
+            Some(ChannelCommand::ContinueList)
+        );
+        assert_eq!(
+            parse_channel_command("  /CONTINUE@MakaBaka  "),
+            Some(ChannelCommand::ContinueList)
+        );
+        assert_eq!(
+            parse_channel_command("/continue 2"),
+            Some(ChannelCommand::ContinueSelect(2))
+        );
+        assert_eq!(
+            parse_channel_command("/continue@mybot 5"),
+            Some(ChannelCommand::ContinueSelect(5))
+        );
+        assert_eq!(
+            parse_channel_command("/continue 0"),
+            Some(ChannelCommand::ContinueInvalidArg)
+        );
+        assert_eq!(
+            parse_channel_command("/continue abc"),
+            Some(ChannelCommand::ContinueInvalidArg)
+        );
+        assert_eq!(
+            parse_channel_command("/continue 1 extra"),
+            Some(ChannelCommand::ContinueInvalidArg)
+        );
+        assert_eq!(
+            parse_channel_command("/continue back"),
+            Some(ChannelCommand::ReturnToBaka)
+        );
+        assert_eq!(
+            parse_channel_command("/continue reset"),
+            Some(ChannelCommand::ReturnToBaka)
+        );
+        assert_eq!(
+            parse_channel_command("/baka"),
+            Some(ChannelCommand::ReturnToBaka)
+        );
+        assert_eq!(
+            parse_channel_command("/baka@makabaka"),
+            Some(ChannelCommand::ReturnToBaka)
+        );
+        assert_eq!(parse_channel_command("/help"), None);
+        assert_eq!(parse_channel_command("continue 2"), None);
+        assert_eq!(parse_channel_command("/baka extra"), None);
+
+        // Telegram DM vs group/supergroup/topic
+        assert!(is_direct_message_target(
+            "telegram",
+            "1001",
+            "1001",
+            &json!({"kind": "telegram", "chatId": "1001", "chatType": "private", "messageId": 1})
+        ));
+        assert!(is_direct_message_target(
+            "telegram",
+            "1001",
+            "1001",
+            &json!({"kind": "telegram", "chatId": "1001"})
+        ));
+        assert!(!is_direct_message_target(
+            "telegram",
+            "-100555",
+            "1001",
+            &json!({"kind": "telegram", "chatId": "-100555", "chatType": "supergroup", "messageId": 2})
+        ));
+        assert!(!is_direct_message_target(
+            "telegram",
+            "-100555:topic:9",
+            "1001",
+            &json!({"kind": "telegram", "chatId": "-100555"})
+        ));
+
+        // Discord DM vs guild
+        assert!(is_direct_message_target(
+            "discord",
+            "dm-1",
+            "u-1",
+            &json!({"channelId": "dm-1", "guildId": null, "messageId": "m-1"})
+        ));
+        assert!(!is_direct_message_target(
+            "discord",
+            "ch-1",
+            "u-1",
+            &json!({"channelId": "ch-1", "guildId": "g-1", "messageId": "m-1"})
+        ));
+        assert!(!is_direct_message_target(
+            "discord",
+            "dm-1",
+            "u-1",
+            &json!({})
+        ));
+
+        // Slack im vs channel/mpim
+        assert!(is_direct_message_target(
+            "slack",
+            "D100",
+            "U100",
+            &json!({"kind": "slack", "channel": "D100", "channelType": "im", "messageTs": "1.1"})
+        ));
+        assert!(!is_direct_message_target(
+            "slack",
+            "C100",
+            "U100",
+            &json!({"kind": "slack", "channel": "C100", "channelType": "channel", "messageTs": "1.1"})
+        ));
+        assert!(!is_direct_message_target(
+            "slack",
+            "G100",
+            "U100",
+            &json!({"kind": "slack", "channel": "G100", "channelType": "mpim", "messageTs": "1.1"})
+        ));
+
+        // Feishu & DingTalk p2p vs group
+        assert!(is_direct_message_target(
+            "feishu",
+            "oc_1",
+            "ou_1",
+            &json!({"chatId": "oc_1", "receiveIdType": "chat_id", "chatType": "p2p"})
+        ));
+        assert!(!is_direct_message_target(
+            "feishu",
+            "oc_g",
+            "ou_1",
+            &json!({"chatId": "oc_g", "receiveIdType": "chat_id", "chatType": "group"})
+        ));
+        assert!(!is_direct_message_target(
+            "feishu",
+            "oc_1",
+            "ou_1",
+            &json!({"chatId": "oc_1", "receiveIdType": "chat_id"})
+        ));
+        assert!(is_direct_message_target(
+            "dingtalk",
+            "cid_1",
+            "u_1",
+            &json!({"conversationId": "cid_1", "chatType": "p2p", "senderId": "u_1"})
+        ));
+        assert!(!is_direct_message_target(
+            "dingtalk",
+            "cid_g",
+            "u_1",
+            &json!({"conversationId": "cid_g", "chatType": "group", "senderId": "u_1"})
+        ));
+
+        // WeChat personal DM vs mismatch, and unknown channel fail-closed
+        assert!(is_direct_message_target(
+            "wechat",
+            "wx_u1",
+            "wx_u1",
+            &json!({"kind": "wechat_ilink", "userId": "wx_u1", "contextToken": "ctx"})
+        ));
+        assert!(!is_direct_message_target(
+            "wechat",
+            "wx_room",
+            "wx_u1",
+            &json!({"kind": "wechat_ilink", "userId": "wx_u1", "contextToken": "ctx"})
+        ));
+        assert!(!is_direct_message_target(
+            "unknown.channel",
+            "c1",
+            "u1",
+            &json!({"chatType": "private"})
+        ));
+
+        assert_eq!(
+            format_relative_time(100_000, 120_000, Language::EN),
+            "just now"
+        );
+        assert_eq!(
+            format_relative_time(100_000, 400_000, Language::EN),
+            "5m ago"
+        );
+        assert_eq!(
+            format_relative_time(100_000, 400_000, Language::ZH_CN),
+            "5分钟前"
+        );
+
+        // When switched away from an old session with a pending Permissions approval
+        // (matches_current_route == false => is_active_turn = false, bare_reply_eligible = false),
+        // ordinary chat passes through as NotInteractive instead of NeedExplicitCommand,
+        // while an explicit #<short_id> allow still resolves the old approval.
+        let perm_record = InteractionRecord {
+            execution: maka_agent_facts::durable::ExecutionIdentity {
+                session_id: "old-session".into(),
+                turn_id: "turn-old".into(),
+                run_id: maka_agent_facts::durable::RunId::new(),
+            },
+            request_id: "req-perm-old".into(),
+            created_at: 1_000,
+            request: InteractionRequest::Permissions {
+                target: maka_agent_facts::durable::AuthorizationObligation::Tool {
+                    tool: maka_agent_facts::durable::ToolKey {
+                        attempt: maka_agent_facts::durable::ModelAttemptId::new(),
+                        call: "tool-perm-old".into(),
+                    },
+                },
+                tool_use_id: Some("tool-perm-old".into()),
+                basis: maka_sandbox::workspace::PermissionBasis {
+                    boundary_revision: 1,
+                    binding: maka_sandbox::workspace::BindingStamp {
+                        id: Uuid::new_v4(),
+                        permission_epoch: 1,
+                    },
+                },
+                request: maka_agent_facts::interaction::PermissionRequest {
+                    reason: "old session permission".into(),
+                    command: None,
+                    permissions: maka_sandbox::grant::Permissions {
+                        filesystem: Vec::new(),
+                        network: maka_sandbox::Network::Allowed,
+                    },
+                    source: maka_agent_facts::interaction::PermissionSource::Processes,
+                },
+            },
+            outcome: None,
+        };
+        let prompt = interactive::build_pending_prompt(perm_record, None, None, true);
+        let assigned = interactive::assign_short_ids(vec![prompt]);
+        let short_id = assigned[0].short_id.clone();
+        let switched_away = vec![AddressablePrompt {
+            assigned: assigned[0].clone(),
+            is_active_turn: false,
+            bare_reply_eligible: false,
+        }];
+        let now = Instant::now();
+        assert!(matches!(
+            interactive::parse_inbound_reply("hello new session", &switched_away, &[], now),
+            ReplyDecision::NotInteractive
+        ));
+        assert!(matches!(
+            interactive::parse_inbound_reply(
+                &format!("#{short_id} allow"),
+                &switched_away,
+                &[],
+                now,
+            ),
+            ReplyDecision::Respond { request_id, .. } if request_id == "req-perm-old"
+        ));
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_continue_lists_recent_desktop_sessions_switches_and_returns_to_baka()
+     {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let (host, services, owner) = h.open_host_with_owner().await;
+        let baka = open_baka(&services).await;
+        let workspace = json!({"kind": "session", "sessionId": baka});
+
+        // Create 6 ordinary desktop sessions so we can assert top-5 cap + recency order.
+        let mut desktop_ids = Vec::new();
+        for idx in 1..=6 {
+            let title = format!("Desktop Task {idx}");
+            let created = gateway_mutate(
+                &services,
+                "create",
+                json!({
+                    "title": title,
+                    "workspace": workspace,
+                    "labels": [],
+                    "backend": h.backend,
+                }),
+            )
+            .await;
+            let sid = created["session"]["id"].as_str().unwrap().to_owned();
+            let msg_id = h
+                .post(&services, &sid, &format!("seed context {idx}"), "queue")
+                .await;
+            wait_baka_run_completed(&services, &sid, &msg_id).await;
+            desktop_ids.push(sid);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Create excluded sessions: archived, incognito, room, and worker child.
+        let archived_created = gateway_mutate(
+            &services,
+            "create",
+            json!({
+                "title": "Secret Archived Session",
+                "workspace": workspace,
+                "labels": [],
+                "backend": h.backend,
+            }),
+        )
+        .await;
+        let archived_id = archived_created["session"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let archived_rev = archived_created["session"]["revision"].as_u64().unwrap();
+        gateway_mutate(
+            &services,
+            "changeSession",
+            json!({
+                "sessionId": archived_id,
+                "expectedRevision": archived_rev,
+                "action": "archive",
+            }),
+        )
+        .await;
+
+        let _incognito = gateway_mutate(
+            &services,
+            "create",
+            json!({
+                "title": "Secret Incognito Session",
+                "workspace": workspace,
+                "labels": [],
+                "incognito": true,
+                "backend": h.backend,
+            }),
+        )
+        .await;
+
+        let mut child_cfg = h
+            .store
+            .get_session::<StoredSessionConfiguration>(&baka)
+            .await
+            .expect("get baka stored")
+            .expect("baka stored")
+            .configuration;
+        child_cfg.title = "Hidden Child Worker".into();
+        child_cfg.parent_session_id = Some(baka.clone());
+        let child_id = format!("{}{}", owner.prefix, Uuid::new_v4().simple());
+        h.store
+            .create_session(&child_id, &child_id, &child_cfg, 9_000_000_000_000)
+            .await
+            .expect("create hidden child session");
+
+        let _room = gateway_mutate(
+            &services,
+            "create",
+            json!({
+                "kind": "room",
+                "title": "Hidden Team Room",
+                "workspace": workspace,
+                "labels": [],
+            }),
+        )
+        .await;
+
+        let (ch, generation) = h.add_account_kind("telegram").await;
+        assert!(matches!(
+            h.config
+                .pair_channel(
+                    h.deployment,
+                    Pair {
+                        id: ch,
+                        expected_revision: h.revision(ch).await,
+                        conversation_id: "1001".into(),
+                        sender_id: "1001".into(),
+                        decision: PairingDecision::Approved,
+                        proactive_enabled: Some(false),
+                    },
+                )
+                .await
+                .expect("pair telegram dm"),
+            Updated::Applied { .. }
+        ));
+
+        let dm_target = |msg_id: i64| {
+            json!({
+                "kind": "telegram",
+                "chatId": "1001",
+                "chatType": "private",
+                "messageId": msg_id,
+            })
+        };
+
+        // 1. /continue lists top 5 recent desktop conversations and excludes Baka/Archived/Incognito/Room/Child.
+        let Admission::Accepted {
+            sequence: seq_list,
+            feedback_stage,
+        } = h
+            .config
+            .channel_admit(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                ch,
+                generation,
+                Incoming {
+                    conversation_id: "1001".into(),
+                    sender_id: "1001".into(),
+                    external_message_id: "tg-cmd-1".into(),
+                    text: "/continue".into(),
+                    attachments: Vec::new(),
+                    reply_target: dm_target(101),
+                },
+            )
+            .await
+            .expect("admit /continue")
+        else {
+            panic!("expected accepted /continue");
+        };
+        assert_eq!(feedback_stage, FeedbackStage::Accepted);
+
+        let items = h.wait_completed(ch, generation, &[seq_list]).await;
+        let list_item = items
+            .iter()
+            .find(|item| item.inbox_sequence == Some(seq_list))
+            .expect("list reply");
+        assert!(
+            list_item.text.contains("1. Desktop Task 6"),
+            "{}",
+            list_item.text
+        );
+        assert!(
+            list_item.text.contains("2. Desktop Task 5"),
+            "{}",
+            list_item.text
+        );
+        assert!(
+            list_item.text.contains("5. Desktop Task 2"),
+            "{}",
+            list_item.text
+        );
+        assert!(
+            !list_item.text.contains("Desktop Task 1"),
+            "6th oldest must be capped: {}",
+            list_item.text
+        );
+        assert!(
+            !list_item.text.contains("Secret Archived Session"),
+            "{}",
+            list_item.text
+        );
+        assert!(
+            !list_item.text.contains("Secret Incognito Session"),
+            "{}",
+            list_item.text
+        );
+        assert!(
+            !list_item.text.contains("Hidden Child Worker"),
+            "{}",
+            list_item.text
+        );
+        assert!(
+            !list_item.text.contains("Hidden Team Room"),
+            "{}",
+            list_item.text
+        );
+        assert!(list_item.text.contains("/baka"), "{}", list_item.text);
+
+        // 2. Out-of-range selection returns clear hint without mutating route.
+        let Admission::Accepted {
+            sequence: seq_oob, ..
+        } = h
+            .config
+            .channel_admit(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                ch,
+                generation,
+                Incoming {
+                    conversation_id: "1001".into(),
+                    sender_id: "1001".into(),
+                    external_message_id: "tg-cmd-oob".into(),
+                    text: "/continue 9".into(),
+                    attachments: Vec::new(),
+                    reply_target: dm_target(102),
+                },
+            )
+            .await
+            .expect("admit /continue 9")
+        else {
+            panic!("expected accepted /continue 9");
+        };
+        let items = h.wait_completed(ch, generation, &[seq_oob]).await;
+        let oob_item = items
+            .iter()
+            .find(|item| item.inbox_sequence == Some(seq_oob))
+            .expect("oob reply");
+        assert!(
+            oob_item.text.contains("1-5") || oob_item.text.contains("Invalid"),
+            "{}",
+            oob_item.text
+        );
+
+        // 3. /continue 2 switches to Desktop Task 5 (index 2 in most-recent list) with context hint.
+        let Admission::Accepted {
+            sequence: seq_switch,
+            ..
+        } = h
+            .config
+            .channel_admit(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                ch,
+                generation,
+                Incoming {
+                    conversation_id: "1001".into(),
+                    sender_id: "1001".into(),
+                    external_message_id: "tg-cmd-switch".into(),
+                    text: "/continue 2".into(),
+                    attachments: Vec::new(),
+                    reply_target: dm_target(103),
+                },
+            )
+            .await
+            .expect("admit /continue 2")
+        else {
+            panic!("expected accepted /continue 2");
+        };
+        let items = h.wait_completed(ch, generation, &[seq_switch]).await;
+        let switch_item = items
+            .iter()
+            .find(|item| item.inbox_sequence == Some(seq_switch))
+            .expect("switch reply");
+        assert!(
+            switch_item.text.contains("Desktop Task 5"),
+            "{}",
+            switch_item.text
+        );
+        assert!(
+            switch_item
+                .text
+                .contains("desktop-session-reply: seed context 5"),
+            "expected latest context preview: {}",
+            switch_item.text
+        );
+        assert!(switch_item.text.contains("/baka"), "{}", switch_item.text);
+
+        // 4. Subsequent message routes directly to Desktop Task 5 and forwards its reply back to IM.
+        let Admission::Accepted {
+            sequence: seq_msg1, ..
+        } = h
+            .config
+            .channel_admit(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                ch,
+                generation,
+                Incoming {
+                    conversation_id: "1001".into(),
+                    sender_id: "1001".into(),
+                    external_message_id: "tg-msg-desktop-1".into(),
+                    text: "continue-check-alpha".into(),
+                    attachments: Vec::new(),
+                    reply_target: dm_target(104),
+                },
+            )
+            .await
+            .expect("admit desktop msg")
+        else {
+            panic!("expected accepted desktop msg");
+        };
+        let items = h.wait_completed(ch, generation, &[seq_msg1]).await;
+        let msg1_item = items
+            .iter()
+            .find(|item| item.inbox_sequence == Some(seq_msg1))
+            .expect("desktop reply");
+        assert_eq!(
+            msg1_item.text,
+            "desktop-session-reply: continue-check-alpha"
+        );
+
+        // Verify route persists across Host restart.
+        let target_task_5 = desktop_ids[4].clone();
+        let route_store = ChannelRouteStore::new(owner.store.clone(), owner.prefix.clone());
+        let (_, persisted) = route_store
+            .load(ch, "1001", "1001")
+            .await
+            .expect("load persisted route");
+        assert_eq!(
+            persisted.target_session_id.as_deref(),
+            Some(target_task_5.as_str())
+        );
+
+        drop(owner);
+        retire(&host).await;
+        let (host2, _services2) = h.open_host().await;
+
+        let Admission::Accepted {
+            sequence: seq_msg2, ..
+        } = h
+            .config
+            .channel_admit(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                ch,
+                generation,
+                Incoming {
+                    conversation_id: "1001".into(),
+                    sender_id: "1001".into(),
+                    external_message_id: "tg-msg-desktop-2".into(),
+                    text: "continue-after-restart".into(),
+                    attachments: Vec::new(),
+                    reply_target: dm_target(105),
+                },
+            )
+            .await
+            .expect("admit post-restart msg")
+        else {
+            panic!("expected accepted post-restart msg");
+        };
+        let items = h.wait_completed(ch, generation, &[seq_msg2]).await;
+        let msg2_item = items
+            .iter()
+            .find(|item| item.inbox_sequence == Some(seq_msg2))
+            .unwrap_or_else(|| {
+                panic!("post-restart desktop reply missing for seq {seq_msg2}; items={items:#?}")
+            });
+        assert_eq!(
+            msg2_item.text,
+            "desktop-session-reply: continue-after-restart"
+        );
+
+        // 5. /baka switches back to default Baka session.
+        let Admission::Accepted {
+            sequence: seq_baka, ..
+        } = h
+            .config
+            .channel_admit(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                ch,
+                generation,
+                Incoming {
+                    conversation_id: "1001".into(),
+                    sender_id: "1001".into(),
+                    external_message_id: "tg-cmd-baka".into(),
+                    text: "/baka".into(),
+                    attachments: Vec::new(),
+                    reply_target: dm_target(106),
+                },
+            )
+            .await
+            .expect("admit /baka")
+        else {
+            panic!("expected accepted /baka");
+        };
+        let items = h.wait_completed(ch, generation, &[seq_baka]).await;
+        let baka_item = items
+            .iter()
+            .find(|item| item.inbox_sequence == Some(seq_baka))
+            .expect("baka reply");
+        assert!(baka_item.text.contains("Baka"), "{}", baka_item.text);
+
+        let Admission::Accepted {
+            sequence: seq_baka_again,
+            ..
+        } = h
+            .config
+            .channel_admit(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                ch,
+                generation,
+                Incoming {
+                    conversation_id: "1001".into(),
+                    sender_id: "1001".into(),
+                    external_message_id: "tg-msg-baka-again".into(),
+                    text: "hello real owner".into(),
+                    attachments: Vec::new(),
+                    reply_target: dm_target(107),
+                },
+            )
+            .await
+            .expect("admit baka message")
+        else {
+            panic!("expected accepted baka message");
+        };
+        let items = h.wait_completed(ch, generation, &[seq_baka_again]).await;
+        let baka_replies: Vec<&str> = items
+            .iter()
+            .filter(|item| item.inbox_sequence == Some(seq_baka_again))
+            .map(|item| item.text.as_str())
+            .collect();
+        assert_eq!(
+            baka_replies,
+            vec!["part 1 from real owner", "part 2 from real owner"]
+        );
+
+        retire(&host2).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_continue_enforces_group_unauthorized_and_archived_boundaries() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let (host, services) = h.open_host().await;
+        let baka = open_baka(&services).await;
+        let workspace = json!({"kind": "session", "sessionId": baka});
+
+        let created = gateway_mutate(
+            &services,
+            "create",
+            json!({
+                "title": "Private Financial Audit",
+                "workspace": workspace,
+                "labels": [],
+                "backend": h.backend,
+            }),
+        )
+        .await;
+        let desktop_id = created["session"]["id"].as_str().unwrap().to_owned();
+        let desktop_rev = created["session"]["revision"].as_u64().unwrap();
+
+        // 1. Group chats across platforms must reject /continue without leaking desktop titles.
+        let group_cases = [
+            (
+                "telegram",
+                "-100555",
+                "1001",
+                json!({"kind": "telegram", "chatId": "-100555", "chatType": "supergroup", "messageId": 10}),
+            ),
+            (
+                "discord",
+                "ch-guild-1",
+                "u-1",
+                json!({"channelId": "ch-guild-1", "guildId": "g-999", "messageId": "m-1"}),
+            ),
+            (
+                "slack",
+                "C999",
+                "U999",
+                json!({"kind": "slack", "channel": "C999", "channelType": "channel", "messageTs": "1.1"}),
+            ),
+            (
+                "feishu",
+                "oc_group_1",
+                "ou_1",
+                json!({"chatId": "oc_group_1", "receiveIdType": "chat_id", "chatType": "group", "messageId": "om_1"}),
+            ),
+        ];
+
+        for (kind, conv, sender, reply_target) in group_cases {
+            let (ch, generation) = h.add_account_kind(kind).await;
+            assert!(matches!(
+                h.config
+                    .pair_channel(
+                        h.deployment,
+                        Pair {
+                            id: ch,
+                            expected_revision: h.revision(ch).await,
+                            conversation_id: conv.into(),
+                            sender_id: sender.into(),
+                            decision: PairingDecision::Approved,
+                            proactive_enabled: Some(false),
+                        },
+                    )
+                    .await
+                    .expect("pair group"),
+                Updated::Applied { .. }
+            ));
+
+            let Admission::Accepted { sequence, .. } = h
+                .config
+                .channel_admit(
+                    h.deployment,
+                    TEST_PROVIDER.into(),
+                    ch,
+                    generation,
+                    Incoming {
+                        conversation_id: conv.into(),
+                        sender_id: sender.into(),
+                        external_message_id: format!("grp-{kind}-1"),
+                        text: "/continue".into(),
+                        attachments: Vec::new(),
+                        reply_target,
+                    },
+                )
+                .await
+                .expect("admit group /continue")
+            else {
+                panic!("expected accepted group message for {kind}");
+            };
+            let items = h.wait_completed(ch, generation, &[sequence]).await;
+            let reply = items
+                .iter()
+                .find(|item| item.inbox_sequence == Some(sequence))
+                .expect("group rejection reply");
+            assert!(
+                !reply.text.contains("Private Financial Audit")
+                    && !reply.text.contains(&desktop_id),
+                "{kind} group leaked desktop session: {}",
+                reply.text
+            );
+            assert!(
+                reply.text.contains("direct messages") || reply.text.contains("私聊"),
+                "{kind} group rejection message unclear: {}",
+                reply.text
+            );
+        }
+
+        // 2. Unauthorized sender on DM cannot run /continue (admission rejects before bridge).
+        let (dm_ch, dm_gen) = h.add_account_kind("discord").await;
+        let unauthorized = h
+            .config
+            .channel_admit(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                dm_ch,
+                dm_gen,
+                Incoming {
+                    conversation_id: "dm-stranger".into(),
+                    sender_id: "u-stranger".into(),
+                    external_message_id: "dm-unauth-1".into(),
+                    text: "/continue".into(),
+                    attachments: Vec::new(),
+                    reply_target: json!({"channelId": "dm-stranger", "guildId": null, "messageId": "m-u1"}),
+                },
+            )
+            .await
+            .expect("admit unauthorized");
+        assert_eq!(unauthorized, Admission::PairingRequired);
+
+        // 3. Approved DM switches to desktop session, then desktop session is archived -> next message
+        // must clear binding and notify user instead of silently forwarding to Baka.
+        assert!(matches!(
+            h.config
+                .pair_channel(
+                    h.deployment,
+                    Pair {
+                        id: dm_ch,
+                        expected_revision: h.revision(dm_ch).await,
+                        conversation_id: "dm-owner".into(),
+                        sender_id: "u-owner".into(),
+                        decision: PairingDecision::Approved,
+                        proactive_enabled: Some(false),
+                    },
+                )
+                .await
+                .expect("pair discord dm"),
+            Updated::Applied { .. }
+        ));
+        let dm_target = json!({"channelId": "dm-owner", "guildId": null, "messageId": "m-o1"});
+        let Admission::Accepted {
+            sequence: seq_sel, ..
+        } = h
+            .config
+            .channel_admit(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                dm_ch,
+                dm_gen,
+                Incoming {
+                    conversation_id: "dm-owner".into(),
+                    sender_id: "u-owner".into(),
+                    external_message_id: "dm-sel-1".into(),
+                    text: "/continue 1".into(),
+                    attachments: Vec::new(),
+                    reply_target: dm_target.clone(),
+                },
+            )
+            .await
+            .expect("admit /continue 1")
+        else {
+            panic!("expected accepted /continue 1");
+        };
+        let items = h.wait_completed(dm_ch, dm_gen, &[seq_sel]).await;
+        assert!(items.iter().any(|item| item.inbox_sequence == Some(seq_sel)
+            && item.text.contains("Private Financial Audit")));
+
+        // Archive the bound desktop session.
+        gateway_mutate(
+            &services,
+            "changeSession",
+            json!({
+                "sessionId": desktop_id,
+                "expectedRevision": desktop_rev,
+                "action": "archive",
+            }),
+        )
+        .await;
+
+        let calls_before = script.calls.load(Ordering::SeqCst);
+        let Admission::Accepted {
+            sequence: seq_after_archive,
+            ..
+        } = h
+            .config
+            .channel_admit(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                dm_ch,
+                dm_gen,
+                Incoming {
+                    conversation_id: "dm-owner".into(),
+                    sender_id: "u-owner".into(),
+                    external_message_id: "dm-after-archive".into(),
+                    text: "should not silently hit baka".into(),
+                    attachments: Vec::new(),
+                    reply_target: dm_target,
+                },
+            )
+            .await
+            .expect("admit post-archive")
+        else {
+            panic!("expected accepted post-archive");
+        };
+        let items = h.wait_completed(dm_ch, dm_gen, &[seq_after_archive]).await;
+        let notice = items
+            .iter()
+            .find(|item| item.inbox_sequence == Some(seq_after_archive))
+            .expect("unavailable notice");
+        assert!(
+            notice.text.contains("Baka") && notice.text.contains("/continue"),
+            "{}",
+            notice.text
+        );
+        assert_eq!(
+            script.calls.load(Ordering::SeqCst),
+            calls_before,
+            "message targeting an archived desktop session must not silently run on Baka"
+        );
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_continue_not_swallowed_by_active_interaction_and_attachment_caption_passes()
+     {
+        use maka_agent_facts::interaction::QuestionOption;
+        use maka_config::channels::ChannelMediaPutResult;
+
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let (host, services, owner) = h.open_host_with_owner().await;
+        let baka = open_baka(&services).await;
+        let workspace = json!({"kind": "session", "sessionId": baka});
+
+        let created = gateway_mutate(
+            &services,
+            "create",
+            json!({
+                "title": "Desktop Escape Target",
+                "workspace": workspace,
+                "labels": [],
+                "backend": h.backend,
+            }),
+        )
+        .await;
+        let _desktop_id = created["session"]["id"].as_str().unwrap().to_owned();
+
+        let (ch, generation) = h.add_account_kind("telegram").await;
+        assert!(matches!(
+            h.config
+                .pair_channel(
+                    h.deployment,
+                    Pair {
+                        id: ch,
+                        expected_revision: h.revision(ch).await,
+                        conversation_id: "1001".into(),
+                        sender_id: "1001".into(),
+                        decision: PairingDecision::Approved,
+                        proactive_enabled: Some(true),
+                    },
+                )
+                .await
+                .expect("pair telegram dm"),
+            Updated::Applied { .. }
+        ));
+        let dm_target = |msg_id: i64| {
+            json!({
+                "kind": "telegram",
+                "chatId": "1001",
+                "chatType": "private",
+                "messageId": msg_id,
+            })
+        };
+
+        // Hold an active Baka turn and attach a pending Question interaction to it.
+        let held_msg = h.post(&services, &baka, "inflight", "queue").await;
+        script.wait_held(1).await;
+        let gate = owner.producer_gate.lock().await;
+        let baka_run = owner
+            .durable
+            .latest_run(baka.clone())
+            .await
+            .expect("latest_run")
+            .expect("baka run");
+        let claim = owner.durable.claim(baka_run).await.expect("claim baka run");
+        for _ in 0..4 {
+            let view = owner
+                .durable
+                .frontier(baka_run)
+                .await
+                .expect("baka frontier");
+            if owner
+                .durable
+                .interactions()
+                .establish(
+                    &claim,
+                    (&view).into(),
+                    InteractionRecord {
+                        execution: maka_agent_facts::durable::ExecutionIdentity {
+                            session_id: baka.clone(),
+                            turn_id: view.spec.turn_id.clone(),
+                            run_id: baka_run,
+                        },
+                        request_id: "req_pending_q".into(),
+                        created_at: 500,
+                        request: InteractionRequest::Question {
+                            tool_use_id: "tool_pending_q".into(),
+                            questions: vec![InteractionQuestion {
+                                question: "Choose deployment mode?".into(),
+                                options: vec![
+                                    QuestionOption {
+                                        label: "Canary".into(),
+                                        description: None,
+                                    },
+                                    QuestionOption {
+                                        label: "Full".into(),
+                                        description: None,
+                                    },
+                                ],
+                            }],
+                        },
+                        outcome: None,
+                    },
+                    None,
+                    Vec::new(),
+                )
+                .await
+                .is_ok()
+            {
+                break;
+            }
+        }
+        drop(claim);
+        drop(gate);
+
+        // /continue and /baka must bypass dispatch_interactive_replies even while a question is open.
+        let Admission::Accepted {
+            sequence: seq_cont, ..
+        } = h
+            .config
+            .channel_admit(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                ch,
+                generation,
+                Incoming {
+                    conversation_id: "1001".into(),
+                    sender_id: "1001".into(),
+                    external_message_id: "tg-cmd-while-q-1".into(),
+                    text: "/continue".into(),
+                    attachments: Vec::new(),
+                    reply_target: dm_target(201),
+                },
+            )
+            .await
+            .expect("admit /continue")
+        else {
+            panic!("expected accepted /continue");
+        };
+        let items = h.wait_completed(ch, generation, &[seq_cont]).await;
+        let cont_reply = items
+            .iter()
+            .find(|item| item.inbox_sequence == Some(seq_cont))
+            .expect("/continue reply");
+        assert!(
+            cont_reply.text.contains("Desktop Escape Target"),
+            "expected /continue list despite active interaction: {}",
+            cont_reply.text
+        );
+
+        let Admission::Accepted {
+            sequence: seq_baka, ..
+        } = h
+            .config
+            .channel_admit(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                ch,
+                generation,
+                Incoming {
+                    conversation_id: "1001".into(),
+                    sender_id: "1001".into(),
+                    external_message_id: "tg-cmd-while-q-2".into(),
+                    text: "/baka".into(),
+                    attachments: Vec::new(),
+                    reply_target: dm_target(202),
+                },
+            )
+            .await
+            .expect("admit /baka")
+        else {
+            panic!("expected accepted /baka");
+        };
+        let items = h.wait_completed(ch, generation, &[seq_baka]).await;
+        let baka_reply = items
+            .iter()
+            .find(|item| item.inbox_sequence == Some(seq_baka))
+            .expect("/baka reply");
+        assert!(baka_reply.text.contains("Baka"), "{}", baka_reply.text);
+
+        // The pending interaction must remain unresolved (neither command was swallowed as an answer).
+        let still_open = owner
+            .durable
+            .interactions()
+            .read(&baka, "req_pending_q")
+            .await
+            .expect("read interaction")
+            .expect("interaction exists");
+        assert!(
+            still_open.outcome.is_none(),
+            "/continue and /baka must not resolve the pending interaction"
+        );
+
+        // Resolve the pending interaction and release held Baka turn so the attachment caption message runs.
+        let _ = gateway_mutate(
+            &services,
+            "respond",
+            json!({
+                "sessionId": baka,
+                "requestId": "req_pending_q",
+                "answer": serde_json::to_value(InteractionAnswer::Question {
+                    answers: vec![Some("Canary".into())],
+                })
+                .unwrap()
+            }),
+        )
+        .await;
+        script.release.notify_one();
+        // Wait for the manually-claimed held run to settle (completed or fenced-failed) before
+        // sending the follow-up attachment+caption message.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let work = gateway_query(
+                    &services,
+                    "work",
+                    json!({ "sessionId": baka, "target": { "kind": "message", "messageId": held_msg } }),
+                )
+                .await;
+                let state = work["execution"]["state"]["kind"].as_str().unwrap_or("");
+                if matches!(state, "completed" | "failed" | "cancelled") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for held baka run to settle");
+
+        // A message with an attachment and caption "/baka" must NOT be intercepted as a command.
+        let ChannelMediaPutResult::Stored { attachment } = h
+            .config
+            .channel_media_put(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                ch,
+                generation,
+                "note.png".into(),
+                "image/png".into(),
+                b"fake-png-bytes".to_vec(),
+            )
+            .await
+            .expect("stage inbound media")
+        else {
+            panic!("expected stored attachment");
+        };
+        let Admission::Accepted {
+            sequence: seq_caption,
+            ..
+        } = h
+            .config
+            .channel_admit(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                ch,
+                generation,
+                Incoming {
+                    conversation_id: "1001".into(),
+                    sender_id: "1001".into(),
+                    external_message_id: "tg-caption-baka".into(),
+                    text: "/baka".into(),
+                    attachments: vec![attachment],
+                    reply_target: dm_target(203),
+                },
+            )
+            .await
+            .expect("admit attachment with /baka caption")
+        else {
+            panic!("expected accepted attachment caption");
+        };
+        let items = h.wait_completed(ch, generation, &[seq_caption]).await;
+        let caption_reply = items
+            .iter()
+            .find(|item| item.inbox_sequence == Some(seq_caption))
+            .expect("attachment caption reply");
+        assert_eq!(
+            caption_reply.text, "echoed media back",
+            "message with attachment and /baka caption must route to model instead of /baka command"
+        );
+
+        drop(owner);
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn collect_channel_prompts_never_broadcasts_desktop_session_interactions_to_proactive_recipients()
+     {
+        use maka_agent_facts::interaction::QuestionOption;
+
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let (host, services, owner) = h.open_host_with_owner().await;
+        let baka = open_baka(&services).await;
+        let workspace = json!({"kind": "session", "sessionId": baka});
+
+        let created = gateway_mutate(
+            &services,
+            "create",
+            json!({
+                "title": "Alice Private Desktop",
+                "workspace": workspace,
+                "labels": [],
+                "backend": h.backend,
+            }),
+        )
+        .await;
+        let desktop_id = created["session"]["id"].as_str().unwrap().to_owned();
+
+        let (ch, generation) = h.add_account_kind("telegram").await;
+        h.pair(ch, "alice", PairingDecision::Approved, Some(false))
+            .await;
+        h.pair(ch, "bob", PairingDecision::Approved, Some(true))
+            .await;
+        // Seed Bob's reply_target so Bob is an active proactive recipient on the same account.
+        let seq_bob = h
+            .accepted(ch, generation, "bob", "hello", "tok-bob-p1")
+            .await;
+        let bob_items = h.wait_completed(ch, generation, &[seq_bob]).await;
+        for item in &bob_items {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, seq_bob).await;
+
+        let account = h
+            .config
+            .channel_worker_accounts(h.deployment, None, None, None)
+            .await
+            .expect("worker accounts")
+            .into_iter()
+            .find(|a| a.id == ch)
+            .expect("account");
+
+        // Hold a live turn on Alice's desktop session.
+        let desktop_msg = h
+            .post(&services, &desktop_id, "hold-private-session-turn", "queue")
+            .await;
+        script.wait_held(1).await;
+
+        let gate = owner.producer_gate.lock().await;
+        let seq_alice = h
+            .accepted(ch, generation, "alice", "check secrets", "tok-alice-d1")
+            .await;
+        assert!(
+            h.config
+                .channel_inbox_prepare(
+                    h.deployment,
+                    ch,
+                    generation,
+                    seq_alice,
+                    desktop_id.clone(),
+                    0,
+                )
+                .await
+                .expect("prepare alice desktop")
+        );
+        assert!(
+            h.config
+                .channel_inbox_submitted(
+                    h.deployment,
+                    ch,
+                    generation,
+                    seq_alice,
+                    desktop_id.clone(),
+                    desktop_msg.clone(),
+                    0,
+                )
+                .await
+                .expect("submit alice desktop")
+        );
+
+        let desktop_run = owner
+            .durable
+            .latest_run(desktop_id.clone())
+            .await
+            .expect("latest desktop run")
+            .expect("desktop run exists");
+        let claim = owner
+            .durable
+            .claim(desktop_run)
+            .await
+            .expect("claim desktop run");
+        let mut established_active = false;
+        let mut established_other = false;
+        for _ in 0..8 {
+            if !established_active {
+                let view = owner
+                    .durable
+                    .frontier(desktop_run)
+                    .await
+                    .expect("desktop frontier");
+                match owner
+                    .durable
+                    .interactions()
+                    .establish(
+                        &claim,
+                        (&view).into(),
+                        InteractionRecord {
+                            execution: maka_agent_facts::durable::ExecutionIdentity {
+                                session_id: desktop_id.clone(),
+                                turn_id: view.spec.turn_id.clone(),
+                                run_id: desktop_run,
+                            },
+                            request_id: "req_desktop_active_turn".into(),
+                            created_at: 600,
+                            request: InteractionRequest::Question {
+                                tool_use_id: "tool_desktop_active".into(),
+                                questions: vec![InteractionQuestion {
+                                    question: "Confirm Alice active desktop action?".into(),
+                                    options: vec![
+                                        QuestionOption {
+                                            label: "Yes".into(),
+                                            description: None,
+                                        },
+                                        QuestionOption {
+                                            label: "No".into(),
+                                            description: None,
+                                        },
+                                    ],
+                                }],
+                            },
+                            outcome: None,
+                        },
+                        None,
+                        Vec::new(),
+                    )
+                    .await
+                {
+                    Ok(_) => established_active = true,
+                    Err(error)
+                        if matches!(
+                            error.underlying(),
+                            maka_event_log::StoreError::RevisionConflict { .. }
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => panic!("establish active desktop prompt: {error:?}"),
+                }
+            }
+            if !established_other {
+                let view2 = owner
+                    .durable
+                    .frontier(desktop_run)
+                    .await
+                    .expect("desktop frontier 2");
+                match owner
+                    .durable
+                    .interactions()
+                    .establish(
+                        &claim,
+                        (&view2).into(),
+                        InteractionRecord {
+                            execution: maka_agent_facts::durable::ExecutionIdentity {
+                                session_id: desktop_id.clone(),
+                                turn_id: "other-desktop-turn".into(),
+                                run_id: desktop_run,
+                            },
+                            request_id: "req_desktop_other_turn".into(),
+                            created_at: 601,
+                            request: InteractionRequest::Question {
+                                tool_use_id: "tool_desktop_other".into(),
+                                questions: vec![InteractionQuestion {
+                                    question: "Unrelated desktop turn secret?".into(),
+                                    options: vec![
+                                        QuestionOption {
+                                            label: "Yes".into(),
+                                            description: None,
+                                        },
+                                        QuestionOption {
+                                            label: "No".into(),
+                                            description: None,
+                                        },
+                                    ],
+                                }],
+                            },
+                            outcome: None,
+                        },
+                        None,
+                        Vec::new(),
+                    )
+                    .await
+                {
+                    Ok(_) => established_other = true,
+                    Err(error)
+                        if matches!(
+                            error.underlying(),
+                            maka_event_log::StoreError::RevisionConflict { .. }
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => panic!("establish other desktop prompt: {error:?}"),
+                }
+            }
+            if established_active && established_other {
+                break;
+            }
+        }
+        assert!(established_active && established_other);
+        drop(claim);
+
+        // 1. While Alice's active turn is live: ONLY req_desktop_active_turn is collected and
+        // routed exclusively to Alice; req_desktop_other_turn is excluded and Bob gets nothing.
+        let collected = owner
+            .collect_channel_prompts(&account)
+            .await
+            .expect("collect prompts while active");
+        let collected_ids: Vec<&str> = collected
+            .assigned
+            .iter()
+            .map(|item| item.prompt.record.request_id.as_str())
+            .collect();
+        assert_eq!(collected_ids, vec!["req_desktop_active_turn"]);
+        for targets in collected.targets_by_dedup_key.values() {
+            assert!(
+                targets.contains(&("conv-alice".into(), "user-alice".into())),
+                "active turn prompt must target Alice: {targets:?}"
+            );
+            assert!(
+                !targets.contains(&("conv-bob".into(), "user-bob".into())),
+                "desktop session prompt must NEVER broadcast to proactive recipient Bob: {targets:?}"
+            );
+        }
+
+        // 2. Once Alice's inbox completes (no active_turn), desktop session prompts must NOT
+        // fall through to proactive_recipients (Bob).
+        assert!(
+            h.config
+                .channel_inbox_advance(
+                    h.deployment,
+                    ch,
+                    generation,
+                    seq_alice,
+                    1,
+                    Some(InboxFinalStatus::Completed),
+                )
+                .await
+                .expect("complete alice inbox")
+        );
+        let collected_after = owner
+            .collect_channel_prompts(&account)
+            .await
+            .expect("collect prompts after settle");
+        assert!(
+            collected_after.assigned.is_empty(),
+            "settled desktop session prompts must never leak to proactive recipients: {:?}",
+            collected_after
+                .assigned
+                .iter()
+                .map(|i| &i.prompt.record.request_id)
+                .collect::<Vec<_>>()
+        );
+
+        drop(gate);
+        script.release.notify_one();
+        let _ = desktop_msg;
+        drop(owner);
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_continue_rejects_expired_or_archived_snapshot_without_drift() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let (host, services, owner) = h.open_host_with_owner().await;
+        let baka = open_baka(&services).await;
+        let workspace = json!({"kind": "session", "sessionId": baka});
+
+        let mut sessions = Vec::new();
+        for title in ["Session C", "Session B", "Session A"] {
+            let created = gateway_mutate(
+                &services,
+                "create",
+                json!({
+                    "title": title,
+                    "workspace": workspace,
+                    "labels": [],
+                    "backend": h.backend,
+                }),
+            )
+            .await;
+            let sid = created["session"]["id"].as_str().unwrap().to_owned();
+            let rev = created["session"]["revision"].as_u64().unwrap();
+            let msg_id = h.post(&services, &sid, title, "queue").await;
+            wait_baka_run_completed(&services, &sid, &msg_id).await;
+            sessions.push((sid, rev));
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let (session_c, _rev_c) = &sessions[0];
+        let (session_b, rev_b) = &sessions[1];
+        let (session_a, _rev_a) = &sessions[2];
+
+        let (ch, generation) = h.add_account_kind("telegram").await;
+        assert!(matches!(
+            h.config
+                .pair_channel(
+                    h.deployment,
+                    Pair {
+                        id: ch,
+                        expected_revision: h.revision(ch).await,
+                        conversation_id: "1001".into(),
+                        sender_id: "1001".into(),
+                        decision: PairingDecision::Approved,
+                        proactive_enabled: Some(false),
+                    },
+                )
+                .await
+                .expect("pair telegram dm"),
+            Updated::Applied { .. }
+        ));
+        let dm_target = |msg_id: i64| {
+            json!({
+                "kind": "telegram",
+                "chatId": "1001",
+                "chatType": "private",
+                "messageId": msg_id,
+            })
+        };
+
+        // 1. List snapshot [A, B, C] and bind to #1 (Session A).
+        let Admission::Accepted {
+            sequence: seq_list, ..
+        } = h
+            .config
+            .channel_admit(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                ch,
+                generation,
+                Incoming {
+                    conversation_id: "1001".into(),
+                    sender_id: "1001".into(),
+                    external_message_id: "drift-1".into(),
+                    text: "/continue".into(),
+                    attachments: Vec::new(),
+                    reply_target: dm_target(1),
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected accepted");
+        };
+        let _ = h.wait_completed(ch, generation, &[seq_list]).await;
+
+        let Admission::Accepted {
+            sequence: seq_bind_a,
+            ..
+        } = h
+            .config
+            .channel_admit(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                ch,
+                generation,
+                Incoming {
+                    conversation_id: "1001".into(),
+                    sender_id: "1001".into(),
+                    external_message_id: "drift-2".into(),
+                    text: "/continue 1".into(),
+                    attachments: Vec::new(),
+                    reply_target: dm_target(2),
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected accepted");
+        };
+        let _ = h.wait_completed(ch, generation, &[seq_bind_a]).await;
+
+        let route_store = ChannelRouteStore::new(owner.store.clone(), owner.prefix.clone());
+        let (_, state_after_a) = route_store.load(ch, "1001", "1001").await.unwrap();
+        assert_eq!(
+            state_after_a.target_session_id.as_deref(),
+            Some(session_a.as_str())
+        );
+
+        // 2. Archive #2 (Session B). Selecting /continue 2 MUST reject instead of silently
+        // shifting and binding #2 to Session C; existing binding (Session A) stays intact.
+        gateway_mutate(
+            &services,
+            "changeSession",
+            json!({
+                "sessionId": session_b,
+                "expectedRevision": rev_b,
+                "action": "archive",
+            }),
+        )
+        .await;
+        let Admission::Accepted {
+            sequence: seq_archived_pick,
+            ..
+        } = h
+            .config
+            .channel_admit(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                ch,
+                generation,
+                Incoming {
+                    conversation_id: "1001".into(),
+                    sender_id: "1001".into(),
+                    external_message_id: "drift-3".into(),
+                    text: "/continue 2".into(),
+                    attachments: Vec::new(),
+                    reply_target: dm_target(3),
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected accepted");
+        };
+        let items = h.wait_completed(ch, generation, &[seq_archived_pick]).await;
+        let archived_pick_reply = items
+            .iter()
+            .find(|item| item.inbox_sequence == Some(seq_archived_pick))
+            .expect("archived pick reply");
+        assert!(
+            archived_pick_reply.text.contains("/continue"),
+            "expected refresh prompt: {}",
+            archived_pick_reply.text
+        );
+        assert!(
+            !archived_pick_reply.text.contains("Session C"),
+            "must never drift and bind shifted Session C: {}",
+            archived_pick_reply.text
+        );
+        let (rev_before_expire, mut state_before_expire) =
+            route_store.load(ch, "1001", "1001").await.unwrap();
+        assert_eq!(
+            state_before_expire.target_session_id.as_deref(),
+            Some(session_a.as_str()),
+            "route must stay on Session A when archived snapshot entry is rejected"
+        );
+        assert_ne!(
+            state_before_expire.target_session_id.as_deref(),
+            Some(session_c.as_str())
+        );
+
+        // 3. Expire the 10-minute snapshot. Selecting /continue 3 MUST reject and keep Session A.
+        state_before_expire.candidates_listed_at = 1;
+        route_store
+            .save(ch, "1001", "1001", rev_before_expire, &state_before_expire)
+            .await
+            .unwrap();
+        let Admission::Accepted {
+            sequence: seq_expired_pick,
+            ..
+        } = h
+            .config
+            .channel_admit(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                ch,
+                generation,
+                Incoming {
+                    conversation_id: "1001".into(),
+                    sender_id: "1001".into(),
+                    external_message_id: "drift-4".into(),
+                    text: "/continue 3".into(),
+                    attachments: Vec::new(),
+                    reply_target: dm_target(4),
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected accepted");
+        };
+        let items = h.wait_completed(ch, generation, &[seq_expired_pick]).await;
+        let expired_reply = items
+            .iter()
+            .find(|item| item.inbox_sequence == Some(seq_expired_pick))
+            .expect("expired pick reply");
+        assert!(
+            expired_reply.text.contains("/continue"),
+            "expected refresh prompt on expired snapshot: {}",
+            expired_reply.text
+        );
+        let (_, state_after_expire) = route_store.load(ch, "1001", "1001").await.unwrap();
+        assert_eq!(
+            state_after_expire.target_session_id.as_deref(),
+            Some(session_a.as_str()),
+            "route must stay on Session A when snapshot has expired"
+        );
+
+        drop(owner);
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn list_recent_desktop_sessions_paginates_after_cursor_dedups_and_avoids_pinned_starvation()
+     {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let (host, services, owner) = h.open_host_with_owner().await;
+        let baka = open_baka(&services).await;
+
+        let base_cfg = h
+            .store
+            .get_session::<StoredSessionConfiguration>(&baka)
+            .await
+            .expect("get baka stored")
+            .expect("baka stored")
+            .configuration;
+
+        // Seed 35 older pinned sessions (> 32 first-page catalog size) so page 1 is 100% pinned.
+        for idx in 1..=35u64 {
+            let mut cfg = base_cfg.clone();
+            cfg.title = format!("Old Pinned {idx}");
+            cfg.pinned = true;
+            cfg.parent_session_id = None;
+            let sid = format!("{}{}", owner.prefix, Uuid::new_v4().simple());
+            h.store
+                .create_session(&sid, &sid, &cfg, 10_000 + idx)
+                .await
+                .expect("seed pinned session");
+        }
+
+        // Seed 2 newer unpinned sessions that live past the pinned block on page 2.
+        for (idx, title) in [(1u64, "Fresh Unpinned 1"), (2u64, "Fresh Unpinned 2")] {
+            let mut cfg = base_cfg.clone();
+            cfg.title = title.into();
+            cfg.pinned = false;
+            cfg.parent_session_id = None;
+            let sid = format!("{}{}", owner.prefix, Uuid::new_v4().simple());
+            h.store
+                .create_session(&sid, &sid, &cfg, 9_000_000 + idx)
+                .await
+                .expect("seed fresh unpinned session");
+        }
+
+        let listed =
+            continue_session::list_recent_desktop_sessions(&owner, &CancellationToken::new())
+                .await
+                .expect("list_recent_desktop_sessions");
+        assert_eq!(listed.len(), continue_session::CONTINUE_LIST_LIMIT);
+        let unique_ids: HashSet<&str> = listed.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            unique_ids.len(),
+            listed.len(),
+            "paginated results must be deduplicated"
+        );
+        assert_eq!(listed[0].title, "Fresh Unpinned 2");
+        assert_eq!(listed[1].title, "Fresh Unpinned 1");
+
+        drop(owner);
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_continue_switch_does_not_swallow_ordinary_message_into_old_pending_question()
+     {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new_interactive(&mock).await;
+        let _ = script.backend.set(h.backend.clone());
+        let (host, services) = h.open_host().await;
+        let baka = open_baka(&services).await;
+        let workspace = json!({"kind": "session", "sessionId": baka});
+
+        let created = gateway_mutate(
+            &services,
+            "create",
+            json!({
+                "title": "Desktop Target B",
+                "workspace": workspace,
+                "labels": [],
+                "backend": h.backend,
+            }),
+        )
+        .await;
+        let _desktop_b = created["session"]["id"].as_str().unwrap().to_owned();
+
+        let (ch, generation) = h.add_account_kind("telegram").await;
+        assert!(matches!(
+            h.config
+                .pair_channel(
+                    h.deployment,
+                    Pair {
+                        id: ch,
+                        expected_revision: h.revision(ch).await,
+                        conversation_id: "1001".into(),
+                        sender_id: "1001".into(),
+                        decision: PairingDecision::Approved,
+                        proactive_enabled: Some(true),
+                    },
+                )
+                .await
+                .expect("pair telegram dm"),
+            Updated::Applied { .. }
+        ));
+        let dm_target = |msg_id: i64| {
+            json!({
+                "kind": "telegram",
+                "chatId": "1001",
+                "chatType": "private",
+                "messageId": msg_id,
+            })
+        };
+
+        // Seed reply_target on pairing so Baka's pending interaction is delivered to IM.
+        let Admission::Accepted {
+            sequence: seq_seed, ..
+        } = h
+            .config
+            .channel_admit(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                ch,
+                generation,
+                Incoming {
+                    conversation_id: "1001".into(),
+                    sender_id: "1001".into(),
+                    external_message_id: "sw-seed-1".into(),
+                    text: "/baka".into(),
+                    attachments: Vec::new(),
+                    reply_target: dm_target(300),
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected accepted");
+        };
+        let seed_items = h.wait_completed(ch, generation, &[seq_seed]).await;
+        for item in &seed_items {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, seq_seed).await;
+
+        // Spawn a watched Baka worker that asks a real AskUserQuestion delivered to IM (so bare
+        // reply would normally apply while chatting with Baka).
+        h.send(&services, &baka, "spawn worker question").await;
+        let prompt_items = h
+            .wait_pull(ch, generation, |items, _| {
+                items
+                    .iter()
+                    .any(|item| item.text.contains("Select deploy environment"))
+            })
+            .await;
+        let prompt_item = prompt_items
+            .iter()
+            .find(|item| item.text.contains("Select deploy environment"))
+            .expect("worker question prompt item");
+        let short_id = extract_short_id(&prompt_item.text);
+        h.ack(ch, generation, prompt_item.id, None).await;
+
+        // Switch DM route to Desktop Target B while Baka's question is still pending.
+        let Admission::Accepted {
+            sequence: seq_switch,
+            ..
+        } = h
+            .config
+            .channel_admit(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                ch,
+                generation,
+                Incoming {
+                    conversation_id: "1001".into(),
+                    sender_id: "1001".into(),
+                    external_message_id: "sw-continue-1".into(),
+                    text: "/continue 1".into(),
+                    attachments: Vec::new(),
+                    reply_target: dm_target(301),
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected accepted /continue 1");
+        };
+        let switch_items = h.wait_completed(ch, generation, &[seq_switch]).await;
+        assert!(
+            switch_items
+                .iter()
+                .any(|item| item.inbox_sequence == Some(seq_switch)
+                    && item.text.contains("Desktop Target B")),
+            "expected switch confirmation: {switch_items:?}"
+        );
+
+        // Send an ordinary text message after switching: it MUST route to Desktop Target B
+        // instead of being swallowed as a bare free-text answer to Baka's old pending question.
+        let Admission::Accepted {
+            sequence: seq_for_b,
+            ..
+        } = h
+            .config
+            .channel_admit(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                ch,
+                generation,
+                Incoming {
+                    conversation_id: "1001".into(),
+                    sender_id: "1001".into(),
+                    external_message_id: "sw-msg-for-b".into(),
+                    text: "hello-after-switch-to-B".into(),
+                    attachments: Vec::new(),
+                    reply_target: dm_target(302),
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected accepted msg for B");
+        };
+        let b_items = h.wait_completed(ch, generation, &[seq_for_b]).await;
+        let b_reply = b_items
+            .iter()
+            .find(|item| item.inbox_sequence == Some(seq_for_b))
+            .expect("reply from Desktop Target B");
+        assert_eq!(
+            b_reply.text, "desktop-session-reply: hello-after-switch-to-B",
+            "ordinary message after switching must reach Desktop Target B, not be swallowed by old pending question"
+        );
+
+        // Old worker's Q1 ("Select deploy environment") MUST still be unanswered (otherwise
+        // the worker would have immediately progressed to Q2 "Enter cluster name").
+        assert!(
+            !b_items
+                .iter()
+                .any(|item| item.text.contains("Enter cluster name")),
+            "old pending question must remain unanswered after ordinary chat to B: {b_items:?}"
+        );
+
+        // Explicit short ID reply still answers the old session's pending question cleanly,
+        // causing the worker to advance to Q2 ("Enter cluster name").
+        let Admission::Accepted {
+            sequence: seq_explicit,
+            ..
+        } = h
+            .config
+            .channel_admit(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                ch,
+                generation,
+                Incoming {
+                    conversation_id: "1001".into(),
+                    sender_id: "1001".into(),
+                    external_message_id: "sw-explicit-short-id".into(),
+                    text: format!("#{short_id} 1"),
+                    attachments: Vec::new(),
+                    reply_target: dm_target(303),
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected accepted explicit reply");
+        };
+        let explicit_items = h.wait_completed(ch, generation, &[seq_explicit]).await;
+        assert!(
+            explicit_items.iter().any(|item| {
+                item.inbox_sequence == Some(seq_explicit)
+                    && item.text.contains(&format!("#{short_id}"))
+            }),
+            "expected explicit short ID confirmation: {explicit_items:?}"
+        );
+        let q2_items = h
+            .wait_pull(ch, generation, |items, _| {
+                items
+                    .iter()
+                    .any(|item| item.text.contains("Enter cluster name"))
+            })
+            .await;
+        let q2_item = q2_items
+            .iter()
+            .find(|item| item.text.contains("Enter cluster name"))
+            .expect("worker should advance to Q2 after explicit answer");
+        let short_id_q2 = extract_short_id(&q2_item.text);
+        h.ack(ch, generation, q2_item.id, None).await;
+        // Finish Q2 so the worker settles cleanly before Host retirement.
+        let Admission::Accepted {
+            sequence: seq_q2, ..
+        } = h
+            .config
+            .channel_admit(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                ch,
+                generation,
+                Incoming {
+                    conversation_id: "1001".into(),
+                    sender_id: "1001".into(),
+                    external_message_id: "sw-explicit-q2".into(),
+                    text: format!("#{short_id_q2} 1"),
+                    attachments: Vec::new(),
+                    reply_target: dm_target(304),
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected accepted Q2 reply");
+        };
+        let _ = h.wait_completed(ch, generation, &[seq_q2]).await;
         retire(&host).await;
         h.finish(mock).await;
     }

@@ -28,6 +28,7 @@ const MULTI_LINE =
 
 mount(() => {
   const value = signal(SINGLE_LINE);
+  const opened = signal('');
   return (
     <View style={{ width: '100%', padding: 16, gap: 12 }}>
       <View testID="fixed-shell" style={{ width: 460 }}>
@@ -52,6 +53,18 @@ mount(() => {
           style={{ width: '100%', minWidth: 0, flexShrink: 0 }}
         />
       </View>
+      <RichInput
+        accessibilityLabel="Message references"
+        sourceId="message"
+        value={`/skill:build [@Local](maka://session/one) [#Remote](maka://root/${'a'.repeat(64)}/session/two)`}
+        readonly
+        autoFocus={false}
+        placeholder=""
+        onOpenSessionReference={({ rootId, sessionId }) =>
+          opened.set(`${rootId ?? 'here'}/${sessionId}`)
+        }
+      />
+      <Text>{opened()}</Text>
       <Button accessibilityLabel="Set multiline" onPress={() => value.set(MULTI_LINE)}>
         <Text>Set multiline</Text>
       </Button>

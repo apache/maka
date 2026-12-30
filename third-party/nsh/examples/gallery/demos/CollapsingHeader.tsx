@@ -133,7 +133,7 @@ export function CollapsingHeader() {
             <View
               style={{ height: HEADING, justifyContent: "center", paddingHorizontal: GUTTER, backgroundColor: colors.inset, borderBottomWidth: 1, borderBottomColor: colors.line }}
             >
-              <Text style={{ fontSize: 11, fontWeight: "600", letterSpacing: 0.6, textTransform: "uppercase", color: colors.muted }}>Week {(row() as { week: number }).week}</Text>
+              <Text style={{ fontSize: 11, fontWeight: "600", color: colors.muted }}>Week {(row() as { week: number }).week}</Text>
             </View>
           </If>
         )}

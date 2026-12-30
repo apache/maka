@@ -55,31 +55,46 @@ import {
 
 type TerminalRow = ReturnType<TerminalsModel['entries']>[number];
 
-function labelForRef(model: TerminalsModel, ref: string): { label: string; tooltip: string } {
+export function shellLabel(
+  model: TerminalsModel,
+  ref: string,
+  compact = false,
+): { label: string; tooltip: string } {
   const m = model.modelForRef(ref);
   if (m) {
     return formatShellLabel({
-      oscTitle: m.oscTitle(),
-      cwd: m.liveCwd(),
+      oscTitle: compact ? undefined : m.oscTitle(),
+      cwd: compact ? undefined : m.liveCwd(),
       command: m.entry().result.cmd,
     });
   }
   const row = model.shells().find((s) => s.value().result.ref === ref);
   if (row) {
     const res = row.value().result;
-    return formatShellLabel({ cwd: res.cwd, command: res.cmd });
+    return formatShellLabel({
+      cwd: compact ? undefined : res.cwd,
+      command: res.cmd,
+    });
   }
   return { label: tr('Terminal'), tooltip: tr('Terminal') };
 }
 
+export function cannotStartTerminal(model: TerminalsModel) {
+  return model.closingAll() || model.starting() || !model.known() || !!model.pending().length;
+}
+
 export function PersonalTerminals(props: {
+  compact?: boolean;
   model: TerminalsModel;
-  cwd?: string;
+  cwd?: string | (() => string | undefined);
   active: () => boolean;
-  openFile(target: string, cwd: string, line?: number, column?: number): void;
+  humanOnly?: () => boolean;
+  canAskAgent?: () => boolean;
+  openFile?(target: string, cwd: string, line?: number, column?: number): void;
   askAgent?(quote: QuoteRef): void;
 }) {
   const model = props.model;
+  const resolvedCwd = () => (typeof props.cwd === 'function' ? props.cwd() : props.cwd);
   const tabs = model.shellTabs;
   const currentTab = model.activeTab;
   const hasTabs = () => tabs().length > 0;
@@ -89,9 +104,8 @@ export function PersonalTerminals(props: {
   };
   const zoomed = () => Boolean(currentTab()?.zoomedRef);
 
-  return (
-    <View testID="personal-terminals" style={{ flex: 1, minHeight: 0, gap: 6 }}>
-      {/* Compact secondary Shell tab strip + quick split/zoom controls */}
+  function ShellStrip() {
+    return (
       <View testID="shell-strip" style={{ gap: 4, flexShrink: 0 }}>
         <If
           when={hasTabs()}
@@ -101,8 +115,8 @@ export function PersonalTerminals(props: {
               else={
                 <View style={{ gap: 8, paddingVertical: 20, alignItems: 'center' }}>
                   <Icon name="terminal" size={20} color={C.muted} />
-                  <If when={props.cwd}>
-                    <Directory path={props.cwd!} />
+                  <If when={resolvedCwd()}>
+                    <Directory path={resolvedCwd()!} />
                   </If>
                   <StartTerminal model={model} iconOnly={false} />
                 </View>
@@ -118,7 +132,7 @@ export function PersonalTerminals(props: {
                 <Each of={tabs()} key={(tab) => tab.id}>
                   {(tab) => {
                     const selected = () => currentTab()?.id === tab().id;
-                    const info = () => labelForRef(model, tab().activeRef);
+                    const info = () => shellLabel(model, tab().activeRef);
                     const count = () => paneCount(tab().root);
                     const busy = () => model.closingAll() || model.closing().has(tab().activeRef);
                     return (
@@ -302,22 +316,28 @@ export function PersonalTerminals(props: {
             </View>
           </View>
         </If>
-
-        <If
-          when={
-            (!appUpdater.isInstalling() && Boolean(model.error())) ||
-            (model.known() && model.pending().length > 0)
-          }
-        >
-          <InlineCallout
-            tone={!appUpdater.isInstalling() && model.error() ? 'danger' : 'info'}
-            message={
-              (!appUpdater.isInstalling() && model.error()) ||
-              tr('Checking terminal command status…')
-            }
-          />
-        </If>
       </View>
+    );
+  }
+
+  return (
+    <View testID="personal-terminals" style={{ flex: 1, minHeight: 0, gap: 6 }}>
+      <If when={!props.compact || !hasTabs()}>
+        <ShellStrip />
+      </If>
+      <If
+        when={
+          (!appUpdater.isInstalling() && Boolean(model.error())) ||
+          (model.known() && model.pending().length > 0)
+        }
+      >
+        <InlineCallout
+          tone={!appUpdater.isInstalling() && model.error() ? 'danger' : 'info'}
+          message={
+            (!appUpdater.isInstalling() && model.error()) || tr('Checking terminal command status…')
+          }
+        />
+      </If>
 
       {/* Active shell tab's binary split layout */}
       <Each of={tabs()} key={(tab) => tab.id}>
@@ -335,6 +355,9 @@ export function PersonalTerminals(props: {
                 model={model}
                 tab={tab}
                 active={tabVisible}
+                compact={props.compact}
+                humanOnly={props.humanOnly}
+                canAskAgent={props.canAskAgent}
                 openFile={props.openFile}
                 askAgent={props.askAgent}
               />
@@ -347,11 +370,11 @@ export function PersonalTerminals(props: {
 }
 
 /** Unified confirmation dialog shared by Cmd+W, pane ×, secondary Shell tab ×, and Stage top-bar Close Terminal. */
-export function TerminalCloseConfirmDialog(props: { model: TerminalsModel }) {
+export function TerminalCloseConfirmDialog(props: { model: TerminalsModel; hidden?: boolean }) {
   const model = props.model;
   return (
     <ModalDialog
-      open={Boolean(model.pendingCloseConfirm())}
+      open={!props.hidden && Boolean(model.pendingCloseConfirm())}
       size="alert"
       onCancel={model.cancelPendingClose}
     >
@@ -376,7 +399,10 @@ function ShellTabBody(props: {
   model: TerminalsModel;
   tab: () => ShellTab;
   active: () => boolean;
-  openFile(target: string, cwd: string, line?: number, column?: number): void;
+  compact?: boolean;
+  humanOnly?: () => boolean;
+  canAskAgent?: () => boolean;
+  openFile?(target: string, cwd: string, line?: number, column?: number): void;
   askAgent?(quote: QuoteRef): void;
 }) {
   const multi = () => paneCount(props.tab().root) > 1;
@@ -392,6 +418,9 @@ function ShellTabBody(props: {
           multiPane={multi}
           zoomed={() => false}
           active={props.active}
+          compact={props.compact}
+          humanOnly={props.humanOnly}
+          canAskAgent={props.canAskAgent}
           openFile={props.openFile}
           askAgent={props.askAgent}
         />
@@ -404,6 +433,9 @@ function ShellTabBody(props: {
         multiPane={multi}
         zoomed={() => true}
         active={props.active}
+        compact={props.compact}
+        humanOnly={props.humanOnly}
+        canAskAgent={props.canAskAgent}
         openFile={props.openFile}
         askAgent={props.askAgent}
       />
@@ -419,7 +451,10 @@ function SplitNodeView(props: {
   multiPane: () => boolean;
   zoomed: () => boolean;
   active: () => boolean;
-  openFile(target: string, cwd: string, line?: number, column?: number): void;
+  compact?: boolean;
+  humanOnly?: () => boolean;
+  canAskAgent?: () => boolean;
+  openFile?(target: string, cwd: string, line?: number, column?: number): void;
   askAgent?(quote: QuoteRef): void;
 }) {
   const containerSize = signal({ w: 0, h: 0 });
@@ -444,6 +479,9 @@ function SplitNodeView(props: {
           multiPane={props.multiPane}
           zoomed={props.zoomed}
           active={props.active}
+          compact={props.compact}
+          humanOnly={props.humanOnly}
+          canAskAgent={props.canAskAgent}
           openFile={props.openFile}
           askAgent={props.askAgent}
         />
@@ -500,6 +538,9 @@ function SplitNodeView(props: {
                 multiPane={props.multiPane}
                 zoomed={props.zoomed}
                 active={props.active}
+                compact={props.compact}
+                humanOnly={props.humanOnly}
+                canAskAgent={props.canAskAgent}
                 openFile={props.openFile}
                 askAgent={props.askAgent}
               />
@@ -549,6 +590,9 @@ function SplitNodeView(props: {
                 multiPane={props.multiPane}
                 zoomed={props.zoomed}
                 active={props.active}
+                compact={props.compact}
+                humanOnly={props.humanOnly}
+                canAskAgent={props.canAskAgent}
                 openFile={props.openFile}
                 askAgent={props.askAgent}
               />
@@ -567,11 +611,14 @@ function PaneLeafView(props: {
   multiPane: () => boolean;
   zoomed: () => boolean;
   active: () => boolean;
-  openFile(target: string, cwd: string, line?: number, column?: number): void;
+  compact?: boolean;
+  humanOnly?: () => boolean;
+  canAskAgent?: () => boolean;
+  openFile?(target: string, cwd: string, line?: number, column?: number): void;
   askAgent?(quote: QuoteRef): void;
 }) {
   const paneModel = computed(() => props.model.modelForRef(props.refId));
-  const info = () => labelForRef(props.model, props.refId);
+  const info = () => shellLabel(props.model, props.refId);
   const actions: TerminalPaneActions = {
     fontSize: props.model.fontSize,
     optionAsAlt: props.model.optionAsAlt,
@@ -592,6 +639,8 @@ function PaneLeafView(props: {
     isZoomed: props.zoomed,
     moveFocus: (dir) => props.model.moveFocus(dir),
     onFocusPane: () => props.model.focusPane(props.refId, false),
+    humanOnly: props.humanOnly,
+    canAskAgent: props.canAskAgent,
     openFile: props.openFile,
     askAgent: props.askAgent,
   };
@@ -659,6 +708,7 @@ function PaneLeafView(props: {
         {(item) => (
           <Terminal
             model={item()}
+            compact={props.compact}
             back={props.model.clearAgent}
             active={props.active}
             dimmed={() => props.multiPane() && !props.focused() && !props.zoomed()}
@@ -686,9 +736,7 @@ function StartTerminal(props: { model: TerminalsModel; iconOnly: boolean }) {
   return (
     <SettingsButton
       onPress={inputAction(model.start, null)}
-      disabled={
-        model.closingAll() || model.starting() || !model.known() || !!model.pending().length
-      }
+      disabled={cannotStartTerminal(model)}
       accessibilityLabel={tr('New terminal')}
       label={model.starting() ? tr('Starting shell…') : tr('New terminal')}
       tone={props.iconOnly ? 'quiet' : 'primary'}
@@ -736,9 +784,26 @@ export function AgentTerminals(props: {
               style={{ flex: 1, minHeight: 0 }}
             >
               {(item) => {
-                const current = item();
-                if (current.kind === 'finished')
-                  return (
+                // NSH <List> reuses cells across kinds; read item() reactively per branch.
+                const entry = () => {
+                  const current = item();
+                  return current.kind === 'entry' ? current.row.value() : null;
+                };
+                return (
+                  <If
+                    when={item().kind === 'finished'}
+                    else={
+                      <If when={entry()}>
+                        {(value) => (
+                          <AgentTerminalRow
+                            entry={value()}
+                            open={props.open}
+                            openShellInDir={props.openShellInDir}
+                          />
+                        )}
+                      </If>
+                    }
+                  >
                     <Button
                       accessibilityLabel={tr('Finished commands')}
                       onPress={() => expanded.set(!expanded())}
@@ -755,13 +820,7 @@ export function AgentTerminals(props: {
                         {tr('Finished commands')}
                       </Text>
                     </Button>
-                  );
-                return (
-                  <AgentTerminalRow
-                    entry={current.row.value()}
-                    open={props.open}
-                    openShellInDir={props.openShellInDir}
-                  />
+                  </If>
                 );
               }}
             </List>

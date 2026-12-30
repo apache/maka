@@ -433,6 +433,43 @@ export function isClearableFinished(
   return isFinishedStatus(task.status) && !task.pendingFire;
 }
 
+export function hasActiveAutomationSearch(query: string): boolean {
+  return query.trim().length > 0;
+}
+
+export function canBulkClearFinishedAutomations(state: {
+  loading: boolean;
+  pending: boolean;
+  tab: AutomationTab;
+  clearableFinished: number;
+  search: string;
+}): boolean {
+  return (
+    !state.loading &&
+    !state.pending &&
+    state.tab !== 'active' &&
+    state.clearableFinished > 0 &&
+    !hasActiveAutomationSearch(state.search)
+  );
+}
+
+export function shouldResetClearFinishedConfirmation(state: {
+  current: { sessionId: string | null } | null;
+  sessionId: string | null;
+  loading: boolean;
+  tab: AutomationTab;
+  clearableFinished: number;
+  search: string;
+}): boolean {
+  return (
+    state.loading ||
+    state.clearableFinished === 0 ||
+    state.tab === 'active' ||
+    hasActiveAutomationSearch(state.search) ||
+    (state.current !== null && state.current.sessionId !== state.sessionId)
+  );
+}
+
 export function countAutomations(
   tasks: readonly AgentScheduledSummary[],
   sessionId: string | null,
@@ -467,6 +504,7 @@ export function filterAutomations(
     const haystacks = [
       task.title,
       task.sessionTitle ?? '',
+      task.homeRoomTitle ?? '',
       workspaceLabel(task.workspacePath),
       task.schedule.kind === 'cron' ? task.schedule.expression : '',
     ];
@@ -609,7 +647,8 @@ export function createEditorDraft(
   return {
     title: task?.title ?? '',
     intentBody: task?.intent.body ?? '',
-    sessionId: effect?.target.sessionId ?? defaultSessionId,
+    sessionId:
+      effect?.kind === 'room_message' ? effect.roomId : effect?.target.sessionId ?? defaultSessionId,
     deliveryMode,
     busyBehavior,
     triggerKind,

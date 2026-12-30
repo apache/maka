@@ -55,6 +55,25 @@ pub use install::{AdoptSnapshot, Adoption};
 pub(crate) use navigation::{IndexedRead, IndexedReadError, run_with_snapshot_rebuild};
 mod positions;
 mod read;
+pub(crate) use read::imported_artifacts;
+#[cfg(test)]
+pub(crate) fn open_adopted_manifest_for_test(
+    c: &rusqlite::Connection,
+    owner: &RunOwner,
+    session: &str,
+    cut: &HistoryCut,
+    target: RunId,
+) -> Result<(SnapshotId, ContentRef, Manifest), StoreError> {
+    let namespace = HistoryNamespace {
+        owner: owner.clone(),
+        session: session.to_owned(),
+    };
+    let snap = read::TransactionSnapshot::open(c, &namespace, cut, target)?;
+    let manifest = snap.manifest()?;
+    let id = snap.id();
+    let reference = snap.manifest_ref();
+    Ok((id, reference, manifest))
+}
 mod subset;
 pub use subset::{ForkSnapshot, ForkSnapshotSource};
 
@@ -491,6 +510,22 @@ impl Snapshot {
     ) -> Result<super::metrics::ModelRequestTracePage, StoreError> {
         run_with_snapshot_rebuild(stop, || self.data.query(query.clone())).await
     }
+    pub(super) async fn query_request_trace_by_attempt(
+        &self,
+        query: super::metrics::ReadRequestTraceByAttempt,
+        stop: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<Option<super::metrics::ModelRequestTrace>, StoreError> {
+        run_with_snapshot_rebuild(stop, || self.data.query(query.clone())).await
+    }
+    pub async fn all_contents_available(
+        &self,
+        run: RunId,
+        references: Vec<ContentRef>,
+    ) -> Result<bool, StoreError> {
+        self.data
+            .query(read::AllContentsAvailable(self.clone(), run, references))
+            .await
+    }
     pub async fn view_at(&self, run: RunId) -> Result<crate::fold::RunView, StoreError> {
         self.data.query(read::View(self.clone(), run)).await
     }
@@ -514,6 +549,27 @@ impl Snapshot {
         StoreError,
     > {
         self.data.query(read::ExecutorView(self.clone(), run)).await
+    }
+    pub(super) async fn final_attempt(
+        &self,
+        run: RunId,
+    ) -> Result<Option<ModelAttemptId>, StoreError> {
+        run_with_snapshot_rebuild(None, || {
+            self.data.query(read::FinalAttempt(self.clone(), run))
+        })
+        .await
+    }
+    pub(super) async fn reported_model(
+        &self,
+        run: RunId,
+        step: StepId,
+        attempt: ModelAttemptId,
+    ) -> Result<Option<String>, StoreError> {
+        run_with_snapshot_rebuild(None, || {
+            self.data
+                .query(read::ReportedModel(self.clone(), run, step, attempt))
+        })
+        .await
     }
     pub async fn terminated(
         &self,

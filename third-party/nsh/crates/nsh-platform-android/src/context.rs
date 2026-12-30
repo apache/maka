@@ -55,7 +55,7 @@ pub(crate) fn init(env: &mut JNIEnv<'_>, view: &JObject<'_>) {
             },
             Err(err) => {
                 let _ = env.exception_clear();
-                log::error!("nsh: no Context for ndk-context: {err}");
+                crate::logger::early_error!("nsh: no Context for ndk-context: {err}");
             }
         }
     });

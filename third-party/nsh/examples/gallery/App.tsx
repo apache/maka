@@ -23,7 +23,7 @@ import warningSound from "./sounds/warning.wav";
 import { type DemoEntry, nav, selected, shownDemo } from "./nav";
 import { field, fieldLook, fieldSize, fieldText } from "../nsh-gallery-ui/demo";
 import { Kbd } from "../nsh-gallery-ui/command";
-import { alpha, Appear, Banner, colors, desktop, focusedSection, focusRing, header, hovered, IconTile, isDark, lazy, Logo, menuItemLabel, menuItemLook, radius, PageHeader, Press, scrollbarTheme, SIDEBAR, sidebarOpen, paneDocked, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, SoundToggle, ThemeToggle, ToolButton, DirectionToggle, demoDirection, rtl, appearance, setAppearance, type Appearance, segmentedLook, menuPopup } from "./ui";
+import { alpha, Appear, Banner, colors, desktop, finish, focusedSection, focusRing, header, hovered, IconTile, isDark, lazy, Logo, menuItemLabel, menuItemLook, radius, PageHeader, Press, scrollbarTheme, SIDEBAR, sidebarOpen, paneDocked, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, SoundToggle, ThemeToggle, ToolButton, DirectionToggle, demoDirection, rtl, appearance, setAppearance, type Appearance, segmentedLook, menuPopup } from "./ui";
 
 // Loaded once, ahead of the first press: a sound plays within a frame then.
 loadSounds({
@@ -87,6 +87,7 @@ const components: DemoEntry[] = [
   { name: "RichEditor", detail: "A document editor on Tiptap's extensions: lists, links, tables, Markdown shortcuts, undo and redo, stock tags and cards as node views", icon: "richtext", screen: lazy(() => import("./demos/RichEditorDemo").then((m) => m.RichEditorDemo)) },
   { name: "Select", detail: "A sort order, fonts in sections with search, a disabled language", icon: "select", screen: lazy(() => import("./demos/Controls").then((m) => m.SelectDemo)) },
   { name: "Sheet", detail: "A panel at an edge, over a backdrop; a swipe, the backdrop, Escape or back closes it", icon: "sheet", screen: lazy(() => import("./demos/Overlays").then((m) => m.SheetDemo)) },
+  { name: "ShortcutInput", detail: "Keyboard shortcuts the user records by pressing them", icon: "system", screen: lazy(() => import("./demos/Controls").then((m) => m.ShortcutInputDemo)) },
   { name: "Slider", detail: "A level and a price range the app owns", icon: "sliders", screen: lazy(() => import("./demos/Controls").then((m) => m.SliderDemo)) },
   { name: "SplitView", detail: "Mailboxes, messages and a message in columns: a sidebar that hides, one column at a time on a phone, each column's pages kept", icon: "sidebar", fill: true, screen: lazy(() => import("./demos/SplitViewDemo").then((m) => m.SplitViewDemo)) },
   { name: "Switch", detail: "Settings that take effect at once, one that needs another on", icon: "switch", screen: lazy(() => import("./demos/Controls").then((m) => m.SwitchDemo)) },
@@ -103,7 +104,7 @@ const components: DemoEntry[] = [
 /** The subheadings Elements lists `nsh/base`'s demos under, by what each is for. */
 const purposes: [string, string[]][] = [
   ["Actions", ["Button", "Link", "Toggle", "Toolbar", "Command"]],
-  ["Inputs", ["Input", "NumberInput", "OtpInput", "Checkbox", "Radio", "Switch", "Slider", "Select", "Combobox", "DatePicker", "ColorPicker", "EmojiPicker"]],
+  ["Inputs", ["Input", "NumberInput", "OtpInput", "ShortcutInput", "Checkbox", "Radio", "Switch", "Slider", "Select", "Combobox", "DatePicker", "ColorPicker", "EmojiPicker"]],
   ["Navigation", ["NavStack", "SplitView", "Tabs", "Pagination", "Accordion", "Collapsible", "Carousel", "Tree"]],
   ["Overlays", ["Dialog", "Popover", "HoverCard", "Menu", "Tooltip", "Sheet", "Toast"]],
   ["Data", ["Avatar", "Progress", "DataTable", "Plot", "DiffView"]],
@@ -127,7 +128,7 @@ const allGroups: { title: string; demos: DemoEntry[] }[] = [
   {
     title: "Apps",
     demos: [
-      { name: "Stocks", detail: "A live watchlist and a stock: candles, depth, the tape, a tick every 50 ms", icon: "stocks", screen: lazy(() => import("./demos/Stocks").then((m) => m.Stocks)) },
+      { name: "Stocks", panes: true, detail: "A live portfolio, watchlist and stock: allocation, candles, depth, orders, a tick every 50 ms", icon: "stocks", screen: lazy(() => import("./demos/Stocks").then((m) => m.Stocks)) },
       { name: "AI Chat", detail: "Local Claude / Codex, streaming replies, web simulation", icon: "chat", screen: lazy(() => import("./demos/Chat").then((m) => m.Chat)) },
       { name: "Photos", detail: "A long recycled list: images, pull to refresh, paging", icon: "photos", screen: lazy(() => import("./demos/Photos").then((m) => m.Photos)) },
       { name: "Block editor", detail: "A Notion-style document: a / menu of blocks, a handle on each block to add, drag and turn it into another, a toolbar over the selection", icon: "richtext", screen: lazy(() => import("./demos/BlockEditorDemo").then((m) => m.BlockEditorDemo)) },
@@ -201,7 +202,7 @@ function runs(demos: DemoEntry[]): { title?: string; demos: DemoEntry[] }[] {
 /** A demo of the phone's index: its icon, its name and one line of what it shows. */
 function DemoRow(props: { demo: DemoEntry; first: boolean }) {
   return (
-    <Press onPress={() => nav.push({ name: "demo", demo: props.demo })} scale={0.98} accessibilityLabel={props.demo.name}>
+    <Press onPress={() => nav.push({ name: "demo", demo: props.demo })} accessibilityLabel={props.demo.name}>
       <View style={{ minHeight: 60, flexDirection: "row", alignItems: "center", gap: 14, paddingHorizontal: 16 }}>
         <If when={!props.first}>
           <View style={{ position: "absolute", top: 0, left: 60, right: 0, height: 1, backgroundColor: colors.line }} />
@@ -219,7 +220,9 @@ function DemoRow(props: { demo: DemoEntry; first: boolean }) {
 
 function Home() {
   return (
-    <NavPage title="Gallery" {...header} headerLargeTitle headerRight={<Toggles bar />} header={<PageHeader title="Gallery" root right={<Toggles />} />}>
+    // iOS 26 draws the large title under the bar's background, so the bar is
+    // clear at rest, over the page's same color, and filled once scrolled.
+    <NavPage title="Gallery" {...header} headerLargeTitle headerTransparent={platform.os === "ios"} headerBackgroundOnScroll headerRight={<Toggles bar />} header={<PageHeader title="Gallery" root right={<Toggles />} />}>
       <Scroll style={{ flex: 1, backgroundColor: colors.background }}>
         <View style={{ paddingTop: 12, paddingBottom: 40, gap: 28 }}>
           <Banner />
@@ -228,7 +231,7 @@ function Home() {
               <Appear index={g()}>
                 <View style={{ gap: 8 }}>
                   <View style={{ flexDirection: "row", alignItems: "baseline", paddingHorizontal: 20 }}>
-                    <Text style={{ flex: 1, fontSize: 13, fontWeight: "600", color: colors.muted, letterSpacing: 0.3 }}>{group().title.toUpperCase()}</Text>
+                    <Text style={{ flex: 1, fontSize: 20, fontWeight: "600", letterSpacing: -0.3, color: colors.text }}>{group().title}</Text>
                     <Text style={{ fontSize: 13, color: colors.faint, fontVariant: ["tabular-nums"] }}>{group().demos.length}</Text>
                   </View>
                   <Each of={runs(group().demos)}>
@@ -340,9 +343,9 @@ const found = computed(() => {
     .filter((g) => g.demos.length > 0);
 });
 
-/** A demo in the sidebar: 28 pt, a fill under the pointer, a raised row with
- * an edge and the accent icon when selected, the focus ring too while the
- * list has the keyboard focus (`focused`). No stop of Tab: the list is. One
+/** A demo in the sidebar: 28 pt, a fill under the pointer, one flat grey fill
+ * when selected, a step stronger while the list has the keyboard focus
+ * (`focused`); no edge, light or ring. No stop of Tab: the list is. One
  * row of text in the terminal, which shows the selection as a bar of its own. */
 function SidebarRow(props: { demo: DemoEntry; focused: boolean; onLayout: (bounds: Bounds) => void }) {
   const active = () => selected().name === props.demo.name;
@@ -378,17 +381,14 @@ function SidebarRow(props: { demo: DemoEntry; focused: boolean; onLayout: (bound
         flexDirection: "row",
         alignItems: "center",
         gap: 9,
-        paddingHorizontal: 8,
-        borderRadius: 6,
-        borderWidth: 1,
-        borderColor: active() ? colors.border : "transparent",
-        backgroundColor: active() ? colors.sidebarSelected : "transparent",
-        boxShadow: active() ? "0 1px 0 rgba(0,0,0,0.04)" : undefined,
-        ...(active() && props.focused ? focusRing() : {}),
+        paddingHorizontal: 9,
+        borderRadius: radius.control,
+        borderCurve: "continuous",
+        backgroundColor: active() ? alpha(colors.text, props.focused ? 0.12 : 0.08) : "transparent",
       }}
     >
       <Icon name={props.demo.icon} size={15} tint={active() ? colors.text : colors.muted} />
-      <Text style={{ numberOfLines: 1, flex: 1, fontSize: 13, fontWeight: active() ? "500" : "400", color: colors.text }}>{props.demo.name}</Text>
+      <Text style={{ numberOfLines: 1, flex: 1, fontSize: 13, fontWeight: active() ? "500" : "400", color: active() ? colors.text : alpha(colors.text, 0.78) }}>{props.demo.name}</Text>
     </View>
   );
 }
@@ -442,7 +442,7 @@ function Search() {
   if (terminal) return <View style={{ paddingHorizontal: TERMINAL_COLUMN, paddingBottom: TERMINAL_ROW }}>{box}</View>;
   // The row centers the icon on the field, whatever its height; a press on the icon focuses the input.
   return (
-    <View style={{ paddingHorizontal: 12, paddingBottom: 8 }}>
+    <View style={{ paddingHorizontal: 8, paddingBottom: 8 }}>
       <View {...fieldLook()} onPress={() => input?.focus()} focusable={false}>
         <View style={{ paddingStart: fieldSize.pad, pointerEvents: "none" }}>
           <Icon name="search" size={14} tint={colors.faint} />
@@ -518,17 +518,17 @@ function DemoList() {
             // sidebar's edge is a border, inside which margins take no rows), titles
             // and subheadings are faint (a subheading italic too), so neither
             // reads as one more demo.
-            <View onLayout={({ bounds }) => groupTops.set(group().title, bounds.origin.y)} style={{ gap: terminal ? 0 : 1 }}>
+            <View onLayout={({ bounds }) => groupTops.set(group().title, bounds.origin.y)} style={{ gap: terminal ? 0 : 2 }}>
               <If when={terminal && g() > 0}>
                 <View style={{ height: TERMINAL_ROW }} />
               </If>
               <Text
                 style={[
-                  { fontSize: 11, fontWeight: "600", color: colors.muted, letterSpacing: 0.4 },
-                  terminal ? { height: TERMINAL_ROW, paddingHorizontal: TERMINAL_COLUMN, fontWeight: "400", color: colors.faint } : { paddingHorizontal: 20, paddingTop: 14, paddingBottom: 4 },
+                  { fontSize: 12, fontWeight: "600", color: colors.text },
+                  terminal ? { height: TERMINAL_ROW, paddingHorizontal: TERMINAL_COLUMN, fontWeight: "400", color: colors.faint } : { paddingHorizontal: 17, paddingTop: g() === 0 ? 8 : 20, paddingBottom: 6 },
                 ]}
               >
-                {group().title.toUpperCase()}
+                {terminal ? group().title.toUpperCase() : group().title}
               </Text>
               <Each of={runs(group().demos)}>
                 {(run, r) => (
@@ -541,7 +541,7 @@ function DemoList() {
                         <Text
                           style={[
                             { fontSize: 12, fontWeight: "500", color: colors.faint },
-                            terminal ? { height: TERMINAL_ROW, paddingHorizontal: TERMINAL_COLUMN, fontStyle: "italic" } : { paddingHorizontal: 20, paddingTop: r() === 0 ? 2 : 10, paddingBottom: 3 },
+                            terminal ? { height: TERMINAL_ROW, paddingHorizontal: TERMINAL_COLUMN, fontStyle: "italic" } : { paddingHorizontal: 17, paddingTop: r() === 0 ? 0 : 12, paddingBottom: 4 },
                           ]}
                         >
                           {title()}
@@ -558,7 +558,7 @@ function DemoList() {
           )}
         </Each>
         <If when={found().length === 0}>
-          <Text style={{ fontSize: 12, color: colors.muted, paddingHorizontal: terminal ? TERMINAL_COLUMN : 20, paddingTop: terminal ? 0 : 14 }}>No demo matches “{query().trim()}”</Text>
+          <Text style={{ fontSize: 12, color: colors.muted, paddingHorizontal: terminal ? TERMINAL_COLUMN : 17, paddingTop: terminal ? 0 : 14 }}>No demo matches “{query().trim()}”</Text>
         </If>
       </View>
     </Scroll>
@@ -587,7 +587,7 @@ function Sidebar() {
           style={
             terminal
               ? { flex: 1, height: TERMINAL_ROW, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", paddingHorizontal: TERMINAL_COLUMN, marginBottom: TERMINAL_ROW }
-              : { flex: 1, height: 44, flexDirection: "row", alignItems: "center", paddingStart: 16, paddingEnd: 10 }
+              : { flex: 1, height: 44, flexDirection: "row", alignItems: "center", paddingStart: 17, paddingEnd: 10 }
           }
         >
           {!terminal && <Logo size={22} />}
@@ -602,11 +602,11 @@ function Sidebar() {
         style={[
           { flexDirection: "row", alignItems: "center", borderTopWidth: 1, borderTopColor: colors.sidebarBorder },
           // The rule takes a whole row in the terminal: the rest of it is padding.
-          terminal ? { gap: TERMINAL_GAP, paddingTop: TERMINAL_ROW - 1, paddingHorizontal: TERMINAL_COLUMN } : { height: 48, gap: 10, paddingStart: 16, paddingEnd: 10 },
+          terminal ? { gap: TERMINAL_GAP, paddingTop: TERMINAL_ROW - 1, paddingHorizontal: TERMINAL_COLUMN } : { height: 44, gap: 10, paddingStart: 17, paddingEnd: 10 },
         ]}
       >
         {/* Where NSH lives, for screenshots of the gallery. */}
-        <Text style={{ flex: 1, numberOfLines: 1, fontSize: 13, fontWeight: "500", color: colors.muted }}>nsh.dev</Text>
+        <Text style={{ flex: 1, numberOfLines: 1, fontSize: 12, color: colors.muted }}>nsh.dev</Text>
         <SettingsMenu />
       </View>
     </View>
@@ -707,7 +707,7 @@ function ThemeSetting() {
           ...(terminal ? { paddingHorizontal: TERMINAL_COLUMN } : { width: 30 }),
           alignItems: "center",
           justifyContent: "center",
-          borderRadius: 6,
+          borderRadius: 10,
           borderCurve: "continuous",
           borderWidth: 1,
           borderColor: "transparent",
@@ -775,7 +775,7 @@ function DemoPane() {
           style={
             terminal
               ? { flex: 1, height: TERMINAL_ROW, flexDirection: "row", alignItems: "center", gap: TERMINAL_COLUMN, paddingHorizontal: TERMINAL_COLUMN }
-              : { flex: 1, height: 43, flexDirection: "row", alignItems: "center", gap: 6, paddingStart: sidebarOpen() && !showsMenuBar ? 32 : 12, paddingEnd: 16 }
+              : { flex: 1, height: 43, flexDirection: "row", alignItems: "center", gap: 6, paddingStart: sidebarOpen() && !showsMenuBar ? (selected().panes ? 16 : 32) : 12, paddingEnd: 16 }
           }
         >
           {/* While the sidebar is hidden, its top row's logo and toggle come here. */}
@@ -960,6 +960,7 @@ function applicationMenu() {
   if (!desktopWindows) return;
   effect(() => AppMenu.setApplicationMenu(appMenuItems()));
   Application.on("quitRequest", () => void confirmQuit());
+  Application.on("reopen", () => Window.get("main")?.focus());
   Storage.getItem(SIDEBAR_OPEN).then((open) => {
     if (open != null) sidebarOpen.set(open === "true");
   });

@@ -121,7 +121,7 @@ export function CommandDemo() {
             and height, a muted prompt and the shortcut's key cap at its end. */}
         <Button
           onPress={() => show(true)}
-          class={`flex-row items-center gap-2 border bg-field active:opacity-70 ${edgeClass({ rest: "border-input", hover: "border-faint", focus: "focus-visible" })}`}
+          class={`flex-row items-center gap-2 border bg-field active:opacity-70 ${edgeClass({ rest: "border-input", focus: "focus-visible" })}`}
           style={{ height: desktop() ? fieldSize.height : 44, paddingLeft: fieldSize.pad, paddingRight: 6, borderRadius: radius.control }}
         >
           <Icon name="search" size={16} tint={colors.muted} />

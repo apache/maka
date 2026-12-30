@@ -33,7 +33,7 @@ use nsh_core::{
     AttributedText, Bounds, LayoutAnimation, Matrix, Points, SharedResize, Size, TransformKind,
     ViewKind, ViewStyle,
     canvas::Damage,
-    transition::{self, Extra},
+    transition::{self, CarriedFrame, Extra},
 };
 
 use crate::{
@@ -168,6 +168,12 @@ pub(crate) fn removing(
     true
 }
 
+/// Whether `view` is in the tree only as its removal, or that of a view
+/// around it, animates.
+pub(crate) fn animating_out(view: &NshView) -> bool {
+    view.state().live.as_ref().is_some_and(|l| l.dying()) || ancestor_dying(view)
+}
+
 /// `view` is deleted and does not animate out: its animations end with it.
 /// A keyframe `animation` repeats for good, and its frame callback would
 /// keep the deleted view and the display frames going.
@@ -219,6 +225,29 @@ pub(crate) fn frame_changed(
         }
     });
     view.moved();
+}
+
+/// `view` goes on with a move it took over ([`resume_frame`]), a shared
+/// element's: its children follow the frame as [`frame_changed`] says.
+/// Nothing when its frame does not animate.
+pub(crate) fn follow_content(view: &NshView, resize: SharedResize, size: Size<Points>) {
+    if let Some(live) = view.state_mut().live.as_deref_mut() {
+        live.follow_content(resize, size);
+    }
+    view.moved();
+}
+
+/// `view` goes on with the move `carried` of the view whose place it takes at
+/// `start` (`MountItem::FrameFrom`), which its frame already shows.
+pub(crate) fn resume_frame(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    carried: CarriedFrame,
+    start: Bounds<Points>,
+) {
+    if !reduce_motion(surface) && !navigated(view) {
+        animate(surface, view, |live| live.resume_frame(carried, start));
+    }
 }
 
 /// Properties macOS currently animates per frame. Foreground `filter: blur()`
@@ -303,7 +332,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64, geometry_moved: &mut bo
         }
         let old_frame = s.frame;
         let old_transform = s.transform();
-        let old_clip = s.style().clip_path().copied();
+        let old_clip = s.style().clip_path().cloned();
         let Some(mut live) = s.live.take() else {
             return Next::Done;
         };
@@ -328,7 +357,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64, geometry_moved: &mut bo
         }
         if s.frame != old_frame
             || s.transform() != old_transform
-            || s.style().clip_path().copied() != old_clip
+            || s.style().clip_path() != old_clip.as_ref()
         {
             *geometry_moved = true;
         }

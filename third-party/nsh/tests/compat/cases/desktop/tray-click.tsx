@@ -12,6 +12,9 @@ function App() {
     tooltip: "API Desktop",
     // macOS shows it beside the icon; the script checks the click.
     title: [{ text: "API " }, { text: "Desktop", color: "#d92d20" }],
+    menu: [{ label: "Open" }],
+    // Primary clicks go to onClick without opening the menu.
+    onMenuOpen: () => clicks.set(["unexpected menu"]),
     onClick: ({ bounds }) =>
       clicks.set([
         ...clicks(),

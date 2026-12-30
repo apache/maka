@@ -40,9 +40,14 @@ import {
   filterAndSortNotes,
   formatPriorityBadge,
   hasActiveMetadataFilter,
+  isNotesFolderCollapsed,
+  noteFilterSignature,
   normalizeNotePriority,
   normalizeNoteStatus,
   normalizeNoteTag,
+  revealNotesFolderPath,
+  searchPersonalNotes,
+  toggleFolderPath,
   prioritySortRank,
   truncateCodePoints,
   upsertWorkspaceMarkdownEntry,
@@ -135,6 +140,20 @@ test('extractNoteFilterFacets dynamically extracts and orders workflow statuses,
       ['idea-pool', 1],
     ],
   );
+});
+
+test('personal search limits matches, not candidates, without changing their order', () => {
+  const notes = [
+    { title: 'No match', tags: [] },
+    { title: 'Roadmap', tags: ['PLAN'] },
+    { title: 'Later', tags: [], content: 'weekend plans' },
+    { title: 'Planning', tags: [] },
+  ];
+  assert.deepEqual(searchPersonalNotes(notes, ' Plan ', 2), [notes[1], notes[2]]);
+  assert.deepEqual(searchPersonalNotes(notes, 'plan'), notes.slice(1));
+  assert.deepEqual(searchPersonalNotes(notes, 'planning', 2), [notes[3]]);
+  assert.deepEqual(searchPersonalNotes(notes, '  ', 2), notes.slice(0, 2));
+  assert.deepEqual(searchPersonalNotes(notes, 'plan', 0), []);
 });
 
 test('filterAndSortNotes composes query, status, priority, tag, sorting, and clearing without mutating input', () => {
@@ -457,6 +476,24 @@ test('updateFrontmatterStatus handles YAML 1.2 block indicators (|2-, >2+) and m
   );
 });
 
+test('editing quoted property keys updates the existing entry without adding a duplicate', () => {
+  const note =
+    '\uFEFF---\r\n"status": todo # keep\r\n' +
+    "'priority': low\r\n" +
+    '"Tags": [ux]\r\nmeta:\r\n  "status": nested\r\n...\r\n# Body\r\n';
+  assert.equal(updateFrontmatterStatus(note, 'done'), note.replace('todo', 'done'));
+  assert.equal(updateFrontmatterPriority(note, 'medium'), note.replace('low', 'medium'));
+  assert.equal(updateFrontmatterTags(note, ['ux', 'new']), note.replace('[ux]', '[ux, new]'));
+  assert.equal(extractFrontmatterStatus(note), 'todo');
+  const meta = parseFrontmatterMeta(note);
+  assert.equal(meta.priority, 'low');
+  assert.deepEqual(meta.tags, ['ux']);
+
+  const duplicate = "---\nstatus: todo\n'status': done\n---\n";
+  assert.equal(updateFrontmatterStatus(duplicate, 'draft'), "---\n'status': draft\n---\n");
+  assert.equal(updateFrontmatterStatus(duplicate, null), '---\n---\n');
+});
+
 test('extractFrontmatterStatus and updateFrontmatterStatus handle YAML null, indented comments, duplicates, and spaced colons', () => {
   // Unquoted null / ~ are treated as absent, while quoted literals stay explicit strings
   assert.equal(extractFrontmatterStatus('---\nstatus: null\n---\n# Body'), null);
@@ -568,6 +605,39 @@ test('unclosed quote never crosses unindented top-level fields even when later f
   assert.deepEqual(parsed.tags, ['重要']);
 });
 
+test('editing block tags across comments preserves the comments and the rest of the note', () => {
+  const start = '\uFEFF---\r\ntitle: Keep\r\n';
+  const end = 'priority: high\r\n...\r\n# Body\r\n';
+  const raw = start + 'tags:\r\n  # first\r\n  - ux\r\n\r\n# keep\r\n  - pool\r\n' + end;
+  const rest = '  # first\r\n# keep\r\n' + end;
+  const { tags } = parseFrontmatterMeta(raw);
+  assert.equal(
+    updateFrontmatterTags(raw, [...tags, 'new']),
+    start + 'tags: [ux, pool, new]\r\n' + rest,
+  );
+  assert.deepEqual(tags, ['ux', 'pool']);
+  assert.equal(updateFrontmatterTags(raw, ['pool']), start + 'tags: [pool]\r\n' + rest);
+  assert.equal(updateFrontmatterTags(raw, []), start + rest);
+});
+
+test('clearing tags keeps standalone comments out of preceding block scalars', () => {
+  for (const [key, header, value] of [
+    ['status', '|-', 'done'],
+    ['title', '>-', 'Plan'],
+  ]) {
+    const start = `---\r\n${key}: ${header}\r\n  ${value}\r\n`;
+    const end = 'priority: high\r\n  # other\r\n---\r\nBody\r\n';
+    const raw = start + 'tags:\r\n  - alpha\r\n  # keep\r\n  - beta\r\n' + end;
+    const last = updateFrontmatterTags(raw, ['beta']);
+    assert.equal(last, start + 'tags: [beta]\r\n  # keep\r\n' + end);
+    for (const source of [raw, last]) {
+      const cleared = updateFrontmatterTags(source, []);
+      assert.equal(parseFrontmatterMeta(cleared)[key], value);
+      assert.equal(cleared, start + '# keep\r\n' + end);
+    }
+  }
+});
+
 test('quoted inline tags containing " # " and "," round-trip losslessly across parse and update', () => {
   const withHash = '---\ntags: [ux, "x # y"] # keep comment\n---\n# Body';
   assert.deepEqual(parseFrontmatterMeta(withHash).tags, ['ux', 'x # y']);
@@ -677,7 +747,7 @@ test('workspace Markdown cache supports O(1) incremental updates without racing 
 
 test('canAccessWorkspaceNotes separates session ownership from workspace availability', () => {
   // Baka session owns a Stage sessionId, but its hidden home workspace must never be scanned.
-  assert.equal(canAccessWorkspaceNotes('bot-session-1', false), false);
+  assert.equal(canAccessWorkspaceNotes('baka-session-1', false), false);
   // Root Stage (no session) cannot access workspace files even if workspaceAvailable is true.
   assert.equal(canAccessWorkspaceNotes(null, true), false);
   assert.equal(canAccessWorkspaceNotes(null, undefined), false);
@@ -690,7 +760,7 @@ test('resolveNotesStageRoute never falls back to opening or creating personal no
   const fileParams = {
     kind: 'file',
     fileTarget: {
-      sessionId: 'bot-session-1',
+      sessionId: 'baka-session-1',
       path: { relative: 'report.md' },
       parent: null,
       title: 'report.md',
@@ -731,4 +801,93 @@ test('resolveNotesStageRoute never falls back to opening or creating personal no
     resolveNotesStageRoute(undefined, { workspaceAllowed: false, hasCurrentDoc: true }),
     { kind: 'noop' },
   );
+});
+
+test('filtered folder collapse state stays isolated from regular folder state and resets on filter changes', () => {
+  const regular = new Set(['archive']);
+  let filteredCollapsed = new Set();
+
+  // While filtering, folders start expanded even if collapsed in regular mode.
+  assert.equal(
+    isNotesFolderCollapsed('archive', {
+      filtered: true,
+      defaultCollapsed: false,
+      regular,
+      filteredCollapsed,
+    }),
+    false,
+  );
+  assert.equal(
+    isNotesFolderCollapsed('work', {
+      filtered: true,
+      defaultCollapsed: true,
+      regular,
+      filteredCollapsed,
+    }),
+    false,
+  );
+
+  // Collapsing "work" during filtering provides immediate feedback without mutating regular state.
+  filteredCollapsed = toggleFolderPath(filteredCollapsed, 'work');
+  assert.equal(
+    isNotesFolderCollapsed('work', {
+      filtered: true,
+      defaultCollapsed: false,
+      regular,
+      filteredCollapsed,
+    }),
+    true,
+  );
+  // Exiting filter restores original regular state: "work" stays expanded, "archive" stays collapsed.
+  assert.equal(
+    isNotesFolderCollapsed('work', {
+      filtered: false,
+      defaultCollapsed: false,
+      regular,
+      filteredCollapsed,
+    }),
+    false,
+  );
+  assert.equal(
+    isNotesFolderCollapsed('archive', {
+      filtered: false,
+      defaultCollapsed: false,
+      regular,
+      filteredCollapsed,
+    }),
+    true,
+  );
+
+  // Filter signature tracks query/status/priority/tag changes while ignoring sort order changes.
+  const base = { ...DEFAULT_NOTE_FILTER_STATE, query: 'alpha', tag: 'UI' };
+  assert.equal(
+    noteFilterSignature(base),
+    noteFilterSignature({ ...base, query: '  ALPHA  ', tag: 'ui', sortBy: 'title' }),
+  );
+  assert.notEqual(noteFilterSignature(base), noteFilterSignature({ ...base, query: 'beta' }));
+
+  // Starting New subfolder while filtered expands only the filtered set until committed.
+  const preCommit = revealNotesFolderPath(
+    {
+      filtered: true,
+      regular: new Set(['archive', 'archive/2026']),
+      filteredCollapsed: new Set(['archive', 'archive/2026']),
+    },
+    'archive/2026',
+    { activeViewOnly: true },
+  );
+  assert.deepEqual([...preCommit.regular].sort(), ['archive', 'archive/2026']);
+  assert.deepEqual([...preCommit.filteredCollapsed], []);
+
+  // Committing folder creation/move expands ancestors in both regular and filtered sets.
+  const committed = revealNotesFolderPath(
+    {
+      filtered: true,
+      regular: preCommit.regular,
+      filteredCollapsed: new Set(['archive']),
+    },
+    'archive/2026/sub',
+  );
+  assert.deepEqual([...committed.regular], []);
+  assert.deepEqual([...committed.filteredCollapsed], []);
 });

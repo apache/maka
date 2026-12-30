@@ -17,26 +17,16 @@
  * under the License.
  */
 
-import {
-  computed,
-  platform,
-  split,
-  Text,
-  type JSX,
-  type Point,
-  type StyleProp,
-  type ViewStyle,
-} from 'nsh';
+import { platform, split, Text, type JSX, type Point, type StyleProp, type ViewStyle } from 'nsh';
 import { MenuItem, TextView } from 'nsh/base';
 import { FileMenuItems, revealLabel, runFileAction } from './FileActionMenu';
-import { localDesktop } from './fileActions';
 import { useOptionalHost } from './host';
 import { Menu, type MenuItem as NativeMenuItem } from 'nsh/desktop';
 import {
   buildTextViewLinkMenuItems,
   COPY_LINK_URL_MENU_ID,
   linkFileActions,
-  markdownFileMenu,
+  textViewDiskFileMenuItems,
   isCopyableLinkUrl,
   performCopyLink,
   type LinkMenuItemSpec,
@@ -117,37 +107,24 @@ export function MessageTextView(
   },
 ) {
   const host = useOptionalHost();
-  const [own, rest] = split(props, ['sessionId', 'selection', 'streaming', 'canOpen', 'markdown']);
-  const fileMenu = computed(() => {
-    if (
-      !host ||
-      !own.sessionId ||
-      own.canOpen === false ||
-      !localDesktop(host, platform.idiom) ||
-      own.streaming
-    )
-      return 'none';
-    return markdownFileMenu(
-      host,
-      own.markdown,
-      (text) => TextView.parse(text, rest.options, rest.extensions),
-      platform.os,
-    );
-  });
-  const menu = () => {
-    const fileItems = [];
-    const mode = fileMenu();
-    if (mode !== 'none') {
-      if (mode === 'openAndReveal')
-        fileItems.push({ id: 'openInDefaultApp', label: tr('Open in default app') });
-      fileItems.push({ id: 'reveal', label: revealLabel() });
-    }
-    return textViewLinkContextMenu({ canOpen: own.canOpen, selection: own.selection, fileItems });
-  };
+  const [own, rest] = split(props, ['sessionId', 'selection', 'streaming', 'canOpen']);
+  const menu = () =>
+    textViewLinkContextMenu({
+      canOpen: own.canOpen,
+      selection: own.selection,
+      fileItems: textViewDiskFileMenuItems({
+        host,
+        idiom: platform.idiom,
+        sessionId: own.sessionId,
+        canOpen: own.canOpen,
+        streaming: own.streaming,
+        openInDefaultAppLabel: tr('Open in default app'),
+        revealLabel: revealLabel(),
+      }),
+    });
   const select = (event: { id: string; url?: string | null }) => {
     if (event.id === 'reveal' || event.id === 'openInDefaultApp') {
-      const mode = fileMenu();
-      if (mode === 'none' || (event.id === 'openInDefaultApp' && mode !== 'openAndReveal')) return;
+      if (own.canOpen === false || own.streaming) return;
       const action = linkFileActions(host, platform.idiom, own.sessionId, event.url, platform.os)[
         event.id
       ];
@@ -156,9 +133,7 @@ export function MessageTextView(
     }
     handleTextViewLinkContextMenuSelect(event, { selection: own.selection });
   };
-  return (
-    <TextView {...rest} markdown={own.markdown} contextMenu={menu()} onContextMenuSelect={select} />
-  );
+  return <TextView {...rest} contextMenu={menu()} onContextMenuSelect={select} />;
 }
 
 export function openInlineLinkContextMenu(

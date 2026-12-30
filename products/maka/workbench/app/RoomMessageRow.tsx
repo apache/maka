@@ -20,11 +20,14 @@
 import {
   cleanup,
   computed,
+  createAnimatedValue,
+  Easing,
   effect,
   keymap,
   platform,
   signal,
   Text,
+  untracked,
   View,
   windowSize,
   type JSX,
@@ -41,7 +44,7 @@ import { MarkdownBody } from './MarkdownBody';
 import { hasOpenModalSurface } from './ModalDialog';
 import { RichInput } from './RichInput';
 import { isInvitationOnly } from './RoomInviteCard';
-import { UserMessageBody } from './UserMessageBody';
+import { UserMessageBody, userMessagePreviewText } from './UserMessageBody';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import {
   createMessageExporter,
@@ -71,7 +74,7 @@ import {
   roomAuthorMember,
   roomInlineSegments,
 } from './roomMessage';
-import { createJumpHighlightValue, runJumpHighlight, useLiveMessageStyle } from './roomMotion';
+import { createJumpHighlightValue, motionEnabled, runJumpHighlight } from './roomMotion';
 import {
   ActionButton,
   Button,
@@ -80,7 +83,10 @@ import {
   controlFocusStyle,
   controlStyle,
   dropdownMotionProps,
+  durations,
+  easeOut,
   floatingStyle,
+  hoverRevealClass,
   inputTextStyle,
   isTouchIdiom,
   lineWidth,
@@ -118,7 +124,7 @@ export function RoomMessageRow(props: {
   avatarId?(id: string): string | undefined;
   burstFor(emoji: string): number;
   onBurstDone?(emoji: string): void;
-  onRowLayout?(messageId: string, y: number): void;
+  onLiveAnimated?(messageId: string): void;
   onError?(reason: unknown): void;
   onReply(message: AgentRoomMessage): void;
   onJump(messageId: string): void;
@@ -166,9 +172,51 @@ export function RoomMessageRow(props: {
       : undefined,
   );
   const highlight = createJumpHighlightValue();
-  const enterStyle = useLiveMessageStyle(props.isLive());
+  const enterProgress = createAnimatedValue(1);
+  const enterStyle = {
+    opacity: enterProgress,
+    transform: [
+      { translateY: enterProgress.interpolate({ inputRange: [0, 1], outputRange: [6, 0] }) },
+    ],
+  };
+  let lastMessageId: string | null = null;
   let lastHighlightTick = 0;
   let cancelHighlight: (() => void) | null = null;
+
+  // Reset per-row transient state when a virtualized <List> cell is recycled for another message.
+  effect(() => {
+    const id = props.message().id;
+    const isLive = untracked(props.isLive);
+    if (id === lastMessageId) return;
+    const recycled = lastMessageId !== null;
+    lastMessageId = id;
+    if (recycled) {
+      pickerOpen.set(false);
+      editFocused.set(false);
+      expanded.set(false);
+      selection.clear();
+      cancelHighlight?.();
+      cancelHighlight = null;
+      highlight.stop();
+      highlight.set(0);
+      lastHighlightTick = 0;
+    }
+    enterProgress.stop();
+    if (isLive) {
+      props.onLiveAnimated?.(id);
+      if (motionEnabled()) {
+        enterProgress.set(0);
+        void enterProgress.timing(1, {
+          duration: durations.base,
+          easing: Easing.bezier(...easeOut),
+        });
+      } else {
+        enterProgress.set(1);
+      }
+    } else {
+      enterProgress.set(1);
+    }
+  });
 
   effect(() => {
     const tick = props.highlightTick();
@@ -183,6 +231,7 @@ export function RoomMessageRow(props: {
     cancelHighlight?.();
     cancelHighlight = null;
     highlight.stop();
+    enterProgress.stop();
   });
 
   const own = () => isOwnRoomMessage(props.message(), props.guest?.membershipId);
@@ -193,6 +242,14 @@ export function RoomMessageRow(props: {
   const isDeleted = () => Boolean(props.message().deletedAt);
   const inlineSegments = computed(() =>
     isHuman() ? roomInlineSegments(props.message().content.text) : null,
+  );
+  const ownMarkdownVirtualized = computed(
+    () =>
+      own() &&
+      inlineSegments() === null &&
+      !isInvitationOnly(props.message().content.text) &&
+      expanded() &&
+      userMessagePreviewText(props.message().content.text) !== null,
   );
   const authorId = () => roomAuthorMember(props.message(), Boolean(props.guest));
   const authorName = () => roomAuthorName(props.message(), props.name, Boolean(props.guest));
@@ -305,6 +362,7 @@ export function RoomMessageRow(props: {
               })}
               sourceId={props.message().id}
               sessionId={props.sessionId}
+              virtualized={own() && !ownMarkdownVirtualized() ? false : undefined}
               openLink={props.onOpenLink}
               userScroll={props.onUserScroll}
             />
@@ -455,6 +513,7 @@ export function RoomMessageRow(props: {
           sessionId={props.sessionId}
           through={props.through()}
           roomMessageId={props.guest ? undefined : props.message().id}
+          messageKey={props.message().id}
           attachments={props.message().content.attachments}
           preview={props.onPreviewImage}
           openAttachment={props.onOpenAttachment}
@@ -605,12 +664,18 @@ export function RoomMessageRow(props: {
     </>
   );
 
-  const humanCardNeedsFixedWidth = () =>
-    !isDeleted() && (props.isEditing() || inlineSegments() === null);
+  const humanCardWidth = () => {
+    if (isDeleted()) return undefined;
+    if (props.isEditing()) return '78%';
+    if (inlineSegments() === null) {
+      if (isInvitationOnly(props.message().content.text)) return 350;
+      if (ownMarkdownVirtualized()) return '78%';
+    }
+    return undefined;
+  };
 
   return (
     <View
-      onLayout={({ bounds }) => props.onRowLayout?.(props.message().id, bounds.origin.y)}
       style={[
         {
           marginTop: props.isFirst()
@@ -871,6 +936,7 @@ export function RoomMessageRow(props: {
                         <If when={!props.guest && !isDeleted()}>
                           <RoomReactionStrip
                             sessionId={props.sessionId}
+                            messageId={() => props.message().id}
                             avatarId={props.avatarId ? reactionAvatarId : undefined}
                             reactions={() => props.message().reactions ?? []}
                             burstFor={props.burstFor}
@@ -912,11 +978,7 @@ export function RoomMessageRow(props: {
                     >
                       <View
                         style={{
-                          width: humanCardNeedsFixedWidth()
-                            ? !props.isEditing() && isInvitationOnly(props.message().content.text)
-                              ? 350
-                              : '78%'
-                            : undefined,
+                          width: humanCardWidth(),
                           maxWidth: '78%',
                           paddingLeft: props.isEditing() ? 16 : 15,
                           paddingRight: props.isEditing()
@@ -950,11 +1012,7 @@ export function RoomMessageRow(props: {
                       </View>
                       <If when={!props.isEditing()}>
                         <View
-                          class={
-                            platform.idiom === 'terminal' || isTouchIdiom() || props.sending
-                              ? undefined
-                              : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
-                          }
+                          class={hoverRevealClass({ keepVisible: props.sending })}
                           style={{
                             flexDirection: 'row',
                             flexWrap: 'wrap',
@@ -1021,6 +1079,7 @@ export function RoomMessageRow(props: {
                     <If when={!props.guest && !isDeleted()}>
                       <RoomReactionStrip
                         sessionId={props.sessionId}
+                        messageId={() => props.message().id}
                         avatarId={props.avatarId ? reactionAvatarId : undefined}
                         reactions={() => props.message().reactions ?? []}
                         burstFor={props.burstFor}

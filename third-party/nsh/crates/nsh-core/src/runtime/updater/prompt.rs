@@ -16,6 +16,7 @@ use super::{AppUpdate, UpdateProgress, native};
 use crate::{
     element::{JsError, JsObject, System},
     ops::{AlertDialogRequest, DialogButton, DialogButtonStyle},
+    platform::{Idiom, Os},
 };
 
 /// Options of `promptForUpdate` ([`prompt_for_update`]).
@@ -340,6 +341,44 @@ async fn alert(title: String, message: String) {
 /// The longest notes the alert shows: an alert does not scroll everywhere.
 const ALERT_NOTES: usize = 600;
 
+/// What a button of the alert does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    /// Installs the update, or opens its page where the app cannot.
+    Install,
+    Skip,
+    Later,
+}
+
+impl Choice {
+    /// The alert's choices in button order. UIKit and AppKit stack three
+    /// buttons, the first on top and none of them Return's: installing
+    /// comes first. Every other alert gives Enter to its last regular
+    /// button ([`crate::dialog_default_button`]), which must never be Skip
+    /// This Version: installing comes last, as in the prompt's window.
+    fn ordered(os: Os, idiom: Idiom) -> [Choice; 3] {
+        let stacked = matches!(os, Os::Ios | Os::MacOs) && idiom != Idiom::Terminal;
+        if stacked {
+            [Choice::Install, Choice::Skip, Choice::Later]
+        } else {
+            [Choice::Skip, Choice::Later, Choice::Install]
+        }
+    }
+
+    fn button(self, can_install: bool) -> DialogButton {
+        let (text, style) = match self {
+            Choice::Install if can_install => ("Install Update", DialogButtonStyle::Default),
+            Choice::Install => ("Update", DialogButtonStyle::Default),
+            Choice::Skip => ("Skip This Version", DialogButtonStyle::Default),
+            Choice::Later => ("Remind Me Later", DialogButtonStyle::Cancel),
+        };
+        DialogButton {
+            text: text.into(),
+            style,
+        }
+    }
+}
+
 /// The prompt as the system's alert: where no window shows it (iOS,
 /// Android, an app without `nsh-base`).
 async fn ask_in_alert(prompt: UpdatePrompt) {
@@ -360,10 +399,7 @@ async fn ask_in_alert(prompt: UpdatePrompt) {
             message.push('\u{2026}');
         }
     }
-    let button = |text: &str, style| DialogButton {
-        text: text.into(),
-        style,
-    };
+    let choices = Choice::ordered(crate::element::os(), crate::element::idiom());
     let answer = crate::element::dialog(AlertDialogRequest {
         id: 0,
         title: Some(format!(
@@ -371,25 +407,21 @@ async fn ask_in_alert(prompt: UpdatePrompt) {
             prompt.app_name
         )),
         message: Some(message),
-        buttons: vec![
-            button(
-                if prompt.can_install {
-                    "Install Update"
-                } else {
-                    "Update"
-                },
-                DialogButtonStyle::Default,
-            ),
-            button("Skip This Version", DialogButtonStyle::Default),
-            button("Remind Me Later", DialogButtonStyle::Cancel),
-        ],
+        buttons: choices
+            .iter()
+            .map(|choice| choice.button(prompt.can_install))
+            .collect(),
         cancelable: true,
         sheet: false,
         input: None,
     })
     .await;
-    match answer.index {
-        0 if prompt.can_install => {
+    // Dismissed without a button: -1, as Remind Me Later.
+    let choice = usize::try_from(answer.index)
+        .ok()
+        .and_then(|index| choices.get(index));
+    match choice {
+        Some(Choice::Install) if prompt.can_install => {
             let installed = async {
                 prompt.download(|_, _| {}).await?;
                 prompt.install_and_restart().await
@@ -398,11 +430,11 @@ async fn ask_in_alert(prompt: UpdatePrompt) {
                 alert("Update Error!".into(), e).await;
             }
         }
-        0 => {
+        Some(Choice::Install) => {
             prompt.open_url().await;
         }
-        1 => prompt.skip(),
-        _ => {}
+        Some(Choice::Skip) => prompt.skip(),
+        Some(Choice::Later) | None => {}
     }
 }
 
@@ -464,5 +496,32 @@ mod tests {
         // Where the app cannot install itself it asks.
         assert_eq!(next(&automatic, "1.2.0", false, true), Next::Ask);
         assert_eq!(next(&automatic, "1.2.0", true, false), Next::Ask);
+    }
+
+    #[test]
+    fn enter_in_the_alert_installs_the_update() {
+        let request = |os, idiom, can_install| {
+            Choice::ordered(os, idiom).map(|choice| choice.button(can_install))
+        };
+        for (os, idiom) in [
+            (Os::Linux, Idiom::Desktop),
+            (Os::Windows, Idiom::Desktop),
+            (Os::Android, Idiom::Phone),
+            (Os::Linux, Idiom::Terminal),
+            (Os::MacOs, Idiom::Terminal),
+        ] {
+            for (can_install, install) in [(true, "Install Update"), (false, "Update")] {
+                let buttons = request(os, idiom, can_install);
+                let default = crate::dialog_default_button(&buttons).unwrap();
+                assert_eq!(buttons[default].text, install, "{os:?} {idiom:?}");
+                // The end of the row, where every one of them puts its
+                // default button.
+                assert_eq!(default, buttons.len() - 1, "{os:?} {idiom:?}");
+            }
+        }
+        // Stacked, without a Return button: installing is on top.
+        for (os, idiom) in [(Os::MacOs, Idiom::Desktop), (Os::Ios, Idiom::Phone)] {
+            assert_eq!(request(os, idiom, true)[0].text, "Install Update");
+        }
     }
 }

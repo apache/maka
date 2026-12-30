@@ -44,6 +44,7 @@ function App() {
         style={{ height: 100 }}
         scrollEventThrottle={3000}
         smoothWheel
+        wheelMomentum
         wheelLineHeight={40}
         onScroll={(e) => scrolled.set(`${e.offset.y}`)}
       >

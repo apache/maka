@@ -18,7 +18,7 @@
  */
 
 import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
-import { cleanup, computed, signal } from 'nsh';
+import { cleanup, computed, effect, signal, untracked } from 'nsh';
 import { hasCompleteBody, sameHistoryRow, type Row } from './history';
 import { useHost } from './host';
 import { tr } from './locale';
@@ -86,6 +86,14 @@ export function MessageQuote(props: {
     },
     { equals: sameTarget },
   );
+  let quoteGeneration = 0;
+  effect(() => {
+    void target();
+    quoteGeneration += 1;
+    untracked(() => {
+      if (busy()) busy.set(false);
+    });
+  });
   const owns = (original: QuoteTarget) => alive && sameTarget(target(), original);
   const buildQuote = (original: QuoteTarget, text: string): QuoteRef => ({
     text,
@@ -103,6 +111,7 @@ export function MessageQuote(props: {
       if (current.text.trim()) props.quote(buildQuote(original, current.text));
       return;
     }
+    const generation = ++quoteGeneration;
     busy.set(true);
     try {
       const content = await readOriginal(host, original, () => owns(original));
@@ -117,7 +126,7 @@ export function MessageQuote(props: {
         });
       }
     } finally {
-      if (owns(original)) busy.set(false);
+      if (alive && generation === quoteGeneration) busy.set(false);
     }
   };
   const label = () =>

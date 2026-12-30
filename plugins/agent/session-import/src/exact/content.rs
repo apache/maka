@@ -38,6 +38,11 @@ pub(crate) fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, Error> 
         .ok_or_else(|| Error::Unsupported(format!("missing source {key}")))
 }
 
+pub(crate) fn validate_encrypted_content(block: &Value) -> Result<(), Error> {
+    let _ = string(block, "encrypted_content")?;
+    Ok(())
+}
+
 pub(crate) fn timestamp(value: Option<&Value>, codex: bool) -> Result<Option<u64>, Error> {
     let Some(value) = value.filter(|v| !v.is_null()) else {
         return Ok(None);
@@ -79,7 +84,7 @@ pub(crate) fn assistant(
     block: &Value,
     calls: &mut BTreeMap<String, String>,
     adapter: &str,
-) -> Result<ExactPart, Error> {
+) -> Result<Option<ExactPart>, Error> {
     let kind = string(block, "type")?;
     let mut opts = if adapter == "codex" && matches!(kind, "function_call" | "custom_tool_call") {
         responses_options(block)?
@@ -110,10 +115,14 @@ pub(crate) fn assistant(
         }
     }
     match kind {
-        "text" | "output_text" | "Text" => Ok(text(string(block, "text")?, false, opts)),
-        "thinking" => Ok(text(string(block, "thinking")?, true, opts)),
-        "reasoning" => Ok(text(string(block, "text")?, true, opts)),
-        "redacted_thinking" => Ok(text("", true, opts)),
+        "text" | "output_text" | "Text" => Ok(Some(text(string(block, "text")?, false, opts))),
+        "thinking" => Ok(Some(text(string(block, "thinking")?, true, opts))),
+        "reasoning" => Ok(Some(text(string(block, "text")?, true, opts))),
+        "redacted_thinking" => Ok(Some(text("", true, opts))),
+        "encrypted_content" => {
+            validate_encrypted_content(block)?;
+            Ok(None)
+        }
         "tool_use" | "function_call" | "custom_tool_call" => {
             let id = block
                 .get("call_id")
@@ -140,7 +149,7 @@ pub(crate) fn assistant(
                         .ok_or(Error::Invalid("source tool input is absent"))?,
                 ),
             };
-            Ok(ExactPart::Model {
+            Ok(Some(ExactPart::Model {
                 part: ModelPart::ToolCall {
                     call: ModelToolCall {
                         id: id.into(),
@@ -153,7 +162,7 @@ pub(crate) fn assistant(
                             .unwrap_or(false),
                     },
                 },
-            })
+            }))
         }
         _ => Err(Error::Unsupported(format!(
             "{adapter} assistant block {kind}"
@@ -194,40 +203,51 @@ pub(crate) async fn tool_result(
     is_error: bool,
     cwd: Option<&str>,
 ) -> Result<ExactPart, Error> {
-    let output = match body {
-        Value::String(text) => ToolOutput::Text(text.clone()),
-        _ => ToolOutput::Json(body.clone()),
-    };
     let mut projection = Vec::new();
-    match body {
-        Value::String(text) => projection.push(ExactContent::Text(text.clone())),
+    let output = match body {
+        Value::String(text) => {
+            projection.push(ExactContent::Text(text.clone()));
+            ToolOutput::Text(text.clone())
+        }
         Value::Array(blocks) => {
+            let mut output = Vec::with_capacity(blocks.len());
+            let mut artifact_index = 0usize;
             for block in blocks {
                 if let Some(text) = block.as_str() {
                     projection.push(ExactContent::Text(text.into()));
-                    continue;
+                } else {
+                    match string(block, "type")? {
+                        "text" | "input_text" | "output_text" => {
+                            projection.push(ExactContent::Text(string(block, "text")?.into()))
+                        }
+                        kind @ ("image" | "input_image" | "audio" | "input_audio" | "file"
+                        | "document") => {
+                            projection.push(ExactContent::Media(media(views, block, cwd).await?));
+                            output.push(json!({"type":kind,"artifactIndex":artifact_index}));
+                            artifact_index += 1;
+                            continue;
+                        }
+                        "tool_reference" => projection.push(ExactContent::Text(format!(
+                            "Tool loaded: {}",
+                            string(block, "tool_name")?
+                        ))),
+                        "encrypted_content" => validate_encrypted_content(block)?,
+                        kind => {
+                            return Err(Error::Unsupported(format!(
+                                "tool return content block {kind}"
+                            )));
+                        }
+                    }
                 }
-                match string(block, "type")? {
-                    "text" | "input_text" | "output_text" => {
-                        projection.push(ExactContent::Text(string(block, "text")?.into()))
-                    }
-                    "image" | "input_image" | "audio" | "input_audio" | "file" | "document" => {
-                        projection.push(ExactContent::Media(media(views, block, cwd).await?));
-                    }
-                    "tool_reference" => projection.push(ExactContent::Text(format!(
-                        "Tool loaded: {}",
-                        string(block, "tool_name")?
-                    ))),
-                    kind => {
-                        return Err(Error::Unsupported(format!(
-                            "tool return content block {kind}"
-                        )));
-                    }
-                }
+                output.push(block.clone());
             }
+            ToolOutput::Json(Value::Array(output))
         }
-        value => projection.push(ExactContent::Text(serde_json::to_string(value)?)),
-    }
+        value => {
+            projection.push(ExactContent::Text(serde_json::to_string(value)?));
+            ToolOutput::Json(value.clone())
+        }
+    };
     Ok(ExactPart::ToolReturn {
         call_id: call_id.into(),
         name,

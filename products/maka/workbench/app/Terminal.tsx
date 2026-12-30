@@ -73,11 +73,11 @@ import {
   textTooltip,
 } from './ui';
 
-function terminalPalette() {
+function terminalPalette(compact: boolean) {
   const dark = isDark();
   return {
     foreground: C.text,
-    background: C.surface,
+    background: compact ? C.panel : C.surface,
     ansi: [
       dark ? C.pressed : C.text,
       C.danger,
@@ -111,6 +111,8 @@ export type TerminalPaneActions = {
   isZoomed?(): boolean;
   moveFocus?(dir: NavDirection): void;
   onFocusPane?(): void;
+  humanOnly?(): boolean;
+  canAskAgent?(): boolean;
   openFile?(target: string, cwd: string, line?: number, column?: number): void;
   askAgent?(quote: QuoteRef): void;
 };
@@ -119,6 +121,7 @@ export function Terminal(props: {
   model: TerminalModel;
   back(): void;
   active?: () => boolean;
+  compact?: boolean;
   dimmed?: () => boolean;
   actions?: TerminalPaneActions;
 }) {
@@ -134,7 +137,7 @@ export function Terminal(props: {
   const scrollOffset = signal(0);
   const scrollHasNew = signal(false);
 
-  const palette = computed(terminalPalette);
+  const palette = computed(() => terminalPalette(!!props.compact));
   const result = () => model.entry().result;
   const powershellQuoting = () => usePowerShellQuoting(platform.os === 'windows', result().cmd);
   const ready = model.controllable;
@@ -249,13 +252,18 @@ export function Terminal(props: {
     props.actions?.closePane();
   };
 
+  const isHumanOnly = () => Boolean(props.actions?.humanOnly?.());
+  const canOpenFile = () => Boolean(props.actions?.openFile) && !isHumanOnly();
+  const canAskAgent = () =>
+    Boolean(props.actions?.askAgent) && !isHumanOnly() && (props.actions?.canAskAgent?.() ?? true);
+
   const askAgentWithSelection = (selectedText: string) => {
-    if (!props.actions?.askAgent || !selectedText.trim()) return;
+    if (!canAskAgent() || !selectedText.trim()) return;
     const cwd = model.liveCwd();
     const dir = shortDirName(cwd);
     const label = dir ? `${tr('Terminal')} (${dir})` : tr('Terminal');
     const body = cwd ? `cwd: ${cwd}\n\n${selectedText}` : selectedText;
-    props.actions.askAgent({ label, text: body });
+    props.actions?.askAgent?.({ label, text: body });
   };
 
   const handleOpenLink = (event: TerminalLinkInput) => {
@@ -263,6 +271,7 @@ export function Terminal(props: {
       void openUrl(event.target).catch(() => undefined);
       return;
     }
+    if (!canOpenFile()) return;
     props.actions?.openFile?.(
       event.target,
       model.liveCwd(),
@@ -288,7 +297,7 @@ export function Terminal(props: {
           void writeClipboardText(event.selectedText).catch(reportClipboardError);
         },
       });
-      if (actions?.askAgent) {
+      if (canAskAgent()) {
         items.push({
           label: tr('Ask Agent'),
           onSelect: () => askAgentWithSelection(event.selectedText),
@@ -473,17 +482,18 @@ export function Terminal(props: {
         </View>
       </If>
 
-      {/* Framed rounded terminal canvas surface following DESIGN.md sheet tokens */}
       <View
         testID="terminal-surface"
         style={{
           flex: 1,
           minHeight: 0,
           position: 'relative',
-          borderRadius: radius(10),
-          borderWidth: 1,
-          borderColor: focused() ? C.line : C.lineSoft,
-          backgroundColor: C.surface,
+          ...(!props.compact && {
+            borderRadius: radius(10),
+            borderWidth: 1,
+            borderColor: focused() ? C.line : C.lineSoft,
+            backgroundColor: C.surface,
+          }),
           overflow: 'hidden',
         }}
       >
@@ -534,6 +544,10 @@ export function Terminal(props: {
             }}
             onFileDrag={({ active }) => fileDrag.set(active)}
             onFocus={() => {
+              if (!isActive()) {
+                view?.blur();
+                return;
+              }
               focused.set(true);
               props.actions?.onFocusPane?.();
               model.takeControl();
@@ -732,7 +746,7 @@ export function Terminal(props: {
       </If>
 
       <ModalDialog
-        open={confirmation() && model.canStop()}
+        open={isActive() && confirmation() && model.canStop()}
         size="alert"
         onCancel={() => confirmation.set(false)}
       >

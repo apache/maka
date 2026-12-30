@@ -19,7 +19,7 @@
 
 mod controls;
 #[cfg(test)]
-mod e2e_tests;
+pub(super) mod e2e_tests;
 use super::capture_budget::{GOAL_ALLOWANCE_CHANGED, QueuedBudget};
 use super::scheduler::Retry;
 use super::*;
@@ -343,16 +343,16 @@ impl Owner {
             .authority
             .set(Arc::downgrade(self))
             .expect("Recall bound once");
-        self.bot.bind(self);
+        self.baka.bind(self);
         self.goals.bind(self);
         // Managed execution owns one ordinary Session, not Root-wide producers.
         if self.store.checkpoint_execution().is_none() {
             self.start_goals();
             self.start_schedules();
-            self.start_bot_wake();
+            self.start_baka_wake();
+            self.start_baka_choice_expiry();
             self.start_channels();
             self.start_completion_notifications();
-            self.start_automatic_memory();
             self.start_root_delivery();
             if let Some(network) = &self.network {
                 network.bind(joined_rooms::RoomReceiver(Arc::downgrade(self)));
@@ -921,7 +921,7 @@ impl Owner {
             QueuedBudget::Ready(guard) => guard,
             QueuedBudget::Limited => return Ok(AdmissionOutcome::Deferred),
         };
-        let replacement = match &mut queued.spec.backend {
+        let (replacement, refreshed_editing_tools) = match &mut queued.spec.backend {
             BackendSpec::Executor {
                 selection,
                 descriptor,
@@ -937,17 +937,42 @@ impl Owner {
                     .select(selection.clone())
                     .map_err(AdmissionError::Permanent)?
                     .accepted;
+                let editing_tools = accepted.editing_tools();
                 let current = ContentBlob::json(&accepted)
                     .map_err(|error| AdmissionError::Permanent(error.to_string()))?;
-                if current.reference() == descriptor {
+                let replacement = if current.reference() == descriptor {
                     None
                 } else {
                     *descriptor = current.reference().clone();
                     Some(current)
-                }
+                };
+                (replacement, Some(editing_tools))
             }
-            _ => None,
+            _ => (None, None),
         };
+        let editing_tools = match refreshed_editing_tools {
+            Some(editing) => editing,
+            None => {
+                self.queued_backend_editing_tools(session, &request, &queued.spec.backend)
+                    .await?
+            }
+        };
+        let selection_bytes = self
+            .durable
+            .queue()
+            .content(
+                session.into(),
+                request.clone(),
+                queued.spec.tool_selection.clone(),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let original_selection: crate::tools::SelectionSnapshot =
+            serde_json::from_slice(&selection_bytes)
+                .map_err(|error| AdmissionError::Permanent(error.to_string()))?;
+        // Keep admission off the MCP startup/trust path so goals.gate never
+        // blocks on external processes and driver_assembly owns MCP blockers.
+        let live_base = self.mcp_projects.base();
         let (lease, effects) = scope.accept(self.stop.child_token());
         let committed: Result<Admitted, String> = async {
             let selected = lease.store();
@@ -994,57 +1019,103 @@ impl Owner {
                 queue_revision
             };
             let mut contents = Vec::new();
-            let mut guard = guard;
+            let guard = guard;
             use maka_agent_facts::memory::MemoryAdmission;
-            if queued.spec.budget_basis.is_none()
-                && matches!(
-                    queued.spec.memory_admission,
-                    MemoryAdmission::Enabled | MemoryAdmission::Disabled
-                )
+            let scheduled_wake = matches!(queued.spec.trigger, Trigger::Schedule { .. })
+                && queued.spec.memory_admission == MemoryAdmission::Enabled;
+            if scheduled_wake
+                || (queued.spec.budget_basis.is_none()
+                    && matches!(
+                        queued.spec.memory_admission,
+                        MemoryAdmission::Enabled | MemoryAdmission::Disabled
+                    ))
             {
-                let policy = self
-                    .configuration
-                    .runtime_policy()
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let eligible = matches!(queued.spec.backend, BackendSpec::Model { .. })
-                    && queued.spec.workspace == current.configuration.workspace.path
-                    && queued.spec.permission_basis == current.configuration.permission_basis();
-                let kind = self.memory_admission(&current.configuration, eligible, &policy);
-                queued.spec.memory_admission = kind;
                 queued.spec.memory_projection = None;
-                if kind == MemoryAdmission::Enabled {
-                    let capture = self
-                        .pin_capture(session, &current.configuration, policy.revision)
-                        .await?;
-                    let memory = writer
-                        .query(capture.clone())
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    if let Some(memory) = memory {
-                        let blob = ContentBlob::json(&memory).map_err(|error| error.to_string())?;
+                if self.is_baka_memory_session(session) && self.memory_read_enabled().await? {
+                    queued.spec.memory_admission = MemoryAdmission::Enabled;
+                    let backend_changed =
+                        self.latest_session_run(session)
+                            .await?
+                            .is_some_and(|latest| {
+                                match (&latest.spec.backend, &queued.spec.backend) {
+                                    (
+                                        BackendSpec::Model { binding: prev, .. },
+                                        BackendSpec::Model { binding: curr, .. },
+                                    ) => prev != curr,
+                                    (
+                                        BackendSpec::Executor {
+                                            selection: prev, ..
+                                        },
+                                        BackendSpec::Executor {
+                                            selection: curr, ..
+                                        },
+                                    ) => {
+                                        prev.executor != curr.executor
+                                            || prev.settings != curr.settings
+                                    }
+                                    _ => true,
+                                }
+                            });
+                    if let Some(memory) = self
+                        .capture_baka_memory_projection(session, backend_changed, true)
+                        .await?
+                    {
+                        let blob = ContentBlob::json(memory.as_ref())
+                            .map_err(|error| error.to_string())?;
                         queued.spec.memory_projection = Some(blob.reference().clone());
                         contents.push(blob);
                     }
-                    guard = Some(Arc::new(capture));
-                    if self
-                        .configuration
-                        .runtime_policy()
-                        .await
-                        .map_err(|error| error.to_string())?
-                        .revision
-                        != policy.revision
-                    {
-                        self.wake_notify.notify_one();
-                        return Ok(Admitted::Rescan);
-                    }
+                } else if queued.spec.memory_admission == MemoryAdmission::Enabled {
+                    queued.spec.memory_admission = MemoryAdmission::Excluded;
                 }
             }
+            let rebound_selection = {
+                let rebound = self.rebind_queued_selection(
+                    session,
+                    &queued.spec,
+                    editing_tools,
+                    &live_base,
+                    &original_selection,
+                );
+                if rebound != original_selection {
+                    let blob = ContentBlob::json(&rebound).map_err(|error| error.to_string())?;
+                    let reference = blob.reference().clone();
+                    queued.spec.tool_selection = reference.clone();
+                    contents.push(blob);
+                    Some((reference, Arc::new(rebound)))
+                } else {
+                    None
+                }
+            };
+            let work_facts = if self.is_baka_memory_session(session)
+                && matches!(
+                    queued.spec.trigger,
+                    Trigger::Message { .. } | Trigger::Schedule { .. } | Trigger::Goal { .. }
+                )
+                && let Some((text, write)) = self.work_facts_delta(session).await?
+            {
+                let content = MessageInput::from(text);
+                let delta = ContentBlob::json(&DeliveredMessage {
+                    message_id: format!("m_{}", Uuid::new_v4()),
+                    origin: Some(MessageOrigin::WorkFactsDelta {}),
+                    submitted_content_digest: content
+                        .content_digest()
+                        .map_err(|e| e.to_string())?,
+                    content,
+                })
+                .map_err(|e| e.to_string())?;
+                Some((delta, write))
+            } else {
+                None
+            };
             let mut admission = Admission::new(queued.spec, at, contents).with_queue(Consume {
                 session: session.into(),
                 requests: vec![request],
                 expected_revision,
             });
+            if let Some((delta, write)) = work_facts {
+                admission = admission.with_work_facts_delta(delta, write);
+            }
             if let Some(guard) = guard {
                 admission = admission.with_guard(guard);
             }
@@ -1054,7 +1125,12 @@ impl Owner {
             let run = admission.run();
             for retry in [false, true] {
                 let error = match state.admit(admission.clone()).await {
-                    Ok(_) => return Ok(Admitted::Run(run)),
+                    Ok(_) => {
+                        if let Some((reference, snapshot)) = rebound_selection {
+                            self.cache_selection_snapshot(reference, snapshot);
+                        }
+                        return Ok(Admitted::Run(run));
+                    }
                     Err(error)
                         if matches!(
                             error.underlying(),
@@ -1101,6 +1177,9 @@ impl Owner {
                     .await
                     .map_err(|error| error.to_string())?
                 {
+                    if let Some((reference, snapshot)) = rebound_selection {
+                        self.cache_selection_snapshot(reference, snapshot);
+                    }
                     return Ok(Admitted::Run(run));
                 }
                 if retry {
@@ -1125,6 +1204,77 @@ impl Owner {
             Admitted::Deferred => Ok(AdmissionOutcome::Deferred),
             Admitted::Rescan => Ok(AdmissionOutcome::Rescan),
         }
+    }
+
+    async fn queued_backend_editing_tools(
+        &self,
+        session: &str,
+        request: &RequestId,
+        backend: &BackendSpec,
+    ) -> Result<Option<maka_agent_facts::execution::EditingTools>, AdmissionError> {
+        match backend {
+            BackendSpec::Model { descriptor, .. } => {
+                let bytes = self
+                    .durable
+                    .queue()
+                    .content(session.into(), request.clone(), descriptor.clone())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let model = crate::model::AcceptedModel::from_backend(backend, &bytes)
+                    .map_err(|error| AdmissionError::Permanent(error.to_string()))?;
+                Ok(model.editing_tools)
+            }
+            BackendSpec::Executor { descriptor, .. } => {
+                let bytes = self
+                    .durable
+                    .queue()
+                    .content(session.into(), request.clone(), descriptor.clone())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let accepted: crate::executor::Accepted = serde_json::from_slice(&bytes)
+                    .map_err(|error| AdmissionError::Permanent(error.to_string()))?;
+                Ok(accepted.editing_tools())
+            }
+            BackendSpec::Historical {} => Ok(None),
+        }
+    }
+
+    fn rebind_queued_selection(
+        &self,
+        session: &str,
+        spec: &RunSpec,
+        editing_tools: Option<maka_agent_facts::execution::EditingTools>,
+        live_base: &crate::mcp::Catalog,
+        original: &crate::tools::SelectionSnapshot,
+    ) -> crate::tools::SelectionSnapshot {
+        let excluded_host_tools = host_capability_excluded_tools(spec.host_capabilities);
+        let live_tools = self
+            .select_run_tools(
+                &live_base.tools,
+                session,
+                spec.allowed_tools.as_deref(),
+                editing_tools,
+                matches!(&spec.backend, BackendSpec::Model { .. }),
+                spec.memory_admission,
+            )
+            .excluding(excluded_host_tools);
+        let uses_host_services = !matches!(
+            &spec.backend,
+            BackendSpec::Executor { selection, .. } if selection.executor != "external"
+        );
+        let empty_bindings = BTreeMap::new();
+        let live_bindings = if uses_host_services {
+            live_base.bindings.as_ref()
+        } else {
+            &empty_bindings
+        };
+        original.rebind_for_unadmitted(
+            &live_tools,
+            &self.tool_basis,
+            live_bindings,
+            uses_host_services,
+            excluded_host_tools,
+        )
     }
 
     pub(super) async fn wake_run(self: &Arc<Self>, run: RunId) -> Result<(), String> {
@@ -1156,6 +1306,11 @@ impl Owner {
                 return Ok(());
             }
         }
+        if !view.stopped && self.mcp_projects.client_closing(&view.spec.session_id) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        e2e_tests::wait_for_reservation(&view.spec.session_id).await;
         let cancellation = self.stop.child_token();
         let Some(claim) = self
             .durable
@@ -1188,16 +1343,18 @@ impl Owner {
                 ordered = owner.runs.ordered(&target) => Some(ordered),
             };
             let admitted = if let Some(ordered) = ordered {
-                let state = ordered.state().await;
-                let current = !state.closing
+                let client_mcp = owner.mcp_projects.ready_client(&target);
+                let mut state = ordered.state().await;
+                if !state.closing
                     && !token.is_cancelled()
-                    && state
-                        .preparing
-                        .get(&target)
-                        .is_some_and(|preparing| preparing.run == run);
-                drop(state);
-                drop(ordered);
-                current
+                    && let Some(preparing) =
+                        state.preparing.get_mut(&target).filter(|p| p.run == run)
+                {
+                    preparing.client_mcp = client_mcp;
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             };
@@ -1235,6 +1392,7 @@ impl Owner {
             session,
             PreparingRun {
                 run,
+                client_mcp: None,
                 cancellation,
                 completion,
             },
@@ -1270,7 +1428,11 @@ impl Owner {
             }
         };
         let view = loop {
-            match self.durable.frontier(run).await {
+            let frontier = self.durable.frontier(run);
+            #[cfg(test)]
+            let frontier =
+                e2e_tests::BusyRead::Frontier.read(&session, frontier, std::convert::identity);
+            match frontier.await {
                 Ok(view) => break view,
                 Err(error) => {
                     let error = RunError::from(error);
@@ -1318,22 +1480,28 @@ impl Owner {
             let current = view
                 .take()
                 .expect("driver view is read before each attempt");
-            let (result, cleanup) = self
-                .run_with_capabilities(current, claim.clone(), cancellation.clone())
-                .await;
+            let (result, cleanup) = box_future(|| {
+                self.run_with_capabilities(current, claim.clone(), cancellation.clone())
+            })
+            .await;
             drop(activity.take());
             let transient = matches!(cleanup, super::driver_cleanup::ScopeCleanup::Confirmed)
                 && result.as_ref().is_err_and(transient_driver_error);
-            if !transient || retries == DRIVER_RETRY_DELAYS.len() {
+            if !transient {
                 break (result, cleanup);
             }
-            let cancelled = tokio::select! {
+            if cancellation.is_cancelled() {
+                break (Ok(maka_agent_engine::DriverExit::Retired { run }), cleanup);
+            }
+            if retries == DRIVER_RETRY_DELAYS.len() {
+                break (result, cleanup);
+            }
+            tokio::select! {
                 biased;
-                _ = cancellation.cancelled() => true,
-                _ = tokio::time::sleep(DRIVER_RETRY_DELAYS[retries]) => false,
-            };
-            if cancelled {
-                break (Err(RunError::Cancelled), cleanup);
+                _ = cancellation.cancelled() => {
+                    break (Ok(maka_agent_engine::DriverExit::Retired { run }), cleanup);
+                }
+                _ = tokio::time::sleep(DRIVER_RETRY_DELAYS[retries]) => {}
             }
             retries += 1;
             let retried = async {
@@ -1346,14 +1514,24 @@ impl Owner {
                     )
                     .await?;
                 Ok::<_, maka_event_log::StoreError>(match fresh {
-                    Some(fresh) => Some((fresh, self.durable.frontier(run).await?)),
+                    Some(fresh) => {
+                        let guard = super::cleanup_driver::DriverActivity(fresh.clone());
+                        let frontier = self.durable.frontier(run);
+                        #[cfg(test)]
+                        let frontier = e2e_tests::BusyRead::RetryFrontier.read(
+                            &session,
+                            frontier,
+                            std::convert::identity,
+                        );
+                        Some((fresh, guard, frontier.await?))
+                    }
                     None => None,
                 })
             }
             .await;
             match retried {
-                Ok(Some((fresh, current))) => {
-                    activity = Some(super::cleanup_driver::DriverActivity(fresh.clone()));
+                Ok(Some((fresh, guard, current))) => {
+                    activity = Some(guard);
                     claim = fresh;
                     revision = current.revision;
                     view = Some(current);
@@ -1362,17 +1540,22 @@ impl Owner {
                     taken_over = true;
                     break (Ok(maka_agent_engine::DriverExit::Retired { run }), cleanup);
                 }
+                Err(_) if cancellation.is_cancelled() => {
+                    break (Ok(maka_agent_engine::DriverExit::Retired { run }), cleanup);
+                }
                 Err(error) => break (Err(error.into()), cleanup),
             }
         };
+        let settle_error = result.is_err()
+            && !taken_over
+            && matches!(cleanup, super::driver_cleanup::ScopeCleanup::Confirmed)
+            && !self.stop.is_cancelled();
+        let cancelled = cancellation.is_cancelled();
         let result = match result {
-            Err(error)
-                if !taken_over
-                    && matches!(cleanup, super::driver_cleanup::ScopeCleanup::Confirmed)
-                    && !self.stop.is_cancelled()
-                    && !cancellation.is_cancelled()
-                    && fails_run(&error) =>
-            {
+            Err(error) if settle_error && cancelled && transient_driver_error(&error) => {
+                Ok(maka_agent_engine::DriverExit::Retired { run })
+            }
+            Err(error) if settle_error && !cancelled && fails_run(&error) => {
                 let diagnostic = format!("Maka could not continue this turn: {error}");
                 let cleanup_store =
                     super::cleanup_driver::CleanupStore::acquire(&self, &session).await;
@@ -1404,6 +1587,8 @@ impl Owner {
             }
             result => result,
         };
+        #[cfg(test)]
+        e2e_tests::observe_driver_exit(&result);
         if matches!(&cleanup, super::driver_cleanup::ScopeCleanup::Unconfirmed) {
             tracing::error!(stage = "queue_cleanup_unconfirmed", cause = "cleanup_unconfirmed", consequence = "resources_retained", run_id = %run, session_id = %session, turn_id = %turn, activation = %self.revision.activation, outcome = ?result, "Agent original Root work remains unconfirmed");
         } else if let Err(error) = &result {
@@ -1515,7 +1700,7 @@ impl Owner {
         let mut unconfirmed = false;
         if cancelled {
             tracing::info!(%run, %error, stage, "Agent Run capability probe was cancelled");
-            pin = true;
+            probe_authority = true;
         } else if !fails_run(&error) {
             tracing::error!(
                 %run,
@@ -1596,7 +1781,7 @@ impl Owner {
                 }
             } else {
                 cleanup.finish();
-                pin = true;
+                probe_authority = true;
             }
         }
         drop(activity);

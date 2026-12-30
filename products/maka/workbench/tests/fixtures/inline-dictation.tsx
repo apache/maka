@@ -19,23 +19,20 @@
 
 import { mount, signal, View, Text } from 'nsh';
 import { Button } from 'nsh/base';
-import { attachDictation, DictationBar, dictationRetryStatus } from '../../app/InlineDictation';
-import { ComposerShelf, ComposerShelfRow } from '../../app/Feedback';
-import { composerIconSlot } from '../../app/ui';
-import { Icon } from '../../app/Icon';
+import { attachDictation, DictationBar } from '../../app/InlineDictation';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 
 mount(() => {
   installWorkbenchLocaleCatalog();
   const draft = signal('周五开会');
   const sent = signal('');
-  let release: (() => void) | undefined;
-  let failed = false;
-  let failNext = false;
+  const quotes = signal<{ text: string }[]>([]);
+  let complete: (() => void) | undefined;
   const state = attachDictation(
     'fixture',
     {
       draft,
+      quotes,
       send: (text) => sent.set(text),
       selection: () => ({ start: 2, end: 2 }),
       active: () => true,
@@ -60,59 +57,30 @@ mount(() => {
         return 0.75;
       },
       cancel() {},
-      async finish() {
-        if (!failed) {
-          await new Promise<void>((resolve) => {
-            release = resolve;
-          });
-          failed = true;
-          throw new Error('Offline');
-        }
-        if (failNext) {
-          failNext = false;
-          throw new Error('Temporary outage');
-        }
-        return '下午';
-      },
+      finish: () =>
+        new Promise<string>((resolve) => {
+          complete = () => resolve('下午');
+        }),
     }),
   );
-  const retry = () => dictationRetryStatus(state);
   return (
     <View>
-      <Button accessibilityLabel="Release transcription" onPress={() => release?.()}>
-        <Text>Release</Text>
-      </Button>
       <Button
-        accessibilityLabel="Arm failure"
-        onPress={() => {
-          failNext = true;
-        }}
+        accessibilityLabel="Add forwarded quote"
+        onPress={() => quotes.set([{ text: 'Review' }])}
       >
-        <Text>Arm failure</Text>
+        <Text>Add quote</Text>
+      </Button>
+      <Button accessibilityLabel="Complete transcription" onPress={() => complete?.()}>
+        <Text>Complete</Text>
       </Button>
       <Text>{draft()}</Text>
       <Text>{sent() ? `Sent: ${sent()}` : 'Unsent'}</Text>
-      <If when={retry() !== null}>
-        <ComposerShelf inset={0}>
-          <ComposerShelfRow
-            tone={retry()!.tone}
-            message={retry()!.message}
-            detail={retry()!.detail}
-            action={retry()!.action}
-            onDismiss={retry()!.onDismiss}
-          />
-        </ComposerShelf>
+      <If when={!state.listening()} else={<DictationBar state={state} />}>
+        <Button accessibilityLabel="Microphone" onPress={() => void state.start()}>
+          <Text>Mic</Text>
+        </Button>
       </If>
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-        <If when={!state.listening()} else={<DictationBar state={state} />}>
-          <Button style={composerIconSlot} accessibilityLabel="Add to message">
-            <Icon name="plus" color="#000" />
-          </Button>
-          <Button accessibilityLabel="Microphone" onPress={() => void state.start()}>
-            <Text>Mic</Text>
-          </Button>
-        </If>
-      </View>
     </View>
   );
 });

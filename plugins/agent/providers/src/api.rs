@@ -67,25 +67,37 @@ pub fn strip_managed_request_headers(
 /// OpenCode Go rejects requests that do not carry a routing session.
 pub const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 
-/// Adds the stable session identity OpenCode Go needs for routing, without
-/// overriding a header the connection already configures.
-pub fn with_session_header(
+/// Adds the stable session identity OpenCode Go needs for routing to the
+/// prepared authentication, unless the connection already configures it. It is
+/// not a custom header: a primary Responses conversation rejects those.
+pub fn with_session_credentials(
     provider: &str,
+    kind: &maka_agent_ports::model::ProviderKind,
     session: &str,
-    mut headers: std::collections::BTreeMap<String, String>,
-) -> std::collections::BTreeMap<String, String> {
+    configured: &std::collections::BTreeMap<String, String>,
+    credentials: maka_agent_ports::model::Credentials,
+) -> maka_agent_ports::model::Credentials {
+    use maka_agent_ports::model::{Credentials, ProviderKind};
     let session = session.trim();
     if provider != "opencode-go"
         || session.is_empty()
         || session.chars().any(char::is_control)
-        || headers
+        || configured
             .keys()
             .any(|name| name.eq_ignore_ascii_case(OPENCODE_SESSION_HEADER))
     {
-        return headers;
+        return credentials;
     }
+    let mut headers = match credentials {
+        Credentials::RequestHeaders(headers) => headers,
+        Credentials::ApiKey(key) if key.is_empty() => Default::default(),
+        Credentials::ApiKey(key) if *kind == ProviderKind::Anthropic => {
+            [("x-api-key".into(), key)].into()
+        }
+        Credentials::ApiKey(key) => [("authorization".into(), format!("Bearer {key}"))].into(),
+    };
     headers.insert(OPENCODE_SESSION_HEADER.into(), session.into());
-    headers
+    Credentials::RequestHeaders(headers)
 }
 
 /// Catalog metadata and configured execution choices remain distinct: `info`
@@ -300,10 +312,15 @@ impl ApiProvider {
 
     fn model_metadata(&self, model: ModelInfo, overrides: Option<&ModelOverride>) -> ModelMetadata {
         let info = self.snapshot.resolve(self.id, model, overrides);
-        let thinking_levels = overrides
-            .and_then(|o| o.thinking_levels.clone())
-            .or_else(|| info.thinking_levels.clone())
-            .unwrap_or_default();
+        let reasoning_disabled = info.capabilities.and_then(|c| c.reasoning) == Some(false);
+        let thinking_levels = if reasoning_disabled {
+            Vec::new()
+        } else {
+            overrides
+                .and_then(|o| o.thinking_levels.clone())
+                .or_else(|| info.thinking_levels.clone())
+                .unwrap_or_default()
+        };
         let default_thinking_level = overrides.and_then(|o| o.default_thinking_level).or(info
             .default_thinking_level
             .filter(|level| thinking_levels.contains(level)));
@@ -404,6 +421,18 @@ impl ApiProvider {
             }
             _ => maka_agent_facts::configuration::MediaTransportCapabilities::default(),
         };
+        let ephemeral_effort = is_canonical_endpoint
+            && info.capabilities.and_then(|c| c.reasoning) != Some(false)
+            && matches!(
+                (self.id, &route.kind),
+                (
+                    "openai",
+                    maka_agent_ports::model::ProviderKind::OpenaiResponses
+                ) | (
+                    "anthropic",
+                    maka_agent_ports::model::ProviderKind::Anthropic
+                )
+            );
         if matches!(
             route.kind,
             maka_agent_ports::model::ProviderKind::OpenaiResponses
@@ -426,6 +455,7 @@ impl ApiProvider {
             main_output_limit: output,
             request_compression: configuration.request_compression,
             media_transport,
+            ephemeral_effort,
         };
         model.validate().map_err(|_| Error::InvalidPreparedModel)?;
         Ok(model)

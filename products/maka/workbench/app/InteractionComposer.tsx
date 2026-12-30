@@ -39,7 +39,7 @@ import {
 import { AgentLoader, createRiseMotion } from './Loading';
 import { tr } from './locale';
 import { cleanup, computed, effect, inputAction, platform, signal, Scroll, Text, View } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { ViewRef } from 'nsh';
 import { useHost } from './host';
 import { hasOpenModalSurface } from './ModalDialog';
@@ -87,6 +87,7 @@ import {
   parseQuickToolsBindingClientId,
   parseSettingsApprovalChanges,
 } from './settingsApprovalDiff';
+import { formatInputSourceLabel } from './inputSourcePreferences';
 import { getQuickToolsAgentBridge, subscribeQuickToolsAgentBridge } from './quickToolsSettingsBus';
 import {
   formSubmission,
@@ -315,6 +316,7 @@ export function InteractionComposer({
     return parseQuickToolsApprovalRows(current.method, {
       translate: (key, values) => tr(key as Parameters<typeof tr>[0], values),
       formatShortcut: (value) => keymap.label(value),
+      formatInputSource: (id) => formatInputSourceLabel(id),
       resolveCommandTitle: bridge ? (key) => bridge.resolveCommandTitle(key) : undefined,
     });
   });

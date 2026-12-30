@@ -49,6 +49,18 @@ pub fn read(
     read_connection(connection, queries, cancelled, stopping)
 }
 
+#[cfg(feature = "test-support")]
+pub fn execute_fixture(path: &Path, queries: &[Query]) -> Result<(), Error> {
+    let connection = Connection::open(path).map_err(failed)?;
+    for query in queries {
+        let parameters = query.parameters.iter().map(Parameter).collect::<Vec<_>>();
+        connection
+            .execute(&query.sql, rusqlite::params_from_iter(parameters.iter()))
+            .map_err(failed)?;
+    }
+    connection.close().map_err(|(_, error)| failed(error))
+}
+
 fn read_connection(
     mut connection: Connection,
     queries: Vec<Query>,

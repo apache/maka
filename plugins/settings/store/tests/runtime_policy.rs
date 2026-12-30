@@ -257,16 +257,19 @@ async fn automatic_memory_authority_orders_independent_connections_and_survives_
     let reader = ConfigurationStore::for_root(owner.clone()).await.unwrap();
     let writer = ConfigurationStore::for_root(owner.clone()).await.unwrap();
     let initial = reader.memory_authority().await.unwrap();
-    assert!(!initial.enabled);
+    assert!(initial.enabled);
+    let default_epoch = initial.epoch;
     drop(initial);
 
     let policy = |enabled, agent_read_enabled| MemoryPolicy {
         enabled,
         agent_read_enabled,
     };
+    // Persisting the default enabled state must not spuriously bump memory_epoch.
     writer.set_memory(0, policy(true, true)).await.unwrap();
     let initial = reader.memory_authority().await.unwrap();
     assert!(initial.enabled);
+    assert_eq!(initial.epoch, default_epoch);
     let initial_epoch = initial.epoch;
     let mut disable = Box::pin(writer.set_memory(1, policy(true, false)));
     assert!(
@@ -315,6 +318,7 @@ async fn decisions_policy_defaults_commits_and_migrates_legacy_documents() {
             recommend_tools: true,
             recommend_skills: true,
             computer_risk: false,
+            dynamic_effort: false,
         }
     );
 
@@ -322,6 +326,7 @@ async fn decisions_policy_defaults_commits_and_migrates_legacy_documents() {
         recommend_tools: false,
         recommend_skills: false,
         computer_risk: true,
+        dynamic_effort: true,
     };
     assert!(matches!(
         store.set_decisions(99, updated).await.unwrap(),
@@ -364,12 +369,40 @@ async fn decisions_policy_defaults_commits_and_migrates_legacy_documents() {
 
     let db = database(&owner);
     db.execute(
+        "UPDATE runtime_policy SET document = json_remove(document, '$.policy.decisions.dynamicEffort') WHERE singleton = 1",
+        [],
+    )
+    .unwrap();
+    db.execute("DELETE FROM _sqlx_migrations WHERE version = 19", [])
+        .unwrap();
+    drop(db);
+    let upgraded_effort = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    assert_eq!(
+        upgraded_effort
+            .runtime_policy()
+            .await
+            .unwrap()
+            .policy
+            .decisions,
+        DecisionPolicy {
+            computer_risk: false,
+            dynamic_effort: false,
+            ..updated
+        }
+    );
+    upgraded_effort.close().await.unwrap();
+
+    let db = database(&owner);
+    db.execute(
         "UPDATE runtime_policy SET document = json_remove(document, '$.policy.decisions') WHERE singleton = 1",
         [],
     )
     .unwrap();
-    db.execute("DELETE FROM _sqlx_migrations WHERE version IN (9, 15)", [])
-        .unwrap();
+    db.execute(
+        "DELETE FROM _sqlx_migrations WHERE version IN (9, 15, 19)",
+        [],
+    )
+    .unwrap();
     drop(db);
 
     let migrated = ConfigurationStore::for_root(owner).await.unwrap();
@@ -379,6 +412,7 @@ async fn decisions_policy_defaults_commits_and_migrates_legacy_documents() {
             recommend_tools: true,
             recommend_skills: true,
             computer_risk: false,
+            dynamic_effort: false,
         }
     );
 }
@@ -691,6 +725,160 @@ async fn storage_lifecycle_policy_defaults_commits_validates_and_omits_default_i
         .unwrap();
     let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert!(doc["policy"].get("storageLifecycle").is_none());
+}
+
+#[tokio::test]
+async fn baka_appearance_preserves_custom_images_across_reopen_and_rejects_partial_updates() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::{DynamicImage, Frame, ImageFormat, RgbaImage, codecs::gif::GifEncoder};
+    use serde_json::json;
+    use std::io::Cursor;
+
+    let temp = tempfile::tempdir().unwrap();
+    let owner = root(temp.path());
+    let store = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    let still = |format: ImageFormat, width| {
+        let mut bytes = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(width, 1)
+            .write_to(&mut bytes, format)
+            .unwrap();
+        format!(
+            "data:{};base64,{}",
+            format.to_mime_type(),
+            STANDARD.encode(bytes.into_inner())
+        )
+    };
+    let mut gif = Vec::new();
+    GifEncoder::new(&mut gif)
+        .encode_frames(
+            [0, 255].map(|r| Frame::new(RgbaImage::from_pixel(2, 2, image::Rgba([r, 0, 0, 255])))),
+        )
+        .unwrap();
+    let custom = json!({
+        "showCapsuleAvatar": false,
+        "avatar": {
+            "kind": "custom",
+            "defaultAsset": still(ImageFormat::Png, 1),
+            "workingAsset": format!("data:image/gif;base64,{}", STANDARD.encode(&gif)),
+            "waitingAsset": still(ImageFormat::Jpeg, 1),
+            "errorAsset": still(ImageFormat::WebP, 1)
+        }
+    });
+    let save = |value| store.set_baka_appearance(0, serde_json::from_value(value).unwrap());
+    let mut oversized = gif.clone();
+    oversized.resize(1024 * 1024 + 1, 0);
+    for invalid in [
+        "data:image/png;base64,iVBORw0KGgo=".to_owned(),
+        "data:image/png;base64,%%%".to_owned(),
+        still(ImageFormat::Png, 2049),
+        still(ImageFormat::Png, 1).replace("image/png", "image/jpeg"),
+        format!(
+            "data:image/gif;base64,{}",
+            STANDARD.encode(&gif[..gif.len() - 5])
+        ),
+        format!("data:image/gif;base64,{}", STANDARD.encode(oversized)),
+    ] {
+        let mut draft = custom.clone();
+        draft["avatar"]["errorAsset"] = invalid.into();
+        assert!(matches!(save(draft).await, Err(ConfigError::Invalid(_))));
+    }
+    assert_eq!(
+        save(custom.clone()).await.unwrap(),
+        RuntimePolicyMutationResult::Committed { revision: 1 }
+    );
+    assert_eq!(
+        store
+            .set_baka_appearance(0, BakaAppearance::default())
+            .await
+            .unwrap(),
+        RuntimePolicyMutationResult::RevisionConflict {
+            expected_revision: 0,
+            actual_revision: 1
+        }
+    );
+    store
+        .set_personalization(
+            1,
+            Personalization {
+                display_name: "Ada".into(),
+                avatar: Some(ProfileAvatar::Blue),
+            },
+        )
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    let reopened = ConfigurationStore::for_root(owner).await.unwrap();
+    let (snapshot, appearance) = reopened.assistant_preferences().await.unwrap();
+    assert_eq!(snapshot.revision, 2);
+    assert_eq!(snapshot.policy.personalization.display_name, "Ada");
+    assert_eq!(serde_json::to_value(appearance).unwrap(), custom);
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn baka_choice_auto_expire_policy_defaults_commits_and_omits_default_in_storage() {
+    use maka_agent_facts::configuration::policy::BakaChoiceAutoExpire;
+
+    let temp = tempfile::tempdir().unwrap();
+    let owner = root(temp.path());
+    let store = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+
+    let initial = store.runtime_policy().await.unwrap();
+    assert_eq!(
+        initial.policy.baka_choice_auto_expire,
+        BakaChoiceAutoExpire::Off
+    );
+
+    for (rev, value) in [
+        (0, BakaChoiceAutoExpire::After24h),
+        (1, BakaChoiceAutoExpire::After3d),
+        (2, BakaChoiceAutoExpire::After7d),
+    ] {
+        assert_eq!(
+            store.set_baka_choice_auto_expire(rev, value).await.unwrap(),
+            RuntimePolicyMutationResult::Committed { revision: rev + 1 }
+        );
+        assert_eq!(
+            store
+                .runtime_policy()
+                .await
+                .unwrap()
+                .policy
+                .baka_choice_auto_expire,
+            value
+        );
+    }
+    store.close().await.unwrap();
+
+    let reopened = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    assert_eq!(
+        reopened
+            .runtime_policy()
+            .await
+            .unwrap()
+            .policy
+            .baka_choice_auto_expire,
+        BakaChoiceAutoExpire::After7d
+    );
+    assert_eq!(
+        reopened
+            .set_baka_choice_auto_expire(3, BakaChoiceAutoExpire::Off)
+            .await
+            .unwrap(),
+        RuntimePolicyMutationResult::Committed { revision: 4 }
+    );
+    reopened.close().await.unwrap();
+
+    let db = database(&owner);
+    let raw: String = db
+        .query_row(
+            "SELECT document FROM runtime_policy WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(doc["policy"].get("bakaChoiceAutoExpire").is_none());
 }
 
 #[tokio::test]

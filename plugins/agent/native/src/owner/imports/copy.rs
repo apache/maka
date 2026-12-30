@@ -101,10 +101,20 @@ impl Owner {
                             session_id: selection.entry.session_id.clone(),
                             path: selection.entry.path.clone(),
                         };
+                        let adapter = super::adapter_name(&reader.source.location);
                         let transcript = reader
                             .adapter
                             .read_exact(reader, &selected, &mut capture)
-                            .await?;
+                            .await
+                            .map_err(|error| {
+                                Failure::from_source_error(
+                                    error,
+                                    selection.source.id,
+                                    adapter,
+                                    Some(&selection.entry.session_id),
+                                    Some(&selection.entry.path),
+                                )
+                            })?;
                         reader.validate(self).await?;
                         if preview::digest(&transcript.fingerprint)? != selection.digest
                             || self.import_sources().await?.revision != selection.source.revision
@@ -213,6 +223,7 @@ impl Owner {
         let configuration = StoredSessionConfiguration {
             incognito,
             parent_session_id: parent_session_id.clone(),
+            home_room: None,
             backend,
             applied_role: None,
             compaction_prompt: None,

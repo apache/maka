@@ -18,6 +18,7 @@
  */
 
 import { dictationPreferences } from './dictationPreferences';
+import { hasActiveHoldDictation } from './holdDictationCore';
 import { host } from 'maka/host';
 import { platform, signal, View, Text } from 'nsh';
 import { Icon } from './Icon';
@@ -35,14 +36,22 @@ import {
   fontSizes,
 } from './ui';
 import type { ComposerShelfStatus } from '../../../../packages/plugin-sdk/src/composer-view.js';
+import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import type { ComposerEditor } from './ComposerEditor';
 import { errorMessage } from './text';
 import { dictateIntoDraft, speechEndpoint } from './composerDictation';
+import {
+  createStreamingDictationTracker,
+  emptyLiveDictationPreview,
+  slicePreviewTailForViewport,
+  type LiveDictationPreview,
+} from './streamingDictationCore';
 
 type Attachment = {
   quickLauncher?: boolean;
   editor(): ComposerEditor | null;
   draft(): string;
+  quotes?(): readonly QuoteRef[];
   selection(): { start: number; end: number };
   active(): boolean;
   send(text: string, previous: string): void;
@@ -74,7 +83,14 @@ export function microphonePermissionKey() {
     : 'dictation.error.microphone_permission_denied';
 }
 
-function localizeDictationError(reason: unknown): unknown {
+export function hasActiveInlineDictation(): boolean {
+  for (const session of sessions.values()) {
+    if (session.listening()) return true;
+  }
+  return false;
+}
+
+export function localizeDictationError(reason: unknown): unknown {
   const raw = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : null;
   if (raw === 'dictation.error.microphone_permission_denied') return tr(microphonePermissionKey());
   if (raw && raw in NATIVE_DICTATION_ERROR_KEYS) {
@@ -83,8 +99,12 @@ function localizeDictationError(reason: unknown): unknown {
   return reason;
 }
 
-type Recording = Pick<ReturnType<typeof host.messageDictation>, 'level' | 'cancel' | 'finish'> & {
+export type Recording = Pick<
+  ReturnType<typeof host.messageDictation>,
+  'level' | 'cancel' | 'finish'
+> & {
   start(): Promise<boolean>;
+  nextEvent?: () => Promise<unknown | null>;
 };
 export function attachDictation(
   id: string,
@@ -95,6 +115,7 @@ export function attachDictation(
       start: async () =>
         native.start(await dictationPreferences.recordingConnection(), attachment.quickLauncher),
       level: () => native.level(),
+      nextEvent: () => native.nextEvent(),
       cancel: () => native.cancel(),
       finish: () => native.finish(),
     };
@@ -127,14 +148,20 @@ function controller(id: string, open: () => Recording) {
   let expected = '';
   let range = { start: 0, end: 0 };
   const pendingText = signal('');
+  const livePreview = signal<LiveDictationPreview>(emptyLiveDictationPreview());
+  const streamTracker = createStreamingDictationTracker();
+  let streamGeneration = 0;
   const stopTimer = () => {
     clearInterval(timer);
     timer = undefined;
   };
   const cancel = () => {
+    streamGeneration += 1;
     stopTimer();
     recorder?.cancel();
     recorder = null;
+    streamTracker.rollback();
+    livePreview.set(streamTracker.reset());
     pendingText.set('');
     error.set('');
     permission.set(null);
@@ -145,6 +172,10 @@ function controller(id: string, open: () => Recording) {
     phase,
     listening: () => phase() !== 'idle' && phase() !== 'retry',
     levels,
+    livePreview,
+    hasLivePreview: () =>
+      (phase() === 'recording' || phase() === 'paused' || phase() === 'upload') &&
+      livePreview().hasText,
     pendingText,
     seconds,
     error,
@@ -179,7 +210,12 @@ function controller(id: string, open: () => Recording) {
       }
     },
     startFromComposer() {
-      if (!view || (phase() !== 'idle' && phase() !== 'retry') || view.editor()?.composing())
+      if (
+        !view ||
+        (phase() !== 'idle' && phase() !== 'retry') ||
+        view.editor()?.composing() ||
+        hasActiveHoldDictation()
+      )
         return;
       if (phase() === 'retry') cancel();
       refreshPermission();
@@ -194,7 +230,12 @@ function controller(id: string, open: () => Recording) {
       if (!['upload', 'retry', 'insert'].includes(phase())) cancel();
     },
     async start() {
-      if (!view || (phase() !== 'idle' && phase() !== 'retry') || view.editor()?.composing())
+      if (
+        !view ||
+        (phase() !== 'idle' && phase() !== 'retry') ||
+        view.editor()?.composing() ||
+        hasActiveHoldDictation()
+      )
         return;
       if (phase() === 'retry') cancel();
       let native: Recording;
@@ -218,9 +259,30 @@ function controller(id: string, open: () => Recording) {
           return;
         }
         const began = Date.now();
+        const generation = ++streamGeneration;
+        livePreview.set(streamTracker.reset());
         seconds.set(0);
         levels.set(Array<number>(28).fill(0));
         phase.set('recording');
+        if (native.nextEvent) {
+          void (async () => {
+            while (recorder === native && streamGeneration === generation) {
+              let raw: unknown;
+              try {
+                raw = await native.nextEvent!();
+              } catch {
+                break;
+              }
+              if (recorder !== native || streamGeneration !== generation) break;
+              if (raw === null || raw === undefined) break;
+              const updated = streamTracker.applyRaw(raw);
+              if (updated) {
+                livePreview.set(updated);
+                if (updated.finalized || updated.cancelled) break;
+              }
+            }
+          })();
+        }
         const endpoint = view?.quickLauncher ? speechEndpoint(began) : null;
         let sampling = false;
         timer = setInterval(async () => {
@@ -275,6 +337,7 @@ function controller(id: string, open: () => Recording) {
       sendOnFinish = send;
       phase.set('upload');
       const original = view;
+      const quotes = original?.quotes?.();
       try {
         const text = await native.finish();
         if (recorder !== native) return;
@@ -297,7 +360,7 @@ function controller(id: string, open: () => Recording) {
           if (!result && original === view && original.active()) {
             const message = expected.slice(0, range.start) + text + expected.slice(range.end);
             cancel();
-            if (send) original.send(message, expected);
+            if (send && original.quotes?.() === quotes) original.send(message, expected);
             return;
           }
         }
@@ -358,6 +421,76 @@ export function dictationRetryStatus(
     },
     onDismiss: state.cancel,
   };
+}
+
+export function DictationLivePreview(props: {
+  state: Pick<ReturnType<typeof attachDictation>, 'phase' | 'livePreview'>;
+  compact?: boolean;
+}) {
+  const preview = () => props.state.livePreview();
+  const finalizing = () => props.state.phase() === 'upload';
+  const fontSize = props.compact ? fontSizes.small : fontSizes.secondary;
+  const maxLines = props.compact ? 2 : 3;
+  const horizontalPadding = 2;
+  const textWidth = signal(props.compact ? 440 : 540);
+  const visible = () =>
+    slicePreviewTailForViewport(preview().stableText, preview().unstableTail, {
+      widthPx: textWidth(),
+      fontSizePx: fontSize,
+      maxLines,
+    });
+  return (
+    <View
+      testID="dictation-live-preview"
+      accessibilityLabel={tr('Live transcript')}
+      onLayout={({ bounds }) => {
+        const available = bounds.size.width - horizontalPadding * 2 - (finalizing() ? 22 : 0);
+        if (available > 120) textWidth.set(available);
+      }}
+      style={{
+        flexDirection: 'row',
+        alignItems: 'flex-start',
+        gap: 8,
+        paddingHorizontal: horizontalPadding,
+        paddingVertical: props.compact ? 2 : 4,
+      }}
+    >
+      <If when={finalizing()}>
+        <View
+          style={{
+            width: 14,
+            height: 20,
+            alignItems: 'center',
+            justifyContent: 'center',
+            flexShrink: 0,
+          }}
+        >
+          <LoadingIndicator size={11} label={tr('Transcribing…')} />
+        </View>
+      </If>
+      <Text
+        testID="dictation-live-text"
+        style={{
+          flex: 1,
+          minWidth: 0,
+          fontSize,
+          lineHeight: props.compact ? 18 : 20,
+          color: C.text,
+        }}
+      >
+        <If when={visible().stableText.length > 0}>
+          <Text testID="dictation-preview-stable" style={{ color: C.text }}>
+            {visible().stableText}
+          </Text>
+        </If>
+        <If when={visible().unstableTail.length > 0}>
+          <Text testID="dictation-preview-unstable" style={{ color: C.muted }}>
+            {visible().unstableTail}
+          </Text>
+        </If>
+      </Text>
+    </View>
+  );
 }
 
 export function DictationBar(props: { state: ReturnType<typeof attachDictation> }) {

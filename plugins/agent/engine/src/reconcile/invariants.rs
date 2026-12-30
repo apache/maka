@@ -88,6 +88,7 @@ fn policy_view(tokens: Option<u64>) -> RunView {
             automatic_memory_epoch: None,
             memory_admission: Default::default(),
             memory_projection: None,
+            work_facts_delta: None,
             system_prompt: source.clone(),
             tool_selection: source.clone(),
             input: source.clone(),

@@ -132,6 +132,21 @@ static MIGRATIONS: &[Migration] = &[
         "explicit Host administrators",
         include_str!("../migrations/0018_host_admin.sql"),
     ),
+    Migration::sql(
+        19,
+        "dynamic effort",
+        include_str!("../migrations/0019_dynamic_effort.sql"),
+    ),
+    Migration::sql(
+        20,
+        "rename bot to baka",
+        include_str!("../migrations/0020_rename_bot_to_baka.sql"),
+    ),
+    Migration::sql(
+        21,
+        "Baka appearance",
+        include_str!("../migrations/0021_baka_appearance.sql"),
+    ),
 ];
 
 pub(crate) fn unsigned(value: i64) -> Result<u64> {
@@ -288,4 +303,73 @@ fn v16_model_shares_upgrade_with_identity_and_unique_keys_intact() {
         duplicate.sqlite_error_code(),
         Some(rusqlite::ErrorCode::ConstraintViolation)
     );
+}
+
+#[test]
+fn v20_rename_bot_to_baka_migrates_outbox_and_policy() {
+    let db = Connection::open_in_memory().unwrap();
+    migration::run(&db, &MIGRATIONS[..19]).unwrap();
+    db.execute_batch(
+        r#"INSERT INTO channel_accounts (
+            id, deployment, installation, provider_package, revision, generation,
+            channel_kind, enabled, config, deleted, status, updated_at
+         ) VALUES ('acc-1', 'dep-1', '["inst-1"]', 'pkg.tg', 1, 1, 'telegram', 1, '{}', 0, 'stopped', 1);
+         INSERT INTO channel_outbox (
+            account_id, generation, inbox_sequence, bot_session_id, bot_outbox_sequence,
+            chunk_index, conversation_id, sender_id, reply_target, text,
+            status, attempts, next_attempt_at, updated_at
+         ) VALUES
+            ('acc-1', 1, NULL, 'baka-s1', 7, 0, 'conv-1', 'user-1', '{}', 'hello', 'pending', 0, 0, 1),
+            ('acc-1', 1, NULL, 'interaction:req-9', 1, 0, 'conv-1', 'user-1', '{}', 'confirm?', 'pending', 0, 0, 2);
+         INSERT INTO runtime_policy (singleton, document, memory_epoch)
+         VALUES (1, '{"revision":3,"policy":{"botChoiceAutoExpire":"24h"}}', 0);"#,
+    )
+    .unwrap();
+
+    migration::run(&db, MIGRATIONS).unwrap();
+    // Re-running migration runner is idempotent.
+    migration::run(&db, MIGRATIONS).unwrap();
+
+    let rows: Vec<(Option<String>, i64)> = db
+        .prepare("SELECT baka_session_id, baka_outbox_sequence FROM channel_outbox ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (Some("baka-s1".to_owned()), 7),
+            (Some("interaction:req-9".to_owned()), 1),
+        ]
+    );
+
+    // Check constraints and unique index survived column rename.
+    let bad_row = db
+        .execute(
+            "INSERT INTO channel_outbox (
+                account_id, generation, inbox_sequence, baka_session_id, baka_outbox_sequence,
+                chunk_index, conversation_id, sender_id, reply_target, text,
+                status, attempts, next_attempt_at, updated_at
+             ) VALUES ('acc-1', 1, NULL, NULL, 1, 0, 'conv-1', 'user-1', '{}', 'bad', 'pending', 0, 0, 3)",
+            [],
+        )
+        .unwrap_err();
+    assert_eq!(
+        bad_row.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::ConstraintViolation)
+    );
+
+    let (baka_expire, old_expire): (Option<String>, Option<String>) = db
+        .query_row(
+            "SELECT json_extract(document, '$.policy.bakaChoiceAutoExpire'),
+                    json_extract(document, '$.policy.botChoiceAutoExpire')
+             FROM runtime_policy WHERE singleton = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(baka_expire.as_deref(), Some("24h"));
+    assert_eq!(old_expire, None);
 }

@@ -77,7 +77,9 @@ mod value;
 pub(crate) mod virtual_list;
 pub(crate) mod watch;
 
-pub(crate) use events::download_target;
+#[doc(hidden)]
+pub use events::scroll_landed;
+pub(crate) use events::{download_target, with_scroll_landed};
 
 /// Whether this build carries the text of declarations: the documentation
 /// and TypeScript of the specs, which only make `.nsh/types` (feature
@@ -107,24 +109,28 @@ pub use nsh_macros::{
     native_components, native_module,
 };
 
+pub(crate) use self::audio::audio_player_with;
 // The core's parts of `nsh_base`'s navigation and dialogs.
 #[doc(hidden)]
 pub use self::host::{modal, screen, stack};
 #[cfg(test)]
 pub(crate) use self::system::{listener_task, started_task};
 #[doc(hidden)]
-pub use self::tokens::resolve_color_vars;
+pub use self::tokens::{
+    MAX_EXPR_DEPTH, NumberKind, TokenNumber, find_var_open, parse_var_call, resolve_color_vars,
+    resolve_number_vars,
+};
 #[allow(deprecated)]
 pub(crate) use self::{
     ambient::act,
-    animated::LiveNode,
+    animated::{LiveNode, spring_carry},
     back::BackListener,
     builder::{ElKind, JsText, PlaceFn},
-    component::{AnyInstance, caught, panic_message},
+    component::{Above, AnyInstance, caught, panic_message},
     system::take_listens,
     task::{
         Action, AfterAnswer, AnswerSlot, AudioAction, ClipboardRead, Executor, FileAnswer,
-        MediaSessionRequest, NotificationAction,
+        MediaSessionRequest, NotificationRequest,
     },
 };
 pub use self::{

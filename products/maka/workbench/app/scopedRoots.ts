@@ -43,6 +43,17 @@ export type RootInfo = Omit<NativeRootInfo, 'kind' | 'state' | 'serverConnectFai
   wslDistro?: string | null;
 };
 
+export function runtimeAdmission(
+  root: Pick<RootInfo, 'rootId' | 'connected' | 'admission' | 'state'>,
+  requested: boolean,
+  previous: string | undefined,
+  ready: boolean,
+) {
+  if (!root.connected) return requested && root.state === 'reconnecting' ? previous : undefined;
+  const admission = root.admission ?? root.rootId;
+  return requested || (ready && previous === admission) ? admission : undefined;
+}
+
 export function creationTarget(roots: readonly RootInfo[], selectedRootId: string | undefined) {
   return selectedRootId === undefined
     ? roots.find(({ kind }) => kind === 'local')
@@ -66,6 +77,9 @@ export type CatalogSession = Pick<
       | 'appliedRole'
       | 'backend'
       | 'groupId'
+      | 'homeRoom'
+      | 'homeRoomTitle'
+      | 'homeRoomSessionId'
       | 'parentSessionId'
       | 'ancestorIds'
     >
@@ -84,7 +98,7 @@ export type CatalogSource = {
   after: string | null;
 };
 
-export const sessionKey = ({ rootId, sessionId }: ScopedSessionRef) =>
+export const sessionKey = ({ rootId, sessionId }: Pick<ScopedSessionRef, 'rootId' | 'sessionId'>) =>
   JSON.stringify([rootId, sessionId]);
 
 export const checkoutKey = (rootId: string, path: string) => JSON.stringify([rootId, path]);

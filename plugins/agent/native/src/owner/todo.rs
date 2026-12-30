@@ -74,6 +74,21 @@ impl Todo {
             .items
             .is_empty())
     }
+    pub(super) async fn items(
+        &self,
+        session: &str,
+    ) -> Result<Vec<(String, maka_assistant::todo::Status)>, String> {
+        Ok(self
+            .repository
+            .read(session)
+            .await
+            .map_err(|e| e.to_string())?
+            .document
+            .items
+            .into_iter()
+            .map(|item| (item.content, item.status))
+            .collect())
+    }
     pub fn tools(self: &Arc<Self>) -> Vec<ToolRegistration> {
         [
             ("todo_read", "Read this session's checklist. Completed means model-reported progress, not verified execution.", serde_json::to_value(schemars::schema_for!(Read)).expect("todo schema")),

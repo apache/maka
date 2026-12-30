@@ -29,6 +29,7 @@ pub mod network;
 pub mod preferences;
 mod service;
 mod setup;
+mod shell_candidates;
 pub mod storage;
 pub mod usage;
 mod usage_cache;
@@ -129,6 +130,9 @@ pub fn provide_with_resources(
                                 &configuration.locale,
                             ),
                             native_language,
+                            voice_assets: Arc::new(
+                                dictation::voice_assets_service::VoiceAssetsCoordinator::new(),
+                            ),
                         }))
                     }
                     .await;

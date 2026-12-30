@@ -104,6 +104,23 @@ export function hasChatSpace(layout: RoomLayout | null | undefined): boolean {
   return normalized.spaces.some((s) => s.package === CHAT_PACKAGE);
 }
 
+export type RoomMessageRevealAction = 'none' | 'open-drawer' | 'escape-to-chat';
+
+/**
+ * Determines how jumping to a room message should reveal the chat timeline
+ * when a plugin space is currently active in the foreground.
+ */
+export function planRoomMessageReveal(
+  layout: RoomLayout | null | undefined,
+  options: { pluginSpaceActive: boolean; chatDrawerOpen: boolean },
+): RoomMessageRevealAction {
+  if (!options.pluginSpaceActive) return 'none';
+  if (hasChatSpace(layout)) {
+    return options.chatDrawerOpen ? 'none' : 'open-drawer';
+  }
+  return 'escape-to-chat';
+}
+
 export function allocateSpaceInstanceId(
   existing: readonly RoomSpaceBinding[],
   baseId: string,

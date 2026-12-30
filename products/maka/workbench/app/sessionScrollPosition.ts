@@ -26,10 +26,9 @@ import {
 } from './sessionScrollPositionCore';
 
 export {
-  captureRoomReadingPosition,
-  computeRoomRestoreScrollY,
   isMissingHistoryAnchorError,
   isTransientHistoryReadError,
+  needsPrefixFillForRestore,
   resolveConversationRestoreTarget,
   type ConversationReadingMode,
   type ConversationReadingPosition,
@@ -41,6 +40,20 @@ const store = createSessionScrollPositionStore(platform.idiom === 'terminal' ? n
 
 export function whenSessionScrollIdle(): Promise<void> {
   return store.whenIdle();
+}
+
+export function isConversationReadingPositionKnown(sessionId: string): boolean {
+  return store.isKnown(sessionId);
+}
+
+export function isRoomReadingPositionKnown(sessionId: string): boolean {
+  return store.isKnown(sessionId);
+}
+
+export function peekConversationReadingPosition(
+  sessionId: string,
+): ConversationReadingPosition | null {
+  return store.peekConversation(sessionId);
 }
 
 export function peekRoomReadingPosition(sessionId: string): RoomReadingPosition | null {

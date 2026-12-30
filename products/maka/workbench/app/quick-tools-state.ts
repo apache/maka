@@ -355,3 +355,51 @@ export async function migrateLegacyDisabledPlugins(
   }
   throw new Error('Plugin configuration changed elsewhere.');
 }
+
+export function formatQuickToolSummary(options: {
+  readonly enabled: boolean;
+  readonly commandCount: number;
+  readonly shortcuts: readonly string[];
+  readonly aliases: readonly string[];
+  readonly commandsLabel: (count: number) => string;
+}): string | undefined {
+  if (!options.enabled) return undefined;
+  const shortcut = options.shortcuts.find((value) => value.trim().length > 0)?.trim();
+  if (shortcut) return shortcut;
+  const alias = options.aliases.find((value) => value.trim().length > 0)?.trim();
+  if (alias) return alias;
+  if (options.commandCount > 1) return options.commandsLabel(options.commandCount);
+  return undefined;
+}
+
+export interface SharedSwitchFootnote {
+  readonly key: string;
+  readonly names: readonly string[];
+}
+
+export function collectSharedSwitchFootnotes(
+  plugins: readonly {
+    readonly key: string;
+    readonly title: string;
+    readonly group?: { readonly id: string } | null;
+    readonly sharesSwitchWith: readonly string[];
+  }[],
+): readonly SharedSwitchFootnote[] {
+  const byGroup = new Map<string, { key: string; names: string[] }>();
+  for (const plugin of plugins) {
+    if (plugin.sharesSwitchWith.length === 0) continue;
+    const allNames = [plugin.title, ...plugin.sharesSwitchWith];
+    const groupKey =
+      plugin.group?.id ??
+      `members:${[...new Set(allNames)].sort((left, right) => left.localeCompare(right)).join('\0')}`;
+    let entry = byGroup.get(groupKey);
+    if (!entry) {
+      entry = { key: groupKey, names: [] };
+      byGroup.set(groupKey, entry);
+    }
+    for (const name of allNames) {
+      if (!entry.names.includes(name)) entry.names.push(name);
+    }
+  }
+  return [...byGroup.values()];
+}

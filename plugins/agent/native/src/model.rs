@@ -93,6 +93,10 @@ pub(crate) struct AcceptedModel {
     pub(crate) route: ExecutionRoute,
     model_override: Option<ModelOverride>,
     body_overlay: Option<Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ephemeral_effort: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    thinking_levels: Vec<ThinkingLevel>,
 }
 impl AcceptedModel {
     pub(crate) fn selection(&self) -> ModelSelection {
@@ -114,6 +118,10 @@ impl AcceptedModel {
 
     pub(crate) fn model_override_clone(&self) -> Option<ModelOverride> {
         self.model_override.clone()
+    }
+
+    pub(crate) fn declared_thinking_levels(&self) -> &[ThinkingLevel] {
+        &self.thinking_levels
     }
 
     pub(crate) fn same_execution_route(&self, current: &Self) -> bool {
@@ -155,7 +163,7 @@ impl AcceptedModel {
 
 // The fixture starts at provider observation, not recorded requests or Host authority.
 #[cfg(test)]
-pub(crate) type Observation = fn(&ModelBinding, &mut Model) -> ModelRequestContext;
+pub(crate) type Observation = fn(&ModelBinding, &mut Model) -> Option<ModelRequestContext>;
 
 #[derive(Clone)]
 pub(crate) struct Credentials {
@@ -186,6 +194,8 @@ pub(crate) struct PublicModelPreparation {
     pub options: Value,
     pub context: Option<ModelRequestContext>,
     pub main_output_limit: Option<u64>,
+    pub ephemeral_effort: bool,
+    pub thinking_levels: Vec<ThinkingLevel>,
 }
 
 pub(crate) struct Source {
@@ -287,6 +297,8 @@ impl Source {
                 },
                 model_override: prepared.model_override.clone(),
                 body_overlay: None,
+                ephemeral_effort: prepared.ephemeral_effort,
+                thinking_levels: prepared.thinking_levels.clone(),
             };
             let input_modalities = Some(prepared.input_modalities);
             return Ok(Self {
@@ -422,6 +434,8 @@ impl Source {
                     model_override: row.model_overrides.as_ref()
                         .and_then(|models| models.get(&model.info.id)).cloned(),
                     body_overlay: row.request_body_overlay.clone(),
+                    ephemeral_effort: model.ephemeral_effort,
+                    thinking_levels: model.thinking_levels.clone(),
                 },
                 definition: Some(definition),
                 remote: None,
@@ -612,10 +626,10 @@ impl Source {
             request_context.codex = Some(provenance);
         }
         #[cfg(test)]
-        if let Some(context) = observed_context {
+        if let Some(context) = observed_context.flatten() {
             request_context = context;
         }
-        let credentials = self
+        let mut credentials = self
             .definition
             .as_ref()
             .ok_or_else(unavailable)?
@@ -637,24 +651,26 @@ impl Source {
                     RunError::InvalidInput("agent_authentication_unavailable".into())
                 }
             })?;
-        let auth = match credentials {
-            maka_agent_ports::model::Credentials::ApiKey(key) => ProviderAuth::ApiKey(key),
-            maka_agent_ports::model::Credentials::RequestHeaders(headers) => {
-                ProviderAuth::RequestHeaders(headers)
-            }
-        };
         let mut request_headers = material.request_headers;
         if self.accepted.provider.package_id == maka_providers::api::ID {
             maka_providers::api::strip_managed_request_headers(
                 &self.accepted.provider.name,
                 &mut request_headers,
             );
-            request_headers = maka_providers::api::with_session_header(
+            credentials = maka_providers::api::with_session_credentials(
                 &self.accepted.provider.name,
+                &model.protocol,
                 &self.session,
-                request_headers,
+                &request_headers,
+                credentials,
             );
         }
+        let auth = match credentials {
+            maka_agent_ports::model::Credentials::ApiKey(key) => ProviderAuth::ApiKey(key),
+            maka_agent_ports::model::Credentials::RequestHeaders(headers) => {
+                ProviderAuth::RequestHeaders(headers)
+            }
+        };
         Ok(PreparedModel {
             provider_id: self.accepted.provider.name.clone(),
             provider: ProviderConfig {
@@ -868,6 +884,8 @@ impl Source {
             options: model.provider_options,
             context: Some(request_context),
             main_output_limit: model.main_output_limit,
+            ephemeral_effort: model.ephemeral_effort,
+            thinking_levels: model.thinking_levels,
         })
     }
 
@@ -1404,6 +1422,213 @@ mod tests {
                 assert_eq!(header(i, "authorization"), Some("Bearer sk-cc-test"));
                 assert_eq!(header(i, "x-custom-header"), Some("keep-me"));
             }
+
+            stop.cancel();
+            workers.close();
+            workers.wait().await;
+            server.shutdown().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn opencode_go_primary_responses_turn_carries_its_session() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let server = MockAiBuilder::new()
+                .handler_fn(|_, _| TurnPlan::text("ok"))
+                .start()
+                .await
+                .unwrap();
+            let base = server.base_url();
+
+            let dir = tempfile::tempdir().unwrap();
+            let root = Arc::new(
+                RootOwner::create(
+                    &dir.path().join("root"),
+                    &RootNamespaces {
+                        ownership: dir.path().join("ownership"),
+                        control: dir.path().join("control"),
+                    },
+                )
+                .unwrap(),
+            );
+            let config = Arc::new(ConfigurationStore::for_root(root).await.unwrap());
+            let provider = json!({
+                "packageId": maka_providers::api::ID,
+                "entryId": maka_providers::api::ID,
+                "scope": "profile",
+                "name": "opencode-go",
+            });
+            let CatalogMutationResult::Committed {
+                connection: Some(connection),
+                ..
+            } = config
+                .create_connection(
+                    serde_json::from_value(json!({
+                        "expectedCatalogRevision": 0,
+                        "connection": {
+                            "slug": "opencode-go",
+                            "name": "OpenCode Go",
+                            "provider": provider,
+                            "configuration": {"baseUrl": base},
+                            "enabled": true,
+                            "enabledModelIds": ["gpt-5.6-luna"],
+                            "modelOverrides": {
+                                "gpt-5.6-luna": {"contextWindow": 128000}
+                            }
+                        }
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("create connection")
+            };
+
+            let LoginPreparation::Ready(login) = config
+                .prepare_oauth_login(
+                    serde_json::from_value(json!({
+                        "expectedCredential": null,
+                        "attemptId": Uuid::new_v4(),
+                        "target": {
+                            "kind": "existing",
+                            "expected": {
+                                "connectionId": connection.connection_id,
+                                "revision": connection.revision,
+                                "provider": provider,
+                                "slug": "opencode-go",
+                                "configuration": {"baseUrl": base}
+                            },
+                            "configuration": {"baseUrl": base}
+                        },
+                        "authentication": {"method": "api-key", "input": {"apiKey": "sk-go-test"}}
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("prepare credential")
+            };
+            assert!(login.claim().await.unwrap());
+            assert!(matches!(
+                login
+                    .complete(
+                        Credential {
+                            secret: "sk-go-test".into(),
+                            refresh_at: None,
+                        },
+                        1,
+                    )
+                    .await
+                    .unwrap(),
+                LoginCompletion::Committed(_)
+            ));
+
+            let catalog = Arc::new(maka_providers::catalog::Catalog::new(
+                maka_providers::catalog::Snapshot::bundled().unwrap(),
+            ));
+            let executor = ModelExecutor::new(Duration::from_secs(10)).unwrap();
+            let workers = TaskTracker::new();
+            let stop = CancellationToken::new();
+            let credentials = Credentials {
+                executor: executor.clone(),
+                refresh: Arc::new(oauth::Authority::new(workers.clone(), stop.clone())),
+                inventory: Arc::new(codex_inventory::Authority::new(
+                    workers.clone(),
+                    stop.clone(),
+                )),
+                router: None,
+                observation: None,
+            };
+            let revision = SourceRevision {
+                package_id: maka_providers::api::ID.into(),
+                entry_id: maka_providers::api::ID.into(),
+                kind: SourceKind::ModelAdapter,
+                name: "opencode-go".into(),
+                activation: "1".into(),
+                revision: "1".into(),
+            };
+            let selection = ModelSelection {
+                host_root_id: None,
+                connection_id: connection.connection_id.clone(),
+                model_id: "gpt-5.6-luna".into(),
+                service_tier: None,
+            };
+
+            let send_turn = |session_id: String| {
+                let config = config.clone();
+                let catalog = catalog.clone();
+                let credentials = credentials.clone();
+                let selection = selection.clone();
+                let revision = revision.clone();
+                let executor = executor.clone();
+                async move {
+                    let source = Source::select(
+                        config,
+                        catalog,
+                        credentials,
+                        selection,
+                        None,
+                        session_id,
+                        revision,
+                    )
+                    .await
+                    .unwrap();
+                    let prepared = source.capture().await.unwrap();
+                    let request = ModelRequest {
+                        operation: maka_agent_facts::context::ModelOperation::Inference,
+                        language: maka_agent_facts::language::Language::EN,
+                        provider: prepared.provider,
+                        prompt: vec![maka_model::prompt::Message::user("hello")].into(),
+                        tools: vec![],
+                        tool_choice: Default::default(),
+                        provider_options: prepared.options,
+                        max_output_tokens: Some(32),
+                    };
+                    assert!(request.provider.headers.is_empty());
+                    let mut stream = executor
+                        .stream_in_conversation(
+                            request,
+                            CancellationToken::new(),
+                            Some(maka_model::Conversation::default()),
+                        )
+                        .await
+                        .unwrap();
+                    while let Some(event) = stream.next().await {
+                        event.unwrap();
+                    }
+                    stream.cancel_and_wait().await.unwrap();
+                }
+            };
+
+            send_turn("session-a".into()).await;
+            send_turn("session-b".into()).await;
+
+            let sessions = server
+                .recorded_requests()
+                .iter()
+                .map(|request| {
+                    let header = |name: &str| {
+                        request
+                            .headers
+                            .iter()
+                            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                            .map(|(_, value)| value.clone())
+                    };
+                    assert_eq!(
+                        header("authorization").as_deref(),
+                        Some("Bearer sk-go-test")
+                    );
+                    header("x-opencode-session")
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                sessions,
+                [Some("session-a".into()), Some("session-b".into())]
+            );
 
             stop.cancel();
             workers.close();

@@ -6,13 +6,14 @@ import { DataTable } from "nsh/base";
 
 const first = { name: "Apple", price: 1 };
 const second = { name: "Pear", price: 2 };
-const rows = signal([first, second]);
+const rows = signal<(typeof first | [string, number])[]>([first, second]);
 
 mount(() => <Window id="main">{() => (
   <View style={{ flex: 1 }}>
     <View onPress={() => rows.set([first, { ...second, price: 3 }])}><Text>Reprice</Text></View>
     <View onPress={() => rows.set([rows()[1], rows()[0]])}><Text>Swap</Text></View>
     <View onPress={() => rows.set([["Fig", 7]])}><Text>Arrays</Text></View>
+    <View onPress={() => rows.set([...rows(), first])}><Text>Append</Text></View>
     <DataTable
       columns={[{ key: "name", title: "Name", width: 100 }, { key: "price", title: "Price", width: 80 }]}
       data={rows()}

@@ -115,7 +115,7 @@ screenshot looks right.
 | `ui` component | Wraps | Not |
 |---|---|---|
 | `Button`, `IconButton` | `Button` | a pressable `View` with a `Text` |
-| `Select` | `Select` (popup as wide as the trigger on desktop, sheet on phones) | a `Popover` with a list, a `Menu` of values |
+| `Select` | `Select` (popup at least as wide as the trigger and expanding to fit items on desktop, sheet on phones) | a `Popover` with a list, a `Menu` of values |
 | `Combobox` | `Combobox` | an `Input` plus a hand-placed list |
 | `Menu`, context menus | `Menu` with `Submenu` for nested items | rows that expand nested items in place, `MenuButton` as an anchored drop-down |
 | `Tabs`, segmented control | `Tabs` / `Tab`, `ToggleGroup` | a row of pressables with a selected flag |
@@ -134,8 +134,8 @@ as icons in GUI targets: they change with the font, misalign with the text basel
 TUI targets, which draw cells, are the exception.
 
 **Common mistakes** (each seen in generated apps):
-- A select built from `Popover`, whose list is narrower or wider than the field. Wrap `Select`; its popup already
-  matches the trigger width.
+- A select built from `Popover`, whose list is narrower than the field or overflows the screen. Wrap `Select`; its popup
+  is already at least as wide as the trigger and expands cleanly to fit its items.
 - A `▾` character as the drop-down indicator. Use the `ui` `Icon` chevron in the trigger.
 - A text (I-beam) cursor over a button, tab or menu item, usually from a selectable region or `cursor` set around it.
   Leave `cursor` unset on controls; keep text selection off containers of controls.
@@ -1328,8 +1328,9 @@ view()
   capped at the first 10–12 rows so a long list never waits. A recycled cell, a re-render or a data tick plays
   nothing; rows scrolled into view later come in on their own, quickly.
 - **Loading gives way, it does not pop.** A skeleton pulses slowly and fades out while the content fades in over it.
-- **Navigation follows history**: going back animates back, going forward animates forward; switching between sibling
-  sections cross-fades rather than sliding.
+- **Navigation follows history**: on mobile, going back animates back and going forward animates forward. On desktop a
+  page changes at once (`NavPage`'s default there): a whole page crossing a large window is heavy. Switching between
+  sibling sections cross-fades or changes at once; it never slides.
 - **Layout changes glide only when they are the user's doing** (a sidebar collapsing, an item added or removed, a
   breakpoint): call `LayoutAnimation` before that update, not on every resize.
 
@@ -1575,7 +1576,8 @@ apply to visible UI copy.
 
 Copy must survive expansion, CJK typography, right-to-left scripts, and different shortcut notation. Do not size a
 control from one English label. Keep text out of raster assets, avoid concatenating translated fragments, and let
-labels wrap or truncate only where the product defines a recovery path such as a tooltip.
+labels wrap or truncate only where the product defines a recovery path. With a pointer, a truncated `Text` shows its
+full text by itself; on phones, give the full text a place of its own.
 
 Respect platform differences that carry meaning: Command versus Control, native window decorations, system
 appearance, scrollbar behavior, menus, notification capabilities, and on phones the system header, back gesture, and
@@ -1964,7 +1966,7 @@ report each group as passed or as what was fixed. A group not checked is not pas
 - [ ] Every new look or behavior a feature needed was added to `ui` as a variant, size or component.
 - [ ] Every `ui` control wraps its `nsh/base` counterpart ("Build each `ui` control on its `nsh/base` counterpart");
   none is rebuilt from a view and a pressable.
-- [ ] Select and combobox popups are as wide as their trigger on desktop and web.
+- [ ] Select and combobox popups are at least as wide as their trigger on desktop and web, expanding to fit their items.
 - [ ] Every icon comes from the `ui` `Icon` component; no text characters or emoji used as icons in GUI targets.
 - [ ] Buttons, tabs, menu items and rows show the default cursor, never the text cursor.
 

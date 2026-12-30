@@ -20,7 +20,7 @@
 # Native Shell (NSH)
 
 This directory contains NSH from [`longbridge/nsh`](https://github.com/longbridge/nsh),
-synchronized through revision `f8a22fdf3201f2e95e7190604a991b509adf8dcb` (0.10.0).
+synchronized through revision `5adbb9e2c128fef505f2336b07817e14321c70b3` (0.11.0 + 179 commits).
 The original import came from `M4n5ter/nsh`, branch
 `tui/terminal-backend`, at `de176695240d550f2b303643b8019146c7989e7f`.
 
@@ -37,10 +37,19 @@ the KaTeX fonts into `OUT_DIR/katex.pack.zst` at build time from the external
 Original licenses, source, resources, tests and independent workspaces retain
 their attribution.
 
-Earlier backports (`#6306`, `#6358`, `#6812`) and the 31 upstreamed patches
-(`#6875`, `#6877`–`#6895`, `#6897`–`#6902`, `#6904`–`#6908`) are now part
-of the synced upstream baseline `f8a22fdf3`. Other modules remain at their
-individual recorded revisions.
+Earlier backports (`#6306`, `#6358`, `#6812`), the 31 earlier upstreamed
+patches (`#6875`, `#6877`–`#6895`, `#6897`–`#6902`, `#6904`–`#6908`), fixes
+superseded by upstream 0.11.0 (inline Markdown image clamping `#7214`,
+multi-digit ordered list indent `#7260`, cross-platform `blob:`/`data:` video
+playback `#7801`, iOS navigation `TopChange`, Windows WebView2 `plan_place`
+and AltGr dead-key `Translation`), and the 24 newly upstreamed patches
+(`#7924`–`#7928`, `#7932`–`#7936`, `#7939`, `#7941`–`#7950`, `#8054`, `#8055`,
+`#8060`) are now part of the synced upstream baseline `5adbb9e2c`. `quickjs-jit` and `quickjs-jit-stdlib`
+align with upstream `=0.15.3`. Android local command opcodes sit at `77`–`79`
+after upstream `73`–`76`, and `EventKind` aligns upstream `TextInput = 111`
+ahead of local `Binary = 112`, `PointerLockChange = 113`, and
+`PointerDelta = 114`. Other modules remain at their individual recorded
+revisions.
 
 ## Upstream integration
 
@@ -116,7 +125,7 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   active keymap resolves both menu items and dispatch against editor focus.
   Programmatic Input selection leaves marked text and its caret alone, just
   like insertion. Multiline replacements use UIKit’s own undo manager.
-- **iOS accessibility:** Input labels and identifiers belong to the UIKit editor, not its decoration container, and survive an editor swap. A Sheet grabber can style its visible decoration independently of its touch and accessibility frame.
+- **iOS accessibility:** The optional `ios.largeContentSymbol` enables UIKit’s Large Content Viewer with an SF Symbol and the current accessibility label. Input labels and identifiers belong to the UIKit editor, not its decoration container, and survive an editor swap. A Sheet grabber can style its visible decoration independently of its touch and accessibility frame.
 
 - **Picker uploads:** `JsHost::blob_bytes` shares bytes from a live object URL
   in the calling VM without deriving an image cache key on the VM thread.
@@ -147,8 +156,23 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   its throttle interval. Other views keep their normal coalescing.
 - **Source-aware reading:** TextView preserves canonical source identity,
   byte offsets and reading anchors through Markdown rendering and repair.
+  With `sourceId`, new Markdown sources up to 8 KiB without parser plugins
+  share a synchronous parsing budget of 3 ms per 16 ms on the engine thread.
+  Background parsing keeps the previous display for appends and starts new
+  sources with empty provisional rows. Only a failure of the current request
+  displays literal text.
+  Passage marks highlight continuously across `Inline::Link` (suppressing
+  the outer link underline and leaving link press intact, without reporting
+  link-only matches as prose hits) and mark `Inline::Code` pills atomically.
   `TextView.headingOffset` reports the laid-out top of a heading by block
   index without switching the document to a virtual list.
+  `TextView.virtualized` allows opting out of parent-viewport list
+  virtualization while keeping `sourceId` text anchors, `contentStyle` spacing
+  and padding, and non-circular flex layout for block images inside
+  shrink-to-fit containers (desktop and terminal); `Core::check_attachments`
+  clears cached `attachment_width` when an attachment's layout dirties so
+  asynchronously sized images inside shrink-to-fit text blocks expand to their
+  loaded width before re-clamping.
   Custom Markdown image renderers expose their own accessible
   controls instead of a labelled wrapper that hides them from screen readers.
   List `viewabilityConfig.viewportInset` excludes floating chrome from the
@@ -303,6 +327,15 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   allow selecting per-surface native registries so guest surfaces never
   inherit host-private modules, and `nsh-platform-web` / `nsh-platform-android`
   keep event and JNI batch encodings aligned.
+- **Windows DirectWrite text contrast:** `nsh-platform-windows` keeps Windows'
+  native `1.8` gamma and `0.5` enhanced-contrast floors and aligns grayscale
+  enhanced contrast with ClearType contrast so dark-on-light CJK strokes are
+  not over-bolded while still honoring higher ClearType Tuner values.
+- **Markdown heading-after-rule part:** `nsh-base`'s `TextView` exposes
+  `Part::HeadingAfterRule` (`headingAfterRule` in generated UI declarations)
+  when a heading immediately follows a horizontal rule (`Before::Rule`),
+  letting chat Markdown stylesheets tighten the rule-to-heading gap without
+  changing ordinary heading spacing.
 
 ## Maintenance and verification
 

@@ -21,13 +21,25 @@
 // first one that differs, and made anew.
 import { adoptContextDefault } from "./reactive.js";
 
-export function createHot(reactive, report) {
+// `core.takeHotUpdates()` and `core.hotUpdate()` tell the core that the app
+// takes updates and that one runs: the input being typed in keeps the focus
+// (nsh-core `core/hot_focus.rs`).
+export function createHot(reactive, report, core) {
   // Module id -> factory(module, exports, require).
   const factories = new Map();
   // Modules that never run again (rolldown's runtime).
   const fixed = new Set();
-  // Module id -> { exports, components, accepts }; `exports` is the first
-  // exports object, which importers keep and later runs forward to theirs.
+  // Module id -> the modules it imports, for a module that awaits (itself or
+  // through them): evaluated and waited for, in order, before it runs.
+  const waits = new Map();
+  // Module id -> the import it is evaluating or waiting for now, while a
+  // module that awaits goes through its `waits` (`after`): following these
+  // from an import back to the module asking means a cycle.
+  const evaluating = new Map();
+  // Module id -> { exports, components, accepts, ready }; `exports` is the
+  // first exports object, which importers keep and later runs forward to
+  // theirs; `ready` is its last run (a promise), when that went on
+  // asynchronously.
   const modules = new Map();
   // Module id -> the ids of the modules that required it.
   const importers = new Map();
@@ -45,7 +57,11 @@ export function createHot(reactive, report) {
   const renders = new Map();
   // Module id -> the renders of its previous run, while it runs again.
   const pending = new Map();
-  let natives = {}, entry = null, current = null;
+  let natives = {}, entry = null;
+  // The run going on now, { id, previous, ended }, inside `previous`. One
+  // that awaits may end after a later one began: `current` goes back to the
+  // last that has not ended.
+  let current = null;
   // Running an update: components whose code did not change still render
   // again (their module ran because a dependency changed).
   let forced = false;
@@ -94,7 +110,7 @@ export function createHot(reactive, report) {
     const known = modules.get(id);
     if (known) return known.exports;
     const exports = {};
-    modules.set(id, { exports, components: 0, accepts: false });
+    modules.set(id, { exports, components: 0, accepts: false, ready: null });
     run(id);
     return exports;
   };
@@ -119,8 +135,60 @@ export function createHot(reactive, report) {
     return Object.keys(exports).every(key => proxies.has(exports[key]));
   };
 
-  // Runs module `id` (again).
+  // Runs module `id` (again): a promise when it goes on asynchronously (it
+  // awaits, itself or through what it imports), otherwise null.
   const run = id => {
+    const running = waits.has(id) ? after(id, waits.get(id), 0) : evaluate(id);
+    // Its failure reaches whoever waits for it.
+    running?.catch(() => {});
+    const module = modules.get(id);
+    if (module) module.ready = running;
+    return running;
+  };
+
+  // Evaluates `list[from..]` in order, waiting for each one that goes on
+  // asynchronously, then evaluates `id`: a promise of all that.
+  //
+  // An import still evaluating its own imports on the way to `id` (an import
+  // cycle) counts as evaluated, as in an ES module graph: waiting for it
+  // would wait for `id` itself, and neither would ever run.
+  const after = (id, list, from) => {
+    for (let at = from; at < list.length; at++) {
+      const dep = list[at];
+      // Set before the import loads: an import of `id` it reaches while it
+      // loads, synchronously, finds the cycle too.
+      evaluating.set(id, dep);
+      try { load(dep); } catch (error) { evaluating.delete(id); throw error; }
+      if (inCycle(dep, id)) continue;
+      const running = modules.get(dep)?.ready;
+      // An import that fails ends `id`'s run: it waits for nothing more, and
+      // its failure goes on to whoever waits for it.
+      if (running) return running.then(
+        () => after(id, list, at + 1),
+        error => { evaluating.delete(id); throw error; },
+      );
+    }
+    evaluating.delete(id);
+    return evaluate(id) ?? Promise.resolve();
+  };
+
+  // Whether import `dep` is evaluating, through what it is evaluating in
+  // turn, on the way to module `id`: they are in an import cycle.
+  const inCycle = (dep, id) => {
+    let at = dep;
+    // Each module waits for one import at a time: the chain ends, or it
+    // comes back to `id`, within as many steps as there are modules.
+    for (let steps = 0; steps <= evaluating.size; steps++) {
+      if (!evaluating.has(at)) return false;
+      at = evaluating.get(at);
+      if (at === id) return true;
+    }
+    return false;
+  };
+
+  // Runs module `id`'s factory: a promise when the factory is async,
+  // otherwise null.
+  const evaluate = id => {
     const factory = factories.get(id), module = modules.get(id);
     if (!factory || !module) throw new TypeError(`nsh hot: no module ${id}`);
     module.components = 0;
@@ -135,23 +203,33 @@ export function createHot(reactive, report) {
     }
     const exports = fixed.has(id) ? module.exports : {};
     const record = { exports };
-    const previous = current;
-    current = id;
-    let failure = null;
+    const frame = current = { id, previous: current, ended: false };
+    // Ends the run (`ok` when the factory did not throw).
+    const finish = ok => {
+      frame.ended = true;
+      while (current?.ended) current = current.previous;
+      // What this run did not mount again.
+      const left = pending.get(id) ?? [];
+      pending.delete(id);
+      undoRenders(left);
+      if (!ok) return;
+      if (record.exports !== module.exports) forward(module.exports, record.exports);
+      module.accepts = accepts(module, module.exports);
+    };
+    let running;
     try {
-      factory(record, exports, spec => require(id, spec));
+      running = factory(record, exports, spec => require(id, spec));
     } catch (error) {
-      failure = { error };
-    } finally {
-      current = previous;
+      finish(false);
+      throw error;
     }
-    // What this run did not mount again.
-    const left = pending.get(id) ?? [];
-    pending.delete(id);
-    undoRenders(left);
-    if (failure) throw failure.error;
-    if (record.exports !== module.exports) forward(module.exports, record.exports);
-    module.accepts = accepts(module, module.exports);
+    // An async factory stays the module running until it ran.
+    if (running instanceof Promise) return running.then(
+      () => finish(true),
+      error => { finish(false); throw error; },
+    );
+    finish(true);
+    return null;
   };
 
   // The modules to run again for `changed`, dependencies before their
@@ -180,6 +258,32 @@ export function createHot(reactive, report) {
     return order;
   };
 
+  // Runs `order[from..]` (an update's modules) in order, then renders the
+  // stale components again; a promise when one of them goes on
+  // asynchronously (the rest run once it ran), otherwise null.
+  const rerun = (order, from, defined) => {
+    for (let at = from; at < order.length; at++) {
+      forced = !defined.has(order[at]);
+      let running;
+      try { running = run(order[at]); } catch (error) { finishUpdate(); throw error; }
+      if (running) return running.then(
+        () => rerun(order, at + 1, defined),
+        error => { finishUpdate(); throw error; },
+      );
+    }
+    const versions = finishUpdate();
+    reactive.batch(() => { for (const version of versions) version.update(n => n + 1); });
+    return null;
+  };
+
+  // Ends an update's runs: the versions of the components to render again.
+  const finishUpdate = () => {
+    forced = false;
+    const versions = stale.map(key => components.get(key)?.version).filter(Boolean);
+    stale = [];
+    return versions;
+  };
+
   // A proxy's render: a memo of the component's implementation now, run
   // again when its version changes.
   const render = (key, version, props) => reactive.computed(() => {
@@ -197,19 +301,24 @@ export function createHot(reactive, report) {
   });
 
   const hot = {
-    // `define(id, factory, fixed)`: registers a module factory; fixed
-    // modules never run again.
-    define(id, factory, isFixed) {
+    // `define(id, factory, fixed, waits)`: registers a module factory; fixed
+    // modules never run again; `waits` (for a module that awaits) lists the
+    // modules to evaluate and wait for before it runs.
+    define(id, factory, isFixed, waitsFor) {
       id = String(id);
       factories.set(id, factory);
+      if (waitsFor) waits.set(id, waitsFor);
       if (isFixed) fixed.add(id);
     },
     // `start(entry, natives)`: runs the entry; `natives` maps the native
-    // modules' specifiers to their namespaces.
+    // modules' specifiers to their namespaces. An entry that awaits returns
+    // its run (a promise).
     start(id, namespaces) {
       entry = String(id);
       natives = namespaces ?? {};
+      core?.takeHotUpdates();
       load(entry);
+      return modules.get(entry).ready ?? undefined;
     },
     // `update(defs)`: replaces the factories of `defs` (id -> factory) and
     // runs the modules affected; false when the update cannot be applied
@@ -227,16 +336,10 @@ export function createHot(reactive, report) {
       // Applied from here on: a module that throws is reported, and the
       // next update can fix it.
       applied = true;
-      let failure = null;
-      for (const id of order) {
-        forced = !defined.has(id);
-        try { run(id); } catch (error) { failure = { error }; break; }
-      }
-      forced = false;
-      const versions = stale.map(key => components.get(key)?.version).filter(Boolean);
-      stale = [];
-      if (failure) throw failure.error;
-      reactive.batch(() => { for (const version of versions) version.update(n => n + 1); });
+      core?.hotUpdate();
+      // A module that awaits runs the rest later: what fails then is
+      // reported.
+      rerun(order, 0, defined)?.catch(report);
       return true;
     },
     // `component(module, name, fn, signature)`: the stable proxy of a
@@ -244,7 +347,7 @@ export function createHot(reactive, report) {
     component(module, name, fn, sig) {
       const key = keyOf(module, name);
       sig = String(sig);
-      const owner = current && modules.get(current);
+      const owner = current && modules.get(current.id);
       if (owner) owner.components++;
       const existing = components.get(key);
       if (existing) {
@@ -301,8 +404,8 @@ export function createHot(reactive, report) {
     // now runs again (unless that run mounts `app` again: `reuse`).
     rendered(app, dispose) {
       if (current === null) return;
-      let list = renders.get(current);
-      if (!list) renders.set(current, list = []);
+      let list = renders.get(current.id);
+      if (!list) renders.set(current.id, list = []);
       list.push({ app, dispose });
     },
     // `mount(app, props)` while a module runs again: when its previous
@@ -311,13 +414,13 @@ export function createHot(reactive, report) {
     // remaining renders are undone, so this one mounts after what stays.
     reuse(app, props) {
       if (current === null) return null;
-      const list = pending.get(current);
+      const list = pending.get(current.id);
       if (!list) return null;
       const hasProps = props !== null && (typeof props === "object" || typeof props === "function");
       if (!hasProps && list.length && list[0].app === app) {
         const render = list.shift();
-        let done = renders.get(current);
-        if (!done) renders.set(current, done = []);
+        let done = renders.get(current.id);
+        if (!done) renders.set(current.id, done = []);
         done.push(render);
         return render.dispose;
       }
@@ -329,8 +432,8 @@ export function createHot(reactive, report) {
     // False outside a development bundle's module.
     undoOnRerun(f) {
       if (current === null) return false;
-      let list = undo.get(current);
-      if (!list) undo.set(current, list = []);
+      let list = undo.get(current.id);
+      if (!list) undo.set(current.id, list = []);
       list.push(f);
       return true;
     },

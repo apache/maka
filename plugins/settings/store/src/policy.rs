@@ -17,6 +17,8 @@
  * under the License.
  */
 
+mod baka_appearance;
+
 use crate::{ConfigError, ConfigurationStore, Result, TransactionMode};
 use maka_agent_facts::configuration::policy::ChatDefaults;
 use maka_agent_facts::configuration::policy::EnabledPolicy;
@@ -71,7 +73,7 @@ impl ConfigurationStore {
                         memory_epoch FROM runtime_policy WHERE singleton=1"
             )?
                 .query_row([], |row| Ok((row.get(0)?,row.get(1)?))).optional()?
-                .unwrap_or((false, 0));
+                .unwrap_or((true, 0));
             Ok((enabled, crate::database::unsigned(epoch)?))
         }).await
     }
@@ -329,6 +331,29 @@ impl ConfigurationStore {
             .await
     }
 
+    pub async fn set_baka_choice_auto_expire(
+        &self,
+        expected_revision: u64,
+        value: maka_agent_facts::configuration::policy::BakaChoiceAutoExpire,
+    ) -> Result<RuntimePolicyMutationResult> {
+        let input =
+            maka_agent_facts::configuration::policy::normalize_mutation(serde_json::json!({
+                "expectedRevision": expected_revision,
+                "operation": { "kind": "set_baka_choice_auto_expire", "value": value }
+            }))
+            .map_err(ConfigError::Invalid)?;
+        let maka_agent_facts::configuration::policy::RuntimePolicyMutation::SetBakaChoiceAutoExpire {
+            value,
+        } = input.operation
+        else {
+            unreachable!("normalized set_baka_choice_auto_expire operation")
+        };
+        self.update_policy(expected_revision, move |policy| {
+            policy.baka_choice_auto_expire = value
+        })
+        .await
+    }
+
     /// Reads the dictation policy, connection catalog, and provider credential
     /// presence atomically in a single deferred SQLite transaction.
     pub async fn dictation_catalog_snapshot(&self) -> Result<DictationCatalogSnapshot> {
@@ -370,10 +395,16 @@ impl ConfigurationStore {
         expected_revision: u64,
         change: impl FnOnce(&mut RuntimePolicy) + Send + 'static,
     ) -> Result<RuntimePolicyMutationResult> {
+        self.commit_policy(move |connection| update(connection, expected_revision, change))
+            .await
+    }
+
+    async fn commit_policy(
+        &self,
+        operation: impl FnOnce(&Connection) -> Result<RuntimePolicyMutationResult> + Send + 'static,
+    ) -> Result<RuntimePolicyMutationResult> {
         let result = self
-            .transaction(TransactionMode::Immediate, move |connection| {
-                update(connection, expected_revision, change)
-            })
+            .transaction(TransactionMode::Immediate, operation)
             .await?;
         if let RuntimePolicyMutationResult::Committed { revision } = result {
             self.notify_runtime_policy_revision(revision);
@@ -426,7 +457,7 @@ pub(crate) fn write(connection: &Connection, snapshot: &RuntimePolicySnapshot) -
            WHEN ((runtime_policy.document->>'$.policy.memory.enabled') AND (runtime_policy.document->>'$.policy.memory.agentReadEnabled'))
              <> ((excluded.document->>'$.policy.memory.enabled') AND (excluded.document->>'$.policy.memory.agentReadEnabled'))
            THEN ?3 ELSE runtime_policy.memory_epoch END",
-        rusqlite::params![document, if snapshot.policy.memory.enabled && snapshot.policy.memory.agent_read_enabled { revision } else { 0 }, revision],
+        rusqlite::params![document, if snapshot.policy.memory.enabled && snapshot.policy.memory.agent_read_enabled { 0 } else { revision }, revision],
     )?;
     Ok(())
 }

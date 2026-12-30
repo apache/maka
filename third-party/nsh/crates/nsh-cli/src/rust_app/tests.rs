@@ -78,8 +78,29 @@ fn only_a_new_workspace_starts_from_the_app_lock() {
     let entry = app.join("App.tsx");
     fs::create_dir_all(&app).unwrap();
     fs::write(&entry, "").unwrap();
-    fs::write(app.join("nsh.json"), r#"{"rust":["../a","../b"]}"#).unwrap();
-    write_crate(&dir.join("a"), "a", "", "");
+    // The nshm taken by path has a lock of its own, which is not used while
+    // `"rust"` lists crates, even when those have none to share.
+    fs::write(
+        app.join("nsh.json"),
+        r#"{"rust":["../a","../b"],"dependencies":{"probe-native":{"path":"ext/probe-native"}}}"#,
+    )
+    .unwrap();
+    let nshm = app.join("ext/probe-native");
+    write_nshm(&nshm, "probe-native");
+    fs::write(nshm.join("Cargo.lock"), "version = 4\n").unwrap();
+    // From a checkout: with nsh from crates.io, making the workspace resolves
+    // its lock there ([`crate::nsh_lock::share_release`]).
+    write_crate(&dir.join("nsh/crates/nsh-core"), "nsh-core", "", "");
+    fs::write(
+        dir.join("nsh/Cargo.toml"),
+        format!(
+            "[workspace]\nmembers = [\"crates/nsh-core\"]\n\n[workspace.package]\nversion = \"{}\"\n",
+            super::VERSION
+        ),
+    )
+    .unwrap();
+    let nsh = "nsh-core = { path = \"../nsh/crates/nsh-core\" }\n";
+    write_crate(&dir.join("a"), "a", "", nsh);
     write_crate(&dir.join("b"), "b", "", "");
     let generate = || {
         super::of(&entry, false, None)
@@ -95,7 +116,7 @@ fn only_a_new_workspace_starts_from_the_app_lock() {
     assert!(!generate().exists());
     fs::write(
         dir.join("Cargo.toml"),
-        "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"3\"\n",
+        "[workspace]\nmembers = [\"a\", \"b\"]\nexclude = [\"app\"]\nresolver = \"3\"\n",
     )
     .unwrap();
     let generated = generate();
@@ -107,9 +128,105 @@ fn only_a_new_workspace_starts_from_the_app_lock() {
     let runner = "version = 4\n\n[[package]]\nname = \"runner\"\nversion = \"0.1.0\"\n";
     fs::write(&generated, runner).unwrap();
     assert_eq!(fs::read(&source).unwrap(), initial);
-    write_crate(&dir.join("a"), "a", "", "b = { path = \"../b\" }\n");
+    let deps = format!("{nsh}b = {{ path = \"../b\" }}\n");
+    write_crate(&dir.join("a"), "a", "", &deps);
     assert_eq!(fs::read_to_string(generate()).unwrap(), runner);
     assert_ne!(fs::read(&source).unwrap(), initial);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The crate of an nshm `package`, written to `dir`.
+fn write_nshm(dir: &Path, package: &str) -> AppCrate {
+    let lib = format!("#[native_module(\"{package}\")]\npub fn register() {{}}\n");
+    write_crate(dir, package, &lib, "");
+    AppCrate::new(package.into(), dir.to_owned())
+}
+
+#[test]
+fn a_new_workspace_starts_from_the_lock_of_a_path_nshm() {
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("nsh-path-nshm-lock-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let nshm = dir.join("ext/probe-native");
+    write_nshm(&nshm, "probe-native");
+    let entry = dir.join("App.tsx");
+    fs::write(&entry, "").unwrap();
+    fs::write(
+        dir.join("nsh.json"),
+        r#"{"dependencies":{"probe-native":{"path":"ext/probe-native"}}}"#,
+    )
+    .unwrap();
+    // With this nsh's `nsh-core` locked, making the workspace runs no Cargo
+    // that would complete the lock from crates.io
+    // ([`crate::nsh_lock::share_release`]).
+    let locked = format!(
+        "version = 4\n\n[[package]]\nname = \"nsh-core\"\nversion = \"{}\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n\
+         [[package]]\nname = \"probe-native\"\nversion = \"0.1.0\"\n",
+        super::VERSION
+    );
+    fs::write(nshm.join("Cargo.lock"), &locked).unwrap();
+    let generate = || {
+        let app = super::of(&entry, false, None).unwrap().unwrap();
+        fs::read_to_string(app.workspace.join("Cargo.lock")).unwrap()
+    };
+    assert_eq!(generate(), locked);
+
+    // A later change of the nshm's leaves the runner's own resolution.
+    let changed = locked.replace("0.1.0", "0.2.0");
+    fs::write(nshm.join("Cargo.lock"), &changed).unwrap();
+    assert_eq!(generate(), locked);
+    assert_eq!(
+        fs::read_to_string(nshm.join("Cargo.lock")).unwrap(),
+        changed
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn path_nshm_share_a_lock_only_from_one_workspace() {
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("nsh-path-nshm-root-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    // As Cargo names it: macOS' temporary directory is a link.
+    let dir = dunce::canonicalize(&dir).unwrap();
+    let installed = dir.join("nshms");
+    let a = write_nshm(&dir.join("ext/a"), "a");
+    let b = write_nshm(&dir.join("ext/b"), "b");
+    let fetched = write_nshm(&installed.join("fetched/1.0.0"), "fetched");
+    let root = |crates: &[&AppCrate]| {
+        let crates: Vec<AppCrate> = crates.iter().map(|c| AppCrate::clone(c)).collect();
+        super::path_nshm_root(&crates, Some(&installed))
+    };
+    let lock = |of: &AppCrate, text: &str| fs::write(of.dir.join("Cargo.lock"), text).unwrap();
+
+    // Without a lock there is nothing to start from, and none is written.
+    assert_eq!(root(&[&a]).unwrap(), None);
+    assert!(!a.dir.join("Cargo.lock").exists());
+
+    // One nshm by path, whatever is installed beside it.
+    for krate in [&a, &b, &fetched] {
+        lock(krate, "version = 4\n");
+    }
+    assert_eq!(root(&[&fetched]).unwrap(), None);
+    assert_eq!(root(&[&fetched, &a]).unwrap().as_ref(), Some(&a.dir));
+    // Two with a lock each.
+    assert_eq!(root(&[&a, &b]).unwrap(), None);
+    // A lock Cargo cannot read is not copied.
+    lock(&a, "<<<<<<< HEAD\nversion = 4\n");
+    assert!(root(&[&a]).is_err());
+
+    // Two in one Cargo workspace.
+    fs::write(
+        dir.join("ext/Cargo.toml"),
+        "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join("ext/Cargo.lock"), "version = 4\n").unwrap();
+    assert_eq!(root(&[&a, &b]).unwrap(), Some(dir.join("ext")));
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -527,8 +644,104 @@ fn rust_runners_turn_on_every_feature_in_development_and_used_ones_in_packages()
         super::rust_runner_features(Platform::MacOs, true, || (vec![], false)),
         ["--features", "nsh-platform-macos/math"]
     );
+    assert_eq!(
+        super::rust_web_features(|| vec!["shader", "websocket", "updater"]),
+        ["nsh-platform-web/shader", "nsh-platform-web/math"]
+    );
     super::set_rust_kept_features(Vec::new());
+    assert!(super::rust_web_features(Vec::new).is_empty());
+    assert_eq!(
+        super::rust_web_features(|| vec!["plot", "net", "highlight"]),
+        ["nsh-platform-web/highlight", "nsh-platform-web/plot"]
+    );
     assert!(super::rust_runner_features(Platform::Tui, false, unused).is_empty());
+}
+
+/// A Rust app has no bundle, which does not keep `shader` (and with it
+/// Windows' `dxcompiler.dll`): its runner has it when its code spells a
+/// shader or one of its crates turns the feature on (#7318).
+#[test]
+fn a_rust_app_keeps_the_shader_compiler_only_with_its_runner_s_shaders() {
+    let dir = std::env::temp_dir().join(format!("nsh-rust-dxc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let native = dir.join("native");
+    let app = app(&dir, &[("app-native", native.clone())], None);
+    let ws = app.workspace.clone();
+    let write = |path: PathBuf, text: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    // Stand-ins of nsh's crates, so that Cargo resolves with no registry.
+    let package = |name: &str, rest: &str| {
+        format!("[package]\nname = {name:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n\n{rest}")
+    };
+    let krate = |name: &str, rest: &str| {
+        write(ws.join(name).join("Cargo.toml"), &package(name, rest));
+        write(ws.join(name).join("lib.rs"), "");
+    };
+    let lib = "[lib]\npath = \"lib.rs\"\n\n";
+    krate("nsh-engine", &format!("{lib}[features]\nshader = []\n"));
+    let features: String = super::rust_app_platform_features("nsh-platform-windows")
+        .into_iter()
+        .chain(["webview"])
+        .map(|f| match f {
+            "shader" => "shader = [\"nsh-engine/shader\"]\n".to_owned(),
+            f => format!("{f} = []\n"),
+        })
+        .collect();
+    krate(
+        "nsh-platform-windows",
+        &format!(
+            "{lib}[features]\n{features}\n[dependencies]\nnsh-engine = {{ path = \"../nsh-engine\" }}\n"
+        ),
+    );
+    write(
+        ws.join("rust-windows/Cargo.toml"),
+        &package(
+            &app.bin("rust-windows"),
+            "[lib]\npath = \"lib.rs\"\n\n[dependencies]\napp-native = { path = \"../../../native\" }\n\
+             nsh-platform-windows = { path = \"../nsh-platform-windows\", default-features = false }\n",
+        ),
+    );
+    write(ws.join("rust-windows/lib.rs"), "");
+    write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"rust-windows\"]\n",
+    );
+    let keeps = |platform_features: &str, code: &str| {
+        write(
+            native.join("Cargo.toml"),
+            &package(
+                "app-native",
+                &format!(
+                    "[target.'cfg(windows)'.dependencies]\nnsh-platform-windows = {{ path = \"../.nsh/rust/nsh-platform-windows\", \
+                     default-features = false, features = [{platform_features}] }}\n"
+                ),
+            ),
+        );
+        write(native.join("src/lib.rs"), code);
+        crate::windows::keeps_shader(
+            Some(&app),
+            &crate::package::AppConfig::default(),
+            &crate::build::rust_root(),
+        )
+    };
+    let plain = "fn view() -> View { text(\"hi\") }";
+    assert!(!keeps("\"svg\", \"net\"", plain));
+    assert!(keeps("\"svg\", \"net\"", "shader().source(SOURCE)"));
+    assert!(keeps("\"shader\"", plain));
+    // What Cargo cannot resolve keeps it.
+    assert!(keeps("\"no-such-feature\"", plain));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_tree_line_tells_a_package_s_features() {
+    let tree = "app v0.0.0 (/a|b/app)|\nnsh-engine v0.10.0 (/a|b/nsh-engine)|net,shader (*)\n\
+                nsh-core v0.10.0|shader-x\n";
+    assert!(super::tree_has_feature(tree, "nsh-engine", "shader"));
+    assert!(!super::tree_has_feature(tree, "nsh-core", "shader"));
+    assert!(!super::tree_has_feature(tree, "app", "shader"));
 }
 
 #[test]
@@ -607,6 +820,19 @@ fn rust_app_platforms_name_only_features_they_have() {
                 "{platform} has no feature `{feature}`: {named}"
             );
         }
+    }
+    let web_manifest =
+        std::fs::read_to_string(super::nsh_crate(&checkout, "nsh-platform-web").join("Cargo.toml"))
+            .unwrap();
+    let web_features: Vec<&str> = super::toml_tables(&web_manifest)
+        .filter(|(table, line)| *table == "features" && !line.starts_with('#'))
+        .filter_map(|(_, line)| Some(line.split_once('=')?.0.trim()))
+        .collect();
+    for feature in super::WEB_RUST_FEATURES {
+        assert!(
+            web_features.contains(feature),
+            "nsh-platform-web has no feature `{feature}`"
+        );
     }
     // HTTP on ureq where `fetch` is not the system's.
     for (platform, net) in [
@@ -1717,13 +1943,23 @@ fn rust_code_keeps_what_it_spells() {
             ..Default::default()
         }
     );
-    assert_eq!(
-        case("nsh_core::element::gpu_view().renderer(make)"),
-        RustCodeUse {
-            gpu_view: true,
-            ..Default::default()
-        }
-    );
+    // A shader or GPU view, made or named by any of the names that keep
+    // a Rust app's `shader` (`code_name_features`).
+    for code in [
+        "nsh_core::element::gpu_view().renderer(make)",
+        "shader().source(SOURCE)",
+        "let effect: ShaderEffect = glow();",
+        "screen_transition(Fade)",
+    ] {
+        assert_eq!(
+            case(code),
+            RustCodeUse {
+                shader: true,
+                ..Default::default()
+            },
+            "{code}"
+        );
+    }
     assert_eq!(
         case("spawn(prompt_for_update(UpdatePromptOptions::default()));"),
         RustCodeUse {
@@ -2704,9 +2940,18 @@ fn a_rust_app_gets_runners_without_js() {
     assert!(web.contains("nsh_platform_web::rust_app!(vec![nsh_base::registry_of([]), set_app_app_native()], app_root());"), "{web}");
     assert!(!web.contains("nsh_base::registry()"), "{web}");
     assert!(!web.contains("nsh_base::parts::core"), "{web}");
-    assert!(read("rust-web/Cargo.toml").contains("default-features = false"));
+    let rust_web_cargo = read("rust-web/Cargo.toml");
+    assert_eq!(
+        rust_web_cargo.matches("default-features = false").count(),
+        2,
+        "{rust_web_cargo}"
+    );
+    assert!(
+        !rust_web_cargo.contains("\"highlight\""),
+        "{rust_web_cargo}"
+    );
     // Linkable for `nsh package`, as the TSX app's runtime.
-    assert!(read("rust-web/Cargo.toml").contains("linkable = [\"nsh-platform-web/linkable\"]"));
+    assert!(rust_web_cargo.contains("linkable = [\"nsh-platform-web/linkable\"]"));
     assert!(read("rust-web/build.rs").contains("-zstack-size=8388608"));
     // Its headless runner opens the root for the tests.
     let test = read("test/main.rs");

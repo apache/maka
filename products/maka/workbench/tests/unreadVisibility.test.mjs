@@ -28,6 +28,7 @@ import {
   withinLimit,
 } from '../app/conversationGroups.ts';
 import { collectUnread, filterNotificationSessions } from '../app/unread.ts';
+import { workspaceSessions } from '../app/sessionNesting.ts';
 
 function makeProject(id, name = id) {
   return { reference: { id }, archived: false, name };
@@ -45,35 +46,62 @@ function makeSession(id, overrides = {}) {
   };
 }
 
-test('collectUnread aligns badge count with non-archived sessions and Bot outbox', () => {
+test('room agents stay reachable in Needs you without adding chats or unread badges', () => {
+  const homeRoom = { kind: 'local', roomSessionId: 'room' };
+  const sessions = [
+    makeSession('local', { homeRoom, groupId: 'group' }),
+    makeSession('guest', { homeRoom: { kind: 'joined', membershipId: 'membership' } }),
+    makeSession('pinned', { homeRoom, pinned: true }),
+    makeSession('existing'),
+    makeSession('revoked', { homeRoom: null }),
+  ].map((s) => ({ ...s, activity: 'waiting', hasUnread: true, tailMessageId: 'message' }));
+  const ids = (rows) => rows.map((s) => s.id);
+  assert.deepEqual(ids(workspaceSessions(sessions, null, 'all', true)), [
+    'pinned',
+    'existing',
+    'revoked',
+  ]);
+  assert.deepEqual(ids(workspaceSessions(sessions, null, 'needs_you', true)), [
+    'local',
+    'guest',
+    'pinned',
+    'existing',
+    'revoked',
+  ]);
+  const unread = collectUnread(sessions, null);
+  assert.equal(unread.count, 3);
+  assert.deepEqual(ids(unread.sessions), ['pinned', 'existing', 'revoked']);
+});
+
+test('collectUnread aligns badge count with non-archived sessions and Baka outbox', () => {
   const sessions = [
     makeSession('s-1', { hasUnread: true }),
     makeSession('s-2', { hasUnread: false }),
     makeSession('s-archived', { archived: true, hasUnread: true }),
-    makeSession('s-bot', { hasUnread: true }),
+    makeSession('s-baka', { hasUnread: true }),
   ];
 
-  const withBotUnread = collectUnread(sessions, {
-    isBot: true,
-    sessionId: 's-bot',
+  const withBakaUnread = collectUnread(sessions, {
+    isBaka: true,
+    sessionId: 's-baka',
     through: 5,
     readThrough: 3,
   });
-  assert.equal(withBotUnread.count, 2);
+  assert.equal(withBakaUnread.count, 2);
   assert.deepEqual(
-    withBotUnread.sessions.map((s) => s.id),
+    withBakaUnread.sessions.map((s) => s.id),
     ['s-1'],
   );
-  assert.deepEqual(withBotUnread.bot, { sessionId: 's-bot', through: 5 });
+  assert.deepEqual(withBakaUnread.baka, { sessionId: 's-baka', through: 5 });
 
-  const botRead = collectUnread(sessions, {
-    isBot: true,
-    sessionId: 's-bot',
+  const bakaRead = collectUnread(sessions, {
+    isBaka: true,
+    sessionId: 's-baka',
     through: 5,
     readThrough: 5,
   });
-  assert.equal(botRead.count, 1);
-  assert.equal(botRead.bot, null);
+  assert.equal(bakaRead.count, 1);
+  assert.equal(bakaRead.baka, null);
 });
 
 test('withinLimit keeps unread sessions past the project fold visible along with nested children', () => {
@@ -252,14 +280,14 @@ test('projectUnreadSessions includes pinned unread sessions owned by the project
   );
 });
 
-test('collectUnread excludes Bot session using fallback identity while Bot outbox stream is null', () => {
+test('collectUnread excludes Baka session using fallback identity while Baka outbox stream is null', () => {
   const sessions = [
-    makeSession('s-bot', { hasUnread: true }),
+    makeSession('s-baka', { hasUnread: true }),
     makeSession('s-user', { hasUnread: true }),
   ];
   const summary = collectUnread(sessions, {
-    isBot: false,
-    sessionId: 's-bot',
+    isBaka: false,
+    sessionId: 's-baka',
     through: 0,
     readThrough: 0,
   });
@@ -268,16 +296,16 @@ test('collectUnread excludes Bot session using fallback identity while Bot outbo
     summary.sessions.map((s) => s.id),
     ['s-user'],
   );
-  assert.equal(summary.bot, null);
+  assert.equal(summary.baka, null);
 });
 
-test('filterNotificationSessions and collectUnread silence Bot descendants and ordinary unpinned children', () => {
+test('filterNotificationSessions and collectUnread silence Baka descendants and ordinary unpinned children', () => {
   const sessions = [
-    makeSession('s-bot', { activity: 'idle', hasUnread: true }),
-    makeSession('bot-worker', { parentSessionId: 's-bot', activity: 'waiting', hasUnread: true }),
-    makeSession('bot-grandchild', {
-      parentSessionId: 'bot-worker',
-      ancestorIds: ['bot-worker', 's-bot'],
+    makeSession('s-baka', { activity: 'idle', hasUnread: true }),
+    makeSession('baka-worker', { parentSessionId: 's-baka', activity: 'waiting', hasUnread: true }),
+    makeSession('baka-grandchild', {
+      parentSessionId: 'baka-worker',
+      ancestorIds: ['baka-worker', 's-baka'],
       activity: 'idle',
       hasUnread: true,
     }),
@@ -303,12 +331,12 @@ test('filterNotificationSessions and collectUnread silence Bot descendants and o
   ];
 
   assert.deepEqual(
-    filterNotificationSessions(sessions, 's-bot').map((s) => s.id),
+    filterNotificationSessions(sessions, 's-baka').map((s) => s.id),
     ['s-root', 'child-waiting', 'child-pinned'],
   );
   const summary = collectUnread(sessions, {
-    isBot: true,
-    sessionId: 's-bot',
+    isBaka: true,
+    sessionId: 's-baka',
     through: 4,
     readThrough: 2,
   });
@@ -316,5 +344,187 @@ test('filterNotificationSessions and collectUnread silence Bot descendants and o
     summary.sessions.map((s) => s.id),
     ['s-root', 'child-waiting', 'child-grouped', 'child-pinned'],
   );
-  assert.deepEqual(summary.bot, { sessionId: 's-bot', through: 4 });
+  assert.deepEqual(summary.baka, { sessionId: 's-baka', through: 4 });
+});
+
+test('collectUnread excludes sessions with explicit null or empty tailMessageId', () => {
+  const sessions = [
+    makeSession('s-clearable', { hasUnread: true, tailMessageId: 'm-1' }),
+    makeSession('s-null-tail', { hasUnread: true, tailMessageId: null }),
+    makeSession('s-empty-tail', { hasUnread: true, tailMessageId: '' }),
+  ];
+
+  const summary = collectUnread(sessions, null);
+  assert.equal(summary.count, 1);
+  assert.deepEqual(
+    summary.sessions.map((s) => s.id),
+    ['s-clearable'],
+  );
+});
+
+test('every session counted by collectUnread surfaces in Time, Project, and Group sidebar views', () => {
+  const projects = [makeProject('proj-1', 'Maka')];
+  const customGroups = [{ id: 'g-1', name: 'Ops' }];
+
+  const loadedRoots = [makeSession('root-visible', { hasUnread: false, tailMessageId: 'm-0' })];
+  const activeOrUnread = [
+    makeSession('root-visible', { hasUnread: false, tailMessageId: 'm-0' }),
+    makeSession('root-offpage', { hasUnread: true, tailMessageId: 'm-1' }),
+    makeSession('child-grouped', {
+      parentSessionId: 'root-offpage',
+      groupId: 'g-1',
+      activity: 'idle',
+      hasUnread: true,
+      tailMessageId: 'm-2',
+    }),
+    makeSession('child-waiting-visible-parent', {
+      parentSessionId: 'root-visible',
+      activity: 'waiting',
+      hasUnread: true,
+      tailMessageId: 'm-3',
+    }),
+    makeSession('child-waiting-offpage-parent', {
+      parentSessionId: 'root-missing',
+      activity: 'waiting',
+      hasUnread: true,
+      tailMessageId: 'm-4',
+    }),
+    makeSession('grandchild-waiting', {
+      parentSessionId: 'child-waiting-offpage-parent',
+      ancestorIds: ['child-waiting-offpage-parent', 'root-missing'],
+      activity: 'waiting',
+      hasUnread: true,
+      tailMessageId: 'm-5',
+    }),
+    makeSession('child-pinned', {
+      parentSessionId: 'root-missing',
+      pinned: true,
+      activity: 'idle',
+      hasUnread: true,
+      tailMessageId: 'm-6',
+    }),
+  ];
+
+  const summary = collectUnread(activeOrUnread, null);
+  const expectedIds = summary.sessions.map((s) => s.id).sort();
+  assert.deepEqual(expectedIds, [
+    'child-grouped',
+    'child-pinned',
+    'child-waiting-offpage-parent',
+    'child-waiting-visible-parent',
+    'grandchild-waiting',
+    'root-offpage',
+  ]);
+
+  const bubbles = activeOrUnread.filter(
+    (s) => s.parentSessionId !== null && s.activity === 'waiting',
+  );
+  const merged = mergeUnreadSessions(loadedRoots, summary.sessions, bubbles);
+
+  // Waiting child with visible parent stays deferred to attachBubbledChildren, while
+  // grouped child and off-page waiting child are promoted into top-level rows.
+  assert.equal(
+    merged.some((s) => s.id === 'child-waiting-visible-parent'),
+    false,
+  );
+  assert.equal(
+    merged.some((s) => s.id === 'child-grouped'),
+    true,
+  );
+  assert.equal(
+    merged.some((s) => s.id === 'child-waiting-offpage-parent'),
+    true,
+  );
+  assert.equal(
+    merged.some((s) => s.id === 'grandchild-waiting'),
+    false,
+  );
+
+  for (const mode of ['time', 'project', 'group']) {
+    const groups = desktopSidebarGroups(merged, projects, bubbles, {
+      mode,
+      customGroups,
+      withEmpty: false,
+      attachBubbles: true,
+    });
+    const rendered = groups.flatMap((group) => group.sessions);
+    const renderedIds = new Set(rendered);
+    assert.equal(renderedIds.size, rendered.length, `expected no duplicate rows in ${mode} mode`);
+    for (const id of expectedIds) {
+      assert.equal(renderedIds.has(id), true, `expected ${id} to render in ${mode} mode`);
+    }
+    const hostGroup = groups.find((group) => group.sessions.includes('root-visible'));
+    assert.equal(hostGroup?.nested.has('child-waiting-visible-parent'), true);
+    const promotedHost = groups.find((group) =>
+      group.sessions.includes('child-waiting-offpage-parent'),
+    );
+    assert.equal(promotedHost?.nested.has('grandchild-waiting'), true);
+  }
+
+  // Without bubbles (e.g. terminal idiom or before waitingChildren syncs), waiting children still surface.
+  const withoutBubbles = mergeUnreadSessions(loadedRoots, summary.sessions, []);
+  for (const id of expectedIds) {
+    assert.equal(
+      withoutBubbles.some((s) => s.id === id),
+      true,
+      `expected ${id} to surface without bubbles`,
+    );
+  }
+});
+
+test('mergeUnreadSessions upgrades stale loaded rows to unread in-place without reordering', () => {
+  const loaded = [
+    makeSession('s-1', { hasUnread: false, tailMessageId: 'm-1' }),
+    makeSession('s-2', { hasUnread: false, tailMessageId: 'm-2' }),
+  ];
+  const unread = [makeSession('s-1', { hasUnread: true, tailMessageId: 'm-1b' })];
+
+  const merged = mergeUnreadSessions(loaded, unread);
+  assert.deepEqual(
+    merged.map((s) => s.id),
+    ['s-1', 's-2'],
+  );
+  assert.equal(merged[0].hasUnread, true);
+  assert.equal(merged[0].tailMessageId, 'm-1b');
+});
+
+test('mergeUnreadSessions never drops a waiting child when bubble snapshot is stale pinned or archived', () => {
+  const projects = [makeProject('proj-1', 'Maka')];
+  const loadedRoots = [makeSession('root-visible', { hasUnread: false, tailMessageId: 'm-0' })];
+  const unpinnedWaiting = makeSession('child-unpinned-waiting', {
+    parentSessionId: 'root-visible',
+    pinned: false,
+    archived: false,
+    activity: 'waiting',
+    hasUnread: true,
+    tailMessageId: 'm-1',
+  });
+  const staleBubbles = [
+    {
+      id: 'child-unpinned-waiting',
+      parentSessionId: 'root-visible',
+      pinned: true,
+      archived: false,
+    },
+  ];
+
+  const merged = mergeUnreadSessions(loadedRoots, [unpinnedWaiting], staleBubbles);
+  assert.equal(
+    merged.some((s) => s.id === 'child-unpinned-waiting'),
+    true,
+  );
+  for (const mode of ['time', 'project', 'group']) {
+    const groups = desktopSidebarGroups(merged, projects, staleBubbles, {
+      mode,
+      customGroups: [],
+      withEmpty: false,
+      attachBubbles: true,
+    });
+    const rendered = groups.flatMap((group) => group.sessions);
+    assert.equal(
+      rendered.filter((id) => id === 'child-unpinned-waiting').length,
+      1,
+      `expected child-unpinned-waiting exactly once in ${mode} mode`,
+    );
+  }
 });

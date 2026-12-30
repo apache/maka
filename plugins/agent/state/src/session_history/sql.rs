@@ -228,7 +228,7 @@ pub(super) fn content(
     spec(c, history, run)?;
     crate::sql::owned_content(c, run, reference)
 }
-fn run_fact_through(
+pub(super) fn run_fact_through(
     c: &Connection,
     run: &str,
     bound: u64,
@@ -1772,6 +1772,25 @@ impl<'a> RunContentAtCut<'a> {
         Ok(())
     }
 
+    pub(super) fn has_content(&mut self, reference: &ContentRef) -> Result<bool, StoreError> {
+        reference.validate().map_err(invalid)?;
+        let row: Option<i64> = self
+            .lookup
+            .query_row(
+                params![
+                    self.owner,
+                    self.session,
+                    self.run,
+                    self.through,
+                    reference.digest,
+                    bind_u64(reference.bytes)?
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(row.is_some())
+    }
+
     pub(super) fn with_content<T>(
         &mut self,
         reference: &ContentRef,
@@ -2677,6 +2696,46 @@ pub(super) fn tool_position(
             item_index: 0,
         }))
 }
+pub(super) fn tool_positions_batch(
+    c: &Connection,
+    history: &HistoryNamespace,
+    cut: &HistoryCut,
+    ids: &[String],
+) -> Result<Vec<(String, u64)>, StoreError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (_, Some(ns_id)) = resolve_cut(c, history, cut)? else {
+        return Ok(Vec::new());
+    };
+    let encoded_ids = serde_json::to_string(ids)?;
+    let mut statement = c.prepare_cached(
+        "SELECT h.tool_use_id, h.sequence
+         FROM json_each(?1) ids
+         CROSS JOIN agent_session_history h
+           ON h.namespace_id=?2 AND h.tool_use_id=ids.value
+         WHERE h.tool_use_id IS NOT NULL AND h.tool_start=1 AND h.sequence<=?3
+         ORDER BY h.tool_use_id, h.sequence",
+    )?;
+    let mut rows = statement.query(params![encoded_ids, ns_id, bind_u64(cut.through_sequence)?])?;
+    let mut found = std::collections::HashMap::<String, u64>::with_capacity(ids.len());
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let sequence = read_u64(row, 1)?;
+        if found.insert(id, sequence).is_some() {
+            return Err(invalid(
+                "tool display identity has multiple original call sources",
+            ));
+        }
+    }
+    let mut seeds = Vec::with_capacity(found.len());
+    for id in ids {
+        if let Some(sequence) = found.get(id) {
+            seeds.push((id.clone(), *sequence));
+        }
+    }
+    Ok(seeds)
+}
 pub(super) fn tool_page(
     c: &Connection,
     history: &HistoryNamespace,
@@ -3092,6 +3151,25 @@ pub(super) fn run_order_after(
         return Ok(std::collections::BTreeMap::new());
     };
     query_run_order(c, ns_id, after_sequence, false, cut.through_sequence)
+}
+
+pub(super) fn latest_compaction_id(
+    c: &Connection,
+    history: &HistoryNamespace,
+) -> Result<Option<FactId>, StoreError> {
+    let Some(ns) = crate::namespace::find_id(c, &scope_key(history)?, &history.session)? else {
+        return Ok(None);
+    };
+    c.prepare_cached(
+        "SELECT fact_id FROM agent_session_history INDEXED BY agent_session_history_kind
+         WHERE namespace_id=? AND kind='context_compacted'
+         AND kind NOT IN ('cell','external_task_observed','external_effect')
+         ORDER BY sequence DESC LIMIT 1",
+    )?
+    .query_row([ns], |r| r.get::<_, String>(0))
+    .optional()?
+    .map(identity)
+    .transpose()
 }
 
 pub(super) fn project_base_plan(

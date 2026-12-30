@@ -551,6 +551,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -740,6 +756,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -2696,378 +2744,11 @@ export const contracts: {
           },
           resources: {},
         },
-        automaticMemory: {
+        bakaOutbox: {
           mode: 'query',
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AutomaticMemoryRead',
-            type: 'object',
-            properties: {
-              sessionId: {
-                type: 'string',
-              },
-              beforeSequence: {
-                type: ['integer', 'null'],
-                format: 'uint64',
-                minimum: 0,
-              },
-            },
-            additionalProperties: false,
-            required: ['sessionId'],
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AutomaticMemoryStatus',
-            type: 'object',
-            properties: {
-              enabled: {
-                type: 'boolean',
-              },
-              epoch: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 0,
-              },
-              settledThrough: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 0,
-              },
-              pendingThrough: {
-                type: ['integer', 'null'],
-                format: 'uint64',
-                minimum: 0,
-              },
-              receipts: {
-                type: 'array',
-                items: {
-                  $ref: '#/$defs/AutomaticMemoryReceipt',
-                },
-              },
-              nextBeforeSequence: {
-                type: ['integer', 'null'],
-                format: 'uint64',
-                minimum: 0,
-              },
-            },
-            additionalProperties: false,
-            required: ['enabled', 'epoch', 'settledThrough', 'receipts'],
-            $defs: {
-              AutomaticMemoryReceipt: {
-                type: 'object',
-                properties: {
-                  afterSequence: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  throughSequence: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  outcome: {
-                    $ref: '#/$defs/AutomaticMemoryOutcome',
-                  },
-                  result: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/MemoryBatchResult',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  operationId: {
-                    type: ['string', 'null'],
-                    format: 'uuid',
-                  },
-                  attempts: {
-                    type: 'integer',
-                    format: 'uint32',
-                    minimum: 0,
-                  },
-                },
-                additionalProperties: false,
-                required: ['afterSequence', 'throughSequence', 'outcome', 'attempts'],
-              },
-              AutomaticMemoryOutcome: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'saved',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'empty',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'skipped',
-                      },
-                      reason: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'reason'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'failed',
-                      },
-                      reason: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'reason'],
-                  },
-                ],
-              },
-              MemoryBatchResult: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'committed',
-                      },
-                      results: {
-                        type: 'array',
-                        items: {
-                          $ref: '#/$defs/MemoryResult',
-                        },
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'results'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'retryable',
-                      },
-                      reason: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'reason'],
-                  },
-                ],
-              },
-              MemoryResult: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'created',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'revised',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'skipped_conflict',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'retryable',
-                      },
-                      reason: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'reason'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'evidence_added',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'suppressed',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'saved',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'deleted',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'conflict',
-                      },
-                      actual: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'actual'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'not_found',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'invalid_state',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                ],
-              },
-            },
-          },
-          resources: {},
-        },
-        botOutbox: {
-          mode: 'query',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotOutboxRead',
+            title: 'AgentBakaOutboxRead',
             type: 'object',
             properties: {
               after: {
@@ -3103,7 +2784,7 @@ export const contracts: {
               },
               sessionId: {
                 description:
-                  "Read this Session's records instead of the current Bot's, so a Bot that was\nreplaced can still be read. Reading grants nothing: only the current Bot\nspeaks.",
+                  "Read this Session's records instead of the current Baka's, so a Baka that was\nreplaced can still be read. Reading grants nothing: only the current Baka\nspeaks.",
                 type: ['string', 'null'],
                 default: null,
               },
@@ -3112,7 +2793,7 @@ export const contracts: {
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotOutbox',
+            title: 'AgentBakaOutbox',
             type: 'object',
             properties: {
               enabled: {
@@ -3120,15 +2801,15 @@ export const contracts: {
               },
               sessionId: {
                 description:
-                  'The registered Bot Session, including while archived or awaiting replacement.',
+                  'The registered Baka Session, including while archived or awaiting replacement.',
                 type: ['string', 'null'],
               },
               activeSessionId: {
-                description: 'On the unscoped outbox, the Session that openBot would reuse.',
+                description: 'On the unscoped outbox, the Session that openBaka would reuse.',
                 type: ['string', 'null'],
               },
-              isBot: {
-                description: 'Whether the Session that was read is, or once was, a Bot Session.',
+              isBaka: {
+                description: 'Whether the Session that was read is, or once was, a Baka Session.',
                 type: 'boolean',
               },
               through: {
@@ -3141,7 +2822,7 @@ export const contracts: {
                 description: 'Updates existing messages without advancing the unread cursor.',
                 anyOf: [
                   {
-                    $ref: '#/$defs/AgentBotDiscoveryLink',
+                    $ref: '#/$defs/AgentBakaDiscoveryLink',
                   },
                   {
                     type: 'null',
@@ -3153,7 +2834,7 @@ export const contracts: {
                   "Updates an existing message's inline choice resolution without advancing the unread cursor.",
                 anyOf: [
                   {
-                    $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                    $ref: '#/$defs/AgentBakaChoiceResolutionUpdate',
                   },
                   {
                     type: 'null',
@@ -3165,20 +2846,20 @@ export const contracts: {
                   'Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice\nresolutions (including dismissals) so watch coalescing applies multiple cards losslessly.',
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                  $ref: '#/$defs/AgentBakaChoiceResolutionUpdate',
                 },
               },
               openChoices: {
                 description: 'Currently open choice cards (unresolved), ordered by sequence.',
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotOpenChoice',
+                  $ref: '#/$defs/AgentBakaOpenChoice',
                 },
               },
               messages: {
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotMessage',
+                  $ref: '#/$defs/AgentBakaMessage',
                 },
                 maxItems: 100,
               },
@@ -3210,11 +2891,11 @@ export const contracts: {
               },
             },
             additionalProperties: false,
-            required: ['enabled', 'isBot', 'through', 'messages', 'readThrough', 'preview'],
+            required: ['enabled', 'isBaka', 'through', 'messages', 'readThrough', 'preview'],
             $defs: {
-              AgentBotDiscoveryLink: {
+              AgentBakaDiscoveryLink: {
                 description:
-                  'Most recent discovery association added after a Bot message was published.',
+                  'Most recent discovery association added after a Baka message was published.',
                 type: 'object',
                 properties: {
                   revision: {
@@ -3251,7 +2932,7 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['recordId', 'workerSessionId', 'workerTurnId'],
               },
-              AgentBotChoiceResolutionUpdate: {
+              AgentBakaChoiceResolutionUpdate: {
                 description:
                   'Most recent inline choice resolution written in place without advancing the unread cursor.',
                 type: 'object',
@@ -3273,15 +2954,15 @@ export const contracts: {
                     type: 'string',
                   },
                   resolution: {
-                    $ref: '#/$defs/AgentBotChoiceResolution',
+                    $ref: '#/$defs/AgentBakaChoiceResolution',
                   },
                 },
                 additionalProperties: false,
                 required: ['revision', 'sequence', 'choiceId', 'resolution'],
               },
-              AgentBotChoiceResolution: {
+              AgentBakaChoiceResolution: {
                 description:
-                  'Durable terminal record on a `BotChoicePrompt` (user decision or dismissal).',
+                  'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
                   selectedOptionIds: {
@@ -3318,7 +2999,7 @@ export const contracts: {
                       'Present when this card was closed without a user decision (optional reason stored in `note`).',
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoiceDismissActor',
+                        $ref: '#/$defs/AgentBakaChoiceDismissActor',
                       },
                       {
                         type: 'null',
@@ -3329,14 +3010,14 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
               },
-              AgentBotChoiceDismissActor: {
-                description: 'Who dismissed an open Bot choice card without submitting a choice.',
+              AgentBakaChoiceDismissActor: {
+                description: 'Who dismissed an open Baka choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user'],
+                enum: ['baka', 'user', 'system'],
               },
-              AgentBotOpenChoice: {
+              AgentBakaOpenChoice: {
                 description:
-                  'Currently open Bot choice card indexed in sequence order for O(1) action-queue reads.',
+                  'Currently open Baka choice card indexed in sequence order for O(1) action-queue reads.',
                 type: 'object',
                 properties: {
                   sequence: {
@@ -3352,15 +3033,15 @@ export const contracts: {
                     format: 'int64',
                   },
                   choices: {
-                    $ref: '#/$defs/AgentBotChoicePrompt',
+                    $ref: '#/$defs/AgentBakaChoicePrompt',
                   },
                 },
                 additionalProperties: false,
                 required: ['sequence', 'at', 'choices'],
               },
-              AgentBotChoicePrompt: {
+              AgentBakaChoicePrompt: {
                 description:
-                  'Non-blocking structured decision prompt attached to a Bot outbox message.',
+                  'Non-blocking structured decision prompt attached to a Baka outbox message.',
                 type: 'object',
                 properties: {
                   id: {
@@ -3370,12 +3051,12 @@ export const contracts: {
                     type: 'string',
                   },
                   mode: {
-                    $ref: '#/$defs/AgentBotChoiceMode',
+                    $ref: '#/$defs/AgentBakaChoiceMode',
                   },
                   options: {
                     type: 'array',
                     items: {
-                      $ref: '#/$defs/AgentBotChoiceOption',
+                      $ref: '#/$defs/AgentBakaChoiceOption',
                     },
                   },
                   allowOther: {
@@ -3385,7 +3066,7 @@ export const contracts: {
                   resolution: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoiceResolution',
+                        $ref: '#/$defs/AgentBakaChoiceResolution',
                       },
                       {
                         type: 'null',
@@ -3396,13 +3077,13 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['id', 'prompt', 'mode', 'options'],
               },
-              AgentBotChoiceMode: {
-                description: 'Selection cardinality for an inline Bot decision prompt.',
+              AgentBakaChoiceMode: {
+                description: 'Selection cardinality for an inline Baka decision prompt.',
                 type: 'string',
                 enum: ['single', 'multi'],
               },
-              AgentBotChoiceOption: {
-                description: 'One selectable option inside a `BotChoicePrompt`.',
+              AgentBakaChoiceOption: {
+                description: 'One selectable option inside a `BakaChoicePrompt`.',
                 type: 'object',
                 properties: {
                   id: {
@@ -3418,13 +3099,13 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['id', 'label'],
               },
-              AgentBotMessage: {
-                description: 'One message the Bot deliberately sent to its user.',
+              AgentBakaMessage: {
+                description: 'One message the Baka deliberately sent to its user.',
                 type: 'object',
                 properties: {
                   discovery: {
                     description:
-                      'Original investigation behind this publication, independent of later Bot Turns.',
+                      'Original investigation behind this publication, independent of later Baka Turns.',
                     anyOf: [
                       {
                         $ref: '#/$defs/AgentDiscoveryPublication',
@@ -3457,7 +3138,7 @@ export const contracts: {
                     description: 'Optional attachments delivered alongside or instead of text.',
                     type: 'array',
                     items: {
-                      $ref: '#/$defs/AgentBotAttachment',
+                      $ref: '#/$defs/AgentBakaAttachment',
                     },
                   },
                   choices: {
@@ -3465,7 +3146,17 @@ export const contracts: {
                       'Optional non-blocking inline choice card attached to this message.',
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoicePrompt',
+                        $ref: '#/$defs/AgentBakaChoicePrompt',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  handoff: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBakaHandoff',
                       },
                       {
                         type: 'null',
@@ -3482,13 +3173,18 @@ export const contracts: {
                       "The Turn whose work sent this message, so clients can show it as that\nTurn's reply.",
                     type: ['string', 'null'],
                   },
+                  replyToMessageId: {
+                    description:
+                      'Optional user message ID in this Baka session that this message explicitly replies to.\nHost-validated at publish time; omitted for ordinary adjacent Q&A.',
+                    type: ['string', 'null'],
+                  },
                 },
                 additionalProperties: false,
                 required: ['sequence', 'messageId', 'index', 'text', 'at'],
               },
-              AgentBotAttachment: {
+              AgentBakaAttachment: {
                 description:
-                  'One attachment delivered by the Bot inside a `SendUser` message.\nAlways owned by the Bot Session itself (zero-byte projected via `CopyArtifact`).',
+                  'One attachment delivered by the Baka inside a `SendUser` message.\nAlways owned by the Baka Session itself (zero-byte projected via `CopyArtifact`).',
                 type: 'object',
                 properties: {
                   id: {
@@ -3516,6 +3212,315 @@ export const contracts: {
               AttachmentKind: {
                 type: 'string',
                 enum: ['image', 'audio', 'video', 'pdf', 'doc', 'code', 'other'],
+              },
+              AgentBakaHandoff: {
+                type: 'object',
+                properties: {
+                  rootId: {
+                    type: ['string', 'null'],
+                    minLength: 1,
+                  },
+                  sessionId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  title: {
+                    type: ['string', 'null'],
+                  },
+                  summary: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['sessionId'],
+              },
+            },
+          },
+          resources: {},
+        },
+        bakaWorkItems: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentBakaWorkItemsRead',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentBakaWorkItems',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: ['string', 'null'],
+              },
+              items: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentWorkItem',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['items'],
+            $defs: {
+              AgentWorkItem: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  mode: {
+                    $ref: '#/$defs/AgentWorkMode',
+                  },
+                  bucket: {
+                    $ref: '#/$defs/AgentWorkBucket',
+                  },
+                  statusOverride: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentWorkItemOverride',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  members: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentWorkMember',
+                    },
+                  },
+                  openChoices: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentBakaOpenChoice',
+                    },
+                  },
+                  mutedNeedsYou: {
+                    type: 'boolean',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'id',
+                  'title',
+                  'mode',
+                  'bucket',
+                  'members',
+                  'openChoices',
+                  'mutedNeedsYou',
+                  'updatedAt',
+                ],
+              },
+              AgentWorkMode: {
+                type: 'string',
+                enum: ['delegated', 'direct'],
+              },
+              AgentWorkBucket: {
+                type: 'string',
+                enum: ['needs_you', 'in_progress', 'done'],
+              },
+              AgentWorkItemOverride: {
+                type: 'string',
+                enum: ['proposed', 'blocked'],
+              },
+              AgentWorkMember: {
+                type: 'object',
+                properties: {
+                  rootId: {
+                    type: 'string',
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  adopted: {
+                    type: 'boolean',
+                  },
+                  archived: {
+                    type: 'boolean',
+                  },
+                  working: {
+                    type: 'boolean',
+                  },
+                  waiting: {
+                    type: 'boolean',
+                  },
+                  failed: {
+                    type: 'boolean',
+                  },
+                  preview: {
+                    type: ['string', 'null'],
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'rootId',
+                  'sessionId',
+                  'title',
+                  'adopted',
+                  'archived',
+                  'working',
+                  'waiting',
+                  'failed',
+                  'updatedAt',
+                ],
+              },
+              AgentBakaOpenChoice: {
+                description:
+                  'Currently open Baka choice card indexed in sequence order for O(1) action-queue reads.',
+                type: 'object',
+                properties: {
+                  sequence: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  turnId: {
+                    type: ['string', 'null'],
+                  },
+                  at: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  choices: {
+                    $ref: '#/$defs/AgentBakaChoicePrompt',
+                  },
+                },
+                additionalProperties: false,
+                required: ['sequence', 'at', 'choices'],
+              },
+              AgentBakaChoicePrompt: {
+                description:
+                  'Non-blocking structured decision prompt attached to a Baka outbox message.',
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  prompt: {
+                    type: 'string',
+                  },
+                  mode: {
+                    $ref: '#/$defs/AgentBakaChoiceMode',
+                  },
+                  options: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentBakaChoiceOption',
+                    },
+                  },
+                  allowOther: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  resolution: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBakaChoiceResolution',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'prompt', 'mode', 'options'],
+              },
+              AgentBakaChoiceMode: {
+                description: 'Selection cardinality for an inline Baka decision prompt.',
+                type: 'string',
+                enum: ['single', 'multi'],
+              },
+              AgentBakaChoiceOption: {
+                description: 'One selectable option inside a `BakaChoicePrompt`.',
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  label: {
+                    type: 'string',
+                  },
+                  description: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'label'],
+              },
+              AgentBakaChoiceResolution: {
+                description:
+                  'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
+                type: 'object',
+                properties: {
+                  selectedOptionIds: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  selectedLabels: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  note: {
+                    type: ['string', 'null'],
+                  },
+                  resolvedAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  messageId: {
+                    description:
+                      'Stable user message id enqueued for this decision (always present for both Followup and Steering).',
+                    type: ['string', 'null'],
+                  },
+                  turnId: {
+                    description:
+                      'Turn id created for this decision when delivered as a standalone Followup/new Turn;\nomitted when steered into an already-active Run step.',
+                    type: ['string', 'null'],
+                  },
+                  dismissedBy: {
+                    description:
+                      'Present when this card was closed without a user decision (optional reason stored in `note`).',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBakaChoiceDismissActor',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
+              },
+              AgentBakaChoiceDismissActor: {
+                description: 'Who dismissed an open Baka choice card without submitting a choice.',
+                type: 'string',
+                enum: ['baka', 'user', 'system'],
               },
             },
           },
@@ -3780,6 +3785,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -3969,6 +3990,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -4525,6 +4578,122 @@ export const contracts: {
           },
           resources: {},
         },
+        changeBakaWorkItem: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentBakaWorkChange',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'adopt',
+                  },
+                  rootId: {
+                    type: ['string', 'null'],
+                    default: null,
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                  mode: {
+                    $ref: '#/$defs/AgentWorkMode',
+                    default: 'delegated',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'sessionId'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'detach',
+                  },
+                  rootId: {
+                    type: ['string', 'null'],
+                    default: null,
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'sessionId'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'detach_item',
+                  },
+                  id: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'id'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'set_mode',
+                  },
+                  id: {
+                    type: 'string',
+                  },
+                  mode: {
+                    $ref: '#/$defs/AgentWorkMode',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'id', 'mode'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'mute_needs_you',
+                  },
+                  id: {
+                    type: 'string',
+                  },
+                  muted: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'id', 'muted'],
+              },
+            ],
+            $defs: {
+              AgentWorkMode: {
+                type: 'string',
+                enum: ['delegated', 'direct'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentBakaWorkChanged',
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+              },
+            },
+            additionalProperties: false,
+            required: ['id'],
+          },
+          resources: {},
+        },
         changeGoal: {
           mode: 'mutation',
           input: {
@@ -4945,422 +5114,74 @@ export const contracts: {
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
             title: 'MemoryChange',
-            type: 'object',
-            properties: {
-              scope: {
-                $ref: '#/$defs/MemoryScope',
-              },
-              edit: {
-                $ref: '#/$defs/MemoryEdit',
-              },
-              resolution: {
-                anyOf: [
-                  {
-                    $ref: '#/$defs/MemoryResolution',
-                  },
-                  {
-                    type: 'null',
-                  },
-                ],
-              },
-            },
-            additionalProperties: false,
-            required: ['scope', 'edit'],
-            $defs: {
-              MemoryScope: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'personal',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'project',
-                      },
-                      sessionId: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'sessionId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'registered_project',
-                      },
-                      projectId: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      path: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'projectId', 'path'],
-                  },
-                ],
-              },
-              MemoryEdit: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'add_evidence',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      expectedRevision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      assertion: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      reference: {
-                        $ref: '#/$defs/MemoryEvidenceReference',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'expectedRevision', 'assertion', 'reference'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'create',
-                      },
-                      body: {
-                        type: 'string',
-                      },
-                      metadata: {
-                        $ref: '#/$defs/MemoryMetadata',
-                        default: {
-                          kind: 'unspecified',
-                          statement: 'unspecified',
-                          temporal: {
-                            kind: 'unspecified',
-                          },
-                        },
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'body'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'create_always',
-                      },
-                      body: {
-                        type: 'string',
-                      },
-                      metadata: {
-                        $ref: '#/$defs/MemoryMetadata',
-                        default: {
-                          kind: 'unspecified',
-                          statement: 'unspecified',
-                          temporal: {
-                            kind: 'unspecified',
-                          },
-                        },
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'body'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'correct',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      expectedRevision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      body: {
-                        type: 'string',
-                      },
-                      metadata: {
-                        $ref: '#/$defs/MemoryMetadata',
-                        default: {
-                          kind: 'unspecified',
-                          statement: 'unspecified',
-                          temporal: {
-                            kind: 'unspecified',
-                          },
-                        },
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'expectedRevision', 'body'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'set_always',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      expectedRevision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      always: {
-                        type: 'boolean',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'expectedRevision', 'always'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'delete',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      expectedRevision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'expectedRevision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'restore',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      expectedRevision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      body: {
-                        type: 'string',
-                      },
-                      metadata: {
-                        $ref: '#/$defs/MemoryMetadata',
-                        default: {
-                          kind: 'unspecified',
-                          statement: 'unspecified',
-                          temporal: {
-                            kind: 'unspecified',
-                          },
-                        },
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'expectedRevision', 'body'],
-                  },
-                ],
-              },
-              MemoryEvidenceReference: {
-                type: 'object',
-                properties: {
-                  sessionId: {
-                    type: 'string',
-                  },
-                  sequence: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  itemIndex: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  factId: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  fingerprint: {
-                    type: 'string',
-                  },
-                  start: {
-                    description: 'UTF-8 byte offsets into the immutable message text.',
-                    type: 'integer',
-                    format: 'uint32',
-                    minimum: 0,
-                  },
-                  end: {
-                    type: 'integer',
-                    format: 'uint32',
-                    minimum: 0,
-                  },
-                  quote: {
-                    type: 'string',
-                  },
-                },
-                additionalProperties: false,
-                required: [
-                  'sessionId',
-                  'sequence',
-                  'itemIndex',
-                  'factId',
-                  'fingerprint',
-                  'start',
-                  'end',
-                  'quote',
-                ],
-              },
-              MemoryMetadata: {
+            oneOf: [
+              {
                 type: 'object',
                 properties: {
                   kind: {
-                    $ref: '#/$defs/MemoryKind',
+                    type: 'string',
+                    const: 'create',
                   },
-                  statement: {
-                    $ref: '#/$defs/MemoryStatement',
+                  content: {
+                    type: 'string',
                   },
-                  temporal: {
-                    $ref: '#/$defs/MemoryTemporal',
+                  pinned: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  expiresAt: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
                   },
                 },
                 additionalProperties: false,
-                required: ['kind', 'statement', 'temporal'],
+                required: ['kind', 'content'],
               },
-              MemoryKind: {
-                type: 'string',
-                enum: ['unspecified', 'fact', 'preference', 'instruction'],
-              },
-              MemoryStatement: {
-                type: 'string',
-                enum: ['unspecified', 'assertion', 'preference', 'intention'],
-              },
-              MemoryTemporal: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'unspecified',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'timeless',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    description:
-                      'Half-open validity interval in Unix milliseconds; no end means unbounded.',
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'interval',
-                      },
-                      start: {
-                        type: 'integer',
-                        format: 'int64',
-                      },
-                      end: {
-                        type: ['integer', 'null'],
-                        format: 'int64',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'start'],
-                  },
-                ],
-              },
-              MemoryResolution: {
+              {
                 type: 'object',
                 properties: {
-                  sessionId: {
+                  kind: {
+                    type: 'string',
+                    const: 'update',
+                  },
+                  id: {
+                    type: 'string',
+                  },
+                  content: {
                     type: ['string', 'null'],
                   },
-                  model: {
-                    $ref: '#/$defs/ModelSelection',
+                  pinned: {
+                    type: ['boolean', 'null'],
+                  },
+                  expiresAt: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  clearExpiresAt: {
+                    type: 'boolean',
+                    default: false,
                   },
                 },
                 additionalProperties: false,
-                required: ['model'],
+                required: ['kind', 'id'],
               },
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
+              {
                 type: 'object',
                 properties: {
-                  hostRootId: {
-                    type: ['string', 'null'],
-                  },
-                  serviceTier: {
-                    type: ['string', 'null'],
-                  },
-                  connectionId: {
+                  kind: {
                     type: 'string',
-                    minLength: 1,
+                    const: 'delete',
                   },
-                  modelId: {
+                  id: {
                     type: 'string',
-                    minLength: 1,
                   },
                 },
-                required: ['connectionId', 'modelId'],
+                additionalProperties: false,
+                required: ['kind', 'id'],
               },
-            },
+            ],
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
@@ -5371,116 +5192,14 @@ export const contracts: {
                 properties: {
                   kind: {
                     type: 'string',
-                    const: 'created',
-                  },
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'id', 'revision'],
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'revised',
-                  },
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'id', 'revision'],
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'skipped_conflict',
-                  },
-                },
-                required: ['kind'],
-                additionalProperties: false,
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'retryable',
-                  },
-                  reason: {
-                    type: 'string',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'reason'],
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'evidence_added',
-                  },
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'id', 'revision'],
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'suppressed',
-                  },
-                },
-                required: ['kind'],
-                additionalProperties: false,
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
                     const: 'saved',
                   },
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
+                  memory: {
+                    $ref: '#/$defs/MemoryRecord',
                   },
                 },
                 additionalProperties: false,
-                required: ['kind', 'id', 'revision'],
+                required: ['kind', 'memory'],
               },
               {
                 type: 'object',
@@ -5491,32 +5210,10 @@ export const contracts: {
                   },
                   id: {
                     type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
                   },
                 },
                 additionalProperties: false,
-                required: ['kind', 'id', 'revision'],
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'conflict',
-                  },
-                  actual: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'actual'],
+                required: ['kind', 'id'],
               },
               {
                 type: 'object',
@@ -5525,22 +5222,60 @@ export const contracts: {
                     type: 'string',
                     const: 'not_found',
                   },
-                },
-                required: ['kind'],
-                additionalProperties: false,
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
+                  id: {
                     type: 'string',
-                    const: 'invalid_state',
                   },
                 },
-                required: ['kind'],
                 additionalProperties: false,
+                required: ['kind', 'id'],
               },
             ],
+            $defs: {
+              MemoryRecord: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  content: {
+                    type: 'string',
+                  },
+                  pinned: {
+                    type: 'boolean',
+                  },
+                  source: {
+                    $ref: '#/$defs/MemorySource',
+                  },
+                  sourceSessionId: {
+                    type: ['string', 'null'],
+                  },
+                  sourceMessageId: {
+                    type: ['string', 'null'],
+                  },
+                  expiresAt: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  createdAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'content', 'pinned', 'source', 'createdAt', 'updatedAt'],
+              },
+              MemorySource: {
+                type: 'string',
+                enum: ['user', 'baka'],
+              },
+            },
           },
           resources: {},
         },
@@ -5551,6 +5286,13 @@ export const contracts: {
             title: 'AgentChangeSession',
             type: 'object',
             properties: {
+              confirmedMemberIds: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+                default: [],
+              },
               sessionId: {
                 type: 'string',
               },
@@ -5568,7 +5310,7 @@ export const contracts: {
             $defs: {
               AgentSessionAction: {
                 type: 'string',
-                enum: ['archive', 'restore', 'remove'],
+                enum: ['archive', 'restore', 'remove', 'remove_keep_members'],
               },
             },
           },
@@ -5644,6 +5386,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -5833,6 +5591,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -6941,6 +6731,11 @@ export const contracts: {
                       },
                     ],
                   },
+                  includeGit: {
+                    description:
+                      'Explicitly include repository history and staged content in the workspace.',
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -7436,7 +7231,7 @@ export const contracts: {
                   'not_certified',
                   'unmanaged',
                   'workspace_omitted',
-                  'bot',
+                  'baka',
                   'checklist',
                   'schedule',
                   'goal',
@@ -10638,6 +10433,20 @@ export const contracts: {
             title: 'AgentCreate',
             type: 'object',
             properties: {
+              homeRoom: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/AgentHomeRoomRef',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              guestAgent: {
+                type: 'boolean',
+                default: false,
+              },
               hostCapabilities: {
                 $ref: '#/$defs/HostCapabilities',
                 default: {
@@ -10653,6 +10462,16 @@ export const contracts: {
               kind: {
                 $ref: '#/$defs/AgentSessionKind',
                 default: 'agent',
+              },
+              bakaWorkMode: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/AgentWorkMode',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
               },
               layout: {
                 anyOf: [
@@ -10738,6 +10557,38 @@ export const contracts: {
             additionalProperties: false,
             required: ['title', 'labels', 'workspace'],
             $defs: {
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
+                ],
+              },
               HostCapabilities: {
                 type: 'object',
                 properties: {
@@ -10755,6 +10606,10 @@ export const contracts: {
               AgentSessionKind: {
                 type: 'string',
                 enum: ['agent', 'room'],
+              },
+              AgentWorkMode: {
+                type: 'string',
+                enum: ['delegated', 'direct'],
               },
               RoomLayout: {
                 type: 'object',
@@ -11066,6 +10921,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -11255,6 +11126,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -12722,9 +12625,46 @@ export const contracts: {
                       input: {
                         $ref: '#/$defs/AgentSessionCreateInput',
                       },
+                      managerSessionId: {
+                        type: ['string', 'null'],
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'input'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'work_binding',
+                      },
+                      managerSessionId: {
+                        type: 'string',
+                      },
+                      workerSessionId: {
+                        type: 'string',
+                      },
+                      binding: {
+                        $ref: '#/$defs/WorkBinding',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'managerSessionId', 'workerSessionId', 'binding'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'work_update',
+                      },
+                      update: {
+                        $ref: '#/$defs/WorkUpdate',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'update'],
                   },
                   {
                     type: 'object',
@@ -12891,6 +12831,18 @@ export const contracts: {
                     ],
                     default: null,
                   },
+                  workMode: {
+                    description:
+                      'Baka only, for new Agent conversations. Defaults to delegated. Use direct when the user will work with the Agent directly.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentWorkMode',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   labels: {
                     type: 'array',
                     items: {
@@ -12991,6 +12943,10 @@ export const contracts: {
               AgentSessionKind: {
                 type: 'string',
                 enum: ['agent', 'room'],
+              },
+              AgentWorkMode: {
+                type: 'string',
+                enum: ['delegated', 'direct'],
               },
               AgentSessionWorkspaceTarget: {
                 oneOf: [
@@ -13215,6 +13171,201 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['sessionId'],
               },
+              WorkBinding: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'bind',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'unbind',
+                      },
+                      bindingId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'bindingId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'mark_read',
+                      },
+                      bindingId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      run: {
+                        $ref: '#/$defs/RunId',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'bindingId', 'run'],
+                  },
+                ],
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              WorkUpdate: {
+                type: 'object',
+                properties: {
+                  managerSessionId: {
+                    type: 'string',
+                  },
+                  bindingId: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  version: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  snapshot: {
+                    $ref: '#/$defs/WorkSnapshot',
+                  },
+                  userPreview: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/WorkUserProgress',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['managerSessionId', 'bindingId', 'version', 'snapshot'],
+              },
+              WorkSnapshot: {
+                type: 'object',
+                properties: {
+                  member: {
+                    $ref: '#/$defs/AgentWorkMember',
+                  },
+                  outputSequence: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  run: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/RunId',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  terminal: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  summary: {
+                    type: ['string', 'null'],
+                  },
+                  interaction: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['member', 'outputSequence'],
+              },
+              AgentWorkMember: {
+                type: 'object',
+                properties: {
+                  rootId: {
+                    type: 'string',
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  adopted: {
+                    type: 'boolean',
+                  },
+                  archived: {
+                    type: 'boolean',
+                  },
+                  working: {
+                    type: 'boolean',
+                  },
+                  waiting: {
+                    type: 'boolean',
+                  },
+                  failed: {
+                    type: 'boolean',
+                  },
+                  preview: {
+                    type: ['string', 'null'],
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'rootId',
+                  'sessionId',
+                  'title',
+                  'adopted',
+                  'archived',
+                  'working',
+                  'waiting',
+                  'failed',
+                  'updatedAt',
+                ],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
+              },
+              WorkUserProgress: {
+                description:
+                  'User turns since the last worker observation. A single publication can\ncover several runs, and a run can consume several user messages.',
+                type: 'object',
+                properties: {
+                  turns: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  preview: {
+                    type: 'string',
+                    maxLength: 160,
+                  },
+                },
+                required: ['turns', 'preview'],
+              },
               AgentSessionSendInput: {
                 type: 'object',
                 properties: {
@@ -13319,10 +13470,6 @@ export const contracts: {
               AgentSessionNotifyMode: {
                 type: 'string',
                 enum: ['notify_caller', 'none'],
-              },
-              RunId: {
-                type: 'string',
-                format: 'uuid',
               },
               ExecutionIdentity: {
                 type: 'object',
@@ -13466,6 +13613,17 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
                   },
                 ],
               },
@@ -14055,13 +14213,13 @@ export const contracts: {
           },
           resources: {},
         },
-        dismissBotChoice: {
+        dismissBakaChoice: {
           mode: 'mutation',
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotChoiceDismiss',
+            title: 'AgentBakaChoiceDismiss',
             description:
-              'Close an open Bot choice card on behalf of the user without waking the Bot.',
+              'Close an open Baka choice card on behalf of the user without waking the Baka.',
             type: 'object',
             properties: {
               sessionId: {
@@ -14088,8 +14246,8 @@ export const contracts: {
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotChoiceDismissResult',
-            description: 'Atomic settlement outcome for `agent.dismissBotChoice`.',
+            title: 'AgentBakaChoiceDismissResult',
+            description: 'Atomic settlement outcome for `agent.dismissBakaChoice`.',
             oneOf: [
               {
                 description: 'Choice card was dismissed and removed from open_choices.',
@@ -14108,7 +14266,7 @@ export const contracts: {
                     type: 'string',
                   },
                   resolution: {
-                    $ref: '#/$defs/AgentBotChoiceResolution',
+                    $ref: '#/$defs/AgentBakaChoiceResolution',
                   },
                   choiceResolutionRevision: {
                     type: 'integer',
@@ -14142,7 +14300,7 @@ export const contracts: {
                     type: 'string',
                   },
                   resolution: {
-                    $ref: '#/$defs/AgentBotChoiceResolution',
+                    $ref: '#/$defs/AgentBakaChoiceResolution',
                   },
                   choiceResolutionRevision: {
                     type: ['integer', 'null'],
@@ -14155,9 +14313,9 @@ export const contracts: {
               },
             ],
             $defs: {
-              AgentBotChoiceResolution: {
+              AgentBakaChoiceResolution: {
                 description:
-                  'Durable terminal record on a `BotChoicePrompt` (user decision or dismissal).',
+                  'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
                   selectedOptionIds: {
@@ -14194,7 +14352,7 @@ export const contracts: {
                       'Present when this card was closed without a user decision (optional reason stored in `note`).',
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoiceDismissActor',
+                        $ref: '#/$defs/AgentBakaChoiceDismissActor',
                       },
                       {
                         type: 'null',
@@ -14205,10 +14363,10 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
               },
-              AgentBotChoiceDismissActor: {
-                description: 'Who dismissed an open Bot choice card without submitting a choice.',
+              AgentBakaChoiceDismissActor: {
+                description: 'Who dismissed an open Baka choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user'],
+                enum: ['baka', 'user', 'system'],
               },
             },
           },
@@ -15312,6 +15470,61 @@ export const contracts: {
           },
           resources: {},
         },
+        externalAcpCandidates: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentExternalAcpCandidatesRead',
+            type: 'object',
+            properties: {
+              probe: {
+                type: 'boolean',
+                default: false,
+              },
+            },
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentExternalAcpCandidates',
+            type: 'object',
+            properties: {
+              candidates: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentExternalAcpCandidate',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['candidates'],
+            $defs: {
+              AgentExternalAcpCandidate: {
+                type: 'object',
+                properties: {
+                  name: {
+                    type: 'string',
+                  },
+                  executable: {
+                    type: 'string',
+                  },
+                  args: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  configuredId: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['name', 'executable', 'args'],
+              },
+            },
+          },
+          resources: {},
+        },
         externalAgents: {
           mode: 'query',
           input: {
@@ -15965,372 +16178,6 @@ export const contracts: {
           },
           resources: {},
         },
-        extractMemories: {
-          mode: 'mutation',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'ExtractMemories',
-            type: 'object',
-            properties: {
-              sessionId: {
-                type: 'string',
-              },
-              model: {
-                $ref: '#/$defs/ModelSelection',
-              },
-              scope: {
-                $ref: '#/$defs/MemoryScope',
-              },
-              range: {
-                $ref: '#/$defs/MemoryExtractionRange',
-              },
-              intent: {
-                $ref: '#/$defs/MemoryExtractionIntent',
-              },
-            },
-            additionalProperties: false,
-            required: ['sessionId', 'model', 'scope', 'range', 'intent'],
-            $defs: {
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  hostRootId: {
-                    type: ['string', 'null'],
-                  },
-                  serviceTier: {
-                    type: ['string', 'null'],
-                  },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                },
-                required: ['connectionId', 'modelId'],
-              },
-              MemoryScope: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'personal',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'project',
-                      },
-                      sessionId: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'sessionId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'registered_project',
-                      },
-                      projectId: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      path: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'projectId', 'path'],
-                  },
-                ],
-              },
-              MemoryExtractionRange: {
-                type: 'object',
-                properties: {
-                  afterSequence: {
-                    description: 'Exclusive lower bound of the authorized history range.',
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  throughSequence: {
-                    description:
-                      'Inclusive upper bound identifying an exact committed history boundary.',
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                },
-                additionalProperties: false,
-                required: ['afterSequence', 'throughSequence'],
-              },
-              MemoryExtractionIntent: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'remember',
-                      },
-                      instruction: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'instruction'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'organize',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                ],
-              },
-            },
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'MemoryBatchResult',
-            oneOf: [
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'committed',
-                  },
-                  results: {
-                    type: 'array',
-                    items: {
-                      $ref: '#/$defs/MemoryResult',
-                    },
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'results'],
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'retryable',
-                  },
-                  reason: {
-                    type: 'string',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'reason'],
-              },
-            ],
-            $defs: {
-              MemoryResult: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'created',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'revised',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'skipped_conflict',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'retryable',
-                      },
-                      reason: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'reason'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'evidence_added',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'suppressed',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'saved',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'deleted',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'conflict',
-                      },
-                      actual: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'actual'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'not_found',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'invalid_state',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                ],
-              },
-            },
-          },
-          resources: {},
-        },
         fileCandidates: {
           mode: 'subscription',
           input: {
@@ -16863,6 +16710,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -17052,6 +16915,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -17769,6 +17664,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -17958,6 +17869,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -21532,6 +21475,17 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
                 ],
               },
               ExecutionIdentity: {
@@ -21948,6 +21902,15 @@ export const contracts: {
                   roleSlug: {
                     type: ['string', 'null'],
                   },
+                  backendLabel: {
+                    type: ['string', 'null'],
+                  },
+                  sharedRooms: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentRoomSharedRoom',
+                    },
+                  },
                   workspacePath: {
                     type: 'string',
                   },
@@ -21979,6 +21942,19 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['sessionId', 'title', 'workspacePath', 'activity'],
+              },
+              AgentRoomSharedRoom: {
+                type: 'object',
+                properties: {
+                  sessionId: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['sessionId', 'title'],
               },
               AgentRoomParticipantActivity: {
                 type: 'string',
@@ -22363,6 +22339,19 @@ export const contracts: {
                       },
                     ],
                   },
+                  forwarded: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HistoryTranscriptRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  isReply: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
                 required: ['text', 'truncated'],
@@ -22380,6 +22369,22 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['text'],
+              },
+              HistoryTranscriptRef: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  count: {
+                    type: 'integer',
+                    format: 'uint',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'count'],
               },
               HistoryTurnRecommendations: {
                 type: 'object',
@@ -22655,23 +22660,44 @@ export const contracts: {
                     required: ['kind', 'goalId', 'objective'],
                   },
                   {
-                    description: 'A worker conversation created by the Bot finished a run.',
+                    description:
+                      'A worker conversation created by Baka finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'bot_worker',
+                        const: 'baka_worker',
                       },
                       sessionId: {
                         type: 'string',
+                      },
+                      runId: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/RunId',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
                       },
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
                   },
                   {
-                    description:
-                      'A scheduled investigation submitted findings for the Bot to review.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'work_facts_delta',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
+                  {
+                    description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -22684,6 +22710,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
                   },
                 ],
               },
@@ -25017,23 +25060,44 @@ export const contracts: {
                     required: ['kind', 'goalId', 'objective'],
                   },
                   {
-                    description: 'A worker conversation created by the Bot finished a run.',
+                    description:
+                      'A worker conversation created by Baka finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'bot_worker',
+                        const: 'baka_worker',
                       },
                       sessionId: {
                         type: 'string',
+                      },
+                      runId: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/RunId',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
                       },
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
                   },
                   {
-                    description:
-                      'A scheduled investigation submitted findings for the Bot to review.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'work_facts_delta',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
+                  {
+                    description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -25046,6 +25110,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
                   },
                 ],
               },
@@ -25159,6 +25240,17 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
                   },
                 ],
               },
@@ -25425,6 +25517,1009 @@ export const contracts: {
               RunId: {
                 type: 'string',
                 format: 'uuid',
+              },
+            },
+          },
+          resources: {},
+        },
+        historyRequestContext: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentHistoryRequestContextRead',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+                minLength: 1,
+              },
+              through: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 1,
+                maximum: 9007199254740991,
+              },
+              position: {
+                description: 'Any original row in the Run being inspected.',
+                $ref: '#/$defs/HistoryRowAddress',
+              },
+              attemptId: {
+                $ref: '#/$defs/ModelAttemptId',
+              },
+              section: {
+                $ref: '#/$defs/AgentHistoryRequestContextSection',
+              },
+              cursor: {
+                type: ['string', 'null'],
+                default: null,
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId', 'through', 'position', 'attemptId', 'section'],
+            $defs: {
+              HistoryRowAddress: {
+                description:
+                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'live',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'snapshot',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'imported',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      messageOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      partOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
+                  },
+                ],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              ModelAttemptId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              AgentHistoryRequestContextSection: {
+                type: 'string',
+                enum: ['overview', 'messages', 'tools'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentHistoryRequestContext',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  section: {
+                    type: 'string',
+                    const: 'overview',
+                  },
+                  fidelity: {
+                    $ref: '#/$defs/AgentHistoryRequestContextFidelity',
+                  },
+                  stepId: {
+                    $ref: '#/$defs/StepId',
+                  },
+                  attemptId: {
+                    $ref: '#/$defs/ModelAttemptId',
+                  },
+                  purpose: {
+                    $ref: '#/$defs/ModelPurpose',
+                  },
+                  parameters: {
+                    $ref: '#/$defs/AgentHistoryRequestContextParameters',
+                  },
+                  breakdown: {
+                    $ref: '#/$defs/PreparedContextBreakdown',
+                  },
+                  estimatedInputTokens: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  contextWindow: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  inputLimit: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  declaredWindow: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  messageCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  toolCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  systemEstimatedTokens: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  systemPrompt: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHistoryRequestSystemPrompt',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  compaction: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHistoryRequestCompactionInfo',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  usage: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ModelUsage',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  outcome: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/UsageOutcome',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                required: [
+                  'section',
+                  'fidelity',
+                  'stepId',
+                  'attemptId',
+                  'purpose',
+                  'parameters',
+                  'breakdown',
+                  'estimatedInputTokens',
+                  'messageCount',
+                  'toolCount',
+                  'systemEstimatedTokens',
+                ],
+              },
+              {
+                type: 'object',
+                properties: {
+                  section: {
+                    type: 'string',
+                    const: 'messages',
+                  },
+                  fidelity: {
+                    $ref: '#/$defs/AgentHistoryRequestContextFidelity',
+                  },
+                  totalCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  messages: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentHistoryRequestContextMessage',
+                    },
+                  },
+                  nextCursor: {
+                    type: ['string', 'null'],
+                  },
+                },
+                required: ['section', 'fidelity', 'totalCount', 'messages'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  section: {
+                    type: 'string',
+                    const: 'tools',
+                  },
+                  fidelity: {
+                    $ref: '#/$defs/AgentHistoryRequestContextFidelity',
+                  },
+                  totalCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  toolCatalogDigest: {
+                    type: 'string',
+                  },
+                  tools: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentHistoryRequestContextTool',
+                    },
+                  },
+                  nextCursor: {
+                    type: ['string', 'null'],
+                  },
+                },
+                required: ['section', 'fidelity', 'totalCount', 'toolCatalogDigest', 'tools'],
+              },
+            ],
+            $defs: {
+              AgentHistoryRequestContextFidelity: {
+                type: 'string',
+                enum: ['exact', 'reconstructed'],
+              },
+              StepId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              ModelAttemptId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              ModelPurpose: {
+                type: 'string',
+                enum: ['main', 'summary'],
+              },
+              AgentHistoryRequestContextParameters: {
+                description:
+                  'Sanitized model request parameters for display only. Never exposes\nprovider credentials, HTTP headers, endpoint URLs, or raw body_overlay.',
+                type: 'object',
+                properties: {
+                  modelId: {
+                    type: 'string',
+                  },
+                  providerId: {
+                    type: ['string', 'null'],
+                  },
+                  connectionSlug: {
+                    type: 'string',
+                  },
+                  serviceTier: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ThinkingLevel',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  toolMode: {
+                    type: ['string', 'null'],
+                  },
+                  toolChoice: {
+                    type: ['string', 'null'],
+                  },
+                  maxOutputTokens: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  protocol: {
+                    type: 'string',
+                  },
+                  wireFormat: {
+                    type: ['string', 'null'],
+                  },
+                  operation: {
+                    type: ['string', 'null'],
+                  },
+                  requestCompression: {
+                    type: ['string', 'null'],
+                  },
+                },
+                required: ['modelId', 'connectionSlug', 'protocol'],
+              },
+              ThinkingLevel: {
+                type: 'string',
+                enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              PreparedContextBreakdown: {
+                description:
+                  'Host-prepared adapter input, not provider tokenization or HTTP wire bytes.',
+                type: 'object',
+                properties: {
+                  system: {
+                    $ref: '#/$defs/ContextBucket',
+                  },
+                  user: {
+                    $ref: '#/$defs/ContextBucket',
+                  },
+                  assistant: {
+                    $ref: '#/$defs/ContextBucket',
+                  },
+                  tool: {
+                    description:
+                      'Messages with the tool role; assistant-embedded results stay in assistant.',
+                    $ref: '#/$defs/ContextBucket',
+                  },
+                  toolSchemas: {
+                    $ref: '#/$defs/ContextBucket',
+                  },
+                  counts: {
+                    $ref: '#/$defs/ContextCounts',
+                  },
+                },
+                additionalProperties: false,
+                required: ['system', 'user', 'assistant', 'tool', 'toolSchemas', 'counts'],
+              },
+              ContextBucket: {
+                type: 'object',
+                properties: {
+                  contentBytes: {
+                    description:
+                      'UTF-8 text and compact JSON payload bytes counted by the Host heuristic.\nExcludes file encodings, message metadata, request-level provider options\nand synthetic framing overhead. Tool definitions are counted in full.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  estimatedTokens: {
+                    description:
+                      'Heuristic: separately rounded text/JSON bytes / 3, plus message/tool\nframing and 1024 per media part. Never provider-measured tokens.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                },
+                additionalProperties: false,
+                required: ['contentBytes', 'estimatedTokens'],
+              },
+              ContextCounts: {
+                type: 'object',
+                properties: {
+                  messages: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  media: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  toolCalls: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  toolResults: {
+                    description: 'Result parts across both tool and assistant roles.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  tools: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                },
+                additionalProperties: false,
+                required: ['messages', 'media', 'toolCalls', 'toolResults', 'tools'],
+              },
+              AgentHistoryRequestSystemPrompt: {
+                type: 'object',
+                properties: {
+                  rendered: {
+                    type: 'string',
+                  },
+                  blocks: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentHistoryRequestSystemBlock',
+                    },
+                  },
+                  sources: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentHistoryRequestSourceRevision',
+                    },
+                  },
+                },
+                required: ['rendered', 'blocks', 'sources'],
+              },
+              AgentHistoryRequestSystemBlock: {
+                type: 'object',
+                properties: {
+                  kind: {
+                    $ref: '#/$defs/AgentHistoryRequestSystemBlockKind',
+                  },
+                  label: {
+                    type: 'string',
+                  },
+                  text: {
+                    type: 'string',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  estimatedTokens: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                },
+                required: ['kind', 'label', 'text', 'bytes', 'estimatedTokens'],
+              },
+              AgentHistoryRequestSystemBlockKind: {
+                type: 'string',
+                enum: [
+                  'base_instructions',
+                  'global_instructions',
+                  'workspace_instructions',
+                  'skills',
+                  'role',
+                  'session_instructions',
+                  'available_roles',
+                  'dynamic_context',
+                  'other',
+                ],
+              },
+              AgentHistoryRequestSourceRevision: {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  packageId: {
+                    type: 'string',
+                  },
+                  entryId: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                },
+                required: ['kind', 'name', 'packageId', 'entryId', 'revision'],
+              },
+              AgentHistoryRequestCompactionInfo: {
+                type: 'object',
+                properties: {
+                  previousCheckpointId: {
+                    type: ['string', 'null'],
+                  },
+                  compactionRecoveryOf: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ModelAttemptId',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  summaryRepairOf: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ModelAttemptId',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  isCompactionRequest: {
+                    type: 'boolean',
+                  },
+                },
+                required: ['isCompactionRequest'],
+              },
+              ModelUsage: {
+                type: 'object',
+                properties: {
+                  input_tokens: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  output_tokens: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  cache_read_tokens: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  cache_write_tokens: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  reasoning_tokens: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+              },
+              UsageOutcome: {
+                oneOf: [
+                  {
+                    type: 'string',
+                    enum: ['success', 'error', 'aborted'],
+                  },
+                  {
+                    description: 'The admission ended without a recorded provider outcome.',
+                    type: 'string',
+                    const: 'unknown',
+                  },
+                ],
+              },
+              AgentHistoryRequestContextMessage: {
+                type: 'object',
+                properties: {
+                  index: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  role: {
+                    $ref: '#/$defs/AgentHistoryRequestContextRole',
+                  },
+                  isPinnedMemory: {
+                    type: 'boolean',
+                  },
+                  isNativeCheckpoint: {
+                    type: 'boolean',
+                  },
+                  parts: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentHistoryRequestContextPart',
+                    },
+                  },
+                },
+                required: ['index', 'role', 'parts'],
+              },
+              AgentHistoryRequestContextRole: {
+                type: 'string',
+                enum: ['system', 'user', 'assistant', 'tool'],
+              },
+              AgentHistoryRequestContextPart: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'text',
+                      },
+                      text: {
+                        type: 'string',
+                      },
+                      truncated: {
+                        type: 'boolean',
+                      },
+                      totalBytes: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                        maximum: 9007199254740991,
+                      },
+                    },
+                    required: ['kind', 'text', 'totalBytes'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'reasoning',
+                      },
+                      text: {
+                        type: ['string', 'null'],
+                      },
+                      truncated: {
+                        type: 'boolean',
+                      },
+                      totalBytes: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                        maximum: 9007199254740991,
+                      },
+                      opaque: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/AgentHistoryRequestOpaqueMetadata',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    required: ['kind', 'totalBytes'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'opaque_compaction',
+                      },
+                      metadata: {
+                        $ref: '#/$defs/AgentHistoryRequestOpaqueMetadata',
+                      },
+                    },
+                    required: ['kind', 'metadata'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'media',
+                      },
+                      media: {
+                        $ref: '#/$defs/AgentHistoryRequestMediaDescriptor',
+                      },
+                    },
+                    required: ['kind', 'media'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'tool_call',
+                      },
+                      toolCallId: {
+                        type: 'string',
+                      },
+                      toolName: {
+                        type: 'string',
+                      },
+                      input: {
+                        type: 'string',
+                      },
+                      inputIsJson: {
+                        type: 'boolean',
+                      },
+                      inputTruncated: {
+                        type: 'boolean',
+                      },
+                      inputTotalBytes: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                        maximum: 9007199254740991,
+                      },
+                      providerExecuted: {
+                        type: ['boolean', 'null'],
+                      },
+                    },
+                    required: ['kind', 'toolCallId', 'toolName', 'input', 'inputTotalBytes'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'tool_result',
+                      },
+                      toolCallId: {
+                        type: 'string',
+                      },
+                      toolName: {
+                        type: 'string',
+                      },
+                      isError: {
+                        type: 'boolean',
+                      },
+                      isNotification: {
+                        type: 'boolean',
+                      },
+                      parts: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/AgentHistoryRequestContextToolOutputPart',
+                        },
+                      },
+                    },
+                    required: ['kind', 'toolCallId', 'toolName', 'parts'],
+                  },
+                ],
+              },
+              AgentHistoryRequestOpaqueMetadata: {
+                type: 'object',
+                properties: {
+                  opaqueType: {
+                    type: 'string',
+                  },
+                  origin: {
+                    type: ['string', 'null'],
+                  },
+                  digest: {
+                    type: 'string',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  replayable: {
+                    type: 'boolean',
+                  },
+                },
+                required: ['opaqueType', 'digest', 'bytes', 'replayable'],
+              },
+              AgentHistoryRequestMediaDescriptor: {
+                type: 'object',
+                properties: {
+                  mediaType: {
+                    type: 'string',
+                  },
+                  bytes: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  width: {
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  height: {
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  handling: {
+                    type: 'string',
+                  },
+                  detail: {
+                    type: ['string', 'null'],
+                  },
+                  mediaRef: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHistoryRequestMediaRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                required: ['mediaType', 'handling'],
+              },
+              AgentHistoryRequestMediaRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'content',
+                      },
+                      digest: {
+                        type: 'string',
+                      },
+                      bytes: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                        maximum: 9007199254740991,
+                      },
+                    },
+                    required: ['kind', 'digest', 'bytes'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'attachment',
+                      },
+                      id: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'id'],
+                  },
+                ],
+              },
+              AgentHistoryRequestContextToolOutputPart: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'text',
+                      },
+                      text: {
+                        type: 'string',
+                      },
+                      truncated: {
+                        type: 'boolean',
+                      },
+                      totalBytes: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                        maximum: 9007199254740991,
+                      },
+                      isJson: {
+                        type: 'boolean',
+                      },
+                    },
+                    required: ['kind', 'text', 'totalBytes'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'media',
+                      },
+                      media: {
+                        $ref: '#/$defs/AgentHistoryRequestMediaDescriptor',
+                      },
+                    },
+                    required: ['kind', 'media'],
+                  },
+                ],
+              },
+              AgentHistoryRequestContextTool: {
+                type: 'object',
+                properties: {
+                  name: {
+                    type: 'string',
+                  },
+                  description: {
+                    type: 'string',
+                  },
+                  inputSchema: true,
+                  contractDigest: {
+                    type: ['string', 'null'],
+                  },
+                  estimatedTokens: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                },
+                required: ['name', 'description', 'inputSchema', 'estimatedTokens'],
               },
             },
           },
@@ -25807,6 +26902,168 @@ export const contracts: {
           },
           resources: {},
         },
+        historyTranscript: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentHistoryTranscriptRead',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+                minLength: 1,
+              },
+              through: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              position: {
+                $ref: '#/$defs/HistoryRowAddress',
+              },
+              transcriptId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              offset: {
+                type: 'integer',
+                format: 'uint',
+                minimum: 0,
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId', 'through', 'position', 'transcriptId', 'offset'],
+            $defs: {
+              HistoryRowAddress: {
+                description:
+                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'live',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'snapshot',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'imported',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      messageOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      partOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
+                  },
+                ],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentHistoryTranscriptPage',
+            type: 'object',
+            properties: {
+              offset: {
+                type: 'integer',
+                format: 'uint',
+                minimum: 0,
+              },
+              totalBytes: {
+                type: 'integer',
+                format: 'uint',
+                minimum: 0,
+              },
+              text: {
+                type: 'string',
+              },
+            },
+            additionalProperties: false,
+            required: ['offset', 'totalBytes', 'text'],
+          },
+          resources: {},
+        },
         hostPermissions: {
           mode: 'query',
           input: {
@@ -26086,6 +27343,21 @@ export const contracts: {
                       kind: {
                         type: 'string',
                         const: 'antigravity',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'deepseek_harness',
                       },
                       path: {
                         type: 'string',
@@ -26488,11 +27760,42 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'path'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'deepseek_harness',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
+                  },
                 ],
               },
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -26682,6 +27985,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -27507,6 +28842,9 @@ export const contracts: {
                   source: {
                     $ref: '#/$defs/AgentImportSourceRef',
                   },
+                  archiveStatusUnknown: {
+                    type: 'boolean',
+                  },
                   entries: {
                     type: 'array',
                     items: {
@@ -27574,9 +28912,12 @@ export const contracts: {
                     type: 'string',
                     const: 'unavailable',
                   },
+                  detail: {
+                    type: ['string', 'null'],
+                  },
                 },
-                required: ['kind'],
                 additionalProperties: false,
+                required: ['kind'],
               },
               {
                 type: 'object',
@@ -27585,9 +28926,12 @@ export const contracts: {
                     type: 'string',
                     const: 'invalid',
                   },
+                  detail: {
+                    type: ['string', 'null'],
+                  },
                 },
-                required: ['kind'],
                 additionalProperties: false,
+                required: ['kind'],
               },
             ],
             $defs: {
@@ -27679,6 +29023,21 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'path'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'deepseek_harness',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
+                  },
                 ],
               },
               AgentImportSourceRef: {
@@ -27759,6 +29118,9 @@ export const contracts: {
                     minimum: 0,
                   },
                   incompleteTail: {
+                    type: 'boolean',
+                  },
+                  attachmentsUnavailable: {
                     type: 'boolean',
                   },
                   items: {
@@ -27847,6 +29209,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -28036,6 +29414,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -29891,6 +31301,10 @@ export const contracts: {
             title: 'AgentJoinRoom',
             type: 'object',
             properties: {
+              newAgent: {
+                type: 'boolean',
+                default: false,
+              },
               uri: {
                 type: 'string',
                 minLength: 1,
@@ -29952,6 +31366,12 @@ export const contracts: {
               AgentJoinedRoomSummary: {
                 type: 'object',
                 properties: {
+                  canArchiveAgent: {
+                    type: 'boolean',
+                  },
+                  activity: {
+                    $ref: '#/$defs/AgentRoomParticipantActivity',
+                  },
                   sessionId: {
                     type: 'string',
                   },
@@ -29982,6 +31402,7 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: [
+                  'activity',
                   'sessionId',
                   'membershipId',
                   'title',
@@ -29991,6 +31412,10 @@ export const contracts: {
                   'mode',
                   'name',
                 ],
+              },
+              AgentRoomParticipantActivity: {
+                type: 'string',
+                enum: ['idle', 'working', 'waiting'],
               },
               AgentRoomInviteMode: {
                 type: 'string',
@@ -30004,12 +31429,16 @@ export const contracts: {
           mode: 'mutation',
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentRoomStateRead',
+            title: 'AgentLeaveRoom',
             type: 'object',
             properties: {
               sessionId: {
                 type: 'string',
                 minLength: 1,
+              },
+              archiveAgent: {
+                type: 'boolean',
+                default: false,
               },
             },
             additionalProperties: false,
@@ -30281,6 +31710,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -30470,6 +31915,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -32916,6 +34393,17 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
                 ],
               },
               ExecutionIdentity: {
@@ -33332,6 +34820,15 @@ export const contracts: {
                   roleSlug: {
                     type: ['string', 'null'],
                   },
+                  backendLabel: {
+                    type: ['string', 'null'],
+                  },
+                  sharedRooms: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentRoomSharedRoom',
+                    },
+                  },
                   workspacePath: {
                     type: 'string',
                   },
@@ -33363,6 +34860,19 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['sessionId', 'title', 'workspacePath', 'activity'],
+              },
+              AgentRoomSharedRoom: {
+                type: 'object',
+                properties: {
+                  sessionId: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['sessionId', 'title'],
               },
               AgentRoomParticipantActivity: {
                 type: 'string',
@@ -33747,6 +35257,19 @@ export const contracts: {
                       },
                     ],
                   },
+                  forwarded: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HistoryTranscriptRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  isReply: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
                 required: ['text', 'truncated'],
@@ -33764,6 +35287,22 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['text'],
+              },
+              HistoryTranscriptRef: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  count: {
+                    type: 'integer',
+                    format: 'uint',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'count'],
               },
               HistoryTurnRecommendations: {
                 type: 'object',
@@ -34039,23 +35578,44 @@ export const contracts: {
                     required: ['kind', 'goalId', 'objective'],
                   },
                   {
-                    description: 'A worker conversation created by the Bot finished a run.',
+                    description:
+                      'A worker conversation created by Baka finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'bot_worker',
+                        const: 'baka_worker',
                       },
                       sessionId: {
                         type: 'string',
+                      },
+                      runId: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/RunId',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
                       },
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
                   },
                   {
-                    description:
-                      'A scheduled investigation submitted findings for the Bot to review.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'work_facts_delta',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
+                  {
+                    description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -34068,6 +35628,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
                   },
                 ],
               },
@@ -35400,23 +36977,44 @@ export const contracts: {
                     required: ['kind', 'goalId', 'objective'],
                   },
                   {
-                    description: 'A worker conversation created by the Bot finished a run.',
+                    description:
+                      'A worker conversation created by Baka finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'bot_worker',
+                        const: 'baka_worker',
                       },
                       sessionId: {
                         type: 'string',
+                      },
+                      runId: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/RunId',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
                       },
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
                   },
                   {
-                    description:
-                      'A scheduled investigation submitted findings for the Bot to review.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'work_facts_delta',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
+                  {
+                    description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -35429,6 +37027,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
                   },
                 ],
               },
@@ -35546,6 +37161,17 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
                   },
                 ],
               },
@@ -36306,30 +37932,24 @@ export const contracts: {
             },
             $defs: {
               LoadedMemory: {
-                description:
-                  'The exact assertion and management revision admitted to a Run, in projection order.',
                 type: 'object',
                 properties: {
-                  scope: {
-                    type: 'string',
-                  },
                   id: {
                     type: 'string',
-                    format: 'uuid',
                   },
-                  revision: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
+                  content: {
+                    type: 'string',
                   },
-                  assertion: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
+                  kind: {
+                    $ref: '#/$defs/LoadedMemoryKind',
                   },
                 },
                 additionalProperties: false,
-                required: ['scope', 'id', 'revision', 'assertion'],
+                required: ['id', 'content', 'kind'],
+              },
+              LoadedMemoryKind: {
+                type: 'string',
+                enum: ['pinned', 'active'],
               },
             },
           },
@@ -36523,11 +38143,298 @@ export const contracts: {
           },
           resources: {},
         },
-        markBotRead: {
+        manageMemory: {
           mode: 'mutation',
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotMarkRead',
+            title: 'ManageMemory',
+            type: 'object',
+            properties: {
+              action: {
+                $ref: '#/$defs/ManageMemoryAction',
+              },
+              id: {
+                type: ['string', 'null'],
+              },
+              content: {
+                type: ['string', 'null'],
+              },
+              pinned: {
+                type: ['boolean', 'null'],
+              },
+              expiresInDays: {
+                type: ['integer', 'null'],
+                format: 'uint32',
+                minimum: 0,
+              },
+              expiresDate: {
+                type: ['string', 'null'],
+              },
+              clearExpiry: {
+                type: 'boolean',
+                default: false,
+              },
+              pinnedOnly: {
+                type: 'boolean',
+                default: false,
+              },
+              query: {
+                type: ['string', 'null'],
+              },
+              limit: {
+                type: ['integer', 'null'],
+                format: 'uint32',
+                minimum: 0,
+              },
+            },
+            additionalProperties: false,
+            required: ['action'],
+            $defs: {
+              ManageMemoryAction: {
+                oneOf: [
+                  {
+                    description: 'Save a concise, self-contained personal memory.',
+                    type: 'string',
+                    const: 'add',
+                  },
+                  {
+                    description: 'Update an existing memory by short ID prefix or full ID.',
+                    type: 'string',
+                    const: 'update',
+                  },
+                  {
+                    description: 'Permanently delete a memory by short ID prefix or full ID.',
+                    type: 'string',
+                    const: 'delete',
+                  },
+                  {
+                    description: 'List or search existing memories cleanly without chat noise.',
+                    type: 'string',
+                    const: 'list',
+                  },
+                ],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ManageMemoryResult',
+            type: 'object',
+            properties: {
+              ok: {
+                type: 'boolean',
+              },
+              id: {
+                type: ['string', 'null'],
+              },
+              pinned: {
+                type: ['boolean', 'null'],
+              },
+              expiresAt: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+              },
+              counts: {
+                $ref: '#/$defs/MemoryCounts',
+              },
+              entries: {
+                type: ['array', 'null'],
+                items: {
+                  $ref: '#/$defs/ManageMemoryListItem',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['ok', 'counts'],
+            $defs: {
+              MemoryCounts: {
+                type: 'object',
+                properties: {
+                  pinned: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  maxPinned: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  hot: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  total: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['pinned', 'maxPinned', 'hot', 'total'],
+              },
+              ManageMemoryListItem: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  content: {
+                    type: 'string',
+                  },
+                  pinned: {
+                    type: 'boolean',
+                  },
+                  source: {
+                    $ref: '#/$defs/MemorySource',
+                  },
+                  createdAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  expiresAt: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'content', 'pinned', 'source', 'createdAt'],
+              },
+              MemorySource: {
+                type: 'string',
+                enum: ['user', 'baka'],
+              },
+            },
+          },
+          resources: {},
+        },
+        manageMemoryList: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ManageMemoryList',
+            type: 'object',
+            properties: {
+              pinnedOnly: {
+                type: 'boolean',
+                default: false,
+              },
+              query: {
+                type: ['string', 'null'],
+              },
+              limit: {
+                type: ['integer', 'null'],
+                format: 'uint32',
+                minimum: 0,
+              },
+            },
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ManageMemoryResult',
+            type: 'object',
+            properties: {
+              ok: {
+                type: 'boolean',
+              },
+              id: {
+                type: ['string', 'null'],
+              },
+              pinned: {
+                type: ['boolean', 'null'],
+              },
+              expiresAt: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+              },
+              counts: {
+                $ref: '#/$defs/MemoryCounts',
+              },
+              entries: {
+                type: ['array', 'null'],
+                items: {
+                  $ref: '#/$defs/ManageMemoryListItem',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['ok', 'counts'],
+            $defs: {
+              MemoryCounts: {
+                type: 'object',
+                properties: {
+                  pinned: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  maxPinned: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  hot: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  total: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['pinned', 'maxPinned', 'hot', 'total'],
+              },
+              ManageMemoryListItem: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  content: {
+                    type: 'string',
+                  },
+                  pinned: {
+                    type: 'boolean',
+                  },
+                  source: {
+                    $ref: '#/$defs/MemorySource',
+                  },
+                  createdAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  expiresAt: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'content', 'pinned', 'source', 'createdAt'],
+              },
+              MemorySource: {
+                type: 'string',
+                enum: ['user', 'baka'],
+              },
+            },
+          },
+          resources: {},
+        },
+        markBakaRead: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentBakaMarkRead',
             description:
               'Acknowledge only the outbox sequence actually exposed in the foreground UI.',
             type: 'object',
@@ -36547,7 +38454,7 @@ export const contracts: {
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotOutbox',
+            title: 'AgentBakaOutbox',
             type: 'object',
             properties: {
               enabled: {
@@ -36555,15 +38462,15 @@ export const contracts: {
               },
               sessionId: {
                 description:
-                  'The registered Bot Session, including while archived or awaiting replacement.',
+                  'The registered Baka Session, including while archived or awaiting replacement.',
                 type: ['string', 'null'],
               },
               activeSessionId: {
-                description: 'On the unscoped outbox, the Session that openBot would reuse.',
+                description: 'On the unscoped outbox, the Session that openBaka would reuse.',
                 type: ['string', 'null'],
               },
-              isBot: {
-                description: 'Whether the Session that was read is, or once was, a Bot Session.',
+              isBaka: {
+                description: 'Whether the Session that was read is, or once was, a Baka Session.',
                 type: 'boolean',
               },
               through: {
@@ -36576,7 +38483,7 @@ export const contracts: {
                 description: 'Updates existing messages without advancing the unread cursor.',
                 anyOf: [
                   {
-                    $ref: '#/$defs/AgentBotDiscoveryLink',
+                    $ref: '#/$defs/AgentBakaDiscoveryLink',
                   },
                   {
                     type: 'null',
@@ -36588,7 +38495,7 @@ export const contracts: {
                   "Updates an existing message's inline choice resolution without advancing the unread cursor.",
                 anyOf: [
                   {
-                    $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                    $ref: '#/$defs/AgentBakaChoiceResolutionUpdate',
                   },
                   {
                     type: 'null',
@@ -36600,20 +38507,20 @@ export const contracts: {
                   'Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice\nresolutions (including dismissals) so watch coalescing applies multiple cards losslessly.',
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                  $ref: '#/$defs/AgentBakaChoiceResolutionUpdate',
                 },
               },
               openChoices: {
                 description: 'Currently open choice cards (unresolved), ordered by sequence.',
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotOpenChoice',
+                  $ref: '#/$defs/AgentBakaOpenChoice',
                 },
               },
               messages: {
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotMessage',
+                  $ref: '#/$defs/AgentBakaMessage',
                 },
                 maxItems: 100,
               },
@@ -36645,11 +38552,11 @@ export const contracts: {
               },
             },
             additionalProperties: false,
-            required: ['enabled', 'isBot', 'through', 'messages', 'readThrough', 'preview'],
+            required: ['enabled', 'isBaka', 'through', 'messages', 'readThrough', 'preview'],
             $defs: {
-              AgentBotDiscoveryLink: {
+              AgentBakaDiscoveryLink: {
                 description:
-                  'Most recent discovery association added after a Bot message was published.',
+                  'Most recent discovery association added after a Baka message was published.',
                 type: 'object',
                 properties: {
                   revision: {
@@ -36686,7 +38593,7 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['recordId', 'workerSessionId', 'workerTurnId'],
               },
-              AgentBotChoiceResolutionUpdate: {
+              AgentBakaChoiceResolutionUpdate: {
                 description:
                   'Most recent inline choice resolution written in place without advancing the unread cursor.',
                 type: 'object',
@@ -36708,15 +38615,15 @@ export const contracts: {
                     type: 'string',
                   },
                   resolution: {
-                    $ref: '#/$defs/AgentBotChoiceResolution',
+                    $ref: '#/$defs/AgentBakaChoiceResolution',
                   },
                 },
                 additionalProperties: false,
                 required: ['revision', 'sequence', 'choiceId', 'resolution'],
               },
-              AgentBotChoiceResolution: {
+              AgentBakaChoiceResolution: {
                 description:
-                  'Durable terminal record on a `BotChoicePrompt` (user decision or dismissal).',
+                  'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
                   selectedOptionIds: {
@@ -36753,7 +38660,7 @@ export const contracts: {
                       'Present when this card was closed without a user decision (optional reason stored in `note`).',
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoiceDismissActor',
+                        $ref: '#/$defs/AgentBakaChoiceDismissActor',
                       },
                       {
                         type: 'null',
@@ -36764,14 +38671,14 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
               },
-              AgentBotChoiceDismissActor: {
-                description: 'Who dismissed an open Bot choice card without submitting a choice.',
+              AgentBakaChoiceDismissActor: {
+                description: 'Who dismissed an open Baka choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user'],
+                enum: ['baka', 'user', 'system'],
               },
-              AgentBotOpenChoice: {
+              AgentBakaOpenChoice: {
                 description:
-                  'Currently open Bot choice card indexed in sequence order for O(1) action-queue reads.',
+                  'Currently open Baka choice card indexed in sequence order for O(1) action-queue reads.',
                 type: 'object',
                 properties: {
                   sequence: {
@@ -36787,15 +38694,15 @@ export const contracts: {
                     format: 'int64',
                   },
                   choices: {
-                    $ref: '#/$defs/AgentBotChoicePrompt',
+                    $ref: '#/$defs/AgentBakaChoicePrompt',
                   },
                 },
                 additionalProperties: false,
                 required: ['sequence', 'at', 'choices'],
               },
-              AgentBotChoicePrompt: {
+              AgentBakaChoicePrompt: {
                 description:
-                  'Non-blocking structured decision prompt attached to a Bot outbox message.',
+                  'Non-blocking structured decision prompt attached to a Baka outbox message.',
                 type: 'object',
                 properties: {
                   id: {
@@ -36805,12 +38712,12 @@ export const contracts: {
                     type: 'string',
                   },
                   mode: {
-                    $ref: '#/$defs/AgentBotChoiceMode',
+                    $ref: '#/$defs/AgentBakaChoiceMode',
                   },
                   options: {
                     type: 'array',
                     items: {
-                      $ref: '#/$defs/AgentBotChoiceOption',
+                      $ref: '#/$defs/AgentBakaChoiceOption',
                     },
                   },
                   allowOther: {
@@ -36820,7 +38727,7 @@ export const contracts: {
                   resolution: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoiceResolution',
+                        $ref: '#/$defs/AgentBakaChoiceResolution',
                       },
                       {
                         type: 'null',
@@ -36831,13 +38738,13 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['id', 'prompt', 'mode', 'options'],
               },
-              AgentBotChoiceMode: {
-                description: 'Selection cardinality for an inline Bot decision prompt.',
+              AgentBakaChoiceMode: {
+                description: 'Selection cardinality for an inline Baka decision prompt.',
                 type: 'string',
                 enum: ['single', 'multi'],
               },
-              AgentBotChoiceOption: {
-                description: 'One selectable option inside a `BotChoicePrompt`.',
+              AgentBakaChoiceOption: {
+                description: 'One selectable option inside a `BakaChoicePrompt`.',
                 type: 'object',
                 properties: {
                   id: {
@@ -36853,13 +38760,13 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['id', 'label'],
               },
-              AgentBotMessage: {
-                description: 'One message the Bot deliberately sent to its user.',
+              AgentBakaMessage: {
+                description: 'One message the Baka deliberately sent to its user.',
                 type: 'object',
                 properties: {
                   discovery: {
                     description:
-                      'Original investigation behind this publication, independent of later Bot Turns.',
+                      'Original investigation behind this publication, independent of later Baka Turns.',
                     anyOf: [
                       {
                         $ref: '#/$defs/AgentDiscoveryPublication',
@@ -36892,7 +38799,7 @@ export const contracts: {
                     description: 'Optional attachments delivered alongside or instead of text.',
                     type: 'array',
                     items: {
-                      $ref: '#/$defs/AgentBotAttachment',
+                      $ref: '#/$defs/AgentBakaAttachment',
                     },
                   },
                   choices: {
@@ -36900,7 +38807,17 @@ export const contracts: {
                       'Optional non-blocking inline choice card attached to this message.',
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoicePrompt',
+                        $ref: '#/$defs/AgentBakaChoicePrompt',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  handoff: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBakaHandoff',
                       },
                       {
                         type: 'null',
@@ -36917,13 +38834,18 @@ export const contracts: {
                       "The Turn whose work sent this message, so clients can show it as that\nTurn's reply.",
                     type: ['string', 'null'],
                   },
+                  replyToMessageId: {
+                    description:
+                      'Optional user message ID in this Baka session that this message explicitly replies to.\nHost-validated at publish time; omitted for ordinary adjacent Q&A.',
+                    type: ['string', 'null'],
+                  },
                 },
                 additionalProperties: false,
                 required: ['sequence', 'messageId', 'index', 'text', 'at'],
               },
-              AgentBotAttachment: {
+              AgentBakaAttachment: {
                 description:
-                  'One attachment delivered by the Bot inside a `SendUser` message.\nAlways owned by the Bot Session itself (zero-byte projected via `CopyArtifact`).',
+                  'One attachment delivered by the Baka inside a `SendUser` message.\nAlways owned by the Baka Session itself (zero-byte projected via `CopyArtifact`).',
                 type: 'object',
                 properties: {
                   id: {
@@ -36951,6 +38873,27 @@ export const contracts: {
               AttachmentKind: {
                 type: 'string',
                 enum: ['image', 'audio', 'video', 'pdf', 'doc', 'code', 'other'],
+              },
+              AgentBakaHandoff: {
+                type: 'object',
+                properties: {
+                  rootId: {
+                    type: ['string', 'null'],
+                    minLength: 1,
+                  },
+                  sessionId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  title: {
+                    type: ['string', 'null'],
+                  },
+                  summary: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['sessionId'],
               },
             },
           },
@@ -37012,6 +38955,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -37201,6 +39160,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -37961,69 +39952,34 @@ export const contracts: {
             title: 'MemoriesRead',
             type: 'object',
             properties: {
-              scope: {
-                $ref: '#/$defs/MemoryScope',
+              filter: {
+                $ref: '#/$defs/MemoriesFilter',
+                default: 'all',
               },
-              after: {
+              query: {
                 type: ['string', 'null'],
-                format: 'uuid',
+              },
+              includeExpired: {
+                type: 'boolean',
+                default: false,
+              },
+              offset: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                default: 0,
               },
               limit: {
-                type: 'integer',
+                type: ['integer', 'null'],
                 format: 'uint32',
                 minimum: 0,
               },
             },
             additionalProperties: false,
-            required: ['scope', 'limit'],
             $defs: {
-              MemoryScope: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'personal',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'project',
-                      },
-                      sessionId: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'sessionId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'registered_project',
-                      },
-                      projectId: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      path: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'projectId', 'path'],
-                  },
-                ],
+              MemoriesFilter: {
+                type: 'string',
+                enum: ['all', 'pinned'],
               },
             },
           },
@@ -38032,149 +39988,81 @@ export const contracts: {
             title: 'MemoryPage',
             type: 'object',
             properties: {
-              records: {
+              entries: {
                 type: 'array',
                 items: {
                   $ref: '#/$defs/MemoryRecord',
                 },
               },
-              next: {
-                type: ['string', 'null'],
-                format: 'uuid',
+              total: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              nextOffset: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+              },
+              pinnedCount: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                default: 0,
+              },
+              maxPinned: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                default: 0,
               },
             },
             additionalProperties: false,
-            required: ['records'],
+            required: ['entries', 'total'],
             $defs: {
               MemoryRecord: {
                 type: 'object',
                 properties: {
-                  assertion: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
                   id: {
                     type: 'string',
-                    format: 'uuid',
                   },
-                  revision: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  mode: {
-                    $ref: '#/$defs/MemoryMode',
-                  },
-                  state: {
-                    $ref: '#/$defs/MemoryState',
-                  },
-                  body: {
+                  content: {
                     type: 'string',
                   },
-                  metadata: {
-                    $ref: '#/$defs/MemoryMetadata',
+                  pinned: {
+                    type: 'boolean',
+                  },
+                  source: {
+                    $ref: '#/$defs/MemorySource',
+                  },
+                  sourceSessionId: {
+                    type: ['string', 'null'],
+                  },
+                  sourceMessageId: {
+                    type: ['string', 'null'],
+                  },
+                  expiresAt: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
                   },
                   createdAt: {
                     type: 'integer',
-                    format: 'int64',
+                    format: 'uint64',
+                    minimum: 0,
                   },
-                  modifiedAt: {
+                  updatedAt: {
                     type: 'integer',
-                    format: 'int64',
+                    format: 'uint64',
+                    minimum: 0,
                   },
                 },
                 additionalProperties: false,
-                required: [
-                  'assertion',
-                  'id',
-                  'revision',
-                  'mode',
-                  'state',
-                  'body',
-                  'metadata',
-                  'createdAt',
-                  'modifiedAt',
-                ],
+                required: ['id', 'content', 'pinned', 'source', 'createdAt', 'updatedAt'],
               },
-              MemoryMode: {
+              MemorySource: {
                 type: 'string',
-                enum: ['auto_recall', 'user_recall', 'user_always'],
-              },
-              MemoryState: {
-                type: 'string',
-                enum: ['active', 'suppressed'],
-              },
-              MemoryMetadata: {
-                type: 'object',
-                properties: {
-                  kind: {
-                    $ref: '#/$defs/MemoryKind',
-                  },
-                  statement: {
-                    $ref: '#/$defs/MemoryStatement',
-                  },
-                  temporal: {
-                    $ref: '#/$defs/MemoryTemporal',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'statement', 'temporal'],
-              },
-              MemoryKind: {
-                type: 'string',
-                enum: ['unspecified', 'fact', 'preference', 'instruction'],
-              },
-              MemoryStatement: {
-                type: 'string',
-                enum: ['unspecified', 'assertion', 'preference', 'intention'],
-              },
-              MemoryTemporal: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'unspecified',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'timeless',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    description:
-                      'Half-open validity interval in Unix milliseconds; no end means unbounded.',
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'interval',
-                      },
-                      start: {
-                        type: 'integer',
-                        format: 'int64',
-                      },
-                      end: {
-                        type: ['integer', 'null'],
-                        format: 'int64',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'start'],
-                  },
-                ],
+                enum: ['user', 'baka'],
               },
             },
           },
@@ -38187,66 +40075,12 @@ export const contracts: {
             title: 'MemoryRead',
             type: 'object',
             properties: {
-              scope: {
-                $ref: '#/$defs/MemoryScope',
-              },
               id: {
                 type: 'string',
-                format: 'uuid',
               },
             },
             additionalProperties: false,
-            required: ['scope', 'id'],
-            $defs: {
-              MemoryScope: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'personal',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'project',
-                      },
-                      sessionId: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'sessionId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'registered_project',
-                      },
-                      projectId: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      path: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'projectId', 'path'],
-                  },
-                ],
-              },
-            },
+            required: ['id'],
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
@@ -38263,976 +40097,48 @@ export const contracts: {
               MemoryRecord: {
                 type: 'object',
                 properties: {
-                  assertion: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
                   id: {
                     type: 'string',
-                    format: 'uuid',
                   },
-                  revision: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  mode: {
-                    $ref: '#/$defs/MemoryMode',
-                  },
-                  state: {
-                    $ref: '#/$defs/MemoryState',
-                  },
-                  body: {
+                  content: {
                     type: 'string',
                   },
-                  metadata: {
-                    $ref: '#/$defs/MemoryMetadata',
-                  },
-                  createdAt: {
-                    type: 'integer',
-                    format: 'int64',
-                  },
-                  modifiedAt: {
-                    type: 'integer',
-                    format: 'int64',
-                  },
-                },
-                additionalProperties: false,
-                required: [
-                  'assertion',
-                  'id',
-                  'revision',
-                  'mode',
-                  'state',
-                  'body',
-                  'metadata',
-                  'createdAt',
-                  'modifiedAt',
-                ],
-              },
-              MemoryMode: {
-                type: 'string',
-                enum: ['auto_recall', 'user_recall', 'user_always'],
-              },
-              MemoryState: {
-                type: 'string',
-                enum: ['active', 'suppressed'],
-              },
-              MemoryMetadata: {
-                type: 'object',
-                properties: {
-                  kind: {
-                    $ref: '#/$defs/MemoryKind',
-                  },
-                  statement: {
-                    $ref: '#/$defs/MemoryStatement',
-                  },
-                  temporal: {
-                    $ref: '#/$defs/MemoryTemporal',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'statement', 'temporal'],
-              },
-              MemoryKind: {
-                type: 'string',
-                enum: ['unspecified', 'fact', 'preference', 'instruction'],
-              },
-              MemoryStatement: {
-                type: 'string',
-                enum: ['unspecified', 'assertion', 'preference', 'intention'],
-              },
-              MemoryTemporal: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'unspecified',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'timeless',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    description:
-                      'Half-open validity interval in Unix milliseconds; no end means unbounded.',
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'interval',
-                      },
-                      start: {
-                        type: 'integer',
-                        format: 'int64',
-                      },
-                      end: {
-                        type: ['integer', 'null'],
-                        format: 'int64',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'start'],
-                  },
-                ],
-              },
-            },
-          },
-          resources: {},
-        },
-        memoryEvidence: {
-          mode: 'query',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'MemoryEvidenceRead',
-            type: 'object',
-            properties: {
-              scope: {
-                $ref: '#/$defs/MemoryScope',
-              },
-              id: {
-                type: 'string',
-                format: 'uuid',
-              },
-              assertion: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 0,
-              },
-              after: {
-                type: ['integer', 'null'],
-                format: 'uint64',
-                minimum: 0,
-              },
-              limit: {
-                type: 'integer',
-                format: 'uint32',
-                minimum: 0,
-              },
-            },
-            additionalProperties: false,
-            required: ['scope', 'id', 'assertion', 'limit'],
-            $defs: {
-              MemoryScope: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'personal',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'project',
-                      },
-                      sessionId: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'sessionId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'registered_project',
-                      },
-                      projectId: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      path: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'projectId', 'path'],
-                  },
-                ],
-              },
-            },
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'MemoryEvidencePage',
-            type: 'object',
-            properties: {
-              evidence: {
-                type: 'array',
-                items: {
-                  $ref: '#/$defs/MemoryEvidence',
-                },
-              },
-              next: {
-                type: ['integer', 'null'],
-                format: 'uint64',
-                minimum: 0,
-              },
-            },
-            additionalProperties: false,
-            required: ['evidence'],
-            $defs: {
-              MemoryEvidence: {
-                type: 'object',
-                properties: {
-                  id: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
+                  pinned: {
+                    type: 'boolean',
                   },
                   source: {
                     $ref: '#/$defs/MemorySource',
                   },
-                },
-                additionalProperties: false,
-                required: ['id', 'source'],
-              },
-              MemorySource: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'conversation',
-                      },
-                      reference: {
-                        $ref: '#/$defs/MemoryEvidenceReference',
-                      },
-                      observedAt: {
-                        type: 'integer',
-                        format: 'int64',
-                      },
-                      operationId: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'reference', 'observedAt', 'operationId'],
+                  sourceSessionId: {
+                    type: ['string', 'null'],
                   },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'user_operation',
-                      },
-                      operationId: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      observedAt: {
-                        type: 'integer',
-                        format: 'int64',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'operationId', 'observedAt'],
+                  sourceMessageId: {
+                    type: ['string', 'null'],
                   },
-                ],
-              },
-              MemoryEvidenceReference: {
-                type: 'object',
-                properties: {
-                  sessionId: {
-                    type: 'string',
-                  },
-                  sequence: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  itemIndex: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  factId: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  fingerprint: {
-                    type: 'string',
-                  },
-                  start: {
-                    description: 'UTF-8 byte offsets into the immutable message text.',
-                    type: 'integer',
-                    format: 'uint32',
-                    minimum: 0,
-                  },
-                  end: {
-                    type: 'integer',
-                    format: 'uint32',
-                    minimum: 0,
-                  },
-                  quote: {
-                    type: 'string',
-                  },
-                },
-                additionalProperties: false,
-                required: [
-                  'sessionId',
-                  'sequence',
-                  'itemIndex',
-                  'factId',
-                  'fingerprint',
-                  'start',
-                  'end',
-                  'quote',
-                ],
-              },
-            },
-          },
-          resources: {},
-        },
-        memoryHistory: {
-          mode: 'query',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'MemoryHistoryRead',
-            type: 'object',
-            properties: {
-              scope: {
-                $ref: '#/$defs/MemoryScope',
-              },
-              id: {
-                type: 'string',
-                format: 'uuid',
-              },
-              after: {
-                type: ['integer', 'null'],
-                format: 'uint64',
-                minimum: 0,
-              },
-              limit: {
-                type: 'integer',
-                format: 'uint32',
-                minimum: 0,
-              },
-            },
-            additionalProperties: false,
-            required: ['scope', 'id', 'limit'],
-            $defs: {
-              MemoryScope: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'personal',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'project',
-                      },
-                      sessionId: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'sessionId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'registered_project',
-                      },
-                      projectId: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      path: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'projectId', 'path'],
-                  },
-                ],
-              },
-            },
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'MemoryHistoryPage',
-            type: 'object',
-            properties: {
-              versions: {
-                type: 'array',
-                items: {
-                  $ref: '#/$defs/MemoryVersion',
-                },
-              },
-              next: {
-                type: ['integer', 'null'],
-                format: 'uint64',
-                minimum: 0,
-              },
-            },
-            additionalProperties: false,
-            required: ['versions'],
-            $defs: {
-              MemoryVersion: {
-                type: 'object',
-                properties: {
-                  revision: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  body: {
-                    type: 'string',
-                  },
-                  metadata: {
-                    $ref: '#/$defs/MemoryMetadata',
-                  },
-                  source: {
-                    $ref: '#/$defs/MemorySource',
-                  },
-                  generation: {
-                    $ref: '#/$defs/MemoryGeneration',
-                  },
-                  corrects: {
+                  expiresAt: {
                     type: ['integer', 'null'],
                     format: 'uint64',
                     minimum: 0,
                   },
-                },
-                additionalProperties: false,
-                required: ['revision', 'body', 'metadata', 'source', 'generation'],
-              },
-              MemoryMetadata: {
-                type: 'object',
-                properties: {
-                  kind: {
-                    $ref: '#/$defs/MemoryKind',
-                  },
-                  statement: {
-                    $ref: '#/$defs/MemoryStatement',
-                  },
-                  temporal: {
-                    $ref: '#/$defs/MemoryTemporal',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'statement', 'temporal'],
-              },
-              MemoryKind: {
-                type: 'string',
-                enum: ['unspecified', 'fact', 'preference', 'instruction'],
-              },
-              MemoryStatement: {
-                type: 'string',
-                enum: ['unspecified', 'assertion', 'preference', 'intention'],
-              },
-              MemoryTemporal: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'unspecified',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'timeless',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    description:
-                      'Half-open validity interval in Unix milliseconds; no end means unbounded.',
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'interval',
-                      },
-                      start: {
-                        type: 'integer',
-                        format: 'int64',
-                      },
-                      end: {
-                        type: ['integer', 'null'],
-                        format: 'int64',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'start'],
-                  },
-                ],
-              },
-              MemorySource: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'conversation',
-                      },
-                      reference: {
-                        $ref: '#/$defs/MemoryEvidenceReference',
-                      },
-                      observedAt: {
-                        type: 'integer',
-                        format: 'int64',
-                      },
-                      operationId: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'reference', 'observedAt', 'operationId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'user_operation',
-                      },
-                      operationId: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      observedAt: {
-                        type: 'integer',
-                        format: 'int64',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'operationId', 'observedAt'],
-                  },
-                ],
-              },
-              MemoryEvidenceReference: {
-                type: 'object',
-                properties: {
-                  sessionId: {
-                    type: 'string',
-                  },
-                  sequence: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  itemIndex: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  factId: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  fingerprint: {
-                    type: 'string',
-                  },
-                  start: {
-                    description: 'UTF-8 byte offsets into the immutable message text.',
-                    type: 'integer',
-                    format: 'uint32',
-                    minimum: 0,
-                  },
-                  end: {
-                    type: 'integer',
-                    format: 'uint32',
-                    minimum: 0,
-                  },
-                  quote: {
-                    type: 'string',
-                  },
-                },
-                additionalProperties: false,
-                required: [
-                  'sessionId',
-                  'sequence',
-                  'itemIndex',
-                  'factId',
-                  'fingerprint',
-                  'start',
-                  'end',
-                  'quote',
-                ],
-              },
-              MemoryGeneration: {
-                type: 'string',
-                enum: ['user_input', 'extraction'],
-              },
-            },
-          },
-          resources: {},
-        },
-        memorySection: {
-          mode: 'query',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'MemorySectionRead',
-            type: 'object',
-            properties: {
-              scope: {
-                $ref: '#/$defs/MemoryScope',
-              },
-              section: {
-                $ref: '#/$defs/MemorySection',
-              },
-              after: {
-                type: ['string', 'null'],
-                format: 'uuid',
-              },
-              limit: {
-                type: 'integer',
-                format: 'uint32',
-                minimum: 0,
-              },
-            },
-            additionalProperties: false,
-            required: ['scope', 'section', 'limit'],
-            $defs: {
-              MemoryScope: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'personal',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'project',
-                      },
-                      sessionId: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'sessionId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'registered_project',
-                      },
-                      projectId: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      path: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'projectId', 'path'],
-                  },
-                ],
-              },
-              MemorySection: {
-                type: 'string',
-                enum: ['always', 'automatic'],
-              },
-            },
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'MemoryPage',
-            type: 'object',
-            properties: {
-              records: {
-                type: 'array',
-                items: {
-                  $ref: '#/$defs/MemoryRecord',
-                },
-              },
-              next: {
-                type: ['string', 'null'],
-                format: 'uuid',
-              },
-            },
-            additionalProperties: false,
-            required: ['records'],
-            $defs: {
-              MemoryRecord: {
-                type: 'object',
-                properties: {
-                  assertion: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  mode: {
-                    $ref: '#/$defs/MemoryMode',
-                  },
-                  state: {
-                    $ref: '#/$defs/MemoryState',
-                  },
-                  body: {
-                    type: 'string',
-                  },
-                  metadata: {
-                    $ref: '#/$defs/MemoryMetadata',
-                  },
                   createdAt: {
                     type: 'integer',
-                    format: 'int64',
+                    format: 'uint64',
+                    minimum: 0,
                   },
-                  modifiedAt: {
+                  updatedAt: {
                     type: 'integer',
-                    format: 'int64',
+                    format: 'uint64',
+                    minimum: 0,
                   },
                 },
                 additionalProperties: false,
-                required: [
-                  'assertion',
-                  'id',
-                  'revision',
-                  'mode',
-                  'state',
-                  'body',
-                  'metadata',
-                  'createdAt',
-                  'modifiedAt',
-                ],
+                required: ['id', 'content', 'pinned', 'source', 'createdAt', 'updatedAt'],
               },
-              MemoryMode: {
+              MemorySource: {
                 type: 'string',
-                enum: ['auto_recall', 'user_recall', 'user_always'],
-              },
-              MemoryState: {
-                type: 'string',
-                enum: ['active', 'suppressed'],
-              },
-              MemoryMetadata: {
-                type: 'object',
-                properties: {
-                  kind: {
-                    $ref: '#/$defs/MemoryKind',
-                  },
-                  statement: {
-                    $ref: '#/$defs/MemoryStatement',
-                  },
-                  temporal: {
-                    $ref: '#/$defs/MemoryTemporal',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'statement', 'temporal'],
-              },
-              MemoryKind: {
-                type: 'string',
-                enum: ['unspecified', 'fact', 'preference', 'instruction'],
-              },
-              MemoryStatement: {
-                type: 'string',
-                enum: ['unspecified', 'assertion', 'preference', 'intention'],
-              },
-              MemoryTemporal: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'unspecified',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'timeless',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    description:
-                      'Half-open validity interval in Unix milliseconds; no end means unbounded.',
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'interval',
-                      },
-                      start: {
-                        type: 'integer',
-                        format: 'int64',
-                      },
-                      end: {
-                        type: ['integer', 'null'],
-                        format: 'int64',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'start'],
-                  },
-                ],
+                enum: ['user', 'baka'],
               },
             },
-          },
-          resources: {},
-        },
-        memorySource: {
-          mode: 'query',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'MemorySourceSelection',
-            type: 'object',
-            properties: {
-              sessionId: {
-                type: 'string',
-              },
-              sequence: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 0,
-              },
-              itemIndex: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 0,
-              },
-              start: {
-                type: 'integer',
-                format: 'uint32',
-                minimum: 0,
-              },
-              end: {
-                type: 'integer',
-                format: 'uint32',
-                minimum: 0,
-              },
-              quote: {
-                type: 'string',
-              },
-            },
-            additionalProperties: false,
-            required: ['sessionId', 'sequence', 'itemIndex', 'start', 'end', 'quote'],
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'MemoryEvidenceReference',
-            type: 'object',
-            properties: {
-              sessionId: {
-                type: 'string',
-              },
-              sequence: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 0,
-              },
-              itemIndex: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 0,
-              },
-              factId: {
-                type: 'string',
-                format: 'uuid',
-              },
-              fingerprint: {
-                type: 'string',
-              },
-              start: {
-                description: 'UTF-8 byte offsets into the immutable message text.',
-                type: 'integer',
-                format: 'uint32',
-                minimum: 0,
-              },
-              end: {
-                type: 'integer',
-                format: 'uint32',
-                minimum: 0,
-              },
-              quote: {
-                type: 'string',
-              },
-            },
-            additionalProperties: false,
-            required: [
-              'sessionId',
-              'sequence',
-              'itemIndex',
-              'factId',
-              'fingerprint',
-              'start',
-              'end',
-              'quote',
-            ],
           },
           resources: {},
         },
@@ -39253,6 +40159,10 @@ export const contracts: {
                   },
                 ],
                 default: null,
+              },
+              moveToConversations: {
+                type: 'boolean',
+                default: false,
               },
               pinned: {
                 description: "Omission preserves the conversation's position in the catalog.",
@@ -39400,6 +40310,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -39589,6 +40515,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -40917,6 +41875,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -41106,6 +42080,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -41821,17 +42827,17 @@ export const contracts: {
           },
           resources: {},
         },
-        openBot: {
+        openBaka: {
           mode: 'mutation',
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotOpen',
-            description: "Open this installation's Bot Session, creating it on first use.",
+            title: 'AgentBakaOpen',
+            description: "Open this installation's Baka Session, creating it on first use.",
             type: 'object',
             properties: {
               workspace: {
                 description:
-                  "Deprecated wire field retained for client compatibility; ignored on Bot creation\nbecause the Bot workspace is always fixed to the user's home directory.",
+                  "Deprecated wire field retained for client compatibility; ignored on Baka creation\nbecause the Baka workspace is always fixed to the user's home directory.",
                 anyOf: [
                   {
                     $ref: '#/$defs/AgentWorkspaceSelection',
@@ -41926,10 +42932,10 @@ export const contracts: {
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotOpened',
+            title: 'AgentBakaOpened',
             oneOf: [
               {
-                description: '`created` is false when the existing Bot Session was returned.',
+                description: '`created` is false when the existing Baka Session was returned.',
                 type: 'object',
                 properties: {
                   kind: {
@@ -41954,7 +42960,7 @@ export const contracts: {
                     const: 'rejected',
                   },
                   reason: {
-                    $ref: '#/$defs/AgentBotRejection',
+                    $ref: '#/$defs/AgentBakaRejection',
                   },
                 },
                 additionalProperties: false,
@@ -41962,10 +42968,10 @@ export const contracts: {
               },
             ],
             $defs: {
-              AgentBotRejection: {
+              AgentBakaRejection: {
                 oneOf: [
                   {
-                    description: 'The Bot mode is not enabled for this Agent.',
+                    description: 'The Baka mode is not enabled for this Agent.',
                     type: 'string',
                     const: 'disabled',
                   },
@@ -42114,6 +43120,11 @@ export const contracts: {
               },
               parent: {
                 type: 'string',
+              },
+              includeGit: {
+                description:
+                  'Permit materializing the repository history and index at this destination.',
+                type: 'boolean',
               },
             },
             additionalProperties: false,
@@ -43460,6 +44471,11 @@ export const contracts: {
                   },
                 ],
               },
+              includeGit: {
+                description:
+                  'Explicitly include repository history and staged content in the workspace.',
+                type: 'boolean',
+              },
             },
             additionalProperties: false,
             required: [
@@ -43661,7 +44677,7 @@ export const contracts: {
                   'not_certified',
                   'unmanaged',
                   'workspace_omitted',
-                  'bot',
+                  'baka',
                   'checklist',
                   'schedule',
                   'goal',
@@ -43937,23 +44953,44 @@ export const contracts: {
                     required: ['kind', 'goalId', 'objective'],
                   },
                   {
-                    description: 'A worker conversation created by the Bot finished a run.',
+                    description:
+                      'A worker conversation created by Baka finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'bot_worker',
+                        const: 'baka_worker',
                       },
                       sessionId: {
                         type: 'string',
+                      },
+                      runId: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/RunId',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
                       },
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
                   },
                   {
-                    description:
-                      'A scheduled investigation submitted findings for the Bot to review.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'work_facts_delta',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
+                  {
+                    description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -43966,6 +45003,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
                   },
                 ],
               },
@@ -44083,6 +45137,17 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
                   },
                 ],
               },
@@ -44223,6 +45288,21 @@ export const contracts: {
                       },
                     ],
                   },
+                  transcript: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ForwardedTranscript',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  isReply: {
+                    description:
+                      'True when this quote represents a single-target direct reply to a specific message\n(distinct from ordinary multi-passage quotes and comments).',
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
                 required: ['text'],
@@ -44257,6 +45337,166 @@ export const contracts: {
               QuoteNote: {
                 description: 'Non-empty user comment attached to a quoted excerpt.',
                 type: 'string',
+              },
+              ForwardedTranscript: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  source: {
+                    $ref: '#/$defs/SessionQuoteSource',
+                  },
+                  items: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/ForwardedMessage',
+                    },
+                    minItems: 1,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'source', 'items'],
+              },
+              ForwardedMessage: {
+                type: 'object',
+                properties: {
+                  role: {
+                    $ref: '#/$defs/ForwardedRole',
+                  },
+                  through: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  position: {
+                    $ref: '#/$defs/HistoryRowAddress',
+                  },
+                  sourceMessageId: {
+                    type: ['string', 'null'],
+                  },
+                  sourceTurnId: {
+                    type: ['string', 'null'],
+                  },
+                  totalBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  text: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['role', 'through', 'position', 'totalBytes', 'text'],
+              },
+              ForwardedRole: {
+                type: 'string',
+                enum: ['user', 'assistant'],
+              },
+              HistoryRowAddress: {
+                description:
+                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'live',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'snapshot',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'imported',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      messageOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      partOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
+                  },
+                ],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
               },
               AgentQueueMessageMissingReason: {
                 type: 'string',
@@ -44397,6 +45637,9 @@ export const contracts: {
                   },
                   launcherShortcut: {
                     type: 'string',
+                  },
+                  defaultInputSource: {
+                    type: ['string', 'null'],
                   },
                   commands: {
                     type: 'object',
@@ -44563,6 +45806,9 @@ export const contracts: {
                   launcherShortcut: {
                     type: 'string',
                   },
+                  defaultInputSource: {
+                    type: ['string', 'null'],
+                  },
                   commands: {
                     type: 'object',
                     additionalProperties: {
@@ -44713,6 +45959,9 @@ export const contracts: {
                   launcherShortcut: {
                     type: 'string',
                   },
+                  defaultInputSource: {
+                    type: ['string', 'null'],
+                  },
                   commands: {
                     type: 'object',
                     additionalProperties: {
@@ -44842,6 +46091,9 @@ export const contracts: {
                   },
                   launcherShortcut: {
                     type: 'string',
+                  },
+                  defaultInputSource: {
+                    type: ['string', 'null'],
                   },
                   commands: {
                     type: 'object',
@@ -46908,319 +48160,66 @@ export const contracts: {
               RecallFact: {
                 type: 'object',
                 properties: {
-                  metadata: {
-                    $ref: '#/$defs/MemoryMetadata',
-                  },
                   id: {
                     type: 'string',
-                    format: 'uuid',
                   },
-                  revision: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  assertion: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  scope: {
-                    $ref: '#/$defs/MemoryScope',
-                  },
-                  body: {
+                  content: {
                     type: 'string',
                   },
-                  sources: {
-                    type: 'array',
-                    items: {
-                      $ref: '#/$defs/RecallFactSource',
-                    },
-                  },
-                  sourcesComplete: {
+                  pinned: {
                     type: 'boolean',
                   },
-                },
-                required: [
-                  'metadata',
-                  'id',
-                  'revision',
-                  'assertion',
-                  'scope',
-                  'body',
-                  'sources',
-                  'sourcesComplete',
-                ],
-              },
-              MemoryMetadata: {
-                type: 'object',
-                properties: {
-                  kind: {
-                    $ref: '#/$defs/MemoryKind',
+                  source: {
+                    $ref: '#/$defs/MemorySource',
                   },
-                  statement: {
-                    $ref: '#/$defs/MemoryStatement',
+                  sourceSessionId: {
+                    type: ['string', 'null'],
                   },
-                  temporal: {
-                    $ref: '#/$defs/MemoryTemporal',
+                  sourceMessageId: {
+                    type: ['string', 'null'],
+                  },
+                  expiresAt: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  createdAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
                   },
                 },
                 additionalProperties: false,
-                required: ['kind', 'statement', 'temporal'],
+                required: ['id', 'content', 'pinned', 'source', 'createdAt', 'updatedAt'],
               },
-              MemoryKind: {
+              MemorySource: {
                 type: 'string',
-                enum: ['unspecified', 'fact', 'preference', 'instruction'],
-              },
-              MemoryStatement: {
-                type: 'string',
-                enum: ['unspecified', 'assertion', 'preference', 'intention'],
-              },
-              MemoryTemporal: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'unspecified',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'timeless',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    description:
-                      'Half-open validity interval in Unix milliseconds; no end means unbounded.',
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'interval',
-                      },
-                      start: {
-                        type: 'integer',
-                        format: 'int64',
-                      },
-                      end: {
-                        type: ['integer', 'null'],
-                        format: 'int64',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'start'],
-                  },
-                ],
-              },
-              MemoryScope: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'personal',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'project',
-                      },
-                      sessionId: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'sessionId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'registered_project',
-                      },
-                      projectId: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      path: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'projectId', 'path'],
-                  },
-                ],
-              },
-              RecallFactSource: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'user_operation',
-                      },
-                      operationId: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                    },
-                    required: ['kind', 'operationId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'conversation',
-                      },
-                      sessionId: {
-                        type: 'string',
-                      },
-                      row: {
-                        $ref: '#/$defs/HistoryRowAddress',
-                      },
-                      start: {
-                        type: 'integer',
-                        format: 'uint32',
-                        minimum: 0,
-                      },
-                      end: {
-                        type: 'integer',
-                        format: 'uint32',
-                        minimum: 0,
-                      },
-                    },
-                    required: ['kind', 'sessionId', 'row', 'start', 'end'],
-                  },
-                ],
-              },
-              HistoryRowAddress: {
-                description:
-                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'live',
-                      },
-                      sequence: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      fact: {
-                        $ref: '#/$defs/FactId',
-                      },
-                      itemIndex: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'snapshot',
-                      },
-                      path: {
-                        type: 'array',
-                        items: {
-                          $ref: '#/$defs/RunId',
-                        },
-                      },
-                      snapshot: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      sequence: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      fact: {
-                        $ref: '#/$defs/FactId',
-                      },
-                      itemIndex: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'imported',
-                      },
-                      path: {
-                        type: 'array',
-                        items: {
-                          $ref: '#/$defs/RunId',
-                        },
-                      },
-                      snapshot: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      messageOrdinal: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      partOrdinal: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
-                  },
-                ],
-              },
-              FactId: {
-                type: 'string',
-                format: 'uuid',
-              },
-              RunId: {
-                type: 'string',
-                format: 'uuid',
+                enum: ['user', 'baka'],
               },
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -47410,6 +48409,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -47739,6 +48770,109 @@ export const contracts: {
                   },
                 ],
               },
+              HistoryRowAddress: {
+                description:
+                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'live',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'snapshot',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'imported',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      messageOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      partOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
+                  },
+                ],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
               AgentDataSource: {
                 description:
                   'Stable business-data origin, independent of package or activation revisions.',
@@ -47926,936 +49060,6 @@ export const contracts: {
                 required: ['start', 'end'],
               },
             },
-          },
-          resources: {},
-        },
-        reconcileMemories: {
-          mode: 'mutation',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'ReconcileMemories',
-            type: 'object',
-            properties: {
-              scope: {
-                $ref: '#/$defs/MemoryScope',
-              },
-              writes: {
-                type: 'array',
-                items: {
-                  $ref: '#/$defs/MemoryWrite',
-                },
-              },
-              resolution: {
-                anyOf: [
-                  {
-                    $ref: '#/$defs/MemoryResolution',
-                  },
-                  {
-                    type: 'null',
-                  },
-                ],
-              },
-            },
-            additionalProperties: false,
-            required: ['scope', 'writes'],
-            $defs: {
-              MemoryScope: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'personal',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'project',
-                      },
-                      sessionId: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'sessionId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'registered_project',
-                      },
-                      projectId: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      path: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'projectId', 'path'],
-                  },
-                ],
-              },
-              MemoryWrite: {
-                type: 'object',
-                properties: {
-                  edit: {
-                    $ref: '#/$defs/MemoryEdit',
-                  },
-                  evidence: {
-                    description:
-                      'A verified conversation source grants automatic extraction authority only.',
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/MemoryEvidenceReference',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                },
-                additionalProperties: false,
-                required: ['edit'],
-              },
-              MemoryEdit: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'add_evidence',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      expectedRevision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      assertion: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      reference: {
-                        $ref: '#/$defs/MemoryEvidenceReference',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'expectedRevision', 'assertion', 'reference'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'create',
-                      },
-                      body: {
-                        type: 'string',
-                      },
-                      metadata: {
-                        $ref: '#/$defs/MemoryMetadata',
-                        default: {
-                          kind: 'unspecified',
-                          statement: 'unspecified',
-                          temporal: {
-                            kind: 'unspecified',
-                          },
-                        },
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'body'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'create_always',
-                      },
-                      body: {
-                        type: 'string',
-                      },
-                      metadata: {
-                        $ref: '#/$defs/MemoryMetadata',
-                        default: {
-                          kind: 'unspecified',
-                          statement: 'unspecified',
-                          temporal: {
-                            kind: 'unspecified',
-                          },
-                        },
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'body'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'correct',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      expectedRevision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      body: {
-                        type: 'string',
-                      },
-                      metadata: {
-                        $ref: '#/$defs/MemoryMetadata',
-                        default: {
-                          kind: 'unspecified',
-                          statement: 'unspecified',
-                          temporal: {
-                            kind: 'unspecified',
-                          },
-                        },
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'expectedRevision', 'body'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'set_always',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      expectedRevision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      always: {
-                        type: 'boolean',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'expectedRevision', 'always'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'delete',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      expectedRevision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'expectedRevision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'restore',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      expectedRevision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      body: {
-                        type: 'string',
-                      },
-                      metadata: {
-                        $ref: '#/$defs/MemoryMetadata',
-                        default: {
-                          kind: 'unspecified',
-                          statement: 'unspecified',
-                          temporal: {
-                            kind: 'unspecified',
-                          },
-                        },
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'expectedRevision', 'body'],
-                  },
-                ],
-              },
-              MemoryEvidenceReference: {
-                type: 'object',
-                properties: {
-                  sessionId: {
-                    type: 'string',
-                  },
-                  sequence: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  itemIndex: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  factId: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  fingerprint: {
-                    type: 'string',
-                  },
-                  start: {
-                    description: 'UTF-8 byte offsets into the immutable message text.',
-                    type: 'integer',
-                    format: 'uint32',
-                    minimum: 0,
-                  },
-                  end: {
-                    type: 'integer',
-                    format: 'uint32',
-                    minimum: 0,
-                  },
-                  quote: {
-                    type: 'string',
-                  },
-                },
-                additionalProperties: false,
-                required: [
-                  'sessionId',
-                  'sequence',
-                  'itemIndex',
-                  'factId',
-                  'fingerprint',
-                  'start',
-                  'end',
-                  'quote',
-                ],
-              },
-              MemoryMetadata: {
-                type: 'object',
-                properties: {
-                  kind: {
-                    $ref: '#/$defs/MemoryKind',
-                  },
-                  statement: {
-                    $ref: '#/$defs/MemoryStatement',
-                  },
-                  temporal: {
-                    $ref: '#/$defs/MemoryTemporal',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'statement', 'temporal'],
-              },
-              MemoryKind: {
-                type: 'string',
-                enum: ['unspecified', 'fact', 'preference', 'instruction'],
-              },
-              MemoryStatement: {
-                type: 'string',
-                enum: ['unspecified', 'assertion', 'preference', 'intention'],
-              },
-              MemoryTemporal: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'unspecified',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'timeless',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    description:
-                      'Half-open validity interval in Unix milliseconds; no end means unbounded.',
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'interval',
-                      },
-                      start: {
-                        type: 'integer',
-                        format: 'int64',
-                      },
-                      end: {
-                        type: ['integer', 'null'],
-                        format: 'int64',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'start'],
-                  },
-                ],
-              },
-              MemoryResolution: {
-                type: 'object',
-                properties: {
-                  sessionId: {
-                    type: ['string', 'null'],
-                  },
-                  model: {
-                    $ref: '#/$defs/ModelSelection',
-                  },
-                },
-                additionalProperties: false,
-                required: ['model'],
-              },
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  hostRootId: {
-                    type: ['string', 'null'],
-                  },
-                  serviceTier: {
-                    type: ['string', 'null'],
-                  },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                },
-                required: ['connectionId', 'modelId'],
-              },
-            },
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'MemoryBatchResult',
-            oneOf: [
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'committed',
-                  },
-                  results: {
-                    type: 'array',
-                    items: {
-                      $ref: '#/$defs/MemoryResult',
-                    },
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'results'],
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'retryable',
-                  },
-                  reason: {
-                    type: 'string',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'reason'],
-              },
-            ],
-            $defs: {
-              MemoryResult: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'created',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'revised',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'skipped_conflict',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'retryable',
-                      },
-                      reason: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'reason'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'evidence_added',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'suppressed',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'saved',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'deleted',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'conflict',
-                      },
-                      actual: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'actual'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'not_found',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'invalid_state',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                ],
-              },
-            },
-          },
-          resources: {},
-        },
-        rememberConversation: {
-          mode: 'mutation',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'RememberConversation',
-            description:
-              'The Host derives the instruction, model and source range from the calling Run.',
-            type: 'object',
-            properties: {
-              scope: {
-                $ref: '#/$defs/ConversationMemoryScope',
-                default: 'project',
-              },
-              mode: {
-                $ref: '#/$defs/ConversationMemoryMode',
-                default: 'remember',
-              },
-            },
-            additionalProperties: false,
-            $defs: {
-              ConversationMemoryScope: {
-                type: 'string',
-                enum: ['project', 'personal'],
-              },
-              ConversationMemoryMode: {
-                type: 'string',
-                enum: ['remember', 'organize'],
-              },
-            },
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'MemoryBatchResult',
-            oneOf: [
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'committed',
-                  },
-                  results: {
-                    type: 'array',
-                    items: {
-                      $ref: '#/$defs/MemoryResult',
-                    },
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'results'],
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'retryable',
-                  },
-                  reason: {
-                    type: 'string',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'reason'],
-              },
-            ],
-            $defs: {
-              MemoryResult: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'created',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'revised',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'skipped_conflict',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'retryable',
-                      },
-                      reason: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'reason'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'evidence_added',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'suppressed',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'saved',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'deleted',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'conflict',
-                      },
-                      actual: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'actual'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'not_found',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'invalid_state',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                ],
-              },
-            },
-          },
-          resources: {},
-        },
-        requestMemoryExtraction: {
-          mode: 'mutation',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'RequestMemoryExtraction',
-            type: 'object',
-            additionalProperties: false,
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'boolean',
-            type: 'boolean',
           },
           resources: {},
         },
@@ -50757,12 +50961,12 @@ export const contracts: {
           },
           resources: {},
         },
-        respondBotChoice: {
+        respondBakaChoice: {
           mode: 'mutation',
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotChoiceRespond',
-            description: "Submit the user's decision for a Bot inline choice card.",
+            title: 'AgentBakaChoiceRespond',
+            description: "Submit the user's decision for a Baka inline choice card.",
             type: 'object',
             properties: {
               sessionId: {
@@ -50796,8 +51000,8 @@ export const contracts: {
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotChoiceRespondResult',
-            description: 'Atomic settlement outcome for `agent.respondBotChoice`.',
+            title: 'AgentBakaChoiceRespondResult',
+            description: 'Atomic settlement outcome for `agent.respondBakaChoice`.',
             oneOf: [
               {
                 description:
@@ -50817,7 +51021,7 @@ export const contracts: {
                     type: 'string',
                   },
                   resolution: {
-                    $ref: '#/$defs/AgentBotChoiceResolution',
+                    $ref: '#/$defs/AgentBakaChoiceResolution',
                   },
                   messageId: {
                     type: 'string',
@@ -50856,7 +51060,7 @@ export const contracts: {
                     type: 'string',
                   },
                   resolution: {
-                    $ref: '#/$defs/AgentBotChoiceResolution',
+                    $ref: '#/$defs/AgentBakaChoiceResolution',
                   },
                   choiceResolutionRevision: {
                     type: ['integer', 'null'],
@@ -50885,9 +51089,9 @@ export const contracts: {
               },
             ],
             $defs: {
-              AgentBotChoiceResolution: {
+              AgentBakaChoiceResolution: {
                 description:
-                  'Durable terminal record on a `BotChoicePrompt` (user decision or dismissal).',
+                  'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
                   selectedOptionIds: {
@@ -50924,7 +51128,7 @@ export const contracts: {
                       'Present when this card was closed without a user decision (optional reason stored in `note`).',
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoiceDismissActor',
+                        $ref: '#/$defs/AgentBakaChoiceDismissActor',
                       },
                       {
                         type: 'null',
@@ -50935,10 +51139,10 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
               },
-              AgentBotChoiceDismissActor: {
-                description: 'Who dismissed an open Bot choice card without submitting a choice.',
+              AgentBakaChoiceDismissActor: {
+                description: 'Who dismissed an open Baka choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user'],
+                enum: ['baka', 'user', 'system'],
               },
               AgentSendRejection: {
                 type: 'string',
@@ -50963,6 +51167,10 @@ export const contracts: {
               'Restore files into a new child of a selected directory and rebind the same,\nunchanged local Session. It never starts a model/tool call or rewinds history.',
             type: 'object',
             properties: {
+              includeGit: {
+                type: 'boolean',
+                default: false,
+              },
               checkpoint: {
                 $ref: '#/$defs/AgentHistoryCheckpointRead',
               },
@@ -52322,6 +52530,157 @@ export const contracts: {
           },
           resources: {},
         },
+        roomCore: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentRoomStateRead',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+                minLength: 1,
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'RoomCore',
+            type: 'object',
+            properties: {
+              layout: {
+                $ref: '#/$defs/RoomLayout',
+              },
+              actors: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/ActorProfile',
+                },
+              },
+            },
+            required: ['layout', 'actors'],
+            $defs: {
+              RoomLayout: {
+                type: 'object',
+                properties: {
+                  primary: {
+                    $ref: '#/$defs/SpaceId',
+                  },
+                  spaces: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/SpaceBinding',
+                    },
+                  },
+                  bindings: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/ServiceBinding',
+                    },
+                  },
+                },
+                required: ['primary', 'spaces', 'bindings'],
+              },
+              SpaceId: {
+                type: 'string',
+              },
+              SpaceBinding: {
+                type: 'object',
+                properties: {
+                  id: {
+                    $ref: '#/$defs/SpaceId',
+                  },
+                  package: {
+                    $ref: '#/$defs/PackageRef',
+                  },
+                  entry: {
+                    type: 'string',
+                  },
+                  config: true,
+                  authority: {
+                    $ref: '#/$defs/AuthorityPlacement',
+                  },
+                },
+                required: ['id', 'package', 'entry', 'config', 'authority'],
+              },
+              PackageRef: {
+                type: 'string',
+              },
+              AuthorityPlacement: {
+                oneOf: [
+                  {
+                    type: 'string',
+                    enum: ['home', 'peer'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      delegated: {
+                        $ref: '#/$defs/ProviderRef',
+                      },
+                    },
+                    required: ['delegated'],
+                    additionalProperties: false,
+                  },
+                ],
+              },
+              ProviderRef: {
+                type: 'string',
+              },
+              ServiceBinding: {
+                type: 'object',
+                properties: {
+                  consumer: {
+                    $ref: '#/$defs/SpaceId',
+                  },
+                  service: {
+                    type: 'string',
+                  },
+                  provider: {
+                    $ref: '#/$defs/SpaceId',
+                  },
+                },
+                required: ['consumer', 'service', 'provider'],
+              },
+              ActorProfile: {
+                type: 'object',
+                properties: {
+                  principal: {
+                    $ref: '#/$defs/Principal',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  avatarId: {
+                    type: ['string', 'null'],
+                  },
+                },
+                required: ['principal', 'name'],
+              },
+              Principal: {
+                type: 'object',
+                properties: {
+                  member: {
+                    $ref: '#/$defs/MemberId',
+                  },
+                  actor: {
+                    $ref: '#/$defs/ActorId',
+                  },
+                },
+                required: ['member', 'actor'],
+              },
+              MemberId: {
+                type: 'string',
+              },
+              ActorId: {
+                type: 'string',
+              },
+            },
+          },
+          resources: {},
+        },
         roomInvites: {
           mode: 'query',
           input: {
@@ -52418,6 +52777,17 @@ export const contracts: {
                       kind: {
                         type: 'string',
                         const: 'read_core',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'preview_removal',
                       },
                     },
                     required: ['kind'],
@@ -52904,6 +53274,28 @@ export const contracts: {
                 properties: {
                   kind: {
                     type: 'string',
+                    const: 'removal_preview',
+                  },
+                  exclusiveSessionIds: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  externalHumanCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'exclusiveSessionIds', 'externalHumanCount'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
                     const: 'core',
                   },
                   core: {
@@ -52971,9 +53363,21 @@ export const contracts: {
                       type: 'string',
                     },
                   },
+                  archived: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  promoted: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
                 },
                 additionalProperties: false,
-                required: ['kind', 'removed'],
+                required: ['kind', 'removed', 'archived', 'promoted'],
               },
               {
                 type: 'object',
@@ -53407,6 +53811,17 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
                   },
                 ],
               },
@@ -54486,6 +54901,17 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
                 ],
               },
               ExecutionIdentity: {
@@ -55184,6 +55610,11 @@ export const contracts: {
                 items: true,
                 default: [],
               },
+              droppedEventCount: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+              },
             },
             additionalProperties: false,
             required: ['roomId', 'spaceId', 'seatId', 'turn', 'view', 'legalActions'],
@@ -55290,6 +55721,16 @@ export const contracts: {
                   $ref: '#/$defs/AgentRoomMessage',
                 },
               },
+              layout: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/RoomLayout',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
             },
             additionalProperties: false,
             required: ['sessionId', 'topic', 'members', 'pinned'],
@@ -55317,6 +55758,15 @@ export const contracts: {
                   },
                   roleSlug: {
                     type: ['string', 'null'],
+                  },
+                  backendLabel: {
+                    type: ['string', 'null'],
+                  },
+                  sharedRooms: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentRoomSharedRoom',
+                    },
                   },
                   workspacePath: {
                     type: 'string',
@@ -55349,6 +55799,19 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['sessionId', 'title', 'workspacePath', 'activity'],
+              },
+              AgentRoomSharedRoom: {
+                type: 'object',
+                properties: {
+                  sessionId: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['sessionId', 'title'],
               },
               AgentRoomParticipantActivity: {
                 type: 'string',
@@ -55523,6 +55986,17 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
                   },
                 ],
               },
@@ -55915,6 +56389,88 @@ export const contracts: {
                     required: ['kind', 'sessionId', 'reason'],
                   },
                 ],
+              },
+              RoomLayout: {
+                type: 'object',
+                properties: {
+                  primary: {
+                    $ref: '#/$defs/SpaceId',
+                  },
+                  spaces: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/SpaceBinding',
+                    },
+                  },
+                  bindings: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/ServiceBinding',
+                    },
+                  },
+                },
+                required: ['primary', 'spaces', 'bindings'],
+              },
+              SpaceId: {
+                type: 'string',
+              },
+              SpaceBinding: {
+                type: 'object',
+                properties: {
+                  id: {
+                    $ref: '#/$defs/SpaceId',
+                  },
+                  package: {
+                    $ref: '#/$defs/PackageRef',
+                  },
+                  entry: {
+                    type: 'string',
+                  },
+                  config: true,
+                  authority: {
+                    $ref: '#/$defs/AuthorityPlacement',
+                  },
+                },
+                required: ['id', 'package', 'entry', 'config', 'authority'],
+              },
+              PackageRef: {
+                type: 'string',
+              },
+              AuthorityPlacement: {
+                oneOf: [
+                  {
+                    type: 'string',
+                    enum: ['home', 'peer'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      delegated: {
+                        $ref: '#/$defs/ProviderRef',
+                      },
+                    },
+                    required: ['delegated'],
+                    additionalProperties: false,
+                  },
+                ],
+              },
+              ProviderRef: {
+                type: 'string',
+              },
+              ServiceBinding: {
+                type: 'object',
+                properties: {
+                  consumer: {
+                    $ref: '#/$defs/SpaceId',
+                  },
+                  service: {
+                    type: 'string',
+                  },
+                  provider: {
+                    $ref: '#/$defs/SpaceId',
+                  },
+                },
+                required: ['consumer', 'service', 'provider'],
               },
             },
           },
@@ -57534,7 +58090,7 @@ export const contracts: {
                     required: ['kind', 'target', 'model'],
                   },
                   {
-                    description: 'Investigation in a fresh worker. The target is the current Bot.',
+                    description: 'Investigation in a fresh worker. The target is the current Baka.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -57572,6 +58128,30 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'target', 'model', 'workerTools'],
+                  },
+                  {
+                    description:
+                      'Host-executed Room message. The Room has no execution target or sandbox.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room_message',
+                      },
+                      roomId: {
+                        type: 'string',
+                      },
+                      mentions: {
+                        description:
+                          'Explicit local, remote, or guest member targets. Text mentions remain in the intent body.',
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomId'],
                   },
                 ],
               },
@@ -58064,7 +58644,7 @@ export const contracts: {
                     required: ['kind', 'target', 'model'],
                   },
                   {
-                    description: 'Investigation in a fresh worker. The target is the current Bot.',
+                    description: 'Investigation in a fresh worker. The target is the current Baka.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -58102,6 +58682,30 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'target', 'model', 'workerTools'],
+                  },
+                  {
+                    description:
+                      'Host-executed Room message. The Room has no execution target or sandbox.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room_message',
+                      },
+                      roomId: {
+                        type: 'string',
+                      },
+                      mentions: {
+                        description:
+                          'Explicit local, remote, or guest member targets. Text mentions remain in the intent body.',
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomId'],
                   },
                 ],
               },
@@ -58613,7 +59217,16 @@ export const contracts: {
                   sessionId: {
                     type: 'string',
                   },
+                  room: {
+                    type: 'boolean',
+                  },
                   sessionTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
                     type: ['string', 'null'],
                   },
                   workspacePath: {
@@ -58638,7 +59251,7 @@ export const contracts: {
                     $ref: '#/$defs/Status',
                   },
                   backgroundFollowup: {
-                    description: 'A Bot-created one-time discovery that no longer needs approval.',
+                    description: 'A Baka-created one-time discovery that no longer needs approval.',
                     type: 'boolean',
                   },
                   nextFireAt: {
@@ -59176,7 +59789,7 @@ export const contracts: {
                     required: ['kind', 'target', 'model'],
                   },
                   {
-                    description: 'Investigation in a fresh worker. The target is the current Bot.',
+                    description: 'Investigation in a fresh worker. The target is the current Baka.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -59214,6 +59827,30 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'target', 'model', 'workerTools'],
+                  },
+                  {
+                    description:
+                      'Host-executed Room message. The Room has no execution target or sandbox.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room_message',
+                      },
+                      roomId: {
+                        type: 'string',
+                      },
+                      mentions: {
+                        description:
+                          'Explicit local, remote, or guest member targets. Text mentions remain in the intent body.',
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomId'],
                   },
                 ],
               },
@@ -60065,6 +60702,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -60254,6 +60907,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -60830,7 +61515,7 @@ export const contracts: {
           resources: {},
         },
         selectWorkspace: {
-          mode: 'mutation',
+          mode: 'query',
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
             title: 'AgentDirectoryPath',
@@ -61062,6 +61747,21 @@ export const contracts: {
                       },
                     ],
                   },
+                  transcript: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ForwardedTranscript',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  isReply: {
+                    description:
+                      'True when this quote represents a single-target direct reply to a specific message\n(distinct from ordinary multi-passage quotes and comments).',
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
                 required: ['text'],
@@ -61096,6 +61796,166 @@ export const contracts: {
               QuoteNote: {
                 description: 'Non-empty user comment attached to a quoted excerpt.',
                 type: 'string',
+              },
+              ForwardedTranscript: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  source: {
+                    $ref: '#/$defs/SessionQuoteSource',
+                  },
+                  items: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/ForwardedMessage',
+                    },
+                    minItems: 1,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'source', 'items'],
+              },
+              ForwardedMessage: {
+                type: 'object',
+                properties: {
+                  role: {
+                    $ref: '#/$defs/ForwardedRole',
+                  },
+                  through: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  position: {
+                    $ref: '#/$defs/HistoryRowAddress',
+                  },
+                  sourceMessageId: {
+                    type: ['string', 'null'],
+                  },
+                  sourceTurnId: {
+                    type: ['string', 'null'],
+                  },
+                  totalBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  text: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['role', 'through', 'position', 'totalBytes', 'text'],
+              },
+              ForwardedRole: {
+                type: 'string',
+                enum: ['user', 'assistant'],
+              },
+              HistoryRowAddress: {
+                description:
+                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'live',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'snapshot',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'imported',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      messageOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      partOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
+                  },
+                ],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
               },
               StageContextRef: {
                 description:
@@ -61150,10 +62010,6 @@ export const contracts: {
                     const: 'queue',
                   },
                 ],
-              },
-              RunId: {
-                type: 'string',
-                format: 'uuid',
               },
               AgentBackendPreference: {
                 description:
@@ -61733,6 +62589,10 @@ export const contracts: {
                   'Restore files into a new child of a selected directory and rebind the same,\nunchanged local Session. It never starts a model/tool call or rewinds history.',
                 type: 'object',
                 properties: {
+                  includeGit: {
+                    type: 'boolean',
+                    default: false,
+                  },
                   checkpoint: {
                     $ref: '#/$defs/AgentHistoryCheckpointRead',
                   },
@@ -62346,6 +63206,18 @@ export const contracts: {
                 ],
                 default: null,
               },
+              workMode: {
+                description:
+                  'Baka only, for new Agent conversations. Defaults to delegated. Use direct when the user will work with the Agent directly.',
+                anyOf: [
+                  {
+                    $ref: '#/$defs/AgentWorkMode',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
               labels: {
                 type: 'array',
                 items: {
@@ -62446,6 +63318,10 @@ export const contracts: {
               AgentSessionKind: {
                 type: 'string',
                 enum: ['agent', 'room'],
+              },
+              AgentWorkMode: {
+                type: 'string',
+                enum: ['delegated', 'direct'],
               },
               AgentSessionWorkspaceTarget: {
                 oneOf: [
@@ -62744,6 +63620,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -62933,6 +63825,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -65622,6 +66546,28 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'removal_preview',
+                      },
+                      exclusiveSessionIds: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                      externalHumanCount: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'exclusiveSessionIds', 'externalHumanCount'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'core',
                       },
                       core: {
@@ -65689,9 +66635,21 @@ export const contracts: {
                           type: 'string',
                         },
                       },
+                      archived: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                      promoted: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'removed'],
+                    required: ['kind', 'removed', 'archived', 'promoted'],
                   },
                   {
                     type: 'object',
@@ -66125,6 +67083,17 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
                   },
                 ],
               },
@@ -66885,7 +67854,7 @@ export const contracts: {
               },
               cursor: {
                 description:
-                  'Opaque pagination token (beforeCursor or afterCursor) from a previous SessionRead.',
+                  "Opaque pagination token from beforeCursor, afterCursor or a source page's next.",
                 type: ['string', 'null'],
                 default: null,
               },
@@ -66945,6 +67914,12 @@ export const contracts: {
                       'Return only Session status, Run state, pending interactions, and queue without transcript rows.',
                     type: 'string',
                     const: 'status_only',
+                  },
+                  {
+                    description:
+                      'Read one text body using sessionId and row with through. Continue by passing next unchanged.',
+                    type: 'string',
+                    const: 'source',
                   },
                 ],
               },
@@ -67088,70 +68063,80 @@ export const contracts: {
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentSessionReadOutput',
-            type: 'object',
-            properties: {
-              session: {
-                $ref: '#/$defs/AgentSessionSummary',
+            title: 'AgentSessionReadResult',
+            anyOf: [
+              {
+                $ref: '#/$defs/AgentSessionReadOutput',
               },
-              systemPrompt: {
-                type: ['string', 'null'],
+              {
+                $ref: '#/$defs/AgentSessionSourcePage',
               },
-              run: {
-                anyOf: [
-                  {
-                    $ref: '#/$defs/AgentSessionRunOverview',
-                  },
-                  {
-                    type: 'null',
-                  },
-                ],
-              },
-              pendingInteractions: {
-                type: 'array',
-                items: {
-                  $ref: '#/$defs/InteractionRecord',
-                },
-              },
-              queuedMessages: {
-                type: 'array',
-                items: {
-                  $ref: '#/$defs/AgentQueuedMessageOverview',
-                },
-              },
-              queueRevision: {
-                type: ['integer', 'null'],
-                format: 'uint64',
-                minimum: 0,
-                maximum: 9007199254740991,
-              },
-              liveOutputPreview: {
-                type: ['string', 'null'],
-              },
-              room: {
-                anyOf: [
-                  {
-                    $ref: '#/$defs/AgentRoomOverview',
-                  },
-                  {
-                    type: 'null',
-                  },
-                ],
-              },
-              transcript: {
-                anyOf: [
-                  {
-                    $ref: '#/$defs/AgentSessionTranscript',
-                  },
-                  {
-                    type: 'null',
-                  },
-                ],
-              },
-            },
-            additionalProperties: false,
-            required: ['session'],
+            ],
             $defs: {
+              AgentSessionReadOutput: {
+                type: 'object',
+                properties: {
+                  session: {
+                    $ref: '#/$defs/AgentSessionSummary',
+                  },
+                  systemPrompt: {
+                    type: ['string', 'null'],
+                  },
+                  run: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentSessionRunOverview',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  pendingInteractions: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/InteractionRecord',
+                    },
+                  },
+                  queuedMessages: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentQueuedMessageOverview',
+                    },
+                  },
+                  queueRevision: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  liveOutputPreview: {
+                    type: ['string', 'null'],
+                  },
+                  room: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentRoomOverview',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  transcript: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentSessionTranscript',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['session'],
+              },
               AgentSessionSummary: {
                 type: 'object',
                 properties: {
@@ -68784,6 +69769,15 @@ export const contracts: {
                   roleSlug: {
                     type: ['string', 'null'],
                   },
+                  backendLabel: {
+                    type: ['string', 'null'],
+                  },
+                  sharedRooms: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentRoomSharedRoom',
+                    },
+                  },
                   workspacePath: {
                     type: 'string',
                   },
@@ -68815,6 +69809,19 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['sessionId', 'title', 'workspacePath', 'activity'],
+              },
+              AgentRoomSharedRoom: {
+                type: 'object',
+                properties: {
+                  sessionId: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['sessionId', 'title'],
               },
               AgentRoomParticipantActivity: {
                 type: 'string',
@@ -69099,6 +70106,17 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
                   },
                 ],
               },
@@ -69454,6 +70472,61 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId'],
+                  },
+                ],
+              },
+              AgentSessionSourcePage: {
+                type: 'object',
+                properties: {
+                  role: {
+                    $ref: '#/$defs/AgentSessionSourceRole',
+                  },
+                  offset: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  totalBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  text: {
+                    type: 'string',
+                  },
+                  next: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentSessionSourceNext',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['role', 'offset', 'totalBytes', 'text', 'next'],
+              },
+              AgentSessionSourceRole: {
+                type: 'string',
+                enum: ['user', 'assistant'],
+              },
+              AgentSessionSourceNext: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      view: {
+                        type: 'string',
+                        const: 'source',
+                      },
+                      cursor: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['view', 'cursor'],
                   },
                 ],
               },
@@ -70116,371 +71189,6 @@ export const contracts: {
           },
           resources: {},
         },
-        setAutomaticMemory: {
-          mode: 'mutation',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'SetAutomaticMemory',
-            type: 'object',
-            properties: {
-              sessionId: {
-                type: 'string',
-              },
-              enabled: {
-                type: 'boolean',
-              },
-            },
-            additionalProperties: false,
-            required: ['sessionId', 'enabled'],
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AutomaticMemoryStatus',
-            type: 'object',
-            properties: {
-              enabled: {
-                type: 'boolean',
-              },
-              epoch: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 0,
-              },
-              settledThrough: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 0,
-              },
-              pendingThrough: {
-                type: ['integer', 'null'],
-                format: 'uint64',
-                minimum: 0,
-              },
-              receipts: {
-                type: 'array',
-                items: {
-                  $ref: '#/$defs/AutomaticMemoryReceipt',
-                },
-              },
-              nextBeforeSequence: {
-                type: ['integer', 'null'],
-                format: 'uint64',
-                minimum: 0,
-              },
-            },
-            additionalProperties: false,
-            required: ['enabled', 'epoch', 'settledThrough', 'receipts'],
-            $defs: {
-              AutomaticMemoryReceipt: {
-                type: 'object',
-                properties: {
-                  afterSequence: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  throughSequence: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  outcome: {
-                    $ref: '#/$defs/AutomaticMemoryOutcome',
-                  },
-                  result: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/MemoryBatchResult',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  operationId: {
-                    type: ['string', 'null'],
-                    format: 'uuid',
-                  },
-                  attempts: {
-                    type: 'integer',
-                    format: 'uint32',
-                    minimum: 0,
-                  },
-                },
-                additionalProperties: false,
-                required: ['afterSequence', 'throughSequence', 'outcome', 'attempts'],
-              },
-              AutomaticMemoryOutcome: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'saved',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'empty',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'skipped',
-                      },
-                      reason: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'reason'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'failed',
-                      },
-                      reason: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'reason'],
-                  },
-                ],
-              },
-              MemoryBatchResult: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'committed',
-                      },
-                      results: {
-                        type: 'array',
-                        items: {
-                          $ref: '#/$defs/MemoryResult',
-                        },
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'results'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'retryable',
-                      },
-                      reason: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'reason'],
-                  },
-                ],
-              },
-              MemoryResult: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'created',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'revised',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'skipped_conflict',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'retryable',
-                      },
-                      reason: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'reason'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'evidence_added',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'suppressed',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'saved',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'deleted',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'conflict',
-                      },
-                      actual: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'actual'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'not_found',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'invalid_state',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                ],
-              },
-            },
-          },
-          resources: {},
-        },
         setCompactionPrompt: {
           mode: 'mutation',
           input: {
@@ -70563,6 +71271,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -70752,6 +71476,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -71516,6 +72272,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -71705,6 +72477,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -73276,23 +74080,44 @@ export const contracts: {
                     required: ['kind', 'goalId', 'objective'],
                   },
                   {
-                    description: 'A worker conversation created by the Bot finished a run.',
+                    description:
+                      'A worker conversation created by Baka finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'bot_worker',
+                        const: 'baka_worker',
                       },
                       sessionId: {
                         type: 'string',
+                      },
+                      runId: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/RunId',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
                       },
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
                   },
                   {
-                    description:
-                      'A scheduled investigation submitted findings for the Bot to review.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'work_facts_delta',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
+                  {
+                    description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -73305,6 +74130,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
                   },
                 ],
               },
@@ -73422,6 +74264,17 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
                   },
                 ],
               },
@@ -74222,6 +75075,108 @@ export const contracts: {
             },
             additionalProperties: false,
             required: ['revision', 'prompt'],
+          },
+          resources: {},
+        },
+        testExternalAcpAgent: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentExternalAcpTestRead',
+            type: 'object',
+            properties: {
+              executable: {
+                type: 'string',
+                minLength: 1,
+                pattern:
+                  '^[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f][^\\u0000-\\u001f\\u007f-\\u009f]*$',
+              },
+              args: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                  pattern: '^[^\\u0000]*$',
+                },
+                default: [],
+              },
+              env: {
+                type: 'object',
+                propertyNames: {
+                  type: 'string',
+                  pattern:
+                    '^[^=\\u0000-\\u001f\\u007f-\\u009f]*[^\\s=\\u0000-\\u001f\\u007f-\\u009f][^=\\u0000-\\u001f\\u007f-\\u009f]*$',
+                },
+                additionalProperties: {
+                  type: 'string',
+                  pattern: '^[^\\u0000]*$',
+                },
+                default: {},
+              },
+            },
+            additionalProperties: false,
+            required: ['executable'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentExternalAcpTestResult',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'connected',
+                  },
+                  protocolVersion: {
+                    type: 'string',
+                  },
+                  agent: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'protocolVersion'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'not_found',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'unsupported',
+                  },
+                  detail: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'detail'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'failed',
+                  },
+                  detail: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'detail'],
+              },
+            ],
           },
           resources: {},
         },
@@ -75741,23 +76696,44 @@ export const contracts: {
                     required: ['kind', 'goalId', 'objective'],
                   },
                   {
-                    description: 'A worker conversation created by the Bot finished a run.',
+                    description:
+                      'A worker conversation created by Baka finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'bot_worker',
+                        const: 'baka_worker',
                       },
                       sessionId: {
                         type: 'string',
+                      },
+                      runId: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/RunId',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
                       },
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
                   },
                   {
-                    description:
-                      'A scheduled investigation submitted findings for the Bot to review.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'work_facts_delta',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
+                  {
+                    description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -75770,6 +76746,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'discovery',
+                      },
+                      taskId: {
+                        type: 'string',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'taskId', 'title'],
                   },
                 ],
               },
@@ -75884,6 +76877,17 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
                 ],
               },
               AgentQueueKind: {
@@ -75940,11 +76944,11 @@ export const contracts: {
           },
           resources: {},
         },
-        watchBotOutbox: {
+        watchBakaOutbox: {
           mode: 'subscription',
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotOutboxRead',
+            title: 'AgentBakaOutboxRead',
             type: 'object',
             properties: {
               after: {
@@ -75980,7 +76984,7 @@ export const contracts: {
               },
               sessionId: {
                 description:
-                  "Read this Session's records instead of the current Bot's, so a Bot that was\nreplaced can still be read. Reading grants nothing: only the current Bot\nspeaks.",
+                  "Read this Session's records instead of the current Baka's, so a Baka that was\nreplaced can still be read. Reading grants nothing: only the current Baka\nspeaks.",
                 type: ['string', 'null'],
                 default: null,
               },
@@ -75989,7 +76993,7 @@ export const contracts: {
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotOutbox',
+            title: 'AgentBakaOutbox',
             type: 'object',
             properties: {
               enabled: {
@@ -75997,15 +77001,15 @@ export const contracts: {
               },
               sessionId: {
                 description:
-                  'The registered Bot Session, including while archived or awaiting replacement.',
+                  'The registered Baka Session, including while archived or awaiting replacement.',
                 type: ['string', 'null'],
               },
               activeSessionId: {
-                description: 'On the unscoped outbox, the Session that openBot would reuse.',
+                description: 'On the unscoped outbox, the Session that openBaka would reuse.',
                 type: ['string', 'null'],
               },
-              isBot: {
-                description: 'Whether the Session that was read is, or once was, a Bot Session.',
+              isBaka: {
+                description: 'Whether the Session that was read is, or once was, a Baka Session.',
                 type: 'boolean',
               },
               through: {
@@ -76018,7 +77022,7 @@ export const contracts: {
                 description: 'Updates existing messages without advancing the unread cursor.',
                 anyOf: [
                   {
-                    $ref: '#/$defs/AgentBotDiscoveryLink',
+                    $ref: '#/$defs/AgentBakaDiscoveryLink',
                   },
                   {
                     type: 'null',
@@ -76030,7 +77034,7 @@ export const contracts: {
                   "Updates an existing message's inline choice resolution without advancing the unread cursor.",
                 anyOf: [
                   {
-                    $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                    $ref: '#/$defs/AgentBakaChoiceResolutionUpdate',
                   },
                   {
                     type: 'null',
@@ -76042,20 +77046,20 @@ export const contracts: {
                   'Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice\nresolutions (including dismissals) so watch coalescing applies multiple cards losslessly.',
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                  $ref: '#/$defs/AgentBakaChoiceResolutionUpdate',
                 },
               },
               openChoices: {
                 description: 'Currently open choice cards (unresolved), ordered by sequence.',
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotOpenChoice',
+                  $ref: '#/$defs/AgentBakaOpenChoice',
                 },
               },
               messages: {
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotMessage',
+                  $ref: '#/$defs/AgentBakaMessage',
                 },
                 maxItems: 100,
               },
@@ -76087,11 +77091,11 @@ export const contracts: {
               },
             },
             additionalProperties: false,
-            required: ['enabled', 'isBot', 'through', 'messages', 'readThrough', 'preview'],
+            required: ['enabled', 'isBaka', 'through', 'messages', 'readThrough', 'preview'],
             $defs: {
-              AgentBotDiscoveryLink: {
+              AgentBakaDiscoveryLink: {
                 description:
-                  'Most recent discovery association added after a Bot message was published.',
+                  'Most recent discovery association added after a Baka message was published.',
                 type: 'object',
                 properties: {
                   revision: {
@@ -76128,7 +77132,7 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['recordId', 'workerSessionId', 'workerTurnId'],
               },
-              AgentBotChoiceResolutionUpdate: {
+              AgentBakaChoiceResolutionUpdate: {
                 description:
                   'Most recent inline choice resolution written in place without advancing the unread cursor.',
                 type: 'object',
@@ -76150,15 +77154,15 @@ export const contracts: {
                     type: 'string',
                   },
                   resolution: {
-                    $ref: '#/$defs/AgentBotChoiceResolution',
+                    $ref: '#/$defs/AgentBakaChoiceResolution',
                   },
                 },
                 additionalProperties: false,
                 required: ['revision', 'sequence', 'choiceId', 'resolution'],
               },
-              AgentBotChoiceResolution: {
+              AgentBakaChoiceResolution: {
                 description:
-                  'Durable terminal record on a `BotChoicePrompt` (user decision or dismissal).',
+                  'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
                   selectedOptionIds: {
@@ -76195,7 +77199,7 @@ export const contracts: {
                       'Present when this card was closed without a user decision (optional reason stored in `note`).',
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoiceDismissActor',
+                        $ref: '#/$defs/AgentBakaChoiceDismissActor',
                       },
                       {
                         type: 'null',
@@ -76206,14 +77210,14 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
               },
-              AgentBotChoiceDismissActor: {
-                description: 'Who dismissed an open Bot choice card without submitting a choice.',
+              AgentBakaChoiceDismissActor: {
+                description: 'Who dismissed an open Baka choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user'],
+                enum: ['baka', 'user', 'system'],
               },
-              AgentBotOpenChoice: {
+              AgentBakaOpenChoice: {
                 description:
-                  'Currently open Bot choice card indexed in sequence order for O(1) action-queue reads.',
+                  'Currently open Baka choice card indexed in sequence order for O(1) action-queue reads.',
                 type: 'object',
                 properties: {
                   sequence: {
@@ -76229,15 +77233,15 @@ export const contracts: {
                     format: 'int64',
                   },
                   choices: {
-                    $ref: '#/$defs/AgentBotChoicePrompt',
+                    $ref: '#/$defs/AgentBakaChoicePrompt',
                   },
                 },
                 additionalProperties: false,
                 required: ['sequence', 'at', 'choices'],
               },
-              AgentBotChoicePrompt: {
+              AgentBakaChoicePrompt: {
                 description:
-                  'Non-blocking structured decision prompt attached to a Bot outbox message.',
+                  'Non-blocking structured decision prompt attached to a Baka outbox message.',
                 type: 'object',
                 properties: {
                   id: {
@@ -76247,12 +77251,12 @@ export const contracts: {
                     type: 'string',
                   },
                   mode: {
-                    $ref: '#/$defs/AgentBotChoiceMode',
+                    $ref: '#/$defs/AgentBakaChoiceMode',
                   },
                   options: {
                     type: 'array',
                     items: {
-                      $ref: '#/$defs/AgentBotChoiceOption',
+                      $ref: '#/$defs/AgentBakaChoiceOption',
                     },
                   },
                   allowOther: {
@@ -76262,7 +77266,7 @@ export const contracts: {
                   resolution: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoiceResolution',
+                        $ref: '#/$defs/AgentBakaChoiceResolution',
                       },
                       {
                         type: 'null',
@@ -76273,13 +77277,13 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['id', 'prompt', 'mode', 'options'],
               },
-              AgentBotChoiceMode: {
-                description: 'Selection cardinality for an inline Bot decision prompt.',
+              AgentBakaChoiceMode: {
+                description: 'Selection cardinality for an inline Baka decision prompt.',
                 type: 'string',
                 enum: ['single', 'multi'],
               },
-              AgentBotChoiceOption: {
-                description: 'One selectable option inside a `BotChoicePrompt`.',
+              AgentBakaChoiceOption: {
+                description: 'One selectable option inside a `BakaChoicePrompt`.',
                 type: 'object',
                 properties: {
                   id: {
@@ -76295,13 +77299,13 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['id', 'label'],
               },
-              AgentBotMessage: {
-                description: 'One message the Bot deliberately sent to its user.',
+              AgentBakaMessage: {
+                description: 'One message the Baka deliberately sent to its user.',
                 type: 'object',
                 properties: {
                   discovery: {
                     description:
-                      'Original investigation behind this publication, independent of later Bot Turns.',
+                      'Original investigation behind this publication, independent of later Baka Turns.',
                     anyOf: [
                       {
                         $ref: '#/$defs/AgentDiscoveryPublication',
@@ -76334,7 +77338,7 @@ export const contracts: {
                     description: 'Optional attachments delivered alongside or instead of text.',
                     type: 'array',
                     items: {
-                      $ref: '#/$defs/AgentBotAttachment',
+                      $ref: '#/$defs/AgentBakaAttachment',
                     },
                   },
                   choices: {
@@ -76342,7 +77346,17 @@ export const contracts: {
                       'Optional non-blocking inline choice card attached to this message.',
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoicePrompt',
+                        $ref: '#/$defs/AgentBakaChoicePrompt',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  handoff: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBakaHandoff',
                       },
                       {
                         type: 'null',
@@ -76359,13 +77373,18 @@ export const contracts: {
                       "The Turn whose work sent this message, so clients can show it as that\nTurn's reply.",
                     type: ['string', 'null'],
                   },
+                  replyToMessageId: {
+                    description:
+                      'Optional user message ID in this Baka session that this message explicitly replies to.\nHost-validated at publish time; omitted for ordinary adjacent Q&A.',
+                    type: ['string', 'null'],
+                  },
                 },
                 additionalProperties: false,
                 required: ['sequence', 'messageId', 'index', 'text', 'at'],
               },
-              AgentBotAttachment: {
+              AgentBakaAttachment: {
                 description:
-                  'One attachment delivered by the Bot inside a `SendUser` message.\nAlways owned by the Bot Session itself (zero-byte projected via `CopyArtifact`).',
+                  'One attachment delivered by the Baka inside a `SendUser` message.\nAlways owned by the Baka Session itself (zero-byte projected via `CopyArtifact`).',
                 type: 'object',
                 properties: {
                   id: {
@@ -76393,6 +77412,315 @@ export const contracts: {
               AttachmentKind: {
                 type: 'string',
                 enum: ['image', 'audio', 'video', 'pdf', 'doc', 'code', 'other'],
+              },
+              AgentBakaHandoff: {
+                type: 'object',
+                properties: {
+                  rootId: {
+                    type: ['string', 'null'],
+                    minLength: 1,
+                  },
+                  sessionId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  title: {
+                    type: ['string', 'null'],
+                  },
+                  summary: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['sessionId'],
+              },
+            },
+          },
+          resources: {},
+        },
+        watchBakaWorkItems: {
+          mode: 'subscription',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentBakaWorkItemsRead',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentBakaWorkItems',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: ['string', 'null'],
+              },
+              items: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentWorkItem',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['items'],
+            $defs: {
+              AgentWorkItem: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  mode: {
+                    $ref: '#/$defs/AgentWorkMode',
+                  },
+                  bucket: {
+                    $ref: '#/$defs/AgentWorkBucket',
+                  },
+                  statusOverride: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentWorkItemOverride',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  members: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentWorkMember',
+                    },
+                  },
+                  openChoices: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentBakaOpenChoice',
+                    },
+                  },
+                  mutedNeedsYou: {
+                    type: 'boolean',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'id',
+                  'title',
+                  'mode',
+                  'bucket',
+                  'members',
+                  'openChoices',
+                  'mutedNeedsYou',
+                  'updatedAt',
+                ],
+              },
+              AgentWorkMode: {
+                type: 'string',
+                enum: ['delegated', 'direct'],
+              },
+              AgentWorkBucket: {
+                type: 'string',
+                enum: ['needs_you', 'in_progress', 'done'],
+              },
+              AgentWorkItemOverride: {
+                type: 'string',
+                enum: ['proposed', 'blocked'],
+              },
+              AgentWorkMember: {
+                type: 'object',
+                properties: {
+                  rootId: {
+                    type: 'string',
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  adopted: {
+                    type: 'boolean',
+                  },
+                  archived: {
+                    type: 'boolean',
+                  },
+                  working: {
+                    type: 'boolean',
+                  },
+                  waiting: {
+                    type: 'boolean',
+                  },
+                  failed: {
+                    type: 'boolean',
+                  },
+                  preview: {
+                    type: ['string', 'null'],
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'rootId',
+                  'sessionId',
+                  'title',
+                  'adopted',
+                  'archived',
+                  'working',
+                  'waiting',
+                  'failed',
+                  'updatedAt',
+                ],
+              },
+              AgentBakaOpenChoice: {
+                description:
+                  'Currently open Baka choice card indexed in sequence order for O(1) action-queue reads.',
+                type: 'object',
+                properties: {
+                  sequence: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  turnId: {
+                    type: ['string', 'null'],
+                  },
+                  at: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  choices: {
+                    $ref: '#/$defs/AgentBakaChoicePrompt',
+                  },
+                },
+                additionalProperties: false,
+                required: ['sequence', 'at', 'choices'],
+              },
+              AgentBakaChoicePrompt: {
+                description:
+                  'Non-blocking structured decision prompt attached to a Baka outbox message.',
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  prompt: {
+                    type: 'string',
+                  },
+                  mode: {
+                    $ref: '#/$defs/AgentBakaChoiceMode',
+                  },
+                  options: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentBakaChoiceOption',
+                    },
+                  },
+                  allowOther: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  resolution: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBakaChoiceResolution',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'prompt', 'mode', 'options'],
+              },
+              AgentBakaChoiceMode: {
+                description: 'Selection cardinality for an inline Baka decision prompt.',
+                type: 'string',
+                enum: ['single', 'multi'],
+              },
+              AgentBakaChoiceOption: {
+                description: 'One selectable option inside a `BakaChoicePrompt`.',
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  label: {
+                    type: 'string',
+                  },
+                  description: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'label'],
+              },
+              AgentBakaChoiceResolution: {
+                description:
+                  'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
+                type: 'object',
+                properties: {
+                  selectedOptionIds: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  selectedLabels: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  note: {
+                    type: ['string', 'null'],
+                  },
+                  resolvedAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  messageId: {
+                    description:
+                      'Stable user message id enqueued for this decision (always present for both Followup and Steering).',
+                    type: ['string', 'null'],
+                  },
+                  turnId: {
+                    description:
+                      'Turn id created for this decision when delivered as a standalone Followup/new Turn;\nomitted when steered into an already-active Run step.',
+                    type: ['string', 'null'],
+                  },
+                  dismissedBy: {
+                    description:
+                      'Present when this card was closed without a user decision (optional reason stored in `note`).',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBakaChoiceDismissActor',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
+              },
+              AgentBakaChoiceDismissActor: {
+                description: 'Who dismissed an open Baka choice card without submitting a choice.',
+                type: 'string',
+                enum: ['baka', 'user', 'system'],
               },
             },
           },
@@ -77845,7 +79173,7 @@ export const contracts: {
                     required: ['kind', 'target', 'model'],
                   },
                   {
-                    description: 'Investigation in a fresh worker. The target is the current Bot.',
+                    description: 'Investigation in a fresh worker. The target is the current Baka.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -77883,6 +79211,30 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'target', 'model', 'workerTools'],
+                  },
+                  {
+                    description:
+                      'Host-executed Room message. The Room has no execution target or sandbox.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room_message',
+                      },
+                      roomId: {
+                        type: 'string',
+                      },
+                      mentions: {
+                        description:
+                          'Explicit local, remote, or guest member targets. Text mentions remain in the intent body.',
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomId'],
                   },
                 ],
               },
@@ -78394,7 +79746,16 @@ export const contracts: {
                   sessionId: {
                     type: 'string',
                   },
+                  room: {
+                    type: 'boolean',
+                  },
                   sessionTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
                     type: ['string', 'null'],
                   },
                   workspacePath: {
@@ -78419,7 +79780,7 @@ export const contracts: {
                     $ref: '#/$defs/Status',
                   },
                   backgroundFollowup: {
-                    description: 'A Bot-created one-time discovery that no longer needs approval.',
+                    description: 'A Baka-created one-time discovery that no longer needs approval.',
                     type: 'boolean',
                   },
                   nextFireAt: {
@@ -78957,7 +80318,7 @@ export const contracts: {
                     required: ['kind', 'target', 'model'],
                   },
                   {
-                    description: 'Investigation in a fresh worker. The target is the current Bot.',
+                    description: 'Investigation in a fresh worker. The target is the current Baka.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -78995,6 +80356,30 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'target', 'model', 'workerTools'],
+                  },
+                  {
+                    description:
+                      'Host-executed Room message. The Room has no execution target or sandbox.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room_message',
+                      },
+                      roomId: {
+                        type: 'string',
+                      },
+                      mentions: {
+                        description:
+                          'Explicit local, remote, or guest member targets. Text mentions remain in the intent body.',
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomId'],
                   },
                 ],
               },
@@ -85499,6 +86884,58 @@ export const contracts: {
           },
           resources: {},
         },
+        healthStatus: {
+          mode: 'query',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              ref: {
+                type: 'string',
+              },
+              include_logs: {
+                type: 'boolean',
+                default: false,
+              },
+            },
+            required: ['ref'],
+            title: 'WorkspaceProcessHealthStatus',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            oneOf: [
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'completed',
+                  },
+                  value: true,
+                },
+                required: ['kind', 'value'],
+              },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'failed',
+                  },
+                  message: {
+                    type: 'string',
+                  },
+                },
+                required: ['kind', 'message'],
+              },
+            ],
+            title: 'WorkspaceProcessResult',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          resources: {},
+        },
         read: {
           mode: 'query',
           input: {
@@ -86732,6 +88169,11 @@ export const contracts: {
               ref: {
                 type: 'string',
               },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+              },
             },
             required: ['sessionId', 'ref'],
             title: 'TerminalTarget',
@@ -87157,6 +88599,11 @@ export const contracts: {
                   ref: {
                     type: 'string',
                   },
+                  humanOnly: {
+                    type: ['boolean', 'null'],
+                    description:
+                      'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+                  },
                 },
                 required: ['sessionId', 'ref'],
               },
@@ -87381,6 +88828,11 @@ export const contracts: {
                 minimum: 0,
                 maximum: 9007199254740991,
                 default: 0,
+              },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Filter listed resources by visibility: `true` for human-only (`ShellVisibility::User`),\n`false` for model-visible (`ShellVisibility::Model`), or omitted for all resources.',
               },
             },
             required: ['sessionId'],
@@ -87757,6 +89209,11 @@ export const contracts: {
               ref: {
                 type: 'string',
               },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+              },
             },
             required: ['sessionId', 'ref'],
             title: 'TerminalTarget',
@@ -88105,6 +89562,11 @@ export const contracts: {
               },
               ref: {
                 type: 'string',
+              },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Optional visibility guard: when set, rejects resources outside that visibility scope.',
               },
             },
             required: ['sessionId', 'ref'],
@@ -88524,6 +89986,11 @@ export const contracts: {
                   ref: {
                     type: 'string',
                   },
+                  humanOnly: {
+                    type: ['boolean', 'null'],
+                    description:
+                      'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+                  },
                 },
                 required: ['sessionId', 'ref'],
               },
@@ -88736,6 +90203,11 @@ export const contracts: {
                   ref: {
                     type: 'string',
                   },
+                  humanOnly: {
+                    type: ['boolean', 'null'],
+                    description:
+                      'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+                  },
                 },
                 required: ['sessionId', 'ref'],
               },
@@ -88819,6 +90291,10 @@ export const contracts: {
               },
               cwd: {
                 type: ['string', 'null'],
+              },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description: 'Launch as a human-only terminal invisible to the model.',
               },
             },
             required: ['sessionId'],
@@ -89192,6 +90668,11 @@ export const contracts: {
               ref: {
                 type: 'string',
               },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+              },
             },
             required: ['sessionId', 'ref'],
             title: 'TerminalTarget',
@@ -89554,6 +91035,11 @@ export const contracts: {
               ref: {
                 type: 'string',
               },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+              },
             },
             required: ['sessionId', 'ref'],
             title: 'TerminalTarget',
@@ -89906,6 +91392,11 @@ export const contracts: {
                 minimum: 0,
                 maximum: 9007199254740991,
                 default: 0,
+              },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Filter listed resources by visibility: `true` for human-only (`ShellVisibility::User`),\n`false` for model-visible (`ShellVisibility::Model`), or omitted for all resources.',
               },
             },
             required: ['sessionId'],
@@ -90303,6 +91794,11 @@ export const contracts: {
                   ref: {
                     type: 'string',
                   },
+                  humanOnly: {
+                    type: ['boolean', 'null'],
+                    description:
+                      'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+                  },
                 },
                 required: ['sessionId', 'ref'],
               },
@@ -90553,6 +92049,9 @@ export const contracts: {
                   },
                 ],
               },
+              bakaAppearance: {
+                $ref: '#/$defs/BakaAppearance',
+              },
               workspaceInstructions: {
                 type: 'boolean',
               },
@@ -90564,6 +92063,12 @@ export const contracts: {
               },
               shell: {
                 $ref: '#/$defs/ShellPolicy',
+              },
+              gitBashCandidates: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
               },
               decisions: {
                 $ref: '#/$defs/DecisionPolicy',
@@ -90602,6 +92107,10 @@ export const contracts: {
               dictation: {
                 $ref: '#/$defs/DictationPolicy',
               },
+              bakaChoiceAutoExpire: {
+                $ref: '#/$defs/BakaChoiceAutoExpire',
+                default: 'off',
+              },
             },
             additionalProperties: false,
             required: [
@@ -90614,10 +92123,12 @@ export const contracts: {
               'revision',
               'displayName',
               'avatar',
+              'bakaAppearance',
               'workspaceInstructions',
               'memory',
               'defaultSandboxMode',
               'shell',
+              'gitBashCandidates',
               'decisions',
               'promptTemplates',
               'imageGeneration',
@@ -90626,6 +92137,7 @@ export const contracts: {
               'storageLifecycle',
               'remoteModelSharing',
               'dictation',
+              'bakaChoiceAutoExpire',
             ],
             $defs: {
               MessagePredictionSettings: {
@@ -90714,6 +92226,74 @@ export const contracts: {
                 type: 'string',
                 enum: ['blue', 'green', 'rose', 'amber'],
               },
+              BakaAppearance: {
+                type: 'object',
+                properties: {
+                  displayName: {
+                    type: ['string', 'null'],
+                  },
+                  avatar: {
+                    $ref: '#/$defs/BakaAvatar',
+                  },
+                  showCapsuleAvatar: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['avatar', 'showCapsuleAvatar'],
+              },
+              BakaAvatar: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'preset',
+                      },
+                      shape: {
+                        $ref: '#/$defs/BakaAvatarShape',
+                      },
+                      color: {
+                        $ref: '#/$defs/BakaAvatarColor',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'shape', 'color'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'custom',
+                      },
+                      defaultAsset: {
+                        type: 'string',
+                      },
+                      workingAsset: {
+                        type: ['string', 'null'],
+                      },
+                      waitingAsset: {
+                        type: ['string', 'null'],
+                      },
+                      errorAsset: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'defaultAsset'],
+                  },
+                ],
+              },
+              BakaAvatarShape: {
+                type: 'string',
+                enum: ['classic', 'cloud', 'ghost', 'cat', 'sprout', 'pebble', 'flower', 'robot'],
+              },
+              BakaAvatarColor: {
+                type: 'string',
+                enum: ['sky', 'coral', 'mint', 'amber', 'grape', 'teal', 'berry', 'slate'],
+              },
               MemoryPolicy: {
                 type: 'object',
                 properties: {
@@ -90765,9 +92345,12 @@ export const contracts: {
                   computerRisk: {
                     type: 'boolean',
                   },
+                  dynamicEffort: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
-                required: ['recommendTools', 'recommendSkills', 'computerRisk'],
+                required: ['recommendTools', 'recommendSkills', 'computerRisk', 'dynamicEffort'],
               },
               PromptTemplate: {
                 type: 'object',
@@ -90966,11 +92549,35 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'connectionId', 'protocol'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local_native',
+                      },
+                      modelId: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
                 ],
               },
               DictationProtocol: {
                 type: 'string',
-                enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
+                enum: [
+                  'deepseek_tools_asr',
+                  'openai_audio_transcriptions',
+                  'deepgram_listen_v1',
+                  'dashscope_asr',
+                  'volcengine_asr_flash',
+                ],
+              },
+              BakaChoiceAutoExpire: {
+                type: 'string',
+                enum: ['off', '24h', '3d', '7d'],
               },
             },
           },
@@ -94170,6 +95777,16 @@ export const contracts: {
                   },
                 ],
               },
+              localNative: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/SettingsDictationLocalNativeStatus',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
             },
             additionalProperties: false,
             required: ['revision', 'policy', 'choices', 'resolved'],
@@ -94221,11 +95838,31 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'connectionId', 'protocol'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local_native',
+                      },
+                      modelId: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
                 ],
               },
               DictationProtocol: {
                 type: 'string',
-                enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
+                enum: [
+                  'deepseek_tools_asr',
+                  'openai_audio_transcriptions',
+                  'deepgram_listen_v1',
+                  'dashscope_asr',
+                  'volcengine_asr_flash',
+                ],
               },
               SettingsDictationChoice: {
                 type: 'object',
@@ -94303,7 +95940,7 @@ export const contracts: {
               },
               DictationAudioDestination: {
                 type: 'string',
-                enum: ['host_loopback', 'remote_endpoint'],
+                enum: ['host_loopback', 'remote_endpoint', 'on_device'],
               },
               SettingsDictationResolved: {
                 type: 'object',
@@ -94365,6 +96002,38 @@ export const contracts: {
                   'endpointHost',
                   'ready',
                   'blockedReason',
+                ],
+              },
+              SettingsDictationLocalNativeStatus: {
+                type: 'object',
+                properties: {
+                  modelId: {
+                    type: 'string',
+                  },
+                  ready: {
+                    type: 'boolean',
+                  },
+                  assetsReady: {
+                    type: 'boolean',
+                  },
+                  ortReady: {
+                    type: 'boolean',
+                  },
+                  blockedReason: {
+                    type: ['string', 'null'],
+                  },
+                  detail: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'modelId',
+                  'ready',
+                  'assetsReady',
+                  'ortReady',
+                  'blockedReason',
+                  'detail',
                 ],
               },
             },
@@ -98190,6 +99859,11 @@ export const contracts: {
                     format: 'uint64',
                     minimum: 0,
                   },
+                  databaseCoreBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
                   databaseWalBytes: {
                     type: 'integer',
                     format: 'uint64',
@@ -98282,6 +99956,7 @@ export const contracts: {
                   'memoryBytes',
                   'memoryEntryCount',
                   'databaseBytes',
+                  'databaseCoreBytes',
                   'databaseWalBytes',
                   'databaseFreelistBytes',
                   'pendingContentReleases',
@@ -98630,7 +100305,18 @@ export const contracts: {
             type: 'object',
             properties: {
               connection: {
-                $ref: '#/$defs/ConnectionVersionBasis',
+                anyOf: [
+                  {
+                    $ref: '#/$defs/ConnectionVersionBasis',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              localNative: {
+                type: 'boolean',
+                default: false,
               },
               audio: {
                 type: 'string',
@@ -98657,7 +100343,7 @@ export const contracts: {
               },
             },
             additionalProperties: false,
-            required: ['connection', 'audio'],
+            required: ['audio'],
             $defs: {
               ConnectionVersionBasis: {
                 type: 'object',
@@ -98676,7 +100362,13 @@ export const contracts: {
               },
               DictationProtocol: {
                 type: 'string',
-                enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
+                enum: [
+                  'deepseek_tools_asr',
+                  'openai_audio_transcriptions',
+                  'deepgram_listen_v1',
+                  'dashscope_asr',
+                  'volcengine_asr_flash',
+                ],
               },
             },
           },
@@ -99242,6 +100934,20 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'baka_appearance',
+                      },
+                      bakaAppearance: {
+                        $ref: '#/$defs/BakaAppearance',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'bakaAppearance'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'memory',
                       },
                       value: {
@@ -99380,6 +101086,20 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'value'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'baka_choice_auto_expire',
+                      },
+                      value: {
+                        $ref: '#/$defs/BakaChoiceAutoExpire',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'value'],
+                  },
                 ],
               },
               MessagePredictionSettings: {
@@ -99460,6 +101180,74 @@ export const contracts: {
                 type: 'string',
                 enum: ['blue', 'green', 'rose', 'amber'],
               },
+              BakaAppearance: {
+                type: 'object',
+                properties: {
+                  displayName: {
+                    type: ['string', 'null'],
+                  },
+                  avatar: {
+                    $ref: '#/$defs/BakaAvatar',
+                  },
+                  showCapsuleAvatar: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['avatar', 'showCapsuleAvatar'],
+              },
+              BakaAvatar: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'preset',
+                      },
+                      shape: {
+                        $ref: '#/$defs/BakaAvatarShape',
+                      },
+                      color: {
+                        $ref: '#/$defs/BakaAvatarColor',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'shape', 'color'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'custom',
+                      },
+                      defaultAsset: {
+                        type: 'string',
+                      },
+                      workingAsset: {
+                        type: ['string', 'null'],
+                      },
+                      waitingAsset: {
+                        type: ['string', 'null'],
+                      },
+                      errorAsset: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'defaultAsset'],
+                  },
+                ],
+              },
+              BakaAvatarShape: {
+                type: 'string',
+                enum: ['classic', 'cloud', 'ghost', 'cat', 'sprout', 'pebble', 'flower', 'robot'],
+              },
+              BakaAvatarColor: {
+                type: 'string',
+                enum: ['sky', 'coral', 'mint', 'amber', 'grape', 'teal', 'berry', 'slate'],
+              },
               MemoryPolicy: {
                 type: 'object',
                 properties: {
@@ -99511,9 +101299,12 @@ export const contracts: {
                   computerRisk: {
                     type: 'boolean',
                   },
+                  dynamicEffort: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
-                required: ['recommendTools', 'recommendSkills', 'computerRisk'],
+                required: ['recommendTools', 'recommendSkills', 'computerRisk', 'dynamicEffort'],
               },
               PromptTemplate: {
                 type: 'object',
@@ -99687,11 +101478,35 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'connectionId', 'protocol'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local_native',
+                      },
+                      modelId: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
                 ],
               },
               DictationProtocol: {
                 type: 'string',
-                enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
+                enum: [
+                  'deepseek_tools_asr',
+                  'openai_audio_transcriptions',
+                  'deepgram_listen_v1',
+                  'dashscope_asr',
+                  'volcengine_asr_flash',
+                ],
+              },
+              BakaChoiceAutoExpire: {
+                type: 'string',
+                enum: ['off', '24h', '3d', '7d'],
               },
             },
           },
@@ -102682,6 +104497,276 @@ export const contracts: {
           },
           resources: {},
         },
+        voiceAssetInstall: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsVoiceAssetActionInput',
+            type: 'object',
+            properties: {
+              assetId: {
+                type: 'string',
+              },
+            },
+            additionalProperties: false,
+            required: ['assetId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsVoiceAssetActionResult',
+            type: 'object',
+            properties: {
+              assetId: {
+                type: 'string',
+              },
+              status: {
+                type: 'string',
+              },
+              freedBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              message: {
+                type: ['string', 'null'],
+              },
+            },
+            additionalProperties: false,
+            required: ['assetId', 'status', 'freedBytes', 'message'],
+          },
+          resources: {},
+        },
+        voiceAssetRemove: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsVoiceAssetActionInput',
+            type: 'object',
+            properties: {
+              assetId: {
+                type: 'string',
+              },
+            },
+            additionalProperties: false,
+            required: ['assetId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsVoiceAssetActionResult',
+            type: 'object',
+            properties: {
+              assetId: {
+                type: 'string',
+              },
+              status: {
+                type: 'string',
+              },
+              freedBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              message: {
+                type: ['string', 'null'],
+              },
+            },
+            additionalProperties: false,
+            required: ['assetId', 'status', 'freedBytes', 'message'],
+          },
+          resources: {},
+        },
+        voiceAssetsStatus: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsVoiceAssetsStatusInput',
+            type: 'object',
+            properties: {
+              verify: {
+                type: 'boolean',
+                default: false,
+              },
+            },
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsVoiceAssetsStatus',
+            type: 'object',
+            properties: {
+              assetsDir: {
+                type: ['string', 'null'],
+              },
+              totalDiskBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              installedBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              stagingBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              ortRuntime: {
+                $ref: '#/$defs/SettingsVoiceRuntimeStatus',
+              },
+              localAsr: {
+                $ref: '#/$defs/SettingsDictationLocalNativeStatus',
+              },
+              assets: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/SettingsVoiceAssetItemSummary',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: [
+              'assetsDir',
+              'totalDiskBytes',
+              'installedBytes',
+              'stagingBytes',
+              'ortRuntime',
+              'localAsr',
+              'assets',
+            ],
+            $defs: {
+              SettingsVoiceRuntimeStatus: {
+                type: 'object',
+                properties: {
+                  state: {
+                    $ref: '#/$defs/SettingsVoiceRuntimeState',
+                  },
+                  ready: {
+                    type: 'boolean',
+                  },
+                  loaded: {
+                    type: 'boolean',
+                  },
+                  source: {
+                    $ref: '#/$defs/SettingsVoiceRuntimeSourceKind',
+                  },
+                  managedAssetId: {
+                    type: ['string', 'null'],
+                  },
+                  detail: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['state', 'ready', 'loaded', 'source', 'managedAssetId', 'detail'],
+              },
+              SettingsVoiceRuntimeState: {
+                type: 'string',
+                enum: ['missing', 'configured', 'loaded', 'invalid'],
+              },
+              SettingsVoiceRuntimeSourceKind: {
+                type: 'string',
+                enum: ['asset', 'env_override', 'missing'],
+              },
+              SettingsDictationLocalNativeStatus: {
+                type: 'object',
+                properties: {
+                  modelId: {
+                    type: 'string',
+                  },
+                  ready: {
+                    type: 'boolean',
+                  },
+                  assetsReady: {
+                    type: 'boolean',
+                  },
+                  ortReady: {
+                    type: 'boolean',
+                  },
+                  blockedReason: {
+                    type: ['string', 'null'],
+                  },
+                  detail: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'modelId',
+                  'ready',
+                  'assetsReady',
+                  'ortReady',
+                  'blockedReason',
+                  'detail',
+                ],
+              },
+              SettingsVoiceAssetItemSummary: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  kind: {
+                    type: 'string',
+                  },
+                  displayName: {
+                    type: 'string',
+                  },
+                  version: {
+                    type: 'string',
+                  },
+                  license: {
+                    type: 'string',
+                  },
+                  expectedBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  installedBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  downloadedBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  state: {
+                    $ref: '#/$defs/SettingsVoiceAssetInstallState',
+                  },
+                  verified: {
+                    type: 'boolean',
+                  },
+                  error: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'id',
+                  'kind',
+                  'displayName',
+                  'version',
+                  'license',
+                  'expectedBytes',
+                  'installedBytes',
+                  'downloadedBytes',
+                  'state',
+                  'verified',
+                  'error',
+                ],
+              },
+              SettingsVoiceAssetInstallState: {
+                type: 'string',
+                enum: ['not_installed', 'downloading', 'installed', 'corrupted'],
+              },
+            },
+          },
+          resources: {},
+        },
         watchAssistantPreferences: {
           mode: 'subscription',
           input: {
@@ -102738,6 +104823,9 @@ export const contracts: {
                   },
                 ],
               },
+              bakaAppearance: {
+                $ref: '#/$defs/BakaAppearance',
+              },
               workspaceInstructions: {
                 type: 'boolean',
               },
@@ -102749,6 +104837,12 @@ export const contracts: {
               },
               shell: {
                 $ref: '#/$defs/ShellPolicy',
+              },
+              gitBashCandidates: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
               },
               decisions: {
                 $ref: '#/$defs/DecisionPolicy',
@@ -102787,6 +104881,10 @@ export const contracts: {
               dictation: {
                 $ref: '#/$defs/DictationPolicy',
               },
+              bakaChoiceAutoExpire: {
+                $ref: '#/$defs/BakaChoiceAutoExpire',
+                default: 'off',
+              },
             },
             additionalProperties: false,
             required: [
@@ -102799,10 +104897,12 @@ export const contracts: {
               'revision',
               'displayName',
               'avatar',
+              'bakaAppearance',
               'workspaceInstructions',
               'memory',
               'defaultSandboxMode',
               'shell',
+              'gitBashCandidates',
               'decisions',
               'promptTemplates',
               'imageGeneration',
@@ -102811,6 +104911,7 @@ export const contracts: {
               'storageLifecycle',
               'remoteModelSharing',
               'dictation',
+              'bakaChoiceAutoExpire',
             ],
             $defs: {
               MessagePredictionSettings: {
@@ -102899,6 +105000,74 @@ export const contracts: {
                 type: 'string',
                 enum: ['blue', 'green', 'rose', 'amber'],
               },
+              BakaAppearance: {
+                type: 'object',
+                properties: {
+                  displayName: {
+                    type: ['string', 'null'],
+                  },
+                  avatar: {
+                    $ref: '#/$defs/BakaAvatar',
+                  },
+                  showCapsuleAvatar: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['avatar', 'showCapsuleAvatar'],
+              },
+              BakaAvatar: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'preset',
+                      },
+                      shape: {
+                        $ref: '#/$defs/BakaAvatarShape',
+                      },
+                      color: {
+                        $ref: '#/$defs/BakaAvatarColor',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'shape', 'color'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'custom',
+                      },
+                      defaultAsset: {
+                        type: 'string',
+                      },
+                      workingAsset: {
+                        type: ['string', 'null'],
+                      },
+                      waitingAsset: {
+                        type: ['string', 'null'],
+                      },
+                      errorAsset: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'defaultAsset'],
+                  },
+                ],
+              },
+              BakaAvatarShape: {
+                type: 'string',
+                enum: ['classic', 'cloud', 'ghost', 'cat', 'sprout', 'pebble', 'flower', 'robot'],
+              },
+              BakaAvatarColor: {
+                type: 'string',
+                enum: ['sky', 'coral', 'mint', 'amber', 'grape', 'teal', 'berry', 'slate'],
+              },
               MemoryPolicy: {
                 type: 'object',
                 properties: {
@@ -102950,9 +105119,12 @@ export const contracts: {
                   computerRisk: {
                     type: 'boolean',
                   },
+                  dynamicEffort: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
-                required: ['recommendTools', 'recommendSkills', 'computerRisk'],
+                required: ['recommendTools', 'recommendSkills', 'computerRisk', 'dynamicEffort'],
               },
               PromptTemplate: {
                 type: 'object',
@@ -103151,11 +105323,35 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'connectionId', 'protocol'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local_native',
+                      },
+                      modelId: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
                 ],
               },
               DictationProtocol: {
                 type: 'string',
-                enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
+                enum: [
+                  'deepseek_tools_asr',
+                  'openai_audio_transcriptions',
+                  'deepgram_listen_v1',
+                  'dashscope_asr',
+                  'volcengine_asr_flash',
+                ],
+              },
+              BakaChoiceAutoExpire: {
+                type: 'string',
+                enum: ['off', '24h', '3d', '7d'],
               },
             },
           },
@@ -117677,7 +119873,7 @@ export const contracts: {
                     type: ['integer', 'null'],
                     format: 'int64',
                   },
-                  botOutboxSequence: {
+                  bakaOutboxSequence: {
                     type: 'integer',
                     format: 'uint64',
                     minimum: 0,
@@ -117722,7 +119918,7 @@ export const contracts: {
                   'id',
                   'accountId',
                   'generation',
-                  'botOutboxSequence',
+                  'bakaOutboxSequence',
                   'chunkIndex',
                   'conversationId',
                   'senderId',

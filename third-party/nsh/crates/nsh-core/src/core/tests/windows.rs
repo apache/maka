@@ -1180,6 +1180,54 @@ fn a_page_lists_spare_cells_are_hidden_when_its_rows_change() {
 }
 
 #[test]
+fn page_viewability_after_paint_scroll_resize_and_removal() {
+    let mut c = core();
+    page(&mut c, 0.0, &[20, 100]);
+    c.apply(Op::Listen {
+        id: 5,
+        event: EventKind::ViewableItemsChange,
+        enabled: true,
+    })
+    .unwrap();
+    let visible = |c: &mut Core<FakeEngine>| {
+        c.commit();
+        js_events(c)
+            .into_iter()
+            .filter_map(|(id, kind, event)| {
+                (id == 5 && kind == EventKind::ViewableItemsChange).then_some(event)
+            })
+            .collect::<Vec<_>>()
+    };
+    let range = |first, last| {
+        EventPayload::Map(vec![
+            ("first", PayloadValue::Number(first)),
+            ("last", PayloadValue::Number(last)),
+        ])
+    };
+    visible(&mut c);
+    assert_eq!(bound_items(&c, 4), (0..=16).collect::<Vec<_>>());
+    assert!(bound_items(&c, 5).is_empty());
+
+    c.apply(style_op(3, &[("opacity", StyleValue::Number(0.5))]))
+        .unwrap();
+    assert!(visible(&mut c).is_empty());
+    c.set_scroll_offset(2, point(px(0.0), px(1500.0)), 0);
+    assert_eq!(visible(&mut c), [range(10.0, 17.0)]);
+    c.apply(style_op(2, &[("height", StyleValue::Number(200.0))]))
+        .unwrap();
+    assert_eq!(visible(&mut c), [range(10.0, 13.0)]);
+    c.set_scroll_offset(2, point(px(0.0), px(0.0)), 0);
+    assert_eq!(visible(&mut c), [range(-1.0, -1.0)]);
+    c.apply(Op::Remove {
+        parent: 2,
+        child: 4,
+    })
+    .unwrap();
+    c.apply(Op::Release { id: 4 }).unwrap();
+    assert_eq!(visible(&mut c), [range(0.0, 3.0)]);
+}
+
+#[test]
 fn lists_in_one_page_scroll_with_it() {
     let mut c = core();
     // 20 rows (1000) then 100 rows, below no header.
@@ -1613,6 +1661,30 @@ fn page_lists_sticky_rows_stick_to_the_pages_viewport() {
         pinned.contains(&(cells[&5][bound_slot(&c, 5, 0) as usize], 100.0, 550.0)),
         "{pinned:?}"
     );
+}
+
+#[test]
+fn paced_cells_stay_below_a_page_lists_sticky_header() {
+    let mut c = core();
+    // The page is 400 pt tall. All 80 rows fit, but the last ones
+    // exceed the turn's view budget and mount after the header pins.
+    page(&mut c, 0.0, &[80]);
+    for prop in [
+        Prop::EstimatedItemSize(px(5.0)),
+        Prop::StickyIndices(vec![0]),
+    ] {
+        c.apply(Op::SetProp { id: 4, prop }).unwrap();
+    }
+    c.commit();
+    let (mut next_id, mut cells) = (100, rustc_hash::FxHashMap::default());
+    render_lists_binds(&mut c, &mut next_id, &mut cells, 5.0);
+    assert!(c.has_paced_mounts());
+
+    let mut stacked = Vec::new();
+    stack_children(&mut stacked, 4, c.commit().as_ref());
+    let header = cells[&4][bound_slot(&c, 4, 0) as usize];
+    assert_eq!(stacked.len(), 80);
+    assert_eq!(stacked.last(), Some(&header));
 }
 
 #[test]
@@ -2074,6 +2146,42 @@ fn a_page_zooms_from_the_shared_element_on_the_page_below() {
     );
     let batch = c.commit().unwrap();
     assert_eq!(zoom_of(&batch), None);
+}
+
+#[test]
+fn a_dialog_slides_by_default_and_when_it_asks_to() {
+    for (animation, shown) in [
+        (ScreenAnimation::Default, crate::ModalAnimation::Slide),
+        (ScreenAnimation::Slide, crate::ModalAnimation::Slide),
+        (ScreenAnimation::None, crate::ModalAnimation::None),
+    ] {
+        let mut c = core();
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::Modal,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Screen(ScreenProp::Animation(animation)),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        assert!(
+            batch.items.iter().any(|i| {
+                matches!(i, MountItem::ModalConfig { id: 2, config } if config.animation == shown)
+            }),
+            "{animation:?}"
+        );
+    }
 }
 
 #[test]

@@ -19,6 +19,7 @@
 
 import { cleanup, effect, Notifications, untracked } from 'nsh';
 import { encodeNotificationTarget, parseNotificationTarget } from './notificationActivation';
+import { collapseNotificationPreview, formatNotificationPreview } from './notificationPreview';
 import type { Output } from './host';
 import type { BrowserSession } from './browsing';
 import { ownTitleBar } from './chrome';
@@ -28,26 +29,26 @@ import { sessionStatusCaption } from './sessionStatus';
 import {
   collectUnread as collectUnreadCore,
   filterNotificationSessions,
-  isBotFamilySession,
+  isBakaFamilySession,
   runWithConcurrency,
   type UnreadSummary as GenericUnreadSummary,
 } from './unread';
-export { filterNotificationSessions, isBotFamilySession, runWithConcurrency };
+export { filterNotificationSessions, isBakaFamilySession, runWithConcurrency };
 
-export type BotHead = Pick<
-  Output<'agent', 'watchBotOutbox'>,
+export type BakaHead = Pick<
+  Output<'agent', 'watchBakaOutbox'>,
   | 'sessionId'
   | 'activeSessionId'
   | 'through'
   | 'readThrough'
   | 'preview'
   | 'enabled'
-  | 'isBot'
+  | 'isBaka'
   | 'openChoices'
 >;
 export type UnreadSummary = GenericUnreadSummary<BrowserSession>;
 export const collectUnread = collectUnreadCore;
-export type SessionDetail = Output<'agent', 'sessionRead'>;
+export type SessionDetail = Extract<Output<'agent', 'sessionRead'>, { session: unknown }>;
 type InteractionRecord = NonNullable<SessionDetail['pendingInteractions']>[number];
 
 type ReadyNotice = { kind: 'ready'; title: string; body: string };
@@ -56,19 +57,14 @@ type SessionNotice =
   | { kind: 'idle'; terminal?: BrowserSession['lastRunTerminal']; fallback?: BrowserSession };
 type Notice = ReadyNotice | SessionNotice;
 
-const MAX_PREVIEW_CHARS = 160;
 const READ_TIMEOUT_MS = 2000;
 
 function previewText(raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  const collapsed = raw.replace(/\s+/g, ' ').trim();
-  if (!collapsed) return null;
-  const chars = [...collapsed];
-  if (chars.length <= MAX_PREVIEW_CHARS) return collapsed;
-  return `${chars
-    .slice(0, MAX_PREVIEW_CHARS - 1)
-    .join('')
-    .trimEnd()}…`;
+  return formatNotificationPreview(raw);
+}
+
+function technicalText(raw: string | null | undefined): string | null {
+  return collapseNotificationPreview(raw);
 }
 
 // sessionRead falls back to serde_json::to_string(failure) only if no human diagnostic exists.
@@ -106,12 +102,12 @@ function waitingBody(record: InteractionRecord): string {
     case 'permissions':
       return labeled(
         tr('Awaiting permission'),
-        previewText(req.request.command?.command) ?? previewText(req.request.reason),
+        technicalText(req.request.command?.command) ?? previewText(req.request.reason),
       );
     case 'service_approval':
       return labeled(
         tr('Waiting for approval'),
-        previewText(req.toolName) ?? previewText(`${req.service}.${req.method}`),
+        technicalText(req.toolName) ?? technicalText(`${req.service}.${req.method}`),
       );
     case 'session_approval':
     case 'client_capability':
@@ -126,7 +122,7 @@ function waitingBody(record: InteractionRecord): string {
       const grants = req.grants.map((grant) => labels[grant] ?? grant).join(', ');
       return labeled(
         tr('Awaiting permission'),
-        previewText(grants) ?? previewText(req.application),
+        technicalText(grants) ?? technicalText(req.application),
       );
     }
     default:
@@ -160,7 +156,7 @@ function formatNotice(
   if (state === 'failed') {
     const reason =
       detail.run?.error && !isRawJsonObject(detail.run.error)
-        ? previewText(detail.run.error)
+        ? technicalText(detail.run.error)
         : null;
     return { title: `${title} · ${tr('Failed')}`, body: reason ?? tr('Delivery failed') };
   }
@@ -185,7 +181,7 @@ export function watchNotificationPress(open: (rootId: string, sessionId: string)
 
 export function watchNotifications(props: {
   sessions(): readonly BrowserSession[] | null;
-  bot(): BotHead | null;
+  baka(): BakaHead | null;
   viewing(sessionId: string): boolean;
   rootId: string;
   readSession(sessionId: string): Promise<SessionDetail | null>;
@@ -193,7 +189,7 @@ export function watchNotifications(props: {
   if (!ownTitleBar) return;
   let seen: Map<string, BrowserSession> | null = null;
   let connected = false;
-  let lastBot: BotHead | null = null;
+  let lastBaka: BakaHead | null = null;
   let pending = new Map<string, Notice>();
   const inFlight = new Map<string, { kind: 'idle' | 'waiting'; cancel(): void }>();
   let badge: number | undefined;
@@ -270,7 +266,7 @@ export function watchNotifications(props: {
   }
 
   effect(() => {
-    const head = props.bot();
+    const head = props.baka();
     if (!head) {
       pending.clear();
       cancelInFlight();
@@ -349,18 +345,18 @@ export function watchNotifications(props: {
       }
     }
 
-    const prior = lastBot && lastBot.sessionId === head.sessionId ? lastBot : null;
+    const prior = lastBaka && lastBaka.sessionId === head.sessionId ? lastBaka : null;
     const through = Math.max(prior?.through ?? 0, head.through);
     const readThrough = Math.max(prior?.readThrough ?? 0, head.readThrough);
-    const botState = { ...head, through, readThrough };
-    const { count: unread } = collectUnread(rawSessions, botState);
-    if (head.isBot && head.sessionId && through > readThrough) {
+    const bakaState = { ...head, through, readThrough };
+    const { count: unread } = collectUnread(rawSessions, bakaState);
+    if (head.isBaka && head.sessionId && through > readThrough) {
       if (head.enabled && !props.viewing(head.sessionId)) {
         if (connected && head.through > (prior?.through ?? 0)) {
           pending.set(head.sessionId, {
             kind: 'ready',
             title: tr('Baka'),
-            body: head.preview,
+            body: previewText(head.preview) ?? tr('Turn finished'),
           });
         } else if (queued.has(head.sessionId)) {
           pending.set(head.sessionId, queued.get(head.sessionId)!);
@@ -368,7 +364,7 @@ export function watchNotifications(props: {
       }
     }
     connected = true;
-    lastBot = botState;
+    lastBaka = bakaState;
     if (sessions && badge !== unread) {
       badge = unread;
       void Notifications.setBadge(unread).catch((reason) =>

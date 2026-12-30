@@ -784,7 +784,7 @@ mod tests {
                 .expect("original retained scope");
             assert!(scopes.iter().any(|scope| scope.has_pending_publication()));
             assert!(runs.controls.is_empty());
-            assert!(runs.preparing.get(&session).is_none());
+            assert!(!runs.preparing.contains_key(&session));
             assert!(
                 runs.busy(&session),
                 "session stays fenced while original publication custody is pending"

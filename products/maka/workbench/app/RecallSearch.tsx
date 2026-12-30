@@ -29,88 +29,119 @@ import {
   Text,
   untracked,
   View,
+  windowSize,
 } from 'nsh';
-import { Input, Select, Tabs } from 'nsh/base';
+import { Select } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { InputRef, ListRef } from 'nsh';
 import { keymap } from 'nsh';
 import type {
   AgentRecallPage,
   AgentRecallPassage,
-  HistoryRowAddress,
   RecallQuery,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { WorkspaceBrowserFleet } from './ComputerFilterPopover';
-import { recallDestination, type RecallResult as Result } from './sidebarMultiComputer';
+import type { RecallResult } from './sidebarMultiComputer';
+import {
+  mergeMatches,
+  recallMatches,
+  catalogQuery,
+  searchDestination,
+  searchSubject,
+  taskMatches,
+  type Scope,
+  type SearchResult,
+  type SearchScope,
+} from './recallSearchCore';
 import { useHost } from './host';
 import { Icon } from './Icon';
+import { RoomHomeLabel } from './RoomAgentLabels';
+import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
+import { formatSidebarRelativeTime, isValidRelativeTimestamp } from './sidebarRelativeTime';
 import { createText, errorText, renderText, UiError, type UiText } from './text';
 import { InlineCallout, RegionEmptyError } from './Feedback';
-import { ModalDialog } from './ModalDialog';
+import { DialogClose, ModalDialog } from './ModalDialog';
+import {
+  settingsControlActiveStyle,
+  settingsControlHoverStyle,
+  settingsControlSurfaceStyle,
+} from './SettingsPage';
 import {
   Button,
-  bodyTextStyle,
   C,
   captionTextStyle,
   compact,
-  controlHoverStyle,
-  controlStyle,
   dropdownMotionProps,
   floatingStyle,
+  isDark,
   menuRowStyle,
-  stateLayer,
-  inputBorderRadius,
-  layered,
-  lineWidth,
+  PILL,
+  quietActiveStyle,
   quietFocusStyle,
+  SearchClearButton,
+  ViewSegment,
+  ViewSegmentGroup,
+  stateLayer,
+  lineWidth,
   radius,
-  selectedRowStyle,
   fontSizes,
   fontWeights,
-  ViewSegment,
 } from './ui';
 
-export type RecallAnchor = { messageId: string; position: HistoryRowAddress; through: number };
-export type RecallTarget = ReturnType<typeof recallDestination>;
+export type { SearchScope };
+export type { RecallAnchor } from '../../../../packages/plugin-sdk/src/workbench-views.js';
+export type RecallTarget = ReturnType<typeof searchDestination>;
 type Request = {
   rootId: string;
   id: number;
-  terms: RecallQuery['terms'];
-  /** The one conversation searched, or null for all of them. */
-  sessionId: string | null;
-  signature: string;
-  stream: { next(): Promise<AgentRecallPage | null>; close(): Promise<void> } | null;
+  terms: RecallQuery['terms'] | null;
+  scope: Scope;
+  stream: {
+    next(): Promise<AgentRecallPage | null>;
+    close(): Promise<void>;
+  } | null;
   closing: Promise<void> | null;
   reading: boolean;
 };
-type Answer = { request: Request; results: Result[]; gaps: string[] };
+type Answer = { request: Request; results: RecallResult[]; gaps: string[]; after?: string | null };
 type SearchState =
   | { kind: 'empty' }
-  | { kind: 'loading'; request: Request }
+  | { kind: 'loading'; request: Request; previous: Answer | null }
   | { kind: 'failed'; request: Request; error: UiText }
   | ({ kind: 'ready' } & Answer);
 type Row =
   | {
       id: string;
       kind: 'result';
-      request: number;
       index: number;
-      result: Result;
-      /** Found within one conversation, so its title and folder go unsaid. */
+      result: SearchResult;
       within: boolean;
+      recent: boolean;
     }
   | { id: string; kind: 'gap'; reason: string };
-type Selection = { request: number; index: number };
+type Selection = { id: string; index: number };
 const SEARCH_PAUSE_MS = 250;
-const LEADING_TITLES = 3;
+
+function workspaceFolderName(path: string): string {
+  const cleaned = path.replace(/[\\/]+$/, '');
+  const parts = cleaned.split(/[\\/]/).filter(Boolean);
+  return parts.at(-1) ?? cleaned;
+}
 
 function excerptRuns(passage: AgentRecallPassage) {
   const runs: { text: string; matched: boolean }[] = [];
   let end = 0;
   for (const range of passage.highlights) {
     if (range.start > end)
-      runs.push({ text: passage.excerpt.slice(end, range.start), matched: false });
-    runs.push({ text: passage.excerpt.slice(range.start, range.end), matched: true });
+      runs.push({
+        text: passage.excerpt.slice(end, range.start),
+        matched: false,
+      });
+    runs.push({
+      text: passage.excerpt.slice(range.start, range.end),
+      matched: true,
+    });
     end = range.end;
   }
   if (end < passage.excerpt.length) runs.push({ text: passage.excerpt.slice(end), matched: false });
@@ -120,8 +151,8 @@ function excerptRuns(passage: AgentRecallPassage) {
 export function RecallSearch(props: {
   fleet?: WorkspaceBrowserFleet;
   initialRootId?: string;
+  initialScope?: SearchScope;
   origin: string | null;
-  /** Start in the origin conversation only; the dialog can widen the search. */
   within?: boolean;
   open(origin: string | null, target: RecallTarget): Promise<boolean | void>;
   onImport?(): void;
@@ -130,6 +161,7 @@ export function RecallSearch(props: {
   const host = useHost();
   const origin = props.origin;
   const fleet = props.fleet;
+  const work = fleet?.bakaWorkbench;
   const rootId = signal(props.initialRootId ?? host.rootId);
   const computers = computed(
     () =>
@@ -145,29 +177,36 @@ export function RecallSearch(props: {
         })) ?? [],
   );
   const query = signal('');
-  const within = signal(props.within === true && origin !== null);
+  const scope = signal<Scope>(
+    props.within && origin !== null && rootId() === host.rootId
+      ? 'within'
+      : (props.initialScope ?? 'all'),
+  );
+  const within = () => scope() === 'within';
   const state = signal<SearchState>({ kind: 'empty' });
   const selected = signal(0);
   const opening = signal(false);
   const openError = createText();
   let alive = true;
   let sequence = 0;
-  let wanted: Request | null = null;
+  const currentRequest = () => {
+    const current = untracked(state);
+    return current.kind === 'empty' ? null : current.request;
+  };
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let list: ListRef | undefined;
+  let resultsList: ListRef | undefined;
   let input: InputRef | undefined;
   const searchFocused = signal(false);
   const release = (request: Request) => {
     if (!request.stream) return Promise.resolve();
     return (request.closing ??= request.stream.close().catch((reason) => {
-      if (alive) openError.set(errorText(reason, 'Could not search conversations.'));
+      if (alive) openError.set(errorText(reason, 'Search failed'));
     }));
   };
   const cancel = () => {
     if (timer !== undefined) clearTimeout(timer);
     timer = undefined;
-    const previous = wanted;
-    wanted = null;
+    const previous = currentRequest();
     if (previous) void release(previous);
   };
   cleanup(() => {
@@ -178,27 +217,67 @@ export function RecallSearch(props: {
     if (!searchFocused()) return;
     cleanup(keymap.bind('up', () => move(-1), { when: 'always', repeat: true }));
     cleanup(keymap.bind('down', () => move(1), { when: 'always', repeat: true }));
-    // One Escape closes the search, as its close button says; a
-    // text field alone would only lose the focus.
     cleanup(keymap.bind('escape', close, { when: 'always' }));
   });
   const answer = computed<Answer | null>(() => {
     const current = state();
     return current.kind === 'ready' ? current : null;
   });
-  const results = () => answer()?.results ?? [];
+  const displayAnswer = computed<Answer | null>(() => {
+    const current = state();
+    if (current.kind === 'ready') return current;
+    return current.kind === 'loading' ? current.previous : null;
+  });
+  const displayedRequest = computed(() => displayAnswer()?.request);
+  const tasks = computed(() => {
+    const request = displayedRequest();
+    if (!request || (request.scope !== 'all' && request.scope !== 'tasks')) return [];
+    if (!work) return [];
+    return taskMatches(
+      {
+        rootId: work.managerRootId(),
+        sessionId: work.sessionId(),
+        items: work.items(),
+      },
+      request.terms,
+      request.scope === 'all' && !request.terms,
+      work.online,
+    );
+  });
+  const results = computed(() => {
+    const current = displayAnswer();
+    if (!current) return [];
+    if (current.request.scope === 'tasks') return tasks();
+    if (current.request.scope !== 'all') return current.results;
+    return mergeMatches(
+      current.request.rootId,
+      tasks(),
+      current.results,
+      current.request.terms === null,
+    );
+  });
   const rows = computed<Row[]>(() => {
-    const current = answer();
+    const current = displayAnswer();
     if (!current) return [];
     return [
       ...results().map(
         (result, index): Row => ({
-          id: `${current.request.id}:result:${index}`,
+          id:
+            result.kind === 'task'
+              ? JSON.stringify([
+                  current.request.id,
+                  'task',
+                  index,
+                  result.item.id,
+                  result.ref,
+                  result.item.updatedAt,
+                ])
+              : `${current.request.id}:result:${index}:${searchSubject(result).id}`,
           kind: 'result',
-          request: current.request.id,
           index,
           result,
-          within: current.request.sessionId !== null,
+          within: current.request.scope === 'within',
+          recent: current.request.terms === null,
         }),
       ),
       ...current.gaps.map(
@@ -210,92 +289,130 @@ export function RecallSearch(props: {
       ),
     ];
   });
-  const index = () => Math.min(selected(), Math.max(0, results().length - 1));
+  const itemCount = () => results().length;
+  const index = () => Math.min(selected(), Math.max(0, itemCount() - 1));
   const partial = () => Boolean(answer()?.gaps.length);
   const read = async (request: Request) => {
-    if (request.reading || request.closing) return;
+    if (request.reading || request.closing || request.scope === 'tasks') return;
     request.reading = true;
     try {
-      const input = { terms: request.terms, session_id: request.sessionId };
+      let previous = answer();
       if (!request.stream) {
         const source =
           request.rootId === host.rootId ? host : await fleet!.recall!.resolveHost(request.rootId);
-        if (!alive || wanted !== request) return;
-        request.stream = await source.subscribe('agent', 'recall', input);
+        if (!alive || currentRequest() !== request) return;
+        if (request.terms === null) {
+          if (request.scope === 'within') return;
+          const page = await source.query(
+            'agent',
+            'list',
+            catalogQuery(request.scope, previous?.after),
+          );
+          if (!alive || currentRequest() !== request) return;
+          if (page.after && page.after === previous?.after)
+            throw new UiError('Conversation paging did not advance. Refresh to continue.');
+          const titles = page.sessions.map((session): RecallResult => ({ kind: 'title', session }));
+          request.reading = false;
+          state.set({
+            kind: 'ready',
+            request,
+            results: previous ? [...previous.results, ...titles] : titles,
+            after: request.scope === 'all' ? null : page.after,
+            gaps: [],
+          });
+          return;
+        }
+        request.stream = await source.subscribe('agent', 'recall', {
+          terms: request.terms,
+          session_id: request.scope === 'within' ? origin : null,
+        });
       }
-      if (!alive || wanted !== request) return;
-      const page = await request.stream.next();
-      if (!alive || wanted !== request) return;
-      if (page === null) throw new UiError('Conversation search ended without a result.');
-      const previous = answer();
-      const titles =
-        request.sessionId === null
-          ? page.titles.map((session): Result => ({ kind: 'title', session }))
-          : [];
-      const items = [
-        ...(previous?.results ?? []),
-        ...titles.slice(0, LEADING_TITLES),
-        ...page.passages.map((passage): Result => ({ kind: 'passage', passage })),
-        ...titles.slice(LEADING_TITLES),
-      ];
-      if (page.complete || page.gaps.length) void release(request);
-      request.reading = false;
-      state.set({ kind: 'ready', request, results: items, gaps: page.gaps });
-      if (!previous && (items.length || page.gaps.length))
-        list?.scrollToIndex({ index: 0, animated: false });
+      while (alive && currentRequest() === request) {
+        const page = await request.stream.next();
+        if (!alive || currentRequest() !== request) return;
+        if (!page) throw new UiError('Conversation search ended without a result.');
+        const matches = recallMatches(page, request.scope);
+        if (page.complete || page.gaps.length) void release(request);
+        else if (!matches.length) continue;
+        const count = results().length;
+        state.set({
+          kind: 'ready',
+          request,
+          results: previous ? [...previous.results, ...matches] : matches,
+          gaps: page.gaps,
+        });
+        if (previous && !request.closing && count === results().length) {
+          previous = answer();
+          continue;
+        }
+        request.reading = false;
+        if (!previous && rows().length) resultsList?.scrollToIndex({ index: 0, animated: false });
+        return;
+      }
     } catch (reason) {
-      if (alive && wanted === request)
+      if (alive && currentRequest() === request)
         state.set({
           kind: 'failed',
           request,
-          error: errorText(reason, 'Could not search conversations.'),
+          error: errorText(reason, 'Search failed'),
         });
       await release(request);
     } finally {
-      if (!alive || wanted !== request) await release(request);
+      if (!alive || currentRequest() !== request) await release(request);
     }
   };
   const loadMore = () => {
     const current = answer();
-    if (current && wanted === current.request) void read(current.request);
+    if (current && (current.after || current.request.stream)) void read(current.request);
   };
   const search = (text: string, immediate = false) => {
     if (!alive || opening()) return;
     const [first, ...rest] = text.trim().split(/\s+/);
     const terms: RecallQuery['terms'] | null = first ? [first, ...rest] : null;
-    const sessionId = within() ? origin : null;
-    const signature = JSON.stringify([rootId(), terms, sessionId]);
+    const current = currentRequest();
     query.set(text);
-    if (!immediate && signature === wanted?.signature) return;
+    if (!immediate && current && terms?.join(' ') === current.terms?.join(' ')) return;
+    const previous = displayAnswer();
     cancel();
-    wanted = terms
-      ? {
-          id: ++sequence,
-          rootId: rootId(),
-          terms,
-          sessionId,
-          signature,
-          stream: null,
-          closing: null,
-          reading: false,
-        }
-      : null;
-    batch(() => {
-      state.set(wanted ? { kind: 'loading', request: wanted } : { kind: 'empty' });
-      selected.set(0);
-      openError.set('');
-    });
-    if (wanted) {
-      const request = wanted;
-      timer = setTimeout(
-        () => {
-          timer = undefined;
-          if (alive && wanted === request) void read(request);
-        },
-        immediate ? 0 : SEARCH_PAUSE_MS,
-      );
+    selected.set(0);
+    openError.set('');
+    if (!terms && within()) {
+      state.set({ kind: 'empty' });
+      return;
     }
+    const request: Request = {
+      id: ++sequence,
+      rootId: rootId(),
+      terms,
+      scope: scope(),
+      stream: null,
+      closing: null,
+      reading: false,
+    };
+    if (request.scope === 'tasks') {
+      state.set({ kind: 'ready', request, results: [], gaps: [] });
+      resultsList?.scrollToIndex({ index: 0, animated: false });
+      return;
+    }
+    state.set({
+      kind: 'loading',
+      request,
+      previous:
+        terms &&
+        previous?.request.terms &&
+        previous.request.scope === request.scope &&
+        previous.request.rootId === request.rootId
+          ? previous
+          : null,
+    });
+    if (!terms || immediate) void read(request);
+    else
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (alive && currentRequest() === request) void read(request);
+      }, SEARCH_PAUSE_MS);
   };
+  untracked(() => search(''));
   const failure = () => {
     const current = state();
     return current.kind === 'failed' ? current : null;
@@ -305,34 +422,37 @@ export function RecallSearch(props: {
     if (alive && current.kind === 'failed' && current.request.id === request) search(query(), true);
   };
   const move = (delta: number) => {
-    if (!alive || opening() || state().kind !== 'ready' || !results().length) return;
-    const next = Math.max(0, Math.min(results().length - 1, index() + delta));
+    const count = itemCount();
+    if (!alive || opening() || count === 0) return;
+    if (state().kind !== 'ready') return;
+    const next = Math.max(0, Math.min(count - 1, index() + delta));
     selected.set(next);
-    list?.scrollToIndex({
+    resultsList?.scrollToIndex({
       index: next,
       animated: false,
       viewPosition: delta > 0 ? 1 : 0,
     });
   };
   const open = signal(true);
-  const choose = async (selection: Selection) => {
-    if (!untracked(open)) return;
-    const current = state();
-    if (!alive || opening() || current.kind !== 'ready' || current.request.id !== selection.request)
-      return;
-    const result = results()[selection.index];
-    if (!result) return;
-    const target = recallDestination(current.request.rootId, result);
+  const offline = (result: SearchResult) =>
+    result.kind === 'task' && !work!.online(result.ref.rootId);
+  const choose = async ({ id, index: rowIndex }: Selection) => {
+    if (!untracked(open) || !alive || opening()) return;
+    const current = answer();
+    const row = rows()[rowIndex];
+    if (!current || row?.kind !== 'result' || row.id !== id || offline(row.result)) return;
+    const target = searchDestination(current.request.rootId, row.result);
+    if (row.within) delete target.homeRoomSessionId;
     batch(() => {
-      selected.set(selection.index);
+      selected.set(rowIndex);
       opening.set(true);
       openError.set('');
     });
     try {
       const opened = await props.open(origin, target);
-      if (alive && opened !== false) props.close();
+      if (alive && opened !== false) close();
     } catch (reason) {
-      if (alive) openError.set(errorText(reason, 'Could not open the conversation.'));
+      if (alive) openError.set(errorText(reason, 'Could not open this item.'));
     } finally {
       if (alive) opening.set(false);
     }
@@ -343,10 +463,11 @@ export function RecallSearch(props: {
     if (current.kind === 'loading' && timer !== undefined) {
       clearTimeout(timer);
       timer = undefined;
-      if (wanted === current.request) void read(current.request);
+      void read(current.request);
       return;
     }
-    if (current.kind === 'ready') void choose({ request: current.request.id, index: index() });
+    const row = rows()[index()];
+    if (row?.kind === 'result') void choose(row);
   };
   const close = () => {
     if (!alive) return;
@@ -356,13 +477,199 @@ export function RecallSearch(props: {
     }
     if (untracked(open)) open.set(false);
   };
-  const widen = (value: boolean) => {
-    if (!alive || opening() || within() === value) return;
-    within.set(value);
-    search(query());
-    // Typing, the arrows and Escape stay with the search field.
+  const changeScope = (value: Scope) => {
+    if (!alive || opening()) return;
+    if (scope() !== value)
+      batch(() => {
+        scope.set(value);
+        search(query(), true);
+      });
     input?.focus();
   };
+  const terminal = platform.idiom === 'terminal';
+  const touch = platform.idiom === 'phone' || platform.idiom === 'pad';
+  const now = Date.now();
+  const canScope = () => origin !== null && rootId() === host.rootId;
+  const showComputerSelect = () =>
+    Boolean(fleet?.recall) && (computers().length > 1 || rootId() !== host.rootId);
+  const narrowBar = () => terminal || compact() || windowSize().width < 560;
+  const scopes = computed(() => {
+    const options: { value: Scope; title: string }[] = [
+      { value: 'all', title: tr('All') },
+      ...(fleet?.bakaWorkbench || scope() === 'tasks'
+        ? [{ value: 'tasks' as const, title: tr('Tasks') }]
+        : []),
+      { value: 'conversations', title: tr('Conversations') },
+      { value: 'rooms', title: tr('Rooms') },
+      { value: 'archived', title: tr('Archived') },
+    ];
+    if (canScope()) options.push({ value: 'within', title: tr('This conversation') });
+    return options;
+  });
+  const showImport = () =>
+    Boolean(props.onImport) &&
+    rootId() === host.rootId &&
+    (scope() === 'all' || scope() === 'conversations') &&
+    (query().trim() === '' || rows().length === 0);
+  const showFooter = () =>
+    showImport() || (scope() === 'all' && Boolean(query().trim())) || (!terminal && !touch);
+  const rowHeight = (row: Row) =>
+    row.kind === 'gap' || row.recent
+      ? 36
+      : row.result.kind !== 'passage'
+        ? 40
+        : row.within
+          ? 56
+          : 74;
+  const listHeight = () => {
+    const current = rows();
+    if (current.length === 0) return 88;
+    let total = 0;
+    for (const row of current) {
+      total += rowHeight(row);
+      if (total >= 420) return 420;
+    }
+    return total;
+  };
+  const keycapStyle = () => ({
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: radius(4),
+    backgroundColor: C.background,
+    borderWidth: lineWidth(),
+    borderColor: C.lineSoft,
+  });
+  const scopeSelect = () => (
+    <Select
+      accessibilityLabel={tr('Scope')}
+      value={scope()}
+      items={scopes()}
+      offset={6}
+      {...dropdownMotionProps('bottom', 'start')}
+      popupStyle={{ ...floatingStyle(), minWidth: 184, padding: 4 }}
+      trigger={
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 5,
+            height: touch ? 32 : 28,
+            paddingHorizontal: 10,
+            borderRadius: radius(PILL),
+            ...settingsControlSurfaceStyle(),
+          }}
+          hoverStyle={settingsControlHoverStyle()}
+          activeStyle={settingsControlActiveStyle()}
+          focusVisibleStyle={quietFocusStyle()}
+        >
+          <Text
+            style={{
+              fontSize: fontSizes.secondary,
+              lineHeight: 18,
+              fontWeight: fontWeights.medium,
+              color: C.text,
+            }}
+          >
+            {scopes().find((item) => item.value === scope())!.title}
+          </Text>
+          <Icon name="down" size={12} color={C.muted} />
+        </View>
+      }
+      itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
+      renderItem={(item) => (
+        <View style={menuRowStyle()}>
+          <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>{item.title}</Text>
+          <If when={scope() === item.value}>
+            <Icon name="check" color={C.accentText} size={14} />
+          </If>
+        </View>
+      )}
+      disabled={opening()}
+      onOpenChange={({ open: isOpen, reason }) => {
+        if (!isOpen && reason === 'select') input?.focus();
+      }}
+      onChange={({ value }) => {
+        const option = scopes().find((item) => item.value === value);
+        if (option) changeScope(option.value);
+      }}
+    />
+  );
+  const computerSelect = () => (
+    <Select
+      accessibilityLabel={tr('Computers')}
+      value={rootId()}
+      items={computers()}
+      style={{ flexShrink: 0 }}
+      offset={6}
+      {...dropdownMotionProps('bottom', narrowBar() ? 'start' : 'end')}
+      popupStyle={{
+        ...floatingStyle(),
+        minWidth: 200,
+        maxHeight: 280,
+        padding: 4,
+      }}
+      trigger={
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 5,
+            height: touch ? 32 : 28,
+            paddingHorizontal: 8,
+            borderRadius: radius(PILL),
+            ...settingsControlSurfaceStyle(),
+          }}
+          hoverStyle={settingsControlHoverStyle()}
+          activeStyle={settingsControlActiveStyle()}
+          focusVisibleStyle={quietFocusStyle()}
+        >
+          <Icon
+            name={rootId() === fleet?.localRootId ? 'app' : 'globe'}
+            color={C.muted}
+            size={13}
+          />
+          <Text
+            style={{
+              ...captionTextStyle,
+              color: C.text,
+              maxWidth: 110,
+              numberOfLines: 1,
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {computers().find((item) => item.value === rootId())?.title ?? tr('Offline')}
+          </Text>
+          <Icon name="down" color={C.muted} size={12} />
+        </View>
+      }
+      itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
+      renderItem={(item) => (
+        <View style={menuRowStyle()}>
+          <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>{item.title}</Text>
+          <If when={item.value === rootId()}>
+            <Icon name="check" color={C.accentText} size={14} />
+          </If>
+        </View>
+      )}
+      disabled={opening()}
+      onOpenChange={({ open: isOpen, reason }) => {
+        if (!isOpen && reason === 'select') input?.focus();
+      }}
+      onChange={({ value }) => {
+        if (value === null || opening()) return;
+        if (value === rootId()) {
+          input?.focus();
+          return;
+        }
+        batch(() => {
+          rootId.set(value);
+          if (within()) scope.set('all');
+          search(query(), true);
+        });
+        input?.focus();
+      }}
+    />
+  );
   return (
     <ModalDialog
       open={open()}
@@ -372,331 +679,584 @@ export function RecallSearch(props: {
       onClose={() => {
         if (alive) props.close();
       }}
-      style={{ maxWidth: 640, flex: 1, gap: 12 }}
+      style={{
+        maxWidth: 620,
+        flexShrink: 1,
+        padding: 0,
+        gap: 0,
+        ...(terminal ? {} : { borderRadius: radius(16), overflow: 'hidden' }),
+      }}
     >
-      <If when={Boolean(fleet?.recall) && (computers().length > 1 || rootId() !== host.rootId)}>
-        <Select
-          accessibilityLabel={tr('Computers')}
-          value={rootId()}
-          items={computers()}
-          style={{ alignSelf: 'flex-start', maxWidth: '100%' }}
-          offset={4}
-          {...dropdownMotionProps('bottom', 'start')}
-          popupStyle={{ ...floatingStyle(), minWidth: 220, maxHeight: 280, padding: 4 }}
-          trigger={
-            <View
-              style={{ ...menuRowStyle(), backgroundColor: C.cardRaised }}
-              hoverStyle={controlHoverStyle()}
-              focusVisibleStyle={quietFocusStyle()}
-            >
-              <Icon
-                name={rootId() === fleet?.localRootId ? 'app' : 'globe'}
-                color={C.muted}
-                size={14}
-              />
-              <Text style={{ ...captionTextStyle, color: C.text, flexShrink: 1, numberOfLines: 1 }}>
-                {computers().find((item) => item.value === rootId())?.title ?? tr('Offline')}
-              </Text>
-              <Icon name="down" color={C.muted} size={14} />
-            </View>
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 10,
+          paddingHorizontal: terminal ? 8 : 12,
+          height: terminal ? 24 : compact() ? 44 : 48,
+        }}
+      >
+        <Icon name="search" size={15} color={searchFocused() ? C.text : C.muted} />
+        <Input
+          ref={(node) => {
+            input = node;
+          }}
+          onFocus={() => searchFocused.set(true)}
+          onBlur={() => searchFocused.set(false)}
+          testID="recall-search"
+          accessibilityLabel={within() ? tr('Search conversation history') : tr('Search')}
+          autoFocus={!touch}
+          value={query()}
+          onChange={({ value: text }) => search(text)}
+          onSubmit={submit}
+          submitBehavior="submit"
+          readonly={opening()}
+          placeholder={
+            within()
+              ? tr('Search messages…')
+              : scope() === 'tasks'
+                ? tr('Search…')
+                : tr('Search titles and messages…')
           }
-          itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
-          renderItem={(item) => (
-            <View style={menuRowStyle()}>
-              <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>{item.title}</Text>
-              <If when={item.value === rootId()}>
-                <Icon name="check" color={C.accentText} size={14} />
-              </If>
-            </View>
-          )}
-          disabled={opening()}
-          onChange={({ value }) => {
-            if (value === null || value === rootId() || opening()) return;
-            batch(() => {
-              rootId.set(value);
-              within.set(false);
-              search(query(), true);
-            });
+          style={{
+            flex: 1,
+            minWidth: 0,
+            height: '100%',
+            color: C.text,
+            placeholderColor: C.muted,
+            backgroundColor: 'transparent',
+            borderWidth: 0,
+            paddingHorizontal: 0,
+            paddingVertical: 0,
+            fontSize: touch ? 16 : fontSizes.body,
+          }}
+        />
+        <If when={state().kind === 'loading'}>
+          <LoadingIndicator size={14} color={C.muted} />
+        </If>
+        <SearchClearButton
+          compact
+          visible={query().length > 0 && !opening()}
+          onPress={() => {
+            search('');
             input?.focus();
           }}
         />
-      </If>
-      <If
-        when={origin !== null && rootId() === host.rootId}
-        else={
-          <Text style={{ ...captionTextStyle, color: C.muted }}>
-            {tr('Search every conversation you can read, including archived conversations.')}
-          </Text>
-        }
+        <If when={showComputerSelect() && !narrowBar()}>{computerSelect()}</If>
+        <DialogClose disabled={opening()} onPress={close} />
+      </View>
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 6,
+          flexWrap: 'wrap',
+          paddingHorizontal: terminal ? 8 : 12,
+          paddingBottom: terminal ? 2 : 8,
+        }}
       >
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-          <Tabs
-            orientation="horizontal"
-            style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
-            indicatorStyle={{
-              top: 0,
-              bottom: 0,
-              borderRadius: controlStyle().borderRadius,
-              ...selectedRowStyle(),
-            }}
-          >
-            <Each of={[true, false]} key={(value) => String(value)}>
-              {(value) => (
-                <ViewSegment
-                  label={value() ? tr('This conversation') : tr('All conversations')}
-                  selected={within() === value()}
-                  disabled={opening()}
-                  onPress={inputAction(widen, value())}
-                  style={controlStyle()}
-                  textStyle={{
-                    ...captionTextStyle,
-                    fontWeight: within() === value() ? fontWeights.medium : undefined,
-                    color: within() === value() ? C.text : C.muted,
-                  }}
-                />
-              )}
-            </Each>
-          </Tabs>
-          <Text style={[{ ...captionTextStyle, flex: 1, color: C.muted }, { numberOfLines: 1 }]}>
-            {within() ? '' : tr('Including archived conversations.')}
+        <If
+          when={narrowBar()}
+          else={
+            <ViewSegmentGroup accessibilityLabel={tr('Scope')}>
+              <Each of={scopes()} key={(option) => option.value}>
+                {(option) => (
+                  <ViewSegment
+                    testID={`recall-scope-${option().value}`}
+                    label={option().title}
+                    selected={scope() === option().value}
+                    disabled={opening()}
+                    onPress={() => changeScope(option().value)}
+                    style={{ height: touch ? 32 : 26, paddingHorizontal: 10 }}
+                    textStyle={{
+                      fontSize: fontSizes.small,
+                      lineHeight: 16,
+                      fontWeight: fontWeights.medium,
+                    }}
+                  />
+                )}
+              </Each>
+            </ViewSegmentGroup>
+          }
+        >
+          {scopeSelect()}
+          <If when={showComputerSelect()}>{computerSelect()}</If>
+        </If>
+      </View>
+      <View style={{ height: lineWidth(), backgroundColor: C.lineSoft }} />
+      <If when={state().kind === 'empty'}>
+        <View
+          style={{
+            paddingVertical: terminal ? 12 : 28,
+            paddingHorizontal: 24,
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 8,
+          }}
+        >
+          <Text style={{ ...captionTextStyle, color: C.secondary }}>
+            {tr('Type words to search conversation history.')}
           </Text>
         </View>
       </If>
-      <Input
-        ref={(node) => {
-          input = node;
-        }}
-        onFocus={() => searchFocused.set(true)}
-        onBlur={() => searchFocused.set(false)}
-        testID="recall-search"
-        accessibilityLabel={tr('Search conversation history')}
-        autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
-        value={query()}
-        onChange={({ value: text }) => search(text)}
-        onSubmit={submit}
-        submitBehavior="submit"
-        readonly={opening()}
-        placeholder={within() ? tr('Search messages…') : tr('Search titles and messages…')}
-        style={{
-          color: C.text,
-          placeholderColor: C.muted,
-          height: compact() ? 32 : 40,
-          backgroundColor: C.background,
-          borderWidth: lineWidth(),
-          borderColor: C.line,
-          borderRadius: inputBorderRadius(),
-          paddingHorizontal: 12,
-          fontSize: platform.idiom === 'phone' || platform.idiom === 'pad' ? 16 : fontSizes.body,
-        }}
-        focusStyle={{ borderColor: C.accent }}
-      />
-      <If when={state().kind === 'empty'}>
-        <Text style={{ ...bodyTextStyle, color: C.muted }}>
-          {tr('Type words to search conversation history.')}
-        </Text>
-      </If>
-      <If when={state().kind === 'loading'}>
-        <Text style={{ ...bodyTextStyle, color: C.muted }}>{tr('Searching conversations…')}</Text>
-      </If>
-      <If when={state().kind === 'failed' && rows().length > 0}>
-        <InlineCallout
-          tone="danger"
-          message={failure() ? renderText(failure()!.error) : ''}
-          action={{ label: tr('Retry'), onPress: inputAction(retry, failure()?.request.id) }}
-        />
+      <If when={state().kind === 'loading' && rows().length === 0}>
+        <View
+          style={{
+            height: terminal ? 36 : 88,
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <LoadingIndicator size={16} color={C.muted} />
+        </View>
       </If>
       <If
-        when={state().kind === 'failed' && rows().length === 0}
+        when={state().kind === 'failed'}
         else={
-          <List
-            each={rows()}
-            onLoadMore={loadMore}
-            estimatedItemSize={128}
-            ref={(node) => {
-              list = node;
-            }}
-            style={{ flex: 1, minHeight: 0, opacity: state().kind === 'ready' ? 1 : 0.5 }}
-            empty={
-              <If when={state().kind === 'ready'}>
-                <Text style={{ ...bodyTextStyle, color: C.muted }}>
-                  {within()
-                    ? tr('No matching messages.')
-                    : tr('No matching conversations or messages.')}
-                </Text>
-              </If>
-            }
-          >
-            {(item) => (
-              <Each of={[item()]} key={(row: Row) => row.id}>
-                {(value) => {
-                  const row = value();
-                  if (row.kind === 'gap')
-                    return (
-                      <View style={{ padding: 12 }}>
-                        <Text style={{ ...captionTextStyle, color: C.warning }}>{row.reason}</Text>
-                      </View>
-                    );
-                  const result = row.result;
-                  const session = result.kind === 'title' ? result.session : result.passage.session;
-                  const preview = result.kind === 'passage' ? excerptRuns(result.passage) : [];
-                  const title = () => session.title || tr('Untitled conversation');
-                  return (
-                    <Button
-                      accessibilityLabel={
-                        result.kind === 'title'
-                          ? tr('Open conversation {title}', { title: title() })
-                          : tr('Open matching passage in {title}', { title: title() })
-                      }
-                      onPress={inputAction(choose, {
-                        request: row.request,
-                        index: row.index,
-                      })}
-                      disabled={opening() || state().kind !== 'ready'}
-                      selected={index() === row.index}
+          <If when={state().kind === 'ready' || rows().length > 0}>
+            <View style={{ padding: terminal ? 0 : 6, flexShrink: 1, minHeight: 0 }}>
+              <List
+                each={rows()}
+                onLoadMore={loadMore}
+                estimatedItemSize={56}
+                ref={(node) => {
+                  resultsList = node;
+                }}
+                style={{
+                  height: listHeight(),
+                  flexShrink: 1,
+                  minHeight: 0,
+                  opacity: state().kind === 'ready' ? 1 : 0.5,
+                }}
+                empty={
+                  <If when={state().kind === 'ready'}>
+                    <View
                       style={{
-                        height: result.kind === 'title' || row.within ? 72 : 128,
-                        minWidth: 0,
-                        flexDirection: 'column',
-                        alignItems: 'stretch',
+                        paddingVertical: 24,
+                        paddingHorizontal: 16,
+                        alignItems: 'center',
                         justifyContent: 'center',
-                        padding: 12,
-                        gap: 4,
-                        borderRadius: radius(8),
-                        borderWidth: lineWidth(),
-                        borderColor: 'transparent',
-                        backgroundColor:
-                          index() === row.index ? layered(C.surface, 'selected') : C.surface,
                       }}
-                      surface="filled"
-                      fill={C.surface}
-                      focusStyle={quietFocusStyle()}
                     >
-                      <If when={!row.within}>
-                        <View
-                          style={[
-                            { flexDirection: 'row', gap: 8, alignItems: 'center' },
-                            { pointerEvents: 'none' },
-                          ]}
-                        >
-                          <Text
-                            style={[
-                              {
-                                ...bodyTextStyle,
-                                flex: 1,
-                                color: C.text,
-                                fontWeight: fontWeights.medium,
-                              },
-                              { numberOfLines: 1, textOverflow: 'ellipsis' },
-                            ]}
-                          >
-                            {title()}
-                          </Text>
-                          <If when={session.archived}>
-                            <Text style={{ ...captionTextStyle, color: C.muted }}>
-                              {tr('Archived')}
-                            </Text>
-                          </If>
-                        </View>
-                        <Text
-                          style={[
-                            { ...captionTextStyle, color: C.muted },
-                            { pointerEvents: 'none', numberOfLines: 1, textOverflow: 'ellipsis' },
-                          ]}
-                        >
-                          {session.workspace.path}
-                        </Text>
-                      </If>
-                      <If when={result.kind === 'passage'}>
-                        <Text
-                          style={[
-                            { ...captionTextStyle, color: C.secondary },
-                            { pointerEvents: 'none', numberOfLines: 3, textOverflow: 'ellipsis' },
-                          ]}
-                        >
-                          <Each of={preview}>
-                            {(run) => (
-                              <Text
-                                style={
-                                  run().matched
-                                    ? {
-                                        backgroundColor: `${C.accent}33`,
-                                        color: C.text,
-                                        fontWeight: fontWeights.medium,
-                                      }
-                                    : {}
+                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                        {within()
+                          ? tr('No matching messages.')
+                          : query().trim()
+                            ? tr('No matches.')
+                            : tr('Nothing here yet')}
+                      </Text>
+                    </View>
+                  </If>
+                }
+              >
+                {(item) => {
+                  const gapRow = () => {
+                    const current = item();
+                    return current.kind === 'gap' ? current : null;
+                  };
+                  const resultRow = () => {
+                    const current = item();
+                    return current.kind === 'gap' ? null : current;
+                  };
+                  return (
+                    <If
+                      when={gapRow()}
+                      else={
+                        <If when={resultRow()}>
+                          {(row) => {
+                            const result = () => row().result;
+                            const subject = () => searchSubject(result());
+                            const kind = () => {
+                              const current = subject();
+                              return 'members' in current ? 'task' : current.kind;
+                            };
+                            const preview = computed(() => {
+                              const current = result();
+                              return current.kind === 'passage' ? excerptRuns(current.passage) : [];
+                            });
+                            const title = () =>
+                              subject().title ||
+                              (kind() === 'agent' ? tr('Untitled conversation') : tr('Untitled'));
+                            const folder = () => {
+                              const current = result();
+                              if (current.kind === 'task') {
+                                const computer = work!.computerName(current.ref.rootId);
+                                return offline(current)
+                                  ? tr('{computer} is offline', { computer })
+                                  : computer;
+                              }
+                              const session =
+                                current.kind === 'passage'
+                                  ? current.passage.session
+                                  : current.session;
+                              return workspaceFolderName(session.workspace.path);
+                            };
+                            const age = () =>
+                              isValidRelativeTimestamp(subject().updatedAt)
+                                ? formatSidebarRelativeTime(subject().updatedAt, now, tr('now'))
+                                : '';
+                            const active = () => {
+                              const current = subject();
+                              return (
+                                row().recent &&
+                                ('members' in current
+                                  ? current.bucket === 'in_progress' ||
+                                    current.bucket === 'needs_you'
+                                  : current.activity === 'working' ||
+                                    current.activity === 'waiting')
+                              );
+                            };
+                            const archived = () => {
+                              const current = subject();
+                              return !('members' in current) && Boolean(current.archived);
+                            };
+                            const homeRoomTitle = () => {
+                              const current = subject();
+                              return 'members' in current ? null : current.homeRoomTitle;
+                            };
+                            const isSelected = () => index() === row().index;
+                            return (
+                              <Button
+                                accessibilityLabel={
+                                  result().kind === 'passage'
+                                    ? tr('Open matching passage in {title}', {
+                                        title: title(),
+                                      })
+                                    : kind() === 'agent'
+                                      ? tr('Open conversation {title}', {
+                                          title: title(),
+                                        })
+                                      : tr('Open {name}', { name: title() })
                                 }
+                                onPress={inputAction(choose, {
+                                  id: row().id,
+                                  index: row().index,
+                                })}
+                                disabled={
+                                  opening() || state().kind !== 'ready' || offline(result())
+                                }
+                                selected={isSelected()}
+                                style={{
+                                  height: rowHeight(row()),
+                                  minWidth: 0,
+                                  flexDirection: 'column',
+                                  alignItems: 'stretch',
+                                  justifyContent: 'center',
+                                  paddingHorizontal: 10,
+                                  paddingVertical: 6,
+                                  gap: 2,
+                                  borderRadius: terminal ? 0 : radius(10),
+                                  backgroundColor: isSelected()
+                                    ? stateLayer('selected')
+                                    : 'transparent',
+                                }}
+                                hoverStyle={{ backgroundColor: stateLayer('hover') }}
+                                activeStyle={quietActiveStyle()}
                               >
-                                {run().text}
-                              </Text>
-                            )}
-                          </Each>
-                        </Text>
-                      </If>
-                    </Button>
+                                <If when={!row().within}>
+                                  <View
+                                    style={[
+                                      {
+                                        flexDirection: 'row',
+                                        gap: 8,
+                                        alignItems: 'center',
+                                      },
+                                      { pointerEvents: 'none' },
+                                    ]}
+                                  >
+                                    <Icon
+                                      name={
+                                        kind() === 'task'
+                                          ? 'inspector'
+                                          : kind() === 'room'
+                                            ? 'rooms'
+                                            : 'conversation'
+                                      }
+                                      size={14}
+                                      color={active() ? C.accent : isSelected() ? C.text : C.muted}
+                                    />
+                                    <Text
+                                      style={[
+                                        {
+                                          fontSize: fontSizes.secondary,
+                                          lineHeight: 18,
+                                          flex: 1,
+                                          minWidth: 0,
+                                          color: C.text,
+                                          fontWeight: fontWeights.medium,
+                                        },
+                                        {
+                                          numberOfLines: 1,
+                                          textOverflow: 'ellipsis',
+                                        },
+                                      ]}
+                                    >
+                                      {title()}
+                                    </Text>
+                                    <If when={archived()}>
+                                      <View
+                                        style={{
+                                          paddingHorizontal: 6,
+                                          paddingVertical: 1,
+                                          borderRadius: radius(PILL),
+                                          backgroundColor: C.card,
+                                          borderWidth: lineWidth(),
+                                          borderColor: C.lineSoft,
+                                        }}
+                                      >
+                                        <Text
+                                          style={{
+                                            fontSize: fontSizes.caption,
+                                            lineHeight: 14,
+                                            color: C.muted,
+                                          }}
+                                        >
+                                          {tr('Archived')}
+                                        </Text>
+                                      </View>
+                                    </If>
+                                    <RoomHomeLabel title={homeRoomTitle} />
+                                    <If when={Boolean(folder()) && !homeRoomTitle()}>
+                                      <Text
+                                        style={[
+                                          {
+                                            fontSize: fontSizes.small,
+                                            lineHeight: 16,
+                                            color: C.muted,
+                                            maxWidth: 120,
+                                            flexShrink: 0,
+                                          },
+                                          {
+                                            numberOfLines: 1,
+                                            textOverflow: 'ellipsis',
+                                          },
+                                        ]}
+                                      >
+                                        {folder()}
+                                      </Text>
+                                    </If>
+                                    <If when={row().recent && Boolean(age())}>
+                                      <Text
+                                        style={{
+                                          fontSize: fontSizes.small,
+                                          lineHeight: 16,
+                                          color: C.muted,
+                                          minWidth: 28,
+                                          textAlign: 'right',
+                                          flexShrink: 0,
+                                        }}
+                                      >
+                                        {age()}
+                                      </Text>
+                                    </If>
+                                  </View>
+                                </If>
+                                <If when={result().kind === 'passage'}>
+                                  <Text
+                                    style={[
+                                      {
+                                        fontSize: fontSizes.small,
+                                        lineHeight: 17,
+                                        color: C.secondary,
+                                        paddingLeft: row().within ? 0 : 22,
+                                      },
+                                      {
+                                        pointerEvents: 'none',
+                                        numberOfLines: 2,
+                                        textOverflow: 'ellipsis',
+                                      },
+                                    ]}
+                                  >
+                                    <Each of={preview()} key="index">
+                                      {(run) => (
+                                        <Text
+                                          style={
+                                            run().matched
+                                              ? {
+                                                  backgroundColor: `${C.accent}33`,
+                                                  color: C.text,
+                                                  fontWeight: fontWeights.medium,
+                                                }
+                                              : {}
+                                          }
+                                        >
+                                          {run().text}
+                                        </Text>
+                                      )}
+                                    </Each>
+                                  </Text>
+                                </If>
+                              </Button>
+                            );
+                          }}
+                        </If>
+                      }
+                    >
+                      {(gap) => (
+                        <View
+                          style={{
+                            paddingHorizontal: 10,
+                            paddingVertical: 8,
+                          }}
+                        >
+                          <Text style={{ ...captionTextStyle, color: C.warning }}>
+                            {gap().reason}
+                          </Text>
+                        </View>
+                      )}
+                    </If>
                   );
                 }}
-              </Each>
-            )}
-          </List>
+              </List>
+            </View>
+          </If>
         }
       >
-        <RegionEmptyError
-          tone="danger"
-          icon="search"
-          title={failure() ? renderText(failure()!.error) : ''}
-          retry={inputAction(retry, failure()?.request.id)}
-        />
+        <View style={{ padding: 16 }}>
+          <RegionEmptyError
+            tone="danger"
+            icon="search"
+            title={failure() ? renderText(failure()!.error) : ''}
+            retry={inputAction(retry, failure()?.request.id)}
+          />
+        </View>
       </If>
       <If when={Boolean(openError()) || partial() || opening()}>
-        <InlineCallout
-          tone={openError() ? 'danger' : partial() ? 'warning' : 'info'}
-          message={
-            openError() ||
-            (partial()
-              ? tr('Search is incomplete. Available matches are shown.')
-              : tr('Opening conversation…'))
-          }
-          onDismiss={openError() ? () => openError.set('') : undefined}
-        />
+        <View style={{ paddingHorizontal: 12, paddingBottom: 10 }}>
+          <InlineCallout
+            tone={openError() ? 'danger' : partial() ? 'warning' : 'info'}
+            message={
+              openError() ||
+              (partial()
+                ? tr('Search is incomplete. Available matches are shown.')
+                : tr('Opening…'))
+            }
+            onDismiss={openError() ? () => openError.set('') : undefined}
+          />
+        </View>
       </If>
-      <If
-        when={
-          Boolean(props.onImport) &&
-          rootId() === host.rootId &&
-          !within() &&
-          (state().kind === 'empty' || rows().length === 0)
-        }
-      >
+      <If when={showFooter()}>
         <View
           style={{
             borderTopWidth: lineWidth(),
             borderTopColor: C.lineSoft,
-            paddingTop: 8,
+            backgroundColor: terminal ? 'transparent' : isDark() ? C.panel : C.surface,
+            paddingHorizontal: terminal ? 8 : 12,
+            paddingVertical: terminal ? 4 : 8,
             flexDirection: 'row',
             alignItems: 'center',
-            justifyContent: 'flex-start',
+            justifyContent: 'space-between',
+            gap: 12,
           }}
         >
-          <Button
-            testID="recall-import-conversation"
-            surface="subtle"
-            accessibilityLabel={tr('Import from Claude Code, Codex, OpenCode, or Antigravity…')}
-            disabled={opening()}
-            onPress={() => props.onImport?.()}
+          <View
             style={{
-              height: 30,
-              paddingHorizontal: 8,
-              borderRadius: radius(8),
+              flex: 1,
+              minWidth: 0,
               flexDirection: 'row',
               alignItems: 'center',
-              gap: 6,
             }}
           >
-            <Icon name="download" size={14} color={C.muted} />
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>
-              {tr('Import from Claude Code, Codex, OpenCode, or Antigravity…')}
-            </Text>
-          </Button>
+            <If
+              when={showImport()}
+              else={
+                <If when={scope() === 'all' && Boolean(query().trim())}>
+                  <Text
+                    style={[
+                      {
+                        fontSize: fontSizes.small,
+                        lineHeight: 16,
+                        color: C.muted,
+                      },
+                      { numberOfLines: 1, textOverflow: 'ellipsis' },
+                    ]}
+                  >
+                    {tr('Including archived conversations.')}
+                  </Text>
+                </If>
+              }
+            >
+              <Button
+                testID="recall-import-conversation"
+                surface="subtle"
+                accessibilityLabel={tr(
+                  'Import from Claude Code, Codex, DeepSeek Harness, OpenCode, or Antigravity…',
+                )}
+                disabled={opening()}
+                onPress={() => props.onImport?.()}
+                style={{
+                  height: 26,
+                  paddingHorizontal: 8,
+                  borderRadius: radius(8),
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                  flexShrink: 1,
+                  minWidth: 0,
+                }}
+              >
+                <Icon name="download" size={13} color={C.muted} />
+                <Text
+                  style={[
+                    {
+                      fontSize: fontSizes.small,
+                      lineHeight: 16,
+                      color: C.secondary,
+                    },
+                    { numberOfLines: 1, textOverflow: 'ellipsis' },
+                  ]}
+                >
+                  {tr(
+                    'Import from Claude Code, Codex, DeepSeek Harness, OpenCode, or Antigravity…',
+                  )}
+                </Text>
+              </Button>
+            </If>
+          </View>
+          <If when={!terminal && !touch}>
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 4,
+                flexShrink: 0,
+              }}
+            >
+              <View style={keycapStyle()}>
+                <Text
+                  style={{
+                    fontSize: fontSizes.micro,
+                    lineHeight: 14,
+                    color: C.muted,
+                  }}
+                >
+                  ↑↓
+                </Text>
+              </View>
+              <View style={keycapStyle()}>
+                <Text
+                  style={{
+                    fontSize: fontSizes.micro,
+                    lineHeight: 14,
+                    color: C.muted,
+                  }}
+                >
+                  ↵
+                </Text>
+              </View>
+              <View style={keycapStyle()}>
+                <Text
+                  style={{
+                    fontSize: fontSizes.micro,
+                    lineHeight: 14,
+                    color: C.muted,
+                  }}
+                >
+                  Esc
+                </Text>
+              </View>
+            </View>
+          </If>
         </View>
       </If>
     </ModalDialog>

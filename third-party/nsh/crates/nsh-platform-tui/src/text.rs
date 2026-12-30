@@ -132,6 +132,7 @@ pub(crate) struct Glyph {
     background: Option<nsh_core::Color>,
     /// The underline's own color (`textDecorationColor`), when underlined.
     decoration: Option<nsh_core::Color>,
+    hidden: bool,
     attachment: Option<Attachment>,
 }
 
@@ -268,6 +269,8 @@ fn glyphs(text: &AttributedText, cells: CellSize, alignments: &AttachmentAlignme
             });
             // A hidden run (`visibility: "hidden"`) keeps its Cells and
             // shows nothing in them: a terminal draws no transparent text.
+            // Keep the source grapheme until `layout()` materializes the
+            // displayed rows so line breaking matches the visible text.
             let hidden = span.is_some_and(|span| span.style.hidden);
             if hidden {
                 style = Style::default();
@@ -278,7 +281,7 @@ fn glyphs(text: &AttributedText, cells: CellSize, alignments: &AttachmentAlignme
             // break ends the row and is never drawn.
             let control = grapheme.chars().any(char::is_control) && !grapheme.contains('\n');
             Glyph {
-                text: if attachment.is_some() || hidden || control {
+                text: if attachment.is_some() || control {
                     Arc::from(" ".repeat(width))
                 } else {
                     Arc::from(grapheme)
@@ -294,6 +297,7 @@ fn glyphs(text: &AttributedText, cells: CellSize, alignments: &AttachmentAlignme
                 decoration: span
                     .filter(|span| span.style.decoration.underline)
                     .and_then(|span| span.style.decoration_color),
+                hidden,
                 attachment,
             }
         })
@@ -550,6 +554,12 @@ impl TextEngine for CellTextEngine {
         Some(self.cells.height() * ascent as f32)
     }
 
+    fn shapes_across_paint_spans(&self) -> bool {
+        // Cell widths and line breaking run on the source graphemes; hidden
+        // characters are blanked only when materializing displayed rows.
+        true
+    }
+
     fn layout(&self, text: &Self::Prepared, size: Size<Points>) -> TextLayout {
         let rows = self.rows(text, Some(size.width));
         let text = &text.text;
@@ -559,7 +569,7 @@ impl TextEngine for CellTextEngine {
         let mut selection_glyphs = Vec::new();
         let mut top = 0;
         let mut attachments = vec![None; text.attachments.len()];
-        for row in rows {
+        for mut row in rows {
             let (ascent, descent) = row_extent(&row.glyphs);
             let baseline = top + ascent;
             let glyph_row = baseline - 1;
@@ -620,6 +630,11 @@ impl TextEngine for CellTextEngine {
                     start,
                     glyphs: Vec::new(),
                 });
+            }
+            for glyph in &mut row.glyphs {
+                if glyph.hidden {
+                    glyph.text = Arc::from(" ".repeat(glyph.width));
+                }
             }
             displayed.push(Row {
                 indent,
@@ -780,6 +795,7 @@ fn ellipsize(row: &mut Vec<Glyph>, columns: usize, mode: EllipsizeMode, fallback
             color: at.and_then(|g| g.color),
             background: at.and_then(|g| g.background),
             decoration: at.and_then(|g| g.decoration),
+            hidden: at.is_some_and(|g| g.hidden),
             attachment: None,
         });
     }
@@ -1064,6 +1080,96 @@ mod tests {
         let (_, ranges, _) =
             laid_out_rows_and_ranges("abc   \n", 0, EllipsizeMode::Tail, Points(24.0));
         assert_eq!(ranges, [0..3, 6..6, 7..7]);
+    }
+
+    #[test]
+    fn hidden_newlines_and_words_wrap_identically_to_visible_text() {
+        let engine = CellTextEngine::default();
+        let split_text = |sample: &str, reveal_chars: usize, max_lines: u32| {
+            let mut text = AttributedText {
+                max_lines,
+                ellipsize: EllipsizeMode::Tail,
+                ..Default::default()
+            };
+            let visible_style = nsh_core::ResolvedTextStyle::default();
+            let hidden_style = nsh_core::ResolvedTextStyle {
+                hidden: true,
+                ..Default::default()
+            };
+            let split = sample
+                .char_indices()
+                .nth(reveal_chars)
+                .map_or(sample.len(), |(i, _)| i);
+            if split > 0 {
+                text.push(&sample[..split], visible_style);
+            }
+            if split < sample.len() {
+                text.push(&sample[split..], hidden_style);
+            }
+            text
+        };
+        let line_shapes = |layout: &TextLayout| {
+            engine
+                .lines(layout)
+                .into_iter()
+                .map(|l| (l.start..l.end, l.x, l.y, l.width, l.height))
+                .collect::<Vec<_>>()
+        };
+
+        for (sample, max_width, max_lines) in [
+            ("Hello\nworld", Points(160.0), 0),
+            (
+                "Thank you for your order, we will send it today",
+                Points(160.0),
+                0,
+            ),
+            ("一二三四，五六", Points(64.0), 0),
+            (
+                "Thank you for your order, we will send it today",
+                Points(160.0),
+                1,
+            ),
+        ] {
+            let visible = split_text(sample, sample.chars().count(), max_lines);
+            let vp = engine.prepare(&visible);
+            let v_measured = engine.measure(&vp, Some(max_width));
+            let v_baseline = engine.first_baseline(&vp, max_width);
+            let v_layout = engine.layout(&vp, Size::new(max_width, v_measured.height));
+            let v_lines = line_shapes(&v_layout);
+
+            for reveal in 0..=sample.chars().count() {
+                let text = split_text(sample, reveal, max_lines);
+                let prepared = engine.prepare(&text);
+                let measured = engine.measure(&prepared, Some(max_width));
+                assert_eq!(
+                    measured, v_measured,
+                    "measure mismatch for {sample:?} at reveal={reveal}"
+                );
+                assert_eq!(
+                    engine.first_baseline(&prepared, max_width),
+                    v_baseline,
+                    "baseline mismatch for {sample:?} at reveal={reveal}"
+                );
+                let layout = engine.layout(&prepared, Size::new(max_width, measured.height));
+                assert_eq!(
+                    line_shapes(&layout),
+                    v_lines,
+                    "lines mismatch for {sample:?} at reveal={reveal}"
+                );
+                let cell_layout = layout.downcast::<CellLayout>().unwrap();
+                for row in &cell_layout.rows {
+                    for glyph in &row.glyphs {
+                        if glyph.hidden {
+                            assert!(
+                                glyph.text.chars().all(|c| c == ' '),
+                                "hidden glyph leaked text {:?} in {sample:?} reveal={reveal}",
+                                glyph.text
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -247,6 +247,9 @@ fn classify_dialog_result(result: Result<Vec<PathBuf>, String>) -> Result<Dialog
 }
 
 async fn open_attachment_dialog() -> Result<DialogSelection, String> {
+    if nsh_core::element::engine_context::<crate::TerminalPastePaths>().is_some() {
+        return Ok(DialogSelection::Unsupported);
+    }
     use nsh_core::file_dialog::FileDialog;
     classify_dialog_result(FileDialog::new().open_files().await)
 }

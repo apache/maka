@@ -43,7 +43,9 @@ impl Calibration {
         route: &str,
         checkpoint: Option<&str>,
     ) -> Option<Self> {
-        (sample.binding.connection_id == binding.connection_id
+        (sample.binding.host_root_id == binding.host_root_id
+            && sample.binding.connection_id == binding.connection_id
+            && sample.binding.model == binding.model
             && sample.model_id == model
             && sample.route_identity == route
             && sample.previous_checkpoint_id.as_deref() == checkpoint
@@ -240,6 +242,15 @@ impl PromptBuilder {
     pub async fn append(&mut self, message: maka_model::prompt::Message) -> Result<(), RunError> {
         self.builder
             .append(message, false)
+            .await
+            .map_err(RunError::Preparation)
+    }
+    pub async fn append_cell_message(
+        &mut self,
+        message: maka_model::prompt::Message,
+    ) -> Result<(), RunError> {
+        self.builder
+            .append_degradable_media(message)
             .await
             .map_err(RunError::Preparation)
     }
@@ -549,6 +560,7 @@ pub fn prepare_request(
 
 mod snapshot;
 pub use crate::history::canonical_prompt::Layout as FrozenPromptLayout;
+pub use crate::history::canonical_prompt::inspect as prompt_inspect;
 pub use snapshot::{
     ContentSource, FrozenPrompt, SharedSnapshot, restore_prompt, restore_prompt_from,
     snapshot_prompt,
@@ -596,6 +608,7 @@ pub async fn project_input(
     media_projection: MediaProjection,
     steering: bool,
     origin: Option<&maka_agent_facts::message::MessageOrigin>,
+    user_message_id: Option<&str>,
     resources: &maka_model::ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<maka_model::prompt::Message, RunError> {
@@ -609,6 +622,7 @@ pub async fn project_input(
         media_projection,
         steering,
         origin,
+        user_message_id,
         resources,
         cancellation,
     )
@@ -626,6 +640,7 @@ pub async fn project_input_from(
     media_projection: MediaProjection,
     steering: bool,
     origin: Option<&maka_agent_facts::message::MessageOrigin>,
+    user_message_id: Option<&str>,
     _resources: &maka_model::ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<maka_model::prompt::Message, RunError> {
@@ -638,6 +653,7 @@ pub async fn project_input_from(
         steering,
         language,
         origin,
+        user_message_id,
     )?;
     let Message::User { content: parts, .. } = &mut message else {
         unreachable!()
@@ -979,17 +995,14 @@ async fn stage_media_source(
     if head.record != expected {
         return Err(RunError::InvalidInput("media changed after capture".into()));
     }
-    let sniffed = maka_agent_facts::attachment::sniff_binary_mime(&head.bytes);
     let mime_ok = if normalized.starts_with("audio/") {
         maka_agent_facts::tool_output::audio::valid_mime(&normalized)
-            && (sniffed.is_none()
-                || sniffed.is_some_and(|s| s.starts_with("audio/") || s.starts_with("video/")))
+            && maka_agent_facts::tool_output::bytes_compatible_with_av_mime(&head.bytes)
     } else if normalized.starts_with("video/") {
         maka_agent_facts::tool_output::audio::valid_video_mime(&normalized)
-            && (sniffed.is_none()
-                || sniffed.is_some_and(|s| s.starts_with("video/") || s.starts_with("audio/")))
+            && maka_agent_facts::tool_output::bytes_compatible_with_av_mime(&head.bytes)
     } else {
-        sniffed == Some(normalized.as_str())
+        maka_agent_facts::attachment::sniff_binary_mime(&head.bytes) == Some(normalized.as_str())
     };
     if !mime_ok {
         let reason = "media MIME does not match bytes".into();
@@ -1033,3 +1046,52 @@ pub use cell_notification::{
 
 mod cell_knowledge;
 pub use cell_knowledge::project_cell_knowledge;
+
+#[test]
+fn calibration_follows_the_current_model_route_and_checkpoint() {
+    use maka_agent_facts::execution::ModelBinding;
+    use maka_agent_state::session_history::ModelCalibrationSample;
+
+    let binding = ModelBinding {
+        host_root_id: None,
+        connection_id: "primary".into(),
+        connection_slug: "primary".into(),
+        model: "chosen".into(),
+    };
+    let sample = ModelCalibrationSample {
+        binding: binding.clone(),
+        model_id: "served".into(),
+        input_tokens: 84_400,
+        original_estimate: 104_000,
+        route_identity: "route".into(),
+        previous_checkpoint_id: Some("base".into()),
+    };
+    let apply = |binding: &ModelBinding, model: &str, route: &str, checkpoint: &str| {
+        Calibration::for_route(sample.clone(), binding, model, route, Some(checkpoint))
+    };
+    assert_eq!(
+        apply(&binding, "served", "route", "base")
+            .unwrap()
+            .estimate(105_000),
+        85_400
+    );
+    assert!(apply(&binding, "other", "route", "base").is_none());
+    assert!(apply(&binding, "served", "other", "base").is_none());
+    assert!(apply(&binding, "served", "route", "next").is_none());
+    for other in [
+        ModelBinding {
+            host_root_id: Some("remote".into()),
+            ..binding.clone()
+        },
+        ModelBinding {
+            connection_id: "secondary".into(),
+            ..binding.clone()
+        },
+        ModelBinding {
+            model: "other".into(),
+            ..binding
+        },
+    ] {
+        assert!(apply(&other, "served", "route", "base").is_none());
+    }
+}

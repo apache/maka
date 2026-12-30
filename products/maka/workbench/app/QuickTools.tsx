@@ -30,6 +30,7 @@ import {
   signal,
   Storage,
   Scroll,
+  Text,
   untracked,
   View,
   type JSX,
@@ -56,7 +57,7 @@ import { SettingsAnchor } from './SettingsAnchor';
 import { settingsItems } from './settingsSearchCatalog';
 import type { SettingsSearchItem } from '../../../../packages/plugin-sdk/src/workbench.js';
 import { createSettingsList } from './settingsList';
-import { IconButton, stateLayer } from './ui';
+import { C, fontSizes, IconButton, menuDetailTextStyle, quietFocusStyle, stateLayer } from './ui';
 import { PluginIcon } from './PluginIcon';
 import type { PluginEntryGroup } from './pluginGrouping';
 import { displayText, localizedPresentation, searchLabels, tr } from './locale';
@@ -90,7 +91,9 @@ import {
   type ResolvedFallback,
 } from './quick-fallbacks';
 import {
+  collectSharedSwitchFootnotes,
   disabledQuickToolPrefixes,
+  formatQuickToolSummary,
   groupQuickTools,
   isQuickToolInstance,
   migrateLegacyDisabledPlugins,
@@ -111,12 +114,15 @@ import {
   SettingsProblem,
   SettingsRow,
   SettingsSection,
+  SettingsSelect,
   SettingsSwitch,
   SettingsSwitchControl,
   settingsColumnStyle,
+  settingsHeaderInset,
   settingsInset,
 } from './SettingsPage';
 import { ActionPending, errorText, renderText, UiError } from './text';
+import { inputSourceChoices, inputSourcePreferences } from './inputSourcePreferences';
 import {
   notifyQuickToolsLocalChange,
   subscribeQuickToolsExternalApply,
@@ -843,6 +849,22 @@ export function quickSettingsItems(quick: QuickTools): SettingsSearchItem[] {
       title: tr('Quick launcher'),
       keywords: [...searchLabels('Quick launcher'), 'shortcut', 'hotkey', '启动快捷键', '快捷键'],
     },
+    ...(inputSourcePreferences.supported
+      ? [
+          {
+            id: 'default-input-method',
+            title: tr('Default input method'),
+            keywords: [
+              ...searchLabels('Default input method'),
+              'input method',
+              'ime',
+              'keyboard',
+              '输入法',
+              '默认输入法',
+            ],
+          },
+        ]
+      : []),
     {
       id: 'fallbacks',
       title: tr('Fallback commands'),
@@ -928,6 +950,9 @@ export function QuickToolSettings(props: {
   const terminal = platform.idiom === 'terminal';
   const entries = () => quick.entries().filter((item) => item.tool.key === props.tool.key);
   const page = () => quick.page(props.tool);
+  const sharedSwitchNames = () =>
+    quick.plugins().find((plugin) => plugin.tools.some((item) => item.key === props.tool.key))
+      ?.sharesSwitchWith ?? [];
   const commandProblem = () => {
     const reason = quick.commands.failure();
     return reason === null
@@ -936,6 +961,27 @@ export function QuickToolSettings(props: {
   };
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
+      <If when={sharedSwitchNames().length > 0}>
+        <View
+          style={{
+            ...settingsColumnStyle(),
+            paddingTop: terminal ? 0 : 12,
+            paddingBottom: terminal ? 0 : 4,
+          }}
+        >
+          <Text
+            style={{
+              ...(terminal
+                ? { fontSize: fontSizes.secondary, lineHeight: 16 }
+                : menuDetailTextStyle),
+              color: C.muted,
+              paddingHorizontal: settingsHeaderInset,
+            }}
+          >
+            {tr('Shares one switch with {names}', { names: sharedSwitchNames().join(' · ') })}
+          </Text>
+        </View>
+      </If>
       <If when={entries().length > 0}>
         <Scroll
           style={{ maxHeight: page() ? '50%' : '100%', flexShrink: 1 }}
@@ -1025,7 +1071,7 @@ function QuickToolGroupList(props: {
         <View ref={subList.root} {...subList.focusProps} focusable>
           <Each of={props.plugin()?.tools ?? []} key={(item: UiContributionRef) => item.key}>
             {(item) => (
-              <SettingsAnchor id={item().key} onReveal={() => subList.focus(item().key)}>
+              <SettingsAnchor id={item().key} onReveal={() => subList.focus(item().key, true)}>
                 <View
                   ref={(node) =>
                     subList.row(item().key, node, () => {
@@ -1033,6 +1079,7 @@ function QuickToolGroupList(props: {
                     })
                   }
                   focusable
+                  focusVisibleStyle={quietFocusStyle()}
                   onFocus={() => subList.onRowFocus(item().key)}
                   style={{
                     backgroundColor:
@@ -1228,7 +1275,13 @@ export function QuickToolsSettings(props: {
           }),
         revealTarget(id) {
           tool.recording.set(null);
-          if (id === 'enabled' || id === 'shortcut' || id === 'fallbacks' || !quick.enabled()) {
+          if (
+            id === 'enabled' ||
+            id === 'shortcut' ||
+            id === 'default-input-method' ||
+            id === 'fallbacks' ||
+            !quick.enabled()
+          ) {
             batch(() => {
               selectedId.set(null);
               selectedGroup.set(null);
@@ -1318,31 +1371,54 @@ export function QuickToolsSettings(props: {
       muted={!plugin.enabled}
     />
   );
-  const summary = (item: UiContributionRef) =>
-    quick
-      .entries()
-      .filter((entry) => entry.tool.key === item.key)
-      .flatMap((entry) => {
-        const choice = quick.commands.choice(entry.key);
-        return [choice?.alias, choice?.shortcut && keymap.label(choice.shortcut)].filter(
-          (part): part is string => Boolean(part),
-        );
-      })
-      .join(' · ');
-  const pluginSummary = (plugin: QuickToolPlugin) => {
-    const own = !plugin.enabled
-      ? ''
-      : plugin.tools.length > 1
-        ? plugin.tools.map((item) => quick.title(item)).join(' · ')
-        : plugin.tools.length === 1
-          ? summary(plugin.tools[0]!)
-          : '';
-    const shared =
-      plugin.sharesSwitchWith.length > 0
-        ? tr('Shares one switch with {names}', { names: plugin.sharesSwitchWith.join(' · ') })
-        : '';
-    return [own, shared].filter(Boolean).join(' · ');
+  const summary = (item: UiContributionRef) => {
+    const toolEntries = quick.entries().filter((entry) => entry.tool.key === item.key);
+    const shortcuts: string[] = [];
+    const aliases: string[] = [];
+    for (const entry of toolEntries) {
+      const choice = quick.commands.choice(entry.key);
+      if (choice?.shortcut) shortcuts.push(keymap.label(choice.shortcut));
+      if (choice?.alias) aliases.push(choice.alias);
+    }
+    return (
+      formatQuickToolSummary({
+        enabled: quick.toolEnabled(item),
+        commandCount: toolEntries.length,
+        shortcuts,
+        aliases,
+        commandsLabel: (count) => tr('{count} commands', { count }),
+      }) ?? ''
+    );
   };
+  const pluginSummary = (plugin: QuickToolPlugin) => {
+    const toolKeys = new Set(plugin.tools.map((item) => item.key));
+    const pluginEntries = quick.entries().filter((entry) => toolKeys.has(entry.tool.key));
+    const shortcuts: string[] = [];
+    const aliases: string[] = [];
+    for (const entry of pluginEntries) {
+      const choice = quick.commands.choice(entry.key);
+      if (choice?.shortcut) shortcuts.push(keymap.label(choice.shortcut));
+      if (choice?.alias) aliases.push(choice.alias);
+    }
+    return formatQuickToolSummary({
+      enabled: plugin.enabled,
+      commandCount: Math.max(plugin.tools.length, pluginEntries.length),
+      shortcuts,
+      aliases,
+      commandsLabel: (count) => tr('{count} commands', { count }),
+    });
+  };
+  const sharedSwitchFootnotes = () => collectSharedSwitchFootnotes(plugins());
+  const sectionNote = () =>
+    [
+      tr('In the quick launcher, {shortcut} on a selected tool opens these same settings.', {
+        shortcut: keymap.label('mod+,'),
+      }),
+      ...sharedSwitchFootnotes().map((entry) =>
+        tr('{names} share one switch.', { names: entry.names.join(' · ') }),
+      ),
+    ].join('\n');
+  const terminal = platform.idiom === 'terminal';
   const problemMessage = () => {
     const reason = quick.failure() ?? quick.commands.failure() ?? quick.fallbacks.failure();
     return reason === null
@@ -1402,22 +1478,35 @@ export function QuickToolsSettings(props: {
                 recording={tool.recording}
               />
             </SettingsAnchor>
+            <If when={inputSourcePreferences.supported}>
+              <SettingsAnchor id="default-input-method">
+                <SettingsSelect
+                  label={tr('Default input method')}
+                  description={tr(
+                    'Switch input method when opening the quick launcher, and restore the previous one on close.',
+                  )}
+                  value={inputSourcePreferences.quickLauncher() ?? ''}
+                  choices={inputSourceChoices(inputSourcePreferences.quickLauncher())}
+                  onOpen={() => {
+                    void inputSourcePreferences.refreshSources();
+                  }}
+                  change={(value) => {
+                    void inputSourcePreferences.setQuickLauncher(value || null);
+                  }}
+                />
+              </SettingsAnchor>
+            </If>
           </If>
         </SettingsSection>
         <If when={problemMessage() !== ''}>
           <SettingsProblem message={problemMessage()} />
         </If>
         <If when={quick.enabled()}>
-          <SettingsSection
-            note={tr(
-              'In the quick launcher, {shortcut} on a selected tool opens these same settings.',
-              { shortcut: keymap.label('mod+,') },
-            )}
-          >
+          <SettingsSection note={sectionNote()}>
             <View ref={list.root} {...list.focusProps} focusable>
               <Each of={plugins()} key={(item: QuickToolPlugin) => item.key}>
                 {(item) => (
-                  <SettingsAnchor id={item().key} onReveal={() => list.focus(item().key)}>
+                  <SettingsAnchor id={item().key} onReveal={() => list.focus(item().key, true)}>
                     <View
                       ref={(node) =>
                         list.row(item().key, node, () => {
@@ -1430,6 +1519,7 @@ export function QuickToolsSettings(props: {
                         })
                       }
                       focusable
+                      focusVisibleStyle={quietFocusStyle()}
                       onFocus={() => list.onRowFocus(item().key)}
                       style={{
                         backgroundColor:
@@ -1455,7 +1545,7 @@ export function QuickToolsSettings(props: {
                             <SettingsRow
                               label={item().title}
                               leading={pluginMark(item())}
-                              description={pluginSummary(item()) || undefined}
+                              description={pluginSummary(item())}
                               opens
                               line={false}
                               onPress={() => {
@@ -1464,6 +1554,18 @@ export function QuickToolsSettings(props: {
                               }}
                             />
                           </View>
+                          <If when={!terminal}>
+                            <View
+                              accessibilityElementsHidden
+                              style={{
+                                width: 1,
+                                height: 18,
+                                backgroundColor: C.line,
+                                flexShrink: 0,
+                                pointerEvents: 'none',
+                              }}
+                            />
+                          </If>
                           <View
                             style={{
                               paddingHorizontal: settingsInset,

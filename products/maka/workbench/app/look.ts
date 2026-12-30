@@ -24,7 +24,7 @@
 // The colors picked are used as they are; the ones derived from them (steps of
 // the surfaces, the accent as text and the text on the accent) are made to
 // stay readable.
-import { paletteTokens, parseHex, toHex, type PaletteRecipe } from './colorPalette';
+import { paletteTokens, parseHex, toHex, type PaletteRecipe } from './colorPalette.ts';
 
 export type LookId =
   | 'default'
@@ -146,7 +146,7 @@ export type Look = {
   cssVars: {
     light: LookColors;
     dark: LookColors;
-    theme: { 'font-sans'?: string } & Choices & LookShape;
+    theme: { 'font-sans'?: string | null } & Choices & LookShape;
   };
 };
 
@@ -158,6 +158,24 @@ export const lookElevation = (look: Look | null): Elevation =>
 
 export type FontChoice = 'system' | 'serif' | 'mono' | 'geometric';
 export const fontChoices: FontChoice[] = ['system', 'serif', 'mono', 'geometric'];
+/** Windows desktop default sans stack when a look omits `font-sans` (preserves CJK optical balance). */
+export const WINDOWS_DEFAULT_SANS_FONT = '"Noto Sans SC", "Microsoft YaHei", sans-serif';
+/**
+ * Resolves the effective sans-serif font stack for `look` on the given platform.
+ * Preserves the omitted `font-sans` = platform default contract: non-Windows platforms
+ * and terminal surfaces stay `undefined` (native system font / `setTheme(null)`), while
+ * Windows graphical surfaces use `WINDOWS_DEFAULT_SANS_FONT` unless the look explicitly
+ * sets `'font-sans': null` (native system font) or a custom family.
+ */
+export const resolveSansFont = (
+  look: Look | null,
+  os: string,
+  idiom: string,
+): string | undefined => {
+  const font = look?.cssVars.theme['font-sans'];
+  if (font === null) return undefined;
+  return font ?? (os === 'windows' && idiom !== 'terminal' ? WINDOWS_DEFAULT_SANS_FONT : undefined);
+};
 // Lists as CSS writes them: each platform draws with the first family it has.
 export const fontFamilies: Record<Exclude<FontChoice, 'system'>, string> = {
   serif: 'Georgia, "Songti SC", "Noto Serif CJK SC", serif',
@@ -165,8 +183,8 @@ export const fontFamilies: Record<Exclude<FontChoice, 'system'>, string> = {
   geometric: 'Futura, "Century Gothic", "PingFang SC", sans-serif',
 };
 /** The choice a font family is, or null for one typed by name. */
-export const fontChoice = (family: string | undefined): FontChoice | null =>
-  family === undefined
+export const fontChoice = (family: string | null | undefined): FontChoice | null =>
+  family === undefined || family === null
     ? 'system'
     : ((Object.entries(fontFamilies).find(([, value]) => value === family)?.[0] as FontChoice) ??
       null);
@@ -200,17 +218,17 @@ export const defaultRuntimePalette = {
     surface: '#f3f5f8',
     raised: '#eaeef3',
     sidebar: '#f0f2f5',
-    text: '#141820',
+    text: '#1a1c1f',
     secondary: '#3b4250',
     muted: '#57606f',
     accent: '#2563eb',
     accentText: '#2563eb',
   },
   dark: {
-    background: '#11151d',
-    surface: '#1e232e',
-    raised: '#242a37',
-    sidebar: '#171b24',
+    background: '#141922',
+    surface: '#1c222e',
+    raised: '#242b38',
+    sidebar: '#0b0e14',
     text: '#eceff5',
     secondary: '#c0c8d4',
     muted: '#939eb0',
@@ -245,7 +263,13 @@ export const presetLooks: Record<LookId, Look> = {
   mono: look(
     'mono',
     { background: '#ffffff', foreground: '#0a0a0a', primary: '#0a0a0a', border: '#e5e5e5' },
-    { background: '#0a0a0a', foreground: '#ededed', primary: '#ededed', border: '#2a2a2a' },
+    {
+      background: '#0a0a0a',
+      card: '#000000',
+      foreground: '#ededed',
+      primary: '#ededed',
+      border: '#2a2a2a',
+    },
     undefined,
     { radius: 6, depth: 'flat' },
   ),
@@ -432,7 +456,11 @@ export function readLook(value: unknown): Look | null {
       light: { ...saved.cssVars.light },
       dark: { ...saved.cssVars.dark },
       theme: {
-        ...(typeof font === 'string' && font.trim() ? { 'font-sans': font } : {}),
+        ...(font === null
+          ? { 'font-sans': null }
+          : typeof font === 'string' && font.trim()
+            ? { 'font-sans': font }
+            : {}),
         ...choices,
         ...readShape(saved.cssVars.theme),
       },
@@ -446,6 +474,8 @@ export type ThemeBlock = { look: Look; name: string | null; ignored: number };
 const blockName = 40;
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
+
+const DEFAULT_SANS_BLOCK_VALUE = 'default';
 
 /** Reads a block with a known preset and a cssVars object. */
 export function readThemeBlock(value: unknown): ThemeBlock | null {
@@ -483,7 +513,9 @@ export function readThemeBlock(value: unknown): ThemeBlock | null {
     const choice = Object.hasOwn(choiceKeys, key) ? (key as ChoiceKey) : undefined;
     // A choice reset to the app's default keeps it, since a look without the key takes its preset's.
     if (field === null && choice) theme[key] = choiceKeys[choice][1];
-    else if (field === null && (key === 'font-sans' || limits)) delete theme[key];
+    else if (field === null && key === 'font-sans') theme[key] = null;
+    else if (key === 'font-sans' && field === DEFAULT_SANS_BLOCK_VALUE) delete theme[key];
+    else if (field === null && limits) delete theme[key];
     else if (key === 'font-sans' && typeof field === 'string' && field.trim()) theme[key] = field;
     else if (choice && validChoice(choice, field)) theme[key] = field;
     else if (limits && typeof field === 'number' && field >= limits[0] && field <= limits[1])
@@ -509,8 +541,15 @@ export function readThemeBlock(value: unknown): ThemeBlock | null {
 export function writeThemeBlock(look: Look): string {
   const preset = presetLooks[look.base].cssVars;
   const part = (key: keyof Look['cssVars']) => ({
-    ...Object.fromEntries(Object.keys(preset[key]).map((name) => [name, null])),
-    ...look.cssVars[key],
+    ...Object.fromEntries(
+      Object.keys(preset[key]).map((name) => [
+        name,
+        key === 'theme' && name === 'font-sans' ? DEFAULT_SANS_BLOCK_VALUE : null,
+      ]),
+    ),
+    ...Object.fromEntries(
+      Object.entries(look.cssVars[key]).filter(([, value]) => value !== undefined),
+    ),
   });
   return JSON.stringify(
     {
@@ -704,7 +743,7 @@ function deriveTokens(colors: LookColors, high: boolean, fill: ButtonFill): Look
   const surface = dark ? whiteOverlay(0.055) : mix(content, text, 0.04);
   return {
     background: content,
-    sidebar: colors.card ?? (dark ? whiteOverlay(0.04) : surface),
+    sidebar: colors.card ?? (dark ? mix(content, '#000000', 0.3) : surface),
     surface,
     raised: dark ? whiteOverlay(0.08) : mix(content, text, 0.08),
     // The ink at an opacity, as the default's lines are, unless a border was picked.
@@ -744,4 +783,94 @@ function actionTokens(fill: string, content: string) {
     actionHover = readable(mix(fill, away, 0.16), onAction, 4.5);
   }
   return { action: fill, actionHover, onAction };
+}
+
+export type SideMarkPalette = {
+  /** Soft inline wash behind an idle marked passage. */
+  tint: string;
+  /** Stronger inline wash behind an active (open/drafting) marked passage. */
+  activeTint: string;
+  /** Dashed underline color for an idle marked passage. */
+  underline: string;
+  /** Solid underline color for an active marked passage. */
+  activeUnderline: string;
+};
+
+function compositeHex(rgbaHex: string, background: string): string {
+  const fg = rgbaHex.slice(1);
+  const bg = background.slice(1);
+  const alpha = fg.length === 8 ? Number.parseInt(fg.slice(6, 8), 16) / 255 : 1;
+  const blend = (offset: number) => {
+    const f = Number.parseInt(fg.slice(offset, offset + 2), 16);
+    const b = Number.parseInt(bg.slice(offset, offset + 2), 16);
+    return Math.round(f * alpha + b * (1 - alpha))
+      .toString(16)
+      .padStart(2, '0');
+  };
+  return `#${blend(0)}${blend(2)}${blend(4)}`;
+}
+
+/**
+ * Derives readable, theme-harmonious colors for inline side-question marks across all preset
+ * and custom looks: uses luminous washes on light backgrounds and deep saturated washes on
+ * dark backgrounds so text and links remain readable over the composited wash, stays monochrome
+ * on monochrome looks, and shifts to cool teal when the look's link accent is warm yellow/amber.
+ */
+export function sideMarkPalette(
+  colors: Pick<LookColors, 'background' | 'foreground' | 'primary'>,
+  look?: Look | null,
+): SideMarkPalette {
+  const { background, foreground: text, primary: accent } = colors;
+  const dark = darkBackground(background);
+  const high = !!look && lookChoice(look, 'contrast') === 'high';
+  const minimum = high ? 7 : 4.5;
+  const [, aa, ab] = lab(accent);
+  const [, ba, bb] = lab(background);
+  const accentChroma = Math.hypot(aa, ab);
+  const bgChroma = Math.hypot(ba, bb);
+
+  if (accentChroma < 0.015 && bgChroma < 0.015) {
+    const tint = `${text}${high ? '1f' : dark ? '14' : '0f'}`;
+    const activeTint = `${text}${high ? '30' : dark ? '24' : '1a'}`;
+    const stroke = readable(text, compositeHex(activeTint, background), minimum);
+    return {
+      tint,
+      activeTint,
+      underline: `${stroke}${high ? 'e0' : 'a8'}`,
+      activeUnderline: stroke,
+    };
+  }
+
+  const warmYellowAccent = ab > 0.07 && aa > -0.04 && aa < 0.14;
+  if (warmYellowAccent) {
+    const wash = dark ? '#115e59' : '#99f6e4';
+    const tint = `${wash}${high ? (dark ? '38' : '52') : dark ? '29' : '42'}`;
+    const activeTint = `${wash}${high ? (dark ? '52' : '7a') : dark ? '40' : '66'}`;
+    const stroke = readable(
+      dark ? '#2dd4bf' : '#0f766e',
+      compositeHex(activeTint, background),
+      minimum,
+    );
+    return {
+      tint,
+      activeTint,
+      underline: `${stroke}${high ? 'e6' : dark ? 'bf' : 'b8'}`,
+      activeUnderline: stroke,
+    };
+  }
+
+  const wash = dark ? '#71300b' : '#fef08a';
+  const tint = `${wash}${high ? (dark ? '38' : '5c') : dark ? '29' : '4d'}`;
+  const activeTint = `${wash}${high ? (dark ? '52' : '8c') : dark ? '40' : '7a'}`;
+  const stroke = readable(
+    dark ? '#fbbf24' : '#b45309',
+    compositeHex(activeTint, background),
+    minimum,
+  );
+  return {
+    tint,
+    activeTint,
+    underline: `${stroke}${high ? 'e6' : dark ? 'bf' : 'b8'}`,
+    activeUnderline: stroke,
+  };
 }

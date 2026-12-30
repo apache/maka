@@ -780,8 +780,8 @@ impl Spring {
     }
 
     /// How long it takes, in milliseconds, released at rest, to stay within
-    /// a thousandth of its travel: how long a layout animation on it lasts.
-    /// 0 for a spring that never settles.
+    /// a thousandth of its travel (two while it overshoots): how long a
+    /// layout animation on it lasts. 0 for a spring that never settles.
     pub fn settle_ms(self) -> f32 {
         let Some((zeta, omega)) = self.oscillator() else {
             return 0.0;
@@ -790,7 +790,11 @@ impl Spring {
             // (1 + ω t) e^(-ω t) falls to 1/1000 at ω t = 9.233.
             9.233 / omega
         } else if zeta < 1.0 {
-            SETTLE / (zeta * omega)
+            // The decay e^(-ζ ω t) times a swing of up to 1 / √(1 - ζ²),
+            // which close to 1 is long: there it comes within 1/1000 later,
+            // before an overshoot smaller than that. This line follows that
+            // time to 0.1% from ζ = 0.98 up, and is at most 3% late below.
+            (SETTLE / zeta).max(9.233 - 30.0 * (1.0 - zeta)) / omega
         } else {
             // The slow root's term, whose weight is above 1, outlasts the fast one's.
             let root = (zeta * zeta - 1.0).sqrt();
@@ -802,7 +806,7 @@ impl Spring {
 
     /// The damping ratio and the natural angular frequency (radians per
     /// second); `None` when it never settles.
-    fn oscillator(self) -> Option<(f32, f32)> {
+    pub(crate) fn oscillator(self) -> Option<(f32, f32)> {
         let Spring {
             stiffness,
             damping,
@@ -842,6 +846,23 @@ const SETTLE: f32 = 6.907_755;
 /// How close to 1 a damping ratio is taken as critical, where the
 /// underdamped and overdamped forms divide by almost 0.
 const CRITICAL: f32 = 1e-3;
+
+/// How far (in ms, times the speed) a value that left its target at a unit
+/// of speed is from it `t` ms later, on a spring of the damping ratio
+/// `zeta` and natural angular frequency `omega` (per ms): what a starting
+/// speed adds to the motion from rest.
+pub(crate) fn spring_carry(zeta: f32, omega: f32, t: f32) -> f32 {
+    if (zeta - 1.0).abs() < CRITICAL {
+        return t * (-omega * t).exp();
+    }
+    if zeta < 1.0 {
+        let wd = omega * (1.0 - zeta * zeta).sqrt();
+        return (-zeta * omega * t).exp() * (wd * t).sin() / wd;
+    }
+    let root = omega * (zeta * zeta - 1.0).sqrt();
+    let (slow, fast) = (zeta * omega - root, zeta * omega + root);
+    ((-slow * t).exp() - (-fast * t).exp()) / (fast - slow)
+}
 
 /// The values `driver` moves a value through from `from`, one per frame at
 /// `fps` (1 to 1000), until it ends: the exact curve the graph runs.

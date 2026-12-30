@@ -89,6 +89,33 @@ fn until_log(rx: &Receiver<MountBatch>, want: &str) -> Vec<MountBatch> {
     panic!("the log never became {want}: {last:?}");
 }
 
+/// The view mounted with `testID` `wanted`.
+fn test_id(batches: &[MountBatch], wanted: &str) -> NodeId {
+    batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|i| match i {
+            MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(wanted) => {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{wanted} is mounted"))
+}
+
+/// Waits until view `id` is put in the window: only then can the platform
+/// focus it.
+fn until_inserted(rx: &Receiver<MountBatch>, id: NodeId) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while let Ok(batch) = rx.recv_deadline(deadline) {
+        let inserted = |i: &MountItem| matches!(i, MountItem::Insert { child, .. } if *child == id);
+        if batch.items.iter().any(inserted) {
+            return;
+        }
+    }
+    panic!("view {id} was not put back");
+}
+
 /// The opacity the batches last gave view `id`.
 fn opacity(batches: &[MountBatch], id: NodeId) -> Option<f32> {
     batches
@@ -195,19 +222,11 @@ mount(App);
 fn a_panel_hears_the_focus_come_in_and_leave() {
     let (engine, rx) = start_with(PANEL, "panel");
     let first = until_log(&rx, "log ");
-    let id = |wanted: &str| -> NodeId {
-        first
-            .iter()
-            .flat_map(|b| &b.items)
-            .find_map(|i| match i {
-                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(wanted) => {
-                    Some(*id)
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("{wanted} is mounted"))
-    };
-    let (a, b, c) = (id("a"), id("b"), id("c"));
+    let (a, b, c) = (
+        test_id(&first, "a"),
+        test_id(&first, "b"),
+        test_id(&first, "c"),
+    );
     let control = engine.control();
     let focus = |from: Option<NodeId>, to: NodeId| {
         if let Some(from) = from {
@@ -224,4 +243,195 @@ fn a_panel_hears_the_focus_come_in_and_leave() {
     until_log(&rx, "log in|out");
     focus(Some(c), b);
     until_log(&rx, "log in|out|in");
+}
+
+const KEPT: &str = r#"import { mount, signal, Text, View } from "nsh";
+
+function App() {
+  const log = signal<string[]>([]);
+  const note = (s: string) => log.update((l) => [...l, s]);
+  const shown = signal(true);
+  // The app keeps the view, and puts the same one back.
+  const box = (
+    <View testID="box" focusable onFocus={() => note("focus")} onBlur={() => note("blur")} />
+  );
+  return (
+    <View>
+      <View>{shown() ? box : null}</View>
+      <View testID="toggle" onPress={() => shown.set(!shown())} />
+      <View testID="mark" onPress={() => note("mark")} />
+      <Text>{"log " + log().join("|")}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+/// The focused view taken out of the window but kept: the core blurs it, and
+/// the blur some platforms (UIKit, Android) report as their view goes is that
+/// same one, not a second `onBlur`. Put back and focused again, it hears its
+/// next blur.
+#[test]
+fn a_removed_view_hears_one_blur_where_the_platform_reports_it_too() {
+    let (engine, rx) = start_with(KEPT, "kept");
+    let first = until_log(&rx, "log ");
+    let (box_, toggle, mark) = (
+        test_id(&first, "box"),
+        test_id(&first, "toggle"),
+        test_id(&first, "mark"),
+    );
+    let control = engine.control();
+    let press = |id| control.dispatch_event(id, EventKind::Press, EventPayload::None);
+    let focus = |on: bool| {
+        control.set_states(box_, if on { state::FOCUSED } else { 0 });
+        let event = if on {
+            EventKind::Focus
+        } else {
+            EventKind::Blur
+        };
+        control.dispatch_event(box_, event, EventPayload::None);
+    };
+    focus(true);
+    until_log(&rx, "log focus");
+    press(toggle);
+    until_log(&rx, "log focus|blur");
+    // The mouse leaves it before the platform takes the focus off it.
+    control.set_states(box_, state::FOCUSED | state::HOVERED);
+    control.set_states(box_, state::FOCUSED);
+    focus(false);
+    press(mark);
+    until_log(&rx, "log focus|blur|mark");
+    // A focus that comes only now is over already, as its blur is.
+    focus(true);
+    focus(false);
+    // Back in the window, it hears the focus and the blur as before.
+    press(toggle);
+    until_inserted(&rx, box_);
+    focus(true);
+    focus(false);
+    press(mark);
+    until_log(&rx, "log focus|blur|mark|focus|blur|mark");
+    // The platform's own blur came first, then the view goes: that one alone.
+    focus(true);
+    focus(false);
+    press(toggle);
+    press(mark);
+    until_log(&rx, "log focus|blur|mark|focus|blur|mark|focus|blur|mark");
+}
+
+/// The app puts the view back before the platform reports the blur of its
+/// removal: that is still the one the app heard.
+#[test]
+fn a_view_put_back_at_once_hears_no_second_blur() {
+    let (engine, rx) = start_with(KEPT, "back-at-once");
+    let first = until_log(&rx, "log ");
+    let (box_, toggle, mark) = (
+        test_id(&first, "box"),
+        test_id(&first, "toggle"),
+        test_id(&first, "mark"),
+    );
+    let control = engine.control();
+    let send = |id, event| control.dispatch_event(id, event, EventPayload::None);
+    control.set_states(box_, state::FOCUSED);
+    send(box_, EventKind::Focus);
+    until_log(&rx, "log focus");
+    send(toggle, EventKind::Press);
+    until_log(&rx, "log focus|blur");
+    send(toggle, EventKind::Press);
+    until_inserted(&rx, box_);
+    control.set_states(box_, 0);
+    send(box_, EventKind::Blur);
+    send(mark, EventKind::Press);
+    until_log(&rx, "log focus|blur|mark");
+    // A new focus has its own blur.
+    control.set_states(box_, state::FOCUSED);
+    send(box_, EventKind::Focus);
+    control.set_states(box_, 0);
+    send(box_, EventKind::Blur);
+    until_log(&rx, "log focus|blur|mark|focus|blur");
+}
+
+/// A platform that never saw the removed view lose the focus does not report
+/// its `FOCUSED` state again when the view is back and focused: its blur is
+/// still heard.
+#[test]
+fn a_view_put_back_hears_its_blur_without_a_new_focused_state() {
+    let (engine, rx) = start_with(KEPT, "put-back");
+    let first = until_log(&rx, "log ");
+    let (box_, toggle) = (test_id(&first, "box"), test_id(&first, "toggle"));
+    let control = engine.control();
+    let send = |id, event| control.dispatch_event(id, event, EventPayload::None);
+    control.set_states(box_, state::FOCUSED);
+    send(box_, EventKind::Focus);
+    until_log(&rx, "log focus");
+    send(toggle, EventKind::Press);
+    until_log(&rx, "log focus|blur");
+    send(toggle, EventKind::Press);
+    until_inserted(&rx, box_);
+    send(box_, EventKind::Focus);
+    send(box_, EventKind::Blur);
+    until_log(&rx, "log focus|blur|focus|blur");
+}
+
+const FOCUS_ON_LAYOUT: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Input, type InputRef } from "nsh/base";
+
+function App() {
+  const gap = signal(0);
+  const top = signal(10);
+  let field: InputRef;
+  return (
+    <View
+      style={{ height: 200 }}
+      onLayout={() => {
+        field.focus();
+        gap.set(40);
+      }}
+    >
+      <View style={{ height: gap() }} onLayout={(e) => top.set(10 + e.bounds.size.height)} />
+      <Input
+        testID="field"
+        ref={(r) => { field = r; }}
+        style={{ position: "absolute", top: top(), width: 100, height: 20 }}
+      />
+      <Text>{"log " + top()}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+/// A field focused as it is first laid out, then moved by a later commit of
+/// the same turn (what the focus came with changed the layout around it):
+/// the platform hears where the field is before its focus, since it applies
+/// a batch in order and may refuse a focus to a view without an area.
+#[test]
+fn a_field_focused_on_its_first_layout_has_its_frame_first() {
+    let (_engine, rx) = start_with(FOCUS_ON_LAYOUT, "on-layout");
+    let batches = until_log(&rx, "log 50");
+    let field = test_id(&batches, "field");
+    let batch = batches
+        .iter()
+        .find(|b| {
+            b.items.iter().any(|i| {
+                matches!(i, MountItem::Command { id, command: nsh_core::Command::Focus } if *id == field)
+            })
+        })
+        .expect("the focus goes out");
+    // `None` is the focus.
+    let order: Vec<Option<f32>> = batch
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Frame { id, frame } if *id == field => Some(Some(frame.origin.y.0)),
+            MountItem::Command {
+                id,
+                command: nsh_core::Command::Focus,
+            } if *id == field => Some(None),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, [Some(10.0), None, Some(50.0)]);
 }

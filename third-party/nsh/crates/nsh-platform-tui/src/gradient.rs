@@ -144,7 +144,7 @@ pub(crate) fn over(under: Rgb, layers: impl Iterator<Item = [f32; 4]>) -> Rgb {
 }
 
 /// `c` as premultiplied `0..1` channels (r, g, b, a).
-fn premultiplied(c: Color) -> [f32; 4] {
+pub(crate) fn premultiplied(c: Color) -> [f32; 4] {
     let [r, g, b, a] = c.0.to_be_bytes().map(|v| f32::from(v) / 255.0);
     [r * a, g * a, b * a, a]
 }

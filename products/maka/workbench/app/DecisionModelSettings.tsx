@@ -43,7 +43,9 @@ export function DecisionModelSection({ owner }: { owner: DecisionModelSettingsOw
   const saved = () => owner.snapshot();
   const description = () => {
     const snap = saved();
-    if (!snap || !snap.settings.enabled) return undefined;
+    if (!snap || !snap.settings.enabled) {
+      return tr('Used for permission checks and quick automatic decisions.');
+    }
     const preset = decisionProtocolPreset(snap.settings.protocol);
     return snap.settings.model ? `${preset.label} · ${snap.settings.model}` : preset.label;
   };
@@ -57,7 +59,7 @@ export function DecisionModelSection({ owner }: { owner: DecisionModelSettingsOw
     <If when={owner.supported()}>
       <SettingsAnchor
         id="decision-model"
-        includes={['recommend-tools', 'recommend-skills', 'computer-risk']}
+        includes={['recommend-tools', 'recommend-skills', 'computer-risk', 'dynamic-effort']}
       >
         <SettingsSection>
           <SettingsRow
@@ -107,6 +109,30 @@ export function DecisionModelSection({ owner }: { owner: DecisionModelSettingsOw
                 checked={owner.policy().computerRisk}
                 disabled={owner.disabled()}
                 onPress={() => void owner.toggleFeature('computerRisk')}
+              />
+            </SettingsAnchor>
+            <SettingsAnchor id="dynamic-effort">
+              <SettingsSwitch
+                label={displayText({
+                  fallback: 'Adaptive reasoning effort',
+                  translations: {
+                    'zh-CN': '动态调整思考深度',
+                    'zh-TW': '動態調整思考深度',
+                  },
+                })}
+                description={displayText({
+                  fallback:
+                    'Dynamically adjusts reasoning depth per turn while keeping the prompt cache intact. Automatically escalates on failures or multi-step recovery.',
+                  translations: {
+                    'zh-CN':
+                      '在保持 Prompt 缓存命中的前提下，按每轮任务复杂度动态调整思考深度；遇到失败或复杂恢复时自动升档。',
+                    'zh-TW':
+                      '在維持 Prompt 快取命中的前提下，依每輪任務複雜度動態調整思考深度；遇到失敗或複雜恢復時自動升檔。',
+                  },
+                })}
+                checked={owner.policy().dynamicEffort}
+                disabled={owner.disabled()}
+                onPress={() => void owner.toggleFeature('dynamicEffort')}
               />
             </SettingsAnchor>
           </If>
@@ -177,7 +203,7 @@ function DecisionModelForm({ owner }: { owner: DecisionModelSettingsOwner }) {
         />
       }
     >
-      <SettingsSection>
+      <SettingsSection note={tr('Used for permission checks and quick automatic decisions.')}>
         <SettingsSwitch
           label={tr('Enable decision model')}
           checked={value().enabled}

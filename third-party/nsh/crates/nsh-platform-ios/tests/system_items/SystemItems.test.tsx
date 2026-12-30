@@ -42,6 +42,53 @@ test("a context menu's system menu is chosen from", async () => {
   await app.waitFor("text:last:context:star");
 });
 
+// iOS 16 and later: `keepsMenuPresented`.
+test("items that keep a menu button's menu open are chosen in a row", async () => {
+  const app = await open("./App.tsx");
+  await app.press("id:filter-button");
+  await app.chooseMenuItem("unread off");
+  await app.waitFor("text:on:unread");
+  // The open menu shows the new check: its item is labelled so now.
+  await app.chooseMenuItem("starred off");
+  await app.waitFor("text:on:unread,starred");
+  await app.chooseMenuItem("unread on");
+  await app.waitFor("text:on:starred");
+  // A submenu stays open while its own items change.
+  await app.chooseMenuItem("People > ann off");
+  await app.waitFor("text:on:starred,ann");
+  await app.chooseMenuItem("bob off");
+  await app.waitFor("text:on:starred,ann,bob");
+  await app.closeMenu();
+});
+
+test("an item that closes the menu closes it after ones that keep it open", async () => {
+  const app = await open("./App.tsx");
+  await app.press("id:filter-button");
+  await app.chooseMenuItem("unread off");
+  await app.waitFor("text:on:unread");
+  await app.chooseMenuItem("Clear");
+  await app.waitFor("text:last:filter:clear");
+  expect(app.shows("text:on:unread")).toBe(false);
+  // "Clear" comes in above the open submenu, which stays the one shown.
+  await app.press("id:filter-button");
+  await app.chooseMenuItem("People > ann off");
+  await app.waitFor("text:on:ann");
+  await app.chooseMenuItem("bob off");
+  await app.waitFor("text:on:ann,bob");
+  await app.closeMenu();
+});
+
+test("items that keep a context menu open are chosen in a row", async () => {
+  const app = await open("./App.tsx");
+  await app.longPress("id:inbox");
+  await app.chooseMenuItem("unread off");
+  await app.waitFor("text:on:unread");
+  await app.chooseMenuItem("starred off");
+  await app.waitFor("text:on:unread,starred");
+  await app.closeMenu();
+  await app.waitFor("text:last:closed");
+});
+
 test("going back in a sheet pops its pushed page, then closes it", async () => {
   const app = await open("./App.tsx");
   await app.press("id:open-sheet");

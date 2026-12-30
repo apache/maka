@@ -785,6 +785,7 @@ pub struct OverviewDetails {
     pub memory_bytes: u64,
     pub memory_entry_count: u64,
     pub database_bytes: u64,
+    pub database_core_bytes: u64,
     pub database_wal_bytes: u64,
     pub database_freelist_bytes: u64,
     pub pending_content_releases: u64,
@@ -1939,6 +1940,10 @@ fn assemble_overview(
     let system_reclaimable_bytes = db_reclaimable_bytes
         .saturating_add(fs_scan.updates_cache_bytes)
         .saturating_add(fs_scan.host_logs_bytes);
+    let database_core_bytes = system_bytes
+        .saturating_sub(system_reclaimable_bytes)
+        .saturating_sub(fs_scan.config_bytes)
+        .saturating_sub(fs_scan.client_state_bytes);
 
     let reclaimable_safe_bytes = db_reclaimable_bytes
         .saturating_add(fs_scan.updates_cache_bytes)
@@ -2011,6 +2016,7 @@ fn assemble_overview(
             memory_bytes,
             memory_entry_count: agent.memory_entry_count,
             database_bytes: runtime_total_bytes,
+            database_core_bytes,
             database_wal_bytes: db.wal_bytes,
             database_freelist_bytes: db.freelist_bytes,
             pending_content_releases: db.pending_content_releases,
@@ -2863,12 +2869,12 @@ fn is_safe_single_component(name: &str) -> bool {
 
 fn is_search_index_table(name: &str) -> bool {
     name.starts_with("agent_recall_")
-        || name.starts_with("agent_memory_search")
+        || name.starts_with("baka_memory_terms")
         || name.starts_with("agent_room_search")
 }
 
 fn is_memory_table(name: &str) -> bool {
-    name.starts_with("agent_memor") && !name.starts_with("agent_memory_search")
+    name == "baka_memories"
 }
 
 fn is_plugin_table(name: &str) -> bool {
@@ -2884,6 +2890,10 @@ fn is_checkpoint_table(name: &str) -> bool {
 }
 
 fn is_conversation_table(name: &str) -> bool {
+    // Cold archive payloads are already counted in AgentStorageSummary::total_session_unique_bytes.
+    if name == "agent_session_archives" || name.starts_with("agent_session_archives_") {
+        return false;
+    }
     name.starts_with("agent_") || name.starts_with("session_") || name.starts_with("shell_runs")
 }
 
@@ -3151,5 +3161,301 @@ mod host_log_storage_tests {
         assert!(is_contents_storage_object("content_packs_gc"));
         assert!(is_contents_storage_object("contents_pack_id"));
         assert!(!should_measure_dbstat_table("content_packs_gc"));
+    }
+
+    #[test]
+    fn system_breakdown_reconciles_database_core_bytes_with_system_category() {
+        let gib = 1024 * 1024 * 1024u64;
+        let mib = 1024 * 1024u64;
+        let db = QuickDatabaseStorageStats {
+            db_bytes: 7 * gib,
+            wal_bytes: 12 * mib,
+            shm_bytes: 32 * 1024,
+            page_size: 4096,
+            page_count: (7 * gib) / 4096,
+            freelist_count: (100 * mib) / 4096,
+            freelist_bytes: 100 * mib,
+            pending_content_releases: 3,
+            installed_packages_unique_content_bytes: 30 * mib,
+            installed_packages: vec![],
+            plugin_data_by_package: vec![],
+        };
+        let table_bytes = BTreeMap::from([
+            ("agent_sessions".to_owned(), 20 * mib),
+            ("agent_recall_fts_content".to_owned(), 50 * mib),
+            ("agent_memories".to_owned(), 10 * mib),
+            ("checkpoint_meta".to_owned(), 15 * mib),
+            ("plugin_data".to_owned(), 25 * mib),
+        ]);
+        let ckpt = maka_event_log::root_store::CheckpointStorageOverview {
+            shared_storage: true,
+            total_bytes: 200 * mib,
+            objects_bytes: 190 * mib,
+            staging_bytes: 10 * mib,
+            object_count: 4,
+            orphan_bytes: 10 * mib,
+            orphan_object_count: 1,
+            orphan_session_count: 1,
+            active_operation_count: 0,
+            sessions: vec![],
+        };
+        let agent = AgentStorageSummary {
+            total_session_unique_bytes: 400 * mib,
+            ..Default::default()
+        };
+        let fs_scan = FilesystemScan {
+            config_bytes: 8 * mib,
+            client_state_bytes: 5 * mib,
+            updates_cache_bytes: 30 * mib,
+            updates_cache_files: 2,
+            host_logs_bytes: 10 * mib,
+            host_logs_files: 4,
+            worktrees_total_bytes: 500 * mib,
+            worktrees_reclaimable_bytes: 100 * mib,
+            worktree_count: 2,
+            worktree_orphan_count: 1,
+            plugin_data_dirs: BTreeMap::from([("pkg".to_owned(), 40 * mib)]),
+        };
+
+        let overview = assemble_overview(
+            Path::new("/tmp/root"),
+            &db,
+            true,
+            false,
+            &table_bytes,
+            &ckpt,
+            &agent,
+            &fs_scan,
+        );
+        let system_cat = overview
+            .categories
+            .iter()
+            .find(|c| c.id == CategoryId::System)
+            .expect("system category");
+        let d = &overview.details;
+
+        let expected_non_system_db =
+            400 * mib + 20 * mib + 15 * mib + 50 * mib + 10 * mib + 30 * mib + 25 * mib;
+        let expected_core =
+            (db.db_bytes - db.freelist_bytes + db.shm_bytes) - expected_non_system_db;
+        assert_eq!(d.database_core_bytes, expected_core);
+
+        let system_detail_sum = d.database_wal_bytes
+            + d.database_freelist_bytes
+            + d.updates_cache_bytes
+            + d.host_logs_bytes
+            + d.database_core_bytes
+            + d.config_bytes
+            + d.client_state_bytes;
+        assert_eq!(system_detail_sum, system_cat.bytes);
+
+        // When logical attribution + reclaimable space exceeds physical DB bytes (e.g. compression),
+        // database_core_bytes saturates cleanly to 0 without underflow.
+        let compressed_agent = AgentStorageSummary {
+            total_session_unique_bytes: 9 * gib,
+            ..Default::default()
+        };
+        let compressed = assemble_overview(
+            Path::new("/tmp/root"),
+            &db,
+            true,
+            false,
+            &table_bytes,
+            &ckpt,
+            &compressed_agent,
+            &fs_scan,
+        );
+        assert_eq!(compressed.details.database_core_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn cold_archive_bytes_are_not_double_counted_and_system_breakdown_reconciles() {
+        assert!(!is_conversation_table("agent_session_archives"));
+        assert!(!is_conversation_table("agent_session_archives_session"));
+        assert!(!should_measure_dbstat_table("agent_session_archives"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ns = RootNamespaces {
+            ownership: dir.path().join("ownership"),
+            control: dir.path().join("control"),
+        };
+        let root_dir = dir.path().join("root-cold-archive");
+        let owner = Arc::new(RootOwner::create(&root_dir, &ns).unwrap());
+
+        let mut migrations = ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+        let store = RootStore::open(Arc::clone(&owner), &migrations)
+            .await
+            .unwrap();
+        let before: StorageOverview =
+            serde_json::from_value(overview(&store, serde_json::json!({})).await.unwrap()).unwrap();
+        let before_conv_bytes = before
+            .categories
+            .iter()
+            .find(|c| c.id == CategoryId::Conversations)
+            .expect("conversations category before")
+            .bytes;
+        store.drain().await;
+        invalidate_root_cache(owner.root_id(), owner.canonical_path()).await;
+
+        let payload = vec![0x5Au8; 256 * 1024];
+        let payload_len = payload.len() as u64;
+        let conn = rusqlite::Connection::open(
+            owner
+                .canonical_path()
+                .join(maka_event_log::root::ROOT_DATABASE),
+        )
+        .unwrap();
+        conn.execute(
+            r#"INSERT INTO agent_namespaces(id, owner, session) VALUES(1, '{"kind":"user"}', 's-cold')"#,
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            r#"INSERT INTO agent_session_archives(
+                namespace_id, owner, session, format_version, archived_at_ms, last_activity_ms,
+                fact_count, recall_slimmed, uncompressed_bytes, compressed_bytes,
+                tail_sequence, tail_prefix_digest, payload
+            ) VALUES(1, '{"kind":"user"}', 's-cold', 1, 1000, 900, 10, 0, ?1, ?2, 5, ?3, ?4)"#,
+            rusqlite::params![
+                payload_len as i64 * 2,
+                payload_len as i64,
+                vec![0xABu8; 32],
+                payload,
+            ],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        drop(conn);
+
+        let store = RootStore::open(Arc::clone(&owner), &migrations)
+            .await
+            .unwrap();
+        let config = maka_config::ConfigurationStore::for_root(Arc::clone(&owner))
+            .await
+            .unwrap();
+        let result: StorageOverview =
+            serde_json::from_value(overview(&store, serde_json::json!({})).await.unwrap()).unwrap();
+
+        let conv_cat = result
+            .categories
+            .iter()
+            .find(|c| c.id == CategoryId::Conversations)
+            .expect("conversations category");
+        let system_cat = result
+            .categories
+            .iter()
+            .find(|c| c.id == CategoryId::System)
+            .expect("system category");
+        let d = &result.details;
+
+        assert_eq!(
+            conv_cat.bytes.saturating_sub(before_conv_bytes),
+            payload_len,
+            "cold archive payload must be counted exactly once in conversations: before={}, after={}, payload_len={}",
+            before_conv_bytes,
+            conv_cat.bytes,
+            payload_len
+        );
+        assert!(
+            d.database_core_bytes > 0,
+            "core runtime database bytes should remain positive after single-counted cold archive"
+        );
+
+        let system_detail_sum = d.database_wal_bytes
+            + d.database_freelist_bytes
+            + d.updates_cache_bytes
+            + d.host_logs_bytes
+            + d.database_core_bytes
+            + d.config_bytes
+            + d.client_state_bytes;
+        assert_eq!(system_detail_sum, system_cat.bytes);
+
+        // Even if a stale persisted dbstat cache still contains agent_session_archives,
+        // assemble_overview must ignore it instead of double-counting into conversations.
+        let mib = 1024 * 1024u64;
+        let db = QuickDatabaseStorageStats {
+            db_bytes: 1200 * mib,
+            wal_bytes: 4 * mib,
+            shm_bytes: 0,
+            page_size: 4096,
+            page_count: (1200 * mib) / 4096,
+            freelist_count: 0,
+            freelist_bytes: 0,
+            pending_content_releases: 0,
+            installed_packages_unique_content_bytes: 0,
+            installed_packages: vec![],
+            plugin_data_by_package: vec![],
+        };
+        let stale_table_bytes = BTreeMap::from([
+            ("agent_session_archives".to_owned(), 500 * mib),
+            ("agent_session_archives_session".to_owned(), 2 * mib),
+            ("agent_sessions".to_owned(), 10 * mib),
+        ]);
+        let ckpt = maka_event_log::root_store::CheckpointStorageOverview {
+            shared_storage: true,
+            total_bytes: 0,
+            objects_bytes: 0,
+            staging_bytes: 0,
+            object_count: 0,
+            orphan_bytes: 0,
+            orphan_object_count: 0,
+            orphan_session_count: 0,
+            active_operation_count: 0,
+            sessions: vec![],
+        };
+        let agent = AgentStorageSummary {
+            total_session_unique_bytes: 500 * mib,
+            ..Default::default()
+        };
+        let fs_scan = FilesystemScan {
+            config_bytes: 8 * mib,
+            client_state_bytes: 2 * mib,
+            updates_cache_bytes: 0,
+            updates_cache_files: 0,
+            host_logs_bytes: 0,
+            host_logs_files: 0,
+            worktrees_total_bytes: 0,
+            worktrees_reclaimable_bytes: 0,
+            worktree_count: 0,
+            worktree_orphan_count: 0,
+            plugin_data_dirs: BTreeMap::new(),
+        };
+        let assembled = assemble_overview(
+            Path::new("/tmp/root"),
+            &db,
+            true,
+            false,
+            &stale_table_bytes,
+            &ckpt,
+            &agent,
+            &fs_scan,
+        );
+        let assembled_conv = assembled
+            .categories
+            .iter()
+            .find(|c| c.id == CategoryId::Conversations)
+            .unwrap();
+        let assembled_sys = assembled
+            .categories
+            .iter()
+            .find(|c| c.id == CategoryId::System)
+            .unwrap();
+        assert_eq!(assembled_conv.bytes, 510 * mib);
+        assert_eq!(assembled.details.database_core_bytes, 690 * mib);
+        assert_eq!(
+            assembled.details.database_wal_bytes
+                + assembled.details.database_freelist_bytes
+                + assembled.details.updates_cache_bytes
+                + assembled.details.host_logs_bytes
+                + assembled.details.database_core_bytes
+                + assembled.details.config_bytes
+                + assembled.details.client_state_bytes,
+            assembled_sys.bytes
+        );
+
+        config.shutdown().await.unwrap();
+        store.drain().await;
     }
 }

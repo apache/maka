@@ -123,10 +123,11 @@ migrations:
 i18n:
     node scripts/ci.mjs check i18n
 
-# Run zero-compile fast PR governance checks (format, headers, migrations, i18n, oracles, comments).
+# Run zero-Rust-compile PR checks matching .github/workflows/pr.yml (fast checks + TypeScript typecheck).
 [group('Checks')]
-pr-check:
+pr-check: setup
     node scripts/ci.mjs check pr
+    node scripts/ci.mjs check typecheck-ts
 
 # Run fast, zero-V8 Layer-1 pure-core proptest invariant suites locally.
 [group('Checks')]

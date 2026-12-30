@@ -669,14 +669,14 @@ impl Owner {
         let reply_preview = match &view.terminal {
             Some(Terminal::Completed) => self
                 .run_result(session_id, latest_id, &Terminal::Completed)
-                .await
+                .await?
                 .reply
                 .and_then(|reply| preview_text(&reply)),
             Some(Terminal::Failed) => {
                 if error.is_none() {
                     error = self
                         .run_result(session_id, latest_id, &Terminal::Failed)
-                        .await
+                        .await?
                         .failure;
                 }
                 None
@@ -1148,7 +1148,7 @@ impl Owner {
                 })
             )
         {
-            self.claim_completion_on_session_read(&session_id, &caller.session_id, run)
+            self.claim_completion_on_session_read(&session_id, caller, run)
                 .await
                 .map_err(humanize_agent_error)?;
         }
@@ -1513,6 +1513,13 @@ impl Owner {
         scope: &Scope,
         relay: Option<creation::Relay>,
     ) -> Result<NativeMutation<SessionCreateOutput>, String> {
+        if input.work_mode.is_some()
+            && (input.fork_from.is_some()
+                || matches!(input.kind, Some(SessionKind::Room))
+                || scope.identity.agent().is_none())
+        {
+            return Err("Only Baka can set workMode for a new Agent conversation".into());
+        }
         if let Some(fork_source) = input.fork_from {
             if input.kind.is_some()
                 || input.workspace.is_some()
@@ -1636,6 +1643,9 @@ impl Owner {
         self.create_for_session_tool(
             Create {
                 layout: None,
+                home_room: None,
+                guest_agent: false,
+                baka_work_mode: input.work_mode,
                 host_capabilities: input.host_capabilities,
                 incognito: false,
                 kind,
@@ -1705,6 +1715,7 @@ impl Owner {
             Some(SessionNotifyMode::None) => None,
             None => {
                 if !is_room
+                    && !(self.settings.baka && self.baka.is(&input.session_id))
                     && scope
                         .identity
                         .agent()
@@ -1732,6 +1743,7 @@ impl Owner {
             },
             operation,
             scope,
+            None,
         )
         .await
         .map_err(humanize_agent_error)
@@ -1790,6 +1802,7 @@ impl Owner {
             } = self
                 .join_room(
                     JoinRoom {
+                        new_agent: false,
                         uri,
                         name,
                         session_id: input.session_id,
@@ -1864,6 +1877,7 @@ impl Owner {
                     .metadata(
                         Metadata {
                             session_id,
+                            move_to_conversations: false,
                             expected_revision: rev,
                             title: new_title,
                             labels: new_labels,
@@ -1947,6 +1961,7 @@ impl Owner {
                 let res = self
                     .change_session(
                         ChangeSession {
+                            confirmed_member_ids: Vec::new(),
                             session_id,
                             expected_revision: rev,
                             action,
@@ -1990,6 +2005,7 @@ impl Owner {
                         },
                         operation,
                         scope,
+                        None,
                     )
                     .await
                     .map_err(humanize_agent_error)?;

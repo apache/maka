@@ -2,13 +2,19 @@
 //! revisions bindings subscribe to, and what props and the ref do to them.
 
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::Range,
     rc::Rc,
+    sync::Arc,
 };
 
-use nsh_core::{element::Style, prelude::*};
+use nsh_core::{
+    element::Style,
+    prelude::*,
+    selection::{DocumentLine, SelectionDocument},
+};
 use ropey::Rope;
 use rustc_hash::FxHashMap;
 
@@ -20,6 +26,7 @@ use super::{
     geometry::{self, Geometry},
     layout::{self, Expansions, Layout, Options, Row},
     model::{self, DiffModel, InlineMode},
+    review::Target,
 };
 use crate::{
     editor::{
@@ -40,7 +47,7 @@ const TAB: usize = 4;
 /// One side's text: its lines, their highlighting, and how they are
 /// numbered.
 pub(crate) struct Side {
-    pub(crate) text: String,
+    pub(crate) text: Arc<str>,
     /// The text as a rope, made the first time a line of it is highlighted
     /// (a patch's sides are highlighted by their segments, so they never make one).
     rope: std::cell::OnceCell<Rope>,
@@ -64,7 +71,7 @@ impl Side {
     fn new(text: String, numbers: Vec<(usize, usize)>) -> Side {
         let mut side = Side {
             rope: std::cell::OnceCell::new(),
-            text: String::new(),
+            text: Arc::from(""),
             starts: Vec::new(),
             highlighter: None,
             columns: 0,
@@ -77,7 +84,7 @@ impl Side {
     }
 
     fn replace_text(&mut self, text: &str) {
-        if self.text == text {
+        if &*self.text == text {
             return;
         }
         if let Some(highlighter) = &mut self.highlighter {
@@ -90,8 +97,7 @@ impl Side {
         } else {
             self.rope = std::cell::OnceCell::new();
         }
-        self.text.clear();
-        self.text.push_str(text);
+        self.text = text.into();
         self.starts = starts(text);
         self.columns = (0..self.starts.len())
             .map(|line| display_columns(self.line(line)))
@@ -300,6 +306,9 @@ pub(crate) struct State {
     pub(crate) model: DiffModel,
     pub(crate) rows: Vec<Row>,
     pub(crate) expansions: Expansions,
+    /// The code each column of `rows` shows, for selections: made when a
+    /// column first asks after the rows changed ([`State::document`]).
+    documents: [Option<SelectionDocument>; 3],
     /// Whether the texts are a patch's (only its hunks' lines).
     pub(crate) patch: bool,
     pub(crate) font: Font,
@@ -334,8 +343,31 @@ pub(crate) struct State {
     annotation_index: FxHashMap<SharedString, usize>,
     /// Indices of placed annotations grouped by row, in `annotations` order.
     row_annotations: FxHashMap<usize, Vec<usize>>,
-    /// The annotations' heights as they laid out, by id.
+    /// The annotations' heights as they laid out, by id. Only the ones
+    /// that showed have one; the others take [`State::annotation_estimate`].
     pub(crate) annotation_heights: HashMap<SharedString, Points>,
+    /// The annotations made so far (the first time the rows made reached
+    /// their line): they stay made while their line is in the diff, so
+    /// what the app keeps in one (a comment being written, a fold) is not
+    /// lost when the view scrolls away.
+    pub(crate) shown: HashSet<SharedString>,
+    /// The cards whose wrapper reported no height while the view aimed at a
+    /// target and had a height above zero kept: the app lays a card out
+    /// empty before its content comes. The aim's end takes them as they are.
+    held_empty: HashSet<SharedString>,
+    /// The first row whose height changed in the last `place_reported`
+    /// (the one that moves rows below it): the caller takes it.
+    pub(crate) moved_from: Option<usize>,
+    /// The heights measured at another width than the view has now (it
+    /// changed since): they place their own annotation's row, but leave the
+    /// mean that estimates the others until the annotation measures again.
+    heights_stale: HashSet<SharedString>,
+    /// The annotations that reported a height since the rows were placed:
+    /// one `place_reported` takes them all.
+    reported: Vec<SharedString>,
+    /// How many times all the rows were placed.
+    #[cfg(test)]
+    places: u32,
     /// A patch's files (none for two texts).
     pub(crate) files: Files,
     /// Lines that differ only in whitespace are unchanged (`ignoreWhitespace`).
@@ -356,6 +388,7 @@ impl State {
             new: Side::new(String::new(), Vec::new()),
             model: DiffModel::compute("", ""),
             rows: Vec::new(),
+            documents: Default::default(),
             expansions: Expansions::default(),
             patch: false,
             font,
@@ -374,6 +407,13 @@ impl State {
             annotation_index: FxHashMap::default(),
             row_annotations: FxHashMap::default(),
             annotation_heights: HashMap::new(),
+            heights_stale: HashSet::new(),
+            shown: HashSet::new(),
+            held_empty: HashSet::new(),
+            moved_from: None,
+            reported: Vec::new(),
+            #[cfg(test)]
+            places: 0,
             files: Files::default(),
             ignore_whitespace: false,
             action_rows: false,
@@ -386,8 +426,8 @@ impl State {
     fn set_texts(&mut self, old: &str, new: &str, ignore_whitespace: bool) -> bool {
         if !self.patch
             && self.ignore_whitespace == ignore_whitespace
-            && self.old.text == old
-            && self.new.text == new
+            && &*self.old.text == old
+            && &*self.new.text == new
         {
             return false;
         }
@@ -520,6 +560,7 @@ impl State {
             headers: Vec::new(),
         };
         self.split = options.layout == Layout::Split;
+        self.documents = Default::default();
         self.rows = if self.files.any() {
             let headers =
                 self.files.count() > 1 || props.render_file_header.get_untracked().is_some();
@@ -574,6 +615,16 @@ impl State {
     /// annotations stack on their side and the row takes the taller
     /// stack; unified, they stack in order.
     pub(crate) fn place(&mut self) {
+        self.reported.clear();
+        #[cfg(test)]
+        {
+            self.places += 1;
+        }
+        let estimate = if self.annotations.is_empty() {
+            Points::ZERO
+        } else {
+            self.annotation_estimate()
+        };
         let mut extra = vec![Points::ZERO; self.rows.len()];
         self.placed = vec![None; self.annotations.len()];
         self.annotation_index.clear();
@@ -620,7 +671,7 @@ impl State {
                     .annotation_heights
                     .get(&annotation.id)
                     .copied()
-                    .unwrap_or_default();
+                    .unwrap_or(estimate);
                 extra[row] = extra[row].max(*below);
             }
         }
@@ -644,49 +695,6 @@ impl State {
             }
         }
         Points::ZERO
-    }
-
-    /// Updates one annotation's measured height and adjusts only its row in
-    /// `geometry` (O(log N) instead of a full O(N + A) `place()`). Returns
-    /// whether the height changed.
-    pub(crate) fn update_annotation_height(&mut self, id: &SharedString, height: Points) -> bool {
-        let known = self.annotation_heights.get(id).copied();
-        if known.is_some_and(|h| (h - height).abs() < px(0.5)) {
-            return false;
-        }
-        self.annotation_heights.insert(id.clone(), height);
-        // Duplicate ids across rows fall back to full placement.
-        if self.annotation_index.len() != self.annotations.len() {
-            self.place();
-            return true;
-        }
-        let Some(&index) = self.annotation_index.get(id) else {
-            return true;
-        };
-        let Some((row, _)) = self.placed.get(index).copied().flatten() else {
-            return true;
-        };
-        let mut old_below = Points::ZERO;
-        let mut new_below = Points::ZERO;
-        if let Some(indices) = self.row_annotations.get(&row) {
-            for &idx in indices {
-                let a = &self.annotations[idx];
-                let below = if self.split && a.side == DiffSide::Old {
-                    &mut old_below
-                } else {
-                    &mut new_below
-                };
-                self.placed[idx] = Some((row, *below));
-                *below += self
-                    .annotation_heights
-                    .get(&a.id)
-                    .copied()
-                    .unwrap_or_default();
-            }
-        }
-        let extra = old_below.max(new_below) + self.action_row_extra(row);
-        self.geometry.set_extra(row, extra);
-        true
     }
 
     /// The top of annotation `id`, `None` while it does not show (O(log N)).
@@ -801,6 +809,178 @@ impl State {
         }
     }
 
+    /// The height an annotation that has not shown yet takes: the mean of
+    /// those that did at the view's width, so the rows below it are about
+    /// where they will be once it shows (none showed: nothing; none at this
+    /// width yet: the mean of the others).
+    fn annotation_estimate(&self) -> Points {
+        // A card that laid out empty (the app renders its content after
+        // the commit that places it) says nothing of how tall they are.
+        //
+        // Of the annotations there are: the height of one the app took away
+        // stays (it is as tall when it comes back) and is no estimate.
+        let heights = || {
+            self.annotations
+                .iter()
+                .filter_map(|a| Some((&a.id, *self.annotation_heights.get(&a.id)?)))
+                .filter(|(_, height)| *height > Points::ZERO)
+        };
+        let mut count = 0;
+        let mut sum = Points::ZERO;
+        for (id, height) in heights() {
+            if !self.heights_stale.contains(id) {
+                count += 1;
+                sum += height;
+            }
+        }
+        if count == 0 {
+            for (_, height) in heights() {
+                count += 1;
+                sum += height;
+            }
+        }
+        match count {
+            0 => Points::ZERO,
+            count => sum / count as f32,
+        }
+    }
+
+    /// The view's width changed: what the annotations measured is of
+    /// another width, until they measure again.
+    pub(crate) fn widths_changed(&mut self) {
+        self.heights_stale
+            .extend(self.annotation_heights.keys().cloned());
+    }
+
+    /// Takes `annotations` as the app's, and forgets the heights of those
+    /// that are gone, and that they were made.
+    pub(crate) fn set_annotations(&mut self, annotations: Vec<DiffAnnotation>) {
+        self.annotations = annotations;
+        if self.annotation_heights.is_empty() && self.shown.is_empty() {
+            return;
+        }
+        let ids: HashSet<&SharedString> = self.annotations.iter().map(|a| &a.id).collect();
+        self.shown.retain(|id| ids.contains(id));
+        self.held_empty.retain(|id| ids.contains(id));
+        // The height of an annotation that is gone stays for the one that
+        // comes back with its id (a file shown again): its row is placed at
+        // once as tall as it was, and moves nothing when it lays out the
+        // same. A long run of other annotations lets them go.
+        if self.annotation_heights.len() > 1024 + 4 * ids.len() {
+            self.annotation_heights.retain(|id, _| ids.contains(id));
+            self.heights_stale.retain(|id| ids.contains(id));
+        }
+    }
+
+    /// Takes the height annotation `id` laid out. `true` when it is a new
+    /// one and no `place_reported` waits for it yet: the caller has one run
+    /// after the layout pass, which brings the heights of every annotation
+    /// in it.
+    ///
+    /// `hold_empty`: the view aims at a target. A wrapper whose content is not
+    /// made yet (the app renders it after the commit that placed it) lays
+    /// out empty: that is not a height while one above zero is kept for the
+    /// card (the estimate counts only heights above zero), and the aim's end
+    /// takes it ([`State::empties_released`]).
+    pub(crate) fn annotation_height(
+        &mut self,
+        id: &SharedString,
+        height: Points,
+        hold_empty: bool,
+    ) -> bool {
+        let known = self.annotation_heights.get(id).copied();
+        if hold_empty && height <= Points::ZERO && known.is_some_and(|h| h > Points::ZERO) {
+            self.held_empty.insert(id.clone());
+            return false;
+        }
+        self.held_empty.remove(id);
+        let fresh = !self.heights_stale.remove(id);
+        if fresh && known.is_some_and(|h| (h - height).abs() < px(0.5)) {
+            return false;
+        }
+        self.annotation_heights.insert(id.clone(), height);
+        self.reported.push(id.clone());
+        self.reported.len() == 1
+    }
+
+    /// The aim at a target ended: the empty wrappers held are the heights of
+    /// their cards. `true` when a `place_reported` is due.
+    pub(crate) fn empties_released(&mut self) -> bool {
+        for id in std::mem::take(&mut self.held_empty) {
+            self.annotation_height(&id, Points::ZERO, false);
+        }
+        !self.reported.is_empty()
+    }
+
+    /// The cards are not made any more (`renderAnnotation` went): nothing
+    /// of theirs is kept but their heights.
+    pub(crate) fn cards_gone(&mut self) {
+        self.shown.clear();
+        self.held_empty.clear();
+    }
+
+    /// Places the rows of the heights reported since the rows were placed,
+    /// those of the annotations that did not show too (their estimate
+    /// moved), each in O(log N); `false` when none was reported (a
+    /// `place` took them already).
+    pub(crate) fn place_reported(&mut self) -> bool {
+        let reported = std::mem::take(&mut self.reported);
+        if reported.is_empty() {
+            return false;
+        }
+        // Duplicate ids across rows fall back to all the rows.
+        if self.annotation_index.len() != self.annotations.len() {
+            self.place();
+            self.moved_from = Some(0);
+            return true;
+        }
+        let mut rows: Vec<usize> = Vec::new();
+        for id in &reported {
+            if let Some(&index) = self.annotation_index.get(id) {
+                rows.extend(self.placed[index].map(|(row, _)| row));
+            }
+        }
+        // The annotations that did not show take the estimate, which moved.
+        for (index, annotation) in self.annotations.iter().enumerate() {
+            if !self.annotation_heights.contains_key(&annotation.id) {
+                rows.extend(self.placed[index].map(|(row, _)| row));
+            }
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        let estimate = self.annotation_estimate();
+        self.moved_from = None;
+        for row in rows {
+            if self.place_row(row, estimate) {
+                self.moved_from = self.moved_from.or(Some(row));
+            }
+        }
+        true
+    }
+
+    /// Places the annotations of `row` again and takes the height they
+    /// make (`place` for one row). `true` when the row's height changed (a
+    /// split row's is the taller side's).
+    fn place_row(&mut self, row: usize, estimate: Points) -> bool {
+        let (mut old_below, mut new_below) = (Points::ZERO, Points::ZERO);
+        for &index in self.row_annotations.get(&row).into_iter().flatten() {
+            let annotation = &self.annotations[index];
+            let below = if self.split && annotation.side == DiffSide::Old {
+                &mut old_below
+            } else {
+                &mut new_below
+            };
+            self.placed[index] = Some((row, *below));
+            *below += self
+                .annotation_heights
+                .get(&annotation.id)
+                .copied()
+                .unwrap_or(estimate);
+        }
+        let extra = old_below.max(new_below) + self.action_row_extra(row);
+        self.geometry.set_extra(row, extra)
+    }
+
     /// The row showing line `line` of `side`, `None` while none does (it
     /// is collapsed).
     pub(crate) fn row_of(&self, side: DiffSide, line: usize) -> Option<usize> {
@@ -819,6 +999,61 @@ impl State {
             (old_tint, old.map(|line| self.old.number(line))),
             (new_tint, new.map(|line| self.new.number(line))),
         ])
+    }
+
+    /// Every line of code the rows show on one side (the unified code for
+    /// `None`), in order, each named by its row: what a selection covers,
+    /// as only the rows in view are mounted. Its texts are the ones
+    /// [`State::cell`] draws, tabs expanded.
+    pub(crate) fn document(&mut self, side: Option<DiffSide>) -> SelectionDocument {
+        let slot = side.map_or(2, |side| side as usize);
+        if let Some(document) = &self.documents[slot] {
+            return document.clone();
+        }
+        const EXPANDED: u32 = 2;
+        let mut expanded = String::new();
+        let mut lines = Vec::with_capacity(self.rows.len());
+        for (row, content) in self.rows.iter().enumerate() {
+            let &Row::Line { old, new, .. } = content else {
+                continue;
+            };
+            let shown = match side {
+                Some(DiffSide::Old) => old.map(|line| (0, line)),
+                Some(DiffSide::New) => new.map(|line| (1, line)),
+                // A context line is the new text's, as in `cell`.
+                None => new
+                    .map(|line| (1, line))
+                    .or_else(|| old.map(|line| (0, line))),
+            };
+            let Some((source, line)) = shown else {
+                continue;
+            };
+            let from = if source == 0 { &self.old } else { &self.new };
+            let key = (line as u32) << 1 | source;
+            let (source, start, len) = match expand_tabs(from.line(line)) {
+                Cow::Borrowed(text) => (source, from.starts[line], text.len()),
+                Cow::Owned(text) => {
+                    let start = expanded.len();
+                    expanded.push_str(&text);
+                    (EXPANDED, start, text.len())
+                }
+            };
+            lines.push(DocumentLine {
+                id: row as u32,
+                key,
+                source,
+                start: start as u32,
+                end: (start + len) as u32,
+            });
+        }
+        let sources = vec![
+            Arc::clone(&self.old.text),
+            Arc::clone(&self.new.text),
+            expanded.into(),
+        ];
+        let document = SelectionDocument::new(sources, lines);
+        self.documents[slot] = Some(document.clone());
+        document
     }
 
     /// The code in a row on one side, or the row's unified code.
@@ -1409,8 +1644,6 @@ pub(crate) struct Dv {
     pub(crate) vscroll: ElementRef,
     /// The rows moved without changing (wrapping, annotations' heights).
     pub(crate) geo: Signal<u64>,
-    /// Whether an annotation layout burst has scheduled a coalesced `geo` bump.
-    pub(crate) geo_pending: Rc<Cell<bool>>,
     /// The lines selected on the line numbers.
     pub(crate) selection: Signal<Option<DiffLineRange>>,
     /// The press selecting lines, while it lasts.
@@ -1428,6 +1661,9 @@ pub(crate) struct Dv {
     pub(crate) hscroll_x: Rc<Cell<Points>>,
     /// The last navigation, while the view stays where it went.
     pub(crate) nav: Rc<Cell<Option<super::review::Nav>>>,
+    /// Counts the times the aim waited for the rows to be quiet: the wait
+    /// that ends it is the last one's.
+    pub(crate) aim_quiet: Rc<Cell<u64>>,
     /// The rows made last.
     rows_window: crate::window::RowWindow,
     /// A jump the ref asked for before the first layout, made once the
@@ -1468,7 +1704,6 @@ impl Dv {
             reported: Rc::default(),
             vscroll: element_ref(),
             geo: signal(0),
-            geo_pending: Rc::default(),
             selection: signal(None),
             line_drag: Rc::default(),
             anchor: Rc::default(),
@@ -1477,6 +1712,7 @@ impl Dv {
             hscroll: [element_ref(), element_ref()],
             hscroll_x: Rc::default(),
             nav: Rc::default(),
+            aim_quiet: Rc::default(),
             rows_window: Default::default(),
             pending_jump: Rc::default(),
         };
@@ -1491,8 +1727,13 @@ impl Dv {
     }
 
     fn bump(&self) {
-        self.geo_pending.set(false);
-        self.rev.update(|r| *r += 1);
+        // From the effects that follow the props too, once they are done.
+        untracked(|| self.rev.update(|r| *r += 1));
+    }
+
+    /// The highlighting changed: the rows in view read it again.
+    fn bump_highlighting(&self) {
+        untracked(|| self.hl_rev.update(|r| *r += 1));
     }
 
     /// Keeps the parser and its task alive through prop and view updates.
@@ -1588,7 +1829,7 @@ impl Dv {
             if model_changed {
                 untracked(|| dv.texts_changed());
             } else if syntax_changed {
-                dv.hl_rev.update(|r| *r += 1);
+                dv.bump_highlighting();
             }
             if model_changed || dv.reported.get().is_none() {
                 dv.report_stats();
@@ -1617,7 +1858,7 @@ impl Dv {
         effect(move || {
             let decorations = dv.props.decorations.get();
             if dv.st.borrow_mut().set_decorations(decorations) {
-                dv.hl_rev.update(|r| *r += 1);
+                dv.bump_highlighting();
             }
         });
         let dv = self.clone();
@@ -1630,19 +1871,37 @@ impl Dv {
                 changed
             };
             if changed {
-                dv.hl_rev.update(|r| *r += 1);
+                dv.bump_highlighting();
                 untracked(|| dv.load_syntaxes());
             }
         });
         let dv = self.clone();
         effect(move || {
             let annotations = dv.props.annotations.get();
+            // No card before and none now: nothing moves the rows.
+            let idle = annotations.is_empty() && dv.st.borrow().annotations.is_empty();
+            // Cards that go, or that take the mean of the others, move the
+            // rows: the one at the top of the view stays there.
+            let top_row = if idle {
+                None
+            } else {
+                untracked(|| dv.top_row())
+            };
             {
                 let mut st = dv.st.borrow_mut();
-                st.annotations = annotations;
+                st.set_annotations(annotations);
                 st.place();
             }
             dv.bump();
+            if idle {
+                return;
+            }
+            untracked(|| {
+                dv.rows_moved(top_row);
+                // The list changed while the aim runs: the 500 ms start again,
+                // whether the view was told to scroll or not.
+                dv.aim_waits_for_quiet();
+            });
         });
     }
 
@@ -1726,14 +1985,7 @@ impl Dv {
 
     /// Scrolls hunk `index` to the top, with an animation or at once.
     fn scroll_to_hunk(&self, index: usize, animated: bool) {
-        let y = {
-            let st = self.st.borrow();
-            let Some(row) = layout::hunk_row(&st.rows, index) else {
-                return;
-            };
-            st.geometry.top(row)
-        };
-        self.scroll_to_y(y, Some(index), animated);
+        self.scroll_to_target(Target::Hunk(index), animated);
     }
 
     pub(crate) fn revert_hunk(&self, index: usize) {
@@ -1746,7 +1998,7 @@ impl Dv {
                 return;
             };
             DiffChange {
-                old_value: st.old.text.clone(),
+                old_value: st.old.text.to_string(),
                 new_value: model::revert_hunk(&st.old.text, &st.new.text, hunk),
             }
         };
@@ -1764,7 +2016,7 @@ impl Dv {
             };
             DiffChange {
                 old_value: model::accept_hunk(&st.old.text, &st.new.text, hunk),
-                new_value: st.new.text.clone(),
+                new_value: st.new.text.to_string(),
             }
         };
         self.changed(change);
@@ -1916,18 +2168,10 @@ impl Dv {
     /// Scrolls file `path`'s header to the top, with an animation or at
     /// once.
     fn scroll_to_file_top(&self, path: &str, animated: bool) {
-        let y = {
-            let st = self.st.borrow();
-            let Some(row) = st
-                .files
-                .index(path)
-                .and_then(|index| files::file_row(&st.rows, index))
-            else {
-                return;
-            };
-            st.geometry.top(row)
-        };
-        self.scroll_to_y(y, None, animated);
+        let index = self.st.borrow().files.index(path);
+        if let Some(index) = index {
+            self.scroll_to_target(Target::File(index), animated);
+        }
     }
 
     /// Keeps `jump` for the first layout while the view has none: the ref
@@ -2381,6 +2625,217 @@ mod tests {
         }
     }
 
+    /// A state of `rows` unchanged one-line rows (10 points each) with an
+    /// annotation under every `every`-th row.
+    fn annotated(rows: usize, every: usize) -> State {
+        let font = Font {
+            family: "mono".into(),
+            size: px(10.0),
+            weight: FontWeight::NORMAL,
+            line_height: px(10.0),
+        };
+        let mut st = State::new(font, px(6.0));
+        st.rows = (0..rows)
+            .map(|line| Row::Line {
+                old: Some(line),
+                new: Some(line),
+                kind: layout::Kind::Context,
+                hunk: None,
+            })
+            .collect();
+        st.row_lines = vec![1; rows];
+        st.annotations = (0..rows)
+            .step_by(every)
+            .map(|line| DiffAnnotation {
+                id: format!("a{line}").into(),
+                side: DiffSide::New,
+                line: line as u32,
+            })
+            .collect();
+        st.place();
+        st
+    }
+
+    #[test]
+    fn the_heights_of_a_layout_pass_place_only_the_rows_of_the_annotations() {
+        // Forty annotations in 3000 rows.
+        let mut st = annotated(3000, 75);
+        assert_eq!(st.annotations.len(), 40);
+        let before = st.places;
+        let ids: Vec<_> = st.annotations.iter().map(|a| a.id.clone()).collect();
+        let asks = ids
+            .iter()
+            .filter(|id| st.annotation_height(id, px(30.0), false))
+            .count();
+        // The first asks for the one `place_reported` that takes every
+        // height, which places no row but the annotations'.
+        assert_eq!(asks, 1);
+        assert!(st.place_reported());
+        assert_eq!(st.places, before);
+        assert_eq!(st.geometry.height(), px(30_000.0 + 40.0 * 30.0));
+        // Nothing left to place, and the same heights again ask for nothing.
+        assert!(!st.place_reported());
+        assert!(
+            !ids.iter()
+                .any(|id| st.annotation_height(id, px(30.0), false))
+        );
+        // A new height starts the next pass.
+        assert!(st.annotation_height(&ids[0], px(40.0), false));
+        assert!(!st.annotation_height(&ids[1], px(40.0), false));
+    }
+
+    #[test]
+    fn an_annotation_that_did_not_show_is_as_tall_as_those_that_did() {
+        let mut st = annotated(3000, 75);
+        let ids: Vec<_> = st.annotations.iter().map(|a| a.id.clone()).collect();
+        // Nothing showed yet: nothing is below the rows.
+        assert_eq!(st.geometry.height(), px(30_000.0));
+        st.annotation_height(&ids[0], px(20.0), false);
+        st.annotation_height(&ids[1], px(40.0), false);
+        st.place();
+        // The 38 that did not show take the mean, 30, each.
+        assert_eq!(st.geometry.height(), px(30_000.0 + 60.0 + 38.0 * 30.0));
+        // The row of the first annotation is above all of them: it stays.
+        assert_eq!(st.geometry.top(75), px(750.0 + 20.0));
+    }
+
+    #[test]
+    fn the_estimate_forgets_the_heights_of_annotations_that_are_gone() {
+        let mut st = annotated(3000, 75);
+        let ids: Vec<_> = st.annotations.iter().map(|a| a.id.clone()).collect();
+        st.annotation_height(&ids[0], px(20.0), false);
+        st.annotation_height(&ids[1], px(100.0), false);
+        assert_eq!(st.annotation_estimate(), px(60.0));
+        // The second is resolved: only the first is left to estimate by.
+        let kept: Vec<_> = st
+            .annotations
+            .iter()
+            .filter(|a| a.id != ids[1])
+            .cloned()
+            .collect();
+        let all = st.annotations.clone();
+        st.set_annotations(kept);
+        assert_eq!(st.annotation_estimate(), px(20.0));
+        // All gone: nothing to estimate by.
+        st.set_annotations(Vec::new());
+        assert_eq!(st.annotation_estimate(), Points::ZERO);
+        // The ones that come back are as tall as they were: placed at once
+        // (a file shown again), and the same height laid out moves nothing.
+        st.set_annotations(all);
+        st.place();
+        assert_eq!(st.annotation_estimate(), px(60.0));
+        assert_eq!(
+            st.geometry.height(),
+            px(30_000.0 + 20.0 + 100.0 + 38.0 * 60.0)
+        );
+        assert!(!st.annotation_height(&ids[0], px(20.0), false));
+        assert!(!st.place_reported());
+    }
+
+    #[test]
+    fn a_card_that_laid_out_empty_does_not_lower_the_estimate() {
+        let mut st = annotated(3000, 75);
+        let ids: Vec<_> = st.annotations.iter().map(|a| a.id.clone()).collect();
+        st.annotation_height(&ids[0], px(40.0), false);
+        // The app renders a card's content after the commit that places it:
+        // it laid out empty first.
+        st.annotation_height(&ids[1], Points::ZERO, false);
+        assert_eq!(st.annotation_estimate(), px(40.0));
+        // It places its own row as tall as it is, the 38 cards that did not
+        // show take the 40.
+        st.place();
+        assert_eq!(st.geometry.height(), px(30_000.0 + 40.0 + 38.0 * 40.0));
+    }
+
+    #[test]
+    fn an_empty_wrapper_does_not_replace_the_height_kept_while_the_view_aims() {
+        let mut st = annotated(3000, 75);
+        let ids: Vec<_> = st.annotations.iter().map(|a| a.id.clone()).collect();
+        st.annotation_height(&ids[0], px(40.0), false);
+        st.annotation_height(&ids[1], px(400.0), false);
+        st.place();
+        // The card comes back with its id (the file is shown again, or the
+        // card unfolds): the app lays out its wrapper empty, then its content.
+        assert!(!st.annotation_height(&ids[1], Points::ZERO, true));
+        assert!(!st.place_reported());
+        assert_eq!(st.annotation_heights.get(&ids[1]), Some(&px(400.0)));
+        assert_eq!(st.annotation_estimate(), px(220.0));
+        // The content lays out as it was: nothing moves, nothing is reported.
+        assert!(!st.annotation_height(&ids[1], px(400.0), true));
+        assert!(!st.empties_released());
+        // A card with no height kept does take the empty wrapper, as before.
+        assert!(st.annotation_height(&ids[2], Points::ZERO, true));
+        st.place_reported();
+        // Without an aim the empty wrapper is the card's height.
+        assert!(st.annotation_height(&ids[1], Points::ZERO, false));
+    }
+
+    #[test]
+    fn a_card_that_stays_empty_is_as_tall_as_it_is_once_the_aim_ended() {
+        let mut st = annotated(3000, 75);
+        let ids: Vec<_> = st.annotations.iter().map(|a| a.id.clone()).collect();
+        st.annotation_height(&ids[1], px(400.0), false);
+        st.place();
+        assert!(!st.annotation_height(&ids[1], Points::ZERO, true));
+        assert_eq!(st.annotation_heights.get(&ids[1]), Some(&px(400.0)));
+        // The aim ends with the wrapper still empty: that is its height.
+        assert!(st.empties_released());
+        assert_eq!(st.annotation_heights.get(&ids[1]), Some(&Points::ZERO));
+        assert!(st.place_reported());
+        // Nothing is left to release.
+        assert!(!st.empties_released());
+    }
+
+    #[test]
+    fn the_cards_that_go_hold_no_empty_wrapper() {
+        let mut st = annotated(3000, 75);
+        let ids: Vec<_> = st.annotations.iter().map(|a| a.id.clone()).collect();
+        for id in &ids[1..3] {
+            st.annotation_height(id, px(400.0), false);
+        }
+        st.place();
+        st.annotation_height(&ids[1], Points::ZERO, true);
+        st.annotation_height(&ids[2], Points::ZERO, true);
+        // `renderAnnotation` goes off: the cards are not made any more.
+        st.cards_gone();
+        assert!(!st.empties_released());
+        // An annotation that is gone is not held either.
+        st.annotation_height(&ids[1], Points::ZERO, true);
+        let rest: Vec<_> = st
+            .annotations
+            .iter()
+            .filter(|a| a.id != ids[1])
+            .cloned()
+            .collect();
+        st.set_annotations(rest);
+        assert!(!st.empties_released());
+    }
+
+    #[test]
+    fn a_new_width_starts_the_estimate_again() {
+        let mut st = annotated(3000, 75);
+        let ids: Vec<_> = st.annotations.iter().map(|a| a.id.clone()).collect();
+        st.annotation_height(&ids[0], px(20.0), false);
+        st.annotation_height(&ids[1], px(40.0), false);
+        st.place();
+        st.widths_changed();
+        // Until one measures at the new width, the old heights are all
+        // there is.
+        assert_eq!(st.annotation_estimate(), px(30.0));
+        // The same height at the new width is a report: it takes the mean.
+        assert!(st.annotation_height(&ids[0], px(20.0), false));
+        assert_eq!(st.annotation_estimate(), px(20.0));
+        // The old width's height still places its own annotation's row.
+        assert!(st.place_reported());
+        assert_eq!(
+            st.geometry.height(),
+            px(30_000.0 + 20.0 + 40.0 + 38.0 * 20.0)
+        );
+        // Measured again at the new width, it counts.
+        st.annotation_height(&ids[1], px(60.0), false);
+        assert_eq!(st.annotation_estimate(), px(40.0));
+    }
+
     #[test]
     fn numbers_follow_a_patch() {
         let side = Side::new("a\nb\nc\n".to_string(), vec![(0, 10), (2, 40)]);
@@ -2452,9 +2907,16 @@ mod tests {
             annotation_index: FxHashMap::default(),
             row_annotations: FxHashMap::default(),
             annotation_heights: HashMap::new(),
+            heights_stale: HashSet::new(),
+            shown: HashSet::new(),
+            held_empty: HashSet::new(),
+            moved_from: None,
+            reported: Vec::new(),
+            places: 0,
             files: Files::default(),
             ignore_whitespace: false,
             action_rows: false,
+            documents: Default::default(),
             decoration_items: Vec::new(),
             highlighting: true,
         };
@@ -2609,7 +3071,8 @@ mod tests {
             ];
             for (id, height) in updates {
                 let id = SharedString::from(id);
-                assert!(st.update_annotation_height(&id, height));
+                assert!(st.annotation_height(&id, height, false));
+                assert!(st.place_reported());
                 let mut ref_st = State::new(font.clone(), px(8.0));
                 ref_st.split = split;
                 ref_st.action_rows = action_rows;
@@ -2686,7 +3149,7 @@ mod tests {
         }
         let old_ann_dt = t2.elapsed();
 
-        // New: each layout does O(log N) incremental update, then coalesced single geo bump reads all A tops in O(log N).
+        // New: each layout pass takes the heights and places the rows of the annotations once, then reads all A tops.
         let mut new_st = State::new(font, px(8.0));
         new_st.set_texts(&old, &new, false);
         layout_state(&mut new_st);
@@ -2694,14 +3157,15 @@ mod tests {
         new_st.place();
         let t3 = Instant::now();
         for a in &annotations {
-            new_st.update_annotation_height(&a.id, px(48.0));
+            new_st.annotation_height(&a.id, px(48.0), false);
         }
+        new_st.place_reported();
         for other in &annotations {
             black_box(new_st.annotation_top(&other.id));
         }
         let new_ann_dt = t3.elapsed();
         println!(
-            "diff annotation_laid_out (N={}, A={a_count}): old_cascade={old_ann_dt:?}, incremental_coalesced={new_ann_dt:?}, speedup={:.1}x",
+            "diff annotation_laid_out (N={}, A={a_count}): old_cascade={old_ann_dt:?}, place_once={new_ann_dt:?}, speedup={:.1}x",
             new_st.rows.len(),
             old_ann_dt.as_secs_f64() / new_ann_dt.as_secs_f64().max(1e-12)
         );

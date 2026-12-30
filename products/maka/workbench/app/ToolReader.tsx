@@ -183,13 +183,14 @@ function Read(props: {
   const lines = value.content.split('\n');
   if (lines.at(-1) === '') lines.pop();
   const gutter = lines.map((_, index) => String(value.offset + index + 1)).join('\n');
+  const total = value.totalLines === null ? '…' : String(value.totalLines);
   const label = () =>
     value.partialLine
-      ? tr('Read lines · partial line · {total} total', { total: value.totalLines })
+      ? tr('Read lines · partial line · {total} total', { total })
       : tr('Read lines {first}–{last} / {total}', {
           first: String(value.returnedLines ? value.offset + 1 : value.offset),
           last: String(value.offset + value.returnedLines),
-          total: value.totalLines,
+          total,
         });
   return (
     <View style={{ gap: 8 }}>

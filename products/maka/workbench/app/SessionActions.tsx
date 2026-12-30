@@ -20,13 +20,14 @@
 import { errorText, message, renderText, type UiText } from './text';
 import { tr } from './locale';
 import { cleanup, signal, Text, View } from 'nsh';
-import { Input } from 'nsh/base';
-import type { SessionMenuAction } from './SessionMenu';
+import { WorkbenchInput as Input } from './WorkbenchInput';
+import { isDirectSessionAction, type SessionMenuAction } from './SessionMenu';
 import { useHost } from './host';
 import { forkTitle, sessionActionTarget, SessionRevisionConflict } from './sessionLifecycle';
 import type { SessionAction, SessionActionTarget } from './sessionLifecycle';
-import { C, inputBorderRadius, inputTextStyle, lineWidth } from './ui';
+import { C } from './ui';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { modalInputStyle } from './SettingsField';
 import { SettingsButton } from './SettingsPage';
 import { AppliedRoleDialog } from './AppliedRoleDetails';
 import { SessionTree } from './SessionTree';
@@ -62,8 +63,7 @@ export function SessionActions(props: {
   const back = (from: SessionMenuAction) => {
     if (active() && !pending() && page() === from) props.close();
   };
-  const direct =
-    action === 'pin' || action === 'unpin' || action === 'archive' || action === 'restore';
+  const direct = isDirectSessionAction(action);
   const submit = async (action: SessionAction) => {
     if (!active() || pending() || !sameSession(action.session)) return;
     if (action.kind !== page()) return;
@@ -79,13 +79,13 @@ export function SessionActions(props: {
       await props.change(currentAction);
       if (active()) props.close();
     } catch (reason) {
-      if (!active()) return;
-      error.set(errorText(reason, 'Could not update the conversation.'));
       if (direct) {
-        props.notice(error());
-        props.close();
+        props.notice(errorText(reason, 'Could not update the conversation.'));
+        if (active()) props.close();
         return;
       }
+      if (!active()) return;
+      error.set(errorText(reason, 'Could not update the conversation.'));
       if (reason instanceof SessionRevisionConflict) {
         // Keep the typed title. The refreshed snapshot supplies the next
         // explicitly requested action, never an automatic mutation retry.
@@ -200,16 +200,7 @@ export function SessionActions(props: {
             // Enter saves, as the button below does.
             onSubmit={() => void submit(titleAction())}
             placeholder={tr('Conversation title')}
-            style={{
-              height: 32,
-              color: C.text,
-              backgroundColor: C.background,
-              paddingHorizontal: 8,
-              borderWidth: lineWidth(),
-              borderColor: C.line,
-              borderRadius: inputBorderRadius(),
-              ...inputTextStyle,
-            }}
+            style={modalInputStyle(pending())}
             focusStyle={{ borderColor: C.accent }}
           />
           <Status />

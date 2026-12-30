@@ -119,6 +119,7 @@ fn normalize_operation(operation: &mut RuntimePolicyMutation) -> Result<(), Stri
         RuntimePolicyMutation::SetDictation { value } => dictation(value),
         RuntimePolicyMutation::SetStorageLifecycle { value } => value.validate(),
         RuntimePolicyMutation::SetRemoteModelSharing { .. }
+        | RuntimePolicyMutation::SetBakaChoiceAutoExpire { .. }
         | RuntimePolicyMutation::SetPersonalization { .. }
         | RuntimePolicyMutation::PatchAgentSettings { .. }
         | RuntimePolicyMutation::SetMemory { .. }
@@ -191,26 +192,45 @@ fn normalize_dictation_optional(
 }
 
 fn dictation(value: &mut DictationPolicy) -> Result<(), String> {
-    if let Some(DictationTarget::Connection {
-        connection_id,
-        protocol,
-        model,
-    }) = &mut value.target
-    {
-        if controls(connection_id) {
-            return Err("dictation.target.connectionId contains control characters".into());
+    match &mut value.target {
+        Some(DictationTarget::Connection {
+            connection_id,
+            protocol,
+            model,
+        }) => {
+            if controls(connection_id) {
+                return Err("dictation.target.connectionId contains control characters".into());
+            }
+            let trimmed_id = trim(connection_id);
+            if trimmed_id.is_empty() {
+                return Err("dictation.target.connectionId requires a non-empty identifier".into());
+            }
+            if trimmed_id != connection_id {
+                *connection_id = trimmed_id.to_owned();
+            }
+            normalize_dictation_optional("target.model", model, MAX_DICTATION_MODEL_CHARS)?;
+            if *protocol == DictationProtocol::DeepseekToolsAsr {
+                *model = None;
+            }
         }
-        let trimmed_id = trim(connection_id);
-        if trimmed_id.is_empty() {
-            return Err("dictation.target.connectionId requires a non-empty identifier".into());
+        Some(DictationTarget::LocalNative { model_id }) => {
+            normalize_dictation_optional(
+                "target.modelId",
+                model_id,
+                MAX_DICTATION_LOCAL_MODEL_ID_CHARS,
+            )?;
+            if let Some(id) = model_id.as_deref()
+                && !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                return Err(
+                    "dictation.target.modelId may contain only ASCII letters, digits, '-', '_', or '.'"
+                        .into(),
+                );
+            }
         }
-        if trimmed_id != connection_id {
-            *connection_id = trimmed_id.to_owned();
-        }
-        normalize_dictation_optional("target.model", model, MAX_DICTATION_MODEL_CHARS)?;
-        if *protocol == DictationProtocol::DeepseekToolsAsr {
-            *model = None;
-        }
+        None => {}
     }
     normalize_dictation_optional(
         "language",

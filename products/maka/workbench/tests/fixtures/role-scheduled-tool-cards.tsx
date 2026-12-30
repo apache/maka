@@ -208,8 +208,28 @@ const schedUpdateTool = makeTool(
   25,
 );
 
+const groupWork = makeTool(
+  'group',
+  'GroupWork',
+  'maka.agent.Builtin@1/GroupWork',
+  'Group tasks · Release (2)',
+  26,
+  27,
+);
+
 const sourcePayloads: Record<string, { tool: HistoryTool; format: 'json' | 'text'; text: string }> =
   {
+    '26/arguments': {
+      tool: groupWork,
+      format: 'json',
+      text: JSON.stringify({
+        title: 'Release',
+        memberSessionIds: ['build', 'reviewer'],
+        choiceIds: ['publish'],
+        blocked: true,
+      }),
+    },
+    '27/result': { tool: groupWork, format: 'json', text: JSON.stringify({ id: 'work_release' }) },
     '1/arguments': {
       tool: roleListTool,
       format: 'json',
@@ -589,6 +609,7 @@ const sourcePayloads: Record<string, { tool: HistoryTool; format: 'json' | 'text
   };
 
 const cards: Array<{ key: string; tool: HistoryTool; expanded?: boolean }> = [
+  { key: 'group', tool: groupWork },
   { key: 'role-list', tool: roleListTool, expanded: true },
   { key: 'role-read', tool: roleReadTool, expanded: true },
   { key: 'role-save', tool: roleSaveTool, expanded: false },
@@ -668,6 +689,7 @@ mount(() => {
             {cards.map((card) => (
               <ToolCard
                 row={() => makeRow(card.tool, card.key)}
+                senders={{ session: (id) => (id === 'build' ? { title: 'Build release' } : null) }}
                 sessionId={sessionId}
                 ownerKey={() => card.key}
                 through={through}

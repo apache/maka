@@ -285,6 +285,9 @@ impl<M: TextEngine> Core<M> {
         if !self.shared.views.is_empty() {
             self.shared_leaving(old_key);
         }
+        if !self.shared.returned.is_empty() {
+            self.hero_marks_spent(old_key);
+        }
         if !self.pictured.is_empty() {
             self.unlinked_from.push(parent_id);
         }
@@ -350,6 +353,7 @@ impl<M: TextEngine> Core<M> {
             self.focus_moved = true;
         }
         self.ch_changed(new_key);
+        self.font_sized_changed(new_key);
         self.status_bars_moved |= !self.status_bar_nodes.is_empty();
         self.outer_moved |= !self.parent_lists.is_empty() && self.may_hold_page_list(new_key);
         self.sticky_changed |= !self.sticky_nodes.is_empty();
@@ -363,8 +367,8 @@ impl<M: TextEngine> Core<M> {
         }
         self.take_from(new_key, parent);
         self.groups_changed(new_key, parent);
-        if !self.containers.is_empty() {
-            self.container_moved(new_key);
+        if !self.containers.is_empty() || self.left_containers > 0 {
+            self.container_moved(new_key, NO_KEY);
         }
         let child_node = &self.nodes[new_key as usize];
         if child_node
@@ -448,6 +452,8 @@ impl<M: TextEngine> Core<M> {
         if from != NO_KEY {
             self.input_bar_moves(child);
             self.note_move(from, parent);
+        } else {
+            self.note_arrival(parent);
         }
         let mut before = before.map(|b| self.key(b)).transpose()?;
         // Appended below the built-in bar, which stays on top.
@@ -642,6 +648,7 @@ impl<M: TextEngine> Core<M> {
             self.focus_moved = true;
         }
         self.ch_changed(child);
+        self.font_sized_changed(child);
         self.status_bars_moved |= !self.status_bar_nodes.is_empty();
         self.outer_moved |= !self.parent_lists.is_empty() && self.may_hold_page_list(child);
         self.sticky_changed |= !self.sticky_nodes.is_empty();
@@ -657,8 +664,8 @@ impl<M: TextEngine> Core<M> {
         // it is: what differs from what it took where it was is made again.
         self.take_from(child, parent);
         self.groups_changed(child, parent);
-        if !self.containers.is_empty() {
-            self.container_moved(child);
+        if !self.containers.is_empty() || self.left_containers > 0 {
+            self.container_moved(child, old_parent);
         }
         let child_node = &self.nodes[child as usize];
         if child_node
@@ -748,14 +755,7 @@ impl<M: TextEngine> Core<M> {
                     }
                     return Ok(());
                 }
-                let before = match self.nodes[parent as usize].list.as_ref() {
-                    // Below the sticky cells of a list in its parent's
-                    // viewport, which stay on top.
-                    Some(list) if list.parent && !list.sent_sticky.is_empty() => {
-                        self.below_sticky(parent, child)
-                    }
-                    _ => self.native_before_at(parent, child, pos),
-                };
+                let before = self.native_before_at(parent, child, pos);
                 // By the nodes' own ids (the ops may name an alias).
                 self.mount.push(MountItem::Insert {
                     parent: self.nodes[parent as usize].id,
@@ -779,8 +779,12 @@ impl<M: TextEngine> Core<M> {
 
     /// Detaches `key` from its parent (Remove op).
     pub(super) fn detach(&mut self, key: Key) {
+        let old_parent = self.nodes[key as usize].parent;
         self.input_bar_moves(key);
         self.unlink(key, true);
+        if (!self.containers.is_empty() || self.left_containers > 0) && old_parent != NO_KEY {
+            self.container_detached(key, old_parent);
+        }
         let mut keys = self.components.executor.keys.borrow_mut();
         if keys.has_tracked_hosts()
             && (!self.nodes[key as usize].children.is_empty()
@@ -828,6 +832,7 @@ impl<M: TextEngine> Core<M> {
             self.emit_screen_config(key);
             self.nodes[key as usize].dirty &= !(dirty::SCREEN | dirty::SCREEN_ANIMATION);
         }
+        self.note_departure(key);
         self.unlink_inner(key, emit_remove, false, true)
     }
 
@@ -845,6 +850,9 @@ impl<M: TextEngine> Core<M> {
         // Where the shared elements it takes away show, while it does.
         if !self.shared.views.is_empty() {
             self.shared_leaving(key);
+        }
+        if !self.shared.returned.is_empty() {
+            self.hero_marks_spent(key);
         }
         if self.nodes[key as usize].kind == Kind::Modal && self.nodes[key as usize].created {
             self.restoring_modal_focus = true;
@@ -1164,10 +1172,14 @@ impl<M: TextEngine> Core<M> {
         if key == self.root {
             return Ok(());
         }
+        if self.nodes[key as usize].kind == Kind::Modal {
+            self.forget_js_window(id);
+        }
         // What the core made for its `tooltip` goes first, out of it.
         if !self.overlay_state.tooltips.is_empty() {
             self.tooltip_released(id);
         }
+        self.hide_cut_text(id);
         // So does its drag preview; a drag of it ends.
         if !self.drag.is_idle() || self.nodes[key as usize].events.contains(EventKind::Drop) {
             self.drag_released(id);
@@ -1218,6 +1230,8 @@ impl<M: TextEngine> Core<M> {
         let node = self.nodes.remove(key as usize);
         self.unparented_nodes -= 1;
         self.ch_readers -= usize::from(node.reads_ch);
+        self.font_sized_readers -= usize::from(node.rare().canvas_font_size.is_some());
+        self.left_containers -= usize::from(node.left_container());
         self.slots.remove(id as usize);
         if node.rare().parent_corners {
             self.parent_cornered.remove(&id);
@@ -1302,6 +1316,10 @@ impl<M: TextEngine> Core<M> {
         }
         if let Some(layout) = node.layout {
             Self::remove_layout(&mut self.layout, &mut self.source_texts, key, layout);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if node.kind == Kind::Video {
+            self.release_video(node.id);
         }
         if node.created || (node.inline && node.kind == Kind::Text) {
             // A virtual press target still has a native lifetime. Releasing

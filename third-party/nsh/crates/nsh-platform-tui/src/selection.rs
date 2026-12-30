@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 
 use nsh_core::{
     Bounds, EventKind, NodeId, Point, Points,
-    selection::{KeptRows, SelectionModel, SelectionTexts, marker_of},
+    selection::{
+        KeptRows, SelectionDocument, SelectionModel, SelectionTexts, expand_hit_frame, marker_of,
+    },
 };
 use ratatui_core::{
     buffer::Buffer,
@@ -72,6 +74,8 @@ struct Texts<'a> {
     geometry: Vec<&'a Geometry>,
     /// The list marker beside each text (`selection::marker_of`).
     markers: Vec<Option<String>>,
+    /// Every line the area shows, when it mounts only those in view.
+    document: Option<SelectionDocument>,
 }
 
 impl<'a> Texts<'a> {
@@ -108,6 +112,9 @@ impl<'a> Texts<'a> {
             tree,
             geometry: texts,
             markers,
+            document: tree
+                .get(root)
+                .and_then(|view| view.props.selection_document.clone()),
         }
     }
 
@@ -153,6 +160,16 @@ impl SelectionTexts for Texts<'_> {
     fn frame(&self, i: usize) -> Bounds<Points> {
         self.geometry[i].text_frame.expect("text geometry")
     }
+    fn hit_frame(&self, i: usize) -> Bounds<Points> {
+        let frame = self.frame(i);
+        let margins = self
+            .tree
+            .get(self.geometry[i].id)
+            .map_or((Points::ZERO, Points::ZERO), |view| {
+                view.props.selection_margins
+            });
+        expand_hit_frame(frame, margins)
+    }
     fn marker(&self, i: usize) -> Option<&str> {
         self.markers[i].as_deref()
     }
@@ -160,6 +177,12 @@ impl SelectionTexts for Texts<'_> {
         self.tree
             .get(self.geometry[i].id)
             .is_some_and(|view| view.props.continues_text)
+    }
+    fn document(&self) -> Option<SelectionDocument> {
+        self.document.clone()
+    }
+    fn document_line(&self, i: usize) -> Option<u32> {
+        self.tree.get(self.geometry[i].id)?.props.document_line
     }
     fn offset_at(&self, i: usize, point: Point<Points>) -> u32 {
         let point = point - self.frame(i).origin;

@@ -533,11 +533,11 @@ pub(super) fn mark_read(
         return Err(invalid("invalid catalog decision timestamp"));
     }
     let owner = catalog.owner_key()?;
-    let encoded = serde_json::to_string(&MarkReadCommand {
+    let command = MarkReadCommand {
         id,
         at,
         expected_message_id,
-    })?;
+    };
     let previous: Option<(u32, String)> = c
         .query_row(
             "SELECT schema_version,command_json FROM agent_catalog_events WHERE owner=? AND session=? AND id=?",
@@ -549,7 +549,7 @@ pub(super) fn mark_read(
         if version != CATALOG_SCHEMA_VERSION {
             return Err(invalid("unsupported catalog decision schema"));
         }
-        if original != encoded {
+        if original != serde_json::to_string(&command)? {
             return Err(StoreError::EventConflict);
         }
         return Ok(catalog
@@ -584,6 +584,80 @@ pub(super) fn mark_read(
             tail.to_owned()
         }
     };
+    append_read_through(c, &owner, session, command, Some(resolved_message_id))?;
+    let updated = catalog
+        .record_in_tx(c, session)?
+        .ok_or(StoreError::SessionNotFound)?;
+    Ok(Some((updated, true)))
+}
+
+pub fn mark_archived_worker_read_in_tx(c: &Connection, session: &str) -> Result<(), StoreError> {
+    mark_worker_read_in_tx(c, session, None).map(|_| ())
+}
+
+pub fn mark_worker_run_read_in_tx(
+    c: &Connection,
+    session: &str,
+    run: RunId,
+) -> Result<bool, StoreError> {
+    mark_worker_read_in_tx(c, session, Some(run))
+}
+
+fn mark_worker_read_in_tx(
+    c: &Connection,
+    session: &str,
+    expected_run: Option<RunId>,
+) -> Result<bool, StoreError> {
+    let latest: Option<(String, String, Option<String>)> = c
+        .prepare_cached(
+            "SELECT owner, run, terminal FROM agent_runs
+             WHERE session=?1 ORDER BY admission_sequence DESC LIMIT 1",
+        )?
+        .query_row([session], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .optional()?;
+    let Some((owner, run, terminal)) = latest else {
+        return Ok(false);
+    };
+    if let Some(expected) = expected_run
+        && (run != expected.to_string()
+            || terminal.is_none()
+            || terminal.as_deref() == Some(r#""failed""#))
+    {
+        return Ok(false);
+    }
+    let tail: Option<Option<String>> = c
+        .prepare_cached(
+            "SELECT (SELECT message FROM agent_catalog_messages m
+                     WHERE m.owner=a.owner AND m.session=a.session ORDER BY sequence DESC LIMIT 1)
+             FROM agent_catalog_sessions a
+             LEFT JOIN agent_catalog_controls k ON k.owner=a.owner AND k.session=a.session
+             WHERE a.owner=?1 AND a.session=?2
+               AND (a.terminal_sequence>COALESCE(k.read_through,0) OR EXISTS (
+                   SELECT 1 FROM agent_catalog_runs r WHERE r.owner=a.owner AND r.session=a.session
+                     AND r.late_sequence>COALESCE(k.read_through,0)
+               ))",
+        )?
+        .query_row(params![&owner, session], |row| row.get(0))
+        .optional()?;
+    let Some(message) = tail else {
+        return Ok(false);
+    };
+    let command = MarkReadCommand {
+        id: FactId::new(),
+        at: crate::sql::now()?,
+        expected_message_id: None,
+    };
+    append_read_through(c, &owner, session, command, message)?;
+    Ok(true)
+}
+
+fn append_read_through(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+    command: MarkReadCommand<'_>,
+    resolved_message_id: Option<String>,
+) -> Result<(), StoreError> {
     let revision: i64 = c
         .query_row(
             "SELECT revision FROM agent_catalog_controls WHERE owner=? AND session=?",
@@ -622,18 +696,14 @@ pub(super) fn mark_read(
             owner,
             session,
             sqlite_integer(next)?,
-            id.to_string(),
-            at.0,
+            command.id.to_string(),
+            command.at.0,
             CATALOG_SCHEMA_VERSION,
-            encoded,
+            serde_json::to_string(&command)?,
             serde_json::to_string(&event)?
         ],
     )?;
-    fold_event(c, &owner, session, next, &event)?;
-    let updated = catalog
-        .record_in_tx(c, session)?
-        .ok_or(StoreError::SessionNotFound)?;
-    Ok(Some((updated, true)))
+    fold_event(c, owner, session, next, &event)
 }
 
 pub(super) fn rebuild(

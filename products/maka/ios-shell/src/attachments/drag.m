@@ -62,11 +62,6 @@
     return NO;
 }
 
-- (void)dragInteraction:(UIDragInteraction *)interaction sessionWillBegin:(id<UIDragSession>)session {
-    // A file lives on a pushed page. Pop only once UIKit owns the lifted item.
-    if (self.notify) self.notify(self.reference.key);
-}
-
 - (BOOL)dropInteraction:(UIDropInteraction *)interaction canHandleSession:(id<UIDropSession>)session {
     if (!session.localDragSession || session.items.count != 1) return NO;
     MakaReference *item = session.items.firstObject.localObject;
@@ -116,7 +111,7 @@ void maka_image_drag(UIView *view, const void *bytes, NSUInteger length, void (^
     MakaDrag *delegate = [MakaDrag new];
     // Borrow the live blob until release. Export pixels, not the original file or metadata.
     NSData *data = [[NSData alloc] initWithBytesNoCopy:(void *)bytes length:length
-        deallocator:^(void *p, NSUInteger n) { keepAlive(); }];
+        deallocator:^(void *p, NSUInteger n) { (void)p; (void)n; keepAlive(); }];
     delegate.image = ^UIImage *{
         UIImage *image = [UIImage imageWithData:data];
         if (!image.CGImage) return nil;

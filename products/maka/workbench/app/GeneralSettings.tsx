@@ -25,6 +25,7 @@ import { SettingsAnchor } from './SettingsAnchor';
 import { colorScheme, Image, inputAction, platform, signal, Text, View, windowSize } from 'nsh';
 import { Menu, MenuItem, Select } from 'nsh/base';
 import type {
+  BakaChoiceAutoExpire,
   LanguagePreference,
   ProfileAvatar as Avatar,
   SettingsAssistantPreferences,
@@ -62,6 +63,7 @@ import {
   type TrayIcon,
 } from './appearance';
 import { trayIconArtwork } from './trayIcon';
+import { inputSourceChoices, inputSourcePreferences } from './inputSourcePreferences';
 import { trayMenuPreferences } from './trayMenuPreferences';
 import { TrayMenuSettings } from './TrayMenuSettings';
 import { unchanged } from './look';
@@ -232,6 +234,22 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner }) {
               />
             </SettingsAnchor>
           </If>
+          <If when={inputSourcePreferences.supported}>
+            <SettingsAnchor id="default-input-method">
+              <SettingsSelect
+                label={tr('Default input method')}
+                description={tr('Switch input method automatically when Maka gains focus.')}
+                value={inputSourcePreferences.mainWindow() ?? ''}
+                choices={inputSourceChoices(inputSourcePreferences.mainWindow())}
+                onOpen={() => {
+                  void inputSourcePreferences.refreshSources();
+                }}
+                change={(value) => {
+                  void inputSourcePreferences.setMainWindow(value || null);
+                }}
+              />
+            </SettingsAnchor>
+          </If>
         </SettingsSection>
       </SettingsAnchor>
       <If when={composerToolbar.supported}>
@@ -288,6 +306,28 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner }) {
                   owner.sandboxMode({
                     request: owner.action(),
                     mode: mode as SettingsAssistantPreferences['defaultSandboxMode'],
+                  })
+                }
+              />
+            </SettingsAnchor>
+            <SettingsAnchor id="auto-dismiss-pending-choices">
+              <SettingsSelect
+                label={tr('Auto-dismiss pending choices')}
+                description={tr(
+                  'Automatically close unanswered Baka choice cards after this period without waking Baka.',
+                )}
+                value={facts()?.bakaChoiceAutoExpire ?? 'off'}
+                disabled={owner.disabled()}
+                choices={[
+                  { value: 'off', title: tr('Off') },
+                  { value: '24h', title: tr('24 hours') },
+                  { value: '3d', title: tr('3 days') },
+                  { value: '7d', title: tr('7 days') },
+                ]}
+                change={(value) =>
+                  owner.bakaChoiceAutoExpire({
+                    request: owner.action(),
+                    value: value as BakaChoiceAutoExpire,
                   })
                 }
               />
@@ -428,8 +468,35 @@ function PreferenceEditor(props: {
             }
           />
           <If when={shellEditor()?.preference === 'git_bash'}>
+            <Each of={shellEditor()?.basis.gitBashCandidates ?? []} key={(path) => path}>
+              {(path) => (
+                <SettingsRow
+                  label={tr('Detected Git Bash')}
+                  description={path()}
+                  trailing={
+                    <SettingsButton
+                      label={tr('Use')}
+                      accessibilityLabel={tr('Use {path}', { path: path() })}
+                      tone="quiet"
+                      disabled={owner.disabled()}
+                      onPress={() =>
+                        owner.useGitBashCandidate({
+                          request: owner.action(),
+                          executable: path(),
+                        })
+                      }
+                    />
+                  }
+                />
+              )}
+            </Each>
             <SettingsInput
               label={tr('Git Bash executable')}
+              description={
+                (shellEditor()?.basis.gitBashCandidates ?? []).length === 0
+                  ? tr('Not detected automatically. Enter the path to bash.exe.')
+                  : undefined
+              }
               value={shellEditor()?.executable ?? ''}
               change={(text) =>
                 owner.editShell({ request: owner.action(), change: { executable: text } })

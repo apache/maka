@@ -5,8 +5,101 @@
 //! (an input method that types a pair of brackets and puts its caret
 //! between them).
 
+use std::{cell::RefCell, rc::Rc, time::Duration};
+
 use nsh_core::{EventPayload, PayloadValue};
 use unicode_segmentation::UnicodeSegmentation;
+
+/// How long a press waits for the platform to report the end of the
+/// composition it was told to end ([`HeldPress`]). One that does not (a
+/// backend that cannot end it) leaves the press to go on without it.
+pub(crate) const COMPOSITION_END_WAIT: Duration = Duration::from_millis(100);
+
+/// A press on an editor while an input method composes in its sink. As in a
+/// native text field, the composition ends first, where it was typed, and
+/// the press is then made in the text that leaves. The input method ends it
+/// on the platform's side and may commit another text than it showed
+/// (Microsoft Pinyin commits "nihao" for "ni'hao"), so the press is held
+/// until the commit is reported.
+pub(crate) struct HeldPress<T>(Rc<RefCell<Option<Held<T>>>>);
+
+struct Held<T> {
+    /// Makes the press on the editor `T`, which it does not hold.
+    press: Box<dyn FnOnce(&T)>,
+    /// What the pointer let go meanwhile does after it.
+    up: Option<fn(&T)>,
+    turn: Turn,
+}
+
+/// Which press is held: a wait that began for one does not make a later one.
+#[derive(Clone)]
+pub(crate) struct Turn(Rc<()>);
+
+impl<T> Clone for HeldPress<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> Default for HeldPress<T> {
+    fn default() -> Self {
+        Self(Rc::default())
+    }
+}
+
+impl<T> HeldPress<T> {
+    /// Holds `press`, in place of one held already, whose turn it takes: the
+    /// same composition ends for both.
+    pub(crate) fn hold(&self, press: impl FnOnce(&T) + 'static) -> Turn {
+        let turn = self.turn().unwrap_or_else(|| Turn(Rc::new(())));
+        *self.0.borrow_mut() = Some(Held {
+            press: Box::new(press),
+            up: None,
+            turn: turn.clone(),
+        });
+        turn
+    }
+
+    /// The press held, if any.
+    pub(crate) fn turn(&self) -> Option<Turn> {
+        self.0.borrow().as_ref().map(|held| held.turn.clone())
+    }
+
+    pub(crate) fn is_held(&self) -> bool {
+        self.0.borrow().is_some()
+    }
+
+    /// The pointer was let go: `up` runs after the press held. False when
+    /// none is.
+    pub(crate) fn let_go(&self, up: fn(&T)) -> bool {
+        self.0
+            .borrow_mut()
+            .as_mut()
+            .map(|held| held.up = Some(up))
+            .is_some()
+    }
+
+    /// Drops the press held: it is not made.
+    pub(crate) fn forget(&self) {
+        self.0.take();
+    }
+
+    /// Makes the press held, if it is still that of `turn`.
+    pub(crate) fn make(&self, editor: &T, turn: &Turn) {
+        // Not borrowed while it is made.
+        let held = self
+            .0
+            .borrow_mut()
+            .take_if(|held| Rc::ptr_eq(&held.turn.0, &turn.0));
+        let Some(held) = held else {
+            return;
+        };
+        (held.press)(editor);
+        if let Some(up) = held.up {
+            up(editor);
+        }
+    }
+}
 
 /// Reads a sink's `CompositionChange` payload: `(composing, text, start)`,
 /// where `start` is the marked range's UTF-16 offset in the native field
@@ -30,8 +123,9 @@ pub(crate) fn sink_composition(payload: &EventPayload) -> Option<(bool, &str, Op
 /// What a change of the sink's text does at the editor's caret.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SinkEdit {
-    /// Graphemes deleted before the caret: the editors' Backspace deletes
-    /// one.
+    /// Graphemes deleted before the caret: `Editor`'s Backspace deletes
+    /// one. For `RichEditor`, the Backspaces that take them
+    /// (`replayed_backspaces`, `exact_deletion`).
     pub backspaces: usize,
     /// Graphemes deleted after it.
     pub deletes: usize,
@@ -83,11 +177,14 @@ pub(crate) fn deleted_text<'a>(
 
 /// A deletion the platform said it makes in `old` (`range`, UTF-16), with
 /// the editor's caret at byte `caret` of `old`, if `new` is `old` without
-/// that range: as many Backspaces at the caret as it took graphemes, which
-/// is where the user saw the caret and pressed Delete. Whether the range
-/// ended at the caret too comes with it: if not, the platform's caret and
-/// the editor's had parted, and the sink no longer holds what is before
-/// the caret.
+/// that range: the Backspaces that take it, made at the caret, which is
+/// where the user saw the caret and pressed Delete. Whether the range ended
+/// at the caret comes with it. If it did, the Backspaces are counted in
+/// `document`, the text before the editor's caret, when that ends with the
+/// range's text ([`backspaces_taking`]). If not, the platform's caret and
+/// the editor's had parted, and the sink no longer holds what is before the
+/// caret: they are counted in the sink's text, where the platform took
+/// them.
 ///
 /// No guess, as [`sink_edit`] has to make from the texts alone: "hello"
 /// to "helo" reads the same whichever "l" went, and read from the start
@@ -98,6 +195,7 @@ pub(crate) fn exact_deletion(
     caret: usize,
     range: (usize, usize),
     new: &str,
+    document: Option<&str>,
 ) -> Option<(SinkEdit, bool)> {
     let start = utf16_to_byte(old, range.0)?;
     let end = utf16_to_byte(old, range.1)?;
@@ -111,7 +209,11 @@ pub(crate) fn exact_deletion(
     let caret = floor_char(old, caret.min(old.len()));
     let aligned = end == caret;
     let edit = SinkEdit {
-        backspaces: old[start..end].graphemes(true).count(),
+        backspaces: if aligned {
+            backspaces_taking(&old[..end], start, document)
+        } else {
+            backspaces_to(&old[..end], start)
+        },
         deletes: 0,
         inserted: String::new(),
         caret: if aligned { start } else { new.len() },
@@ -134,6 +236,97 @@ pub(crate) fn is_replacement(old: &str, range: (usize, usize), text: &str, new: 
         && new.starts_with(&old[..start])
         && new.ends_with(&old[end..])
         && new.get(start..start + text.len()) == Some(text)
+}
+
+/// The length in bytes of what `RichEditor`'s Backspace takes at the end of
+/// `before`, the text before the caret: its last grapheme cluster, or the
+/// last code point alone in a script typed a code point per key, so that
+/// Backspace undoes one key (a Tamil vowel sign, a virama, an Arabic
+/// haraka) and leaves the letter, as text fields on GTK, Chromium, Android
+/// and Windows do there. A Latin letter goes with its combining mark, and
+/// an emoji sequence and a flag go whole. A cluster is judged by its first
+/// code point: one that starts with a prepended sign of these scripts (the
+/// Arabic number sign U+0600) loses a code point at a time, whatever
+/// follows the sign. 0 for no text.
+///
+/// `before` ends at the caret, which can be inside a cluster of the whole
+/// text: what a Backspace leaves of a conjunct joins the consonant after it.
+#[cfg(any(feature = "rich-editor", test))]
+pub(crate) fn backspace_len(before: &str) -> usize {
+    let Some(cluster) = before.graphemes(true).next_back() else {
+        return 0;
+    };
+    let mut chars = cluster.chars();
+    match (chars.next(), chars.next_back()) {
+        (Some(first), Some(last)) if typed_by_code_point(first) => last.len_utf8(),
+        _ => cluster.len(),
+    }
+}
+
+/// How many Backspaces ([`backspace_len`]) at the end of `before` take it
+/// back to byte `to`. The last may take more, where the platform deleted
+/// part of a cluster that goes whole.
+#[cfg(any(feature = "rich-editor", test))]
+fn backspaces_to(before: &str, to: usize) -> usize {
+    let (mut end, mut count) = (before.len(), 0);
+    while end > to {
+        end -= backspace_len(&before[..end]);
+        count += 1;
+    }
+    count
+}
+
+/// How many Backspaces take `held[to..]`, the text the sink lost at the end
+/// of what it held: counted in `document`, the text before the editor's
+/// caret, when that ends with the text lost, as each Backspace is judged
+/// there. The sink can start inside a cluster of the document (it holds
+/// the last bytes before the caret, or what was typed since it was
+/// emptied): two Thai marks read alone go one at a time, and with the
+/// dotted circle they stand on in the document they go with it, whole.
+/// Else counted in `held`.
+#[cfg(any(feature = "rich-editor", test))]
+fn backspaces_taking(held: &str, to: usize, document: Option<&str>) -> usize {
+    let lost = &held[to..];
+    match document {
+        Some(document) if document.ends_with(lost) => {
+            backspaces_to(document, document.len() - lost.len())
+        }
+        _ => backspaces_to(held, to),
+    }
+}
+
+/// The Backspaces that take what `edit` deletes before the caret, as
+/// `RichEditor` deletes: `edit` is [`sink_edit`] of `old`, with the caret at
+/// byte `caret`, and `document` the text before the editor's caret
+/// ([`backspaces_taking`]).
+#[cfg(any(feature = "rich-editor", test))]
+pub(crate) fn replayed_backspaces(
+    old: &str,
+    caret: usize,
+    edit: &SinkEdit,
+    document: Option<&str>,
+) -> usize {
+    let caret = floor_char(old, caret.min(old.len()));
+    backspaces_taking(&old[..caret], edit.caret - edit.inserted.len(), document)
+}
+
+/// Whether a cluster that starts with `c` loses one code point per
+/// Backspace: Hebrew, Arabic and the scripts beside them up to U+08FF, the
+/// Indic scripts from Devanagari to Sinhala, Thai, Lao, Tibetan, Myanmar
+/// and Khmer. A subset of the scripts Pango sets
+/// `backspace_deletes_character` for (every base character but Latin,
+/// Cyrillic, Greek, Kana, Hangul, emoji and math).
+#[cfg(any(feature = "rich-editor", test))]
+fn typed_by_code_point(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x0590..=0x08FF      // Hebrew, Arabic, Syriac, Thaana, N'Ko, Samaritan, Mandaic
+            | 0x0900..=0x0DFF // Devanagari to Sinhala
+            | 0x0E00..=0x0EFF // Thai, Lao
+            | 0x0F00..=0x0FFF // Tibetan
+            | 0x1000..=0x109F // Myanmar
+            | 0x1780..=0x17FF // Khmer
+    )
 }
 
 /// The byte offset of UTF-16 offset `units` in `text`, or `None` past its
@@ -277,26 +470,117 @@ mod tests {
     }
 
     #[test]
+    fn a_backspace_takes_a_code_point_or_a_cluster() {
+        // Tamil KA with a vowel sign, a Malayalam conjunct, an Arabic
+        // letter with a haraka: the last code point.
+        assert_eq!(backspace_len("a\u{b95}\u{bbf}"), 3);
+        assert_eq!(backspace_len("\u{d15}\u{d4d}\u{d15}"), 3);
+        assert_eq!(backspace_len("\u{628}\u{64e}"), 2);
+        // Everything else whole.
+        assert_eq!(backspace_len("ae\u{301}"), 3);
+        assert_eq!(backspace_len("a👍🏽"), 8);
+        assert_eq!(backspace_len("中文"), 3);
+        assert_eq!(backspace_len(""), 0);
+    }
+
+    #[test]
+    fn backspaces_are_counted_as_they_delete() {
+        let ka_i = "a\u{b95}\u{bbf}";
+        // The vowel sign, the cluster, all of it.
+        assert_eq!(backspaces_to(ka_i, 4), 1);
+        assert_eq!(backspaces_to(ka_i, 1), 2);
+        assert_eq!(backspaces_to(ka_i, 0), 3);
+        assert_eq!(backspaces_to(ka_i, ka_i.len()), 0);
+        // Part of a cluster that goes whole is one Backspace.
+        assert_eq!(backspaces_to("ae\u{301}", 2), 1);
+        assert_eq!(backspaces_to("a👍🏽", 5), 1);
+        // The range a platform said it deletes, at the caret and away
+        // from it: there too, the keys it is worth.
+        assert_eq!(
+            exact_deletion(ka_i, 7, (1, 3), "a", None),
+            Some((edit(2, 0, "", 1), true))
+        );
+        assert_eq!(
+            exact_deletion(ka_i, 7, (2, 3), "a\u{b95}", None),
+            Some((edit(1, 0, "", 4), true))
+        );
+        assert_eq!(
+            exact_deletion("a\u{b95}\u{bbf}b", 8, (1, 3), "ab", None),
+            Some((edit(2, 0, "", 2), false))
+        );
+        // What the sink's text lost, read from the two texts.
+        let lost =
+            |new: &str, document| replayed_backspaces(ka_i, 7, &sink_edit(ka_i, 7, new), document);
+        assert_eq!(lost("a\u{b95}", None), 1);
+        assert_eq!(lost("a", None), 2);
+        assert_eq!(lost("a", Some(ka_i)), 2);
+        // The end of a family alone reads as two graphemes: one Backspace,
+        // which takes the family and not the letter before it too.
+        let family = "a👨\u{200d}👩\u{200d}👧";
+        let ended = sink_edit(family, 19, "a👨\u{200d}👩");
+        assert_eq!(ended.backspaces, 2);
+        assert_eq!(replayed_backspaces(family, 19, &ended, None), 1);
+    }
+
+    #[test]
+    fn backspaces_are_counted_in_the_document_the_sink_is_the_end_of() {
+        // The sink holds two Thai marks, the document the dotted circle
+        // they stand on too: alone the marks go one at a time, in the
+        // document with the circle, whole.
+        let (marks, document) = ("\u{e34}\u{e49}", "x\u{25cc}\u{e34}\u{e49}");
+        let lost = |document| replayed_backspaces(marks, 6, &sink_edit(marks, 6, ""), document);
+        assert_eq!(lost(None), 2);
+        assert_eq!(lost(Some(document)), 1);
+        assert_eq!(
+            exact_deletion(marks, 6, (0, 2), "", Some(document)),
+            Some((edit(1, 0, "", 0), true))
+        );
+        // A range away from the caret is not the document's end, though
+        // the two read alike: counted where it was taken, after KO KAI.
+        assert_eq!(
+            exact_deletion(
+                "\u{e01}\u{e34}\u{e49}b",
+                10,
+                (1, 3),
+                "\u{e01}b",
+                Some(document)
+            ),
+            Some((edit(2, 0, "", 4), false))
+        );
+        // A zero width non-joiner and a virama after KA: alone one cluster
+        // that goes whole, in the document two code points of KA's.
+        let (signs, document) = ("\u{200c}\u{94d}", "x\u{915}\u{200c}\u{94d}");
+        let lost = |document| replayed_backspaces(signs, 6, &sink_edit(signs, 6, ""), document);
+        assert_eq!(lost(None), 1);
+        assert_eq!(lost(Some(document)), 2);
+        // A document that does not end with the text lost is not read.
+        assert_eq!(
+            replayed_backspaces(marks, 6, &sink_edit(marks, 6, ""), Some("x")),
+            2
+        );
+    }
+
+    #[test]
     fn a_deletion_the_platform_placed_is_taken_where_it_was() {
         // "hel|lo": the "l" before the caret, not the one after it, which
         // the texts alone would say.
         assert_eq!(
-            exact_deletion("hello", 3, (2, 3), "helo"),
+            exact_deletion("hello", 3, (2, 3), "helo", None),
             Some((edit(1, 0, "", 2), true))
         );
         assert_eq!(sink_edit("hello", 3, "helo"), edit(0, 1, "", 3));
         // A word at a time (a held Delete), and whole graphemes.
         assert_eq!(
-            exact_deletion("hi you", 6, (3, 6), "hi "),
+            exact_deletion("hi you", 6, (3, 6), "hi ", None),
             Some((edit(3, 0, "", 3), true))
         );
         assert_eq!(
-            exact_deletion("a👍🏽", 9, (1, 5), "a"),
+            exact_deletion("a👍🏽", 9, (1, 5), "a", None),
             Some((edit(1, 0, "", 1), true))
         );
         // In "你好": UTF-16 offsets, bytes in the result.
         assert_eq!(
-            exact_deletion("你好", 6, (1, 2), "你"),
+            exact_deletion("你好", 6, (1, 2), "你", None),
             Some((edit(1, 0, "", 3), true))
         );
     }
@@ -306,18 +590,18 @@ mod tests {
         // The platform's caret was at 2 while the editor's was at the end:
         // one Backspace at the editor's, and the two parted.
         assert_eq!(
-            exact_deletion("hello", 5, (1, 2), "hllo"),
+            exact_deletion("hello", 5, (1, 2), "hllo", None),
             Some((edit(1, 0, "", 4), false))
         );
     }
 
     #[test]
     fn a_range_the_text_does_not_bear_out_is_not_taken() {
-        assert_eq!(exact_deletion("hello", 5, (1, 2), "hello"), None);
-        assert_eq!(exact_deletion("hello", 5, (4, 5), "help"), None);
-        assert_eq!(exact_deletion("hello", 5, (4, 9), "hell"), None);
+        assert_eq!(exact_deletion("hello", 5, (1, 2), "hello", None), None);
+        assert_eq!(exact_deletion("hello", 5, (4, 5), "help", None), None);
+        assert_eq!(exact_deletion("hello", 5, (4, 9), "hell", None), None);
         // Inside a surrogate pair.
-        assert_eq!(exact_deletion("a😀", 5, (2, 3), "a"), None);
+        assert_eq!(exact_deletion("a😀", 5, (2, 3), "a", None), None);
     }
 
     #[test]

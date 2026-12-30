@@ -18,13 +18,14 @@
  */
 
 import { Clipboard, cleanup, computed, effect, signal, Storage, type JSX } from 'nsh';
-import type { ApplicationHost } from 'maka/host';
+import { fetchExchangeRates } from './exchangeRates';
 import type { UiEmbeddedViewProps, UiModule } from '../../../packages/plugin-sdk/src/workbench.js';
 import {
   quickToolView,
   type QuickToolInput,
 } from '../../../packages/plugin-sdk/src/workbench-views.js';
 import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
+import { UiError } from '../../../products/maka/workbench/app/text';
 import { calculate, calculatorQuery } from './calculate';
 import { convertCurrency, formatCurrencyDetail, parseCurrencyQuery } from './currency';
 import { createExchangeRatesStore, type ExchangeRatesStore } from './rates';
@@ -51,6 +52,15 @@ function Calculator(props: { input: QuickToolInput; rates: ExchangeRatesStore })
     }
   });
 
+  const copyAndClose = (text: string) =>
+    void Clipboard.writeText(text).then(
+      (result) =>
+        result === 'failed'
+          ? input.report(new UiError('Could not copy to the clipboard.'))
+          : input.close(),
+      input.report,
+    );
+
   input.attach({
     items() {
       const value = result();
@@ -64,7 +74,7 @@ function Calculator(props: { input: QuickToolInput; rates: ExchangeRatesStore })
             source: tr('Calculator'),
             action: tr('Copy and close'),
             match: 0,
-            run: () => void Clipboard.writeText(value).then(input.close, input.report),
+            run: () => copyAndClose(value),
           },
         ];
       }
@@ -84,8 +94,7 @@ function Calculator(props: { input: QuickToolInput; rates: ExchangeRatesStore })
             source: tr('Calculator'),
             action: tr('Copy and close'),
             match: 0,
-            run: () =>
-              void Clipboard.writeText(sameCurrency.formatted).then(input.close, input.report),
+            run: () => copyAndClose(sameCurrency.formatted),
           },
         ];
       }
@@ -103,8 +112,7 @@ function Calculator(props: { input: QuickToolInput; rates: ExchangeRatesStore })
             source: tr('Calculator'),
             action: tr('Copy and close'),
             match: 0,
-            run: () =>
-              void Clipboard.writeText(converted.formatted).then(input.close, input.report),
+            run: () => copyAndClose(converted.formatted),
           },
         ];
       }
@@ -152,17 +160,8 @@ function Calculator(props: { input: QuickToolInput; rates: ExchangeRatesStore })
   return null;
 }
 
-export const activate: UiModule<JSX.Element>['activate'] = (context) => {
-  const host = context.application as ApplicationHost | undefined;
-  const rates = createExchangeRatesStore({
-    storage: Storage,
-    fetcher: () => {
-      if (typeof host?.exchangeRates !== 'function') {
-        return Promise.reject(new Error('Exchange rate service is unavailable in this host.'));
-      }
-      return host.exchangeRates();
-    },
-  });
+export const activate: UiModule<JSX.Element>['activate'] = () => {
+  const rates = createExchangeRatesStore({ storage: Storage, fetcher: fetchExchangeRates });
   return {
     exports: {
       tool: {

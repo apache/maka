@@ -57,8 +57,8 @@ function App() {
       }
       return { ...slice, content: upper(slice.content as Nodes) as typeof slice.content };
     })
-    .handlePaste((_slice, clipboard) => {
-      note("handle");
+    .handlePaste((slice, clipboard) => {
+      note(slice.content?.length ? "handle" : "empty");
       if (!editor) return false;
       // Google Docs wraps what it copies in a `<b id="docs-internal-guid-…">`.
       const docs = /^<b id="docs-internal-guid-[^"]*">([\s\S]*)<\/b>$/.exec(clipboard.html);

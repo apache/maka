@@ -33,6 +33,7 @@ mod agy;
 mod agy_acp;
 pub mod agy_front;
 mod attachments;
+mod candidates;
 pub(super) mod catalog;
 mod claude;
 mod codex;
@@ -46,15 +47,22 @@ mod replay;
 mod runtime;
 mod steering;
 mod tools;
+pub(crate) const TURN_ENDED: &str = "Turn ended. No further tools can be called.";
 const PRESENTATION_VERSION: u32 = 3;
 const AGY_ACP_VERSION: u32 = 5;
 const CONTEXT_VERSION: u32 = 6;
 const SESSION_TITLE_VERSION: u32 = 7;
+const LIVE_TURN_USAGE_VERSION: u32 = 8;
 pub(crate) use attachments::{
     MaterializedFile, Materials, append_file_summary, prepare as prepare_attachments,
     remove_materialized_dir,
 };
-pub(crate) use history::{HistoryDelivery, Inputs};
+pub(crate) use candidates::{
+    AcpProbeOutcome, AcpProbeSlot, AcpProbeWaiter, acp_candidates, mark_configured, start_acp_probe,
+};
+pub(crate) use custom_acp::test_connection as test_custom_acp_connection;
+pub(crate) use history::{HistoryDelivery, Inputs, PreparedHistory};
+pub(crate) use runtime::uses_relative_command_context;
 pub(crate) use tools::{HostEffects, HostTools, RemoteToolProxy, Tools as HostBoundTools};
 
 /// Observation addresses from the original runtime acknowledgement. None is a
@@ -114,7 +122,11 @@ impl NativeBinding {
     pub(super) fn supported(&self) -> bool {
         matches!(
             self.adapter_version,
-            2 | PRESENTATION_VERSION | AGY_ACP_VERSION | CONTEXT_VERSION | SESSION_TITLE_VERSION
+            2 | PRESENTATION_VERSION
+                | AGY_ACP_VERSION
+                | CONTEXT_VERSION
+                | SESSION_TITLE_VERSION
+                | LIVE_TURN_USAGE_VERSION
         )
     }
 }
@@ -188,6 +200,151 @@ type TestProbe = Arc<
         + Send
         + Sync,
 >;
+
+/// Work-host persistent state for external-executor compaction memory refresh flags.
+/// Decoupled from local CLI runtime enablement so remote-only external executors work identically.
+#[derive(Clone)]
+pub(crate) struct ExternalMemoryRefresh {
+    sessions: maka_host_runtime::storage::Storage,
+}
+
+impl ExternalMemoryRefresh {
+    pub(crate) fn from_context(context: &NativeContext) -> Result<Option<Self>, String> {
+        let Some(persistence) = context.persistence() else {
+            return Ok(None);
+        };
+        let prefix = hex::encode(Sha256::digest(
+            serde_json::to_vec(&(
+                &persistence.source().state_domain,
+                persistence.source().deployment,
+                context.activation().instance(),
+            ))
+            .map_err(|error| error.to_string())?,
+        ));
+        let sessions = maka_host_runtime::storage::Storage::new(
+            persistence.store().clone(),
+            format!("{prefix}/"),
+            maka_plugin_core::storage::Namespace::new(
+                "maka.agent.external",
+                maka_plugin_core::scope::Scope::Profile,
+            )
+            .map_err(|error| error.to_string())?,
+        );
+        Ok(Some(Self { sessions }))
+    }
+
+    pub(crate) fn new(sessions: maka_host_runtime::storage::Storage) -> Self {
+        Self { sessions }
+    }
+
+    fn memory_refresh_key(conversation_key: &str) -> String {
+        format!(
+            "memory-refresh/{}",
+            hex::encode(Sha256::digest(conversation_key.as_bytes()))
+        )
+    }
+
+    fn remote_context_usage_key(session_id: &str) -> String {
+        format!(
+            "remote-context-usage/{}",
+            hex::encode(Sha256::digest(session_id.as_bytes()))
+        )
+    }
+
+    pub(crate) async fn mark_needed(&self, conversation_key: &str) {
+        use maka_plugin_core::storage::{Data, Mutation, Store};
+        let key = Self::memory_refresh_key(conversation_key);
+        let revision = self
+            .sessions
+            .read(key.clone())
+            .await
+            .ok()
+            .flatten()
+            .map(|r| r.revision);
+        if let Err(error) = self
+            .sessions
+            .batch(vec![Mutation {
+                key,
+                expected_revision: revision,
+                data: Data::Present(Value::Bool(true)),
+            }])
+            .await
+        {
+            tracing::warn!(%error, "failed to persist external memory refresh marker");
+        }
+    }
+
+    pub(crate) async fn peek(&self, conversation_key: &str) -> bool {
+        use maka_plugin_core::storage::Store;
+        let key = Self::memory_refresh_key(conversation_key);
+        self.sessions
+            .read(key)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|record| record.data.value().and_then(Value::as_bool))
+            == Some(true)
+    }
+
+    pub(crate) async fn take(&self, conversation_key: &str) -> bool {
+        use maka_plugin_core::storage::{Data, Mutation, Store};
+        let key = Self::memory_refresh_key(conversation_key);
+        let Ok(Some(record)) = self.sessions.read(key.clone()).await else {
+            return false;
+        };
+        if record.data.value().and_then(Value::as_bool) != Some(true) {
+            return false;
+        }
+        let _ = self
+            .sessions
+            .batch(vec![Mutation {
+                key,
+                expected_revision: Some(record.revision),
+                data: Data::Present(Value::Bool(false)),
+            }])
+            .await;
+        true
+    }
+
+    /// Tracks context usage emitted by a remote external executor on the work host.
+    /// On a cliff drop (< baseline / 2 and drop >= 8,000 tokens), marks the work host's
+    /// local refresh flag for `session_id` so the next Run captures a fresh hot-tier snapshot.
+    pub(crate) async fn observe_remote_context_usage(
+        &self,
+        session_id: &str,
+        peak_used: u64,
+        final_used: u64,
+    ) -> bool {
+        use maka_plugin_core::storage::{Data, Mutation, Store};
+        if final_used == 0 {
+            return false;
+        }
+        let key = Self::remote_context_usage_key(session_id);
+        let record = self.sessions.read(key.clone()).await.ok().flatten();
+        let revision = record.as_ref().map(|r| r.revision);
+        let prev_used = record
+            .as_ref()
+            .and_then(|r| r.data.value().and_then(Value::as_u64));
+        let baseline = prev_used.unwrap_or(0).max(peak_used);
+        let cliff_dropped = baseline >= journal::EXTERNAL_COMPACTION_MIN_DROP_TOKENS
+            && final_used < baseline / 2
+            && baseline.saturating_sub(final_used) >= journal::EXTERNAL_COMPACTION_MIN_DROP_TOKENS;
+        if prev_used != Some(final_used) {
+            let _ = self
+                .sessions
+                .batch(vec![Mutation {
+                    key,
+                    expected_revision: revision,
+                    data: Data::Present(Value::from(final_used)),
+                }])
+                .await;
+        }
+        if cliff_dropped {
+            self.mark_needed(session_id).await;
+        }
+        cliff_dropped
+    }
+}
 
 pub(crate) struct External {
     commands: BTreeMap<ExternalRuntime, NativeCommand>,
@@ -314,6 +471,12 @@ impl External {
             activation: self.activation.clone(),
         }
     }
+    pub(crate) async fn mark_memory_refresh_needed(&self, conversation_key: &str) {
+        ExternalMemoryRefresh::new(self.sessions.clone())
+            .mark_needed(conversation_key)
+            .await;
+    }
+
     pub fn admit(
         self: &Arc<Self>,
         request: Request,
@@ -1006,6 +1169,7 @@ impl External {
         request: &Request,
         tools: tools::Tools,
         directory: PathBuf,
+        history_delivery: history::HistoryDelivery,
     ) -> Result<Arc<mcp::Bridge>, Error> {
         let runtime = self.require_runtime(request.settings.runtime.as_deref())?;
         let endpoint = self
@@ -1018,7 +1182,7 @@ impl External {
         tokio::fs::create_dir_all(&directory)
             .await
             .map_err(|e| Error::Provider(e.to_string()))?;
-        endpoint.bind(tools, directory)
+        endpoint.bind(tools, directory, history_delivery)
     }
 
     #[expect(
@@ -1038,6 +1202,7 @@ impl External {
         images: Vec<Value>,
         files: Vec<Value>,
         proxy: tools::RemoteToolProxy,
+        history_delivery: history::HistoryDelivery,
         output: Arc<dyn OutputSink>,
         steering_notify: Arc<tokio::sync::Notify>,
         steering_queue: Arc<std::sync::Mutex<std::collections::VecDeque<Value>>>,
@@ -1053,7 +1218,7 @@ impl External {
         tokio::fs::create_dir_all(&mcp_dir)
             .await
             .map_err(|e| Error::Provider(e.to_string()))?;
-        let bridge = endpoint.bind_remote(proxy, mcp_dir)?;
+        let bridge = endpoint.bind_remote(proxy, mcp_dir, history_delivery)?;
         let command_basis = runtime::command_basis(config, launch_cwd)?;
         let synthetic_request = Request {
             task_id: maka_agent_facts::durable::ExternalTaskId::new(),
@@ -1147,19 +1312,26 @@ impl External {
         if let Some(resume) = journal.native_session() {
             native_request.insert("resume".into(), resume.into());
         }
+        let tracker = Arc::new(ContextUsageTracker::new(output));
         let result = runtime::execute(
             runtime,
             self,
             launch_cwd,
             native_request.into(),
             &mut journal,
-            output,
+            tracker.clone(),
             bridge.clone(),
             &mut steering,
             None,
             isolated,
         )
         .await;
+        let (peak_used, final_used) = tracker.snapshot();
+        if final_used > 0
+            && let Err(error) = journal.observe_context_usage(peak_used, final_used).await
+        {
+            tracing::warn!(%error, "failed to persist remote external executor context usage checkpoint");
+        }
         let _ = bridge.close().await;
         let _ = endpoint.finish().await;
         result
@@ -1545,7 +1717,7 @@ impl Call {
             )
             .await?;
             let command_basis = runtime::command_basis(config, cwd)?;
-            let journal = journal::ProtocolSession::load(
+            let mut journal = journal::ProtocolSession::load(
                 owner.sessions.clone(),
                 &request,
                 binding.clone(),
@@ -1557,7 +1729,14 @@ impl Call {
             let _ = root_resources
                 .pipes
                 .set(journal.observation().resources.clone());
-            let history_delivery = history::HistoryDelivery::for_tools(&host_tools);
+            let history_delivery = if matches!(
+                &runtime,
+                ExternalRuntime::Native(NativeRuntime::Antigravity)
+            ) {
+                history::HistoryDelivery::for_antigravity(&host_tools)
+            } else {
+                history::HistoryDelivery::for_tools(&host_tools)
+            };
             let deferred_history = if matches!(runtime, ExternalRuntime::Acp(_)) {
                 Some(runtime::DeferredHistory {
                     delivery: history_delivery,
@@ -1566,7 +1745,7 @@ impl Call {
                     material_root: material_root.clone(),
                 })
             } else {
-                history_delivery
+                if let history::HistoryApplyOutcome::DeferredResource(fully_read) = history_delivery
                     .apply(
                         inputs.as_ref(),
                         request.task_id,
@@ -1574,7 +1753,10 @@ impl Call {
                         &material_root,
                         &mut materials.message,
                     )
-                    .await?;
+                    .await?
+                {
+                    journal.defer_delivery_until_read(fully_read);
+                }
                 None
             };
             if cancellation.is_cancelled() || binding.observation_retired().is_cancelled() {
@@ -1599,7 +1781,12 @@ impl Call {
                 is_acp,
             );
             let bridge = owner
-                .bridge(&request, host_tools, material_root.join("mcp"))
+                .bridge(
+                    &request,
+                    host_tools,
+                    material_root.join("mcp"),
+                    history_delivery,
+                )
                 .await?;
             Ok((
                 runtime,
@@ -1664,19 +1851,83 @@ impl Call {
         if let Some(dir) = materials.handoff() {
             root_resources.record_materialized_dir(dir);
         }
-        runtime::execute(
+        let tracker = Arc::new(ContextUsageTracker::new(output));
+        let result = runtime::execute(
             runtime,
             &owner,
             cwd,
             native_request.into(),
             &mut journal,
-            output,
+            tracker.clone(),
             bridge,
             &mut steering,
             deferred_history,
             isolated,
         )
-        .await
+        .await;
+        let (peak_used, final_used) = tracker.snapshot();
+        if final_used > 0 {
+            match journal.observe_context_usage(peak_used, final_used).await {
+                Ok(true) => {
+                    owner
+                        .mark_memory_refresh_needed(&request.conversation_key)
+                        .await;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "failed to persist external executor context usage checkpoint");
+                }
+            }
+        }
+        result
+    }
+}
+
+struct ContextUsageTracker {
+    inner: Arc<dyn OutputSink>,
+    peak_used: std::sync::atomic::AtomicU64,
+    final_used: std::sync::atomic::AtomicU64,
+}
+
+impl ContextUsageTracker {
+    fn new(inner: Arc<dyn OutputSink>) -> Self {
+        Self {
+            inner,
+            peak_used: std::sync::atomic::AtomicU64::new(0),
+            final_used: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn snapshot(&self) -> (u64, u64) {
+        (
+            self.peak_used.load(std::sync::atomic::Ordering::Relaxed),
+            self.final_used.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+}
+
+impl OutputSink for ContextUsageTracker {
+    fn commentary(&self, completed_text: &str) {
+        self.inner.commentary(completed_text);
+    }
+    fn current_plan_item(&self, item: Option<&str>) {
+        self.inner.current_plan_item(item);
+    }
+    fn turn_usage(
+        &self,
+        usage: maka_agent_facts::executor::TurnUsage,
+        model_time_ms: Option<u64>,
+    ) -> BoxFuture<'_, Result<(), Error>> {
+        self.inner.turn_usage(usage, model_time_ms)
+    }
+    fn emit(&self, output: maka_agent_facts::executor::Output) -> BoxFuture<'_, Result<(), Error>> {
+        if let maka_agent_facts::executor::Output::ContextUsage(ref usage) = output {
+            self.peak_used
+                .fetch_max(usage.used, std::sync::atomic::Ordering::Relaxed);
+            self.final_used
+                .store(usage.used, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.inner.emit(output)
     }
 }
 

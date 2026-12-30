@@ -73,6 +73,7 @@ function Preferences(props: UiViewProps<JSX.Element>) {
   let addGeneration = 0;
   const host = createHost(uiHost);
   const operations = createSettingsOperations(host);
+  operations.startPendingRecovery();
   const finishAdding = (refreshAfter = true) => {
     addGeneration += 1;
     adding.set(false);
@@ -184,7 +185,13 @@ function Preferences(props: UiViewProps<JSX.Element>) {
   return (
     <If
       when={adding()}
-      else={<DictationSettings draft={draft} addConnection={() => void openAddConnection()} />}
+      else={
+        <DictationSettings
+          draft={draft}
+          operations={operations}
+          addConnection={() => void openAddConnection()}
+        />
+      }
     >
       <If
         when={form.page() !== 'connections'}

@@ -20,12 +20,13 @@ workspace = true
 default = []
 # `Camera`: photos taken with the system's camera (iOS, Android).
 camera = ["dep:tokio"]
-# `Location`: the device's position (macOS, iOS, the web).
+# `Location`: the device's position (macOS, iOS, Android, Windows, the web).
 location = [
   "dep:dispatch2",
   "dep:objc2",
   "dep:objc2-foundation",
   "dep:objc2-core-location",
+  "dep:windows",
   "dep:wasm-bindgen",
   "dep:js-sys",
   "dep:web-sys",
@@ -36,7 +37,7 @@ photos = ["dep:tokio"]
 # `Push`: remote notifications with any push service (iOS, Android with a
 # push service's binding).
 push = ["dep:tokio"]
-# `Share`: the system's share sheet (iOS, Android, macOS, the web).
+# `Share`: the system's share sheet (iOS, Android, macOS, Windows, the web).
 share = [
   "dep:tokio",
   "dep:url",
@@ -44,6 +45,9 @@ share = [
   "dep:dispatch2",
   "dep:objc2",
   "dep:nsh-platform-macos",
+  "dep:nsh-platform-windows",
+  "dep:windows",
+  "dep:windows-collections",
   "dep:wasm-bindgen",
   "dep:js-sys",
   # The sheet on iOS (`UIActivityViewController`).
@@ -99,14 +103,26 @@ objc2-core-location = { workspace = true, optional = true }
 nsh-platform-android.workspace = true
 ndk-context.workspace = true
 
-# Speech's recognizer on Windows: WinRT's dictation.
+# Share's sheet (`DataTransferManager`), Location (WinRT geolocation) and
+# Speech's recognizer (dictation) on Windows.
 [target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows = { workspace = true, optional = true }
+windows-collections = { workspace = true, optional = true }
 windows = { workspace = true, optional = true, features = [
+  "ApplicationModel_DataTransfer",
+  "Devices_Enumeration",
+  "Devices_Geolocation",
   "Foundation",
   "Foundation_Collections",
   "Globalization",
   "Media_Devices",
   "Media_SpeechRecognition",
+  "Storage",
+  "Storage_Streams",
+  "Win32_Foundation",
+  "Win32_System_WinRT",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
 ] }
 
 # Speech's recognizer on the web: the browser's Web Speech API; Location's
@@ -174,6 +190,14 @@ NSLocationUsageDescription = "The app shows where you are."
 
 [package.metadata.nsh.features.location.macos.entitlements]
 "com.apple.security.personal-information.location" = true
+
+# Fine and coarse together: from Android 12 the user chooses a precise or an
+# approximate position in the prompt.
+[package.metadata.nsh.features.location.android]
+permissions = [
+  "android.permission.ACCESS_FINE_LOCATION",
+  "android.permission.ACCESS_COARSE_LOCATION",
+]
 
 # Background deliveries wake the app. `aps-environment` is not declared:
 # the provisioning profile the app is signed with grants it, with the

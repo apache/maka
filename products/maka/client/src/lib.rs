@@ -79,9 +79,9 @@ const CONTROL_METHODS: &[&str] = &[
     "setCompactionPrompt",
     "setSystemPrompt",
     "markRead",
-    "markBotRead",
-    "respondBotChoice",
-    "dismissBotChoice",
+    "markBakaRead",
+    "respondBakaChoice",
+    "dismissBakaChoice",
     "roomManage",
     "createRoomInvite",
     "revokeRoomInvite",
@@ -96,10 +96,11 @@ const CONTROL_METHODS: &[&str] = &[
     "changeSession",
     "changeSessionWorkspace",
     "fork",
-    "openBot",
+    "openBaka",
     "changeGoal",
     "schedule",
     "testScheduleScript",
+    "testExternalAcpAgent",
     "project",
     "changeSessionGroup",
     "githubSubmitReview",
@@ -136,7 +137,7 @@ impl ServiceOwner {
         serde_json::json!({"kind":kind,"owner":self})
     }
 }
-const SETTINGS_METHODS: [&str; 18] = [
+const SETTINGS_METHODS: [&str; 20] = [
     "create",
     "update",
     "remove",
@@ -155,6 +156,8 @@ const SETTINGS_METHODS: [&str; 18] = [
     "revokeModelShare",
     "connectModelShare",
     "removeModelShareSource",
+    "voiceAssetInstall",
+    "voiceAssetRemove",
 ];
 fn settings_route(endpoint: &str, method: &str) -> bool {
     (endpoint == "settings" && SETTINGS_METHODS.contains(&method))
@@ -162,15 +165,11 @@ fn settings_route(endpoint: &str, method: &str) -> bool {
             && matches!(
                 method,
                 "updateGlobalInstructions"
-                    | "selectWorkspace"
                     | "manageMcpServer"
                     | "setProjectMcpDecision"
                     | "saveRole"
                     | "deleteRole"
                     | "changeMemory"
-                    | "reconcileMemories"
-                    | "extractMemories"
-                    | "setAutomaticMemory"
                     | "saveGitHubToken"
                     | "deleteGitHubToken"
             ))
@@ -1194,7 +1193,13 @@ impl Client {
         // Some controls are scoped to the Host, rather than a Session.
         let session_id = if matches!(
             method,
-            "create" | "openBot" | "joinRoom" | "schedule" | "project" | "changeSessionGroup"
+            "create"
+                | "openBaka"
+                | "joinRoom"
+                | "schedule"
+                | "project"
+                | "changeSessionGroup"
+                | "testExternalAcpAgent"
         ) {
             None
         } else {
@@ -1523,6 +1528,7 @@ impl Client {
                     operation.method.as_str(),
                     "predictNextMessage"
                         | "testScheduleScript"
+                        | "testExternalAcpAgent"
                         | "githubSubmitReview"
                         | "githubReplyComment"
                         | "githubCommentPullRequest"
@@ -1912,6 +1918,21 @@ pub enum SendDelivery {
     Unknown,
 }
 
+fn merge_draft_send_mentions(
+    mut mentions: Vec<String>,
+    reply_to: Option<&str>,
+    reply_auto_mention: Option<String>,
+) -> Vec<String> {
+    if reply_to.is_some_and(|id| !id.is_empty())
+        && let Some(reply_mention) = reply_auto_mention
+        && !reply_mention.is_empty()
+        && !mentions.contains(&reply_mention)
+    {
+        mentions.push(reply_mention);
+    }
+    mentions
+}
+
 /// A locally frozen send. Its lease prevents recovery from abandoning a live preparation.
 pub struct DraftSend {
     client: Client,
@@ -1940,9 +1961,14 @@ impl DraftSend {
             "quotes".into(),
             serde_json::to_value(snapshot.draft.quotes).map_err(error)?,
         );
+        let mentions = merge_draft_send_mentions(
+            snapshot.draft.mentions,
+            snapshot.draft.reply_to.as_deref(),
+            snapshot.draft.reply_auto_mention,
+        );
         input.insert(
             "mentions".into(),
-            serde_json::to_value(snapshot.draft.mentions).map_err(error)?,
+            serde_json::to_value(mentions).map_err(error)?,
         );
         input.insert(
             "replyTo".into(),
@@ -3861,5 +3887,558 @@ mod tests {
         server.await.unwrap();
         assert_eq!(ui_child.pending_requests().await, 0);
         assert_eq!(client.pending_requests().await, 0);
+    }
+
+    #[tokio::test]
+    async fn host_level_test_external_acp_agent_control_opens_without_session_id() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket = test_local_socket(dir.path(), "host");
+        let mut listener = LocalListener::bind(&socket).unwrap();
+        let epoch = Uuid::new_v4();
+        let session = Uuid::new_v4();
+        let deployment = Uuid::new_v4();
+        let provider: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let consumer: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let agent_contract: maka_plugin_core::contract::Contract = serde_json::from_value(json!({
+            "name": "maka.test.Agent",
+            "version": 1,
+            "transport": "remote",
+            "interface": {
+                "kind": "service",
+                "methods": {
+                    "testExternalAcpAgent": {
+                        "mode": "mutation",
+                        "input": { "type": "object" },
+                        "output": { "type": "object" },
+                        "resources": {}
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let catalogue: Catalogue = serde_json::from_value(json!({
+            "endpoints": {
+                "receipts": {
+                    "provider": provider,
+                    "export": "Receipts",
+                    "contract": receipt_reader_contract(),
+                    "registration_epoch": Uuid::new_v4(),
+                },
+                "agent": {
+                    "provider": provider,
+                    "export": "Agent",
+                    "contract": agent_contract,
+                    "registration_epoch": Uuid::new_v4(),
+                }
+            }
+        }))
+        .unwrap();
+        let source = DeploymentRef {
+            state_domain: "0".repeat(64),
+            deployment,
+            revision: 1,
+        };
+        let connected = Connected {
+            version: VERSION,
+            update_supported: false,
+            epoch,
+            session,
+            source,
+            consumers: BTreeMap::from([
+                ("receipts".into(), consumer.clone()),
+                ("agent".into(), consumer),
+            ]),
+            catalogue,
+            ui: None,
+        };
+
+        let server = tokio::spawn(async move {
+            let mut anchor = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = anchor.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Connect));
+            wire::write(&mut anchor.inner, &Response::Connected(connected))
+                .await
+                .unwrap();
+
+            let mut call_conn = wire::Reader::new(listener.accept().await.unwrap());
+            let call_open: Opening = call_conn.read().await.unwrap();
+            assert!(matches!(call_open.request, Request::Call { session: s } if s == session));
+            wire::write(&mut call_conn.inner, &Response::Accepted)
+                .await
+                .unwrap();
+            drop(anchor);
+        });
+
+        let host_client = HostClient::connect(&socket, Some(epoch)).await.unwrap();
+        let journal = Journal::open(&dir.path().join("journal.sqlite"))
+            .await
+            .unwrap();
+        let client = Client::new(host_client, journal, "receipts".into()).unwrap();
+
+        let op_id = Uuid::new_v4();
+        let mutation = client
+            .control(
+                op_id,
+                "testExternalAcpAgent",
+                json!({
+                    "executable": "/usr/local/bin/demo-acp",
+                    "args": ["--acp"],
+                    "env": {}
+                }),
+            )
+            .await
+            .expect("host-level testExternalAcpAgent control must open without sessionId");
+        let recorded = client.operation_for_control(op_id).await.unwrap();
+        assert_eq!(recorded.session_id, None);
+        assert!(
+            client.pending_controls().await.unwrap().is_empty(),
+            "ephemeral testExternalAcpAgent must not appear in pending_controls"
+        );
+        drop(mutation);
+        client.abandon_unprepared(op_id).await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn settings_route_admits_voice_asset_install_and_remove_without_cancel_rpc() {
+        assert!(settings_route("settings", "voiceAssetInstall"));
+        assert!(settings_route("settings", "voiceAssetRemove"));
+        assert!(!settings_route("settings", "voiceAssetCancel"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires built maka binary (MAKA_BIN), optional parent dir (MAKA_E2E_ROOT), and live network"]
+    async fn voice_assets_real_host_e2e() {
+        use maka_plugin_core::operation::{
+            OperationCleanup, OperationOutcome, OperationResult, Receipt,
+        };
+        use std::path::PathBuf;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::process::Command;
+
+        fn assert_recorded_success(reply: &OperationReply, label: &str) -> Value {
+            match &reply.receipt {
+                Receipt::Recorded {
+                    outcome:
+                        OperationOutcome::Returned {
+                            result: OperationResult::Success { value },
+                        },
+                    cleanup: OperationCleanup::Confirmed,
+                } => value.clone(),
+                other => panic!("{label}: expected recorded success receipt, got {other:?}"),
+            }
+        }
+
+        let maka_bin = PathBuf::from(
+            std::env::var_os("MAKA_BIN").expect("set MAKA_BIN to the built maka executable"),
+        );
+        // Always allocate an exclusive child TempDir; never delete a caller-supplied directory.
+        let run_dir = match std::env::var_os("MAKA_E2E_ROOT").filter(|v| !v.is_empty()) {
+            Some(parent) => {
+                let parent_path = PathBuf::from(parent);
+                std::fs::create_dir_all(&parent_path).unwrap();
+                tempfile::Builder::new()
+                    .prefix("maka-pr8929-verify-")
+                    .tempdir_in(&parent_path)
+                    .expect("create exclusive E2E child directory under MAKA_E2E_ROOT")
+            }
+            None => tempfile::Builder::new()
+                .prefix("maka-pr8929-verify-")
+                .tempdir()
+                .expect("create exclusive E2E temp directory"),
+        };
+        let root_base = run_dir.path();
+        let host_root = root_base.join("host-root");
+        let fake_home = root_base.join("home");
+        let assets_dir = root_base.join("voice-assets");
+        let journal_path = root_base.join("client-journal.sqlite");
+        std::fs::create_dir_all(&fake_home).unwrap();
+
+        let init_status = Command::new(&maka_bin)
+            .args(["host", "init", "--root"])
+            .arg(&host_root)
+            .env("HOME", &fake_home)
+            .env("MAKA_VOICE_ASSETS_DIR", &assets_dir)
+            .env_remove("ORT_DYLIB_PATH")
+            .status()
+            .await
+            .expect("run maka host init");
+        assert!(
+            init_status.success(),
+            "maka host init failed: {init_status}"
+        );
+
+        let mut child = Command::new(&maka_bin)
+            .args(["host", "serve", "--root"])
+            .arg(&host_root)
+            .env("HOME", &fake_home)
+            .env("MAKA_VOICE_ASSETS_DIR", &assets_dir)
+            .env_remove("ORT_DYLIB_PATH")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn maka host serve");
+
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut ready_line = String::new();
+        stdout.read_line(&mut ready_line).await.unwrap();
+        let ready: Value = serde_json::from_str(&ready_line)
+            .unwrap_or_else(|e| panic!("invalid host ready line '{ready_line}': {e}"));
+        assert_eq!(ready["kind"], "ready", "unexpected ready payload: {ready}");
+        let socket = PathBuf::from(ready["socketPath"].as_str().unwrap());
+        let epoch: Uuid = serde_json::from_value(ready["hostEpoch"].clone()).unwrap();
+
+        let mut host_client = HostClient::connect(&socket, Some(epoch)).await.unwrap();
+        loop {
+            if let Some(error) = host_client.catalogue().startup_error() {
+                panic!("Host startup failed: {error:?}");
+            }
+            let ready_endpoints = ["settings", "receipts"].iter().all(|ep| {
+                host_client
+                    .catalogue()
+                    .describe(ep)
+                    .ok()
+                    .and_then(|d| d.registration_epoch)
+                    .is_some()
+            });
+            if ready_endpoints {
+                break;
+            }
+            host_client.refresh().await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        let journal = Journal::open(&journal_path).await.unwrap();
+        let client = Client::new(host_client, journal, "receipts".into()).unwrap();
+
+        // 1. Initial status: ORT missing (managedAssetId = "onnxruntime"), Whisper not installed.
+        let s0 = client
+            .query("settings", "voiceAssetsStatus", json!({ "verify": false }))
+            .await
+            .unwrap();
+        println!("E2E STEP 1 initial status: ortRuntime={}", s0["ortRuntime"]);
+        assert_eq!(s0["ortRuntime"]["state"], "missing");
+        assert_eq!(s0["ortRuntime"]["loaded"], false);
+        assert_eq!(s0["ortRuntime"]["managedAssetId"], "onnxruntime");
+
+        // 2. Install managed ONNX Runtime v1.22.0 via real settings_mutation (SETTINGS_METHODS + Journal).
+        let ort_op = client
+            .settings_mutation(
+                Uuid::new_v4(),
+                "settings",
+                "voiceAssetInstall",
+                json!({ "assetId": "onnxruntime" }),
+                Attachments::new(),
+            )
+            .await
+            .unwrap();
+        ort_op.prepare().await.unwrap();
+        let ort_reply = loop {
+            match ort_op.next().await.unwrap().expect("ort mutation event") {
+                MutationEvent::Progress(_) => continue,
+                MutationEvent::Finished { reply, cleanup } => {
+                    cleanup.expect("ort install cleanup");
+                    break reply;
+                }
+                other => panic!("unexpected ort event: {other:?}"),
+            }
+        };
+        let ort_val = assert_recorded_success(&ort_reply, "ort install");
+        println!("E2E STEP 2 ort install value: {ort_val}");
+        assert_eq!(ort_val["status"], "installed");
+
+        let s_ort = client
+            .query("settings", "voiceAssetsStatus", json!({ "verify": true }))
+            .await
+            .unwrap();
+        println!(
+            "E2E STEP 2 post-ort status: ortRuntime={}",
+            s_ort["ortRuntime"]
+        );
+        assert_eq!(s_ort["ortRuntime"]["state"], "configured");
+        assert_eq!(s_ort["ortRuntime"]["ready"], true);
+        assert_eq!(s_ort["ortRuntime"]["loaded"], false);
+        assert_eq!(s_ort["ortRuntime"]["source"], "asset");
+
+        // 3. Start Whisper Base INT8 install via real beginSetting/Mutation path, wait until
+        //    encoder is installed and decoder is actively downloading, then cancel the original call!
+        let whisper_cancel_op = client
+            .settings_mutation(
+                Uuid::new_v4(),
+                "settings",
+                "voiceAssetInstall",
+                json!({ "assetId": "whisper-base-int8" }),
+                Attachments::new(),
+            )
+            .await
+            .unwrap();
+        whisper_cancel_op.prepare().await.unwrap();
+        let cancel_op_arc = Arc::new(whisper_cancel_op);
+        let op_driver = cancel_op_arc.clone();
+        let driver_task = tokio::spawn(async move {
+            loop {
+                match op_driver.next().await.unwrap().expect("whisper event") {
+                    MutationEvent::Progress(_) => continue,
+                    MutationEvent::Finished { reply, cleanup } => {
+                        cleanup.expect("whisper cancel cleanup");
+                        return reply;
+                    }
+                    other => panic!("unexpected whisper cancel event: {other:?}"),
+                }
+            }
+        });
+
+        // Poll status until encoder is installed & decoder is actively downloading (partial progress!)
+        let mut saw_decoder_downloading = false;
+        for _ in 0..300 {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let st = client
+                .query("settings", "voiceAssetsStatus", json!({ "verify": false }))
+                .await
+                .unwrap();
+            let assets = st["assets"].as_array().unwrap();
+            let enc_installed = assets
+                .iter()
+                .any(|a| a["id"] == "whisper-base-int8-encoder" && a["state"] == "installed");
+            let dec_downloading = assets
+                .iter()
+                .any(|a| a["id"] == "whisper-base-int8-decoder" && a["state"] == "downloading");
+            if enc_installed && dec_downloading {
+                saw_decoder_downloading = true;
+                println!(
+                    "E2E STEP 3 observed encoder installed + decoder downloading -> requesting cancel on original mutation"
+                );
+                cancel_op_arc.request_cancel();
+                break;
+            }
+        }
+        assert!(
+            saw_decoder_downloading,
+            "expected to observe encoder installed and decoder downloading before cancelling"
+        );
+        let cancel_reply = driver_task.await.unwrap();
+        let cancel_val = assert_recorded_success(&cancel_reply, "whisper mid-download cancel");
+        println!("E2E STEP 3 cancel value: {cancel_val}");
+        assert_eq!(cancel_val["status"], "cancelled");
+
+        // Verify partial retained bytes (encoder 29,120,534 B) and zero staging leftovers.
+        let encoder_disk_path = assets_dir.join("asr/whisper-base-int8/base-encoder.int8.onnx");
+        assert!(
+            encoder_disk_path.is_file(),
+            "expected retained partial encoder on disk at {}",
+            encoder_disk_path.display()
+        );
+        let s_partial = client
+            .query("settings", "voiceAssetsStatus", json!({ "verify": false }))
+            .await
+            .unwrap();
+        let enc_bytes = s_partial["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "whisper-base-int8-encoder")
+            .unwrap()["installedBytes"]
+            .as_u64()
+            .unwrap();
+        println!(
+            "E2E STEP 3 post-cancel partial status: encoderInstalledBytes={enc_bytes}, stagingBytes={}",
+            s_partial["stagingBytes"]
+        );
+        assert_eq!(enc_bytes, 29_120_534);
+        assert_eq!(s_partial["stagingBytes"], 0);
+
+        // 4. Clean up partial Whisper bundle via voiceAssetRemove and assert retained file is deleted.
+        let rm_partial = client
+            .settings_mutation(
+                Uuid::new_v4(),
+                "settings",
+                "voiceAssetRemove",
+                json!({ "assetId": "whisper-base-int8" }),
+                Attachments::new(),
+            )
+            .await
+            .unwrap();
+        rm_partial.prepare().await.unwrap();
+        let rm_partial_reply = rm_partial.confirm().await.unwrap();
+        let rm_partial_val = assert_recorded_success(&rm_partial_reply, "partial whisper cleanup");
+        println!("E2E STEP 4 partial cleanup value: {rm_partial_val}");
+        assert_eq!(rm_partial_val["status"], "removed");
+        assert_eq!(rm_partial_val["freedBytes"], 29_120_534);
+        assert!(
+            !encoder_disk_path.exists(),
+            "partial cleanup must delete retained encoder file {}",
+            encoder_disk_path.display()
+        );
+        let s_after_partial_rm = client
+            .query("settings", "voiceAssetsStatus", json!({ "verify": false }))
+            .await
+            .unwrap();
+        let enc_after_rm = s_after_partial_rm["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "whisper-base-int8-encoder")
+            .unwrap();
+        assert_eq!(enc_after_rm["state"], "not_installed");
+        assert_eq!(enc_after_rm["installedBytes"], 0);
+        assert_eq!(s_after_partial_rm["stagingBytes"], 0);
+
+        // 5. Reinstall full Whisper Base INT8 bundle.
+        let whisper_full_op = client
+            .settings_mutation(
+                Uuid::new_v4(),
+                "settings",
+                "voiceAssetInstall",
+                json!({ "assetId": "whisper-base-int8" }),
+                Attachments::new(),
+            )
+            .await
+            .unwrap();
+        whisper_full_op.prepare().await.unwrap();
+        let full_reply = loop {
+            match whisper_full_op
+                .next()
+                .await
+                .unwrap()
+                .expect("full whisper event")
+            {
+                MutationEvent::Progress(_) => continue,
+                MutationEvent::Finished { reply, cleanup } => {
+                    cleanup.expect("whisper full install cleanup");
+                    break reply;
+                }
+                other => panic!("unexpected full whisper event: {other:?}"),
+            }
+        };
+        let full_val = assert_recorded_success(&full_reply, "full whisper install");
+        println!("E2E STEP 5 full whisper install value: {full_val}");
+        assert_eq!(full_val["status"], "installed");
+
+        // 6. Save LocalNative policy via updateAssistantPreferences, verify dictationStatus,
+        //    and transcribe through the saved policy without bypassing via localNative=true.
+        let d_before = client
+            .query("settings", "dictationStatus", json!({}))
+            .await
+            .unwrap();
+        assert!(
+            d_before["localNative"].is_null(),
+            "connection mode dictationStatus must omit localNative readiness"
+        );
+        let expected_revision = d_before["revision"].as_u64().unwrap();
+        let switch_policy = client
+            .settings_mutation(
+                Uuid::new_v4(),
+                "settings",
+                "updateAssistantPreferences",
+                json!({
+                    "expectedRevision": expected_revision,
+                    "mutation": {
+                        "kind": "dictation",
+                        "value": {
+                            "target": { "kind": "local_native", "modelId": "whisper-base-int8" },
+                            "allowLoopback": false,
+                            "language": null,
+                            "prompt": null
+                        }
+                    }
+                }),
+                Attachments::new(),
+            )
+            .await
+            .unwrap();
+        switch_policy.prepare().await.unwrap();
+        let switch_reply = switch_policy.confirm().await.unwrap();
+        let switch_val = assert_recorded_success(&switch_reply, "switch policy to LocalNative");
+        println!("E2E STEP 6a policy switch value: {switch_val}");
+        assert_eq!(switch_val["kind"], "committed");
+
+        let d_after = client
+            .query("settings", "dictationStatus", json!({}))
+            .await
+            .unwrap();
+        println!(
+            "E2E STEP 6b post-switch dictationStatus: policy={}, localNative={}",
+            d_after["policy"], d_after["localNative"]
+        );
+        assert_eq!(d_after["policy"]["target"]["kind"], "local_native");
+        assert_eq!(d_after["policy"]["target"]["modelId"], "whisper-base-int8");
+        assert!(d_after["resolved"].is_null());
+        assert_eq!(d_after["localNative"]["ready"], true);
+
+        let wav_b64 = std::env::var("MAKA_E2E_WAV_B64")
+            .expect("set MAKA_E2E_WAV_B64 with base64-encoded 16kHz PCM16 WAV");
+        let transcript = client
+            .query(
+                "settings",
+                "transcribeDictation",
+                json!({
+                    "audio": wav_b64,
+                }),
+            )
+            .await
+            .unwrap();
+        println!("E2E STEP 6c real transcribeDictation output (via saved policy): {transcript}");
+        assert!(
+            !transcript.as_str().unwrap_or("").trim().is_empty(),
+            "expected non-empty local Whisper transcript"
+        );
+
+        // 7. Verify ORT runtime status truthfully transitioned from "configured" -> "loaded"!
+        let s_loaded = client
+            .query("settings", "voiceAssetsStatus", json!({ "verify": false }))
+            .await
+            .unwrap();
+        println!(
+            "E2E STEP 7 post-transcription ortRuntime: {}",
+            s_loaded["ortRuntime"]
+        );
+        assert_eq!(s_loaded["ortRuntime"]["state"], "loaded");
+        assert_eq!(s_loaded["ortRuntime"]["loaded"], true);
+        assert_eq!(s_loaded["ortRuntime"]["ready"], true);
+
+        // 8. Final cleanup: remove Whisper Base INT8 and ONNX Runtime, confirm 0 B totalDiskBytes.
+        for asset_id in ["whisper-base-int8", "onnxruntime"] {
+            let rm_op = client
+                .settings_mutation(
+                    Uuid::new_v4(),
+                    "settings",
+                    "voiceAssetRemove",
+                    json!({ "assetId": asset_id }),
+                    Attachments::new(),
+                )
+                .await
+                .unwrap();
+            rm_op.prepare().await.unwrap();
+            let rm_reply = rm_op.confirm().await.unwrap();
+            let rm_val = assert_recorded_success(&rm_reply, &format!("remove {asset_id}"));
+            println!("E2E STEP 8 remove {asset_id} value: {rm_val}");
+            assert_eq!(rm_val["status"], "removed");
+            assert!(
+                rm_val["freedBytes"].as_u64().unwrap_or(0) > 0,
+                "expected non-zero freedBytes when removing {asset_id}, got {rm_val}"
+            );
+        }
+        let s_final = client
+            .query("settings", "voiceAssetsStatus", json!({ "verify": false }))
+            .await
+            .unwrap();
+        println!(
+            "E2E STEP 8 final status: totalDiskBytes={}, ortRuntime={}",
+            s_final["totalDiskBytes"], s_final["ortRuntime"]
+        );
+        assert_eq!(s_final["totalDiskBytes"], 0);
+        assert_eq!(s_final["ortRuntime"]["state"], "missing");
+
+        drop(client);
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        // TempDir drops here and cleans up ONLY our exclusive child directory.
+        drop(run_dir);
     }
 }

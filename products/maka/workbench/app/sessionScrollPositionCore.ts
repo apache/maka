@@ -402,6 +402,9 @@ export function createSessionScrollPositionStore(
     peek(sessionId: string): SessionReadingPosition | null {
       return cache.get(sessionId) ?? null;
     },
+    isKnown(sessionId: string): boolean {
+      return !storage || cache.has(sessionId);
+    },
     peekConversation(sessionId: string): ConversationReadingPosition | null {
       const value = cache.get(sessionId);
       return value?.kind === 'conversation' ? value : null;
@@ -440,6 +443,21 @@ export function createSessionScrollPositionStore(
   };
 }
 
+export function needsPrefixFillForRestore(
+  saved: ConversationReadingPosition,
+  lookup: {
+    indexOfEntryKey(entryKey: string): number;
+    fragmentOffsetAt(index: number): number | undefined;
+  },
+  hasOlderPage: boolean,
+): boolean {
+  if (!hasOlderPage || saved.entryKey === null) return false;
+  const exact = lookup.indexOfEntryKey(saved.entryKey);
+  if (exact < 0) return false;
+  const loadedFragmentOffset = lookup.fragmentOffsetAt(exact);
+  return loadedFragmentOffset !== undefined && loadedFragmentOffset > saved.fragmentOffset;
+}
+
 export function resolveConversationRestoreTarget(
   saved: ConversationReadingPosition,
   lookup: {
@@ -466,50 +484,4 @@ export function resolveConversationRestoreTarget(
     if (byTurn >= 0) return { index: byTurn, offset: 0 };
   }
   return null;
-}
-
-export function captureRoomReadingPosition(
-  messageIds: readonly string[],
-  rowOffsets: ReadonlyMap<string, number>,
-  scrollY: number,
-  contentPaddingTop: number,
-  nearTail: boolean,
-): RoomReadingPosition | null {
-  if (!Number.isFinite(scrollY) || messageIds.length === 0) return null;
-  let chosenId: string | null = null;
-  let chosenTop = 0;
-  let firstId: string | null = null;
-  let firstTop = 0;
-  for (const id of messageIds) {
-    const rowY = rowOffsets.get(id);
-    if (rowY === undefined || !Number.isFinite(rowY)) continue;
-    const top = rowY + contentPaddingTop;
-    if (firstId === null) {
-      firstId = id;
-      firstTop = top;
-    }
-    if (top <= scrollY + 1) {
-      chosenId = id;
-      chosenTop = top;
-    } else if (chosenId !== null) {
-      break;
-    }
-  }
-  const messageId = chosenId ?? firstId;
-  if (messageId === null) return null;
-  const anchorTop = chosenId !== null ? chosenTop : firstTop;
-  return {
-    kind: 'room',
-    messageId,
-    offset: roundOffset(scrollY - anchorTop),
-    nearTail,
-  };
-}
-
-export function computeRoomRestoreScrollY(
-  rowY: number,
-  contentPaddingTop: number,
-  offset: number,
-): number {
-  return Math.max(0, rowY + contentPaddingTop + offset);
 }

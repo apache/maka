@@ -24,7 +24,9 @@ import {
   effect,
   host as nativeShell,
   keymap,
+  lifecycle,
   platform,
+  reduceMotion,
   signal,
   Storage,
   type ViewRef,
@@ -34,6 +36,23 @@ import {
   type JSX,
   type Signal,
 } from 'nsh';
+import { BakaPanelToggle } from './BakaPanel';
+import { qualifiedRoomSession } from './roomMessage';
+import { visualState, workbenchAvatar } from './bakaAvatarState';
+import {
+  sameSession,
+  selectedBakaRoot,
+  shouldOpenBaka,
+  workMember,
+  workRef,
+} from './bakaWorkbenchCore';
+import {
+  createBakaPanel,
+  createBakaWorkCatalog,
+  workForRoot,
+  type BakaWorkbench,
+  type WorkItem,
+} from './bakaWorkbench';
 import { host as nativeHost } from 'maka/host';
 import type {
   AgentWorkspaceSelection,
@@ -82,9 +101,9 @@ import {
   QuickToolsSettings,
   type QuickTools,
 } from './QuickTools';
+import { initializeInputSourcePreferences, inputSourcePreferences } from './inputSourcePreferences';
 import { registerTrayActions, type TrayLauncherToggleOptions } from './trayMenuPreferences';
 import {
-  controlsLeft,
   headerInsets,
   createTopChromeSidebar,
   inlineTitleBar,
@@ -96,10 +115,9 @@ import {
   TITLE_BAR_HEIGHT,
   topChromeBar,
   sidebarShortcut,
-  windowDrag,
   windowTitle,
 } from './chrome';
-import { CONTROL_RADIUS } from './sideCardLayout';
+import { CONTROL_RADIUS, planExistingSideReveal, selectSidebarControl } from './sideCardLayout';
 import {
   createPreviewDialog,
   createSidebarHover,
@@ -113,6 +131,7 @@ import {
 } from './Workbench';
 import { createPaneSessionCoordinator } from './sessionLifecycle';
 import { Toaster } from './Feedback';
+import { HoldDictationOverlay } from './holdDictation';
 import { UpdateCountdownBanner } from './UpdateCountdownBanner';
 import { WhatsNewOverlay } from './WhatsNew';
 import {
@@ -130,18 +149,17 @@ import {
   C,
   controlHoverStyle,
   controlStyle,
-  lineWidth,
   quietActiveStyle,
   quietFocusStyle,
   radius,
   sidebarLabelStyle,
+  textTooltip,
   SidebarToggle,
   fontSizes,
   menuDetailTextStyle,
   fontWeights,
+  BakaNavigationProvider,
   isTouchIdiom,
-  ViewSegment,
-  ViewSegmentGroup,
 } from './ui';
 import { createHost, HostProvider, uiHost, type Output } from './host';
 import { resolveScopedCreateBackend } from './modelSelection';
@@ -154,18 +172,19 @@ import { RecallSearch, type RecallAnchor } from './RecallSearch';
 import { PluginInstances, registerPluginErrorRecovery } from './plugins/RuntimeView';
 import { MirrorBrowser } from './MirrorBrowser';
 import { ConnectComputer, RootEmptyState, WslActivationPanel } from './ComputerModals';
-import {
-  ComputerSwitcher,
-  SettingsComputerSwitcher,
-  type WorkspaceBrowserFleet,
-} from './ComputerFilterPopover';
+import { SettingsComputerSwitcher, type WorkspaceBrowserFleet } from './ComputerFilterPopover';
 import { WorkspaceBrowser } from './WorkspaceBrowser';
-import { WorkspacePicker, type WorkspacePickerTarget } from './WorkspacePicker';
+import {
+  hasStashedPendingDraft,
+  openPendingDraftStashScope,
+  prunePendingDrafts,
+} from '../../../../plugins/agent/conversations/ui/draftPermissions';
 import { createRootCatalog } from './rootCatalog';
 import {
   resolveMultiComputerTargetRoot,
+  resolveNewConversationRoute,
   resolveSidebarSearch,
-  selectBotOnRoot,
+  selectBakaOnRoot,
   type FleetMarkReadTarget,
 } from './sidebarMultiComputer';
 import {
@@ -188,6 +207,7 @@ import {
 import { createRootWrites, rootWrite } from './rootWrites';
 import {
   creationTarget,
+  runtimeAdmission,
   sessionKey,
   type ProjectCheckout,
   type RootInfo,
@@ -211,11 +231,14 @@ type Configuration = {
 };
 type SavedRoot = {
   selection: Selection;
+
   computerFilter?: string | null;
   activeWslDistro?: string | null;
   targetRootId?: string;
-  sideSessionIds?: string[];
+  sideSessions?: ScopedSessionRef[];
+  managerRootId?: string;
   terminalSidebar?: boolean;
+  directDraft?: boolean;
   sidebarWidth?: number;
   settings: { model?: ModelSelection; page?: string; rootId?: string | null } | null;
 };
@@ -223,7 +246,7 @@ type SavedRoot = {
 type Selection = { rootId: string; sessionId: string | null; kind: AgentSessionKind };
 
 type SidePane = {
-  id(): string;
+  ref: ScopedSessionRef;
   handle: Signal<ConversationSessionHandle | null>;
   render(): JSX.Element;
 };
@@ -239,6 +262,7 @@ function App(
   const configuration = context.configuration as unknown as Configuration;
   const saved = context.restored as SavedRoot | null;
   const localRootId = nativeHost.rootId;
+  const managerRootId = signal(saved?.managerRootId ?? localRootId);
   const selection = signal<Selection>(
     saved?.selection ?? {
       rootId: localRootId,
@@ -246,9 +270,16 @@ function App(
       kind: 'agent',
     },
   );
+  const directDraft = signal(saved?.directDraft ?? false);
   const selected = computed(() => (selection().kind === 'agent' ? selection().sessionId : null));
   const rootId = computed(() => selection().rootId);
-  const isLocal = () => platform.os !== 'web' && rootId() === localRootId;
+  const isLocalRoot = (id: string) => platform.os !== 'web' && id === localRootId;
+  const isLocal = () => isLocalRoot(rootId());
+  const agentRef = (sessionId: string, root = rootId()): ScopedSessionRef => ({
+    rootId: root,
+    sessionId,
+    kind: 'agent',
+  });
   const activeWslDistro = signal<string | null>(saved?.activeWslDistro ?? null);
   const wslEnvs = signal<WslEnvironmentInfo[]>([]);
   const activatingWsl = signal<{ distro: string; overrideRoot?: string } | null>(null);
@@ -279,69 +310,32 @@ function App(
     const current = selection();
     return current.sessionId === null ? null : { ...current, sessionId: current.sessionId };
   };
-  const scopedUi = signal<{
-    rootId: string;
-    admission: string;
-    runtime: typeof runtime;
-  } | null>(null);
-  const mountedRemote = signal<{ rootId: string; admission: string } | null>(null);
-  effect(() => {
-    if (isLocal()) {
-      if (untracked(mountedRemote) !== null) mountedRemote.set(null);
-      return;
-    }
-    const cur = currentRoot();
-    if (cur?.connected) {
-      const admission = cur.admission ?? cur.rootId;
-      const prev = untracked(mountedRemote);
-      if (!prev || prev.rootId !== cur.rootId || prev.admission !== admission) {
-        mountedRemote.set({ rootId: cur.rootId, admission });
-      }
-      return;
-    }
-    if (cur?.state === 'reconnecting') {
-      const prev = untracked(mountedRemote);
-      if (prev && prev.rootId === cur.rootId) {
-        return;
-      }
-    }
-    if (untracked(mountedRemote) !== null) mountedRemote.set(null);
-  });
-  const currentReconnectingLive = () => {
-    const cur = currentRoot();
-    return (
-      !isLocal() &&
-      !cur?.connected &&
-      cur?.state === 'reconnecting' &&
-      mountedRemote()?.rootId === cur.rootId
-    );
-  };
-  const viewRuntime = () =>
-    isLocal() ? runtime : scopedUi()?.rootId === rootId() ? scopedUi()!.runtime : null;
-  // Keyed on the mounted runtime's own root + admission so switching between two ready runtimes
-  // (e.g. WSL back to local) always remounts NSH views without tearing against mountedRemote().
-  const activeViewOwner = computed<{
-    key: string;
-    rootId: string;
-    runtime: typeof runtime;
-  } | null>(() => {
-    if (isLocal()) {
-      return runtime.ready() ? { key: 'local', rootId: localRootId, runtime } : null;
-    }
-    const scoped = scopedUi();
-    if (!scoped || scoped.rootId !== rootId() || !scoped.runtime.ready()) return null;
+  const scopedUis = signal(new Map<string, { admission: string; runtime: typeof runtime }>());
+  const currentReconnectingLive = () =>
+    currentRoot()?.state === 'reconnecting' &&
+    mountedRoots().some((root) => root.rootId === rootId());
+  const runtimeFor = (id: string) => (isLocalRoot(id) ? runtime : scopedUis().get(id)?.runtime);
+  const viewRuntime = () => runtimeFor(rootId());
+  const viewOwner = (id: string) => {
+    if (isLocalRoot(id)) return runtime.ready() ? { key: 'local', rootId: id, runtime } : null;
+    const scoped = scopedUis().get(id);
+    if (!scoped?.runtime.ready()) return null;
     return {
-      key: `${scoped.rootId}:${scoped.admission}`,
-      rootId: scoped.rootId,
+      key: JSON.stringify([id, scoped.admission]),
+      rootId: id,
       runtime: scoped.runtime,
     };
-  });
+  };
+  const activeViewOwner = computed(() => viewOwner(rootId()));
   const attachScopedUi = (id: string, admission: string, active: typeof runtime) => {
-    const scoped = { rootId: id, admission, runtime: active };
-    scopedUi.set(scoped);
-    return () => {
-      if (scopedUi() === scoped) scopedUi.set(null);
-    };
+    scopedUis.update((old) => new Map(old).set(id, { admission, runtime: active }));
+    return () =>
+      scopedUis.update((old) => {
+        if (old.get(id)?.runtime !== active) return old;
+        const next = new Map(old);
+        next.delete(id);
+        return next;
+      });
   };
   const targetRootId = signal(saved?.targetRootId);
   const target = () => creationTarget(roots(), targetRootId());
@@ -354,16 +348,11 @@ function App(
   };
   const connection = signal(false);
   const showConnect = () => connection.set(true);
-  const picker = signal<{
-    root: RootInfo;
-    targets?: readonly WorkspacePickerTarget[];
-    instance: number;
-  } | null>(null);
   const creating = signal(false);
   const writesChanged = signal(0);
   const onWritesChanged = () => writesChanged.update((version) => version + 1);
   const creates = createRootWrites('create', mutateRoot, onWritesChanged);
-  const botOpens = createRootWrites('openBot', mutateRoot, onWritesChanged);
+  const bakaOpens = createRootWrites('openBaka', mutateRoot, onWritesChanged);
   const writeLoads = signal(new Map<string, symbol | true>());
   const canWrite = (root: RootInfo) =>
     root.kind === 'local' || root.kind === 'wsl' || writeLoads().get(root.rootId) === true;
@@ -373,6 +362,11 @@ function App(
     return root !== undefined && creates.get(root.rootId, 'create') !== undefined;
   };
   const terminal = platform.idiom === 'terminal';
+  const desktopWorkbench = !terminal && platform.os !== 'web';
+  const requestedWsl = saved?.selection || nativeHost.initialSession ? null : initialWslDistro();
+  const landing = signal(
+    shouldOpenBaka(desktopWorkbench, saved?.selection, nativeHost.initialSession, requestedWsl),
+  );
   const terminalSidebar = signal(
     isCompactViewport()
       ? selection().kind === 'agent' && selected() === null
@@ -388,16 +382,9 @@ function App(
         : sidebarPreferences.layout.expanded();
   const setSidebarExpanded = (open: boolean) => {
     if (terminal) terminalSidebar.set(open);
-    else if (isCompactViewport()) menuOpen.set(open);
-    else
-      void sidebarPreferences.layout
-        .set(open)
-        .catch((reason) => console.error('Saving sidebar preference', reason));
+    else sidebarControl().set(open);
   };
   let sidebarButton: ViewRef | undefined;
-  effect(() => {
-    if (!isCompactViewport() && untracked(menuOpen)) menuOpen.set(false);
-  });
   if (platform.os === 'web') {
     cleanup(nativeShell.on('sidebarBack', () => menuOpen.set(false)));
     cleanup(() => {
@@ -415,10 +402,12 @@ function App(
     if (open && !hasOpenModalSurface())
       return keymap.bind('escape', () => menuOpen.set(false), { when: 'always' });
   });
-  const workspaceMode = computed(() =>
+  const workspaceSurface = computed(() =>
     selection().kind === 'room' ? ('rooms' as const) : ('conversations' as const),
   );
-  const roomWorkspace = signal<RoomWorkspaceHandle | null>(null);
+  const roomWorkspace = signal<RoomWorkspaceHandle<JSX.Element> | null>(null);
+  const activeRooms = () =>
+    !settingsOpened() && workspaceSurface() === 'rooms' ? roomWorkspace() : null;
   const pendingRoom = signal<{ id: string; resolve(opened: boolean): void } | null>(null);
   const cancelRoomOpen = () => {
     const pending = pendingRoom();
@@ -449,14 +438,18 @@ function App(
   const stageTargetState = (
     targetRuntime: UiRuntime<JSX.Element>,
   ): 'loading' | 'ready' | 'unavailable' => {
-    if (settingsOpened() || workspaceMode() !== 'conversations' || viewRuntime() !== targetRuntime)
+    if (
+      settingsOpened() ||
+      workspaceSurface() !== 'conversations' ||
+      viewRuntime() !== targetRuntime
+    )
       return 'loading';
     if (
       targetRuntime.viewState?.(configuration.preview, conversationPreviewView) === 'unavailable'
     ) {
       return 'unavailable';
     }
-    const currentPreview = preview();
+    const currentPreview = mainPreview();
     if (!currentPreview) return 'loading';
     const wsState = currentPreview.workspaceState?.();
     if (wsState) return wsState;
@@ -484,6 +477,7 @@ function App(
     }
   });
   const lastAgent = signal<Selection | null>(selection().kind === 'agent' ? selection() : null);
+
   const lastRoom = signal<Selection | null>(selection().kind === 'room' ? selection() : null);
   effect(() => {
     const route = selection();
@@ -493,28 +487,12 @@ function App(
     const room = lastRoom();
     return room?.rootId === root ? room.sessionId : null;
   };
-  const roomsRoot = signal<string | null>(selection().kind === 'room' ? selection().rootId : null);
-  effect(() => {
-    if (workspaceMode() === 'rooms') roomsRoot.set(rootId());
-  });
   const settingsOpened = signal(saved?.settings !== null && saved?.settings !== undefined);
   const settingsMounted = signal(settingsOpened());
   const settingsRootId = signal<string | null>(saved?.settings?.rootId ?? null);
   const settingsActivatingWsl = signal<string | null>(null);
   let settingsWslGen = 0;
   const settingsHandle = signal<SettingsViewHandle | null>(null);
-  const settingsScopedUi = signal<{
-    rootId: string;
-    admission: string;
-    runtime: typeof runtime;
-  } | null>(null);
-  const attachSettingsScopedUi = (id: string, admission: string, active: typeof runtime) => {
-    const scoped = { rootId: id, admission, runtime: active };
-    settingsScopedUi.set(scoped);
-    return () => {
-      if (settingsScopedUi() === scoped) settingsScopedUi.set(null);
-    };
-  };
   const settingsModel = signal<ModelSelection | undefined>(saved?.settings?.model);
   const settingsPage = signal<string | undefined>(saved?.settings?.page);
   const settingsNavigation = signal(0);
@@ -551,60 +529,18 @@ function App(
     const id = activeSettingsRootId();
     return id ? (roots().find((r) => r.rootId === id) ?? null) : null;
   };
-  const settingsMountedRemote = computed<{ rootId: string; admission: string } | null>(() => {
-    if (!settingsOpened() || settingsActivatingWsl() !== null) return null;
-    const id = activeSettingsRootId();
-    if (!id || (platform.os !== 'web' && id === localRootId)) return null;
-    if (mountedRemote()?.rootId === id) return null;
-    const target = roots().find((r) => r.rootId === id);
-    if (!target?.connected) return null;
-    return { rootId: target.rootId, admission: target.admission ?? target.rootId };
-  });
-  const settingsOwner = computed<{
-    key: string;
-    runtime: typeof runtime;
-    scope: 'local' | 'current' | 'other';
-  } | null>(() => {
+  const settingsOwner = computed(() => {
     if (settingsActivatingWsl() !== null) return null;
     const id = activeSettingsRootId();
-    if (!id) return null;
-    if (platform.os !== 'web' && id === localRootId) {
-      return runtime.ready() ? { key: 'local', runtime, scope: 'local' } : null;
-    }
-    if (!settingsOpened()) return null;
-    const target = roots().find((r) => r.rootId === id);
-    if (!target?.connected) return null;
-    const currentScoped = scopedUi();
-    if (currentScoped?.rootId === id) {
-      return currentScoped.runtime.ready()
-        ? {
-            key: `${id}:${currentScoped.admission}`,
-            runtime: currentScoped.runtime,
-            scope: 'current',
-          }
-        : null;
-    }
-    const dedicatedScoped = settingsScopedUi();
-    if (dedicatedScoped?.rootId === id) {
-      return dedicatedScoped.runtime.ready()
-        ? {
-            key: `${id}:${dedicatedScoped.admission}`,
-            runtime: dedicatedScoped.runtime,
-            scope: 'other',
-          }
-        : null;
-    }
-    return null;
+    if (!id || (!isLocalRoot(id) && (!settingsOpened() || !activeSettingsRoot()?.connected)))
+      return null;
+    return viewOwner(id);
   });
   const settingsPendingRuntime = () => {
     if (settingsActivatingWsl() !== null) return null;
     const id = activeSettingsRootId();
-    if (!id) return null;
-    if (platform.os !== 'web' && id === localRootId) return runtime;
-    if (!activeSettingsRoot()?.connected) return null;
-    if (scopedUi()?.rootId === id) return scopedUi()!.runtime;
-    if (settingsScopedUi()?.rootId === id) return settingsScopedUi()!.runtime;
-    return null;
+    if (!id || (!isLocalRoot(id) && !activeSettingsRoot()?.connected)) return null;
+    return runtimeFor(id);
   };
   const settingsPendingError = () => {
     const err = settingsPendingRuntime()?.updateError() ?? null;
@@ -614,20 +550,55 @@ function App(
   windowTitle(() =>
     settingsOpened()
       ? tr('Settings')
-      : workspaceMode() === 'rooms'
+      : workspaceSurface() === 'rooms'
         ? (roomWorkspace()?.title() ?? tr('Rooms'))
         : (session()?.title() ?? null),
   );
-  const restoredSides = platform.idiom === 'terminal' ? [] : (saved?.sideSessionIds ?? []);
-  const sides = signal<SidePane[]>(restoredSides.map((id) => createSide(id)));
-  const besides = () => sides().map((pane) => pane.id());
-  const besideSessionIds = () => {
-    const card = sideCard()?.pane()?.id();
-    return card ? [...besides(), card] : besides();
+  const restoredSides = platform.idiom === 'terminal' ? [] : (saved?.sideSessions ?? []);
+  const sides = signal<SidePane[]>(restoredSides.map((ref) => createSide(ref)));
+  const panel = createBakaPanel(() => mainPreview(), canDockPreview);
+  const conversationRoots = computed(() => [
+    ...new Set([rootId(), ...sides().map((pane) => pane.ref.rootId)]),
+  ]);
+  const mountedRoots = computed<{ rootId: string; admission: string }[]>((previous) => {
+    const ids = new Set(conversationRoots());
+    if (settingsOpened() && settingsActivatingWsl() === null) {
+      const id = activeSettingsRootId();
+      if (id) ids.add(id);
+    }
+    const prior = new Map(previous?.map((entry) => [entry.rootId, entry.admission]));
+    return roots().flatMap((root) => {
+      const id = root.rootId;
+      if (isLocalRoot(id)) return [];
+      const requested = ids.has(id);
+      const cached = !requested && prior.has(id) ? scopedUis().get(id) : undefined;
+      const admission = runtimeAdmission(
+        root,
+        requested,
+        prior.get(id),
+        Boolean(cached?.runtime.ready() && cached.runtime.updateError() === null),
+      );
+      return admission === undefined ? [] : [{ rootId: id, admission }];
+    });
+  });
+  const besides = (root = rootId()) =>
+    sides()
+      .filter((pane) => pane.ref.rootId === root)
+      .map((pane) => pane.ref.sessionId);
+  const besideSessionIds = (root = rootId()) => {
+    const rooms = activeRooms();
+    if (rooms) {
+      if (root !== rootId()) return [];
+      const id = rooms.sidePane?.().sessionId();
+      return id ? [id] : [];
+    }
+    const card = sideCard()?.pane()?.ref;
+    return card?.rootId === root ? [...besides(root), card.sessionId] : besides(root);
   };
-  const sideFor = (id: string) => sides().find((pane) => pane.id() === id);
+  const sideFor = (ref: ScopedSessionRef) => sides().find((pane) => sameSession(pane.ref, ref));
+  const inCard = (ref: ScopedSessionRef) => sameSession(sideCard()?.pane()?.ref ?? null, ref);
   function createSide(
-    id: string,
+    ref: ScopedSessionRef,
     paneShell = sideShell,
     firstMessage?: string,
     compact?: ConversationCompact,
@@ -638,46 +609,104 @@ function App(
     let first =
       firstMessage === undefined ? undefined : { text: firstMessage, quotes: firstQuotes };
     const pane: SidePane = {
-      id: signal(id),
+      ref,
       handle: signal<ConversationSessionHandle | null>(null),
-      render: () => (
-        <If when={activeViewOwner() !== null} else={<ConversationSkeleton />}>
-          <Each of={activeViewOwner() ? [activeViewOwner()!] : []} key={(owner) => owner.key}>
-            {(owner) => {
-              const opening = first;
-              first = undefined;
-              let attached: ConversationSessionHandle | null = null;
-              cleanup(() => {
-                if (attached && pane.handle() === attached) pane.handle.set(null);
-              });
-              return owner().runtime.renderView(
-                configuration.session,
-                conversationSessionView,
-                {
-                  shell: paneShell(pane),
-                  active: () => workspaceMode() === 'conversations',
-                  firstMessage: opening?.text,
-                  firstQuotes: opening?.quotes,
-                  compact,
-                  attach(handle) {
-                    attached = handle;
-                    if (pane.handle() !== handle) pane.handle.set(handle);
-                  },
-                },
-                { loading: () => <ConversationSkeleton /> },
-              );
-            }}
-          </Each>
-        </If>
-      ),
+      render: () => {
+        const target = computed(() => viewOwner(ref.rootId));
+        return (
+          <If
+            when={target() !== null}
+            else={
+              <If when={rootsLoaded() && !work.online(ref.rootId)} else={<ConversationSkeleton />}>
+                <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 8 }}>
+                  <Text style={{ ...bodyTextStyle, color: C.secondary }}>
+                    {tr('{computer} is offline', { computer: work.computerName(ref.rootId) })}
+                  </Text>
+                  <Button
+                    accessibilityLabel={tr('Close')}
+                    onPress={() => paneShell(pane).closePane!()}
+                    style={controlStyle()}
+                  >
+                    <Text style={{ ...bodyTextStyle, color: C.text }}>{tr('Close')}</Text>
+                  </Button>
+                </View>
+              </If>
+            }
+          >
+            <Each of={target() ? [target()!] : []} key={(owner) => owner.key}>
+              {(owner) => {
+                const opening = first;
+                first = undefined;
+                let attached: ConversationSessionHandle | null = null;
+                cleanup(() => {
+                  if (attached && pane.handle() === attached) pane.handle.set(null);
+                });
+                return (
+                  <BakaNavigationProvider value={bakaNavigation}>
+                    {owner().runtime.renderView(
+                      configuration.session,
+                      conversationSessionView,
+                      {
+                        shell: paneShell(pane),
+                        active: () => workspaceSurface() === 'conversations',
+                        firstMessage: opening?.text,
+                        firstQuotes: opening?.quotes,
+                        compact,
+                        attach(handle) {
+                          attached = handle;
+                          if (pane.handle() !== handle) pane.handle.set(handle);
+                        },
+                      },
+                      { loading: () => <ConversationSkeleton /> },
+                    )}
+                  </BakaNavigationProvider>
+                );
+              }}
+            </Each>
+          </If>
+        );
+      },
     };
     return pane;
   }
   const launcherOpened = signal(false);
   const assistant = signal<SidePane | null>(null);
-  const preview = signal<ConversationPreviewHandle | null>(null);
+  const previews = signal(new Map<string, ConversationPreviewHandle>());
+  const shownRoot = signal<string | null>(null);
+  const previewRoot = () => shownRoot() ?? rootId();
+  const preview = () => previews().get(previewRoot());
+  const mainPreview = () => previews().get(rootId());
+  const previewOwner = computed(() => viewOwner(previewRoot()));
+  const overlayOwners = computed(() =>
+    conversationRoots().flatMap((id) => {
+      const owner = viewOwner(id);
+      return owner ? [{ ...owner, primary: id === rootId() }] : [];
+    }),
+  );
+  const attachPreview = (id: string, handle: ConversationPreviewHandle) => {
+    previews.update((old) => new Map(old).set(id, handle));
+    effect(() => {
+      const shown = handle.shown();
+      untracked(() => {
+        if (shown) {
+          if (previewRoot() !== id) preview()?.hide?.();
+          shownRoot.set(id);
+        } else if (shownRoot() === id) shownRoot.set(null);
+      });
+    });
+    cleanup(() => {
+      if (previews().get(id) !== handle) return;
+      if (shownRoot() === id) shownRoot.set(null);
+      previews.update((old) => {
+        const next = new Map(old);
+        next.delete(id);
+        return next;
+      });
+    });
+  };
   let alive = true;
   let navigationGeneration = 0;
+  cleanup(openPendingDraftStashScope());
   cleanup(() => {
     alive = false;
     navigationGeneration++;
@@ -710,6 +739,7 @@ function App(
     const previous = roots();
     if (JSON.stringify(previous) !== JSON.stringify(found)) roots.set(found);
     if (!rootsLoaded()) rootsLoaded.set(true);
+    prunePendingDrafts(new Set([...found.map((root) => root.rootId), localRootId]));
     const filtered = untracked(computerFilter);
     if (filtered !== null && !found.some((root) => root.rootId === filtered)) {
       computerFilter.set(null);
@@ -1019,43 +1049,45 @@ function App(
       }),
     );
   }
-  if (platform.os !== 'web') {
-    const requestedWsl = saved ? null : initialWslDistro();
-    void refreshWslEnvironments()
-      .then((envs) => {
-        if (!alive) return;
-        wslEnvs.set(envs);
-        if (saved) {
-          if (
-            saved.activeWslDistro &&
-            envs.some((e) => e.distro === saved.activeWslDistro && e.wslVersion !== 1)
-          ) {
-            void selectWslEnvironment(saved.activeWslDistro, {
-              restoreSelection: saved.selection,
-            });
-          }
-          return;
-        }
-        if (requestedWsl) {
-          void selectWslEnvironment(requestedWsl);
-          return;
-        }
-        if (!nativeHost.initialSession) {
-          void Storage.getItem(wslEnvKey)
-            .then((storedDistro) => {
-              if (!alive || !storedDistro || navigationGeneration !== 0) return;
-              if (envs.some((e) => e.distro === storedDistro && e.wslVersion !== 1)) {
-                void selectWslEnvironment(storedDistro);
+  const restoredWsl =
+    platform.os !== 'web'
+      ? refreshWslEnvironments()
+          .then((envs) => {
+            if (!alive) return;
+            wslEnvs.set(envs);
+            if (saved) {
+              if (
+                saved.activeWslDistro &&
+                envs.some((e) => e.distro === saved.activeWslDistro && e.wslVersion !== 1)
+              ) {
+                void selectWslEnvironment(saved.activeWslDistro, {
+                  restoreSelection: saved.selection,
+                });
               }
-            })
-            .catch(() => {});
-        }
-      })
-      .catch(() => {});
-  }
-  if (!saved && !nativeHost.initialSession && !initialWslDistro()) {
-    void Storage.getItem(routeKey)
-      .then((stored) => {
+              return;
+            }
+            if (requestedWsl) {
+              if (navigationGeneration === 0) void selectWslEnvironment(requestedWsl);
+              return;
+            }
+            if (!nativeHost.initialSession && envs.length) {
+              return Storage.getItem(wslEnvKey)
+                .then((storedDistro) => {
+                  if (!alive || !storedDistro || navigationGeneration !== 0) return;
+                  if (envs.some((e) => e.distro === storedDistro && e.wslVersion !== 1)) {
+                    landing.set(false);
+                    void selectWslEnvironment(storedDistro);
+                  }
+                })
+                .catch(() => {});
+            }
+          })
+          .catch(reportRoots)
+      : Promise.resolve();
+  const routeReady = signal(!landing());
+  if (!saved?.selection && !nativeHost.initialSession && !requestedWsl) {
+    void Promise.all([Storage.getItem(routeKey), restoredWsl])
+      .then(([stored]) => {
         if (!stored || !alive || navigationGeneration !== 0 || activeWslDistro() !== null) return;
         const route: unknown = JSON.parse(stored);
         if (
@@ -1068,10 +1100,19 @@ function App(
           (route.sessionId === null || typeof route.sessionId === 'string') &&
           (route.kind === 'room' || route.kind === 'agent')
         ) {
-          selection.set({ rootId: route.rootId, sessionId: route.sessionId, kind: route.kind });
+          landing.set(false);
+          const next: Selection = {
+            rootId: route.rootId,
+            sessionId: route.sessionId,
+            kind: route.kind,
+          };
+          selection.set(next);
         }
       })
-      .catch(reportRoots);
+      .catch(reportRoots)
+      .finally(() => {
+        if (alive) routeReady.set(true);
+      });
   }
   const persistSelection = (next: Selection) => {
     const nextRoot = roots().find((root) => root.rootId === next.rootId);
@@ -1158,22 +1199,31 @@ function App(
   });
   const hasMultiComputer = () =>
     roots().length > 1 || wslEnvs().length > 0 || platform.os === 'web';
-  const rootCatalog = createRootCatalog(
-    () => hasMultiComputer() && workspaceMode() === 'conversations' && !settingsOpened(),
-    roots,
-    checkConnections,
-    {
-      excludeCatalogRootId: () => (platform.os === 'web' ? null : localRootId),
-      selectedRef: scopedSelection,
-    },
-  );
+  const rootCatalog = createRootCatalog(hasMultiComputer, roots, checkConnections, {
+    excludeCatalogRootId: () => (platform.os === 'web' ? null : localRootId),
+    desktopWorkbench,
+  });
   checkConnections();
   const mainWindow = desktopAvailable ? currentWindow() : null;
   if (mainWindow) {
+    void initializeInputSourcePreferences().then(() => {
+      if (alive && Boolean(mainWindow.state()?.focused)) {
+        inputSourcePreferences.onMainWindowFocus();
+      }
+    });
+    let wasActive = lifecycle() === 'active';
+    effect(() => {
+      const active = lifecycle() === 'active';
+      if (!active && wasActive) {
+        inputSourcePreferences.onApplicationDeactivate();
+      }
+      wasActive = active;
+    });
     let wasFocused = Boolean(mainWindow.state()?.focused);
     effect(() => {
       const focused = Boolean(mainWindow.state()?.focused);
       if (focused && !wasFocused) {
+        inputSourcePreferences.onMainWindowFocus();
         if (hasRemote()) {
           void Promise.resolve()
             .then(notifyNetworkChange)
@@ -1183,6 +1233,8 @@ function App(
         } else if (hasMultiComputer()) {
           checkConnections();
         }
+      } else if (!focused && wasFocused) {
+        inputSourcePreferences.onMainWindowBlur();
       }
       wasFocused = focused;
     });
@@ -1191,35 +1243,47 @@ function App(
   // A side question's card beside the selected conversation: first where it is
   // asked, then its conversation. One at a time; it stays with that conversation.
   type SideCard = {
-    parent: string | null;
+    parent: Selection;
     /** Optional vertical page coordinate (px) where the side chat was triggered. */
     anchorTop?: number;
+    /** Passages quoted by this card while its first question is still being composed. */
+    quotes?: readonly QuoteRef[];
     /** Its conversation, once the question is asked. */
     pane: Signal<SidePane | null>;
     render(): JSX.Element;
   };
   const sideCard = signal<SideCard | null>(null);
-  const previewShown = () => preview()?.shown() ?? false;
+  const pendingSideQuotes = (): readonly QuoteRef[] => {
+    const card = sideCard();
+    return card !== null &&
+      card.pane() === null &&
+      card.parent.rootId === rootId() &&
+      card.parent.sessionId === selected()
+      ? (card.quotes ?? [])
+      : [];
+  };
+  const previewShown = () => panel.current() !== null || (preview()?.shown() ?? false);
   const previewFullscreen = () =>
     platform.idiom !== 'terminal' &&
     canDockPreview() &&
     (preview()?.shown() ?? false) &&
     (preview()?.fullscreen?.() ?? false);
   const closePreview = () => {
-    preview()?.close();
+    if (panel.current()) panel.close();
+    else preview()?.close();
   };
   const previewDialog = createPreviewDialog({
     shown: previewShown,
     suppressed: () =>
       settingsOpened() ||
-      workspaceMode() !== 'conversations' ||
+      workspaceSurface() !== 'conversations' ||
       (preview()?.modalSuppressed() ?? false),
   });
   const conversationLayout = computed(() =>
     workbenchLayout(
       sidebarWidth(),
       previewFullscreen() ? 0 : sides().length,
-      previewShown() && !previewFullscreen(),
+      previewShown() && !previewFullscreen() && (!panel.current() || canDockPreview()),
     ),
   );
   const sideRoom = () => conversationLayout().sideLimit;
@@ -1227,7 +1291,9 @@ function App(
   const preferredSide = () => {
     if (!previewShown() || !canDockPreview()) return -1;
     const id = preview()?.selectionConversation?.()?.sessionId;
-    return id ? sides().findIndex((pane) => pane.id() === id) : -1;
+    return id
+      ? sides().findIndex((pane) => sameSession(pane.ref, agentRef(id, previewRoot())))
+      : -1;
   };
   const sideVisible = (index: number) => sidePaneVisible(index, visibleSides(), preferredSide());
   const launcherClosed = () =>
@@ -1236,11 +1302,11 @@ function App(
       launcherOpened.set(false);
     });
   const closeLauncher = async (
-    expectedSessionId?: string,
+    expected?: ScopedSessionRef,
     current = () => true,
   ): Promise<boolean> => {
     const pane = assistant();
-    if (expectedSessionId !== undefined && pane?.id() !== expectedSessionId) return true;
+    if (expected && !sameSession(pane?.ref ?? null, expected)) return true;
     if (pane) {
       if (blocked()) return false;
       try {
@@ -1250,24 +1316,25 @@ function App(
         console.warn('Could not close the quick launcher conversation:', reason);
         return false;
       }
-      if (expectedSessionId !== undefined && assistant()?.id() !== expectedSessionId) return true;
+      if (expected && !sameSession(assistant()?.ref ?? null, expected)) return true;
     }
     if (!current() || assistant() !== pane) return false;
     launcherClosed();
     return true;
   };
   // A conversation is open in one pane at a time, and the popup is one of them.
-  const releaseAssistant = (id: string | null, current?: () => boolean) =>
-    id !== null && assistant()?.id() === id ? closeLauncher(id, current) : Promise.resolve(true);
-  const openElsewhere = (id: string) =>
-    sideFor(id) !== undefined || assistant()?.id() === id || sideCard()?.pane()?.id() === id;
-  const clearMainSession = async (expected: string): Promise<boolean> => {
-    if (selected() !== expected) return true;
+  const inAssistant = (ref: ScopedSessionRef) => sameSession(assistant()?.ref ?? null, ref);
+  const releaseAssistant = (ref: ScopedSessionRef | null, current?: () => boolean) =>
+    ref && inAssistant(ref) ? closeLauncher(ref, current) : Promise.resolve(true);
+  const openElsewhere = (ref: ScopedSessionRef) =>
+    sideFor(ref) !== undefined || inAssistant(ref) || inCard(ref);
+  const clearMainSession = async (expected: ScopedSessionRef): Promise<boolean> => {
+    if (!sameSession(scopedSelection(), expected)) return true;
     if (!alive || blocked()) return false;
     const owner = session();
     try {
       if (owner && !(await owner.leave())) return false;
-      if (selected() !== expected) return true;
+      if (!sameSession(scopedSelection(), expected)) return true;
       if (!alive || blocked()) return false;
       setSelection({ ...selection(), sessionId: null });
       return true;
@@ -1276,44 +1343,58 @@ function App(
       return false;
     }
   };
-  const { flushSessionDraft, sessionRemoved, sessionChanged } = createPaneSessionCoordinator(() => [
-    {
-      sessionId: selected,
-      handle: session,
-      close: (expected) => clearMainSession(expected),
-    },
-    ...sides().map((pane) => ({
-      sessionId: pane.id,
-      handle: pane.handle,
-      close: (expected: string) => openSide(pane, null, expected),
-    })),
-    ...(sideCard()?.pane()
-      ? [
-          {
-            sessionId: sideCard()!.pane()!.id,
-            handle: sideCard()!.pane()!.handle,
-            close: (expected: string) => closeSideCard(expected),
-          },
-        ]
-      : []),
-    ...(assistant()
-      ? [
-          {
-            sessionId: assistant()!.id,
-            handle: assistant()!.handle,
-            close: (expected: string) => closeLauncher(expected),
-          },
-        ]
-      : []),
-    ...(roomWorkspace()?.agentPane ? [roomWorkspace()!.agentPane!()] : []),
-  ]);
+  const paneSessions = (root: () => string) =>
+    createPaneSessionCoordinator(() => {
+      const id = root();
+      const main = rootId() === id;
+      const card = sideCard()?.pane();
+      const launcher = assistant();
+      return [
+        ...(main
+          ? [
+              {
+                sessionId: selected,
+                handle: session,
+                close: (expected: string) => clearMainSession(agentRef(expected, id)),
+              },
+            ]
+          : []),
+        ...sides()
+          .filter((pane) => pane.ref.rootId === id)
+          .map((pane) => ({
+            sessionId: () => pane.ref.sessionId,
+            handle: pane.handle,
+            close: () => openSide(pane, null),
+          })),
+        ...(card?.ref.rootId === id
+          ? [
+              {
+                sessionId: () => card.ref.sessionId,
+                handle: card.handle,
+                close: () => closeSideCard(card.ref),
+              },
+            ]
+          : []),
+        ...(launcher?.ref.rootId === id
+          ? [
+              {
+                sessionId: () => launcher.ref.sessionId,
+                handle: launcher.handle,
+                close: () => closeLauncher(launcher.ref),
+              },
+            ]
+          : []),
+        ...(main && roomWorkspace()?.sidePane ? [roomWorkspace()!.sidePane!()] : []),
+      ];
+    });
+  const { flushSessionDraft, sessionRemoved, sessionChanged } = paneSessions(rootId);
   const closeSideCard = async (
-    expectedSessionId?: string,
+    expected?: ScopedSessionRef,
     current = () => true,
   ): Promise<boolean> => {
     const card = sideCard();
     if (card === null) return true;
-    if (expectedSessionId !== undefined && card.pane()?.id() !== expectedSessionId) return true;
+    if (expected && !inCard(expected)) return true;
     try {
       const owner = card.pane()?.handle();
       if (owner && !(await owner.leave(current))) return false;
@@ -1321,22 +1402,22 @@ function App(
       console.warn('Could not close the side question:', reason);
       return false;
     }
-    if (expectedSessionId !== undefined && sideCard()?.pane()?.id() !== expectedSessionId)
-      return true;
+    if (expected && !inCard(expected)) return true;
     if (!current()) return false;
     if (sideCard() === card) sideCard.set(null);
     return true;
   };
-  const sidePane = (id: string, first?: { text: string; quotes: readonly QuoteRef[] }) =>
+  const sidePane = (ref: ScopedSessionRef, first?: { text: string; quotes: readonly QuoteRef[] }) =>
     createSide(
-      id,
+      ref,
       (self) => ({
         ...sideShell(self),
         visible: shell.visible,
         paneVisible: conversationPaneVisible,
         previewDocked: () => false,
         // What a side question links to opens in the window, not in its card.
-        openSession: (next) => (next === self.id() ? Promise.resolve(true) : openSession(next)),
+        openSession: (next) =>
+          next === self.ref.sessionId ? Promise.resolve(true) : openSessionOn(ref.rootId, next),
         closePane: () => void closeSideCard(),
       }),
       first?.text,
@@ -1345,8 +1426,8 @@ function App(
         expand: () =>
           void closeSideCard().then((closed) => {
             if (!closed) return;
-            if (sideRoom() > 0) openBeside(id);
-            else void openSession(id);
+            if (sideRoom() > 0) openBeside(ref);
+            else void openSessionOn(ref.rootId, ref.sessionId);
           }),
         side: {
           attach: (reference) => session()?.appendToDraft?.(reference) ?? false,
@@ -1357,11 +1438,13 @@ function App(
     );
   const askBeside = (request: SideQuestionRequest) => {
     if (!alive || blocked()) return;
+    const parent = selection();
     void closeSideCard().then((closed) => {
-      if (!closed || !alive || blocked()) return;
+      if (!closed || !alive || blocked() || selection() !== parent) return;
       const card: SideCard = {
-        parent: selected(),
+        parent,
         anchorTop: request.anchorTop,
+        quotes: request.quotes,
         pane: signal<SidePane | null>(null),
         // The card stays as its question becomes a conversation.
         render: () => (
@@ -1374,7 +1457,12 @@ function App(
                   ask={async (text) => {
                     const id = await request.ask(text);
                     if (alive && sideCard() === card)
-                      card.pane.set(sidePane(id, { text, quotes: request.quotes }));
+                      card.pane.set(
+                        sidePane(agentRef(id, parent.rootId), {
+                          text,
+                          quotes: request.quotes,
+                        }),
+                      );
                     // The card closed while its conversation was created: the
                     // question is never sent, so no empty side question stays.
                     else
@@ -1403,28 +1491,38 @@ function App(
   const isUnavailableSession = (reason: unknown): boolean =>
     reason === 'agent_session_unavailable' ||
     (reason instanceof Error && reason.message === 'agent_session_unavailable');
-  const openSideQuestion = async (id: string, parent = selected()): Promise<boolean> => {
+  const openSideQuestion = async (ref: ScopedSessionRef, parent = selected()): Promise<boolean> => {
+    const { rootId: root, sessionId: id } = ref;
     const opening = ++sideOpening;
     const generation = ++navigationGeneration;
     const current = () =>
       alive && !blocked() && opening === sideOpening && navigationGeneration === generation;
     if (!current() || parent === null || id === parent) return false;
     const shown = sideCard();
-    const needsRoute =
-      parent !== selected() || workspaceMode() !== 'conversations' || settingsOpened();
-    if (shown?.parent === parent && shown.pane()?.id() === id && selected() === parent)
-      return !needsRoute || ((await openSessionOn(rootId(), parent, { generation })) && current());
+    const atParent = () => root === rootId() && parent === selected();
+    const needsRoute = !atParent() || workspaceSurface() !== 'conversations' || settingsOpened();
+    if (shown?.parent.sessionId === parent && inCard(ref) && atParent())
+      return !needsRoute || ((await openSessionOn(root, parent, { generation })) && current());
     let parentKind: 'agent' | 'room' | undefined;
-    if (parent !== selected()) {
+    if (!atParent()) {
       try {
-        parentKind = session()
-          ? await session()!.kind(parent)
-          : (await rootClient(rootId()).query('agent', 'observe', { sessionId: parent })).session
-              .kind;
+        if (root === rootId() && session()) {
+          parentKind = await session()!.kind(parent);
+        } else if (qualifiedRoomSession(parent)) {
+          parentKind = 'room';
+        } else {
+          const meta = (
+            await rootClient(root).query('agent', 'sessionMetadata', {
+              sessionIds: [parent],
+            })
+          ).sessions[0];
+          if (!meta) throw new Error('agent_session_unavailable');
+          parentKind = meta.kind;
+        }
       } catch (reason) {
         if (!current()) return false;
         if (isUnavailableSession(reason)) {
-          return openSessionOn(rootId(), id, { generation });
+          return openSessionOn(root, id, { generation });
         }
         reportRoots(reason);
         return false;
@@ -1434,29 +1532,29 @@ function App(
     if (
       !(await closeSideCard(undefined, current)) ||
       !current() ||
-      !(await releaseAssistant(id, current)) ||
+      !(await releaseAssistant(ref, current)) ||
       !current()
     )
       return false;
-    const from = sideFor(id);
-    if (from && (!(await openSide(from, null, id, current)) || !current())) return false;
+    const from = sideFor(ref);
+    if (from && (!(await openSide(from, null, current)) || !current())) return false;
     if (
       needsRoute &&
-      (!(await openSessionOn(rootId(), parent, { generation, kind: parentKind })) || !current())
+      (!(await openSessionOn(root, parent, { generation, kind: parentKind })) || !current())
     )
       return false;
     if (
       !current() ||
-      selected() !== parent ||
-      workspaceMode() !== 'conversations' ||
+      !atParent() ||
+      workspaceSurface() !== 'conversations' ||
       settingsOpened() ||
       sideCard() !== null ||
-      openElsewhere(id)
+      openElsewhere(ref)
     )
       return false;
-    const pane = sidePane(id);
+    const pane = sidePane(ref);
     sideCard.set({
-      parent,
+      parent: selection(),
       pane: signal<SidePane | null>(pane),
       render: () => <SideCardFrame>{pane.render()}</SideCardFrame>,
     });
@@ -1464,43 +1562,183 @@ function App(
   };
   effect(() => {
     const card = sideCard();
-    if (card !== null && card.parent !== selected()) void closeSideCard();
+    if (card !== null && (card.parent.rootId !== rootId() || card.parent.sessionId !== selected()))
+      void closeSideCard();
   });
+  const previewOverlay = () =>
+    platform.idiom !== 'terminal' &&
+    previewShown() &&
+    !previewFullscreen() &&
+    !conversationLayout().previewDocked;
+  const effectivePreviewShown = () => previewShown() || Boolean(preview()?.stageShown?.());
+  const effectivePreviewOverlay = (sideCount: number) =>
+    platform.idiom !== 'terminal' &&
+    effectivePreviewShown() &&
+    !workbenchLayout(sidebarWidth(), sideCount, effectivePreviewShown()).previewDocked;
+  const sideCurrentlyVisible = (index: number) =>
+    !previewFullscreen() && !previewOverlay() && sideVisible(index);
+  const revealExistingSide = (ref: ScopedSessionRef): boolean => {
+    const fullscreen = previewFullscreen();
+    const targetLayout = fullscreen
+      ? workbenchLayout(sidebarWidth(), sides().length, previewShown())
+      : conversationLayout();
+    const targetPreviewOverlay =
+      platform.idiom !== 'terminal' && previewShown() && !targetLayout.previewDocked;
+    if (targetPreviewOverlay) return false;
+
+    const existing = sideFor(ref);
+    if (existing) {
+      const existingIndex = sides().indexOf(existing);
+      if (existingIndex < 0) return false;
+      const targetSlots = targetLayout.sideOverlay ? 1 : targetLayout.slots;
+      const targetPreferred = targetLayout.previewDocked ? preferredSide() : -1;
+      const plan = planExistingSideReveal(sides(), existingIndex, {
+        visibleSlots: targetSlots,
+        preferred: targetPreferred,
+        previewFullscreen: fullscreen,
+        previewOverlay: targetPreviewOverlay,
+      });
+      if (plan.kind !== 'reveal') return false;
+      batch(() => {
+        if (plan.exitPreviewFullscreen) preview()?.setFullscreen?.(false);
+        if (plan.promoted) sides.set(plan.promoted);
+      });
+      existing.handle()?.revealConversation?.();
+      return true;
+    }
+    if (inCard(ref)) {
+      if (targetLayout.sideOverlay) return false;
+      if (fullscreen) preview()?.setFullscreen?.(false);
+      sideCard()?.pane()?.handle()?.revealConversation?.();
+      return true;
+    }
+    return false;
+  };
+  const leavePrimaryAutomations = async (): Promise<boolean> => {
+    const guard = mainPreview()?.leaveAutomations;
+    if (guard) return guard();
+    return !session()?.automationsOpen?.();
+  };
+  const revealPrimaryConversation = async (current = () => true): Promise<boolean> => {
+    if (!alive || blocked() || !current()) return false;
+    const targetSelection = selection();
+    if (previewOverlay() || effectivePreviewOverlay(0)) return false;
+    const overlayPanes = workbenchLayout(sidebarWidth(), sides().length, effectivePreviewShown())
+      .sideOverlay
+      ? [...sides()]
+      : [];
+    for (const overlayPane of overlayPanes) {
+      const overlayHandle = overlayPane.handle();
+      if (overlayHandle && !(await overlayHandle.leave(current))) return false;
+      if (!alive || blocked() || !current() || selection() !== targetSelection) return false;
+    }
+    if (effectivePreviewOverlay(0)) return false;
+    if (!(await leavePrimaryAutomations())) return false;
+    if (!alive || blocked() || !current() || selection() !== targetSelection || previewOverlay()) {
+      return false;
+    }
+    const closed = new Set(overlayPanes);
+    const remaining = sides().filter((side) => !closed.has(side));
+    if (
+      remaining.length > 0 &&
+      workbenchLayout(sidebarWidth(), remaining.length, previewShown()).sideOverlay
+    ) {
+      return false;
+    }
+    batch(() => {
+      if (overlayPanes.length > 0) sides.set(remaining);
+      if (previewFullscreen()) preview()?.setFullscreen?.(false);
+    });
+    session()?.revealConversation?.();
+    return true;
+  };
   const openSide = async (
     pane: SidePane,
-    id: string | null,
-    expectedCurrent?: string,
+    ref: ScopedSessionRef | null,
     current = () => true,
   ): Promise<boolean> => {
-    if (expectedCurrent !== undefined && pane.id() !== expectedCurrent) return true;
-    if (!alive || blocked() || !(await releaseAssistant(id, current)) || !current()) return false;
-    const original = pane.id();
-    if (expectedCurrent !== undefined && original !== expectedCurrent) return true;
+    if (!alive || blocked() || !(await releaseAssistant(ref, current)) || !current()) return false;
+    const changed = !sameSession(ref, pane.ref);
+    if (ref !== null && changed) {
+      const currentIndex = sides().indexOf(pane);
+      if (currentIndex < 0 || !sideCurrentlyVisible(currentIndex)) return false;
+      if (sideFor(ref) || inCard(ref)) {
+        return revealExistingSide(ref);
+      }
+    }
     const owner = pane.handle();
     try {
-      if (id !== original && owner && !(await owner.leave(current))) return false;
-      if (expectedCurrent !== undefined && pane.id() !== expectedCurrent) return true;
+      if (changed && owner && !(await owner.leave(current))) return false;
       const index = sides().indexOf(pane);
-      if (
-        !alive ||
-        !current() ||
-        blocked() ||
-        index < 0 ||
-        pane.id() !== original ||
-        (id !== null &&
-          id !== original &&
-          (!sideVisible(index) || id === selected() || openElsewhere(id)))
-      )
-        return false;
+      if (!alive || !current() || blocked() || index < 0) return false;
+      if (ref !== null && changed) {
+        if (!sideCurrentlyVisible(index)) return false;
+        if (sameSession(ref, scopedSelection())) {
+          if (effectivePreviewOverlay(0)) return false;
+          const remainingIfOnlyThis = sides().filter((side) => side !== pane);
+          const stillCoveredByOverlay =
+            remainingIfOnlyThis.length > 0 &&
+            workbenchLayout(sidebarWidth(), remainingIfOnlyThis.length, effectivePreviewShown())
+              .sideOverlay;
+          const extraPanesToClose = stillCoveredByOverlay ? remainingIfOnlyThis : [];
+          for (const extraPane of extraPanesToClose) {
+            const extraHandle = extraPane.handle();
+            if (extraHandle && !(await extraHandle.leave(current))) return false;
+            if (
+              !alive ||
+              !current() ||
+              blocked() ||
+              sides().indexOf(pane) < 0 ||
+              !sameSession(ref, scopedSelection())
+            ) {
+              return false;
+            }
+          }
+          if (effectivePreviewOverlay(0)) return false;
+          if (!(await leavePrimaryAutomations())) return false;
+          const postIndex = sides().indexOf(pane);
+          if (
+            !alive ||
+            !current() ||
+            blocked() ||
+            postIndex < 0 ||
+            !sameSession(ref, scopedSelection()) ||
+            previewOverlay()
+          ) {
+            return false;
+          }
+          const panesToClose = new Set<SidePane>([pane, ...extraPanesToClose]);
+          const nextSides = sides().filter((side) => !panesToClose.has(side));
+          if (
+            nextSides.length > 0 &&
+            workbenchLayout(sidebarWidth(), nextSides.length, previewShown()).sideOverlay
+          ) {
+            return false;
+          }
+          batch(() => {
+            sides.set(nextSides);
+            if (previewFullscreen()) preview()?.setFullscreen?.(false);
+          });
+          session()?.revealConversation?.();
+          return true;
+        }
+        if (sideFor(ref) || inCard(ref)) {
+          return revealExistingSide(ref);
+        }
+        if (openElsewhere(ref)) return false;
+      }
+      if (ref !== null && changed && ref.kind === 'room') {
+        roomWorkspace()?.evictRoom?.(ref.sessionId);
+      }
       batch(() => {
-        if (id === null) {
+        if (ref === null) {
           sides.set(sides().filter((side) => side !== pane));
         } else {
           const room = sideRoom();
           const destination = Math.min(index, Math.max(0, room - 1));
-          if (id !== original || index !== destination) {
+          if (changed || index !== destination) {
             const next = sides().filter((side) => side !== pane);
-            next.splice(destination, 0, id === original ? pane : createSide(id));
+            next.splice(destination, 0, changed ? createSide(ref) : pane);
             sides.set(next);
           }
         }
@@ -1512,30 +1750,42 @@ function App(
     }
   };
   const pendingAutomations = signal<{ rootId: string; sessionId: string | null } | null>(null);
-  type WslDestination = 'bot' | 'automations' | 'rooms';
+  type PendingDraftRequest =
+    | {
+        kind: 'explicit';
+        rootId: string;
+        workspace: AgentWorkspaceSelection;
+        label?: string;
+      }
+    | {
+        kind: 'default';
+        rootId: string;
+      };
+  const pendingDraft = signal<PendingDraftRequest | null>(null);
+  type WslDestination = 'baka' | 'automations' | 'rooms';
   const pendingWsl = signal<{ destination: WslDestination; distro: string } | null>(null);
   const activatingFor = (destination: WslDestination) => {
     const pending = pendingWsl();
     return pending?.destination === destination ? pending.distro : null;
   };
-  const pendingOpenBot = new Map<string, Promise<string | null>>();
+  const pendingOpenBaka = new Map<string, Promise<string | null>>();
 
-  const ensureBotSession = (targetRootId: string): Promise<string | null> => {
-    const inFlight = pendingOpenBot.get(targetRootId);
+  const ensureBakaSession = (targetRootId: string): Promise<string | null> => {
+    const inFlight = pendingOpenBaka.get(targetRootId);
     if (inFlight) return inFlight;
     const task = (async (): Promise<string | null> => {
       const mountedSession = activeViewOwner()?.rootId === targetRootId ? session() : null;
-      if (mountedSession?.openBot) {
-        return await mountedSession.openBot();
+      if (mountedSession?.openBaka) {
+        return await mountedSession.openBaka();
       }
       const targetRoot = roots().find((root) => root.rootId === targetRootId);
       const value =
         targetRoot?.kind === 'remote'
-          ? botOpens.get(targetRootId, 'openBot')
-            ? await botOpens.retry(targetRootId, 'openBot')
-            : await botOpens.start(targetRootId, 'openBot', {})
+          ? bakaOpens.get(targetRootId, 'openBaka')
+            ? await bakaOpens.retry(targetRootId, 'openBaka')
+            : await bakaOpens.start(targetRootId, 'openBaka', {})
           : await (async () => {
-              const reply = await mutateRoot(rootWrite(targetRootId, 'openBot', {}));
+              const reply = await mutateRoot(rootWrite(targetRootId, 'openBaka', {}));
               if (reply.kind === 'rejected') throw new Error(reply.error);
               return reply.value;
             })();
@@ -1546,9 +1796,9 @@ function App(
       }
       return value.sessionId;
     })().finally(() => {
-      if (pendingOpenBot.get(targetRootId) === task) pendingOpenBot.delete(targetRootId);
+      if (pendingOpenBaka.get(targetRootId) === task) pendingOpenBaka.delete(targetRootId);
     });
-    pendingOpenBot.set(targetRootId, task);
+    pendingOpenBaka.set(targetRootId, task);
     return task;
   };
 
@@ -1564,15 +1814,40 @@ function App(
     });
   });
 
+  effect(() => {
+    const targetDraft = pendingDraft();
+    const owner = activeViewOwner();
+    const currentSession = session();
+    if (!targetDraft || !owner || !currentSession) return;
+    if (owner.rootId !== targetDraft.rootId) return;
+    untracked(() => {
+      const apply =
+        targetDraft.kind === 'default'
+          ? currentSession.newConversation?.({ fromDraft: false })
+          : currentSession.openDraft?.(targetDraft.workspace, targetDraft.label);
+      if (!apply) {
+        if (pendingDraft() === targetDraft) pendingDraft.set(null);
+        return;
+      }
+      void Promise.resolve(apply).finally(() => {
+        if (alive && pendingDraft() === targetDraft) pendingDraft.set(null);
+      });
+    });
+  });
+
   const switchSelection = async (
     next: Selection,
     isLatest: () => boolean,
     options?: {
       preserveStageOpen?: boolean;
+      directDraft?: boolean;
       anchor?: RecallAnchor;
+
       automations?: { rootId: string; sessionId: string | null } | null;
+      draft?: PendingDraftRequest | null;
     },
   ) => {
+    if (!panel.canLeave()) return false;
     cancelRoomOpen();
     if (!options?.preserveStageOpen) cancelStageOpen();
     const original = selection();
@@ -1595,25 +1870,34 @@ function App(
         if (!current()) return false;
         // Rooms stays mounted while Conversations shows; its side conversation must not, or the
         // session would be open in two panes.
-        const side = leavingPanes ? undefined : roomWorkspace()?.agentPane?.();
+        const side = roomWorkspace()?.sidePane?.();
         const sideId = side?.sessionId() ?? null;
-        if (side && sideId !== null && !(await side.close(sideId))) return false;
+        if (
+          side &&
+          sideId !== null &&
+          (!leavingPanes || (!changesRoot && next.sessionId === sideId)) &&
+          !(await side.close(sideId))
+        )
+          return false;
         if (!current()) return false;
       }
       if (!leavingPanes) {
         const id = next.sessionId;
-        if (!current() || !(await releaseAssistant(id, current))) return false;
-        if (id !== null) {
-          const from = sideFor(id);
-          if (from && !(await openSide(from, null, id, current))) return false;
-          if (sideCard()?.pane()?.id() === id && !(await closeSideCard(id, current))) return false;
+        const ref = id === null ? null : { ...next, sessionId: id };
+        if (!current() || !(await releaseAssistant(ref, current))) return false;
+        if (ref) {
+          const from = sideFor(ref);
+          if (from && !(await openSide(from, null, current))) return false;
+          if (inCard(ref) && !(await closeSideCard(ref, current))) return false;
         }
         if (!current()) return false;
         const leavingAutomations =
           !options?.automations &&
           (pendingAutomations() !== null || Boolean(session()?.automationsOpen?.()));
         if (
-          (id !== original.sessionId || leavingAutomations) &&
+          (id !== original.sessionId ||
+            (id === null && directDraft() !== Boolean(options?.directDraft)) ||
+            leavingAutomations) &&
           session() &&
           !(await session()!.leave(current))
         )
@@ -1626,11 +1910,11 @@ function App(
         original.kind === 'agent' &&
         (leavingPanes || (original.sessionId !== next.sessionId && !session()))
       ) {
-        const stage = preview();
+        const stage = mainPreview();
         if (stage?.confirmLeaveSession) {
-          const valid = () => current() && preview() === stage;
+          const valid = () => current() && mainPreview() === stage;
           const ids = leavingPanes
-            ? [original.sessionId, ...besides(), sideCard()?.pane()?.id()]
+            ? [original.sessionId, ...besides(), sideCard()?.pane()?.ref.sessionId]
             : [original.sessionId];
           for (const id of ids) {
             if (id && !(await stage.confirmLeaveSession(id, valid))) return false;
@@ -1643,12 +1927,9 @@ function App(
       if (changesRoot) {
         preview()?.hide?.();
         batch(() => {
-          sides.set([]);
           sideCard.set(null);
           session.set(null);
-          preview.set(null);
           roomWorkspace.set(null);
-          roomsRoot.set(next.kind === 'room' ? next.rootId : null);
         });
       } else if (
         original.kind === 'room' &&
@@ -1660,14 +1941,21 @@ function App(
         // selection below opens it.
         if (!(await roomWorkspace()!.open(next.sessionId)) || !isLatest()) return false;
       }
-      if (next.kind === 'agent' && next.sessionId !== original.sessionId) lastAgent.set(next);
+      if (next.kind === 'agent' && (changesRoot || next.sessionId !== original.sessionId))
+        lastAgent.set(next);
       else if (changesRoot) lastAgent.set(null);
       const nextRoot = roots().find((root) => root.rootId === next.rootId);
       batch(() => {
         resetSettingsClosedState();
         activatingWsl.set(null);
         wslError.set(null);
+        landing.set(false);
+        menuOpen.set(false);
+        if (leavingPanes) sides.set([]);
+        panel.dismiss();
+        directDraft.set(Boolean(options?.directDraft));
         pendingAutomations.set(options?.automations ?? null);
+        pendingDraft.set(options?.draft ?? null);
         pendingWsl.set(null);
         if (next.kind === 'agent' && preferredSide() >= 0)
           preview()?.selectionConversation?.()?.dismiss();
@@ -1703,8 +1991,17 @@ function App(
           ? 'agent'
           : targetRoot === rootId() && session()
             ? await session()!.kind(id)
-            : (await rootClient(targetRoot).query('agent', 'observe', { sessionId: id })).session
-                .kind);
+            : qualifiedRoomSession(id)
+              ? 'room'
+              : await (async () => {
+                  const meta = (
+                    await rootClient(targetRoot).query('agent', 'sessionMetadata', {
+                      sessionIds: [id],
+                    })
+                  ).sessions[0];
+                  if (!meta) throw new Error('agent_session_unavailable');
+                  return meta.kind;
+                })());
       if (
         !current() ||
         !(await switchSelection({ rootId: targetRoot, sessionId: id, kind }, current))
@@ -1736,9 +2033,30 @@ function App(
       });
     });
   }
-  const openScoped = async (ref: Selection, anchor?: RecallAnchor) => {
+  const openScoped = async (
+    ref: Selection,
+    anchor?: RecallAnchor,
+    homeRoomSessionId?: string | null,
+  ) => {
     const generation = ++navigationGeneration;
     const current = () => alive && !blocked() && navigationGeneration === generation;
+    if (
+      homeRoomSessionId &&
+      ref.sessionId &&
+      !terminal &&
+      workbenchLayout(sidebarWidth(), 0, false).sideLimit > 0
+    ) {
+      if (
+        !(await openSessionOn(ref.rootId, homeRoomSessionId, { kind: 'room', generation })) ||
+        !current()
+      )
+        return false;
+      const beside = roomWorkspace()?.openBeside;
+      if (beside) {
+        beside(ref.sessionId, anchor);
+        return true;
+      }
+    }
     const opened = await switchSelection(ref, current, { anchor });
     if (opened && current() && target()?.rootId !== ref.rootId) chooseTarget(ref.rootId);
     return opened;
@@ -1751,38 +2069,43 @@ function App(
   });
   const resolveFeatureTargetRoot = (explicitRootId?: string | null): string | null =>
     explicitRootId ?? resolveMultiComputerTargetRoot(computerTarget());
-  const openBotOn = (explicitRootId?: string | null) => {
-    if (!alive || blocked()) return;
-    const targetRootId = resolveFeatureTargetRoot(explicitRootId);
-    if (!targetRootId) return;
+  const openBakaOn = async (explicitRootId?: string | null) => {
+    if (!alive || blocked()) return false;
+    const targetRootId = resolveFeatureTargetRoot(
+      explicitRootId ?? (desktopWorkbench ? managerRootId() : null),
+    );
+    if (!targetRootId) return false;
     const generation = ++navigationGeneration;
     const current = () => alive && !blocked() && navigationGeneration === generation;
-    if (isCompactViewport()) setSidebarExpanded(false);
-    void (async () => {
-      try {
-        const opened = await selectBotOnRoot({
-          rootId: targetRootId,
-          activeSessionId: () => {
-            const state = rootCatalog.botStates().get(targetRootId);
-            if (state) return state.activeSessionId;
-            return activeViewOwner()?.rootId === targetRootId
-              ? (session()?.activeBotSessionId?.() ?? null)
-              : null;
-          },
-          ensureBotSession,
-          switchSelection,
-          current,
-        });
-        if (opened && current() && target()?.rootId !== targetRootId) chooseTarget(targetRootId);
-      } catch (reason) {
-        if (alive) {
-          toast.show({
-            tone: 'danger',
-            message: renderText(errorText(reason, 'Could not open the conversation.')),
-          });
-        }
+    if (isCompactViewport() || menuOpen()) setSidebarExpanded(false);
+    try {
+      const opened = await selectBakaOnRoot({
+        rootId: targetRootId,
+        activeSessionId: () => {
+          const state = rootCatalog.bakaStates().get(targetRootId);
+          if (state) return state.activeSessionId;
+          return activeViewOwner()?.rootId === targetRootId
+            ? (session()?.activeBakaSessionId?.() ?? null)
+            : null;
+        },
+        ensureBakaSession,
+        switchSelection,
+        current,
+      });
+      if (opened && current()) {
+        managerRootId.set(targetRootId);
+        if (target()?.rootId !== targetRootId) chooseTarget(targetRootId);
       }
-    })();
+      return opened && current();
+    } catch (reason) {
+      if (alive) {
+        toast.show({
+          tone: 'danger',
+          message: renderText(errorText(reason, 'Could not open the conversation.')),
+        });
+      }
+      return false;
+    }
   };
   const openAutomationsOn = (
     explicitRootId?: string | null,
@@ -1791,18 +2114,20 @@ function App(
     if (!alive || blocked()) return;
     const targetRootId = resolveFeatureTargetRoot(explicitRootId);
     if (!targetRootId) return;
-    if (isCompactViewport()) setSidebarExpanded(false);
+    if (isCompactViewport() || menuOpen()) setSidebarExpanded(false);
     const mountedSession = session();
     if (
-      workspaceMode() === 'conversations' &&
+      workspaceSurface() === 'conversations' &&
       !settingsOpened() &&
       rootId() === targetRootId &&
       activeViewOwner()?.rootId === targetRootId &&
       mountedSession
     ) {
+      if (!panel.canLeave()) return;
       ++navigationGeneration;
       pendingAutomations.set(null);
       pendingWsl.set(null);
+      panel.dismiss();
       mountedSession.openAutomations?.(sessionFilter);
       return;
     }
@@ -1832,8 +2157,8 @@ function App(
       void refreshRoots().catch(reportRoots);
       if (generation !== navigationGeneration) return;
       switch (destination) {
-        case 'bot':
-          return openBotOn(confirmed.rootId);
+        case 'baka':
+          return openBakaOn(confirmed.rootId);
         case 'automations':
           return openAutomationsOn(confirmed.rootId, null);
         case 'rooms':
@@ -1941,9 +2266,9 @@ function App(
         .retry(rootId, 'create')
         .then((result) => showCreated(rootId, result, navigation))
         .catch(report('Could not open the conversation.'));
-    const botOpen = botOpens.get(rootId, 'openBot');
-    if (botOpen && !botOpens.running(botOpen))
-      void botOpens.retry(rootId, 'openBot').catch(() => {});
+    const bakaOpen = bakaOpens.get(rootId, 'openBaka');
+    if (bakaOpen && !bakaOpens.running(bakaOpen))
+      void bakaOpens.retry(rootId, 'openBaka').catch(() => {});
   };
   async function loadRootWrites(root: RootInfo, navigation: number, reconnect = false) {
     const { rootId } = root;
@@ -1960,9 +2285,9 @@ function App(
             write.method === 'create' ? [{ scope: 'create', write }] : [],
           ),
         );
-        botOpens.restore(
+        bakaOpens.restore(
           writes.flatMap((write) =>
-            write.method === 'openBot' ? [{ scope: 'openBot', write }] : [],
+            write.method === 'openBaka' ? [{ scope: 'openBaka', write }] : [],
           ),
         );
         writeLoads.update((previous) => new Map(previous).set(rootId, true));
@@ -1983,31 +2308,66 @@ function App(
     }
     resumeRootWrites(root, navigation);
   }
-  let pickerInstance = 0;
-  const pickingFolder = signal(false);
-  const creationBlocked = () =>
-    creating() || blocked() || picker() !== null || pickingFolder() || connection();
-  const openRootPicker = async (root: RootInfo) => {
-    if (!ownTitleBar || !root.hostFs) {
-      picker.set({ root, instance: ++pickerInstance });
+  const creationBlocked = () => creating() || blocked() || connection();
+  const openDraftOn = (root: RootInfo, workspace: AgentWorkspaceSelection, label?: string) => {
+    if (platform.idiom === 'terminal') {
+      void createScoped(root, workspace);
       return;
     }
-    pickingFolder.set(true);
-    try {
-      const folderParams = root.wslDistro ? { wslDistro: root.wslDistro } : {};
-      const path: string | null = await nativeShell.call('workspace.chooseFolder', folderParams, {
-        timeout: 0,
+    if (!alive || blocked()) return;
+    if (!root.connected || !root.endpoints.includes('agent') || !canWrite(root)) {
+      toast.show({
+        tone: 'danger',
+        message: renderText(tr('Could not open the conversation.')),
       });
-      if (!path || !alive) return;
-      const dest = roots().find((r) => r.rootId === root.rootId);
-      if (!dest?.connected || !dest.endpoints.includes('agent') || !canWrite(dest))
-        throw new UiError('Could not open the conversation.');
-      void createScoped(dest, { kind: 'directory', path });
-    } catch (reason) {
-      if (alive) reportRoots(reason);
-    } finally {
-      if (alive) pickingFolder.set(false);
+      return;
     }
+    if (isCompactViewport() || menuOpen()) setSidebarExpanded(false);
+    chooseTarget(root.rootId);
+    const generation = ++navigationGeneration;
+    const current = () => alive && !blocked() && navigationGeneration === generation;
+    const resolvedLabel =
+      label ??
+      (workspace.kind === 'directory' || workspace.kind === 'project' ? workspace.path : undefined);
+    void switchSelection({ rootId: root.rootId, sessionId: null, kind: 'agent' }, current, {
+      draft: {
+        kind: 'explicit',
+        rootId: root.rootId,
+        workspace,
+        label: resolvedLabel,
+      },
+    });
+  };
+  const openDefaultDraftOn = (root: RootInfo) => {
+    if (platform.idiom === 'terminal') {
+      void createScoped(root, { kind: 'directory', path: '~' });
+      return;
+    }
+    if (!alive || blocked()) return;
+    if (!root.connected || !root.endpoints.includes('agent') || !canWrite(root)) {
+      toast.show({
+        tone: 'danger',
+        message: renderText(tr('Could not open the conversation.')),
+      });
+      return;
+    }
+    if (isCompactViewport() || menuOpen()) setSidebarExpanded(false);
+    chooseTarget(root.rootId);
+    if (
+      workspaceSurface() === 'conversations' &&
+      !settingsOpened() &&
+      !directDraft() &&
+      activeViewOwner()?.rootId === root.rootId &&
+      session()?.newConversation
+    ) {
+      void session()!.newConversation!();
+      return;
+    }
+    const generation = ++navigationGeneration;
+    const current = () => alive && !blocked() && navigationGeneration === generation;
+    void switchSelection({ rootId: root.rootId, sessionId: null, kind: 'agent' }, current, {
+      draft: { kind: 'default', rootId: root.rootId },
+    });
   };
   const newScoped = () => {
     const root = target();
@@ -2028,65 +2388,53 @@ function App(
       const workspace: AgentWorkspaceSelection = projectId
         ? { kind: 'project', path, projectId }
         : { kind: 'directory', path };
-      void createScoped(root, workspace);
+      openDraftOn(root, workspace, path);
     } else {
-      void openRootPicker(root);
+      openDefaultDraftOn(root);
     }
   };
   const newConversationOn = (targetId: string, nextCheckout?: ProjectCheckout) => {
     const root = roots().find((r) => r.rootId === targetId);
-    if (!root || !root.connected || !root.endpoints.includes('agent') || creationBlocked()) return;
-    chooseTarget(root.rootId, nextCheckout);
+    if (
+      !root ||
+      !root.connected ||
+      !root.endpoints.includes('agent') ||
+      !canWrite(root) ||
+      creationBlocked()
+    )
+      return;
     if (nextCheckout) {
+      chooseTarget(root.rootId, nextCheckout);
       const workspace: AgentWorkspaceSelection = nextCheckout.projectId
         ? { kind: 'project', path: nextCheckout.path, projectId: nextCheckout.projectId }
         : { kind: 'directory', path: nextCheckout.path };
-      void createScoped(root, workspace);
+      openDraftOn(root, workspace, nextCheckout.path);
     } else {
-      void openRootPicker(root);
+      openDefaultDraftOn(root);
     }
-  };
-  const newConversationMulti = () => {
-    if (creationBlocked()) return;
-    const connected = roots().filter(
-      (r) => r.connected && r.endpoints.includes('agent') && canWrite(r),
-    );
-    if (connected.length === 0) return;
-    const preferred =
-      connected.find((r) => r.rootId === rootId()) ??
-      connected.find((r) => r.kind === 'local') ??
-      connected[0]!;
-    const targets: WorkspacePickerTarget[] = connected.map((r) => ({
-      rootId: r.rootId,
-      name: r.name,
-      kind: r.kind,
-      hostFs: r.hostFs,
-      wslDistro: r.wslDistro,
-      query: rootClient(r.rootId).query,
-    }));
-    picker.set({ root: preferred, targets, instance: ++pickerInstance });
   };
   const fleetNew = () => {
-    if (workspaceMode() !== 'conversations' || settingsOpened()) return false;
-    const filter = computerFilter();
-    if (filter && filter !== localRootId) {
-      newConversationOn(filter);
-      return true;
-    }
-    const connected = roots().filter((r) => r.connected && r.endpoints.includes('agent'));
-    if (platform.os === 'web' || (filter === null && connected.length > 1)) {
-      newConversationMulti();
+    if (workspaceSurface() !== 'conversations' || settingsOpened()) return false;
+    const route = resolveNewConversationRoute({
+      computerFilter: computerFilter(),
+      activeRootId: rootId(),
+      localRootId: platform.os === 'web' ? null : localRootId,
+      roots: roots(),
+      isWeb: platform.os === 'web',
+    });
+    if (route?.kind === 'on-root') {
+      newConversationOn(route.rootId);
       return true;
     }
     return false;
   };
   cleanup(routeRootCreation(fleetNew));
   effect(() => {
-    if (platform.os === 'web' && workspaceMode() === 'conversations' && !settingsOpened())
+    if (platform.os === 'web' && workspaceSurface() === 'conversations' && !settingsOpened())
       cleanup(keymap.bind('mod+n', fleetNew, { when: 'always', overFocused: true }));
   });
   const vacate = (id: string) => {
-    const side = sideFor(id);
+    const side = sideFor(agentRef(id));
     if (side) return openSide(side, null);
     return selected() === id ? openSession(null) : Promise.resolve(true);
   };
@@ -2109,12 +2457,12 @@ function App(
     const sameRuntime = viewRuntime() === targetRuntime;
     if (
       targetRuntime.viewState?.(configuration.preview, conversationPreviewView) === 'unavailable' ||
-      (sameRuntime && preview()?.workspaceState?.() === 'unavailable')
+      (sameRuntime && mainPreview()?.workspaceState?.() === 'unavailable')
     ) {
       return false;
     }
     const needsSwitch =
-      (options?.scope === 'local' && !isLocal()) || workspaceMode() !== 'conversations';
+      (options?.scope === 'local' && !isLocal()) || workspaceSurface() !== 'conversations';
     if (settingsOpened()) {
       navigationGeneration++;
       resetSettingsClosedState();
@@ -2124,12 +2472,17 @@ function App(
       await showLocal({ preserveStageOpen: true });
       if (!stillCurrent() || !isLocal()) return false;
     }
-    if (workspaceMode() !== 'conversations') {
-      const switched = await switchWorkspace('conversations', { preserveStageOpen: true });
+    if (workspaceSurface() !== 'conversations') {
+      const generation = ++navigationGeneration;
+      const switched = await switchSelection(
+        lastAgent() ?? { kind: 'agent', rootId: rootId(), sessionId: null },
+        () => alive && !blocked() && generation === navigationGeneration,
+        { preserveStageOpen: true },
+      );
       if (!switched || !stillCurrent()) return false;
     }
-    if (preview()?.leaveAutomations) {
-      const left = await preview()!.leaveAutomations!(() => mainWindow?.focus());
+    if (mainPreview()?.leaveAutomations) {
+      const left = await mainPreview()!.leaveAutomations!(() => mainWindow?.focus());
       if (!left || !stillCurrent()) return false;
     }
     const state = stageTargetState(targetRuntime);
@@ -2186,17 +2539,49 @@ function App(
     toast.dismiss(CONNECTION_TOAST_ID);
   });
   const conversationPaneVisible = () =>
-    shell.visible() && !menuOpen() && !previewFullscreen() && !previewDialog();
-  const conversationSidebarDocked = () => sidebarExpanded() && conversationLayout().canDock;
+    shell.visible() && !menuOpen() && !previewFullscreen() && !panel.floating() && !previewDialog();
+  const canDockSidebar = () => {
+    const rooms = activeRooms();
+    if (!rooms) return conversationLayout().canDock;
+    const full = rooms.previewFullscreen();
+    return workbenchLayout(
+      sidebarWidth(),
+      full ? 0 : rooms.sides().length,
+      rooms.previewShown() && !full,
+    ).canDock;
+  };
+  const sidebarControl = () =>
+    selectSidebarControl(
+      !isCompactViewport() && canDockSidebar(),
+      {
+        shown: sidebarPreferences.layout.expanded,
+        set: (open: boolean) =>
+          void sidebarPreferences.layout
+            .set(open)
+            .catch((reason) => console.error('Saving sidebar preference', reason)),
+      },
+      { shown: menuOpen, set: menuOpen.set },
+    );
+  const conversationSidebarDocked = () => sidebarExpanded() && canDockSidebar();
+  const sidebarShown = () => (terminal ? terminalSidebar() : sidebarControl().shown());
+  effect(() => {
+    if (!isCompactViewport() && canDockSidebar() && untracked(menuOpen)) menuOpen.set(false);
+  });
+
   const whatsNewMobileDrawerOpen = () =>
     !settingsOpened() && isCompactViewport() && sidebarExpanded();
   const sidebarHover = createSidebarHover(
     () =>
-      !sidebarExpanded() && conversationLayout().canDock && conversationPaneVisible() && !blocked(),
+      !sidebarShown() &&
+      !settingsOpened() &&
+      !blocked() &&
+      !(activeRooms()?.previewFullscreen() ?? previewFullscreen()) &&
+      !(activeRooms()?.previewDialog() ?? previewDialog()),
   );
   const roomDirectory: RoomDirectory = {
     rootId,
     roots,
+    mentionWindow: rootCatalog.mentionWindow,
     async searchAgents(rootId, query) {
       const page = await rootClient(rootId).query('agent', 'list', {
         kind: 'agent',
@@ -2207,40 +2592,28 @@ function App(
       });
       return page.sessions;
     },
-    async observeSession(rootId, sessionId) {
-      return (await rootClient(rootId).query('agent', 'observe', { sessionId })).session;
+    async sessionMetadata(rootId, sessionIds) {
+      if (sessionIds.length === 0) return [];
+      const sessions = [];
+      for (let i = 0; i < sessionIds.length; i += 128) {
+        const page = await rootClient(rootId).query('agent', 'sessionMetadata', {
+          sessionIds: sessionIds.slice(i, i + 128),
+        });
+        sessions.push(...page.sessions);
+      }
+      return sessions;
     },
     async openAgent(targetRootId, sessionId) {
       const found = roots().find((root) => root.rootId === targetRootId);
-      if (!found) {
+      if (!found?.connected || !found.endpoints.includes('agent')) {
         reportRoots(new UiError('Could not open the conversation.'));
         return false;
       }
-      const generation = ++navigationGeneration;
-      const current = () => alive && !blocked() && navigationGeneration === generation;
-      let kind: AgentSessionKind = 'agent';
-      if (found.connected && found.endpoints.includes('agent')) {
-        try {
-          const meta = (
-            await rootClient(targetRootId).query('agent', 'sessionMetadata', {
-              sessionIds: [sessionId],
-            })
-          ).sessions[0];
-          kind =
-            meta?.kind ??
-            (await rootClient(targetRootId).query('agent', 'observe', { sessionId })).session.kind;
-        } catch {
-          kind = 'agent';
-        }
-      }
-      if (!current()) return false;
-      const opened = await switchSelection({ rootId: targetRootId, sessionId, kind }, current);
-      if (opened && current() && target()?.rootId !== targetRootId) chooseTarget(targetRootId);
-      return opened;
+      return openSessionOn(targetRootId, sessionId);
     },
-    botSessionId: (targetRootId) => rootCatalog.botStates().get(targetRootId)?.sessionId ?? null,
-    openBot: (targetRootId) =>
-      ensureBotSession(targetRootId).catch((reason) => {
+    bakaSessionId: (targetRootId) => rootCatalog.bakaStates().get(targetRootId)?.sessionId ?? null,
+    openBaka: (targetRootId) =>
+      ensureBakaSession(targetRootId).catch((reason) => {
         if (alive) {
           toast.show({
             tone: 'danger',
@@ -2275,6 +2648,7 @@ function App(
       settingsWslGen++;
       batch(() => {
         settingsActivatingWsl.set(null);
+        pendingDraft.set(null);
         pendingWsl.set(null);
         settingsRootId.set(resolvedTarget);
         settingsModel.set(model);
@@ -2292,7 +2666,7 @@ function App(
         return;
       }
     }
-    apply();
+    panel.navigate(apply);
   };
   if (ownTitleBar)
     cleanup(
@@ -2371,6 +2745,18 @@ function App(
     hasMultiComputer() ||
     (activeSettingsRootId() !== null &&
       (platform.os === 'web' || activeSettingsRootId() !== localRootId));
+  const settingsComputer = () => (
+    <If when={showSettingsComputerSwitcher()}>
+      <SettingsComputerSwitcher
+        roots={roots}
+        wslEnvs={wslEnvs}
+        activeRootId={activeSettingsRootId}
+        activatingDistro={settingsActivatingWsl}
+        onSelectRoot={switchSettingsComputer}
+        onActivateWsl={activateWslForSettings}
+      />
+    </If>
+  );
   effect(() => {
     if (!settingsOpened() || settingsOwner() !== null) return;
     cleanup(keymap.bind('escape', () => closeSettings(), { when: 'always' }));
@@ -2381,7 +2767,7 @@ function App(
       return fleet;
     },
     sessionId: selected,
-    visible: () => workspaceMode() === 'conversations' && !settingsOpened(),
+    visible: () => workspaceSurface() === 'conversations' && !settingsOpened(),
     paneVisible: () => conversationPaneVisible() && !conversationLayout().sideOverlay,
     blocked,
     connectionLost: () =>
@@ -2392,9 +2778,9 @@ function App(
       if (settingsOpened() && model === undefined && page === undefined) return;
       openSettingsFor(defaultSettingsRootId(page), model, page);
     },
-    sidebarShown: sidebarExpanded,
+    sidebarShown,
     ...(sidebarHover && { sidebarHover: sidebarHover.hover }),
-    sidebarDocked: () => conversationLayout().canDock,
+    sidebarDocked: canDockSidebar,
     previewDocked: () =>
       (previewShown() && canDockPreview()) ||
       Math.min(conversationLayout().slots, sides().length) > 0,
@@ -2414,15 +2800,19 @@ function App(
       return true;
     },
     get openBeside() {
-      return sideRoom() > 0 ? openBeside : undefined;
+      if (workspaceSurface() === 'rooms') return activeRooms()?.openBeside;
+      return shell.visible() && sideRoom() > 0
+        ? (id: string) => openBeside(agentRef(id))
+        : undefined;
     },
     besideSessionIds,
     ...(platform.idiom === 'terminal'
       ? {}
       : {
           askBeside,
-          openSideQuestion,
-          sideQuestionId: () => sideCard()?.pane()?.id() ?? null,
+          openSideQuestion: (id, parent) => openSideQuestion(agentRef(id), parent),
+          sideQuestionId: () => sideCard()?.pane()?.ref.sessionId ?? null,
+          pendingSideQuotes,
         }),
     flushSessionDraft,
     sessionRemoved,
@@ -2487,8 +2877,8 @@ function App(
       toggleLauncher: (options) => {
         trayLauncherControls?.toggle(options);
       },
-      openMakaBot: () => {
-        runTrayActionLeavingSettings(() => openBotOn(localRootId));
+      openMakaBaka: () => {
+        runTrayActionLeavingSettings(() => openBakaOn(localRootId));
       },
       openSettings: (page) => {
         shell.openSettings(undefined, page);
@@ -2517,17 +2907,219 @@ function App(
       },
     }),
   );
+  const workCatalog = createBakaWorkCatalog({
+    roots,
+    localRootId,
+    managerRootId,
+    computerFilter,
+    resolveHost,
+    ensureBakaSession,
+    flushSessionDraft: (ref) => paneSessions(() => ref.rootId).flushSessionDraft(ref.sessionId),
+    sessionChanged: (ref) => paneSessions(() => ref.rootId).sessionChanged(ref.sessionId),
+    ready: () => desktopWorkbench && runtime.ready() && !runtime.reloading(),
+  });
+  const bakaEnabled = (root = managerRootId()) =>
+    desktopWorkbench && workCatalog.available(root) === true;
+  effect(() => {
+    if (!landing() || !routeReady() || blocked()) return;
+    const enabled = workCatalog.available(localRootId);
+    if (enabled === undefined) return;
+    untracked(() => {
+      if (!enabled || !isLocal() || navigationGeneration !== 0 || settingsOpened()) {
+        landing.set(false);
+        return;
+      }
+      void openBakaOn(localRootId).then(() => {
+        if (!alive || !landing()) return;
+
+        landing.set(false);
+      });
+    });
+  });
+  const memberHistory = new Map<string, ScopedSessionRef>();
+  const memberKey = (item: WorkItem) => JSON.stringify([managerRootId(), item.id]);
+  effect(() => {
+    const snapshot = workCatalog.snapshot();
+    if (!snapshot) return;
+    for (const [key, ref] of memberHistory) {
+      const member = snapshot.managed.get(sessionKey(ref));
+      if (!member || memberKey(member) !== key) memberHistory.delete(key);
+    }
+  });
+  effect(() => {
+    const ref = scopedSelection();
+    if (ref?.kind !== 'agent') return;
+    const item = workCatalog.snapshot()?.managed.get(sessionKey(ref));
+    if (item) memberHistory.set(memberKey(item), ref);
+  });
+  const inTask = () => {
+    const ref = scopedSelection();
+    return ref !== null && workCatalog.managed(ref);
+  };
+  const canOpenBeside = (ref: ScopedSessionRef) => {
+    if (
+      blocked() ||
+      !work.online(ref.rootId) ||
+      !shell.openBeside ||
+      sameSession(ref, scopedSelection())
+    )
+      return false;
+    if (activeRooms())
+      return ref.rootId === rootId() && !besideSessionIds().includes(ref.sessionId);
+    return !sideFor(ref) && !inCard(ref);
+  };
+  const bakaSessionOn = (root: string) =>
+    workForRoot(root)?.sessionId ??
+    rootCatalog.bakaStates().get(root)?.sessionId ??
+    (rootId() === root ? session()?.activeBakaSessionId?.() : null) ??
+    null;
+  const selectedBaka = computed(() => selectedBakaRoot(scopedSelection(), bakaSessionOn));
+  // A notification can select a remote conversation before its Baka snapshot arrives.
+  effect(() => {
+    const root = selectedBaka();
+    if (root !== null) managerRootId.set(root);
+  });
+  const taskRoot = () => computerFilter() ?? rootId();
+  const work: BakaWorkbench = {
+    ...workCatalog,
+    panel,
+    openBakaOn,
+    visualState(root = managerRootId()) {
+      const current = rootCatalog.bakaStates().get(root);
+      const tasks = workCatalog.itemsFor(root);
+      if (
+        tasks.some(
+          (item) =>
+            item.members.some((member) => member.failed && !member.archived) &&
+            item.bucket === 'needs_you',
+        )
+      )
+        return 'error';
+      return visualState(workbenchAvatar(tasks, current?.session, false, current?.openChoiceCount));
+    },
+    active: () =>
+      shell.visible() &&
+      !automationsForCurrentRoot() &&
+      (directDraft() || (bakaEnabled() && (work.isBakaSelected() || inTask()))),
+    enabled: bakaEnabled,
+    selected: scopedSelection,
+    isBakaSelected: () => selectedBaka() === managerRootId(),
+    sessionId: () => bakaSessionOn(managerRootId()),
+    avatar: () => {
+      const current = rootCatalog.bakaStates().get(managerRootId());
+      return workbenchAvatar(
+        work.items(),
+        current?.session,
+        Boolean(current?.unread && !work.isBakaSelected()),
+        current?.openChoiceCount,
+      );
+    },
+    openBaka: () => void openBakaOn(managerRootId()),
+    draftRootId: () => (directDraft() ? rootId() : null),
+    canNewTask() {
+      const root = roots().find((r) => r.rootId === taskRoot());
+      return (
+        !creationBlocked() && work.enabled() && work.online(taskRoot()) && !!root && canWrite(root)
+      );
+    },
+    newTask() {
+      if (!work.canNewTask()) return;
+      const execution = taskRoot();
+      if (isCompactViewport() || menuOpen()) setSidebarExpanded(false);
+      const generation = ++navigationGeneration;
+      void switchSelection(
+        { rootId: execution, sessionId: null, kind: 'agent' },
+        () =>
+          alive &&
+          !blocked() &&
+          generation === navigationGeneration &&
+          work.online(execution) &&
+          work.enabled(),
+        { directDraft: true },
+      );
+    },
+    openMember(ref) {
+      if (!work.online(ref.rootId)) return Promise.resolve(false);
+      if (isCompactViewport() || menuOpen()) setSidebarExpanded(false);
+      return openSessionOn(ref.rootId, ref.sessionId, { kind: ref.kind });
+    },
+    openItem(item) {
+      const ref = workMember(item, memberHistory.get(memberKey(item)), (member) =>
+        work.online(member.rootId),
+      );
+      if (ref) void work.openMember(ref);
+      else if (!item.members.length) work.openBaka();
+    },
+    besideTarget(item) {
+      return workMember(item, memberHistory.get(memberKey(item)), (member) =>
+        canOpenBeside(workRef(member)),
+      );
+    },
+    openBeside(ref) {
+      if (!canOpenBeside(ref)) return;
+      if (activeRooms()) shell.openBeside!(ref.sessionId);
+      else openBeside(ref);
+    },
+    openAutomations: () => openAutomationsOn(rootId()),
+    async openBoard() {
+      if (work.active() && work.isBakaSelected() && panel.current() === 'tasks') {
+        panel.close();
+        return;
+      }
+      const root = managerRootId();
+      if (!(work.active() && work.isBakaSelected()) && !(await openBakaOn(root))) return;
+      panel.select('tasks');
+    },
+  };
+  const newDiscovery = () => session()?.newDiscovery?.() ?? false;
+  const bakaRef = () => agentRef(work.sessionId()!, work.managerRootId());
+  const bakaNavigation = {
+    work,
+    ownsDiscovery: () => work.enabled(),
+    board: () => (
+      <>
+        <If when={work.enabled() && work.sessionId() && canOpenBeside(bakaRef())}>
+          <Button
+            accessibilityLabel={tr('Open Baka alongside')}
+            tooltip={textTooltip(() => tr('Open Baka alongside'))}
+            onPress={() => work.openBeside(bakaRef())}
+            style={{
+              ...controlStyle(),
+              width: 28,
+              height: 28,
+              paddingHorizontal: 0,
+              alignItems: 'center',
+            }}
+            hoverStyle={controlHoverStyle()}
+            activeStyle={quietActiveStyle()}
+            focusStyle={quietFocusStyle()}
+          >
+            <Icon name="baka" size={16} color={C.secondary} />
+          </Button>
+        </If>
+        <If when={work.active() && work.isBakaSelected()}>
+          <BakaPanelToggle work={work} newDiscovery={newDiscovery()} />
+        </If>
+      </>
+    ),
+    canOpenBeside,
+    needsYou: () =>
+      !sidebarShown() &&
+      work.isBakaSelected() &&
+      work.items().some((item) => item.bucket === 'needs_you'),
+    showSidebar: shell.showSidebar,
+  };
   const topChromeSidebar = createTopChromeSidebar({
-    mode: workspaceMode,
+    mode: workspaceSurface,
     blocked,
     rooms: () => roomWorkspace()?.sidebar ?? null,
     conversations: () => session()?.sidebar ?? null,
 
     fallback: {
-      shown: () => conversationSidebarDocked() || menuOpen(),
+      shown: sidebarShown,
       toggle: () => {
         sidebarHover?.close();
-        setSidebarExpanded(!sidebarExpanded());
+        setSidebarExpanded(!sidebarShown());
       },
       ...(sidebarHover && { hover: sidebarHover.hover }),
     },
@@ -2541,84 +3133,46 @@ function App(
     if (terminal || settingsOpened() || hasOpenModalSurface()) return;
     return keymap.bind(sidebarShortcut, toggleSidebar, { when: 'always', overFocused: true });
   });
-  const switchWorkspace = (
-    mode: 'conversations' | 'rooms',
-    options?: { preserveStageOpen?: boolean },
-  ) => {
+  function openBeside(ref: ScopedSessionRef) {
+    if (!alive || blocked()) return;
     menuOpen.set(false);
-    if (mode === workspaceMode()) {
-      resetSettingsClosedState();
-      return Promise.resolve(true);
+    if (sameSession(ref, scopedSelection())) {
+      void revealPrimaryConversation();
+      return;
     }
-    if (!alive || blocked()) return Promise.resolve(false);
-    const generation = ++navigationGeneration;
-    const previous = lastAgent();
-    return switchSelection(
-      {
-        rootId: rootId(),
-        kind: mode === 'rooms' ? 'room' : 'agent',
-        sessionId:
-          mode === 'rooms'
-            ? lastRoomId(rootId())
-            : previous?.rootId === rootId()
-              ? previous.sessionId
-              : null,
-      },
-      () => alive && !blocked() && generation === navigationGeneration,
-      options,
-    );
-  };
-  const modeSwitch = () => (
-    <ViewSegmentGroup accessibilityLabel={tr('Workspace mode')}>
-      <Each of={['conversations', 'rooms'] as const} key={(mode) => mode}>
-        {(mode) => (
-          <ViewSegment
-            label={mode() === 'rooms' ? tr('Rooms') : tr('Conversations')}
-            selected={workspaceMode() === mode()}
-            disabled={blocked()}
-            onPress={() => void switchWorkspace(mode())}
-            style={{
-              flex: 1,
-              height: isTouchIdiom() ? 32 : 26,
-              paddingHorizontal: 0,
-              alignItems: 'center',
-            }}
-            textStyle={{
-              fontSize: 13,
-              lineHeight: 16,
-              fontWeight: workspaceMode() === mode() ? fontWeights.medium : fontWeights.regular,
-              ...(platform.idiom === 'terminal' ? {} : { transform: [{ translateY: -0.5 }] }),
-            }}
-          />
-        )}
-      </Each>
-    </ViewSegmentGroup>
-  );
-
-  function openBeside(id: string) {
-    if (!alive || blocked() || id === selected() || sideFor(id)) return;
-    if (assistant()?.id() === id) {
+    if (sideFor(ref) || inCard(ref)) {
+      revealExistingSide(ref);
+      return;
+    }
+    if (inAssistant(ref)) {
       void closeLauncher().then((closed) => {
-        if (closed) openBeside(id);
+        if (closed) openBeside(ref);
       });
       return;
     }
     const room = sideRoom();
     if (room === 0) return;
+    if (!panel.canLeave()) return;
+    panel.dismiss();
     const open = sides();
-    if (open.length < room) sides.set([...open, createSide(id)]);
-    else void openSide(open[Math.max(room - 1, preferredSide())]!, id);
+    if (open.length < room) {
+      if (ref.kind === 'room') roomWorkspace()?.evictRoom?.(ref.sessionId);
+      sides.set([...open, createSide(ref)]);
+    } else void openSide(open[Math.max(room - 1, preferredSide())]!, ref);
   }
   function sideShell(pane: SidePane): ConversationShell {
     return {
-      sessionId: pane.id,
+      sessionId: () => pane.ref.sessionId,
       roomDirectory,
       visible: () => shell.visible() && sideVisible(sides().indexOf(pane)),
       paneVisible: () => conversationPaneVisible() && sideVisible(sides().indexOf(pane)),
       blocked,
-      connectionLost: () => runtime.updateError() !== null && !appUpdater.isInstalling(),
-      openSession: (id) => openSide(pane, id),
-      openSettings: shell.openSettings,
+      connectionLost: () =>
+        !appUpdater.isInstalling() &&
+        (runtimeFor(pane.ref.rootId)?.updateError() != null || !work.online(pane.ref.rootId)),
+      openSession: (id) => openSide(pane, id === null ? null : agentRef(id, pane.ref.rootId)),
+      openInMain: (id) => void openSessionOn(pane.ref.rootId, id, { kind: 'room' }),
+      openSettings: (model, page) => openSettingsFor(pane.ref.rootId, model, page),
       sidebarShown: () => true,
       sidebarDocked: () => true,
       previewDocked: () => {
@@ -2634,9 +3188,7 @@ function App(
       closePane() {
         void openSide(pane, null);
       },
-      flushSessionDraft,
-      sessionRemoved,
-      sessionChanged,
+      ...paneSessions(() => pane.ref.rootId),
     };
   }
   function assistantShell(pane: SidePane): ConversationShell {
@@ -2646,7 +3198,7 @@ function App(
       paneVisible: () => true,
       previewDocked: () => false,
       async openSession(id) {
-        if (id === pane.id()) return true;
+        if (id === pane.ref.sessionId) return true;
         if (!(await closeLauncher())) return false;
         return id === null || showSession(id);
       },
@@ -2665,9 +3217,10 @@ function App(
   }
   const openAssistant = (id: string, message?: string): boolean => {
     // Navigation or dismissal may have won while the launcher was preparing the draft.
-    if (!alive || blocked() || !launcherOpened() || id === selected() || sideFor(id)) return false;
+    if (!alive || blocked() || !launcherOpened() || id === selected() || sideFor(agentRef(id)))
+      return false;
     assistant.set(
-      createSide(id, assistantShell, message, {
+      createSide(agentRef(id), assistantShell, message, {
         expand: () => void expandAssistant(),
         close: () => void closeLauncher(),
       }),
@@ -2675,7 +3228,7 @@ function App(
     return true;
   };
   const expandAssistant = async () => {
-    const id = assistant()?.id();
+    const id = assistant()?.ref.sessionId;
     if (id !== undefined && (await closeLauncher())) await showSession(id);
   };
   const openRoomsOn = (rootId: string) => {
@@ -2683,25 +3236,6 @@ function App(
     void openScoped({ rootId, sessionId: lastRoomId(rootId), kind: 'room' });
   };
   const openRemoteRooms = (root: RootInfo) => openRoomsOn(root.rootId);
-  const roomsModeSwitch = () => (
-    <View style={{ gap: 8 }}>
-      {modeSwitch()}
-      <If when={hasMultiComputer()}>
-        <ComputerSwitcher
-          title={tr('Rooms')}
-          testID="rooms-computer-switcher"
-          roots={() =>
-            roots().filter((root) => !root.connected || root.endpoints.includes('agent'))
-          }
-          wslEnvs={wslEnvs}
-          activeRootId={rootId}
-          activatingDistro={() => activatingFor('rooms')}
-          onSelectRoot={openRoomsOn}
-          onActivateWsl={(distro) => void activateWslFor('rooms', distro)}
-        />
-      </If>
-    </View>
-  );
   const targetCreating = () => {
     const root = target();
     return creating() || (root !== undefined && !canWrite(root));
@@ -2709,13 +3243,21 @@ function App(
   const automationsForCurrentRoot = () =>
     pendingAutomations()?.rootId === rootId() ||
     (activeViewOwner()?.rootId === rootId() && Boolean(session()?.automationsOpen?.()));
-  const showEmptyRoot = () => selected() === null && !isLocal() && !automationsForCurrentRoot();
-  const fallbackSidebarVisible = () =>
-    conversationSidebarDocked() || (isCompactViewport() && sidebarExpanded());
+  const draftForCurrentRoot = () =>
+    pendingDraft()?.rootId === rootId() ||
+    hasStashedPendingDraft(rootId()) ||
+    (activeViewOwner()?.rootId === rootId() && Boolean(session()?.draftOpen?.()));
+  const showEmptyRoot = () =>
+    selected() === null &&
+    !directDraft() &&
+    !isLocal() &&
+    !automationsForCurrentRoot() &&
+    !draftForCurrentRoot();
+  const fallbackSidebarVisible = sidebarShown;
   const toggleFallbackSidebar = () => {
     if (blocked()) return;
     sidebarHover?.close();
-    setSidebarExpanded(!sidebarExpanded());
+    setSidebarExpanded(!sidebarShown());
   };
   const withFallbackHeader = (content: JSX.Element, title?: string) => (
     <View style={{ flex: 1, minHeight: 0 }}>
@@ -2767,13 +3309,13 @@ function App(
       (target() ?? currentRoot())?.name,
     );
   const fleetMarkingRead = signal(false);
-  const resolveHost = async (targetRootId: string) => {
+  async function resolveHost(targetRootId: string) {
     if (platform.os !== 'web' && targetRootId === localRootId) return appHost;
     const scoped = await scopeRoot(targetRootId);
     return createHost(scoped as unknown as typeof uiHost);
-  };
+  }
   const searchConversations = () => {
-    const active = session();
+    const active = shell.visible() ? session() : null;
     const route = resolveSidebarSearch(computerTarget(), Boolean(active?.searchConversations));
     switch (route.kind) {
       case 'session':
@@ -2786,7 +3328,24 @@ function App(
         return reportRoots(new UiError('The computer is unavailable.'));
     }
   };
+  effect(() => {
+    if (terminal || hasOpenModalSurface()) return;
+    const keys = [keymap.bind('mod+k', searchConversations, { when: 'always', overFocused: true })];
+    if (!shell.visible()) {
+      keys.push(keymap.bind('mod+o', searchConversations, { when: 'always', overFocused: true }));
+      keys.push(
+        keymap.bind('mod+n', () => newConversationOn(rootId()), {
+          when: 'always',
+          overFocused: true,
+        }),
+      );
+    }
+    cleanup(() => keys.forEach((remove) => remove()));
+  });
   const fleet: WorkspaceBrowserFleet = {
+    roomWorkspace,
+    roomActive: () => Boolean(activeRooms()),
+    bakaWorkbench: desktopWorkbench ? work : undefined,
     localRootId: platform.os === 'web' ? null : localRootId,
     activeRootId: rootId,
     roots,
@@ -2798,17 +3357,13 @@ function App(
       computerFilter.set(next);
       if (next !== null) chooseTarget(next);
     },
-    openSession: (ref) => {
-      if (isCompactViewport()) setSidebarExpanded(false);
-      void openScoped(ref);
+    openSession: (ref, homeRoomSessionId) => {
+      if (isCompactViewport() || menuOpen()) setSidebarExpanded(false);
+      void openScoped(ref, undefined, homeRoomSessionId);
     },
     newConversationOn: (targetId, nextCheckout) => {
-      if (isCompactViewport()) setSidebarExpanded(false);
+      if (isCompactViewport() || menuOpen()) setSidebarExpanded(false);
       newConversationOn(targetId, nextCheckout);
-    },
-    newConversationMulti: () => {
-      if (isCompactViewport()) setSidebarExpanded(false);
-      newConversationMulti();
     },
     activateWsl: (distro) => {
       void selectWslEnvironment(distro);
@@ -2824,18 +3379,18 @@ function App(
       );
     },
     openSettingsOn: (root, page) => {
-      if (isCompactViewport()) setSidebarExpanded(false);
+      if (isCompactViewport() || menuOpen()) setSidebarExpanded(false);
       openSettingsFor(root.rootId, undefined, page);
     },
     openRoomsOn: openRemoteRooms,
-    openBotOn,
-    activateWslForBot: (distro) => void activateWslFor('bot', distro),
-    activatingBotWsl: () => activatingFor('bot'),
+    openBakaOn,
+    activateWslForBaka: (distro) => void activateWslFor('baka', distro),
+    activatingBakaWsl: () => activatingFor('baka'),
     openAutomationsOn,
     activateWslForAutomations: (distro) => void activateWslFor('automations', distro),
     activatingAutomationsWsl: () => activatingFor('automations'),
     automationsActive: () =>
-      workspaceMode() === 'conversations' &&
+      workspaceSurface() === 'conversations' &&
       !settingsOpened() &&
       (pendingAutomations() !== null || Boolean(session()?.automationsOpen?.())),
     openOfflineMirror: (root) => {
@@ -2859,17 +3414,15 @@ function App(
     },
     searchAcrossComputers: () => serverSearch.set(true),
     async confirmRemoteSessionRemoval(ref, current) {
-      if (ref.rootId !== rootId()) return true;
-      const stage = preview();
+      const stage = previews().get(ref.rootId);
       const generation = navigationGeneration;
       const valid = () =>
         alive &&
         current() &&
         !blocked() &&
         navigationGeneration === generation &&
-        rootId() === ref.rootId &&
-        preview() === stage;
-      if (!(await flushSessionDraft(ref.sessionId)))
+        previews().get(ref.rootId) === stage;
+      if (!(await paneSessions(() => ref.rootId).flushSessionDraft(ref.sessionId)))
         throw new UiError(
           'The draft is not ready to save. Return to the conversation before deleting it.',
         );
@@ -2885,8 +3438,10 @@ function App(
           { rootId: ref.rootId, sessionId: null, kind: 'agent' },
           () => alive && !blocked() && navigationGeneration === generation,
         );
-      } else if (ref.rootId === rootId()) {
-        void sessionRemoved(ref.sessionId).catch(reportRoots);
+      } else {
+        void paneSessions(() => ref.rootId)
+          .sessionRemoved(ref.sessionId)
+          .catch(reportRoots);
       }
     },
     markingRead: () => fleetMarkingRead(),
@@ -2900,17 +3455,17 @@ function App(
       let expandError: unknown = null;
       for (const targetRootId of expandRoots) {
         if (!alive) break;
-        const cachedBot = rootCatalog.botStates().get(targetRootId);
-        let botId = cachedBot?.sessionId ?? null;
-        let botUnread = Boolean(cachedBot?.unread);
-        let botThrough = cachedBot?.unreadThrough ?? null;
-        if (!cachedBot?.ready) {
+        const cachedBaka = rootCatalog.bakaStates().get(targetRootId);
+        let bakaId = cachedBaka?.sessionId ?? null;
+        let bakaUnread = Boolean(cachedBaka?.unread);
+        let bakaThrough = cachedBaka?.unreadThrough ?? null;
+        if (!cachedBaka?.ready) {
           try {
-            const head = await rootClient(targetRootId).query('agent', 'botOutbox', { limit: 0 });
+            const head = await rootClient(targetRootId).query('agent', 'bakaOutbox', { limit: 0 });
             if (!alive) break;
-            botId = head.isBot ? (head.sessionId ?? null) : null;
-            botUnread = Boolean(head.isBot && botId && head.through > head.readThrough);
-            botThrough = botUnread ? head.through : null;
+            bakaId = head.isBaka ? (head.sessionId ?? null) : null;
+            bakaUnread = Boolean(head.isBaka && bakaId && head.through > head.readThrough);
+            bakaThrough = bakaUnread ? head.through : null;
           } catch (reason) {
             if (expandError === null) expandError = reason;
             continue;
@@ -2922,7 +3477,7 @@ function App(
           const seenCursors = new Set<string>();
           const seenSessionIds = new Set<string>();
           const rootTargets: FleetMarkReadTarget[] = [];
-          let botRowUnread = false;
+          let bakaRowUnread = false;
           for (;;) {
             const page: import('./host').Output<'agent', 'list'> = await rootClient(
               targetRootId,
@@ -2939,8 +3494,8 @@ function App(
             if (!alive) break;
             if (revision === undefined) revision = page.revision;
             const eligible = collectUnread(page.sessions, {
-              isBot: false,
-              sessionId: botId,
+              isBaka: false,
+              sessionId: bakaId,
               through: 0,
               readThrough: 0,
             }).sessions;
@@ -2950,26 +3505,26 @@ function App(
               rootTargets.push({ kind: 'session', rootId: targetRootId, sessionId: session.id });
             }
             if (
-              botId &&
-              botUnread &&
-              !botRowUnread &&
+              bakaId &&
+              bakaUnread &&
+              !bakaRowUnread &&
               page.sessions.some(
-                (s) => s.id === botId && !s.archived && s.hasUnread && s.tailMessageId,
+                (s) => s.id === bakaId && !s.archived && s.hasUnread && s.tailMessageId,
               )
             ) {
-              botRowUnread = true;
+              bakaRowUnread = true;
             }
             if (!page.after || seenCursors.has(page.after)) break;
             seenCursors.add(page.after);
             after = page.after;
           }
-          if (botId && botUnread && botThrough != null) {
+          if (bakaId && bakaUnread && bakaThrough != null) {
             rootTargets.push({
-              kind: 'bot',
+              kind: 'baka',
               rootId: targetRootId,
-              sessionId: botId,
-              through: botThrough,
-              markSessionRead: botRowUnread,
+              sessionId: bakaId,
+              through: bakaThrough,
+              markSessionRead: bakaRowUnread,
             });
           }
           merged.push(...rootTargets);
@@ -2998,7 +3553,7 @@ function App(
         } else {
           tasks.push(async () => {
             const reply = await mutateRoot(
-              rootWrite(target.rootId, 'markBotRead', {
+              rootWrite(target.rootId, 'markBakaRead', {
                 sessionId: target.sessionId,
                 through: target.through,
               }),
@@ -3025,22 +3580,52 @@ function App(
   };
   const localNavShell: ConversationShell = {
     ...shell,
+    ...paneSessions(() => localRootId),
     fleet,
     sessionId: () => (isLocal() ? selected() : null),
     connectionLost: () => runtime.updateError() !== null && !appUpdater.isInstalling(),
-    openSession: (id) => openSessionOn(localRootId, id),
+    openSession: (id) => (isLocal() ? openSession(id) : openSessionOn(localRootId, id)),
     get openBeside() {
-      return isLocal() && sideRoom() > 0 ? openBeside : undefined;
+      if (workspaceSurface() === 'rooms') return isLocal() ? shell.openBeside : undefined;
+      return shell.visible() && sideRoom() > 0
+        ? (id: string) => openBeside(agentRef(id, localRootId))
+        : undefined;
     },
-    besideSessionIds: () => (isLocal() ? besideSessionIds() : []),
+    besideSessionIds: () => besideSessionIds(localRootId),
     ...(platform.idiom === 'terminal'
       ? {}
       : {
           askBeside,
           openSideQuestion: (sessionId, parent) =>
-            isLocal() ? openSideQuestion(sessionId, parent) : openSessionOn(localRootId, sessionId),
-          sideQuestionId: () => (isLocal() ? (sideCard()?.pane()?.id() ?? null) : null),
+            openSideQuestion(
+              agentRef(sessionId, localRootId),
+              parent ?? (isLocal() ? selected() : null),
+            ),
+          sideQuestionId: () => (isLocal() ? (sideCard()?.pane()?.ref.sessionId ?? null) : null),
+          pendingSideQuotes: () => (isLocal() ? pendingSideQuotes() : []),
         }),
+  };
+  const withNavigationVisibility = (base: ConversationShell): ConversationShell =>
+    Object.defineProperty(
+      Object.create(
+        Object.getPrototypeOf(base),
+        Object.getOwnPropertyDescriptors(base),
+      ) as ConversationShell,
+      'visible',
+      { value: () => !settingsOpened(), enumerable: true, configurable: true },
+    );
+  const localSidebarShell = withNavigationVisibility(localNavShell);
+  const webSidebarShell = withNavigationVisibility(shell);
+  const previewShell = (id: string): ConversationShell => {
+    if (isLocalRoot(id)) return localNavShell;
+    if (id === rootId()) return shell;
+    return {
+      ...shell,
+      sessionId: () => null,
+      openSession: (next) => openSessionOn(id, next),
+      openSettings: (model, page) => openSettingsFor(id, model, page),
+      ...paneSessions(() => id),
+    };
   };
   const webEmptyFilter = signal<'all' | 'archived' | 'needs_you'>('all');
   const webEmptyBrowsing = {
@@ -3067,7 +3652,7 @@ function App(
     <HostProvider value={appHost}>
       <WorkspaceBrowser
         docked={conversationSidebarDocked}
-        visible={shell.visible}
+        visible={() => !settingsOpened()}
         connectionLost={() => false}
         browsing={webEmptyBrowsing}
         selected={() => null}
@@ -3079,7 +3664,9 @@ function App(
         collapse={shell.hideSidebar}
         selectSession={async () => false}
         create={async () => {}}
-        newConversation={() => newConversationMulti()}
+        newConversation={() => {
+          fleetNew();
+        }}
         settings={() => fleet.openRemoteSettings()}
         search={searchConversations}
         changeSession={async () => {}}
@@ -3089,13 +3676,15 @@ function App(
   );
   cleanup(
     props.saveWith(async () => {
-      if (workspaceMode() === 'rooms') await roomWorkspace()?.flush();
+      if (workspaceSurface() === 'rooms') await roomWorkspace()?.flush();
       return {
         selection: selection(),
+        directDraft: directDraft(),
         computerFilter: computerFilter(),
         activeWslDistro: activeWslDistro(),
         targetRootId: targetRootId(),
-        sideSessionIds: besides(),
+        sideSessions: sides().map((pane) => pane.ref),
+        managerRootId: managerRootId(),
         ...(terminal && { terminalSidebar: terminalSidebar() }),
         sidebarWidth: sidebarWidth(),
         settings: !settingsOpened()
@@ -3123,18 +3712,7 @@ function App(
           expanded={isCompactViewport() ? menuOpen() : topChromeSidebar.shown()}
           toggle={toggleSidebar}
           hover={sidebarHover ? topChromeSidebar.hover : undefined}
-        >
-          <If when={settingsOpened() && showSettingsComputerSwitcher()}>
-            <SettingsComputerSwitcher
-              roots={roots}
-              wslEnvs={wslEnvs}
-              activeRootId={activeSettingsRootId}
-              activatingDistro={settingsActivatingWsl}
-              onSelectRoot={switchSettingsComputer}
-              onActivateWsl={activateWslForSettings}
-            />
-          </If>
-        </WorkbenchTitleBar>
+        />
       </If>
       <If when={ownTitleBar}>
         <QuickLauncher
@@ -3168,48 +3746,59 @@ function App(
           }}
         />
       </If>
-      <WorkspaceSurface visible={() => !settingsOpened() && workspaceMode() === 'conversations'}>
+      <MainPage visible={() => !settingsOpened()}>
         <Workbench
           sidebarHover={sidebarHover}
           expanded={sidebarExpanded}
+          drawerOpen={menuOpen}
           sidebarWidth={sidebarWidth}
           setSidebarWidth={sidebarWidth.set}
-          visible={shell.visible}
+          visible={() => !settingsOpened()}
           closeDrawer={() => setSidebarExpanded(false)}
           closeSide={(index) => {
-            void openSide(sides()[index]!, null);
+            if (activeRooms()) activeRooms()!.closeSide();
+            else void openSide(sides()[index]!, null);
           }}
-          previewShown={previewShown}
-          previewFullscreen={previewFullscreen}
+          previewShown={() => activeRooms()?.previewShown() ?? (shell.visible() && previewShown())}
+          previewFullscreen={() =>
+            activeRooms()?.previewFullscreen() ?? (shell.visible() && previewFullscreen())
+          }
           togglePreviewFullscreen={() => {
+            if (activeRooms()) return activeRooms()!.togglePreviewFullscreen();
+            if (panel.current() && panel.current() !== 'stage') return;
             const current = preview();
             if (current?.setFullscreen) current.setFullscreen(!(current.fullscreen?.() ?? false));
           }}
-          floatingComposer={() => (session()?.floatingComposer?.() as JSX.Element | null) ?? null}
-          previewDialog={previewDialog}
-          closePreview={closePreview}
-          sides={sides}
-          preferredSide={preferredSide}
-          card={() => (workspaceMode() === 'conversations' ? sideCard() : null)}
+          floatingComposer={() =>
+            shell.visible() ? (session()?.floatingComposer?.() as JSX.Element | null) : null
+          }
+          previewDialog={() =>
+            activeRooms()?.previewDialog() ?? (shell.visible() && previewDialog())
+          }
+          closePreview={() => (activeRooms() ? activeRooms()!.closePreview() : closePreview())}
+          compactPreview={() => !activeRooms() && work.enabled() && work.isBakaSelected()}
+          sides={() =>
+            workspaceSurface() === 'rooms' ? (roomWorkspace()?.sides() ?? []) : sides()
+          }
+          preferredSide={() => activeRooms()?.preferredSide() ?? preferredSide()}
+          card={() => (shell.visible() ? sideCard() : null)}
           navigation={(peek) => (
             <View style={{ flex: 1, minHeight: 0 }}>
               <If
                 when={platform.os === 'web'}
                 else={
                   <LoadingReveal
-                    loading={!runtime.ready()}
+                    loading={!runtime.ready() || landing()}
                     fallback={<SidebarListSkeleton delay={0} />}
                   >
                     {runtime.renderView(
                       configuration.navigation,
                       conversationNavigationView,
                       {
-                        shell: localNavShell,
-                        openRooms: () => void switchWorkspace('rooms'),
-                        modeSwitch,
+                        shell: localSidebarShell,
                         fleet,
                         get pinSidebar() {
-                          return peek() ? shell.showSidebar : undefined;
+                          return peek() && canDockSidebar() ? shell.showSidebar : undefined;
                         },
                       },
                       { loading: () => <SidebarListSkeleton /> },
@@ -3227,12 +3816,10 @@ function App(
                         configuration.navigation,
                         conversationNavigationView,
                         {
-                          shell,
-                          openRooms: () => void switchWorkspace('rooms'),
-                          modeSwitch,
+                          shell: webSidebarShell,
                           fleet,
                           get pinSidebar() {
-                            return peek() ? shell.showSidebar : undefined;
+                            return peek() && canDockSidebar() ? shell.showSidebar : undefined;
                           },
                         },
                         { loading: () => renderWebFallbackSidebar() },
@@ -3244,434 +3831,448 @@ function App(
             </View>
           )}
           preview={(docked) => (
-            <Each of={activeViewOwner() ? [activeViewOwner()!] : []} key={(owner) => owner.key}>
-              {(owner) => {
-                const isLocalOwner = owner().key === 'local' && platform.os !== 'web';
-                return owner().runtime.renderView(configuration.preview, conversationPreviewView, {
-                  shell: isLocalOwner ? localNavShell : shell,
-                  surface: 'pane' as const,
-                  get docked() {
-                    return docked();
-                  },
-                  attach(handle) {
-                    if (preview() !== handle) preview.set(handle);
-                  },
-                });
-              }}
-            </Each>
-          )}
-        >
-          <If when={currentReconnectingLive()}>
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'center',
-                paddingHorizontal: 12,
-                paddingVertical: 6,
-                backgroundColor: C.raised,
-                borderBottomWidth: 1,
-                borderBottomColor: C.lineSoft,
-              }}
-            >
-              <Text style={{ fontSize: fontSizes.small, color: C.warning }}>
-                {tr('Reconnecting…')}
-              </Text>
-            </View>
-          </If>
-          <If
-            when={activatingWsl() !== null}
-            else={
-              <If
-                when={!isLocal() && !currentRoot()?.connected && !currentReconnectingLive()}
-                else={
-                  <If
-                    when={showEmptyRoot()}
-                    else={
-                      <If
-                        when={activeViewOwner() !== null}
-                        else={
-                          selected() !== null || isLocal() || automationsForCurrentRoot()
-                            ? withFallbackHeader(<ConversationSkeleton />)
-                            : emptyRootView()
-                        }
-                      >
-                        <Each
-                          of={activeViewOwner() ? [activeViewOwner()!] : []}
-                          key={(owner) => owner.key}
-                        >
-                          {(owner) => {
-                            const isLocalOwner = owner().key === 'local' && platform.os !== 'web';
-                            let attached: ConversationSessionHandle | null = null;
-                            cleanup(() => {
-                              if (attached && session() === attached) session.set(null);
-                            });
-                            return owner().runtime.renderView(
-                              configuration.session,
-                              conversationSessionView,
-                              {
-                                shell: isLocalOwner ? localNavShell : shell,
-                                attach(handle) {
-                                  attached = handle;
-                                  session.set(handle);
-                                },
-                              },
-                              { loading: () => withFallbackHeader(<ConversationSkeleton />) },
-                            );
-                          }}
-                        </Each>
-                      </If>
-                    }
-                  >
-                    {emptyRootView()}
-                  </If>
-                }
-              >
-                <If
-                  when={currentOfflineWslDistro() !== null}
-                  else={withFallbackHeader(
-                    <MirrorBrowser
-                      root={currentRoot()}
-                      selection={scopedSelection}
-                      open={openScoped}
-                      local={() => void showLocal()}
-                    />,
-                    currentRoot()?.name,
-                  )}
-                >
-                  <WslActivationPanel
-                    distro={currentOfflineWslDistro()!}
-                    environment={() =>
-                      wslEnvs().find((e) => e.distro === currentOfflineWslDistro())
-                    }
-                    error={() =>
-                      currentRoot()?.lastError ??
-                      wslEnvs().find((e) => e.distro === currentOfflineWslDistro())?.lastError ??
-                      tr('Offline')
-                    }
-                    retry={() => {
-                      const distro = currentOfflineWslDistro();
-                      if (distro) void selectWslEnvironment(distro);
-                    }}
-                    backToWindows={selectWindowsEnvironment}
-                  />
-                </If>
-              </If>
-            }
-          >
-            <WslActivationPanel
-              distro={activatingWsl()!.distro}
-              environment={() => wslEnvs().find((e) => e.distro === activatingWsl()?.distro)}
-              error={wslError}
-              retry={() => {
-                const pending = activatingWsl();
-                if (pending) {
-                  void selectWslEnvironment(pending.distro, {
-                    overrideRoot: pending.overrideRoot,
-                  });
-                }
-              }}
-              backToWindows={selectWindowsEnvironment}
-            />
-          </If>
-        </Workbench>
-      </WorkspaceSurface>
-      <If when={roomsRoot() === rootId()}>
-        <WorkspaceSurface visible={() => !settingsOpened() && workspaceMode() === 'rooms'}>
-          <If when={currentReconnectingLive()}>
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'center',
-                paddingHorizontal: 12,
-                paddingVertical: 6,
-                backgroundColor: C.raised,
-                borderBottomWidth: 1,
-                borderBottomColor: C.lineSoft,
-              }}
-            >
-              <Text style={{ fontSize: fontSizes.small, color: C.warning }}>
-                {tr('Reconnecting…')}
-              </Text>
-            </View>
-          </If>
-          <If
-            when={!isLocal() && !currentRoot()?.connected && !currentReconnectingLive()}
-            else={
-              <If when={activeViewOwner() !== null} else={<ConversationSkeleton />}>
-                <Each of={activeViewOwner() ? [activeViewOwner()!] : []} key={(owner) => owner.key}>
-                  {(entry) => {
-                    const owner = entry().runtime;
-                    const root = entry().rootId;
-                    let attached: RoomWorkspaceHandle | null = null;
-                    cleanup(() => {
-                      if (attached && roomWorkspace() === attached) roomWorkspace.set(null);
-                    });
-                    const current = () => {
-                      const route = selection();
-                      return route.kind === 'room' && route.rootId === root ? route : null;
-                    };
-                    return owner.renderView(
-                      configuration.rooms,
-                      roomWorkspaceView,
+            <If
+              when={activeRooms()}
+              else={
+                <Each of={previewOwner() ? [previewOwner()!] : []} key={(owner) => owner.key}>
+                  {(owner) => {
+                    return owner().runtime.renderView(
+                      configuration.preview,
+                      conversationPreviewView,
                       {
-                        directory: roomDirectory,
-                        sessionId: () => (current() ? current()!.sessionId : lastRoomId(root)),
-                        selectRoom: (id) => {
-                          const route = current();
-                          if (!alive || !route || viewRuntime() !== owner) return false;
-                          setSelection({ ...route, sessionId: id });
-                          return true;
+                        shell: previewShell(owner().rootId),
+                        surface: 'pane' as const,
+                        get docked() {
+                          return docked();
                         },
-                        agentSessionId: () => lastAgent()?.sessionId ?? null,
-                        active: () => workspaceMode() === 'rooms',
-                        visible: () => !settingsOpened() && workspaceMode() === 'rooms',
-                        blocked,
-                        sidebarExpanded,
-                        setSidebarExpanded,
-                        sidebarWidth,
-                        setSidebarWidth: sidebarWidth.set,
-                        openSession: (id) => void openSession(id),
-                        openSettings: (model, page) => shell.openSettings(model, page),
-                        modeSwitch: roomsModeSwitch,
-                        flushSessionDraft,
-                        sessionRemoved,
-                        sessionChanged,
-                        attach(handle) {
-                          attached = handle;
-                          roomWorkspace.set(handle);
-                        },
+                        attach() {},
                       },
-                      { loading: () => <ConversationSkeleton /> },
                     );
                   }}
                 </Each>
-              </If>
-            }
-          >
-            {roomsModeSwitch()}
-            <MirrorBrowser
-              root={currentRoot()}
-              selection={scopedSelection}
-              open={openScoped}
-              local={() => void showLocal()}
-            />
-          </If>
-        </WorkspaceSurface>
-      </If>
-      <If when={settingsMounted()}>
-        <WorkspaceSurface visible={settingsOpened}>
-          <If when={!topChromeBar && showSettingsComputerSwitcher()}>
-            <View
-              desktop={inlineTitleBar ? windowDrag : undefined}
-              style={{
-                height: inlineTitleBar ? TITLE_BAR_HEIGHT : 38,
-                flexShrink: 0,
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 8,
-                paddingLeft: inlineTitleBar ? controlsLeft(true) : 12,
-                paddingRight: 12,
-                backgroundColor: platform.idiom === 'terminal' ? C.background : C.chrome,
-                borderBottomWidth: lineWidth(),
-                borderBottomColor: C.lineSoft,
-              }}
-            >
-              <SettingsComputerSwitcher
-                roots={roots}
-                wslEnvs={wslEnvs}
-                activeRootId={activeSettingsRootId}
-                activatingDistro={settingsActivatingWsl}
-                onSelectRoot={switchSettingsComputer}
-                onActivateWsl={activateWslForSettings}
-              />
-            </View>
-          </If>
-          <View style={{ flex: 1, minHeight: 0 }}>
-            <If
-              when={settingsOwner() !== null}
-              else={
-                <View
-                  style={{
-                    flex: 1,
-                    minHeight: 0,
-                    backgroundColor: platform.idiom === 'terminal' ? C.background : C.chrome,
-                  }}
-                >
-                  <View
-                    style={{
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      paddingHorizontal: platform.idiom === 'terminal' ? 8 : 16,
-                      paddingTop:
-                        platform.idiom === 'terminal'
-                          ? 0
-                          : topChromeBar
-                            ? 0
-                            : showSettingsComputerSwitcher()
-                              ? 8
-                              : inlineTitleBar
-                                ? TITLE_BAR_HEIGHT
-                                : panelTopInset(),
-                    }}
-                  >
-                    <Button
-                      surface="subtle"
-                      accessibilityLabel={tr('Back to app')}
-                      onPress={closeSettings}
-                      style={{
-                        ...controlStyle(),
-                        ...(platform.idiom === 'terminal'
-                          ? {
-                              minHeight: 16,
-                              paddingHorizontal: 8,
-                              paddingVertical: 0,
-                              borderRadius: 0,
-                            }
-                          : {
-                              minHeight: sidebarRowHeight(),
-                              height: sidebarRowHeight(),
-                              paddingHorizontal: 8,
-                              paddingVertical: 0,
-                              borderRadius: radius(CONTROL_RADIUS),
-                            }),
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        gap: 8,
-                      }}
-                    >
-                      <Icon name="back" size={sidebarIconSize()} color={C.secondary} />
-                      <Text style={{ ...sidebarLabelStyle, color: C.secondary }}>
-                        {tr('Back to app')}
-                      </Text>
-                    </Button>
-                  </View>
-                  <If
-                    when={
-                      settingsPendingError() == null &&
-                      (settingsActivatingWsl() !== null ||
-                        (platform.os !== 'web' && activeSettingsRootId() === localRootId) ||
-                        Boolean(activeSettingsRoot()?.connected))
-                    }
-                    else={
-                      <View
-                        style={{
-                          flex: 1,
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          gap: 8,
-                          padding: 24,
-                        }}
-                      >
-                        <Text
-                          style={{
-                            fontSize: fontSizes.body,
-                            fontWeight: fontWeights.medium,
-                            color: C.text,
-                          }}
-                        >
-                          {(() => {
-                            const target = activeSettingsRoot();
-                            return target
-                              ? target.kind === 'local'
-                                ? tr('This computer')
-                                : target.name
-                              : tr('Settings');
-                          })()}
-                        </Text>
-                        <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
-                          {(() => {
-                            const err = settingsPendingError();
-                            if (err != null) {
-                              return renderText(
-                                errorText(err, 'Could not connect to the computer.'),
-                              );
-                            }
-                            const target = activeSettingsRoot();
-                            return target?.state === 'reconnecting'
-                              ? tr('Reconnecting…')
-                              : target?.connecting
-                                ? tr('Connecting…')
-                                : tr('Offline');
-                          })()}
-                        </Text>
-                        <If when={settingsPendingError() != null}>
-                          <Button
-                            accessibilityLabel={tr('Retry')}
-                            onPress={() => settingsPendingRuntime()?.retryUpdates()}
-                            style={controlStyle()}
-                            hoverStyle={controlHoverStyle()}
-                            focusStyle={quietFocusStyle()}
-                            activeStyle={quietActiveStyle()}
-                          >
-                            <Text style={{ ...bodyTextStyle, color: C.accentText }}>
-                              {tr('Retry')}
-                            </Text>
-                          </Button>
-                        </If>
-                      </View>
-                    }
-                  >
-                    <SettingsSkeleton />
-                  </If>
-                </View>
               }
             >
-              <Each of={settingsOwner() ? [settingsOwner()!] : []} key={(item) => item.key}>
-                {(item) => {
-                  const ownerRuntime = item().runtime;
-                  const ownerScope = item().scope;
-                  return ownerRuntime.renderView(
-                    configuration.settings,
-                    settingsViewContract,
-                    {
-                      opened: settingsOpened,
-                      navigation: settingsNavigation,
-                      close: closeSettings,
-                      sidebarWidth,
-                      topChrome: () => !topChromeBar && showSettingsComputerSwitcher(),
-                      isLocalTarget: () => ownerScope === 'local',
-                      attach: (handle) => {
-                        settingsHandle.set(handle);
-                        return () => {
-                          if (settingsHandle() === handle) settingsHandle.set(null);
-                        };
-                      },
-                      openSession: (sessionId: string) => {
-                        if (!sessionId.trim() || !alive || blocked()) return Promise.resolve(false);
-                        const targetRoot = activeSettingsRootId() ?? localRootId;
-                        if (!targetRoot) return Promise.resolve(false);
-                        void rootCatalog.refresh();
-                        return openSessionOn(targetRoot, sessionId, { kind: 'agent' });
-                      },
-                      ...(ownerScope === 'other'
-                        ? {}
-                        : {
-                            openStageUri: (uri: string) => {
-                              if (!uri.trim() || !alive || blocked()) return false;
-                              const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(uri.trim());
-                              if (!match || !ownerRuntime.stageForScheme(match[1].toLowerCase())) {
-                                return false;
-                              }
-                              void openMainStageUri(uri, { scope: ownerScope });
-                              return true;
-                            },
-                          }),
-                      get model() {
-                        return settingsModel();
-                      },
-                      get page() {
-                        return settingsPage();
-                      },
-                    },
-                    { loading: () => <SettingsSkeleton /> },
-                  );
-                }}
-              </Each>
+              {activeRooms()!.preview(docked)}
             </If>
-          </View>
-        </WorkspaceSurface>
+          )}
+        >
+          <MainPage visible={shell.visible}>
+            <If when={currentReconnectingLive()}>
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  paddingHorizontal: 12,
+                  paddingVertical: 6,
+                  backgroundColor: C.raised,
+                  borderBottomWidth: 1,
+                  borderBottomColor: C.lineSoft,
+                }}
+              >
+                <Text style={{ fontSize: fontSizes.small, color: C.warning }}>
+                  {tr('Reconnecting…')}
+                </Text>
+              </View>
+            </If>
+            <If
+              when={activatingWsl() !== null}
+              else={
+                <If
+                  when={!isLocal() && !currentRoot()?.connected && !currentReconnectingLive()}
+                  else={
+                    <If
+                      when={showEmptyRoot()}
+                      else={
+                        <If
+                          when={activeViewOwner() !== null && !landing()}
+                          else={
+                            selected() !== null ||
+                            isLocal() ||
+                            automationsForCurrentRoot() ||
+                            draftForCurrentRoot()
+                              ? withFallbackHeader(<ConversationSkeleton />)
+                              : emptyRootView()
+                          }
+                        >
+                          <Each
+                            of={activeViewOwner() ? [activeViewOwner()!] : []}
+                            key={(owner) => owner.key}
+                          >
+                            {(owner) => {
+                              const isLocalOwner = owner().key === 'local' && platform.os !== 'web';
+                              let attached: ConversationSessionHandle | null = null;
+                              cleanup(() => {
+                                if (attached && session() === attached) session.set(null);
+                              });
+                              return (
+                                <BakaNavigationProvider value={bakaNavigation}>
+                                  <View
+                                    style={{
+                                      flex: 1,
+                                      minHeight: 0,
+                                    }}
+                                  >
+                                    {owner().runtime.renderView(
+                                      configuration.session,
+                                      conversationSessionView,
+                                      {
+                                        shell: isLocalOwner ? localNavShell : shell,
+                                        attach(handle) {
+                                          attached = handle;
+                                          session.set(handle);
+                                        },
+                                      },
+                                      {
+                                        loading: () => withFallbackHeader(<ConversationSkeleton />),
+                                      },
+                                    )}
+                                  </View>
+                                </BakaNavigationProvider>
+                              );
+                            }}
+                          </Each>
+                        </If>
+                      }
+                    >
+                      {emptyRootView()}
+                    </If>
+                  }
+                >
+                  <If
+                    when={currentOfflineWslDistro() !== null}
+                    else={withFallbackHeader(
+                      <MirrorBrowser
+                        root={currentRoot()}
+                        selection={scopedSelection}
+                        open={openScoped}
+                        local={() => void showLocal()}
+                      />,
+                      currentRoot()?.name,
+                    )}
+                  >
+                    <WslActivationPanel
+                      distro={currentOfflineWslDistro()!}
+                      environment={() =>
+                        wslEnvs().find((e) => e.distro === currentOfflineWslDistro())
+                      }
+                      error={() =>
+                        currentRoot()?.lastError ??
+                        wslEnvs().find((e) => e.distro === currentOfflineWslDistro())?.lastError ??
+                        tr('Offline')
+                      }
+                      retry={() => {
+                        const distro = currentOfflineWslDistro();
+                        if (distro) void selectWslEnvironment(distro);
+                      }}
+                      backToWindows={selectWindowsEnvironment}
+                    />
+                  </If>
+                </If>
+              }
+            >
+              <WslActivationPanel
+                distro={activatingWsl()!.distro}
+                environment={() => wslEnvs().find((e) => e.distro === activatingWsl()?.distro)}
+                error={wslError}
+                retry={() => {
+                  const pending = activatingWsl();
+                  if (pending) {
+                    void selectWslEnvironment(pending.distro, {
+                      overrideRoot: pending.overrideRoot,
+                    });
+                  }
+                }}
+                backToWindows={selectWindowsEnvironment}
+              />
+            </If>
+          </MainPage>
+          <MainPage visible={() => !settingsOpened() && workspaceSurface() === 'rooms'}>
+            <If when={currentReconnectingLive()}>
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  paddingHorizontal: 12,
+                  paddingVertical: 6,
+                  backgroundColor: C.raised,
+                  borderBottomWidth: 1,
+                  borderBottomColor: C.lineSoft,
+                }}
+              >
+                <Text style={{ fontSize: fontSizes.small, color: C.warning }}>
+                  {tr('Reconnecting…')}
+                </Text>
+              </View>
+            </If>
+            <If
+              when={!isLocal() && !currentRoot()?.connected && !currentReconnectingLive()}
+              else={
+                <If when={activeViewOwner() !== null} else={<ConversationSkeleton />}>
+                  <Each
+                    of={activeViewOwner() ? [activeViewOwner()!] : []}
+                    key={(owner) => owner.key}
+                  >
+                    {(entry) => {
+                      const owner = entry().runtime;
+                      const root = entry().rootId;
+                      let attached: RoomWorkspaceHandle<JSX.Element> | null = null;
+                      cleanup(() => {
+                        if (attached && roomWorkspace() === attached) roomWorkspace.set(null);
+                      });
+                      const current = () => {
+                        const route = selection();
+                        return route.kind === 'room' && route.rootId === root ? route : null;
+                      };
+                      return owner.renderView(
+                        configuration.rooms,
+                        roomWorkspaceView,
+                        {
+                          directory: roomDirectory,
+                          sessionId: () => (current() ? current()!.sessionId : lastRoomId(root)),
+                          selectRoom: (id) => {
+                            const route = current();
+                            if (!alive || !route || viewRuntime() !== owner) return false;
+                            setSelection({ ...route, sessionId: id });
+                            return true;
+                          },
+                          agentSessionId: () => lastAgent()?.sessionId ?? null,
+                          active: () => workspaceSurface() === 'rooms',
+                          visible: () => !settingsOpened() && workspaceSurface() === 'rooms',
+                          blocked,
+                          sidebarExpanded: terminal ? sidebarExpanded : sidebarShown,
+                          sidebarHover: sidebarHover?.hover,
+                          setSidebarExpanded,
+                          sidebarWidth,
+
+                          openSession: (id) => void openSession(id),
+                          openSettings: (model, page) => shell.openSettings(model, page),
+                          openRoom: (id) => void openSessionOn(root, id, { kind: 'room' }),
+                          besideRoomIds: () =>
+                            sides()
+                              .filter(
+                                (pane) => pane.ref.rootId === root && pane.ref.kind === 'room',
+                              )
+                              .map((pane) => pane.ref.sessionId),
+                          get openRoomBeside() {
+                            if (blocked()) return undefined;
+                            if (workspaceSurface() === 'rooms') return activeRooms()?.openBeside;
+                            return shell.visible() && sideRoom() > 0
+                              ? (sessionId: string) =>
+                                  openBeside({ rootId: root, sessionId, kind: 'room' })
+                              : undefined;
+                          },
+                          flushSessionDraft,
+                          sessionRemoved,
+                          sessionChanged,
+                          attach(handle) {
+                            attached = handle as RoomWorkspaceHandle<JSX.Element>;
+                            roomWorkspace.set(attached);
+                          },
+                        },
+                        { loading: () => <ConversationSkeleton /> },
+                      );
+                    }}
+                  </Each>
+                </If>
+              }
+            >
+              <MirrorBrowser
+                root={currentRoot()}
+                selection={scopedSelection}
+                open={openScoped}
+                local={() => void showLocal()}
+              />
+            </If>
+          </MainPage>
+        </Workbench>
+      </MainPage>
+      <If when={settingsMounted()}>
+        <MainPage visible={settingsOpened}>
+          <If
+            when={settingsOwner() !== null}
+            else={
+              <View
+                style={{
+                  flex: 1,
+                  minHeight: 0,
+                  backgroundColor: platform.idiom === 'terminal' ? C.background : C.chrome,
+                }}
+              >
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    paddingHorizontal: platform.idiom === 'terminal' ? 8 : 16,
+                    paddingTop:
+                      platform.idiom === 'terminal'
+                        ? 0
+                        : topChromeBar
+                          ? 0
+                          : inlineTitleBar
+                            ? TITLE_BAR_HEIGHT
+                            : panelTopInset(),
+                  }}
+                >
+                  <Button
+                    surface="subtle"
+                    accessibilityLabel={tr('Back to app')}
+                    onPress={closeSettings}
+                    style={{
+                      ...controlStyle(),
+                      ...(platform.idiom === 'terminal'
+                        ? {
+                            minHeight: 16,
+                            paddingHorizontal: 8,
+                            paddingVertical: 0,
+                            borderRadius: 0,
+                          }
+                        : {
+                            minHeight: sidebarRowHeight(),
+                            height: sidebarRowHeight(),
+                            paddingHorizontal: 8,
+                            paddingVertical: 0,
+                            borderRadius: radius(CONTROL_RADIUS),
+                          }),
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 8,
+                    }}
+                  >
+                    <Icon name="back" size={sidebarIconSize()} color={C.secondary} />
+                    <Text style={{ ...sidebarLabelStyle, color: C.secondary }}>
+                      {tr('Back to app')}
+                    </Text>
+                  </Button>
+                  {settingsComputer()}
+                </View>
+                <If
+                  when={
+                    settingsPendingError() == null &&
+                    (settingsActivatingWsl() !== null ||
+                      (platform.os !== 'web' && activeSettingsRootId() === localRootId) ||
+                      Boolean(activeSettingsRoot()?.connected))
+                  }
+                  else={
+                    <View
+                      style={{
+                        flex: 1,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 8,
+                        padding: 24,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: fontSizes.body,
+                          fontWeight: fontWeights.medium,
+                          color: C.text,
+                        }}
+                      >
+                        {(() => {
+                          const target = activeSettingsRoot();
+                          return target
+                            ? target.kind === 'local'
+                              ? tr('This computer')
+                              : target.name
+                            : tr('Settings');
+                        })()}
+                      </Text>
+                      <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                        {(() => {
+                          const err = settingsPendingError();
+                          if (err != null) {
+                            return renderText(errorText(err, 'Could not connect to the computer.'));
+                          }
+                          const target = activeSettingsRoot();
+                          return target?.state === 'reconnecting'
+                            ? tr('Reconnecting…')
+                            : target?.connecting
+                              ? tr('Connecting…')
+                              : tr('Offline');
+                        })()}
+                      </Text>
+                      <If when={settingsPendingError() != null}>
+                        <Button
+                          accessibilityLabel={tr('Retry')}
+                          onPress={() => settingsPendingRuntime()?.retryUpdates()}
+                          style={controlStyle()}
+                          hoverStyle={controlHoverStyle()}
+                          focusStyle={quietFocusStyle()}
+                          activeStyle={quietActiveStyle()}
+                        >
+                          <Text style={{ ...bodyTextStyle, color: C.accentText }}>
+                            {tr('Retry')}
+                          </Text>
+                        </Button>
+                      </If>
+                    </View>
+                  }
+                >
+                  <SettingsSkeleton />
+                </If>
+              </View>
+            }
+          >
+            <Each of={settingsOwner() ? [settingsOwner()!] : []} key={(item) => item.key}>
+              {(item) => {
+                const ownerRuntime = item().runtime;
+                const ownerScope = isLocalRoot(item().rootId)
+                  ? 'local'
+                  : item().rootId === rootId()
+                    ? 'current'
+                    : 'other';
+                return ownerRuntime.renderView(
+                  configuration.settings,
+                  settingsViewContract,
+                  {
+                    opened: settingsOpened,
+                    navigation: settingsNavigation,
+                    close: closeSettings,
+                    sidebarWidth,
+                    computerSwitcher: settingsComputer,
+                    isLocalTarget: () => ownerScope === 'local',
+                    attach: (handle) => {
+                      settingsHandle.set(handle);
+                      return () => {
+                        if (settingsHandle() === handle) settingsHandle.set(null);
+                      };
+                    },
+                    openSession: (sessionId: string) => {
+                      if (!sessionId.trim() || !alive || blocked()) return Promise.resolve(false);
+                      const targetRoot = activeSettingsRootId() ?? localRootId;
+                      if (!targetRoot) return Promise.resolve(false);
+                      void rootCatalog.refresh();
+                      return openSessionOn(targetRoot, sessionId, { kind: 'agent' });
+                    },
+                    ...(ownerScope === 'other'
+                      ? {}
+                      : {
+                          openStageUri: (uri: string) => {
+                            if (!uri.trim() || !alive || blocked()) return false;
+                            const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(uri.trim());
+                            if (!match || !ownerRuntime.stageForScheme(match[1].toLowerCase())) {
+                              return false;
+                            }
+                            void openMainStageUri(uri, { scope: ownerScope });
+                            return true;
+                          },
+                        }),
+                    get model() {
+                      return settingsModel();
+                    },
+                    get page() {
+                      return settingsPage();
+                    },
+                  },
+                  { loading: () => <SettingsSkeleton /> },
+                );
+              }}
+            </Each>
+          </If>
+        </MainPage>
       </If>
       <If
         when={
@@ -3720,58 +4321,30 @@ function App(
       <Each of={roomWorkspace() ? [roomWorkspace()!] : []} key={(room) => room}>
         {(room) => room().overlays?.() as JSX.Element | null}
       </Each>
-      <Each of={activeViewOwner() ? [activeViewOwner()!] : []} key={(owner) => owner.key}>
+      <Each of={overlayOwners()} key={(owner) => JSON.stringify([owner.key, owner.primary])}>
         {(owner) => {
-          const isLocalOwner = owner().key === 'local' && platform.os !== 'web';
-          let attached: ConversationPreviewHandle | null = null;
-          cleanup(() => {
-            if (attached && preview() === attached) preview.set(null);
-          });
-          return owner().runtime.renderView(
+          const { rootId: id, runtime } = owner();
+          return runtime.renderView(
             configuration.preview,
             conversationPreviewView,
             {
-              shell: isLocalOwner ? localNavShell : shell,
+              shell: previewShell(id),
               surface: 'overlays' as const,
               docked: false,
-              attach(handle) {
-                attached = handle;
-                if (preview() !== handle) preview.set(handle);
-              },
+              attach: (handle) => attachPreview(id, handle),
             },
             { loading: false },
           );
         }}
       </Each>
-      <Each
-        of={mountedRemote() ? [mountedRemote()!] : []}
-        key={(item) => `${item.rootId}:${item.admission}`}
-      >
-        {(item) => {
-          const admission = item().admission;
-          return (
-            <ScopedUi
-              rootId={item().rootId}
-              attach={(id, active) => attachScopedUi(id, admission, active)}
-              report={reportRoots}
-            />
-          );
-        }}
-      </Each>
-      <Each
-        of={settingsMountedRemote() ? [settingsMountedRemote()!] : []}
-        key={(item) => `${item.rootId}:${item.admission}`}
-      >
-        {(item) => {
-          const admission = item().admission;
-          return (
-            <ScopedUi
-              rootId={item().rootId}
-              attach={(id, active) => attachSettingsScopedUi(id, admission, active)}
-              report={reportRoots}
-            />
-          );
-        }}
+      <Each of={mountedRoots()} key={(item) => JSON.stringify([item.rootId, item.admission])}>
+        {(item) => (
+          <ScopedUi
+            rootId={item().rootId}
+            attach={(id, active) => attachScopedUi(id, item().admission, active)}
+            report={reportRoots}
+          />
+        )}
       </Each>
       <If when={connection()}>
         <ConnectComputer
@@ -3826,7 +4399,7 @@ function App(
             fleet={fleet}
             initialRootId={shellSearch()!}
             origin={null}
-            open={(_, target) => openScoped(target.ref, target.anchor)}
+            open={(_, target) => openScoped(target.ref, target.anchor, target.homeRoomSessionId)}
             close={() => shellSearch.set(null)}
           />
         </If>
@@ -3841,47 +4414,9 @@ function App(
           resolveHost={resolveHost}
           open={(targetRootId, id) => openSessionOn(targetRootId, id, { kind: 'room' })}
         />
-        <Each of={picker() ? [picker()!] : []} key={(choice) => choice.instance}>
-          {(choice) => {
-            const { root, targets, instance } = choice();
-            return (
-              <WorkspacePicker
-                instance={instance}
-                target={{
-                  name: root.name,
-                  hostFs: root.hostFs,
-                  wslDistro: root.wslDistro,
-                  query: rootClient(root.rootId).query,
-                }}
-                targets={targets}
-                initialRootId={root.rootId}
-                current={() => picker()?.instance === instance && !blocked()}
-                close={(id) => {
-                  if (picker()?.instance !== id) return false;
-                  picker.set(null);
-                  return true;
-                }}
-                validateTarget={(chosenRootId) => {
-                  const dest = roots().find((r) => r.rootId === chosenRootId);
-                  if (!dest || !dest.connected || !canWrite(dest)) {
-                    return tr('Unavailable');
-                  }
-                  return null;
-                }}
-                create={(workspace, _label, chosenRootId) => {
-                  const dest = chosenRootId ? roots().find((r) => r.rootId === chosenRootId) : root;
-                  if (!dest) {
-                    reportRoots(new UiError('Could not open the conversation.'));
-                    return;
-                  }
-                  void createScoped(dest, workspace);
-                }}
-              />
-            );
-          }}
-        </Each>
       </HostProvider>
       <Toaster />
+      <HoldDictationOverlay />
       <UpdateCountdownBanner />
       <WhatsNewOverlay mobileDrawerOpen={whatsNewMobileDrawerOpen} />
     </View>
@@ -3927,7 +4462,7 @@ function RootPluginInstances(props: {
   return <PluginInstances plugins={plugins} />;
 }
 
-function WorkspaceSurface(props: { visible(): boolean; children: JSX.Element }) {
+function MainPage(props: { visible(): boolean; children: JSX.Element }) {
   return (
     <View
       style={{

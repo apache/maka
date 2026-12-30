@@ -239,6 +239,7 @@ test('distribution changes select native builds and the packaging contract suite
   for (const path of [
     '.github/workflows/build-release-artifacts.yml',
     '.github/actions/build-distribution-target/action.yml',
+    '.github/actions/install-cargo-portable/action.yml',
     'scripts/rust/build-cli.mjs',
     'scripts/rust/package-nightly.mjs',
   ]) {
@@ -375,6 +376,11 @@ test('Windows process, sandbox and account-guard regressions are selected from t
     assert.match(plan.suites['windows-shell'].filter, /ipc::windows::tests::/);
     assert.ok(
       plan.suites['windows-shell'].filter.includes(
+        '(package(=maka-agent-native) & kind(lib) & test(executor::external::candidates::tests::))',
+      ),
+    );
+    assert.ok(
+      plan.suites['windows-shell'].filter.includes(
         '(binary_id(=maka-cli::blackbox) & test(sandbox::isolated::))',
       ),
     );
@@ -389,6 +395,7 @@ test('Windows process, sandbox and account-guard regressions are selected from t
     for (const pkg of [
       'maka-process',
       'maka-cli',
+      'maka-agent-native',
       'maka-settings-native',
       'maka-host-runtime',
       'maka-sandbox',
@@ -1060,6 +1067,7 @@ test('Linux consolidates root verification workers and reuses the root compiler 
     'native',
     'linux-desktop',
     'bridge',
+    'harness-bench',
   ]);
   assert.equal(worker.dependencies, 'headless');
   assert.equal(worker.javascript, true);
@@ -1155,7 +1163,36 @@ test('frontend workbench edits stay scoped to UI/product consumers and skip unre
   assert.ok(plan.suites.product);
   assert.ok(plan.suites.desktop);
   assert.match(plan.suites.root.filter, /package\(=maka-cli\)/);
+  assert.match(plan.suites.root.filter, /package\(=maka-workbench\)/);
   assert.doesNotMatch(plan.suites.root.filter, /package\(=maka-agent-native\)/);
+
+  const pluginUiPlan = createPlan({
+    root,
+    revision: 'head',
+    baseline: 'base',
+    changes: [
+      'plugins/agent/composer/ui/Composer.tsx',
+      'products/maka/workbench/app/MarkdownBody.tsx',
+    ],
+    metadata: {
+      root: {
+        packages,
+        workspace_members: packages.map((pkg) => pkg.id),
+        resolve: {
+          nodes: [
+            { id: 'maka-workbench', deps: [] },
+            { id: 'maka-cli', deps: [{ pkg: 'maka-workbench' }] },
+            { id: 'maka-terminal-shell', deps: [{ pkg: 'maka-workbench' }] },
+            { id: 'maka-desktop-shell', deps: [{ pkg: 'maka-workbench' }] },
+            { id: 'maka-agent-native', deps: [] },
+          ],
+        },
+      },
+    },
+  });
+  assert.equal(pluginUiPlan.full, false);
+  assert.match(pluginUiPlan.suites.root.filter, /package\(=maka-workbench\)/);
+  assert.doesNotMatch(pluginUiPlan.suites.root.filter, /package\(=maka-agent-native\)/);
   assert.equal(plan.suites.bridge, undefined);
   assert.equal(plan.suites['agent-execution'], undefined);
   assert.equal(plan.suites['windows-skills'], undefined);
@@ -1396,22 +1433,246 @@ test('scheduled CI events plan full validation across all maintained workers', {
   );
 });
 
+function parseYamlScalar(raw, lineNumber) {
+  const trimmed = raw.trim();
+  assert.ok(trimmed.length > 0, `Empty YAML list item at line ${lineNumber}`);
+  if (trimmed.startsWith('"')) {
+    let value = '';
+    let closed = false;
+    let index = 1;
+    for (; index < trimmed.length; index += 1) {
+      const ch = trimmed[index];
+      if (ch === '\\') {
+        assert.ok(
+          index + 1 < trimmed.length,
+          `Unterminated escape in double-quoted YAML item at line ${lineNumber}`,
+        );
+        value += trimmed[++index];
+      } else if (ch === '"') {
+        closed = true;
+        index += 1;
+        break;
+      } else {
+        value += ch;
+      }
+    }
+    assert.ok(closed, `Unterminated double-quoted YAML item at line ${lineNumber}: ${trimmed}`);
+    const trailing = trimmed.slice(index).trim();
+    assert.ok(
+      !trailing || trailing.startsWith('#'),
+      `Unexpected trailing content in YAML item at line ${lineNumber}: ${trailing}`,
+    );
+    return value;
+  }
+  if (trimmed.startsWith("'")) {
+    let value = '';
+    let closed = false;
+    let index = 1;
+    for (; index < trimmed.length; index += 1) {
+      if (trimmed[index] === "'") {
+        if (trimmed[index + 1] === "'") {
+          value += "'";
+          index += 1;
+        } else {
+          closed = true;
+          index += 1;
+          break;
+        }
+      } else {
+        value += trimmed[index];
+      }
+    }
+    assert.ok(closed, `Unterminated single-quoted YAML item at line ${lineNumber}: ${trimmed}`);
+    const trailing = trimmed.slice(index).trim();
+    assert.ok(
+      !trailing || trailing.startsWith('#'),
+      `Unexpected trailing content in YAML item at line ${lineNumber}: ${trailing}`,
+    );
+    return value;
+  }
+  const commentIndex = trimmed.search(/\s+#/);
+  const unquoted = (commentIndex === -1 ? trimmed : trimmed.slice(0, commentIndex)).trim();
+  assert.ok(
+    unquoted.length > 0 &&
+      !unquoted.startsWith('#') &&
+      !/^[\[{]/.test(unquoted) &&
+      !/["']/.test(unquoted),
+    `Unsupported unquoted YAML list item at line ${lineNumber}: ${trimmed}`,
+  );
+  return unquoted;
+}
+
+function parseYamlEventPaths(source, eventName) {
+  const lines = source.split(/\r?\n/);
+  const eventPattern = new RegExp(`^(\\s*)${eventName}:(?:\\s+#.*)?\\s*$`);
+  const eventIndex = lines.findIndex((line) => eventPattern.test(line));
+  assert.notEqual(eventIndex, -1, `Could not find event ${eventName}:`);
+  const eventIndent = eventPattern.exec(lines[eventIndex])[1].length;
+  let pathsIndex = -1;
+  let pathsIndent = -1;
+  for (let i = eventIndex + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line.trim() || /^\s*#/.test(line)) continue;
+    const indent = /^(\s*)/.exec(line)[1].length;
+    if (indent <= eventIndent) break;
+    const match = /^(\s*)paths:(?:\s+&\S+)?(?:\s+#.*)?\s*$/.exec(line);
+    if (match) {
+      pathsIndex = i;
+      pathsIndent = match[1].length;
+      break;
+    }
+  }
+  assert.notEqual(pathsIndex, -1, `Could not find paths: under ${eventName}:`);
+  const items = [];
+  for (let i = pathsIndex + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line.trim() || /^\s*#/.test(line)) continue;
+    const indent = /^(\s*)/.exec(line)[1].length;
+    if (indent <= pathsIndent) break;
+    const match = /^\s*-\s+(.*)$/.exec(line);
+    assert.ok(
+      match,
+      `Unrecognized YAML list entry in ${eventName}.paths at line ${i + 1}: ${line}`,
+    );
+    items.push(parseYamlScalar(match[1], i + 1));
+  }
+  assert.ok(items.length > 0, `YAML list ${eventName}.paths must not be empty`);
+  return items;
+}
+
 test('shared history and Room changes select iOS without selecting it for unrelated Workbench UI', () => {
-  const selectsIos = (file) => {
+  const rootFilter = (path) => {
     const plan = createPlan({
       root,
-      changes: ['products/maka/workbench/app/' + file],
+      changes: [path],
       metadata: {},
       revision: 'test',
       baseline: 'base',
     });
-    return plan.suites.root?.filter.includes('package(=maka-ios-shell)') ?? false;
+    return plan.suites.root?.filter ?? '';
   };
+  const selectsIos = (file) =>
+    rootFilter('products/maka/workbench/app/' + file).includes('package(=maka-ios-shell)');
+  assert.ok(selectsIos('agentLoader.ts'));
+  assert.ok(selectsIos('bakaChoicesCore.ts'));
   assert.ok(selectsIos('history.ts'));
   assert.ok(selectsIos('queueOrder.ts'));
   assert.ok(selectsIos('roomMessage.ts'));
   assert.ok(selectsIos('skillTokenText.ts'));
+  assert.ok(selectsIos('streamPacing.ts'));
   assert.equal(selectsIos('Conversation.tsx'), false);
+  assert.deepEqual(
+    parseYamlEventPaths(
+      [
+        '  push:',
+        '    paths: # comment',
+        '      - "products/maka/workbench/app/a.ts" # inline',
+        "      - 'products/maka/workbench/app/b.ts' # single",
+        '      - products/maka/workbench/app/c.ts # bare',
+        '  pull_request:',
+      ].join('\n'),
+      'push',
+    ),
+    [
+      'products/maka/workbench/app/a.ts',
+      'products/maka/workbench/app/b.ts',
+      'products/maka/workbench/app/c.ts',
+    ],
+  );
+  assert.throws(() =>
+    parseYamlEventPaths(
+      ['  push:', '    paths:', '      not-a-list-item', '  pull_request:'].join('\n'),
+      'push',
+    ),
+  );
+  let shared;
+  for (const name of ['ios-ipa', 'android-apk']) {
+    const workflow = readFileSync(join(root, '.github/workflows', name + '.yml'), 'utf8');
+    for (const eventName of ['push', 'pull_request']) {
+      const paths = parseYamlEventPaths(workflow, eventName).filter(
+        (entry) =>
+          /\.tsx?$/.test(entry) &&
+          (entry.startsWith('products/maka/workbench/') || entry.startsWith('plugins/')),
+      );
+      assert.ok(paths.length > 0, eventName);
+      shared ??= new Set(paths);
+      assert.deepEqual(new Set(paths), shared, name + ' ' + eventName);
+    }
+  }
+  const suiteShared = new Set(
+    suites.root.extraInputPackages
+      .filter((entry) => entry.packages.includes('maka-mobile-core'))
+      .flatMap((entry) => entry.inputs)
+      .filter(
+        (entry) =>
+          /\.tsx?$/.test(entry) &&
+          (entry.startsWith('products/maka/workbench/') || entry.startsWith('plugins/')),
+      ),
+  );
+  assert.deepEqual(shared, suiteShared, 'mobile workflows and suites.mjs shared TS inputs');
+  for (const file of [
+    'bakaChoicesCore.ts',
+    'bakaTranscriptCore.ts',
+    'modelGroupingCore.ts',
+    'modelSelectionCore.ts',
+    'roleSettingsCore.ts',
+  ]) {
+    assert.ok(shared.has('products/maka/workbench/app/' + file), 'missing mobile input: ' + file);
+  }
+  for (const path of shared) {
+    assert.ok(!path.includes('*'), 'Unexpected shared TS wildcard: ' + path);
+    const filter = rootFilter(path);
+    for (const pkg of ['maka-mobile-core', 'maka-ios-shell', 'maka-android-shell']) {
+      assert.ok(filter.includes('package(=' + pkg + ')'), path + ' must select ' + pkg);
+    }
+  }
+});
+
+test('harness-bench changes stay scoped to linux-checks and run all harness-bench tests with maka-mock-ai', async () => {
+  for (const input of [
+    'tools/harness-bench/run.mjs',
+    'tools/harness-bench/bench.test.mjs',
+    'tools/harness-bench/maka-ipc.test.mjs',
+  ]) {
+    const plan = createPlan({
+      root,
+      changes: [input],
+      metadata: {},
+      revision: 'test',
+      baseline: 'base',
+    });
+    assert.equal(plan.full, false, input);
+    assert.deepEqual(Object.keys(plan.suites).sort(), ['harness-bench', 'tooling'], input);
+    assert.deepEqual(
+      plan.workers.map((worker) => ({ id: worker.id, suites: worker.suites })),
+      [{ id: 'linux-checks', suites: ['harness-bench'] }],
+      input,
+    );
+  }
+  const calls = [];
+  const exec = executor(root, {}, { run: async (exe, args) => calls.push({ exe, args }) });
+  await exec.prepare('harness-bench');
+  await exec.verify('harness-bench');
+  assert.deepEqual(calls[0], {
+    exe: 'cargo',
+    args: ['build', '--locked', '-p', 'maka-mock-ai', '--bin', 'maka-mock-ai'],
+  });
+  assert.equal(calls[1].exe, process.execPath);
+  assert.equal(calls[1].args[0], '--test');
+  const suiteTests = calls[1].args.slice(1).map((file) => file.replaceAll('\\', '/'));
+  assert.deepEqual(suiteTests, [
+    'tools/harness-bench/bench.test.mjs',
+    'tools/harness-bench/maka-ipc.test.mjs',
+    'tools/harness-bench/shared-servers.test.mjs',
+  ]);
+  const toolingCalls = [];
+  await executor(root, {}, { run: async (exe, args) => toolingCalls.push({ exe, args }) }).check(
+    'tooling-tests',
+  );
+  const toolingFiles = toolingCalls[0].args.slice(1).map((file) => file.replaceAll('\\', '/'));
+  assert.ok(toolingFiles.includes('tools/harness-bench/maka-ipc.test.mjs'));
+  assert.ok(toolingFiles.includes('tools/harness-bench/shared-servers.test.mjs'));
+  assert.equal(toolingFiles.includes('tools/harness-bench/bench.test.mjs'), false);
 });
 
 test('optional Live Activity packaging changes retain the full unmapped plan', () => {
@@ -1434,21 +1695,48 @@ test('iOS PR workflow validates optional packaging without releasing an IPA', ()
   const workflow = readFileSync(join(root, '.github/workflows/ios-ipa.yml'), 'utf8');
   const push = workflow.split('  push:\n')[1].split('\n  pull_request:\n')[0];
   const pr = workflow.split('  pull_request:\n')[1].split('\npermissions:')[0];
-  assert.match(push, /^    branches: \[main\]\n    paths: &ios_paths\n/);
-  assert.equal(pr.trim(), 'paths: *ios_paths');
-  const prInputs = [...push.matchAll(/^      - "([^"]+)"$/gm)].map((match) => match[1]);
-  for (const [, action] of workflow.matchAll(/uses: \.\/(\.github\/actions\/[^\s]+)/g))
-    assert.ok(prInputs.includes(`${action}/action.yml`), action);
+  assert.match(push, /^    branches: \[main\]\n    paths:\n/);
+  assert.match(pr, /^    branches: \[main\]\n    paths:\n/);
+  const pushInputs = parseYamlEventPaths(workflow, 'push');
+  const prInputs = parseYamlEventPaths(workflow, 'pull_request');
+  for (const [, action] of workflow.matchAll(/uses: \.\/(\.github\/actions\/[^\s]+)/g)) {
+    assert.ok(pushInputs.includes(`${action}/action.yml`), `push: ${action}`);
+    assert.ok(prInputs.includes(`${action}/action.yml`), `pull_request: ${action}`);
+  }
   for (const input of [
     'scripts/rust/package-ios-live-activity.mjs',
+    'products/maka/workbench/app/roleSettingsCore.ts',
     'products/maka/workbench/app/roomMessage.ts',
     'plugins/shared/userMessagePreview.ts',
     'products/maka/workbench/app/messageExportSelectionCore.ts',
     'products/maka/workbench/app/agentLoader.ts',
     'products/maka/workbench/app/streamPacing.ts',
+    '.github/workflows/ios-ipa.yml',
+  ]) {
+    assert.ok(pushInputs.includes(input), `push: ${input}`);
+    assert.ok(prInputs.includes(input), `pull_request: ${input}`);
+  }
+  for (const iosNsh of [
+    'third-party/nsh/crates/nsh-core/**',
+    'third-party/nsh/crates/nsh-macros/**',
+    'third-party/nsh/crates/nsh-platform-apple/**',
+    'third-party/nsh/crates/nsh-platform-ios/**',
+  ]) {
+    assert.ok(prInputs.includes(iosNsh), `pull_request should keep ${iosNsh}`);
+  }
+  for (const mainOnly of [
+    'Cargo.toml',
+    'Cargo.lock',
+    'package.json',
     'package-lock.json',
-  ])
-    assert.ok(prInputs.includes(input), input);
+    'scripts/ci.mjs',
+    'scripts/ci/**',
+    'packages/plugin-sdk/**',
+    'third-party/nsh/**',
+  ]) {
+    assert.ok(pushInputs.includes(mainOnly), `push should keep ${mainOnly}`);
+    assert.equal(prInputs.includes(mainOnly), false, `pull_request should omit ${mainOnly}`);
+  }
   assert.match(
     workflow,
     /- name: Validate iOS shell and packaging\n\s+run: node scripts\/ci\.mjs check ios/,
@@ -1463,7 +1751,7 @@ test('iOS PR workflow validates optional packaging without releasing an IPA', ()
 test('iOS and tooling checks discover app behavior tests alongside packaging tests', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'maka-ios-validation-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const app = 'products/maka/ios-shell/tests/chat.test.ts';
+  const app = 'products/maka/mobile-core/tests/chat.test.ts';
   for (const file of [app, iosValidation.scriptTest]) {
     mkdirSync(dirname(join(dir, file)), { recursive: true });
     writeFileSync(join(dir, file), '');
@@ -1491,8 +1779,8 @@ test('an iOS app-only change runs the TypeScript contracts suite', () => {
     manifest_path: join(root, 'products/maka/ios-shell/Cargo.toml'),
   };
   for (const input of [
-    'products/maka/ios-shell/app/Entry.tsx',
-    'products/maka/ios-shell/locales/en.json',
+    'products/maka/mobile-core/app/Entry.tsx',
+    'products/maka/mobile-core/locales/en.json',
   ]) {
     const plan = createPlan({
       root,
@@ -1509,5 +1797,308 @@ test('an iOS app-only change runs the TypeScript contracts suite', () => {
     });
     assert.equal(plan.full, false);
     assert.ok(plan.suites.contracts, input);
+  }
+});
+
+test('Android APK workflow narrows pull_request paths to Android-dependent crates and gates protected signing', () => {
+  const workflow = readFileSync(join(root, '.github/workflows/android-apk.yml'), 'utf8');
+  const push = workflow.split('  push:\n')[1].split('\n  pull_request:\n')[0];
+  const pr = workflow.split('  pull_request:\n')[1].split('\npermissions:')[0];
+  assert.match(push, /^    branches: \[main\]\n    paths:\n/);
+  assert.match(pr, /^    branches: \[main\]\n    paths:\n/);
+  const pushInputs = parseYamlEventPaths(workflow, 'push');
+  const prInputs = parseYamlEventPaths(workflow, 'pull_request');
+  for (const [, action] of workflow.matchAll(/uses: \.\/(\.github\/actions\/[^\s]+)/g)) {
+    assert.ok(pushInputs.includes(`${action}/action.yml`), `push: ${action}`);
+    assert.ok(prInputs.includes(`${action}/action.yml`), `pull_request: ${action}`);
+  }
+  for (const input of [
+    'products/maka/mobile-core/**',
+    'products/maka/android-shell/**',
+    'platform/operation-id/**',
+    'platform/plugin-core/**',
+    'platform/remote-*/**',
+    'plugins/shared/MirrorBrowser.tsx',
+    'plugins/shared/ServerEnrollmentForm.tsx',
+    'plugins/shared/makaServer.ts',
+    'products/maka/workbench/app/bakaChoicesCore.ts',
+    'products/maka/workbench/app/queueOrder.ts',
+    'products/maka/workbench/app/roleSettingsCore.ts',
+    'products/maka/workbench/app/roomSpacesCore.ts',
+    'products/maka/workbench/app/workerProgress.ts',
+    'scripts/rust/package-android.mjs',
+    'scripts/rust/package-android.test.mjs',
+    '.github/workflows/android-apk.yml',
+  ]) {
+    assert.ok(pushInputs.includes(input), `push: ${input}`);
+    assert.ok(prInputs.includes(input), `pull_request: ${input}`);
+  }
+  for (const androidNsh of [
+    'third-party/nsh/crates/nsh-base/**',
+    'third-party/nsh/crates/nsh-core/**',
+    'third-party/nsh/crates/nsh-engine/**',
+    'third-party/nsh/crates/nsh-macros/**',
+    'third-party/nsh/crates/nsh-platform-android/**',
+    'packages/plugin-sdk/src/index.ts',
+    'packages/plugin-sdk/src/message-prediction.ts',
+    'packages/plugin-sdk/src/composer-view.ts',
+    'packages/plugin-sdk/src/generated/runtime.ts',
+    'packages/plugin-sdk/src/generated/methods.ts',
+  ]) {
+    assert.ok(prInputs.includes(androidNsh), `pull_request should keep ${androidNsh}`);
+  }
+  for (const appleOnly of [
+    'third-party/nsh/crates/nsh-platform-apple/**',
+    'third-party/nsh/crates/nsh-platform-ios/**',
+    'products/maka/ios-shell/**',
+  ]) {
+    assert.equal(prInputs.includes(appleOnly), false, `pull_request should omit ${appleOnly}`);
+  }
+  for (const mainOnly of [
+    'Cargo.toml',
+    'Cargo.lock',
+    'package.json',
+    'package-lock.json',
+    'scripts/ci.mjs',
+    'scripts/ci/**',
+    'packages/plugin-sdk/**',
+    'third-party/nsh/**',
+  ]) {
+    assert.ok(pushInputs.includes(mainOnly), `push should keep ${mainOnly}`);
+    assert.equal(prInputs.includes(mainOnly), false, `pull_request should omit ${mainOnly}`);
+  }
+  assert.match(workflow, /runs-on: ubuntu-latest/);
+  assert.match(workflow, /apt-get install -y clang libclang-dev llvm-dev/);
+  assert.match(workflow, /LIBCLANG_PATH=\$\(\/usr\/bin\/llvm-config --libdir\)/);
+  assert.match(
+    workflow,
+    /if: github\.event_name == 'workflow_dispatch' && inputs\.sign && github\.ref == 'refs\/heads\/main' && github\.ref_protected/,
+  );
+  assert.match(workflow, /environment: android-release/);
+  const asfYaml = readFileSync(join(root, '.asf.yaml'), 'utf8');
+  const androidReleaseEnv = asfYaml.split('    android-release:\n')[1]?.split('\n    nightly:')[0];
+  assert.ok(androidReleaseEnv, '.asf.yaml should declare protected android-release environment');
+  assert.match(androidReleaseEnv, /prevent_self_review: true/);
+  assert.match(androidReleaseEnv, /- name: main\n\s+type: branch/);
+  assert.doesNotMatch(workflow, /--ks-pass|--key-pass/);
+  assert.match(workflow, /- name: Remove Android signing material\n\s+if: always\(\)/);
+  for (const [, uses] of workflow.matchAll(/uses:\s+([^\s]+)/g)) {
+    assert.ok(
+      uses.startsWith('actions/') || uses.startsWith('./.github/actions/'),
+      `unexpected third-party action in android-apk.yml: ${uses}`,
+    );
+  }
+});
+
+test('Nightly keeps Android unsigned and release isolates Android signing with unsigned fallback', () => {
+  const buildArtifacts = readFileSync(
+    join(root, '.github/workflows/build-release-artifacts.yml'),
+    'utf8',
+  );
+  const nightly = readFileSync(join(root, '.github/workflows/nightly.yml'), 'utf8');
+  const release = readFileSync(join(root, '.github/workflows/release.yml'), 'utf8');
+
+  const androidBuildJob = buildArtifacts
+    .split('  build-android:\n')[1]
+    ?.split('\n  compat-gate:')[0];
+  assert.ok(androidBuildJob, 'build-release-artifacts.yml should define build-android');
+  assert.match(androidBuildJob, /runs-on: ubuntu-latest/);
+  assert.match(androidBuildJob, /apt-get install -y clang libclang-dev llvm-dev/);
+  assert.match(androidBuildJob, /LIBCLANG_PATH=\$\(\/usr\/bin\/llvm-config --libdir\)/);
+  assert.match(androidBuildJob, /--profile release/);
+  assert.match(androidBuildJob, /--unsigned/);
+  assert.match(androidBuildJob, /Maka-nightly-android-arm64-unsigned\.apk/);
+  assert.match(androidBuildJob, /Maka-\$\{VERSION\}-android-arm64-unsigned\.apk/);
+  assert.match(androidBuildJob, /name: \$\{\{ inputs\.channel \}\}-pkg-android-arm64/);
+  assert.doesNotMatch(androidBuildJob, /secrets\./);
+
+  const requiredSecrets = [
+    'ANDROID_KEYSTORE_BASE64',
+    'ANDROID_KEYSTORE_PASSWORD',
+    'ANDROID_KEY_ALIAS',
+    'ANDROID_KEY_PASSWORD',
+  ];
+  for (const secret of requiredSecrets) {
+    assert.doesNotMatch(
+      nightly,
+      new RegExp(secret),
+      `nightly.yml must not reference Android signing secret ${secret}`,
+    );
+    assert.match(
+      release,
+      new RegExp(`${secret}: \\$\\{\\{ secrets\\.${secret} \\}\\}`),
+      `release.yml should pass ${secret} via env`,
+    );
+  }
+  assert.doesNotMatch(nightly, /--sign-apk|--allow-debug-signing/);
+  assert.match(release, /--sign-apk/);
+  assert.doesNotMatch(release, /--ks-pass|--key-pass|--allow-debug-signing/);
+  assert.match(
+    release,
+    /::notice::Android signing secrets not configured in release environment; publishing unsigned Android APK/,
+  );
+  assert.match(release, /rm -f "\$unsigned_apk"/);
+  assert.match(release, /- name: Remove Android signing material\n\s+if: always\(\)/);
+});
+
+test('CI setup keys support standard LLVM builds without MAKA_CI_FORGE_VERSION and isolate them from Forge keys', async (t) => {
+  const scratch = mkdtempSync(join(tmpdir(), 'maka-ci-keys-'));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const setupScript = fileURLToPath(new URL('./ci/setup.mjs', import.meta.url));
+  const readOutputs = async (extraEnv) => {
+    const outFile = join(scratch, `out-${Math.random().toString(16).slice(2)}`);
+    const env = {
+      ...process.env,
+      GITHUB_OUTPUT: outFile,
+      RUNNER_OS: 'Linux',
+      RUNNER_ARCH: 'ARM64',
+      MAKA_CI_ROLE: 'nightly-release-darwin-arm64',
+      MAKA_CI_WORKSPACE: 'root',
+      MAKA_CI_PROFILE: 'dist',
+      ...extraEnv,
+    };
+    if (!('MAKA_CI_FORGE_VERSION' in extraEnv)) delete env.MAKA_CI_FORGE_VERSION;
+    execFileSync(process.execPath, [setupScript, 'keys'], { cwd: root, env });
+    return Object.fromEntries(
+      readFileSync(outFile, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => {
+          const idx = line.indexOf('=');
+          return [line.slice(0, idx), line.slice(idx + 1)];
+        }),
+    );
+  };
+  const llvmKeys = await readOutputs({});
+  const forgeKeys = await readOutputs({ MAKA_CI_FORGE_VERSION: 'v0.2.3' });
+  assert.match(llvmKeys.downloads, /^cargo-sources-root-[0-9a-f]{64}$/u);
+  assert.equal(llvmKeys.downloads, forgeKeys.downloads);
+  assert.notEqual(llvmKeys.compiled, forgeKeys.compiled);
+});
+
+test('web-nsh build script isolates nested Cargo builds from outer Forge wrapper and session state', async () => {
+  const { nestedCargoConfig } = await import('../products/maka/web-nsh/scripts/build.mjs');
+  const posix = nestedCargoConfig(
+    {
+      PATH: '/tmp/maka-forge-abc/bin:/usr/bin:/bin',
+      CARGO: '/tmp/maka-forge-abc/bin/cargo',
+      FORGE_HOME: '/tmp/maka-forge-abc',
+      FORGE_CARGO: '/home/runner/.rustup/toolchains/1.101.0/bin/cargo',
+      FORGE_LTO: 'auto',
+      FORGE_LAZY_LIBS: '1',
+      FORGE_NO_LLVM_FALLBACK: '1',
+      __FORGE_WRAPPER: '1',
+      __FORGE_SESSION: '/tmp/outer-forge.session',
+      __FORGE_CROSS: '1',
+      RUSTC_WRAPPER: '/tmp/maka-forge-abc/bin/cargo',
+      CARGO_BUILD_RUSTC_WRAPPER: '/tmp/maka-forge-abc/bin/cargo',
+      RUSTC_WORKSPACE_WRAPPER: '/tmp/maka-forge-abc/bin/cargo',
+      RUSTDOC: '/tmp/maka-forge-abc/bin/cargo',
+      RUSTFLAGS: '-C target-cpu=native',
+      CARGO_TARGET_DIR: '/repo/target',
+      CARGO_BUILD_TARGET: 'aarch64-apple-darwin',
+      KEEP_ME: 'ok',
+    },
+    { platform: 'linux', llvmDir: '/rustup/llvm/bin' },
+  );
+  assert.equal(posix.cargoBin, '/home/runner/.rustup/toolchains/1.101.0/bin/cargo');
+  assert.equal(posix.env.CARGO, '/home/runner/.rustup/toolchains/1.101.0/bin/cargo');
+  assert.equal(posix.env.PATH, '/rustup/llvm/bin:/usr/bin:/bin');
+  assert.equal(posix.env.KEEP_ME, 'ok');
+  for (const stripped of [
+    'FORGE_HOME',
+    'FORGE_CARGO',
+    'FORGE_LTO',
+    'FORGE_LAZY_LIBS',
+    'FORGE_NO_LLVM_FALLBACK',
+    '__FORGE_WRAPPER',
+    '__FORGE_SESSION',
+    '__FORGE_CROSS',
+    'RUSTC_WRAPPER',
+    'CARGO_BUILD_RUSTC_WRAPPER',
+    'RUSTC_WORKSPACE_WRAPPER',
+    'RUSTDOC',
+    'RUSTFLAGS',
+    'CARGO_TARGET_DIR',
+    'CARGO_BUILD_TARGET',
+  ]) {
+    assert.equal(posix.env[stripped], undefined, `expected ${stripped} to be stripped`);
+  }
+
+  const win = nestedCargoConfig(
+    {
+      Path: 'C:\\Temp\\maka-forge-1\\bin;C:\\Windows\\System32',
+      FORGE_HOME: 'C:\\Temp\\maka-forge-1\\',
+      FORGE_CARGO: 'C:\\rustup\\bin\\cargo.exe',
+      FORGE_EXPERIMENTAL_WINDOWS: '1',
+      __FORGE_SESSION: 'C:\\Temp\\session.log',
+      RUSTC_WRAPPER: 'C:\\Temp\\maka-forge-1\\bin\\cargo.exe',
+    },
+    { platform: 'win32', llvmDir: 'C:\\rustup\\llvm\\bin' },
+  );
+  assert.equal(win.cargoBin, 'C:\\rustup\\bin\\cargo.exe');
+  assert.equal(win.env.CARGO, 'C:\\rustup\\bin\\cargo.exe');
+  assert.equal(win.env.Path, 'C:\\rustup\\llvm\\bin;C:\\Windows\\System32');
+  assert.equal(win.env.FORGE_EXPERIMENTAL_WINDOWS, undefined);
+  assert.equal(win.env.__FORGE_SESSION, undefined);
+  assert.equal(win.env.RUSTC_WRAPPER, undefined);
+
+  const winMixedSlashes = nestedCargoConfig(
+    {
+      Path: 'C:/Forge/bin;C:\\Windows\\System32',
+      FORGE_HOME: 'C:/Forge',
+      CARGO: 'C:/Forge/bin/cargo.exe',
+      RUSTC_WRAPPER: 'C:/Forge/bin/cargo.exe',
+    },
+    { platform: 'win32' },
+  );
+  assert.equal(winMixedSlashes.cargoBin, 'cargo');
+  assert.equal(winMixedSlashes.env.CARGO, undefined);
+  assert.equal(winMixedSlashes.env.Path, 'C:\\Windows\\System32');
+  assert.equal(winMixedSlashes.env.RUSTC_WRAPPER, undefined);
+
+  const plain = nestedCargoConfig(
+    { PATH: '/usr/bin', CARGO: '/custom/cargo' },
+    { platform: 'linux' },
+  );
+  assert.equal(plain.cargoBin, '/custom/cargo');
+  assert.equal(plain.env.CARGO, '/custom/cargo');
+  assert.equal(plain.env.PATH, '/usr/bin');
+});
+
+test('release and nightly workflows wire Linux ARM64, Darwin ARM64, and Windows x64 V8 pins and verify artifacts', () => {
+  const buildArtifacts = readFileSync(
+    join(root, '.github/workflows/build-release-artifacts.yml'),
+    'utf8',
+  );
+  for (const key of [
+    'v8_linux_arm64_key',
+    'v8_linux_arm64_pinned',
+    'v8_darwin_arm64_key',
+    'v8_darwin_arm64_pinned',
+    'v8_win32_x64_key',
+    'v8_win32_x64_pinned',
+  ]) {
+    assert.ok(buildArtifacts.includes(`${key}:`), key);
+    for (const caller of ['.github/workflows/release.yml', '.github/workflows/nightly.yml']) {
+      const text = readFileSync(join(root, caller), 'utf8');
+      assert.ok(text.includes(`${key}:`), `${caller} missing ${key}`);
+    }
+  }
+  const nightly = readFileSync(join(root, '.github/workflows/nightly.yml'), 'utf8');
+  for (const artifact of [
+    'Maka-nightly-windows-x64.zip',
+    'Maka-nightly-windows-x64-setup.exe',
+    'THIRD_PARTY_NOTICES-win32-x64.txt',
+  ]) {
+    assert.ok(nightly.includes(artifact), `nightly.yml missing check for ${artifact}`);
+  }
+  const release = readFileSync(join(root, '.github/workflows/release.yml'), 'utf8');
+  for (const artifact of [
+    'Maka-${VERSION}-windows-x64.zip',
+    'Maka-${VERSION}-windows-x64-setup.exe',
+    'THIRD_PARTY_NOTICES-win32-x64.txt',
+  ]) {
+    assert.ok(release.includes(artifact), `release.yml missing check for ${artifact}`);
   }
 });

@@ -24,18 +24,22 @@ use crate::{Error, Fingerprint};
 use futures_util::future::BoxFuture;
 use maka_agent_facts::{
     artifact::{PublishedArtifact, ToolReturn},
-    attachment::{AttachmentKind, AttachmentRef, StorageRef},
-    durable::SCHEMA_VERSION,
+    attachment::{AttachmentKind, AttachmentRef, StorageRef, normalize_media_mime},
+    durable::{ContentRef, SCHEMA_VERSION},
     history_snapshot::{HistoricalRole, ImportedPart, ImportedTurnOrdinal},
     import::Source,
     input::MessageInput,
     model::ModelPart,
     tool_output::{
         AudioOutput, DurableToolProjection, ImageDetail, ImageOutput, ProjectionPart,
-        ReturnedToolResult, ToolOutput,
+        ReturnedToolResult, ToolOutput, VideoOutput,
+        audio::{valid_mime, valid_video_mime},
+        normalize_image_mime,
     },
 };
-use maka_capabilities::filesystem::PinnedFile;
+use maka_capabilities::filesystem::{
+    OpenFile, PinnedFile, PinnedReader, ReadDirectory, ReadError, Symlinks,
+};
 use serde_json::Value;
 
 pub struct ExactTranscript {
@@ -69,6 +73,10 @@ pub struct ExactMessage {
     pub provider_metadata: Value,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Imported turn streams carry owned MessageInput inline without an extra allocation per user turn"
+)]
 pub enum ExactPart {
     Input {
         content: MessageInput,
@@ -110,6 +118,54 @@ pub enum MediaBody {
     Inline(Vec<u8>),
     /// An actually opened, authorized descriptor, not a source pathname.
     File(PinnedFile),
+    ContentAddressed(Box<ContentAddressedFile>),
+}
+
+pub struct ContentAddressedFile {
+    pub(crate) directory: Option<ReadDirectory>,
+    pub(crate) path: String,
+    pub(crate) digest: String,
+    pub(crate) bytes: Option<u64>,
+}
+
+impl ContentAddressedFile {
+    fn request(&self) -> OpenFile {
+        OpenFile {
+            path: self.path.clone(),
+            symlinks: Symlinks::Reject,
+        }
+    }
+
+    pub fn reference(&self) -> (&str, Option<u64>) {
+        (&self.path, self.bytes)
+    }
+
+    pub async fn copy(
+        &self,
+        write: impl FnOnce(&mut PinnedReader<'_>) -> Result<ContentRef, Error> + Send + 'static,
+    ) -> Result<ContentRef, Error> {
+        let directory = self.directory.as_ref().ok_or(Error::AttachmentChanged)?;
+        let file = match directory.open_file(self.request()).await {
+            Ok(file) => file,
+            Err(ReadError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::AttachmentChanged);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let result = if self.bytes.is_some_and(|size| size != file.info().length) {
+            Err(Error::AttachmentChanged)
+        } else {
+            file.with_reader(move |reader| Ok(write(reader)))
+                .await
+                .map_err(Error::from)
+                .and_then(|value| value)
+        };
+        let payload = close_file(file, result).await?;
+        if payload.digest != self.digest {
+            return Err(Error::AttachmentChanged);
+        }
+        Ok(payload)
+    }
 }
 
 pub trait MediaSink: Send {
@@ -161,14 +217,14 @@ impl ExactPart {
                     match part {
                         ExactContent::Text(text) => parts.push(ProjectionPart::Text { text }),
                         ExactContent::Media(media) => {
-                            let mime_type = media.mime_type.clone();
+                            let mime_type = normalize_media_mime(&media.mime_type);
                             let detail = media.detail;
                             let published = copy(media, sink).await?;
                             let reference = StorageRef::SessionFile {
                                 session_id: published.artifact.session_id.clone(),
                                 relative_path: published.artifact.id.clone(),
                             };
-                            parts.push(if mime_type.starts_with("image/") {
+                            parts.push(if normalize_image_mime(&mime_type).is_some() {
                                 ProjectionPart::Artifact {
                                     image: ImageOutput {
                                         detail,
@@ -176,17 +232,31 @@ impl ExactPart {
                                         reference,
                                     },
                                 }
-                            } else if mime_type.starts_with("audio/") {
+                            } else if valid_mime(&mime_type) {
                                 ProjectionPart::Audio {
                                     audio: AudioOutput {
                                         mime_type,
                                         reference,
                                     },
                                 }
+                            } else if valid_video_mime(&mime_type) {
+                                ProjectionPart::Video {
+                                    video: VideoOutput {
+                                        mime_type,
+                                        reference,
+                                    },
+                                }
                             } else {
-                                return Err(Error::Unsupported(format!(
-                                    "tool result media MIME {mime_type}"
-                                )));
+                                // A stored result can't hold other files, such as a PDF.
+                                let uri = reference
+                                    .resource_ref()
+                                    .ok_or(Error::Invalid("copied media has no reference"))?;
+                                let bytes = published.artifact.size_bytes;
+                                ProjectionPart::Text {
+                                    text: format!(
+                                        "The tool returned a file ({mime_type}, {bytes} bytes). Reference: {uri}"
+                                    ),
+                                }
                             });
                             artifacts.push(published);
                         }
@@ -215,14 +285,18 @@ impl ExactPart {
 async fn copy(media: ExactMedia, sink: &mut dyn MediaSink) -> Result<PublishedArtifact, Error> {
     let result = sink.copy(&media).await;
     match media.body {
-        MediaBody::Inline(_) => result,
-        MediaBody::File(file) => match (result, file.close().await) {
-            (Err(primary), Err(cleanup)) => Err(Error::Cleanup {
-                primary: Box::new(primary),
-                cleanup,
-            }),
-            (_, Err(cleanup)) => Err(cleanup.into()),
-            (result, Ok(())) => result,
-        },
+        MediaBody::Inline(_) | MediaBody::ContentAddressed(_) => result,
+        MediaBody::File(file) => close_file(file, result).await,
+    }
+}
+
+async fn close_file<T>(file: PinnedFile, result: Result<T, Error>) -> Result<T, Error> {
+    match (result, file.close().await) {
+        (Err(primary), Err(cleanup)) => Err(Error::Cleanup {
+            primary: Box::new(primary),
+            cleanup,
+        }),
+        (_, Err(cleanup)) => Err(cleanup.into()),
+        (result, Ok(())) => result,
     }
 }

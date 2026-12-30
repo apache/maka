@@ -17,12 +17,10 @@
 
 use std::{
     cell::RefCell,
-    future::Future,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    task::{Context, Poll, Wake, Waker},
 };
 
 use nsh::{
@@ -36,6 +34,7 @@ use nsh::{
 };
 
 use super::{Begin, SpeechControl, SpeechError, SpeechRequest, SpeechSink};
+use crate::android::{block_on, context, on_ui, on_ui_after};
 
 const RECORD_AUDIO: &str = "android.permission.RECORD_AUDIO";
 const RECOGNITION_LISTENER: &str = "android.speech.RecognitionListener";
@@ -68,14 +67,6 @@ struct Session {
     stopping: bool,
     /// The transcript so far.
     text: String,
-}
-
-/// The application `Context`.
-fn context() -> JObject<'static> {
-    // SAFETY: NSH sets the process's application context, a global
-    // reference it never deletes, when the first `NshView` is made, before
-    // an app's or a module's code runs.
-    unsafe { JObject::from_raw(ndk_context::android_context().context().cast()) }
 }
 
 pub(super) async fn available() -> bool {
@@ -485,82 +476,6 @@ fn close(env: &mut JNIEnv<'_>, session: &Session, how: &str) {
     if let Err(error) = closed {
         log::warn!("speech recognition: the recognizer did not close: {error}");
         let _ = env.exception_clear();
-    }
-}
-
-/// Runs `f` on the UI thread, after what was posted there before.
-fn on_ui(f: impl FnOnce(&mut JNIEnv<'_>) + Send + 'static) {
-    on_ui_after(0, f);
-}
-
-/// Runs `f` on the UI thread `ms` milliseconds from now: a `Runnable`
-/// proxy posted to the main looper, which keeps itself until it runs.
-fn on_ui_after(ms: i64, f: impl FnOnce(&mut JNIEnv<'_>) + Send + 'static) {
-    let posted = nsh::with_env(|env| {
-        let task = Arc::new(Mutex::new(Some(f)));
-        let keep: Arc<Mutex<Option<Proxy>>> = Arc::default();
-        let kept = keep.clone();
-        let runnable = proxy::implement(env, &["java.lang.Runnable"], move |env, _, _| {
-            let f = task.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(f) = f {
-                f(env);
-            }
-            // Ran: the proxy goes.
-            kept.lock().unwrap_or_else(|e| e.into_inner()).take();
-            Ok(None)
-        })?;
-        let looper = env
-            .call_static_method(
-                "android/os/Looper",
-                "getMainLooper",
-                "()Landroid/os/Looper;",
-                &[],
-            )?
-            .l()?;
-        let handler = env.new_object(
-            "android/os/Handler",
-            "(Landroid/os/Looper;)V",
-            &[JValue::Object(&looper)],
-        )?;
-        // Kept before it is posted: it may run at once on the UI thread.
-        let object = env.new_local_ref(runnable.as_obj())?;
-        *keep.lock().unwrap_or_else(|e| e.into_inner()) = Some(runnable);
-        let posted = env
-            .call_method(
-                &handler,
-                "postDelayed",
-                "(Ljava/lang/Runnable;J)Z",
-                &[JValue::Object(&object), JValue::Long(ms)],
-            )
-            .and_then(|posted| posted.z());
-        if !matches!(posted, Ok(true)) {
-            // Never runs: nothing keeps it.
-            keep.lock().unwrap_or_else(|e| e.into_inner()).take();
-        }
-        posted
-    });
-    if !matches!(posted, Ok(true)) {
-        log::error!("speech recognition: nothing could be posted to the UI thread");
-    }
-}
-
-/// Runs `future` to its end on this thread: the permission prompt's
-/// answer, on a thread of its own.
-fn block_on<T>(future: impl Future<Output = T>) -> T {
-    struct Unpark(std::thread::Thread);
-    impl Wake for Unpark {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    let mut future = std::pin::pin!(future);
-    loop {
-        if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
-            return value;
-        }
-        std::thread::park();
     }
 }
 

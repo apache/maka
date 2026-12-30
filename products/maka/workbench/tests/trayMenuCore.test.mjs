@@ -25,9 +25,16 @@ import {
   buildNativeTrayMenu,
   canInsertTraySeparator,
   canMoveTrayMenuItem,
+  countVisibleTrayTools,
+  createTrayMenuStore,
+  DEFAULT_TRAY_TOOL_SYMBOL,
   defaultTrayClickMode,
   defaultTrayMenuConfig,
+  describeTraySystemRow,
+  describeTrayToolRow,
   insertTraySeparator,
+  MAX_INLINE_TRAY_TOOLS,
+  MORE_TRAY_TOOLS_SYMBOL,
   moveTrayMenuItem,
   normalizeTrayMenuItems,
   removeTrayMenuItem,
@@ -36,6 +43,11 @@ import {
   sanitizeTrayMenuShortcut,
   shouldSuppressTrayLauncherReopen,
   TRAY_MENU_CONFIG_VERSION,
+  TRAY_MENU_STORAGE_KEY,
+  TRAY_SYSTEM_ACTION_SYMBOLS,
+  TRAY_TOOL_SYMBOLS,
+  traySystemActionSymbol,
+  trayToolSymbol,
 } from '../app/trayMenuCore.ts';
 import { resolveSettingsPage } from '../app/settingsSearch.ts';
 
@@ -351,7 +363,7 @@ test('moveTrayMenuItem preserves separator invariants and keeps items reorderabl
     { kind: 'system', id: 'open-maka' },
     { kind: 'separator', id: 'sep-1' },
     { kind: 'system', id: 'settings' },
-    { kind: 'system', id: 'maka-bot' },
+    { kind: 'system', id: 'maka-baka' },
     { kind: 'separator', id: 'sep-2' },
     { kind: 'system', id: 'quit' },
   ];
@@ -362,7 +374,7 @@ test('moveTrayMenuItem preserves separator invariants and keeps items reorderabl
     { kind: 'system', id: 'open-maka' },
     { kind: 'system', id: 'settings' },
     { kind: 'separator', id: 'sep-1' },
-    { kind: 'system', id: 'maka-bot' },
+    { kind: 'system', id: 'maka-baka' },
     { kind: 'separator', id: 'sep-2' },
     { kind: 'system', id: 'quit' },
   ]);
@@ -541,4 +553,345 @@ test('shouldSuppressTrayLauncherReopen prevents immediate reopen after blur-dism
   assert.equal(shouldSuppressTrayLauncherReopen(1000, 2000), false);
   // Wall-clock moving backwards never falsely suppresses
   assert.equal(shouldSuppressTrayLauncherReopen(1000, 999), false);
+});
+
+test('default tray menu includes restart above quit and gates it by canRestart and update installation', () => {
+  const defaults = defaultTrayMenuConfig('macos').items;
+  const restartIndex = defaults.findIndex(
+    (item) => item.kind === 'system' && item.id === 'restart',
+  );
+  const quitIndex = defaults.findIndex((item) => item.kind === 'system' && item.id === 'quit');
+  assert.ok(restartIndex >= 0);
+  assert.equal(restartIndex, quitIndex - 1);
+
+  // Available even before appReady when host supports restart
+  const preReady = makeContext({ appReady: false, canRestart: true });
+  const preReadyMenu = buildNativeTrayMenu(defaults, preReady.ctx);
+  assert.deepEqual(
+    preReadyMenu.map((item) => ('type' in item ? '---' : item.label)),
+    ['label:open-maka', '---', 'label:restart', 'label:quit'],
+  );
+  preReadyMenu[2].onSelect();
+  assert.deepEqual(preReady.ranSystem, ['restart']);
+
+  // Disabled while an update installation is in flight
+  const installing = makeContext({ canRestart: true, updateState: 'installing' });
+  const installingMenu = buildNativeTrayMenu(defaults, installing.ctx);
+  const restartItem = installingMenu.find(
+    (item) => 'label' in item && item.label === 'label:restart',
+  );
+  assert.deepEqual(restartItem, {
+    label: 'label:restart',
+    symbol: TRAY_SYSTEM_ACTION_SYMBOLS.restart,
+    disabled: true,
+  });
+
+  // Preserved by normalizeTrayMenuItems and removable/reorderable like other non-protected items
+  const normalized = normalizeTrayMenuItems([
+    { kind: 'system', id: 'restart' },
+    { kind: 'system', id: 'quit' },
+  ]);
+  assert.deepEqual(normalized, [
+    { kind: 'system', id: 'restart' },
+    { kind: 'system', id: 'quit' },
+  ]);
+  assert.deepEqual(removeTrayMenuItem(normalized, 0), [{ kind: 'system', id: 'quit' }]);
+});
+
+test('createTrayMenuStore upgrades legacy maka-bot and bot quick tool keys in place once', async () => {
+  const saved = new Map();
+  let writes = 0;
+  saved.set(
+    TRAY_MENU_STORAGE_KEY,
+    JSON.stringify({
+      version: TRAY_MENU_CONFIG_VERSION,
+      clickMode: 'menu',
+      items: [
+        { kind: 'system', id: 'maka-bot' },
+        { kind: 'tool', key: 'quick-chat-ui/tool/bot' },
+        { kind: 'tool', key: 'conversations-ui/quickConversations/bot' },
+        { kind: 'system', id: 'quit' },
+      ],
+    }),
+  );
+  const storage = {
+    async getItem(key) {
+      return saved.get(key) ?? null;
+    },
+    async setItem(key, value) {
+      writes += 1;
+      saved.set(key, value);
+    },
+  };
+
+  const store = createTrayMenuStore({ storage, os: 'macos', supported: true });
+  await store.initialize();
+  await store.whenIdle();
+
+  assert.equal(writes, 1);
+  assert.deepEqual(store.items(), [
+    { kind: 'system', id: 'maka-baka' },
+    { kind: 'tool', key: 'quick-chat-ui/tool/baka' },
+    { kind: 'system', id: 'quit' },
+  ]);
+  const persisted = JSON.parse(saved.get(TRAY_MENU_STORAGE_KEY));
+  assert.deepEqual(persisted.items, store.items());
+
+  // Second boot does not rewrite already-upgraded preferences and runtime normalizer rejects legacy id.
+  const store2 = createTrayMenuStore({ storage, os: 'macos', supported: true });
+  await store2.initialize();
+  await store2.whenIdle();
+  assert.equal(writes, 1);
+  assert.deepEqual(normalizeTrayMenuItems([{ kind: 'system', id: 'maka-bot' }]), [
+    { kind: 'system', id: 'quit' },
+  ]);
+});
+
+test('addTrayMenuItem inserts tools at the end of the quick-tools group or after the first separator', () => {
+  const defaults = defaultTrayMenuConfig('macos').items;
+  const addedToToolGroup = addTrayMenuItem(defaults, {
+    kind: 'tool',
+    key: 'calculator-ui/tool/calc',
+  });
+  const notesIndex = addedToToolGroup.findIndex(
+    (entry) => entry.kind === 'tool' && entry.key === 'quick-notes-ui/tool/notes',
+  );
+  const calcIndex = addedToToolGroup.findIndex(
+    (entry) => entry.kind === 'tool' && entry.key === 'calculator-ui/tool/calc',
+  );
+  const sep2Index = addedToToolGroup.findIndex(
+    (entry) => entry.kind === 'separator' && entry.id === 'sep-2',
+  );
+  assert.equal(calcIndex, notesIndex + 1);
+  assert.ok(calcIndex < sep2Index, 'new tool must stay above the application-management separator');
+
+  // When no tools exist yet, insert right after the first separator instead of above Quit.
+  const noTools = [
+    { kind: 'system', id: 'open-maka' },
+    { kind: 'system', id: 'new-conversation' },
+    { kind: 'separator', id: 'sep-1' },
+    { kind: 'system', id: 'settings' },
+    { kind: 'system', id: 'quit' },
+  ];
+  assert.deepEqual(addTrayMenuItem(noTools, { kind: 'tool', key: 'calculator-ui/tool/calc' }), [
+    { kind: 'system', id: 'open-maka' },
+    { kind: 'system', id: 'new-conversation' },
+    { kind: 'separator', id: 'sep-1' },
+    { kind: 'tool', key: 'calculator-ui/tool/calc' },
+    { kind: 'system', id: 'settings' },
+    { kind: 'system', id: 'quit' },
+  ]);
+
+  // System actions still insert right above trailing Quit.
+  assert.deepEqual(addTrayMenuItem(noTools, { kind: 'system', id: 'check-updates' }), [
+    { kind: 'system', id: 'open-maka' },
+    { kind: 'system', id: 'new-conversation' },
+    { kind: 'separator', id: 'sep-1' },
+    { kind: 'system', id: 'settings' },
+    { kind: 'system', id: 'check-updates' },
+    { kind: 'system', id: 'quit' },
+  ]);
+});
+
+test('buildNativeTrayMenu collapses visible quick tools beyond 5 into More quick tools submenu', () => {
+  const sevenTools = Array.from({ length: 7 }, (_, i) => ({
+    key: `plugin-${i + 1}/tool/run`,
+    title: `Tool ${i + 1}`,
+    shortcut: i === 5 ? 'mod+shift+6' : undefined,
+  }));
+  const items = [
+    { kind: 'system', id: 'open-maka' },
+    { kind: 'separator', id: 'sep-1' },
+    ...sevenTools.map((tool) => ({ kind: 'tool', key: tool.key })),
+    { kind: 'separator', id: 'sep-2' },
+    { kind: 'system', id: 'settings' },
+    { kind: 'system', id: 'quit' },
+  ];
+
+  // Exactly 5 visible tools stay inline without a submenu.
+  const five = makeContext({ tools: sevenTools.slice(0, MAX_INLINE_TRAY_TOOLS) });
+  const fiveMenu = buildNativeTrayMenu(items, five.ctx);
+  assert.equal(
+    fiveMenu.some((item) => 'submenu' in item && item.submenu),
+    false,
+  );
+  assert.deepEqual(
+    fiveMenu.map((item) => ('type' in item ? '---' : item.label)),
+    [
+      'label:open-maka',
+      '---',
+      'Tool 1',
+      'Tool 2',
+      'Tool 3',
+      'Tool 4',
+      'Tool 5',
+      '---',
+      'label:settings',
+      'label:quit',
+    ],
+  );
+
+  // 7 visible tools keep 5 inline and move tools 6-7 into the More quick tools submenu.
+  const seven = makeContext({
+    tools: sevenTools,
+    moreToolsLabel: 'More quick tools',
+  });
+  const sevenMenu = buildNativeTrayMenu(items, seven.ctx);
+  assert.deepEqual(
+    sevenMenu.map((item) => ('type' in item ? '---' : item.label)),
+    [
+      'label:open-maka',
+      '---',
+      'Tool 1',
+      'Tool 2',
+      'Tool 3',
+      'Tool 4',
+      'Tool 5',
+      'More quick tools',
+      '---',
+      'label:settings',
+      'label:quit',
+    ],
+  );
+  const more = sevenMenu[7];
+  assert.equal(more.symbol, MORE_TRAY_TOOLS_SYMBOL);
+  assert.equal(more.submenu.length, 2);
+  assert.equal(more.submenu[0].label, 'Tool 6');
+  assert.equal(more.submenu[0].shortcut, 'mod+shift+6');
+  assert.equal(more.submenu[1].label, 'Tool 7');
+  more.submenu[0].onSelect();
+  more.submenu[1].onSelect();
+  assert.deepEqual(seven.ranTools, ['plugin-6/tool/run', 'plugin-7/tool/run']);
+
+  // maxInlineTools === 0 anchors the More quick tools submenu at the first visible tool slot,
+  // keeping it in the quick-tools group rather than dropping it above Quit.
+  const zeroInline = makeContext({
+    tools: sevenTools.slice(0, 2),
+    maxInlineTools: 0,
+    moreToolsLabel: 'More quick tools',
+  });
+  const zeroInlineMenu = buildNativeTrayMenu(items, zeroInline.ctx);
+  assert.deepEqual(
+    zeroInlineMenu.map((item) => ('type' in item ? '---' : item.label)),
+    ['label:open-maka', '---', 'More quick tools', '---', 'label:settings', 'label:quit'],
+  );
+  assert.deepEqual(
+    zeroInlineMenu[2].submenu.map((item) => item.label),
+    ['Tool 1', 'Tool 2'],
+  );
+
+  // macOS attaches consistent monochrome SF Symbols to inline and overflow quick tools too.
+  assert.equal(sevenMenu[2].symbol, DEFAULT_TRAY_TOOL_SYMBOL);
+  assert.equal(more.submenu[0].symbol, DEFAULT_TRAY_TOOL_SYMBOL);
+  assert.equal(
+    trayToolSymbol('screenshot-ui/tool/capture', 'macos'),
+    TRAY_TOOL_SYMBOLS['screenshot-ui/tool/capture'],
+  );
+  assert.equal(trayToolSymbol('community/tool/custom', 'macos'), DEFAULT_TRAY_TOOL_SYMBOL);
+  assert.equal(trayToolSymbol('screenshot-ui/tool/capture', 'windows'), undefined);
+
+  // Non-macOS omits SF Symbols on system items, tools, and submenu.
+  const winMenu = buildNativeTrayMenu(items, makeContext({ os: 'windows', tools: sevenTools }).ctx);
+  assert.equal(winMenu[0].symbol, undefined);
+  assert.equal(winMenu[2].symbol, undefined);
+  assert.equal(winMenu[7].symbol, undefined);
+  assert.equal(winMenu[7].submenu[0].symbol, undefined);
+  assert.equal(traySystemActionSymbol('settings', 'macos'), 'gearshape');
+  assert.equal(traySystemActionSymbol('settings', 'windows'), undefined);
+});
+
+test('tray menu row descriptors separate status badges, shortcuts, and subtitles without middle-dot joins', () => {
+  const sysLabels = {
+    hidden: 'Hidden',
+    alwaysKept: 'Always kept in the menu',
+    quickToolsOff: 'Quick tools are turned off',
+    updatesUnavailable: 'Updates are unavailable',
+    restartUnavailable: 'Restart is unavailable',
+  };
+  assert.deepEqual(
+    describeTraySystemRow({
+      id: 'settings',
+      quickToolsEnabled: true,
+      updatesAvailable: true,
+      canRestart: true,
+      shortcut: '⌘,',
+      labels: sysLabels,
+    }),
+    { shortcut: '⌘,', hidden: false },
+  );
+  assert.deepEqual(
+    describeTraySystemRow({
+      id: 'quick-launcher',
+      quickToolsEnabled: false,
+      updatesAvailable: true,
+      canRestart: true,
+      shortcut: '⌥Space',
+      labels: sysLabels,
+    }),
+    {
+      subtitle: 'Quick tools are turned off',
+      statusBadge: 'Hidden',
+      hidden: true,
+    },
+  );
+  assert.deepEqual(
+    describeTraySystemRow({
+      id: 'quit',
+      quickToolsEnabled: true,
+      updatesAvailable: true,
+      canRestart: true,
+      labels: sysLabels,
+    }),
+    { subtitle: 'Always kept in the menu', hidden: false },
+  );
+
+  const toolLabels = {
+    hidden: 'Hidden',
+    quickToolsOff: 'Quick tools are turned off',
+    toolUnavailable: 'Tool is unavailable',
+  };
+  assert.deepEqual(
+    describeTrayToolRow({
+      quickToolsEnabled: true,
+      tool: { title: 'Capture a screen region', pluginTitle: 'Screenshot' },
+      shortcut: '⌘⇧A',
+      labels: toolLabels,
+    }),
+    { subtitle: 'Screenshot', shortcut: '⌘⇧A', hidden: false },
+  );
+  // Hides redundant pluginTitle when identical to title.
+  assert.deepEqual(
+    describeTrayToolRow({
+      quickToolsEnabled: true,
+      tool: { title: 'Notes', pluginTitle: 'Notes' },
+      shortcut: undefined,
+      labels: toolLabels,
+    }),
+    { subtitle: undefined, shortcut: undefined, hidden: false },
+  );
+  assert.deepEqual(
+    describeTrayToolRow({
+      quickToolsEnabled: true,
+      tool: undefined,
+      labels: toolLabels,
+    }),
+    { subtitle: 'Tool is unavailable', statusBadge: 'Hidden', hidden: true },
+  );
+
+  assert.equal(
+    countVisibleTrayTools(
+      defaultTrayMenuConfig('macos').items,
+      true,
+      new Set(['screenshot-ui/tool/capture', 'quick-notes-ui/tool/notes']),
+    ),
+    2,
+  );
+  assert.equal(
+    countVisibleTrayTools(
+      defaultTrayMenuConfig('macos').items,
+      false,
+      new Set(['screenshot-ui/tool/capture']),
+    ),
+    0,
+  );
 });

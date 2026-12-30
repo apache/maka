@@ -34,6 +34,8 @@ pub struct Prepare {
     pub fingerprint: String,
     pub parent: PathBuf,
     pub parent_identity: DirectoryIdentity,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_git: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,6 +112,7 @@ pub struct HandoffStart {
     manifest: Manifest,
     snapshot: Option<std::fs::File>,
     prior: Option<Record>,
+    workspace: crate::checkpoints::repository::VerifiedWorkspace,
 }
 impl HandoffStart {
     pub fn manifest(&self) -> &Manifest {
@@ -193,7 +196,7 @@ impl RootStore {
                 read_record(db, operation)
             })
             .await?;
-        let (head, manifest, snapshot) = if let Some(record) = &prior {
+        let (head, manifest, snapshot, workspace) = if let Some(record) = &prior {
             if record.identity != identity || record.directory.is_none() {
                 return Err(invalid(
                     "handoff preparation incomplete or identity conflict",
@@ -203,12 +206,24 @@ impl RootStore {
                 record.prepared.head.clone(),
                 record.prepared.manifest.clone(),
                 None,
+                Default::default(),
             )
         } else {
-            let checkout = storage
-                .checkout_exact(grant.binding.identity.clone(), revision)
+            let (checkout, entries) = storage
+                .checkout(
+                    grant.binding.identity.clone(),
+                    revision,
+                    workspace::InventoryUse::Workspace {
+                        include_git: request.include_git,
+                    },
+                )
                 .await?;
-            (checkout.head, checkout.manifest, Some(checkout.snapshot))
+            (
+                checkout.head,
+                checkout.manifest,
+                Some(checkout.snapshot),
+                entries,
+            )
         };
         validate_source(grant, &manifest)?;
         Ok(HandoffStart {
@@ -217,6 +232,7 @@ impl RootStore {
             head,
             manifest,
             snapshot,
+            workspace,
             prior,
         })
     }
@@ -384,9 +400,7 @@ async fn materialize_handoff(
     slot.create(gates)?;
     let fence = slot.fence();
     let destination = fence.directory()?;
-    if let Some(snapshot) = &prepared.manifest.workspace {
-        workspace::materialize_in(objects, snapshot, destination)?;
-    }
+    workspace::materialize_verified(start.workspace, destination, objects)?;
     parent.directory().open(".")?.sync_all()?;
     let inode = serde_json::to_string(&DirectoryIdentity::capture(destination)?)?;
     log.connection.run(move |db| {

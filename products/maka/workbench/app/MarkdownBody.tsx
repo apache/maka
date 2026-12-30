@@ -18,7 +18,8 @@
  */
 
 import type { JSX } from 'nsh';
-import { cleanup, computed, platform, signal, Text, View } from 'nsh';
+import { cleanup, computed, effect, platform, signal, Text, untracked, View } from 'nsh';
+import type { TextViewHeadingsEvent, TextViewRef, TextViewVisibleBlocksEvent } from 'nsh/base';
 import { SourceChip } from './AnswerSources';
 import { citationOffsets, type InlineCitation, type AnswerSource } from './answerCitations';
 import { hasTextPrefix, messageBytes, type Row } from './history';
@@ -33,22 +34,178 @@ import { MessageTextView } from './LinkContextMenu';
 import { tr } from './locale';
 import type { MessageSelection } from './messageSelection';
 import type { SideMark } from './sideQuestions';
-import { splitSpecMarkdown } from './spec/session.ts';
+import { splitSpecMarkdown, type SpecRetryControl } from './spec/session.ts';
 import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from './streamPacing';
 import type { BindTextViewToc } from './turnToc';
+import { appearance } from './appearance';
 import {
   C,
+  highContrast,
+  ink,
   isDark,
+  letterSpacing,
   lineWidth,
   radius,
   readingTextStyle,
   secondaryTextStyle,
+  sideMarkStyles,
   fontWeights,
   fontSizes,
 } from './ui';
 
+/** Shared block gap for chat Markdown replies (regular conversations and Baka). */
+export const chatMarkdownBlockGap = (compact = false) => (compact ? 6 : 10);
+
+/**
+ * Shared desktop & terminal Markdown stylesheet for chat replies.
+ * Layers padded translucent inline code pills, crisp list markers & rhythm,
+ * and compact tables on top of the look's heading/leading/tracking settings.
+ */
+export function chatMarkdownStyles(options: {
+  reading: { fontSize: number; lineHeight: number; letterSpacing?: number };
+  color: string;
+  compact?: boolean;
+}) {
+  const { reading, color, compact = false } = options;
+  const terminal = platform.idiom === 'terminal';
+  const headingStyle = (
+    fontSize: number,
+    standardLineHeight: number,
+    compactLineHeight: number,
+    tracking: number,
+    paddingBottom: number,
+  ) => {
+    if (terminal) {
+      return { fontSize: compact ? secondaryTextStyle.fontSize : fontSize, lineHeight: 16 };
+    }
+    if (compact) {
+      return {
+        fontSize: secondaryTextStyle.fontSize,
+        lineHeight: 19,
+        letterSpacing: -0.08,
+      };
+    }
+    const compactLeading = appearance.chatLineSpacing() === 'compact';
+    return {
+      fontSize,
+      lineHeight: compactLeading ? compactLineHeight : standardLineHeight,
+      letterSpacing: Math.max(-0.5, letterSpacing() + tracking),
+      paddingBottom,
+    };
+  };
+  const tableText = compact
+    ? { fontSize: fontSizes.small, lineHeight: 18 }
+    : { fontSize: fontSizes.secondary, lineHeight: 20 };
+  const desktopReply =
+    (platform.idiom === 'desktop' || platform.idiom === 'mac') && platform.os !== 'web' && !compact;
+  const proseStyles = desktopReply
+    ? {
+        paragraph: reading,
+        headingAfterRule: { marginTop: 0 },
+        footnotes: {
+          fontSize: fontSizes.secondary,
+          lineHeight: 20,
+          color: C.muted,
+          marginTop: 4,
+          gap: 3,
+        },
+        footnoteLabel: { fontSize: fontSizes.secondary, lineHeight: 20 },
+        rule: { marginVertical: 6, borderColor: C.line },
+      }
+    : {
+        paragraph: reading,
+        rule: { backgroundColor: C.lineSoft },
+      };
+
+  return {
+    root: { ...reading, color },
+    ...proseStyles,
+    heading: {
+      ...(desktopReply
+        ? headingStyle(fontSizes.section, 26, 24, -0.25, 0)
+        : headingStyle(fontSizes.title, 24, 22, -0.2, 2)),
+      fontWeight: fontWeights.semibold,
+      color,
+    },
+    heading1: headingStyle(fontSizes.heading, 28, 26, -0.35, 2),
+    heading2: desktopReply
+      ? headingStyle(fontSizes.section, 26, 24, -0.25, 0)
+      : headingStyle(fontSizes.title, 24, 22, -0.2, 2),
+    heading3: desktopReply
+      ? headingStyle(fontSizes.title, 23, 21, -0.18, 1)
+      : headingStyle(fontSizes.subtitle, 23, 21, -0.15, 2),
+    heading4: desktopReply
+      ? headingStyle(fontSizes.body, 21, 19, -0.1, 1)
+      : headingStyle(fontSizes.body, 22, 20, -0.1, 1),
+    heading5: desktopReply
+      ? headingStyle(fontSizes.body, 21, 19, -0.1, 1)
+      : headingStyle(fontSizes.body, 22, 20, -0.1, 1),
+    heading6: desktopReply
+      ? headingStyle(fontSizes.body, 21, 19, -0.1, 1)
+      : headingStyle(fontSizes.body, 22, 20, -0.1, 1),
+    ...(terminal
+      ? {}
+      : {
+          list: { gap: compact ? 2 : 4, paddingLeft: compact ? 0 : 4 },
+          listItemContent: { gap: compact ? 3 : 6 },
+          listMarker: { color: C.secondary },
+        }),
+    blockquote: { borderLeftColor: C.line, color: C.secondary },
+    link: { color: C.accentText, textDecorationColor: C.accentText },
+    ...sideMarkStyles(),
+    code: {
+      color,
+      ...(terminal
+        ? { backgroundColor: C.card }
+        : {
+            fontSize: compact
+              ? fontSizes.small
+              : Math.max(fontSizes.small, Math.round(reading.fontSize * 0.875)),
+            backgroundColor: ink(
+              isDark() ? (highContrast() ? 0.16 : 0.1) : highContrast() ? 0.1 : 0.065,
+            ),
+            borderRadius: radius(5),
+            paddingHorizontal: compact ? 4 : 5,
+            paddingVertical: compact ? 1 : 1.5,
+          }),
+    },
+    ...codeBlockStyles(color, compact ? 8 : 10),
+    ...(terminal
+      ? {}
+      : {
+          tableGrid: {
+            borderWidth: lineWidth(),
+            borderColor: C.lineSoft,
+            borderRadius: compact ? radius(8) : radius(10),
+          },
+        }),
+    tableCell: {
+      ...(terminal ? reading : tableText),
+      ...(terminal ? {} : tableRule(1, compact)),
+      color,
+    },
+    tableHeaderCell: {
+      ...(terminal ? reading : tableText),
+      ...(terminal ? {} : tableRule(0, compact)),
+      ...(terminal || compact ? {} : { paddingVertical: 7 }),
+      color: terminal || !compact ? color : C.secondary,
+      fontWeight: fontWeights.semibold,
+    },
+    tableHead: {
+      backgroundColor: C.card,
+      ...(terminal
+        ? {}
+        : {
+            borderTopLeftRadius: compact ? radius(7) : radius(9),
+            borderTopRightRadius: compact ? radius(7) : radius(9),
+          }),
+    },
+  };
+}
+
 export function MarkdownBody(props: {
   row: () => Row;
+  retrySpec?: SpecRetryControl;
   citations?(): readonly InlineCitation[] | undefined;
   bindToc?: BindTextViewToc;
   sourceId: string;
@@ -74,6 +231,10 @@ export function MarkdownBody(props: {
   fullColor?: boolean;
   /** The complete text, read apart from the row, shown in place of the row's own. */
   text?(): string;
+  /** True while the owning conversation is actively fetching older pages to fill a missing prefix. */
+  fillingPrefix?(): boolean;
+  /** Disable parent-viewport virtualization so the body sizes to its content inside shrink-to-fit bubbles. */
+  virtualized?: boolean;
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   userScroll(): void;
 }) {
@@ -166,15 +327,48 @@ export function MarkdownBody(props: {
     }
     return result;
   });
-  const ownerIdentity = () => {
+  const ownerIdentity = computed(() => {
     const r = props.row();
     return `${props.sourceId}\0${r.messageId}\0${r.field}`;
-  };
+  });
+  let lastOwnerIdentity = untracked(ownerIdentity);
+  effect(() => {
+    const nextOwner = ownerIdentity();
+    if (nextOwner === lastOwnerIdentity) return;
+    lastOwnerIdentity = nextOwner;
+    untracked(() => {
+      if (failure() !== null) failure.set(null);
+      if (segmentMatches.size > 0) segmentMatches.clear();
+    });
+  });
 
   // A look's letter spacing reaches a conversation's text, not its compact notes.
   const readingStyle = () => (props.compact ? secondaryTextStyle : readingTextStyle());
   const color = () => (props.compact && !props.fullColor ? C.muted : C.text);
-  const blockGap = props.compact ? 6 : 16;
+  const blockGap = chatMarkdownBlockGap(props.compact);
+
+  const deferPrefixlessSource = () => {
+    if (props.text !== undefined || !props.fillingPrefix?.()) return false;
+    const row = props.row();
+    return (
+      row.role === 'assistant' &&
+      row.field === 'body' &&
+      !row.tool &&
+      !row.sourceCitation &&
+      !hasTextPrefix(row)
+    );
+  };
+  const prefixFallbackExpired = signal(false);
+  effect(() => {
+    if (!deferPrefixlessSource()) {
+      prefixFallbackExpired.set(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (alive) prefixFallbackExpired.set(true);
+    }, 300);
+    cleanup(() => clearTimeout(timer));
+  });
 
   const ownsSelection = props.selectable !== false;
   const body = (
@@ -194,19 +388,32 @@ export function MarkdownBody(props: {
       <If
         when={props.text !== undefined || hasTextPrefix(props.row())}
         else={
-          <Text style={{ ...readingStyle(), color: color() }}>
-            <SourceText row={props.row} sourceId={props.sourceId} />
-          </Text>
+          <If
+            when={deferPrefixlessSource() && !prefixFallbackExpired()}
+            else={
+              <Text style={{ ...readingStyle(), color: color() }}>
+                <SourceText row={props.row} sourceId={props.sourceId} />
+              </Text>
+            }
+          >
+            <View style={{ minHeight: 24, width: '100%' }} />
+          </If>
         }
       >
-        <View style={{ width: '100%', gap: blockGap }}>
+        <View
+          style={{
+            ...(props.virtualized === false ? { minWidth: 0 } : { width: '100%' }),
+            gap: blockGap,
+          }}
+        >
           <Each
             of={segments()}
             key={(seg) => (seg.kind === 'spec' ? `${ownerIdentity()}\0${seg.key}` : seg.key)}
           >
             {(seg) => {
               const segKey = seg().key;
-              let sawStreaming = isStreaming();
+              let streamingOwner = untracked(ownerIdentity);
+              let sawStreaming = untracked(isStreaming);
               cleanup(() => {
                 if (segmentMatches.delete(segKey)) reportMatches();
               });
@@ -222,11 +429,39 @@ export function MarkdownBody(props: {
                   />
                 );
               }
-              const toc =
-                initialSeg.kind === 'markdown'
-                  ? props.bindToc?.(initialSeg.key, initialSeg.start)
-                  : undefined;
-              if (toc) cleanup(() => toc.dispose());
+              const textViewNode = signal<TextViewRef | null>(null);
+              const currentBindToc = computed(() => props.bindToc);
+              const segKind = computed(() => seg().kind);
+              const segStart = computed(() => {
+                const current = seg();
+                return current.kind === 'markdown' ? current.start : -1;
+              });
+              let lastHeadingsEvent: TextViewHeadingsEvent | null = null;
+              let lastVisibleBlocksEvent: TextViewVisibleBlocksEvent | null = null;
+              const toc = computed(() => {
+                if (segKind() !== 'markdown') return undefined;
+                const bind = currentBindToc();
+                if (!bind) return undefined;
+                const bound = bind(segKey, segStart());
+                cleanup(() => bound.dispose());
+                return bound;
+              });
+              effect(() => {
+                const bound = toc();
+                const node = textViewNode();
+                if (!bound || !node) return;
+                untracked(() => {
+                  bound.onRef(node);
+                  // NSH TextView suppresses HeadingsChange when a recycled cell parses the
+                  // exact same heading list for a new owner, so replay the last observed events.
+                  if (lastHeadingsEvent !== null) {
+                    bound.onHeadingsChange(lastHeadingsEvent);
+                  }
+                  if (lastVisibleBlocksEvent !== null) {
+                    bound.onVisibleBlocksChange(lastVisibleBlocksEvent);
+                  }
+                });
+              });
               const extensions = () => {
                 const base = props.interactiveBlocks === false ? [] : markdownExtensions;
                 const inline = atSegment();
@@ -239,10 +474,20 @@ export function MarkdownBody(props: {
                   when={seg().kind === 'spec'}
                   else={
                     <MessageTextView
-                      ref={toc ? (node) => toc.onRef(node) : undefined}
-                      onHeadingsChange={toc ? (event) => toc.onHeadingsChange(event) : undefined}
+                      ref={(node) => {
+                        textViewNode.set(node);
+                      }}
+                      onHeadingsChange={(event) => {
+                        lastHeadingsEvent = event;
+                        toc()?.onHeadingsChange(event);
+                      }}
                       onVisibleBlocksChange={
-                        toc ? (event) => toc.onVisibleBlocksChange(event) : undefined
+                        toc()
+                          ? (event) => {
+                              lastVisibleBlocksEvent = event;
+                              toc()?.onVisibleBlocksChange(event);
+                            }
+                          : undefined
                       }
                       markdown={(() => {
                         const s = seg();
@@ -273,6 +518,7 @@ export function MarkdownBody(props: {
                           return <ThemeCard source={() => node.text ?? ''} />;
                         return node.name === 'spec' ? (
                           <SpecView
+                            retrySpec={props.retrySpec}
                             source={() => node.text ?? ''}
                             streaming={isStreaming}
                             sessionId={props.sessionId}
@@ -286,6 +532,7 @@ export function MarkdownBody(props: {
                         const s = seg();
                         return s.kind === 'markdown' && s.start === 0 ? props.sourceId : undefined;
                       })()}
+                      virtualized={props.virtualized}
                       contentStyle={{ rowGap: blockGap }}
                       options={{
                         streaming: props.interactiveBlocks !== false && isStreaming(),
@@ -294,6 +541,11 @@ export function MarkdownBody(props: {
                       streamReveal={(() => {
                         if (props.text !== undefined || props.interactiveBlocks === false)
                           return undefined;
+                        const currentOwner = ownerIdentity();
+                        if (currentOwner !== streamingOwner) {
+                          streamingOwner = currentOwner;
+                          sawStreaming = false;
+                        }
                         const active = isStreaming();
                         if (active) sawStreaming = true;
                         if (!sawStreaming) return undefined;
@@ -330,84 +582,25 @@ export function MarkdownBody(props: {
                       )}
                       renderCodeBlockAction={(action) => <CodeBlockAction action={action} />}
                       codeBlockActions={codeBlockActions()}
-                      styles={{
-                        root: { ...readingStyle(), color: color() },
-                        paragraph: readingStyle(),
-                        heading: {
-                          ...readingStyle(),
-                          fontSize: props.compact ? secondaryTextStyle.fontSize : fontSizes.title,
-                          fontWeight: fontWeights.semibold,
-                          color: color(),
-                        },
-                        // A reply's sections step down from the heading size to the body's.
-                        heading1: {
-                          fontSize: props.compact ? secondaryTextStyle.fontSize : fontSizes.heading,
-                        },
-                        heading2: {
-                          fontSize: props.compact ? secondaryTextStyle.fontSize : fontSizes.title,
-                        },
-                        heading3: {
-                          fontSize: props.compact
-                            ? secondaryTextStyle.fontSize
-                            : fontSizes.subtitle,
-                        },
-                        heading4: {
-                          fontSize: props.compact ? secondaryTextStyle.fontSize : fontSizes.body,
-                        },
-                        heading5: {
-                          fontSize: props.compact ? secondaryTextStyle.fontSize : fontSizes.body,
-                        },
-                        heading6: {
-                          fontSize: props.compact ? secondaryTextStyle.fontSize : fontSizes.body,
-                        },
-                        blockquote: { borderLeftColor: C.line, color: C.secondary },
-                        link: { color: C.accentText },
-                        mark: { textDecorationColor: C.accentText },
-                        activeMark: { color: C.accentText, textDecorationColor: C.accentText },
-                        code: { color: color(), backgroundColor: C.card, borderRadius: radius(4) },
-                        ...codeBlockStyles(color(), props.compact ? 8 : 12),
-                        // On the desktop a table is framed as a code block is and ruled only
-                        // between rows: each body cell draws the line above it and the header
-                        // none, so no rule meets the frame. A light table's rules sit a step
-                        // under the frame. Its text starts where a code block's starts.
-                        ...(platform.idiom === 'terminal'
-                          ? {}
-                          : {
-                              tableGrid: {
-                                borderWidth: lineWidth(),
-                                borderColor: C.line,
-                                borderRadius: props.compact ? radius(8) : radius(12),
-                              },
-                            }),
-                        tableCell: {
-                          ...readingStyle(),
-                          ...(platform.idiom === 'terminal' ? {} : tableRule(1)),
-                          color: color(),
-                        },
-                        tableHeaderCell: {
-                          ...readingStyle(),
-                          ...(platform.idiom === 'terminal' ? {} : tableRule(0)),
-                          color: color(),
-                          fontWeight: fontWeights.semibold,
-                        },
-                        // Rows lie on the panel; only the header is tinted, so inline code in a
-                        // cell keeps its own fill. Its top corners follow the frame's.
-                        tableHead: {
-                          backgroundColor: C.card,
-                          ...(platform.idiom === 'terminal'
-                            ? {}
-                            : {
-                                borderTopLeftRadius: props.compact ? radius(7) : radius(11),
-                                borderTopRightRadius: props.compact ? radius(7) : radius(11),
-                              }),
-                        },
-                        rule: { backgroundColor: C.line },
-                      }}
+                      styles={chatMarkdownStyles({
+                        reading: readingStyle(),
+                        color: color(),
+                        compact: props.compact,
+                      })}
                     />
                   }
                 >
                   <View>
                     <SpecView
+                      retrySpec={props.retrySpec}
+                      card={() => {
+                        const current = seg();
+                        if (current.kind !== 'spec') return undefined;
+                        return {
+                          index: current.slot + 1,
+                          count: segments().filter((item) => item.kind === 'spec').length,
+                        };
+                      }}
                       source={() => {
                         const current = seg();
                         return current.kind === 'spec' ? current.source : '';
@@ -442,10 +635,11 @@ export function MarkdownBody(props: {
 }
 
 /** A desktop table cell's lines: a rule `top` wide above it, none beside or below. */
-const tableRule = (top: number) => ({
-  paddingHorizontal: 16,
+const tableRule = (top: number, compact = false) => ({
+  paddingHorizontal: compact ? 10 : 12,
+  paddingVertical: top === 0 ? (compact ? 6 : 8) : compact ? 6 : 7,
   borderTopWidth: top,
   borderRightWidth: 0,
   borderBottomWidth: 0,
-  borderColor: isDark() ? C.line : C.raised,
+  borderColor: C.lineSoft,
 });

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, signal } from 'nsh';
+import { cleanup, computed, effect, signal, untracked } from 'nsh';
 import type {
   AgentProjectCursor,
   AgentProjectsPage,
@@ -26,7 +26,8 @@ import type {
   AgentSessionPage,
   AgentSessionPosition,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { assembleChildren } from './botTranscriptCore';
+import { assembleChildren, type ObservedState } from './bakaTranscriptCore';
+import { trackWorkerProgress } from './workerProgress';
 import {
   mirrorPage,
   type MirrorProjects,
@@ -50,10 +51,12 @@ import {
 } from './scopedRoots';
 import { isObservationCancelled, UiError } from './text';
 import { collectUnread } from './unread';
+import { workForRoot } from './bakaWorkbench';
+import { mergeBakaChildren } from './conversationGroups';
 
 const PAGE_SIZE = 32;
 
-type RootBotOpenChoice = NonNullable<Output<'agent', 'watchBotOutbox'>['openChoices']>[number];
+type RootBakaOpenChoice = NonNullable<Output<'agent', 'watchBakaOutbox'>['openChoices']>[number];
 
 export type RootSessionGroupsState = {
   readonly groups: readonly SessionGroup[];
@@ -61,7 +64,7 @@ export type RootSessionGroupsState = {
   readonly error?: unknown;
 };
 
-export type RootBotState = {
+export type RootBakaState = {
   readonly ready: boolean;
   readonly sessionId: string | null;
   readonly activeSessionId: string | null;
@@ -69,36 +72,50 @@ export type RootBotState = {
   readonly unreadThrough: number | null;
   readonly hasUnreadSessionRow: boolean;
   readonly openChoiceCount: number;
-  readonly openChoices: readonly RootBotOpenChoice[];
+  readonly openChoices: readonly RootBakaOpenChoice[];
+  readonly session?: CatalogSession | null;
+  readonly activeWorkers?: readonly CatalogSession[];
   readonly workers: readonly CatalogSession[];
+  readonly workerReceipts?: ReadonlyMap<string, ObservedState>;
 };
 
 type Window = {
-  headRevision: string;
   page: { after: string | null };
-  sessions: Map<string, CatalogSession>;
   headCount: number;
-};
+} & (
+  | { headRevision: string; sessions: Map<string, AgentSession> }
+  | { headRevision: null; sessions: Map<string, CatalogSession> }
+);
 type RootRead = {
   root: RootInfo;
   filter: AgentSessionFilter;
   mirrored: boolean;
   topologyKey: string;
   stream?: RootSubscription<AgentSessionPage>;
-  botStream?: RootSubscription<Output<'agent', 'watchBotOutbox'>>;
-  botTimer?: ReturnType<typeof setTimeout>;
-  botReady?: boolean;
-  botError?: boolean;
-  botSessionId?: string | null;
-  activeBotSessionId?: string | null;
-  botUnread?: boolean;
-  botUnreadThrough?: number | null;
-  botOpenChoices?: readonly RootBotOpenChoice[];
-  botWorkerStream?: RootSubscription<AgentSessionPage>;
-  botWorkerTimer?: ReturnType<typeof setTimeout>;
-  botWorkerSessionId?: string | null;
-  botWorkers?: CatalogSession[];
+  bakaStream?: RootSubscription<Output<'agent', 'watchBakaOutbox'>>;
+  bakaTimer?: ReturnType<typeof setTimeout>;
+  bakaReady?: boolean;
+  bakaError?: boolean;
+  bakaSessionId?: string | null;
+  activeBakaSessionId?: string | null;
+  bakaUnread?: boolean;
+  bakaUnreadThrough?: number | null;
+  bakaOpenChoices?: readonly RootBakaOpenChoice[];
+  bakaSelfStream?: RootSubscription<AgentSessionPage>;
+  bakaSelfTimer?: ReturnType<typeof setTimeout>;
+  bakaSelfSessionId?: string | null;
+  bakaSelfRow?: CatalogSession | null;
+  bakaWorkerStream?: RootSubscription<AgentSessionPage>;
+  bakaWorkerTimer?: ReturnType<typeof setTimeout>;
+  bakaWorkerSessionId?: string | null;
+  bakaWorkers?: CatalogSession[];
+  bakaReceiptStream?: RootSubscription<Output<'agent', 'watchWorkerProgress'>>;
+  bakaReceiptTimer?: ReturnType<typeof setTimeout>;
+  bakaReceiptSessionId?: string | null;
+  bakaReceiptReset?: () => void;
+  bakaWorkerReceipts?: ReadonlyMap<string, ObservedState>;
   window?: Window;
+  recentMentions?: Promise<{ sessions: AgentSession[]; complete: boolean }>;
   mirrorCursor?: unknown | null;
   mirrorSyncedAt?: number;
   mirrorProjectNames?: Map<string, string>;
@@ -116,7 +133,7 @@ type RootRead = {
   groupedToken?: object;
   groupedStream?: RootSubscription<AgentSessionPage>;
   groupedTimer?: ReturnType<typeof setTimeout>;
-  groupedSessions?: Map<string, CatalogSession>;
+  groupedSessions?: Map<string, AgentSession>;
   groupedError?: unknown;
 };
 
@@ -131,25 +148,23 @@ const listInput = (
   position,
 });
 
+function* mountedMentions(ordinary: Iterable<AgentSession>, grouped: Iterable<AgentSession>) {
+  yield* ordinary;
+  yield* grouped;
+}
+
 export function createRootCatalog(
   active: () => boolean,
   roots: () => readonly RootInfo[],
   checkConnections: () => void,
   options?: {
     excludeCatalogRootId?: () => string | null;
-    selectedRef?: () => { rootId: string; sessionId: string } | null;
+    desktopWorkbench?: boolean;
   },
 ) {
   const excludedCatalogRootId = () => options?.excludeCatalogRootId?.() ?? null;
-  const selectedRef = () => options?.selectedRef?.() ?? null;
-  const selectedRemoteWorker = signal<{
-    rootId: string;
-    botSessionId: string;
-    session: CatalogSession;
-  } | null>(null);
-  let selectedWorkerLookupKey = '';
-  let selectedWorkerToken = 0;
-  const localSessions = signal<readonly CatalogSession[]>([]);
+  const localSessions = signal<readonly AgentSession[]>([]);
+  let localGroupedSessions: readonly AgentSession[] = [];
   const filter = signal<AgentSessionFilter>('all');
   const groupedConsumers = new Set<symbol>();
   const groupedSessionsActive = signal(false);
@@ -165,21 +180,43 @@ export function createRootCatalog(
   const owns = (read: RootRead) => alive && sources.get(read.root.rootId) === read;
   const close = (stream?: { close(): Promise<void> }) =>
     stream?.close().catch((reason) => console.warn('Could not close Root catalog:', reason));
-  const stopBotWorkers = (read: RootRead) => {
-    clearTimeout(read.botWorkerTimer);
-    read.botWorkerTimer = undefined;
-    read.botWorkerSessionId = null;
-    const workerStream = read.botWorkerStream;
-    read.botWorkerStream = undefined;
+  const stopBakaWorkers = (read: RootRead) => {
+    clearTimeout(read.bakaWorkerTimer);
+    read.bakaWorkerTimer = undefined;
+    read.bakaWorkerSessionId = null;
+    const workerStream = read.bakaWorkerStream;
+    read.bakaWorkerStream = undefined;
     void close(workerStream);
   };
-  const stopBot = (read: RootRead) => {
-    clearTimeout(read.botTimer);
-    read.botTimer = undefined;
-    const botStream = read.botStream;
-    read.botStream = undefined;
-    void close(botStream);
-    stopBotWorkers(read);
+  const stopBakaSelf = (read: RootRead) => {
+    clearTimeout(read.bakaSelfTimer);
+    read.bakaSelfTimer = undefined;
+    read.bakaSelfSessionId = null;
+    read.bakaSelfRow = null;
+    const selfStream = read.bakaSelfStream;
+    read.bakaSelfStream = undefined;
+    void close(selfStream);
+  };
+  const stopBakaReceipts = (read: RootRead) => {
+    clearTimeout(read.bakaReceiptTimer);
+    read.bakaReceiptTimer = undefined;
+    read.bakaReceiptSessionId = null;
+    read.bakaReceiptReset?.();
+    read.bakaReceiptReset = undefined;
+    read.bakaWorkerReceipts = undefined;
+    const receiptStream = read.bakaReceiptStream;
+    read.bakaReceiptStream = undefined;
+    void close(receiptStream);
+  };
+  const stopBaka = (read: RootRead) => {
+    clearTimeout(read.bakaTimer);
+    read.bakaTimer = undefined;
+    const bakaStream = read.bakaStream;
+    read.bakaStream = undefined;
+    void close(bakaStream);
+    stopBakaSelf(read);
+    stopBakaWorkers(read);
+    stopBakaReceipts(read);
   };
   const stopGroupedSessions = (read: RootRead) => {
     read.groupedToken = undefined;
@@ -203,7 +240,7 @@ export function createRootCatalog(
     groupedConsumers.clear();
     for (const read of sources.values()) {
       void close(read.stream);
-      stopBot(read);
+      stopBaka(read);
       stopSessionGroups(read);
     }
     sources.clear();
@@ -304,7 +341,7 @@ export function createRootCatalog(
       }
       if (result.reply.kind !== 'ready') {
         read.window = {
-          headRevision: 'mirror',
+          headRevision: null,
           page: { after: null },
           sessions: new Map(),
           headCount: 0,
@@ -318,7 +355,7 @@ export function createRootCatalog(
       read.mirrorCursor = value.nextCursor;
       const sessions = toMirroredSessions(read, value.sessions, 0);
       read.window = {
-        headRevision: 'mirror',
+        headRevision: null,
         page: { after: value.nextCursor != null ? 'mirror' : null },
         sessions: new Map(sessions.map((session) => [session.id, session])),
         headCount: sessions.length,
@@ -355,6 +392,7 @@ export function createRootCatalog(
             }
             reconnects = 0;
             if (read.window?.headRevision === page.revision) continue;
+            read.recentMentions = undefined;
             // Reassemble the currently visible page range before replacing the mounted
             // window, re-checking the live window count after every await so an in-flight
             // extension on the previous window cannot cause a shrink on swap.
@@ -415,6 +453,7 @@ export function createRootCatalog(
         } finally {
           if (stream && read.stream === stream) {
             read.stream = undefined;
+            read.recentMentions = undefined;
             await close(stream);
           }
         }
@@ -428,16 +467,92 @@ export function createRootCatalog(
     }
   };
 
-  const watchBotWorkers = (read: RootRead, sessionId: string) => {
-    stopBotWorkers(read);
-    read.botWorkerSessionId = sessionId;
-    read.botWorkers = [];
+  /**
+   * Tracks the Baka's own session via an active_or_unread root query independent of the
+   * sidebar's list filter (e.g. Archived) so running/waiting/failed Baka state is preserved.
+   */
+  const watchBakaSelf = (read: RootRead, sessionId: string) => {
+    stopBakaSelf(read);
+    read.bakaSelfSessionId = sessionId;
+    read.bakaSelfRow = null;
     let delay = 250;
-    const stillWatching = () => owns(read) && read.botWorkerSessionId === sessionId;
+    const stillWatching = () => owns(read) && read.bakaSelfSessionId === sessionId;
+    const client = rootClient(read.root.rootId);
+    const selfQuery = {
+      kind: 'agent' as const,
+      filter: 'active_or_unread' as const,
+      rootsOnly: true,
+      includeArchived: false,
+      scope: { kind: 'all' as const },
+    };
+    const connect = async () => {
+      if (!stillWatching()) return;
+      let stream: RootSubscription<AgentSessionPage> | undefined;
+      let lastRevision: string | null = null;
+      try {
+        stream = await client.subscribe('catalog', {
+          ...selfQuery,
+          position: { kind: 'start' },
+        });
+        if (!stillWatching()) {
+          void close(stream);
+          return;
+        }
+        read.bakaSelfStream = stream;
+        for (;;) {
+          const page = await stream.next();
+          if (!stillWatching() || page === null) break;
+          delay = 250;
+          if (page.revision === lastRevision) continue;
+          try {
+            let found = page.sessions.find((row) => row.id === sessionId) ?? null;
+            let tail = page;
+            const seenCursors = new Set<string>();
+            while (!found && tail.after && !seenCursors.has(tail.after)) {
+              seenCursors.add(tail.after);
+              const next = await client.query('agent', 'list', {
+                ...selfQuery,
+                position: { kind: 'after', cursor: tail.after },
+              });
+              if (!stillWatching()) break;
+              found = next.sessions.find((row) => row.id === sessionId) ?? null;
+              if (next.sessions.length === 0 || next.after === tail.after) break;
+              tail = next;
+            }
+            if (!stillWatching()) break;
+            lastRevision = page.revision;
+            read.bakaSelfRow = found && !found.archived ? found : null;
+            publish();
+          } catch {
+            // Keep the previous Baka self snapshot until the next push.
+          }
+        }
+      } catch {
+        // Reconnect with bounded backoff while this Root remains active.
+      } finally {
+        if (stream && read.bakaSelfStream === stream) {
+          read.bakaSelfStream = undefined;
+        }
+        await close(stream);
+        if (stillWatching()) {
+          read.bakaSelfTimer = setTimeout(() => void connect(), delay);
+          delay = Math.min(delay * 2, 10_000);
+        }
+      }
+    };
+    void connect();
+  };
+
+  const watchBakaWorkers = (read: RootRead, sessionId: string) => {
+    stopBakaWorkers(read);
+    read.bakaWorkerSessionId = sessionId;
+    read.bakaWorkers = [];
+    let delay = 250;
+    const stillWatching = () => owns(read) && read.bakaWorkerSessionId === sessionId;
     const client = rootClient(read.root.rootId);
     const workerQuery = {
       kind: 'agent' as const,
-      filter: 'active' as const,
+      filter: options?.desktopWorkbench ? ('all' as const) : ('active' as const),
       includeArchived: false,
       scope: { kind: 'children' as const, sessionId },
     };
@@ -454,7 +569,7 @@ export function createRootCatalog(
           void close(stream);
           return;
         }
-        read.botWorkerStream = stream;
+        read.bakaWorkerStream = stream;
         for (;;) {
           const page = await stream.next();
           if (!stillWatching() || page === null) break;
@@ -478,7 +593,7 @@ export function createRootCatalog(
             );
             if (!stillWatching()) break;
             lastRevision = page.revision;
-            read.botWorkers = rows;
+            read.bakaWorkers = rows;
             publish();
           } catch {
             // The catalog moved or a page read failed; keep the previous worker list until the next push.
@@ -487,12 +602,12 @@ export function createRootCatalog(
       } catch {
         // Reconnect with bounded backoff while this Root remains active.
       } finally {
-        if (stream && read.botWorkerStream === stream) {
-          read.botWorkerStream = undefined;
+        if (stream && read.bakaWorkerStream === stream) {
+          read.bakaWorkerStream = undefined;
         }
         await close(stream);
         if (stillWatching()) {
-          read.botWorkerTimer = setTimeout(() => void connect(), delay);
+          read.bakaWorkerTimer = setTimeout(() => void connect(), delay);
           delay = Math.min(delay * 2, 10_000);
         }
       }
@@ -500,27 +615,83 @@ export function createRootCatalog(
     void connect();
   };
 
-  const watchBot = (read: RootRead) => {
+  /**
+   * Reuses trackWorkerProgress for remote/web roots so transient worker receipts
+   * (e.g. 12s failed / retrying / blocked) match local Baka semantics without duplication.
+   */
+  const watchBakaReceipts = (read: RootRead, sessionId: string) => {
+    stopBakaReceipts(read);
+    read.bakaReceiptSessionId = sessionId;
+    read.bakaWorkerReceipts = new Map();
+    const stillWatching = () => owns(read) && read.bakaReceiptSessionId === sessionId;
+    const client = rootClient(read.root.rootId);
+    const tracker = trackWorkerProgress(
+      (run) => client.query('agent', 'execution', run),
+      () => {},
+      (rows) => {
+        if (!stillWatching()) return;
+        read.bakaWorkerReceipts = rows;
+        publish();
+      },
+    );
+    read.bakaReceiptReset = () => tracker.reset();
+    let delay = 250;
+    const connect = async () => {
+      if (!stillWatching()) return;
+      let stream: RootSubscription<Output<'agent', 'watchWorkerProgress'>> | undefined;
+      try {
+        stream = await client.subscribe('watchWorkerProgress', { parentSessionId: sessionId });
+        if (!stillWatching()) {
+          void close(stream);
+          return;
+        }
+        read.bakaReceiptStream = stream;
+        for (;;) {
+          const frame = await stream.next();
+          if (!stillWatching() || frame === null) break;
+          delay = 250;
+          tracker.accept(frame);
+        }
+      } catch {
+        // Reconnect with bounded backoff while this Root remains active.
+      } finally {
+        if (stream && read.bakaReceiptStream === stream) {
+          read.bakaReceiptStream = undefined;
+        }
+        await close(stream);
+        if (stillWatching()) {
+          tracker.clearProgress();
+          read.bakaReceiptTimer = setTimeout(() => void connect(), delay);
+          delay = Math.min(delay * 2, 10_000);
+        }
+      }
+    };
+    void connect();
+  };
+
+  const watchBaka = (read: RootRead) => {
     let delay = 250;
     const connect = async () => {
       if (!owns(read)) return;
-      let stream: RootSubscription<Output<'agent', 'watchBotOutbox'>> | undefined;
+      let stream: RootSubscription<Output<'agent', 'watchBakaOutbox'>> | undefined;
       try {
-        stream = await rootClient(read.root.rootId).subscribe('watchBotOutbox', { limit: 0 });
+        stream = await rootClient(read.root.rootId).subscribe('watchBakaOutbox', { limit: 0 });
         if (!owns(read)) {
           void close(stream);
           return;
         }
-        read.botStream = stream;
+        read.bakaStream = stream;
         for (;;) {
           const frame = await stream.next();
           if (!owns(read) || frame === null) break;
           delay = 250;
-          const nextBotId = frame.isBot ? (frame.sessionId ?? null) : null;
-          const nextUnread = Boolean(frame.isBot && nextBotId && frame.through > frame.readThrough);
+          const nextBakaId = frame.isBaka ? (frame.sessionId ?? null) : null;
+          const nextUnread = Boolean(
+            frame.isBaka && nextBakaId && frame.through > frame.readThrough,
+          );
           const nextUnreadThrough = nextUnread ? frame.through : null;
-          const nextOpenChoices = frame.isBot && nextBotId ? (frame.openChoices ?? []) : [];
-          const prevOpenChoices = read.botOpenChoices ?? [];
+          const nextOpenChoices = frame.isBaka && nextBakaId ? (frame.openChoices ?? []) : [];
+          const prevOpenChoices = read.bakaOpenChoices ?? [];
           const openChoicesChanged =
             prevOpenChoices.length !== nextOpenChoices.length ||
             prevOpenChoices.some(
@@ -528,25 +699,29 @@ export function createRootCatalog(
                 item.sequence !== nextOpenChoices[idx]?.sequence ||
                 item.choices.id !== nextOpenChoices[idx]?.choices.id,
             );
-          const readyChanged = !read.botReady || Boolean(read.botError);
-          const idChanged = read.botSessionId !== nextBotId;
+          const readyChanged = !read.bakaReady || Boolean(read.bakaError);
+          const idChanged = read.bakaSessionId !== nextBakaId;
           const activeId = frame.activeSessionId ?? null;
-          const activeChanged = read.activeBotSessionId !== activeId;
-          const unreadChanged = read.botUnread !== nextUnread;
-          const throughChanged = read.botUnreadThrough !== nextUnreadThrough;
-          read.botReady = true;
-          read.botError = false;
-          read.botSessionId = nextBotId;
-          read.activeBotSessionId = activeId;
-          read.botUnread = nextUnread;
-          read.botUnreadThrough = nextUnreadThrough;
-          read.botOpenChoices = nextOpenChoices;
+          const activeChanged = read.activeBakaSessionId !== activeId;
+          const unreadChanged = read.bakaUnread !== nextUnread;
+          const throughChanged = read.bakaUnreadThrough !== nextUnreadThrough;
+          read.bakaReady = true;
+          read.bakaError = false;
+          read.bakaSessionId = nextBakaId;
+          read.activeBakaSessionId = activeId;
+          read.bakaUnread = nextUnread;
+          read.bakaUnreadThrough = nextUnreadThrough;
+          read.bakaOpenChoices = nextOpenChoices;
           if (idChanged) {
-            if (nextBotId && read.root.rootId !== excludedCatalogRootId()) {
-              watchBotWorkers(read, nextBotId);
+            if (nextBakaId && read.root.rootId !== excludedCatalogRootId()) {
+              watchBakaSelf(read, nextBakaId);
+              watchBakaWorkers(read, nextBakaId);
+              if (!options?.desktopWorkbench) watchBakaReceipts(read, nextBakaId);
             } else {
-              stopBotWorkers(read);
-              read.botWorkers = [];
+              stopBakaSelf(read);
+              stopBakaWorkers(read);
+              stopBakaReceipts(read);
+              read.bakaWorkers = [];
             }
           }
           if (
@@ -561,21 +736,21 @@ export function createRootCatalog(
           }
         }
       } catch {
-        if (owns(read) && !read.botError) {
-          read.botError = true;
+        if (owns(read) && !read.bakaError) {
+          read.bakaError = true;
           publish();
         }
       } finally {
-        if (stream && read.botStream === stream) {
-          read.botStream = undefined;
-          if (owns(read) && read.activeBotSessionId) {
-            read.activeBotSessionId = null;
+        if (stream && read.bakaStream === stream) {
+          read.bakaStream = undefined;
+          if (owns(read) && read.activeBakaSessionId) {
+            read.activeBakaSessionId = null;
             publish();
           }
         }
         await close(stream);
         if (owns(read)) {
-          read.botTimer = setTimeout(() => void connect(), delay);
+          read.bakaTimer = setTimeout(() => void connect(), delay);
           delay = Math.min(delay * 2, 10_000);
         }
       }
@@ -638,9 +813,7 @@ export function createRootCatalog(
           delay = 250;
           if (lastRevision === page.revision) continue;
           let tail = page;
-          const rows = new Map<string, CatalogSession>(
-            page.sessions.map((session) => [session.id, session]),
-          );
+          const rows = new Map(page.sessions.map((session) => [session.id, session]));
           const seenCursors = new Set<string>();
           while (tail.after && !seenCursors.has(tail.after)) {
             seenCursors.add(tail.after);
@@ -734,7 +907,7 @@ export function createRootCatalog(
     const stream = read.stream;
     read.stream = undefined;
     void close(stream);
-    stopBot(read);
+    stopBaka(read);
     stopSessionGroups(read);
   };
 
@@ -791,19 +964,19 @@ export function createRootCatalog(
       if (entry.mirrored) {
         void loadMirrored(read, readBatchProjects);
       } else if (rootId === excludedCatalogRootId()) {
-        // Desktop local catalog and bot workers are owned by browsing / botWorkers;
-        // keep only lightweight bot head and project metadata here.
+        // Desktop local catalog and baka workers are owned by browsing / bakaWorkers;
+        // keep only lightweight baka head and project metadata here.
         read.window = {
           headRevision: 'local',
           page: { after: null },
           sessions: new Map(),
           headCount: 0,
         };
-        watchBot(read);
+        watchBaka(read);
         if (currentFilter === 'all') void loadProjects(read);
       } else {
         void watch(read);
-        watchBot(read);
+        watchBaka(read);
         watchSessionGroups(read);
         if (currentFilter === 'all') void loadProjects(read);
       }
@@ -817,7 +990,7 @@ export function createRootCatalog(
     if (!previous?.page.after || read.extending === previous) return;
     read.extending = previous;
     const current = () => owns(read) && read.window === previous;
-    if (read.mirrored) {
+    if (previous.headRevision === null) {
       try {
         const { reply, restarted } = await mirrorPage(readMirror, {
           kind: 'sessions',
@@ -828,7 +1001,7 @@ export function createRootCatalog(
         if (reply.kind !== 'ready') {
           read.mirrorCursor = null;
           read.window = {
-            headRevision: 'mirror',
+            headRevision: null,
             page: { after: null },
             sessions: previous.sessions,
             headCount: previous.headCount,
@@ -841,7 +1014,7 @@ export function createRootCatalog(
         for (const session of toMirroredSessions(read, value.sessions, sessions.size))
           sessions.set(session.id, session);
         read.window = {
-          headRevision: 'mirror',
+          headRevision: null,
           page: { after: value.nextCursor != null ? 'mirror' : null },
           sessions,
           headCount: restarted ? sessions.size : previous.headCount,
@@ -887,6 +1060,23 @@ export function createRootCatalog(
     }
   };
 
+  const recentMentions = async (rootId: string) => {
+    const client = rootClient(rootId);
+    const input = { ...listInput('all'), rootsOnly: false, titleQuery: '' };
+    const head = await client.query('agent', 'list', input);
+    if (!head.after) return { sessions: head.sessions, complete: true };
+    try {
+      const next = await client.query('agent', 'list', {
+        ...input,
+        position: { kind: 'after', cursor: head.after, revision: head.revision },
+      });
+      return { sessions: head.sessions.concat(next.sessions), complete: true };
+    } catch (reason) {
+      console.warn('Could not extend conversation references:', rootId, reason);
+      return { sessions: head.sessions, complete: false };
+    }
+  };
+
   const merged = computed(() => {
     change();
     const scopedRoot = computerFilter();
@@ -895,24 +1085,28 @@ export function createRootCatalog(
     );
     const loading = activeSources.some((read) => !read.window && !read.catalogError);
     const currentFilter = filter();
-    const ready = activeSources.flatMap(({ root, window, catalogError, botSessionId }) =>
-      window
-        ? [
-            {
-              rootId: root.rootId,
-              sessions:
-                currentFilter === 'all' && botSessionId
-                  ? [...window.sessions.values()].filter(
-                      (session) =>
-                        session.id !== botSessionId &&
-                        session.parentSessionId !== botSessionId &&
-                        !session.ancestorIds?.includes(botSessionId),
-                    )
-                  : [...window.sessions.values()],
-              after: catalogError ? null : window.page.after,
-            },
-          ]
-        : [],
+    const ready = activeSources.flatMap(
+      ({ root, window, catalogError, bakaSessionId, bakaWorkers }) => {
+        if (!window) return [];
+        const loaded: CatalogSession[] = [...window.sessions.values()];
+        const work =
+          currentFilter === 'all' && options?.desktopWorkbench
+            ? workForRoot(root.rootId)
+            : undefined;
+        const sessions = work
+          ? mergeBakaChildren(loaded, bakaWorkers ?? [], work.native).filter(
+              (row) => row.id !== bakaSessionId,
+            )
+          : currentFilter === 'all' && bakaSessionId
+            ? loaded.filter(
+                (row) =>
+                  row.id !== bakaSessionId &&
+                  row.parentSessionId !== bakaSessionId &&
+                  !row.ancestorIds?.includes(bakaSessionId),
+              )
+            : loaded;
+        return [{ rootId: root.rootId, sessions, after: catalogError ? null : window.page.after }];
+      },
     );
     return loading
       ? { rows: [], waitingFor: null, hasMore: false, loading }
@@ -986,93 +1180,32 @@ export function createRootCatalog(
   }
   effect(identifyCheckouts);
 
-  effect(() => {
+  const bakaStates = computed<ReadonlyMap<string, RootBakaState>>(() => {
     change();
-    if (!active()) {
-      selectedWorkerLookupKey = '';
-      selectedRemoteWorker.set(null);
-      return;
-    }
-    const sel = selectedRef();
-    if (!sel || sel.rootId === excludedCatalogRootId()) {
-      selectedWorkerLookupKey = '';
-      selectedRemoteWorker.set(null);
-      return;
-    }
-    const read = sources.get(sel.rootId);
-    const botId = read?.botSessionId ?? null;
-    if (!read || read.mirrored || !botId || sel.sessionId === botId) {
-      selectedWorkerLookupKey = '';
-      selectedRemoteWorker.set(null);
-      return;
-    }
-    if ((read.botWorkers ?? []).some((row) => row.id === sel.sessionId)) {
-      selectedWorkerLookupKey = '';
-      if (selectedRemoteWorker()?.session.id !== sel.sessionId) selectedRemoteWorker.set(null);
-      return;
-    }
-    const key = `${sel.rootId}\0${botId}\0${sel.sessionId}`;
-    if (key === selectedWorkerLookupKey) return;
-    selectedWorkerLookupKey = key;
-    selectedRemoteWorker.set(null);
-    const token = ++selectedWorkerToken;
-    const client = rootClient(sel.rootId);
-    void (async () => {
-      try {
-        const meta = await client.query('agent', 'sessionMetadata', {
-          sessionIds: [sel.sessionId],
-        });
-        if (!alive || selectedWorkerToken !== token) return;
-        const item = meta.sessions.find((row) => row.id === sel.sessionId);
-        if (!item || item.archived || item.parentSessionId !== botId) return;
-        const page = await client.query('agent', 'list', {
-          kind: 'agent',
-          filter: 'all',
-          includeArchived: false,
-          scope: { kind: 'children', sessionId: botId },
-          position: { kind: 'at', cursor: sel.sessionId },
-        });
-        if (!alive || selectedWorkerToken !== token) return;
-        const found = page.sessions.find((row) => row.id === sel.sessionId);
-        if (found && !found.archived) {
-          selectedRemoteWorker.set({ rootId: sel.rootId, botSessionId: botId, session: found });
-        }
-      } catch {
-        // Non-fatal if the remote worker is unreachable or removed.
-      }
-    })();
-  });
-
-  const botStates = computed<ReadonlyMap<string, RootBotState>>(() => {
-    change();
-    const extra = selectedRemoteWorker();
-    const map = new Map<string, RootBotState>();
+    const map = new Map<string, RootBakaState>();
     for (const [rootId, read] of sources) {
       if (read.mirrored) continue;
-      let workers = read.botWorkers ?? [];
-      if (
-        extra &&
-        extra.rootId === rootId &&
-        extra.botSessionId === (read.botSessionId ?? null) &&
-        !workers.some((row) => row.id === extra.session.id)
-      ) {
-        workers = [...workers, extra.session];
-      }
-      const botId = read.botSessionId ?? null;
-      const botRow = botId ? read.window?.sessions.get(botId) : undefined;
+      const workers = read.bakaWorkers ?? [];
+      const bakaId = read.bakaSessionId ?? null;
+      const bakaWindowRow =
+        read.filter === 'all' && bakaId ? read.window?.sessions.get(bakaId) : undefined;
+      const bakaRow = read.bakaSelfRow ?? bakaWindowRow;
       const hasUnreadSessionRow = Boolean(
-        botRow && !botRow.archived && botRow.hasUnread && botRow.tailMessageId,
+        bakaRow && !bakaRow.archived && bakaRow.hasUnread && bakaRow.tailMessageId,
       );
       map.set(rootId, {
-        ready: Boolean(read.botReady),
-        sessionId: botId,
-        activeSessionId: read.activeBotSessionId ?? null,
-        unread: Boolean(read.botUnread),
-        unreadThrough: read.botUnread ? (read.botUnreadThrough ?? null) : null,
+        ready: Boolean(read.bakaReady),
+        sessionId: bakaId,
+        activeSessionId: read.activeBakaSessionId ?? null,
+        unread: Boolean(read.bakaUnread),
+        unreadThrough: read.bakaUnread ? (read.bakaUnreadThrough ?? null) : null,
         hasUnreadSessionRow,
-        openChoiceCount: read.botOpenChoices?.length ?? 0,
-        openChoices: read.botOpenChoices ?? [],
+        openChoiceCount: read.bakaOpenChoices?.length ?? 0,
+        openChoices: read.bakaOpenChoices ?? [],
+        session: bakaRow && !bakaRow.archived ? bakaRow : null,
+        activeWorkers: read.bakaWorkers ?? [],
         workers,
+        workerReceipts: read.bakaWorkerReceipts ?? new Map(),
       });
     }
     return map;
@@ -1086,7 +1219,8 @@ export function createRootCatalog(
       if (read.mirrored || rootId === excluded) continue;
       if (!read.root.connected || !read.root.endpoints.includes('agent')) continue;
       if (scopedRoot !== null && rootId !== scopedRoot) continue;
-      if ((!read.window && !read.catalogError) || (!read.botReady && !read.botError)) return false;
+      if ((!read.window && !read.catalogError) || (!read.bakaReady && !read.bakaError))
+        return false;
     }
     return true;
   });
@@ -1097,12 +1231,12 @@ export function createRootCatalog(
     const excluded = excludedCatalogRootId();
     const rows: ScopedCatalogRow[] = [];
     for (const [rootId, read] of sources) {
-      if (read.mirrored || rootId === excluded || !read.window || !read.botReady) continue;
+      if (read.mirrored || rootId === excluded || !read.window || !read.bakaReady) continue;
       if (!read.root.connected || !read.root.endpoints.includes('agent')) continue;
       if (scopedRoot !== null && rootId !== scopedRoot) continue;
       const eligible = collectUnread([...read.window.sessions.values()], {
-        isBot: false,
-        sessionId: read.botSessionId ?? null,
+        isBaka: false,
+        sessionId: read.bakaSessionId ?? null,
         through: 0,
         readThrough: 0,
       }).sessions;
@@ -1125,16 +1259,18 @@ export function createRootCatalog(
     for (const [rootId, read] of sources) {
       if (read.mirrored || rootId === excluded || !read.groupedSessions?.size) continue;
       if (scopedRoot !== null && rootId !== scopedRoot) continue;
-      const botSessionId = read.botSessionId;
+      const bakaSessionId = read.bakaSessionId;
+      const snapshot = options?.desktopWorkbench ? workForRoot(rootId) : undefined;
       for (const session of read.groupedSessions.values()) {
         if (
-          botSessionId &&
-          (session.id === botSessionId ||
-            session.parentSessionId === botSessionId ||
-            session.ancestorIds?.includes(botSessionId))
-        ) {
+          session.id === bakaSessionId ||
+          (snapshot
+            ? snapshot.native.has(session.id)
+            : bakaSessionId &&
+              (session.parentSessionId === bakaSessionId ||
+                session.ancestorIds?.includes(bakaSessionId)))
+        )
           continue;
-        }
         rows.push({
           ref: { rootId, sessionId: session.id, kind: session.kind },
           session,
@@ -1165,7 +1301,7 @@ export function createRootCatalog(
     merged,
     unreadReady,
     unreadSessions,
-    botStates,
+    bakaStates,
     groupedRows,
     sessionGroups,
     groups: computed(() => {
@@ -1174,7 +1310,17 @@ export function createRootCatalog(
       const projects = new Map(
         [...sources].map(([rootId, read]) => [rootId, read.projects ?? []] as const),
       );
-      return groupLogicalProjects(merged().rows, projects, identities);
+      const baseRows = merged().rows;
+      const extraUnread = unreadSessions();
+      let combined = baseRows;
+      if (extraUnread.length > 0) {
+        const seen = new Set(baseRows.map((row) => `${row.ref.rootId}\0${row.ref.sessionId}`));
+        const missing = extraUnread.filter(
+          (row) => !seen.has(`${row.ref.rootId}\0${row.ref.sessionId}`),
+        );
+        if (missing.length > 0) combined = [...baseRows, ...missing];
+      }
+      return groupLogicalProjects(combined, projects, identities);
     }),
     errors: computed(() => {
       change();
@@ -1223,7 +1369,38 @@ export function createRootCatalog(
     more() {
       if (merged().hasMore && merged().waitingFor === null) extent.set(extent() + PAGE_SIZE);
     },
-    setLocalSessions(sessions: readonly CatalogSession[]) {
+    async mentionWindow(rootId: string) {
+      const read = sources.get(rootId);
+      if (read?.mirrored) return { recent: [], mounted: [] };
+      const local = rootId === excludedCatalogRootId();
+      const pending = read?.recentMentions ?? recentMentions(rootId);
+      const tracked = read && (read.stream || local);
+      if (tracked) read.recentMentions = pending;
+      let result;
+      try {
+        result = await pending;
+        if (read && !owns(read)) return { recent: [], mounted: [] };
+        const recent = tracked && read.recentMentions !== pending ? [] : result.sessions;
+        if (read?.filter !== 'all') return { recent, mounted: [] };
+        if (local)
+          return { recent, mounted: mountedMentions(localSessions(), localGroupedSessions) };
+        const window = read.window;
+        return {
+          recent,
+          mounted: mountedMentions(
+            window && window.headRevision !== null ? window.sessions.values() : [],
+            read.groupedSessions?.values() ?? [],
+          ),
+        };
+      } finally {
+        if (!result?.complete && read?.recentMentions === pending) read.recentMentions = undefined;
+      }
+    },
+    setLocalSessions(sessions: readonly AgentSession[], grouped: readonly AgentSession[]) {
+      const id = excludedCatalogRootId();
+      const local = id && sources.get(id);
+      if (local && untracked(localSessions) !== sessions) local.recentMentions = undefined;
+      localGroupedSessions = grouped;
       localSessions.set(sessions);
     },
     repoIdentity(rootId: string, path: string): string | null {

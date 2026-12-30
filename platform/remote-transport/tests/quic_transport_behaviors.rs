@@ -264,7 +264,7 @@ async fn cold_server_control_over_an_independent_relay_preserves_public_admissio
         let api = MakaServerClient::via_relay(target()).await.unwrap();
         let health = api.health().await.unwrap();
         assert!(health.ok);
-        assert_eq!(health.relay_urls, [route.clone()]);
+        assert_eq!(health.relay_urls, std::slice::from_ref(&route));
         assert_eq!(ready.control_relay_urls, health.relay_urls);
         let transport = ServerApiRelayTransport::bind(target()).await.unwrap();
         let http = transport.request_client().unwrap();

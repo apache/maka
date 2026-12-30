@@ -242,8 +242,9 @@ pub(crate) fn may_make_web_view(app: &RustApp) -> bool {
 
 /// What the app's own Rust code may use that no bundle import tells
 /// about, by what a source file under one of its crates' directories
-/// spells: a web view (`WebView`, `web_view`, anywhere in a name), a GPU
-/// view (`gpu_view`), the functions that make the rest, `load_sound`,
+/// spells: a web view (`WebView`, `web_view`, anywhere in a name), a
+/// shader or GPU view (a name [`makes_shader`]), the functions that make
+/// the rest, `load_sound`,
 /// `audio_player` and `video` (called, or named by a path), or
 /// `prompt_for_update`. Its runner keeps their features then, and the
 /// update prompt's window.
@@ -266,8 +267,8 @@ pub(crate) fn rust_code_use(app: &RustApp) -> crate::native_features::RustCodeUs
                 && let Ok(s) = std::fs::read_to_string(&path)
             {
                 found.web_view |= s.contains("WebView") || s.contains("web_view");
-                found.gpu_view |= s.contains("gpu_view");
                 for (before, name, after) in names(&s) {
+                    found.shader |= makes_shader(name);
                     let sound = name == "load_sound";
                     found.sound |= sound;
                     found.media |= sound
@@ -301,9 +302,8 @@ pub(crate) fn rust_code_use(app: &RustApp) -> crate::native_features::RustCodeUs
 
 /// The platform crate features a Rust app's own code may need, by the
 /// names a source file under one of its crates' directories spells
-/// ([`rust_code_use`]'s reading): a name that, without case and
-/// underscores, has `shader`, `screentransition` or `screeneffect` (or
-/// is `gpuview`) keeps `shader`;
+/// ([`rust_code_use`]'s reading): a name that [`makes_shader`] keeps
+/// `shader`;
 /// `emojipicker` `emoji-picker`; `textview`, `markdown`, `math` or
 /// `richeditor` `math` and `highlight`; `editor` or `diffview` `editor`
 /// and `highlight`; `richeditor` `rich-editor`; `plot` or `chart` `plot`;
@@ -342,6 +342,22 @@ pub(crate) fn rust_code_features(app: &RustApp) -> Vec<&'static str> {
     found
 }
 
+/// Whether `word`, a name in a Rust app's code, may make a shader or GPU
+/// view: without case and underscores it has `shader`, `gpuview`,
+/// `screentransition` or `screeneffect` (`shader()`, `ShaderEffect`,
+/// `gpu_view()`, `screen_transition`). The two readings of the app's code
+/// ([`rust_code_use`], [`rust_code_features`]) keep `shader` by it alike.
+pub(super) fn makes_shader(word: &str) -> bool {
+    let word: String = word
+        .chars()
+        .filter(|c| *c != '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    ["shader", "gpuview", "screentransition", "screeneffect"]
+        .iter()
+        .any(|part| word.contains(part))
+}
+
 /// The platform crate features a name in a Rust app's code may need
 /// ([`rust_code_features`]).
 pub(super) fn code_name_features(word: &str) -> &'static [&'static str] {
@@ -357,7 +373,7 @@ pub(super) fn code_name_features(word: &str) -> &'static [&'static str] {
         &["highlight", "math"]
     } else if has("editor") || has("diffview") {
         &["editor", "highlight"]
-    } else if has("shader") || word == "gpuview" || has("screentransition") || has("screeneffect") {
+    } else if makes_shader(&word) {
         &["shader"]
     } else if has("emojipicker") {
         &["emoji-picker"]
@@ -437,6 +453,43 @@ pub(super) fn rust_runner_features(
     }
     let list: Vec<String> = kept.iter().map(|f| format!("{krate}/{f}")).collect();
     vec!["--features".into(), list.join(",")]
+}
+
+/// The optional features of `nsh-platform-web` that a Rust app's web runtime
+/// (`rust-web`) turns on only when the app needs them.
+pub(super) const WEB_RUST_FEATURES: &[&str] = &[
+    "shader",
+    "editor",
+    "emoji-picker",
+    "highlight",
+    "math",
+    "plot",
+    "rich-editor",
+    "term",
+];
+
+/// The `nsh-platform-web/<feature>` entries a Rust app's web runtime
+/// (`rust-web`) passes to Cargo, on top of whatever features the app's own
+/// crates turn on: those `code` says the app's Rust code may need
+/// ([`rust_code_features`]) and those `nsh.json` `"features"` keeps
+/// ([`set_rust_kept_features`]).
+///
+/// Unlike the native `nsh run` runners (which turn every optional feature on in
+/// development), web builds stay trimmed in development too so a Rust web app
+/// that does not use shaders or optional `nsh-base` parts avoids compiling
+/// naga, syntect, and `math`'s C `zstd` library on wasm32.
+pub(super) fn rust_web_features(code: impl FnOnce() -> Vec<&'static str>) -> Vec<String> {
+    let used = code();
+    let kept = RUST_KEPT_FEATURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    WEB_RUST_FEATURES
+        .iter()
+        .copied()
+        .filter(|f| used.contains(f) || kept.iter().any(|k| k == f))
+        .map(|f| format!("nsh-platform-web/{f}"))
+        .collect()
 }
 
 /// The cargo arguments that turn web views on in a Rust app's runner

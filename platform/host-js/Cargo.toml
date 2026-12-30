@@ -32,13 +32,13 @@ maka-js-runtime.workspace = true
 maka-plugin-core.workspace = true
 maka-process.workspace = true
 reqwest.workspace = true
-rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier = "0.7.1"
 serde_json.workspace = true
 tokio.workspace = true
 tokio-tungstenite = { workspace = true, features = ["__rustls-tls"] }
 tokio-util.workspace = true
-which = "8.0.6"
+which = "8.0.7"
 
 [dev-dependencies]
 maka-event-log.workspace = true

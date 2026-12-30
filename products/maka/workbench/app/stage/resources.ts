@@ -47,6 +47,7 @@ import type {
   WorkspaceFocusTarget,
   WorkspacePullRequestTarget,
   WorkspaceSourceItem,
+  WorkspaceViewInput,
 } from '../../../../../packages/plugin-sdk/src/workspace-view.js';
 import {
   createCurrentDiff,
@@ -63,10 +64,20 @@ import { registerMediaOpener, type MediaPreview } from '../viewers/MediaViewer';
 import { selectionLeaveDialog } from '../viewers/SelectionAsk';
 import { tr } from '../locale';
 import {
+  canOpenTerminalSection,
+  canOpenWorkspaceResource,
+  isHumanOnlyTerminalScope,
   isWorkspaceStageContribution,
   parseStageUriTarget,
+  resolveTerminalBackingSession,
   shouldDispatchFileToExtensionStage,
 } from './launchpadCore';
+import {
+  appendNavStep,
+  navStepForSelectedTab,
+  pullRequestIdentity,
+  type StageNavStep,
+} from './stageHistoryCore';
 import {
   type CodeDefinitionResult as AgentCodeDefinitionResult,
   type CodeHoverResult as AgentCodeHoverResult,
@@ -149,12 +160,7 @@ type StageOverlayEntry = {
 
 type ImageViewerState = { tab: ResourceTab; image: ViewerImage; close(): void };
 
-type NavStep =
-  | { kind: 'section'; section: 'launchpad' | 'files' | 'changes' }
-  | { kind: 'file'; target: WorkspaceFileTarget; rawSource?: boolean }
-  | { kind: 'diff'; target: CurrentDiffTarget }
-  | { kind: 'pr'; target: WorkspacePullRequestTarget }
-  | { kind: 'stage'; route: StageRoute };
+type NavStep = StageNavStep;
 
 const isMarkdownPath = (title: string): boolean => /\.(md|markdown|mdx)$/i.test(title.trim());
 
@@ -169,8 +175,10 @@ export function createResources(
     runtime?: UiRuntime<JSX.Element> | null;
     sessions(): readonly string[];
     onToggle?(open: boolean): void;
+    stagePanel?(): WorkspaceViewInput['stagePanel'];
     blocked(): boolean;
     directory(sessionId: string): string | undefined;
+    bakaSession?(): string | null;
     hideWorkspaceTools?(sessionId: string): boolean;
     prompt?(
       sessionId: string,
@@ -237,33 +245,10 @@ export function createResources(
 
   const recordStep = (step: NavStep) => {
     if (navigatingHistory) return;
-    const stack = navStack().slice(0, navIndex() + 1);
-    const last = stack.at(-1);
-    if (
-      last &&
-      last.kind === step.kind &&
-      ((last.kind === 'section' && step.kind === 'section' && last.section === step.section) ||
-        (last.kind === 'pr' && step.kind === 'pr' && last.target.number === step.target.number) ||
-        (last.kind === 'file' &&
-          step.kind === 'file' &&
-          last.target.sessionId === step.target.sessionId &&
-          filePathKey(last.target.path) === filePathKey(step.target.path) &&
-          last.target.anchor?.line === step.target.anchor?.line) ||
-        (last.kind === 'diff' &&
-          step.kind === 'diff' &&
-          last.target.area === step.target.area &&
-          last.target.path.bytesBase64 === step.target.path.bytesBase64) ||
-        (last.kind === 'stage' &&
-          step.kind === 'stage' &&
-          last.route.tabKey === step.route.tabKey &&
-          last.route.target.id === step.route.target.id &&
-          last.route.target.path.join('/') === step.route.target.path.join('/')))
-    ) {
-      return;
-    }
-    const next = [...stack, step].slice(-32);
-    navStack.set(next);
-    navIndex.set(next.length - 1);
+    const next = appendNavStep(navStack(), navIndex(), step, filePathKey);
+    if (!next) return;
+    navStack.set(next.stack);
+    navIndex.set(next.index);
   };
 
   const sameScope = (a: StageScope | null, b: StageScope | null): boolean => {
@@ -411,12 +396,41 @@ export function createResources(
   const workspaceToolsHidden = (sessionId: string | null) =>
     sessionId !== null && (options.hideWorkspaceTools?.(sessionId) ?? false);
 
+  const localHost = () => host.localFolderPicker !== false;
+
+  const terminalBackingFor = (sessionId: string | null) =>
+    resolveTerminalBackingSession(
+      sessionId,
+      options.sessions(),
+      options.hideWorkspaceTools,
+      options.bakaSession?.() ?? null,
+    );
+
+  const terminalBackingSession = computed(() => terminalBackingFor(session()));
+
+  const humanOnlyTerminal = computed(() =>
+    isHumanOnlyTerminalScope(session(), workspaceToolsHidden(session())),
+  );
+
+  const canOpenTerminalFor = (sessionId: string | null) =>
+    canOpenTerminalSection(sessionId, terminalBackingFor(sessionId), {
+      hideWorkspaceTools: workspaceToolsHidden(sessionId),
+      localHost: localHost(),
+    });
+
+  const terminalSectionAllowed = computed(() => scope() !== null && canOpenTerminalFor(session()));
+
+  const canOpenHumanQuickTerminal = (sessionId: string | null) =>
+    isHumanOnlyTerminalScope(sessionId, workspaceToolsHidden(sessionId)) &&
+    canOpenTerminalFor(sessionId);
+
   const reveal = () => {
     if (!shown()) {
       instance.set(instance() + 1);
       focusRequest.set(true);
     }
     shown.set(true);
+    options.stagePanel?.()?.reveal();
   };
 
   const activeTab = () => tabs().find((tab) => tab.instance === active());
@@ -449,31 +463,15 @@ export function createResources(
     imageViewer.set(null);
     active.set(target.instance);
     const chosen = tabs().find((t) => t.instance === target.instance);
-    if (chosen?.kind === 'file') {
-      recordStep({ kind: 'file', target: chosen.model.target });
-    } else if (chosen?.kind === 'diff') {
-      recordStep({ kind: 'diff', target: chosen.model.target });
-    } else if (chosen?.kind === 'pr') {
-      recordStep({
-        kind: 'pr',
-        target: {
-          sessionId: chosen.sessionId,
-          ...(chosen.repo ? { repo: chosen.repo } : {}),
-          number: chosen.number,
-          title: chosen.title,
-        },
-      });
-    }
+    const step = navStepForSelectedTab(chosen, untracked);
+    if (step) recordStep(step);
     reveal();
   };
 
   const openPullRequest = (target: WorkspacePullRequestTarget) => {
     if (!admits(target.sessionId) || workspaceToolsHidden(target.sessionId)) return;
     if (deferSelectionLeave(() => openPullRequest(target))) return;
-    const repoKey = target.repo
-      ? `${target.repo.host.toLowerCase()}/${target.repo.owner}/${target.repo.repo}`
-      : 'default';
-    const identity = `pr:${repoKey}#${target.number}`;
+    const identity = pullRequestIdentity(target);
     const initialTitle = target.title
       ? `#${target.number} ${target.title}`
       : `PR #${target.number}`;
@@ -774,7 +772,7 @@ export function createResources(
     if (tab?.kind === 'diff' && stampedAnchor) {
       tab.model.setAnchor?.(stampedAnchor);
     }
-    recordStep({ kind: 'diff', target: enriched });
+    recordStep({ kind: 'diff', target: enriched, identity });
     if (restoreFocus) {
       const fallback = headerOpener(target.sessionId);
       opener = () => restoreFocus() || fallback();
@@ -817,8 +815,15 @@ export function createResources(
     const fallback = headerOpener(sessionId);
     opener = () => restoreFocus?.() || fallback();
   };
-  const openImage = (image: ImagePreview) =>
-    showImage(image.source.read.sessionId, image.uri, image.restoreFocus);
+  const openImage = (image: ImagePreview) => {
+    const title = image.title?.trim();
+    showImage(
+      image.source.read.sessionId,
+      image.uri,
+      image.restoreFocus,
+      title ? { title } : undefined,
+    );
+  };
   const openAttachment = (attachment: WorkspaceAttachmentPreview) => {
     if (!admits(attachment.sessionId)) return;
     openFile(
@@ -916,8 +921,12 @@ export function createResources(
   };
 
   const inventory = (target: { sessionId: string | null; kind: ResourceSection }) => {
-    if (target.sessionId === null && target.kind !== 'launchpad') return;
-    if (target.kind !== 'launchpad' && workspaceToolsHidden(target.sessionId)) return;
+    if (target.kind === 'terminals') {
+      if (!canOpenTerminalFor(target.sessionId)) return;
+    } else {
+      if (target.sessionId === null && target.kind !== 'launchpad') return;
+      if (target.kind !== 'launchpad' && workspaceToolsHidden(target.sessionId)) return;
+    }
     const targetScope = scopeForSession(target.sessionId);
     if (!admitsScope(targetScope)) return;
     if (deferSelectionLeave(() => inventory(target))) return;
@@ -991,6 +1000,7 @@ export function createResources(
     fullscreen.set(false);
     shown.set(false);
     focusRequest.set(false);
+    options.stagePanel?.()?.close();
   };
 
   const openOverlay = (
@@ -1131,7 +1141,9 @@ export function createResources(
     )
       return;
     if (target.section === 'terminals') {
-      if (target.sessionId !== null) terminals.requestCloseAll(target.sessionId);
+      const terminalSession = terminalBackingFor(target.sessionId);
+      if (terminalSession !== null) terminals.requestCloseAll(terminalSession);
+      else removeSection('terminals');
     } else removeSection(target.section);
   };
 
@@ -1231,12 +1243,29 @@ export function createResources(
     options.onToggle?.(true);
   };
 
+  const filesOpen = (sessionId: string) =>
+    shown() &&
+    !options.stagePanel?.()?.hidden() &&
+    sameScope(scope(), scopeForSession(sessionId)) &&
+    active() === 'files';
+
   const openFiles = (target: { sessionId: string }) => {
     if (admits(target.sessionId) && !workspaceToolsHidden(target.sessionId)) {
       inventory({ ...target, kind: 'files' });
       opener = headerOpener(target.sessionId);
       focusRequest.set(true);
     }
+  };
+
+  const toggleFiles = (target: { sessionId: string }) => {
+    if (!admits(target.sessionId) || workspaceToolsHidden(target.sessionId)) return;
+    if (filesOpen(target.sessionId)) {
+      hide();
+      options.onToggle?.(false);
+      opener?.();
+      return;
+    }
+    openFiles(target);
   };
 
   const openChanges = (target: { sessionId: string; worktreePath?: string | null }) => {
@@ -1477,15 +1506,17 @@ export function createResources(
         return err instanceof Error ? err.message : tr('Failed to post GitHub reply.');
       }
     },
-    openFileAt(line) {
-      openFile({
-        sessionId: target.sessionId,
-        path: target.path,
-        parent: parentPathOf(target.path),
-        title: target.title,
-        anchor: { line },
-      });
-    },
+    // The file editor only addresses the session's default workspace.
+    openFileAt: target.worktreePath
+      ? undefined
+      : (line) =>
+          openFile({
+            sessionId: target.sessionId,
+            path: target.path,
+            parent: parentPathOf(target.path),
+            title: target.title,
+            anchor: { line },
+          }),
     lookupSymbol(kind, symbol, line) {
       if (kind === 'definition') {
         return runDefinitionLookup(target.sessionId, target.path, { line, column: 0 }, symbol);
@@ -1519,18 +1550,37 @@ export function createResources(
     imageViewer.set(state);
   };
 
+  const terminalSessions = () => {
+    const mounted = options.sessions();
+    const baka = options.bakaSession?.();
+    return baka && !mounted.includes(baka) ? [...mounted, baka] : mounted;
+  };
+
   const terminals = createTerminals(host, {
-    sessionId: session,
-    sessions: options.sessions,
+    sessionId: terminalBackingSession,
+    sessions: terminalSessions,
     active: () => {
       const section = active();
-      return shown() && (section === 'terminals' || section === 'agent-terminals') ? section : null;
+      if (!shown()) return null;
+      if (section === 'terminals') return terminalSectionAllowed() ? 'terminals' : null;
+      if (section === 'agent-terminals')
+        return !workspaceToolsHidden(session()) ? 'agent-terminals' : null;
+      return null;
     },
-    keepAlive: () => shown() && openSections().includes('terminals'),
+    keepAlive: () => shown() && openSections().includes('terminals') && terminalSectionAllowed(),
+    humanOnly: humanOnlyTerminal,
     empty: (id) => {
-      if (session() === id) removeSection('terminals');
+      if (terminalBackingSession() === id) removeSection('terminals');
     },
     report: options.report,
+  });
+
+  effect(() => {
+    const currentScope = scope();
+    const allowed = terminalSectionAllowed();
+    const sections = openSections();
+    if (!currentScope || allowed || !sections.includes('terminals')) return;
+    untracked(() => removeSection('terminals'));
   });
 
   const encodeUtf8Base64 = (text: string): string => {
@@ -1547,7 +1597,8 @@ export function createResources(
     line?: number,
     column?: number,
   ) => {
-    if (!admits(sessionId)) return;
+    if (!admits(sessionId) || !canOpenWorkspaceResource(sessionId, options.hideWorkspaceTools))
+      return;
     const resolved = resolveTerminalFileTarget(target, cwd, options.directory(sessionId));
     if (!resolved) return;
     const anchor: WorkspaceFileAnchor | undefined =
@@ -1578,23 +1629,24 @@ export function createResources(
   };
 
   const openShellInDir = (sessionId: string, cwd: string) => {
-    if (!admits(sessionId)) return;
+    if (!admits(sessionId) || !canOpenTerminalFor(sessionId)) return;
     inventory({ sessionId, kind: 'terminals' });
     void terminals.openShellInDir(cwd);
   };
 
-  const toggleTerminal = (sessionId: string) => {
-    if (!admits(sessionId)) return;
-    if (shown() && session() === sessionId && active() === 'terminals') {
-      const onlyTerminal =
-        openSections().length === 1 && openSections()[0] === 'terminals' && tabs().length === 0;
-      if (onlyTerminal) {
-        hide();
-        opener?.();
-      } else {
-        const cur = terminals.selected();
-        if (cur && !cur.agentOwned()) cur.focusRequested.set(true);
-      }
+  const toggleTerminal = (sessionId: string | null) => {
+    const targetScope = scopeForSession(sessionId);
+    if (!admitsScope(targetScope)) return;
+    if (!canOpenTerminalFor(sessionId)) return;
+    if (
+      shown() &&
+      !options.stagePanel?.()?.hidden() &&
+      sameScope(scope(), targetScope) &&
+      active() === 'terminals'
+    ) {
+      hide();
+      options.onToggle?.(false);
+      opener?.();
       return;
     }
     inventory({ sessionId, kind: 'terminals' });
@@ -1709,6 +1761,8 @@ export function createResources(
     },
     runtime: options.runtime ?? null,
     hideWorkspaceTools: workspaceToolsHidden,
+    humanOnlyTerminal,
+    canOpenHumanQuickTerminal,
     stageContributions: () => options.runtime?.stages() ?? [],
     openPluginStage,
     openPluginStageInScope,
@@ -1719,7 +1773,9 @@ export function createResources(
     openOverlay,
     overlays,
     activeStageContext,
+    filesOpen,
     openFiles,
+    toggleFiles,
     openChanges,
     openFile,
     openFileRaw,

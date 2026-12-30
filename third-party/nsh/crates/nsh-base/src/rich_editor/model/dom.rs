@@ -10,6 +10,20 @@ use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use super::{Attrs, Mark};
 
+/// The declarations of a `style` attribute in order: property names in lower
+/// case, values without `!important`.
+pub(crate) fn css_declarations(style: &str) -> impl Iterator<Item = (String, &str)> {
+    style.split(';').filter_map(|decl| {
+        let (name, value) = decl.split_once(':')?;
+        let value = value.trim();
+        let value = value
+            .strip_suffix("!important")
+            .map_or(value, str::trim_end);
+        let name = name.trim().to_ascii_lowercase();
+        (!name.is_empty() && !value.is_empty()).then_some((name, value))
+    })
+}
+
 /// A node of a parsed HTML tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -90,19 +104,8 @@ impl DomElement {
     pub fn styles(&self) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
         if let Some(style) = self.attr("style") {
-            for decl in style.split(';') {
-                let Some((key, value)) = decl.split_once(':') else {
-                    continue;
-                };
-                let value = value.trim();
-                let value = value
-                    .strip_suffix("!important")
-                    .map_or(value, str::trim_end)
-                    .to_owned();
-                let key = key.trim().to_ascii_lowercase();
-                if !key.is_empty() && !value.is_empty() {
-                    out.insert(key, value);
-                }
+            for (name, value) in css_declarations(style) {
+                out.insert(name, value.to_owned());
             }
         }
         out

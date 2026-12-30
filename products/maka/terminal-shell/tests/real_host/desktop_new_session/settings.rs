@@ -25,8 +25,6 @@ pub(super) async fn desktop_settings_page_shell_preserves_state_and_overlays() {
     mod_key.platform = cfg!(target_os = "macos");
     mod_key.control = !cfg!(target_os = "macos");
 
-    // 1. Wide desktop: draft & Rooms mode preservation, idempotent mod+, / mod+g,
-    // focused-input Escape blur, Select Escape isolation, and Back to app / Escape return.
     let desktop = Desktop::open_config(
         &fixture,
         &fixture.address,
@@ -45,6 +43,11 @@ pub(super) async fn desktop_settings_page_shell_preserves_state_and_overlays() {
     assert!(
         desktop.controls("Close settings").is_empty(),
         "page-mode Settings must not render a modal close button"
+    );
+    assert!(desktop.controls("Open settings").is_empty());
+    assert!(
+        back.left() < px(32.),
+        "Settings must replace the workspace sidebar"
     );
     assert_eq!(back.left(), general.left());
     assert!(back.bottom() < general.top());
@@ -134,25 +137,26 @@ pub(super) async fn desktop_settings_page_shell_preserves_state_and_overlays() {
     desktop.key("escape", false);
     desktop.control("Focus message composer").await;
 
-    // Entering and leaving Settings from Rooms preserves workspaceMode === 'rooms'.
-    desktop.press("More features").await;
-    desktop.press("Rooms").await;
-    desktop
-        .until("Rooms workspace did not appear", || {
-            desktop.controls("New room").first().copied()
-        })
-        .await;
-    desktop.press("Settings").await;
+    let room = mutate(
+        &desktop.client,
+        "create",
+        json!({
+            "kind": "room", "title": "Settings review", "labels": [],
+            "workspace": {"kind": "session", "sessionId": fixture.session},
+        }),
+    )
+    .await;
+    assert_eq!(room["kind"], "created", "{room}");
+    desktop.press("Settings review").await;
+    rooms::focus_room(&desktop).await;
+    desktop.type_text("Keep this room draft").await;
+    desktop.press("Open settings").await;
     desktop.control("Back to app").await;
     desktop.key("escape", false);
-    desktop
-        .until("Escape from Settings did not return to Rooms", || {
-            desktop.controls("New room").first().copied()
-        })
-        .await;
+    rooms::focus_room(&desktop).await;
+    desktop.expect_text("Keep this room draft").await;
     desktop.close().await;
 
-    // 2. Single narrow (WINDOW_MIN_SIZE 640x480) folded-rail non-overlap check.
     let narrow = Desktop::open_at(
         &fixture,
         &fixture.address,
@@ -164,7 +168,7 @@ pub(super) async fn desktop_settings_page_shell_preserves_state_and_overlays() {
     )
     .await;
     narrow.press("Expand session browser").await;
-    narrow.press("Open settings").await;
+    narrow.press_until("Open settings", "Back to app").await;
     let narrow_back = narrow.control("Back to app").await;
     let narrow_general = narrow.control("Settings section General").await;
     let narrow_content = narrow.control("Edit personalization").await;

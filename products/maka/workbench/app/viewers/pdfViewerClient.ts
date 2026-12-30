@@ -374,16 +374,9 @@ async function disposeActiveDocument(): Promise<void> {
 
   const prevTask = loadingTask;
   loadingTask = null;
-  const prevDoc = pdfDoc;
   pdfDoc = null;
 
-  if (prevDoc) {
-    try {
-      await prevDoc.destroy();
-    } catch {
-      // Ignore destroy errors.
-    }
-  } else if (prevTask) {
+  if (prevTask) {
     try {
       await prevTask.destroy();
     } catch {
@@ -423,6 +416,11 @@ function applyHighlightsToPage(record: PageRecord): void {
   selection?.redraw(record);
 }
 
+function foldFindText(text: string): string {
+  // Lowercasing Σ depends on whether it ends a word, which can differ in a search prefix.
+  return text.toLowerCase().replace(/ς/g, 'σ');
+}
+
 function applyFindMatches(record: PageRecord): void {
   const allSpans = Array.from(
     record.textLayerDiv.querySelectorAll<HTMLSpanElement>('span:not(.markedContent)'),
@@ -450,7 +448,7 @@ function applyFindMatches(record: PageRecord): void {
   }
 
   if (!searchQuery || !searchMatches.length || !leafSpans.length) return;
-  const needle = searchQuery.toLowerCase();
+  const needle = foldFindText(searchQuery);
   if (!needle) return;
 
   const pageMatches: Array<{ start: number; end: number; active: boolean }> = [];
@@ -464,10 +462,8 @@ function applyFindMatches(record: PageRecord): void {
 
   // Verify the flat concatenated TextLayer stream matches our search offsets; if a PDF's
   // TextLayer ever alters spacing, fall back to re-locating occurrences in the DOM stream.
-  const domTextLower = leafSpans
-    .map((entry) => entry.raw)
-    .join('')
-    .toLowerCase();
+  const domText = leafSpans.map((entry) => entry.raw).join('');
+  const domTextLower = foldFindText(domText);
   let effectiveMatches = pageMatches;
   const offsetsAligned = pageMatches.every(
     (m) => m.end <= domTextLower.length && domTextLower.slice(m.start, m.end) === needle,
@@ -487,6 +483,25 @@ function applyFindMatches(record: PageRecord): void {
       idx += needle.length;
     }
     if (!effectiveMatches.length) return;
+  }
+
+  // Unicode lowercasing can expand one character (İ → i + combining dot) into two UTF-16 units.
+  if (domTextLower.length !== domText.length) {
+    let raw = 0;
+    let lower = 0;
+    let index = 0;
+    for (const ch of domText) {
+      const match = effectiveMatches[index];
+      if (!match) break;
+      const next = lower + ch.toLowerCase().length;
+      if (lower <= match.start && match.start < next) match.start = raw;
+      raw += ch.length;
+      if (match.end <= next) {
+        match.end = raw;
+        index += 1;
+      }
+      lower = next;
+    }
   }
 
   let matchCursor = 0;
@@ -554,12 +569,19 @@ async function renderPage(record: PageRecord, docId: number): Promise<void> {
     }
 
     const unscaled = page.getViewport({ scale: 1 });
-    // A late page size can shift other centered pages without a scroll or viewport resize.
-    if (record.pageWidthPt !== unscaled.width || record.pageHeightPt !== unscaled.height)
+    if (record.pageWidthPt !== unscaled.width || record.pageHeightPt !== unscaled.height) {
       selection?.dock();
-    record.pageWidthPt = unscaled.width;
-    record.pageHeightPt = unscaled.height;
-    updatePageShellDimensions(record);
+      // A late page size can shift the pinned passage even after its text has rendered.
+      const anchor = selection?.restoreAnchor;
+      const before = anchor?.getBoundingClientRect();
+      record.pageWidthPt = unscaled.width;
+      record.pageHeightPt = unscaled.height;
+      updatePageShellDimensions(record);
+      if (anchor && before && before.top < innerHeight && before.bottom > 0) {
+        const after = anchor.getBoundingClientRect();
+        container.scrollBy(after.left - before.left, after.top - before.top);
+      }
+    }
 
     const viewport = page.getViewport({ scale: targetScale });
     const dpr = Math.min(window.devicePixelRatio || 1, 3);
@@ -689,6 +711,7 @@ function scrollToPage(pageNumber: number): void {
   const clamped = Math.max(1, Math.min(pages.length, Math.floor(pageNumber)));
   const record = pages[clamped - 1];
   if (!record) return;
+  selection?.cancelReveal();
   container.scrollTop = Math.max(0, record.container.offsetTop - 12);
   if (clamped !== currentPage) {
     currentPage = clamped;
@@ -754,11 +777,7 @@ function setZoom(mode: ZoomMode, requestedScale?: number): void {
 
 async function getPageText(pageNumber: number, docId: number): Promise<string> {
   const cached = pageTextCache.get(pageNumber);
-  if (cached !== undefined) {
-    pageTextCache.delete(pageNumber);
-    pageTextCache.set(pageNumber, cached);
-    return cached;
-  }
+  if (cached !== undefined) return cached;
   if (!pdfDoc || docId !== activeDocId) return '';
   const page = await pdfDoc.getPage(pageNumber);
   try {
@@ -768,13 +787,8 @@ async function getPageText(pageNumber: number, docId: number): Promise<string> {
       if ('str' in item && item.str.length > 0) parts.push(item.str);
     }
     const joined = parts.join('');
-    if (docId === activeDocId) {
+    if (docId === activeDocId && pageNumber <= MAX_CACHED_TEXT_PAGES) {
       pageTextCache.set(pageNumber, joined);
-      while (pageTextCache.size > MAX_CACHED_TEXT_PAGES) {
-        const oldestKey = pageTextCache.keys().next().value;
-        if (oldestKey === undefined) break;
-        pageTextCache.delete(oldestKey);
-      }
     }
     return joined;
   } finally {
@@ -841,7 +855,7 @@ async function runSearch(query: string): Promise<void> {
     searching: true,
   });
 
-  const needle = trimmed.toLowerCase();
+  const needle = foldFindText(trimmed);
   const matches: SearchMatch[] = [];
 
   for (let p = 1; p <= pages.length; p += 1) {
@@ -853,7 +867,7 @@ async function runSearch(query: string): Promise<void> {
       continue;
     }
     if (gen !== searchGeneration || docId !== activeDocId) return;
-    const hay = pageText.toLowerCase();
+    const hay = foldFindText(pageText);
     let idx = 0;
     let occurrenceInPage = 0;
     while ((idx = hay.indexOf(needle, idx)) !== -1) {
@@ -957,11 +971,9 @@ async function openDocument(
 
   const task = pdfjsLib.getDocument({
     range: rangeTransport,
-    length: totalBytes,
     rangeChunkSize: RANGE_CHUNK_SIZE,
     disableAutoFetch: true,
     disableStream: true,
-    isEvalSupported: false,
     enableXfa: false,
     useSystemFonts: true,
     verbosity: pdfjsLib.VerbosityLevel.ERRORS,
@@ -979,7 +991,7 @@ async function openDocument(
   }
 
   if (docId !== activeDocId) {
-    await doc.destroy().catch(() => {});
+    await task.destroy().catch(() => {});
     return;
   }
   pdfDoc = doc;
@@ -1039,7 +1051,7 @@ async function openDocument(
     fragment.appendChild(pageEl);
   }
   pages = nextPages;
-  selection = createPdfSelection(docId, pages, sendToHost);
+  selection = createPdfSelection(docId, pages, sendToHost, scrollToPage);
   pagesRoot.replaceChildren(fragment);
   container.scrollTop = 0;
 
@@ -1144,6 +1156,7 @@ window.addEventListener('message', (event) => {
     case 'open':
       void openDocument(parsed.docId, parsed.totalBytes, parsed.initialChunkBase64, parsed.theme);
       break;
+    case 'restore':
     case 'pin':
     case 'release':
     case 'finish_selection':

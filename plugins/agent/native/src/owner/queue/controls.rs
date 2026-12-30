@@ -151,6 +151,7 @@ impl Owner {
         input: QueueMutation,
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
+        caller: Option<&maka_host_runtime::application::Caller>,
     ) -> Result<NativeMutation<QueueMutationResult>, String> {
         let mut admission = Some(self.runs.session(&input.session_id).await);
         let runs = admission.as_ref().expect("admission").state().await;
@@ -196,7 +197,13 @@ impl Owner {
                 .queued_source(&input.session_id, &entry.request)
                 .await?;
             match &parent.identity {
-                maka_capabilities::call::Identity::Remote { .. } => {}
+                maka_capabilities::call::Identity::Remote { .. } => {
+                    if !matches!(&input.edit, QueueAction::Reorder { .. })
+                        && source.message.origin.is_some()
+                    {
+                        return rejected(QueueRejection::NotYourMessage);
+                    }
+                }
                 maka_capabilities::call::Identity::Agent { execution, .. } => {
                     if !matches!(&source.message.origin, Some(MessageOrigin::Session { execution: author, .. }) if author.session_id == execution.session_id)
                     {
@@ -210,7 +217,10 @@ impl Owner {
                 QueueAction::Update { .. } | QueueAction::Promote { .. }
             ) && (!matches!(&entry.request.spec.trigger, Trigger::Message { .. })
                 || entry.request.spec.budget_basis.is_some()
-                || matches!(&source.message.origin, Some(MessageOrigin::Goal { .. })))
+                || !matches!(
+                    &source.message.origin,
+                    None | Some(MessageOrigin::Session { .. })
+                ))
             {
                 return rejected(QueueRejection::InvalidEdit);
             }
@@ -218,6 +228,7 @@ impl Owner {
         }
         let mut contents = Vec::new();
         let mut followup = None;
+        let mut authority_commit = None;
         let edit = match input.edit {
             QueueAction::Retract { .. } => durable_queue::QueueEdit::Retract {
                 request: targets[0].0.request.id.clone(),
@@ -326,24 +337,7 @@ impl Owner {
                     return rejected(QueueRejection::ExecutionChanged);
                 }
                 let mut request = entry.request.clone();
-                request.spec.automatic_memory_epoch = match self
-                    .edited_automatic_memory_epoch(
-                        &input.session_id,
-                        &configuration,
-                        request.enqueue_memory_epoch,
-                    )
-                    .await
-                {
-                    Ok(epoch) => epoch,
-                    Err(error) => {
-                        tracing::warn!(
-                            session = %input.session_id,
-                            %error,
-                            "Automatic memory capture unavailable during queue edit"
-                        );
-                        None
-                    }
-                };
+                request.spec.automatic_memory_epoch = None;
                 let frozen_model = match &entry.request.spec.backend {
                     BackendSpec::Model { descriptor, .. } => self
                         .durable
@@ -410,6 +404,16 @@ impl Owner {
                             tool_discovery: entry.request.spec.tool_discovery,
                             deferred_tools,
                             available_skills: available_skills.as_ref(),
+                            surface: if self.baka.is(&input.session_id) {
+                                decisions::effort::EffortSurface::Baka
+                            } else {
+                                decisions::effort::EffortSurface::Chat
+                            },
+                            protocol: &model.route.protocol,
+                            ephemeral_effort: model.ephemeral_effort,
+                            anchor_thinking_level: model.thinking_level,
+                            supported_thinking_levels: model.declared_thinking_levels(),
+                            origin: source.message.origin.as_ref(),
                         },
                         &mut message,
                         parent,
@@ -430,6 +434,19 @@ impl Owner {
                     ));
                 }
                 admission = Some(reacquired);
+                let eligible_host_caller =
+                    if source.message.origin.is_none() && !source.from_channel {
+                        caller
+                    } else {
+                        None
+                    };
+                authority_commit = Some(
+                    self.prepare_message_host_authority(
+                        &source.message.message_id,
+                        eligible_host_caller,
+                    )
+                    .await,
+                );
                 source.message.content = message;
                 let source_blob = ContentBlob::json(&source).map_err(|error| error.to_string())?;
                 let input_bytes = self
@@ -472,20 +489,38 @@ impl Owner {
             edit,
         };
         let queue = self.durable.queue();
-        let change = match followup {
-            Some(fence) => self.message_writer(parent)?.prepare(PreparedAgentSend {
-                independent_append: false,
-                copies: None,
-                queue: durable_queue::PreparedEnqueue {
-                    session: input.session_id,
-                    command,
-                    contents,
-                    followup: Some(fence),
-                },
-                completion: None,
-                order: Some(Arc::new(admission.expect("admission").into_ordered())),
-            }),
-            None => queue.prepare(input.session_id, command, contents),
+        let change = match (followup, authority_commit) {
+            (Some(fence), host_authority) => {
+                self.message_writer(parent)?.prepare(PreparedAgentSend {
+                    independent_append: false,
+                    copies: None,
+                    queue: durable_queue::PreparedEnqueue {
+                        session: input.session_id,
+                        command,
+                        contents,
+                        followup: Some(fence),
+                    },
+                    completion: None,
+                    order: Some(Arc::new(admission.expect("admission").into_ordered())),
+                    host_authority,
+                })
+            }
+            (None, Some(host_authority)) => {
+                self.message_writer(parent)?.prepare(PreparedAgentSend {
+                    independent_append: false,
+                    copies: None,
+                    queue: durable_queue::PreparedEnqueue {
+                        session: input.session_id,
+                        command,
+                        contents,
+                        followup: None,
+                    },
+                    completion: None,
+                    order: None,
+                    host_authority: Some(host_authority),
+                })
+            }
+            (None, None) => queue.prepare(input.session_id, command, contents),
         };
         Ok(NativeMutation::Commit {
             value: QueueMutationResult::Committed {

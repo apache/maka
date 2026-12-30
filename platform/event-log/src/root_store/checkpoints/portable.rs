@@ -140,6 +140,7 @@ pub fn export(
     root_path: &Path,
     session: &str,
     revision: Revision,
+    include_git: bool,
     output: impl Write,
 ) -> Result<Head, StoreError> {
     let location = root::resolve(root_path)?;
@@ -182,6 +183,26 @@ pub fn export(
     {
         return Err(invalid("checkpoint origin differs"));
     }
+    let usage = workspace::InventoryUse::Workspace { include_git };
+    let inventory = if let Some(ws) = &manifest.workspace {
+        let inv = &ws.inventory;
+        let entries = verified(open(inv)?, inv, |r| {
+            workspace::read_inventory(BufReader::new(r), usage)
+        })?;
+        for entry in &entries {
+            if let WorkspaceEntry::File { path, object, .. } = entry
+                && path == ".git/config"
+            {
+                verified(open(object)?, object, |file| {
+                    workspace::validate_config(file)
+                })?;
+            }
+        }
+        Some((inv, entries))
+    } else {
+        usage.check(false)?;
+        None
+    };
     let mut tar = Builder::new(GzEncoder::new(output, Compression::fast()));
     let h = serde_json::to_vec(&head)?;
     append(&mut tar, HEAD, h.len() as u64, &h[..])?;
@@ -192,11 +213,7 @@ pub fn export(
     verified(open(history)?, history, |r| {
         append(&mut tar, HISTORY, history.bytes, r)
     })?;
-    if let Some(ws) = manifest.workspace {
-        let inv = &ws.inventory;
-        let entries = verified(open(inv)?, inv, |r| {
-            workspace::read_inventory(BufReader::new(r))
-        })?;
+    if let Some((inv, entries)) = inventory {
         // Re-read and verify the same object instead of retaining its encoded JSON.
         verified(open(inv)?, inv, |r| {
             append(&mut tar, INVENTORY, inv.bytes, r)
@@ -249,6 +266,7 @@ pub fn open(
     staging: &Path,
     scratch: &Path,
     max_bytes: u64,
+    include_git: bool,
 ) -> Result<Inspection, StoreError> {
     let gzip = GzDecoder::new(BufReader::new(input));
     let mut tar = Archive::new(gzip);
@@ -287,10 +305,11 @@ pub fn open(
     })?;
     history.sync_all()?;
     history.rewind()?;
+    let usage = workspace::InventoryUse::Workspace { include_git };
     let workspace = if let Some(ws) = &manifest.workspace {
         let inv = &ws.inventory;
         let paths = consume(&mut entries, INVENTORY, inv, |r| {
-            workspace::read_inventory(BufReader::new(r))
+            workspace::read_inventory(BufReader::new(r), usage)
         })?;
         for entry in &paths {
             if let WorkspaceEntry::File { object, .. } = entry {
@@ -306,6 +325,7 @@ pub fn open(
         }
         Some(paths)
     } else {
+        usage.check(false)?;
         None
     };
     if entries.next().transpose()?.is_some() {

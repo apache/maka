@@ -65,6 +65,10 @@ pub(crate) struct SurfaceGpu {
     views: Option<GpuViews>,
     /// The GPU views, to size them and tell those out of sight.
     shown: Vec<NshView>,
+    /// The GPU views awaiting their first picture after mounting or replacing
+    /// their source: a test's step waits for it ([`picture_due`]).
+    #[cfg(any(feature = "dev", test))]
+    awaiting_picture: Vec<NodeId>,
     /// Its frame client runs.
     ticking: bool,
     /// Counts the frame clients started: one of an earlier run (the app
@@ -108,9 +112,19 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, source: Option<GpuSourc
         new
     };
     {
+        #[cfg(any(feature = "dev", test))]
+        let has_source = source.is_some();
         let mut gpu = surface.gpu.borrow_mut();
         if !gpu.shown.contains(view) {
             gpu.shown.push(view.clone());
+        }
+        #[cfg(any(feature = "dev", test))]
+        if has_source {
+            if !gpu.awaiting_picture.contains(&view.id()) {
+                gpu.awaiting_picture.push(view.id());
+            }
+        } else {
+            gpu.awaiting_picture.retain(|id| *id != view.id());
         }
         let views = gpu.views(surface);
         views.set(view.id(), source);
@@ -195,6 +209,8 @@ pub(crate) fn deleted(surface: &Surface, view: &NshView) {
     }
     let mut gpu = surface.gpu.borrow_mut();
     gpu.shown.retain(|v| v != view);
+    #[cfg(any(feature = "dev", test))]
+    gpu.awaiting_picture.retain(|id| *id != view.id());
     if let Some(views) = gpu.views.as_mut() {
         views.remove(view.id());
     }
@@ -206,6 +222,8 @@ pub(crate) fn clear(surface: &Surface) {
     let views = {
         let mut gpu = surface.gpu.borrow_mut();
         gpu.shown.clear();
+        #[cfg(any(feature = "dev", test))]
+        gpu.awaiting_picture.clear();
         gpu.ticking = false;
         gpu.tick_gen += 1;
         gpu.views.take()
@@ -222,11 +240,30 @@ pub(crate) fn clear(surface: &Surface) {
 pub(crate) fn ready(surface: &Rc<Surface>) {
     let events = match surface.gpu.try_borrow_mut() {
         Ok(mut gpu) => gpu.views.as_mut().map(GpuViews::take_events),
-        // The frame client holds it: it takes the events itself.
-        Err(_) => return,
+        // Re-schedule instead of dropping a wake when `surface.gpu` is
+        // transiently borrowed (e.g. during painting or a nested message loop).
+        Err(_) => {
+            schedule_ready_retry(surface);
+            return;
+        }
     };
     send_events(surface, events.unwrap_or_default());
     start(surface);
+}
+
+fn schedule_ready_retry(surface: &Rc<Surface>) {
+    if surface.gpu_ready_retry.replace(true) {
+        return;
+    }
+    let key = surface.key();
+    if !crate::input::after_ms(0, move || {
+        if let Some(surface) = Surface::by_key(key) {
+            surface.gpu_ready_retry.set(false);
+            ready(&surface);
+        }
+    }) {
+        surface.gpu_ready_retry.set(false);
+    }
 }
 
 fn send_events(surface: &Surface, events: Vec<(NodeId, Arc<str>, JsonValue)>) {
@@ -305,6 +342,20 @@ fn start(surface: &Rc<Surface>) {
     });
 }
 
+/// Whether a GPU view in sight waits for its first picture.
+#[cfg(any(feature = "dev", test))]
+pub(crate) fn picture_due(surface: &Surface) -> bool {
+    let gpu = surface.gpu.borrow();
+    gpu.views.as_ref().is_some_and(GpuViews::wants_frame)
+        && gpu.shown.iter().any(|v| {
+            let size = v.state().frame.size;
+            size.width.0 > 0.0
+                && size.height.0 > 0.0
+                && gpu.awaiting_picture.contains(&v.id())
+                && crate::shader::in_sight_on(surface, v)
+        })
+}
+
 /// One frame of the clock: asks for the frames due, draws again the views
 /// whose frame is new, reports the events; whether to tick again.
 fn frame(surface: &Rc<Surface>) -> bool {
@@ -312,11 +363,19 @@ fn frame(surface: &Rc<Surface>) -> bool {
     let mut new = Vec::new();
     let (redrawn, events) = {
         let mut gpu = surface.gpu.borrow_mut();
-        let SurfaceGpu { views, shown, .. } = &mut *gpu;
+        let SurfaceGpu {
+            views,
+            shown,
+            #[cfg(any(feature = "dev", test))]
+            awaiting_picture,
+            ..
+        } = &mut *gpu;
         let Some(views) = views.as_mut() else {
             return false;
         };
         views.tick(|id| new.push(id));
+        #[cfg(any(feature = "dev", test))]
+        awaiting_picture.retain(|id| !new.contains(id));
         let drawn: Vec<NshView> = (shown.iter())
             .filter(|v| new.contains(&v.id()))
             .cloned()
@@ -826,5 +885,274 @@ mod tests {
             Some([0, 0, 255, 255]),
             "window_frame must reveal an unshared GPU view into read-back without a resize"
         );
+    }
+
+    fn pump_thread_messages() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        };
+        let mut msg = MSG::default();
+        // SAFETY: dispatching messages taken from this thread's queue.
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    fn pump_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            pump_thread_messages();
+            if done() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn ready_reschedules_when_surface_gpu_is_borrowed_and_clears_after_borrow() {
+        let surface = Surface::new(Default::default());
+        {
+            let _borrow = surface.gpu.borrow();
+            ready(&surface);
+            ready(&surface);
+            assert!(
+                surface.gpu_ready_retry.get(),
+                "ready() must arm a one-shot retry while surface.gpu is borrowed"
+            );
+            // Pumping while the borrow is still held must re-arm rather than drop the retry.
+            std::thread::sleep(Duration::from_millis(25));
+            pump_thread_messages();
+            assert!(
+                surface.gpu_ready_retry.get(),
+                "retry must re-schedule if surface.gpu is still borrowed when the timer fires"
+            );
+        }
+        assert!(
+            pump_until(Duration::from_secs(2), || !surface.gpu_ready_retry.get()),
+            "scheduled retry must run and clear once surface.gpu is released"
+        );
+    }
+
+    #[test]
+    fn ready_delivers_woken_gpu_view_frame_and_event_after_transient_borrow() {
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicU32, Ordering},
+        };
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let surface = Surface::new(Default::default());
+        if !surface.wait_for_shader_renderer() {
+            eprintln!("gpu_view: no GPU, skipped");
+            return;
+        }
+        surface.resized((80, 60), 1.0);
+        surface.record_events();
+
+        let waker_slot: Arc<Mutex<Option<nsh_gpu::GpuWaker>>> = Arc::new(Mutex::new(None));
+        let renders = Arc::new(AtomicU32::new(0));
+        struct Wakeable {
+            waker_slot: Arc<Mutex<Option<nsh_gpu::GpuWaker>>>,
+            renders: Arc<AtomicU32>,
+        }
+        impl GpuRenderer for Wakeable {
+            fn prepare(&mut self, cx: &nsh_gpu::GpuContext<'_>) {
+                *self.waker_slot.lock().unwrap() = Some(cx.waker().clone());
+            }
+
+            fn render(&mut self, frame: &mut GpuFrame<'_>) {
+                let n = self.renders.fetch_add(1, Ordering::SeqCst) + 1;
+                frame.emit("rendered", JsonValue::from(n));
+            }
+        }
+
+        let id: NodeId = 91;
+        let waker_for_renderer = waker_slot.clone();
+        let renders_for_renderer = renders.clone();
+        apply(
+            &surface,
+            &[
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id,
+                    frame: crate::geom::rect(10.0, 10.0, 40.0, 30.0),
+                },
+                MountItem::GpuView {
+                    id,
+                    source: Some(nsh_gpu::renderer_source(move || Wakeable {
+                        waker_slot: waker_for_renderer.clone(),
+                        renders: renders_for_renderer.clone(),
+                    })),
+                },
+            ],
+        );
+
+        let started = Instant::now();
+        let mut t = 1.0;
+        let mut first_seen = false;
+        while (!first_seen || surface.gpu.borrow().ticking)
+            && started.elapsed() < Duration::from_secs(10)
+        {
+            reveal();
+            surface.step_frame_clients_at(t);
+            t += 1.0 / 60.0;
+            ready(&surface);
+            first_seen |= surface.take_events().iter().any(|(eid, kind, payload)| {
+                *eid == id
+                    && *kind == EventKind::NativeEvent
+                    && matches!(payload, EventPayload::Native { name, .. } if &**name == "rendered")
+            });
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(first_seen, "initial GPU view render event should arrive");
+        assert!(
+            !surface.gpu.borrow().ticking,
+            "frame client should stop once idle"
+        );
+        let waker = waker_slot
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("prepare() must provide a GpuWaker");
+        let _ = surface.take_events();
+
+        // Simulate a wake arriving while `surface.gpu` is transiently borrowed
+        // (for example, by `GpuState::bitmap` during painting).
+        {
+            let _borrow = surface.gpu.borrow();
+            waker.wake();
+            ready(&surface);
+            assert!(surface.gpu_ready_retry.get());
+        }
+
+        // Do not call `ready(&surface)` manually: the rescheduled timer must
+        // restart the frame client and deliver the woken frame's event.
+        assert!(
+            pump_until(Duration::from_secs(2), || surface.gpu.borrow().ticking),
+            "rescheduled ready() must restart the GPU view frame client"
+        );
+
+        let mut second_seen = false;
+        let wait = Instant::now();
+        while !second_seen && wait.elapsed() < Duration::from_secs(10) {
+            pump_thread_messages();
+            surface.step_frame_clients_at(t);
+            t += 1.0 / 60.0;
+            second_seen |= surface.take_events().iter().any(|(eid, kind, payload)| {
+                *eid == id
+                    && *kind == EventKind::NativeEvent
+                    && matches!(payload, EventPayload::Native { name, data } if &**name == "rendered" && data.as_u64().is_some_and(|n| n >= 2))
+            });
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        clear(&surface);
+        assert!(
+            second_seen,
+            "woken GPU view must render and deliver its NativeEvent without another manual ready()"
+        );
+    }
+
+    #[test]
+    fn an_animating_gpu_view_does_not_mark_surface_animating() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        struct Looping(Arc<AtomicU32>);
+
+        impl GpuRenderer for Looping {
+            fn animating(&self) -> bool {
+                true
+            }
+
+            fn render(&mut self, _frame: &mut GpuFrame<'_>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let surface = Surface::new(Default::default());
+        if !surface.wait_for_shader_renderer() {
+            eprintln!("gpu_view: no GPU, skipped");
+            return;
+        }
+        surface.resized((80, 60), 1.0);
+        let frames = Arc::new(AtomicU32::new(0));
+        let rendered = frames.clone();
+        let id: NodeId = 9;
+        apply(
+            &surface,
+            &[
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id,
+                    frame: crate::geom::rect(0.0, 0.0, 40.0, 30.0),
+                },
+                MountItem::GpuView {
+                    id,
+                    source: Some(nsh_gpu::renderer_source(move || Looping(rendered.clone()))),
+                },
+            ],
+        );
+        assert!(surface.gpu.borrow().ticking);
+        assert!(
+            surface.animating(),
+            "a visible GPU view waits for its first picture before settling"
+        );
+
+        let start = Instant::now();
+        let mut t = 1.0;
+        let mut saw_picture = false;
+        while (!saw_picture || frames.load(Ordering::Relaxed) < 2)
+            && start.elapsed() < Duration::from_secs(10)
+        {
+            reveal();
+            surface.step_frame_clients_at(t);
+            t += 1.0 / 60.0;
+            ready(&surface);
+            if !surface.gpu.borrow().awaiting_picture.contains(&id) {
+                saw_picture = true;
+                assert!(
+                    !surface.animating(),
+                    "after its first picture, a continuously animating GPU view must not hold Surface::animating()"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_picture, "GPU view should record its first picture");
+        assert!(
+            frames.load(Ordering::Relaxed) >= 2,
+            "animating GPU view should keep rendering frames"
+        );
+        assert!(surface.gpu.borrow().ticking);
+        assert!(!surface.animating());
+
+        clear(&surface);
     }
 }

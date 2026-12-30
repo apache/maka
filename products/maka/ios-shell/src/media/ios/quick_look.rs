@@ -20,19 +20,31 @@
 use super::{error, file_url, root_presenter};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, MainThreadBound};
-use nsh_core::element::JsError;
+use maka_mobile_core::media::{DocumentGallery, StagedFile};
+use nsh_core::element::{JsError, blocking};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, class, define_class, msg_send,
     rc::{Retained, Weak},
     runtime::{AnyObject, ProtocolObject},
 };
-use objc2_foundation::{NSObject, NSObjectProtocol, NSURL};
+use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSURL};
 use objc2_ui_kit::{
     UIViewController, UIViewControllerTransitionCoordinator,
     UIViewControllerTransitionCoordinatorContext,
 };
-use std::{cell::Cell, fs::File, path::Path, ptr::NonNull};
-use tokio::sync::oneshot;
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, VecDeque},
+    ffi::c_void,
+    fs::File,
+    path::Path,
+    ptr::NonNull,
+    sync::Arc,
+};
+use tokio::{
+    sync::{oneshot, watch},
+    time::{Duration, Instant, sleep_until},
+};
 use tokio_util::sync::CancellationToken;
 
 #[link(name = "QuickLook", kind = "framework")]
@@ -40,8 +52,11 @@ unsafe extern "C" {}
 
 type EditedCopy = Result<Option<File>, JsError>;
 
-struct Item {
-    url: Retained<NSURL>,
+struct Items {
+    loading: Option<Retained<NSURL>>,
+    count: u32,
+    selected: watch::Sender<u32>,
+    urls: RefCell<BTreeMap<u32, Retained<NSURL>>>,
     editable: bool,
     saved: Cell<EditedCopy>,
     closed: Cell<Option<oneshot::Sender<EditedCopy>>>,
@@ -51,7 +66,7 @@ define_class!(
     #[unsafe(super(NSObject))]
     #[name = "MakaDocumentPreviewSource"]
     #[thread_kind = MainThreadOnly]
-    #[ivars = Item]
+    #[ivars = Items]
     struct Source;
 
     // SAFETY: NSObject implements the inherited protocol methods.
@@ -60,12 +75,26 @@ define_class!(
     impl Source {
         #[unsafe(method(numberOfPreviewItemsInPreviewController:))]
         fn count(&self, _: &UIViewController) -> isize {
-            1
+            self.ivars().count as isize
         }
 
         #[unsafe(method_id(previewController:previewItemAtIndex:))]
-        fn item(&self, _: &UIViewController, _: isize) -> Retained<NSURL> {
-            self.ivars().url.clone()
+        fn item(&self, _: &UIViewController, index: isize) -> Retained<NSObject> {
+            // Quick Look requests thumbnails eagerly and treats a nil URL as a format error.
+            let items = self.ivars();
+            items.urls.borrow().get(&(index as u32))
+                .or(items.loading.as_ref())
+                .expect("a single preview always has its URL")
+                .clone().into_super()
+        }
+
+        #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+        fn changed(&self, _: &NSString, controller: &UIViewController, _: &AnyObject, _: *mut c_void) {
+            // SAFETY: Only our QLPreviewController registers this observer.
+            let index: isize = unsafe { msg_send![controller, currentPreviewItemIndex] };
+            if (0..self.ivars().count as isize).contains(&index) {
+                self.ivars().selected.send_replace(index as u32);
+            }
         }
 
         #[unsafe(method(previewController:shouldOpenURL:forPreviewItem:))]
@@ -167,6 +196,8 @@ fn present(
     top: &UIViewController,
     path: &Path,
     editable: bool,
+    gallery: Option<(u32, std::path::PathBuf)>,
+    selected: watch::Sender<u32>,
     closed: oneshot::Sender<EditedCopy>,
     shown: oneshot::Sender<()>,
 ) -> Result<MainThreadBound<Presentation>, JsError> {
@@ -180,8 +211,13 @@ fn present(
         }
         msg_send![class, new]
     };
-    let source = Source::alloc(mtm).set_ivars(Item {
-        url,
+    let index = *selected.borrow();
+    let count = gallery.as_ref().map_or(1, |(count, _)| *count);
+    let source = Source::alloc(mtm).set_ivars(Items {
+        count,
+        loading: gallery.map(|(_, path)| file_url(&path)),
+        selected,
+        urls: RefCell::new(BTreeMap::from([(index, url)])),
         editable,
         saved: Cell::new(Ok(None)),
         closed: Cell::new(Some(closed)),
@@ -191,6 +227,7 @@ fn present(
         let source: Retained<Source> = msg_send![super(source), init];
         let _: () = msg_send![&controller, setDelegate: &*source];
         let _: () = msg_send![&controller, setDataSource: &*source];
+        let _: () = msg_send![&controller, setCurrentPreviewItemIndex: index as isize];
         if let Some(sheet) = controller.presentationController() {
             let _: () = msg_send![&sheet, setDelegate: &*source];
         }
@@ -205,6 +242,13 @@ fn present(
         }
     });
     top.presentViewController_animated_completion(&controller, true, Some(&completion));
+    if count > 1 {
+        let key = NSString::from_str("currentPreviewItemIndex");
+        // SAFETY: Source implements the KVO callback and release removes it before either object drops.
+        unsafe {
+            let _: () = msg_send![&controller, addObserver: &*source, forKeyPath: &*key, options: 0usize, context: std::ptr::null_mut::<c_void>()];
+        }
+    }
     Ok(MainThreadBound::new(
         Presentation { controller, source },
         mtm,
@@ -225,6 +269,8 @@ fn start(
     mtm: MainThreadMarker,
     path: &Path,
     editable: bool,
+    gallery: Option<(u32, std::path::PathBuf)>,
+    selected: watch::Sender<u32>,
     closed: oneshot::Sender<EditedCopy>,
     shown: oneshot::Sender<()>,
 ) -> Result<Start, JsError> {
@@ -257,20 +303,41 @@ fn start(
             shown,
         });
     }
-    present(mtm, &top, path, editable, closed, shown).map(Start::Presented)
+    present(mtm, &top, path, editable, gallery, selected, closed, shown).map(Start::Presented)
 }
 
-pub(in crate::media) async fn show(
+pub(crate) async fn stage_document(
+    name: String,
+    blob: nsh_core::ImageData,
+) -> Result<StagedFile, JsError> {
+    if !(1..=32 * 1024 * 1024).contains(&blob.bytes().len()) {
+        return Err(error("Invalid document size"));
+    }
+    StagedFile::write(name, blob).await
+}
+
+pub(crate) async fn show(
     path: &Path,
     editable: bool,
     cancel: CancellationToken,
+    mut gallery: Option<(
+        &mut DocumentGallery,
+        &mut VecDeque<(u32, StagedFile)>,
+        &Path,
+    )>,
 ) -> EditedCopy {
     let (mut shown, presented) = oneshot::channel();
     let (mut closed, mut dismissed) = oneshot::channel();
+    let (selected, mut selection) = watch::channel(gallery.as_ref().map_or(0, |(g, ..)| g.index));
+
     let presentation = loop {
         let (tx, rx) = oneshot::channel();
         let path = path.to_owned();
+        let pages = gallery
+            .as_ref()
+            .map(|(g, _, loading)| (g.count, loading.to_path_buf()));
         let pending = cancel.clone();
+        let selected = selected.clone();
         DispatchQueue::main().exec_async(move || {
             if tx.is_closed() {
                 return;
@@ -279,7 +346,7 @@ pub(in crate::media) async fn show(
                 let _ = tx.send(Ok(Start::Cancelled));
             } else {
                 let mtm = MainThreadMarker::new().expect("main queue");
-                let _ = tx.send(start(mtm, &path, editable, closed, shown));
+                let _ = tx.send(start(mtm, &path, editable, pages, selected, closed, shown));
             }
         });
         match rx.await.map_err(error)?? {
@@ -300,30 +367,118 @@ pub(in crate::media) async fn show(
         }
     };
     // Even on cancellation, wait for UIKit to accept dismissal before releasing the file.
+    if presented.await.is_err() {
+        release(Arc::new(presentation)).await?;
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        return Err(error("Could not present Quick Look"));
+    }
     // Keep the weak UIKit data source and the staged file alive until either
     // UIKit's delegate or our programmatic dismissal signals completion.
-    let presentation = std::sync::Arc::new(presentation);
-    let result = match presented.await {
-        Ok(()) => match cancel.run_until_cancelled(&mut dismissed).await {
-            Some(result) => result.map_err(error).and_then(|result| result),
-            None => {
+    let presentation = Arc::new(presentation);
+    let mut reload_after = Instant::now();
+    let result = loop {
+        tokio::select! {
+            biased;
+            result = &mut dismissed => break result,
+            _ = cancel.cancelled() => {
                 let pending = presentation.clone();
                 DispatchQueue::main().exec_async(move || {
-                    pending
-                        .get(MainThreadMarker::new().expect("main queue"))
-                        .dismiss();
+                    pending.get(MainThreadMarker::new().expect("main queue")).dismiss();
                 });
-                dismissed.await.map_err(error).and_then(|result| result)
+                break dismissed.await;
             }
-        },
-        Err(_) if cancel.is_cancelled() => Ok(None),
-        Err(_) => Err(error("Could not present Quick Look")),
+            changed = selection.changed(), if gallery.is_some() => {
+                changed.expect("presentation owns the sender");
+                let index = *selection.borrow_and_update();
+                let (gallery, files, _) = gallery.as_ref().unwrap();
+                let cached = files.iter().any(|(i, _)| *i == index);
+                // Quick Look reports the index before the swipe settles. Reloading during
+                // that transition can change the title but leave the old page visible.
+                // Fetch immediately; only defer installation, never dismissal.
+                reload_after = Instant::now() + Duration::from_millis(350);
+                gallery.request.post((!cached).then_some(index));
+            }
+            Some(page) = async {
+                if reload_after > Instant::now() {
+                    sleep_until(reload_after).await;
+                }
+                gallery.as_mut().unwrap().0.pages.recv().await
+            }, if gallery.is_some() => {
+                let (_, files, _) = gallery.as_mut().unwrap();
+                let result = install(&presentation, files, &selection, page.index, page.name, page.blob).await;
+                let _ = page.done.send(result);
+            }
+        }
     };
+    release(presentation).await?;
+    result.map_err(error)?
+}
+
+async fn install(
+    presentation: &Arc<MainThreadBound<Presentation>>,
+    files: &mut VecDeque<(u32, StagedFile)>,
+    selection: &watch::Receiver<u32>,
+    index: u32,
+    name: String,
+    blob: nsh_core::ImageData,
+) -> Result<(), JsError> {
+    if index != *selection.borrow() || files.iter().any(|(i, _)| *i == index) {
+        return Ok(());
+    }
+    let file = stage_document(name, blob).await?;
+    let path = file.path().to_owned();
+    // Keep at most three staged files. Never evict a page the user swiped back to during staging.
+    let remove = (files.len() == 3).then(|| files[0].0);
+    let pending = presentation.clone();
+    let (tx, rx) = oneshot::channel();
+    DispatchQueue::main().exec_async(move || {
+        let preview = pending.get(MainThreadMarker::new().expect("main queue"));
+        let items = preview.source.ivars();
+        if index != *items.selected.borrow() {
+            let _ = tx.send(false);
+            return;
+        }
+        if let Some(i) = remove {
+            items.urls.borrow_mut().remove(&i);
+        }
+        items.urls.borrow_mut().insert(index, file_url(&path));
+        // SAFETY: The source is updated before Quick Look synchronously re-queries it.
+        unsafe {
+            let _: () = msg_send![&preview.controller, reloadData];
+        }
+        let _ = tx.send(true);
+    });
+    let retired = if rx.await.map_err(error)? {
+        let old = remove.map(|_| files.pop_front().unwrap().1);
+        files.push_back((index, file));
+        old
+    } else {
+        Some(file)
+    };
+    if let Some(file) = retired {
+        blocking(move || file.close())
+            .await
+            .map_err(error)?
+            .map_err(error)?;
+    }
+    Ok(())
+}
+
+async fn release(presentation: Arc<MainThreadBound<Presentation>>) -> Result<(), JsError> {
     let (released, release) = oneshot::channel();
     DispatchQueue::main().exec_async(move || {
+        let preview = presentation.get(MainThreadMarker::new().expect("main queue"));
+        if preview.source.ivars().count > 1 {
+            let key = NSString::from_str("currentPreviewItemIndex");
+            // SAFETY: The same controller, source and key were registered in present.
+            unsafe {
+                let _: () = msg_send![&preview.controller, removeObserver: &*preview.source, forKeyPath: &*key];
+            }
+        }
         drop(presentation);
         let _ = released.send(());
     });
-    release.await.map_err(error)?;
-    result
+    release.await.map_err(error)
 }

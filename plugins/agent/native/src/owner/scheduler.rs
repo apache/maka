@@ -22,6 +22,7 @@ mod dispatch;
 pub(in crate::owner) use dispatch::Retry;
 mod automation_tools;
 mod repository;
+pub(in crate::owner) use repository::{RoomLifecycleSync, room_lifecycle_sync};
 mod scripts;
 mod tools;
 use super::*;
@@ -38,6 +39,12 @@ use repository::Saved;
 use std::sync::{OnceLock, Weak};
 use tokio::sync::Notify;
 type Plan = TaskPlan<ScheduledEffect, Approval>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::owner) enum RoomScheduleLifecycle {
+    Archived,
+    Removed,
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(in crate::owner) enum Approval {
@@ -52,6 +59,11 @@ pub(in crate::owner) enum Approval {
     CancelledDiscovery {
         approval: super::notifications::BackgroundApproval,
         tools: DiscoveryToolGrant,
+    },
+    RoomMessage {
+        target: ScheduledTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sandbox_ceiling: Option<maka_sandbox::Sandbox>,
     },
 }
 
@@ -107,6 +119,9 @@ impl Approval {
             Self::Discovery { approval, .. } | Self::CancelledDiscovery { approval, .. } => {
                 approval.sandbox_ceiling.as_ref()
             }
+            Self::RoomMessage {
+                sandbox_ceiling, ..
+            } => sandbox_ceiling.as_ref(),
         }
     }
 
@@ -119,6 +134,24 @@ impl Approval {
             _ => None,
         }
     }
+}
+
+fn validate_room_schedule_mention(room_id: &str, mention: &str) -> Result<(), String> {
+    let invalid = || "scheduler_room_mention_invalid".to_string();
+    let (root, id) = super::cross_root::session_target(None, mention).map_err(|_| invalid())?;
+    if root.is_none() && id == room_id {
+        return Err(invalid());
+    }
+    if root.is_none() && id == "human" {
+        return Ok(());
+    }
+    if let Some(member) = id
+        .strip_prefix("guest_human_")
+        .or_else(|| id.strip_prefix("guest_agent_"))
+    {
+        return maka_agent_facts::interaction::entity_id(member).map_err(|_| invalid());
+    }
+    super::cross_root::validate_id(&id).map_err(|_| invalid())
 }
 
 fn pause_plan(plan: &Plan, at: i64, source: Option<PauseSource>) -> Plan {
@@ -164,6 +197,8 @@ pub(super) enum BackgroundGrant {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct ExecutorApproval {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) allow_baka_memory: bool,
     pub(super) language: Language,
     pub(super) target: ScheduledTarget,
     pub(super) selection: maka_agent_facts::executor::Selection,
@@ -242,7 +277,12 @@ impl PlanCountContribution {
             return None;
         }
         let errored = u32::from(plan.task.last_error.is_some());
-        let session_id = plan.task.effect.target().session_id.clone();
+        let session_id = plan
+            .task
+            .effect
+            .session_id()
+            .expect("non-discovery effect has a session or room id")
+            .to_owned();
         match plan.task.status {
             Status::Active => Some(Self {
                 session_id,
@@ -396,28 +436,54 @@ impl Owner {
             .collect()
     }
 
-    async fn hydrate_summary_sessions(&self, tasks: &mut [ScheduledSummary]) {
-        let mut titles: std::collections::HashMap<String, Option<String>> =
-            std::collections::HashMap::new();
-        for task in tasks.iter() {
-            if !titles.contains_key(&task.session_id) {
-                let title = self
-                    .session(&task.session_id)
-                    .await
-                    .ok()
-                    .map(|session| session.configuration.title);
-                titles.insert(task.session_id.clone(), title);
+    async fn hydrate_summary_sessions(&self, tasks: &mut [ScheduledSummary]) -> Result<(), String> {
+        let mut ids: Vec<_> = tasks.iter().map(|task| task.session_id.clone()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let sessions = self
+            .canonical_catalog()?
+            .metadata_batch(ids)
+            .await
+            .map_err(|error| error.to_string())?;
+        let by_id: std::collections::HashMap<_, _> =
+            sessions.iter().map(|row| (&row.id, row)).collect();
+        for task in tasks {
+            if let Some(session) = by_id.get(&task.session_id) {
+                task.session_title = Some(session.title.clone());
+                if let Some(room) = &session.home_room {
+                    task.home_room_title = Some(room.title.clone());
+                    task.home_room_session_id = Some(room.session_id.clone());
+                }
+                if task.room
+                    && task.workspace_path.is_empty()
+                    && let Some(workspace_path) = &session.workspace_path
+                {
+                    task.workspace_path = workspace_path.clone();
+                }
             }
         }
-        for task in tasks.iter_mut() {
-            if let Some(Some(title)) = titles.get(&task.session_id) {
-                task.session_title = Some(title.clone());
-            }
-        }
+        Ok(())
     }
 
     pub fn schedule_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.scheduler.changed.subscribe()
+    }
+
+    async fn validate_scheduled_room(
+        &self,
+        room_id: &str,
+        mentions: &[String],
+    ) -> Result<(), String> {
+        if !self.owns(room_id) || !self.rooms()?.exists(room_id).await.map_err(reason)? {
+            return Err("scheduler_room_unavailable".into());
+        }
+        if self.session(room_id).await?.archived {
+            return Err("scheduler_authorization_changed".into());
+        }
+        for mention in mentions {
+            validate_room_schedule_mention(room_id, mention)?;
+        }
+        Ok(())
     }
     pub async fn schedules(
         &self,
@@ -472,15 +538,15 @@ impl Owner {
                 thinking_level,
                 worker_tools,
                 ..
-            } = effect
+            } = *effect
             else {
                 return Err("scheduler_discovery_plan_required".into());
             };
-            if !self.settings.bot
+            if !self.settings.baka
                 || !self.settings.scheduled_tasks
-                || !self.bot.is(&target.session_id)
+                || !self.baka.is(&target.session_id)
             {
-                return Err("discovery_requires_bot".into());
+                return Err("discovery_requires_baka".into());
             }
             let saved = match &task_id {
                 Some(id) => scheduler.change_basis(id).await?,
@@ -553,9 +619,12 @@ impl Owner {
                     .values()
                     .filter(|saved| {
                         !matches!(saved.plan.task.effect, ScheduledEffect::Discovery { .. })
-                            && session_id.as_ref().is_none_or(|target| {
-                                saved.plan.task.effect.target().session_id == *target
-                            })
+                            && match &session_id {
+                                Some(target) => {
+                                    saved.plan.task.effect.session_id() == Some(target.as_str())
+                                }
+                                None => !saved.plan.task.effect.is_room_message(),
+                            }
                     })
                     .collect();
                 let mut counts = ScheduleCounts::default();
@@ -578,7 +647,7 @@ impl Owner {
                     paginate_sorted_plans(entries, cursor.as_deref(), LIST_PAGE_SIZE);
                 drop(catalog);
                 drop(_gate);
-                self.hydrate_summary_sessions(&mut tasks).await;
+                self.hydrate_summary_sessions(&mut tasks).await?;
                 Ok(Schedules::Page {
                     revision,
                     tasks,
@@ -709,6 +778,7 @@ impl Owner {
             }
         }
         let owner = self.clone();
+        let sandbox_floor = scope.sandbox_floor().clone();
         let job = self.workers.spawn(async move {
             let id = match &input {
                 ScheduleChange::Create { .. } => format!("task-{}", owner.operation_id(&operation)),
@@ -726,7 +796,13 @@ impl Owner {
                 let saved = owner.scheduler.change_basis(&id).await?;
                 match schedule_candidate(&id, &input, saved.as_ref(), now() as i64) {
                     Ok(Some(plan)) => owner
-                        .capture_schedule_approval(&plan, saved.as_ref(), &input, &writer)
+                        .capture_schedule_approval(
+                            &plan,
+                            saved.as_ref(),
+                            &input,
+                            &writer,
+                            &sandbox_floor,
+                        )
                         .await
                         .map(Some),
                     Ok(None) => Err("scheduler_approval_missing".into()),
@@ -760,7 +836,45 @@ impl Owner {
         saved: Option<&Saved>,
         change: &ScheduleChange,
         writer: &maka_event_log::root_store::DataWriter,
+        sandbox_floor: &maka_sandbox::Sandbox,
     ) -> Result<PreparedBackgroundGrant, String> {
+        if let ScheduledEffect::RoomMessage { room_id, mentions } = &plan.task.effect {
+            self.validate_scheduled_room(room_id, mentions).await?;
+            let current = self.mutable_session(room_id).await?;
+            if current.archived {
+                return Err("scheduler_authorization_changed".into());
+            }
+            let target = ScheduledTarget {
+                session_id: room_id.clone(),
+                workspace: current.configuration.workspace,
+                permissions: current.configuration.permissions,
+                boundary_revision: current.configuration.boundary_revision,
+                binding: current.configuration.binding,
+            };
+            let previous_ceiling = saved
+                .and_then(|saved| saved.plan.authorization.as_ref())
+                .and_then(Approval::sandbox_ceiling);
+            let sandbox_ceiling = Some(match previous_ceiling {
+                Some(previous) => sandbox_floor.intersect(previous).map_err(reason)?,
+                None => sandbox_floor.clone(),
+            });
+            let metadata = Some(
+                self.store
+                    .session(room_id)
+                    .await
+                    .map_err(reason)?
+                    .revision_guard(writer, current.revision)
+                    .map_err(reason)?,
+            );
+            return Ok(PreparedBackgroundGrant {
+                authorization: Approval::RoomMessage {
+                    target,
+                    sandbox_ceiling,
+                },
+                metadata,
+                effect: plan.task.effect.clone(),
+            });
+        }
         let previous = saved.and_then(|saved| saved.plan.authorization.as_ref());
         let sandbox_ceiling = previous.and_then(Approval::sandbox_ceiling);
         let expected_tools = match change {
@@ -772,9 +886,6 @@ impl Owner {
             _ => None,
         };
         let is_discovery = matches!(plan.task.effect, ScheduledEffect::Discovery { .. });
-        if is_discovery && matches!(plan.task.schedule, TaskSchedule::Script { .. }) {
-            return Err("discovery_requires_time_schedule".into());
-        }
         let retain = is_discovery
             && !matches!(change, ScheduleChange::Approve { input: Some(_), .. })
             && saved.is_some_and(|saved| saved.plan.task.effect == plan.task.effect)
@@ -801,7 +912,25 @@ impl Owner {
             if is_discovery && matches!(change, ScheduleChange::Resume { .. }) {
                 return Err("scheduler_user_approval_required".into());
             }
-            let authorized = self.approve_schedule(plan, sandbox_ceiling).await?;
+            let session = plan
+                .task
+                .effect
+                .target()
+                .map(|target| &target.session_id)
+                .ok_or_else(|| "scheduler_execution_unavailable".to_string())?;
+            let allow_baka_memory = match (change, previous) {
+                (ScheduleChange::Create { .. }, None) => self.is_baka_memory_session(session),
+                (
+                    _,
+                    Some(Approval::Execution {
+                        approval: BackgroundGrant::Executor(grant),
+                    }),
+                ) => grant.allow_baka_memory && grant.target.session_id == *session,
+                _ => false,
+            };
+            let authorized = self
+                .approve_schedule(plan, sandbox_ceiling, allow_baka_memory)
+                .await?;
             if let Approval::Discovery { tools, .. } = &authorized {
                 match expected_tools {
                     Some(expected) if expected != tools.names.as_slice() => {
@@ -818,9 +947,17 @@ impl Owner {
             authorized
         };
         let target = match &authorization {
-            Approval::Execution { approval } => approval.target(),
+            Approval::Execution { approval } => Some(approval.target()),
             Approval::Discovery { approval, .. }
-            | Approval::CancelledDiscovery { approval, .. } => &approval.target,
+            | Approval::CancelledDiscovery { approval, .. } => Some(&approval.target),
+            Approval::RoomMessage { .. } => None,
+        };
+        let Some(target) = target else {
+            return Ok(PreparedBackgroundGrant {
+                authorization,
+                metadata: None,
+                effect: plan.task.effect.clone(),
+            });
         };
         let current = self.mutable_session(&target.session_id).await?;
         if current.archived
@@ -1010,7 +1147,15 @@ fn schedule_candidate(
                 return Err("scheduler_execution_unavailable".into());
             }
             next.task.next_fire_at = Some(at);
-            next.claim(at).map_err(reason)?;
+            if !matches!(
+                (&next.task.schedule, &next.task.effect),
+                (
+                    TaskSchedule::Script { .. },
+                    ScheduledEffect::Discovery { .. }
+                )
+            ) {
+                next.claim(at).map_err(reason)?;
+            }
             next
         }
         ScheduleChange::ClearHistory { .. } => plan()?.clear_history(at),

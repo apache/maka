@@ -32,6 +32,7 @@ use tokio_tungstenite::{
 // Keep a finite buffer for malformed/unterminated native output, with room beyond that workload.
 pub(super) const MAX_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
 pub(super) const SETUP_TIMEOUT: Duration = Duration::from_secs(300);
+const FINISH_TURN_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Clone)]
 pub(super) struct Observation {
@@ -63,14 +64,23 @@ impl Observation {
         done: CancellationToken,
     ) {
         let mut classified = false;
-        let finish = bridge.finish_turn();
-        tokio::pin!(finish);
+        // Returning the HTTP response from the handler does not mean the ACP
+        // peer has recorded the tool result. Cancel early only after the peer
+        // acknowledges terminal tool completion; otherwise fall back to timeout.
+        let finish_timeout = async {
+            bridge.finish.cancelled().await;
+            tokio::select! {
+                () = bridge.finish_acked.cancelled() => {},
+                () = tokio::time::sleep(FINISH_TURN_TIMEOUT) => {},
+            }
+        };
+        tokio::pin!(finish_timeout);
         loop {
             tokio::select! {
                 biased;
                 () = done.cancelled() => return,
                 () = self.retired.cancelled() => return,
-                () = &mut finish, if !stop.is_cancelled() => stop.cancel(),
+                () = &mut finish_timeout, if !stop.is_cancelled() && !self.closed.is_cancelled() => stop.cancel(),
                 () = self.raw.cancelled(), if !classified => {
                     classified = true;
                     let stopped = tokio::select! {
@@ -381,7 +391,20 @@ fn configured_search_path(config: &NativeCommand) -> Option<OsString> {
     configured_env(config, &["PATH"], |name| std::env::var_os(name))
 }
 
-pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolution<'a> {
+pub(crate) fn uses_relative_command_context(config: &NativeCommand) -> bool {
+    let executable = std::path::Path::new(&config.executable);
+    if executable.is_absolute() {
+        return false;
+    }
+    if executable.components().count() > 1 {
+        return true;
+    }
+    configured_search_path(config).is_some_and(|raw| {
+        std::env::split_paths(&raw).any(|dir| !dir.as_os_str().is_empty() && !dir.is_absolute())
+    })
+}
+
+fn candidate_paths(config: &NativeCommand, cwd: &str) -> Vec<Candidate> {
     let executable = std::path::Path::new(&config.executable);
     let mut candidates = Vec::new();
     let mut push_candidate = |path: PathBuf| {
@@ -426,7 +449,7 @@ pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolut
         add_candidates(std::path::Path::new(cwd).join(executable));
     } else {
         let Some(search) = configured_search_path(config) else {
-            return Resolution::Missing;
+            return candidates;
         };
         for directory in std::env::split_paths(&search) {
             if directory.as_os_str().is_empty() {
@@ -440,6 +463,66 @@ pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolut
             add_candidates(directory.join(executable));
         }
     }
+    candidates
+}
+
+async fn executable_file(path: &std::path::Path) -> bool {
+    let Ok(metadata) = tokio::fs::metadata(path).await else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) struct Located {
+    pub(super) launcher: PathBuf,
+    pub(super) identity: PathBuf,
+}
+
+pub(super) async fn locate(config: &NativeCommand, cwd: &str) -> Option<Located> {
+    for candidate in candidate_paths(config, cwd) {
+        match candidate {
+            Candidate::Native(executable) => {
+                if executable_file(&executable).await {
+                    return Some(Located {
+                        identity: executable.clone(),
+                        launcher: executable,
+                    });
+                }
+            }
+            #[cfg(windows)]
+            Candidate::Batch(executable) => {
+                if !tokio::fs::metadata(&executable)
+                    .await
+                    .is_ok_and(|metadata| metadata.is_file())
+                {
+                    continue;
+                }
+                if let Some((unwrapped, _, shim_target)) =
+                    unwrap_windows_cmd_shim(&executable, config, cwd).await
+                {
+                    return Some(Located {
+                        identity: shim_target.unwrap_or(unwrapped),
+                        launcher: executable,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolution<'a> {
+    let candidates = candidate_paths(config, cwd);
     resolve_candidates(config, cwd, candidates).await
 }
 
@@ -455,24 +538,15 @@ async fn resolve_candidates<'a>(
     for candidate in candidates {
         match candidate {
             Candidate::Native(executable) => {
-                if let Ok(metadata) = tokio::fs::metadata(&executable).await {
-                    if !metadata.is_file() {
-                        continue;
-                    }
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        if metadata.permissions().mode() & 0o111 == 0 {
-                            continue;
-                        }
-                    }
-                    return Resolution::Native(ResolvedCommand {
-                        executable,
-                        prefix_args: Vec::new(),
-                        shim_target: None,
-                        configuration: config,
-                    });
+                if !executable_file(&executable).await {
+                    continue;
                 }
+                return Resolution::Native(ResolvedCommand {
+                    executable,
+                    prefix_args: Vec::new(),
+                    shim_target: None,
+                    configuration: config,
+                });
             }
             #[cfg(windows)]
             Candidate::Batch(executable) => {
@@ -682,7 +756,8 @@ impl DeferredHistory {
         last_delivered: Option<maka_agent_facts::durable::RunId>,
         message: &mut String,
     ) -> Result<(), Error> {
-        self.delivery
+        let _ = self
+            .delivery
             .apply(
                 self.inputs.as_ref(),
                 self.task_id,
@@ -690,7 +765,8 @@ impl DeferredHistory {
                 &self.material_root,
                 message,
             )
-            .await
+            .await?;
+        Ok(())
     }
 }
 
@@ -1078,6 +1154,40 @@ impl Pipe {
             watch_failed: CancellationToken::new(),
             exit_deadline: None,
         }
+    }
+    #[cfg(test)]
+    pub(super) fn duplex(
+        input: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+        reader: BufReader<Box<dyn tokio::io::AsyncRead + Unpin + Send>>,
+        stop: CancellationToken,
+        retired: CancellationToken,
+        failed: CancellationToken,
+    ) -> Self {
+        Self {
+            wire: Wire::Lines {
+                input,
+                reader,
+                buffer: Vec::new(),
+            },
+            next_id: 0,
+            line_bytes: 0,
+            parsing: None,
+            encoding: None,
+            events: Default::default(),
+            ignored_responses: Default::default(),
+            setup_usage: None,
+            cancellation: stop.clone(),
+            retired,
+            stop,
+            observation: None,
+            exited: CancellationToken::new(),
+            failed,
+            watch_failed: CancellationToken::new(),
+            exit_deadline: None,
+        }
+    }
+    pub fn has_observation(&self) -> bool {
+        self.observation.is_some()
     }
     pub fn turn_started(&self) {
         if let Some(observation) = &self.observation {

@@ -10,6 +10,7 @@ bun run dev        # http://localhost:4321, live reload (search needs a build)
 bun run build      # dist/: astro build, then the Pagefind index
 bun run preview    # serve dist/
 bun run test       # content rules + a link check of dist/ (build first)
+python3 tests/effects-browser.py   # the ways between the Effects pages of dist/, in a browser (needs Playwright)
 ```
 
 `dev` first kills a dev server of this checkout that is still running (it
@@ -171,9 +172,13 @@ test without deploying.
 The published site holds every version of the documentation, as GPUI Kit's
 does: the latest release at `/`, `main` at `/versions/main` and each earlier
 release (from v0.2.0) at `/versions/<tag>`, with a menu in the header that
-opens the same page in another version. Every release stays published, but
-the menu lists only `main` and the newest patch of each minor release from
-v0.5. `bun run build:versions`
+opens the same page in another version, for `main` and each minor release from
+v0.5. Only the newest patch of a minor release is built. The patches it
+replaced redirect to it (`scripts/superseded.js`): each of their pages opens
+the same page there, or the nearest one above it when it is gone, and keeps the
+query and the hash. GitHub Pages can't redirect a `.md` or `llms.txt` address,
+so that says where the text is now; their images, scripts and players' files
+return 404. `bun run build:versions`
 (`scripts/versions.js`) builds them all into `dist/`. Every version uses this
 checkout's site (layouts, components, styles); a release takes from its tag
 only its pages (`docs`, `elements`, `modules`, `zh-CN`) and its demos, which
@@ -184,11 +189,17 @@ into `.versions/<tag>/play`, so a release's WebAssembly is built only once.
 Without it, the script builds the player with the tag's own xtask, on the
 toolchain's own Cargo (`rustup which cargo`): those up to v0.4.0 read the
 playground from the `--target-dir` they pass, which huacnlee/cargo ignores. Releases' builds are kept in `.versions/` (cached in CI) and
-rebuilt only when the site's own files change or, for the latest, the catalog's
-commit. Versions other than the latest are not indexed (their canonical link is
-the latest's page) and link to the latest's App Stories. The Release workflow's completion deploys the site, so
+rebuilt only when the site's own files change or, for the latest, the commit
+of the App Stories or the effects. Versions other than the latest are not indexed (their canonical link is
+the latest's page) and link to the latest's App Stories, and to its Effects when the
+root has them. The Release workflow's completion deploys the site, so
 a new release moves to the root. `NSH_SITE_VERSIONS=main,v0.3.0` limits a
 local run to those versions.
+
+GitHub Pages takes a deployment of up to 1 GB, compressed, and each minor
+release adds about 42 MB (a patch takes the place of the one before it). So the script leaves out what the site never serves or already has:
+the `.br` and `.gz` copies in a player (Pages compresses responses itself), and
+an earlier release's own `public/brand` (its Brand page shows the root's files).
 
 ## App Stories
 
@@ -199,7 +210,11 @@ one folder per app with its manifest, screenshots and an optional README,
 which becomes the app's page at `/apps/<id>`. `src/lib/showcases.ts` reads the
 catalog and runs the catalog's own `validate.ts` and `readme.ts`; the site
 serves each app's screenshots and media from its own build
-(`src/pages/apps/[id]/[file].ts`). Search, sorting and pages are
+(`src/pages/apps/[id]/[file].ts`). A build serves the PNG screenshots as
+lossless WebP (`src/lib/showcase-webp.ts`), about half the size with the same
+pixels and color profile, at `/apps/<id>/preview0.webp`; a PNG that WebP can't
+show exactly or that is smaller stays a PNG. The converted files are kept in
+`.versions/webp`. `bun run dev` serves the PNGs. Search, sorting and pages are
 `src/lib/showcase-browser.ts`.
 
 For a local preview, clone the catalog next to this repository and install
@@ -216,6 +231,73 @@ requires the catalog. CI checks it out into `.showcases` and requires it,
 and the catalog's workflow dispatches
 `website.yml` after each merge and its weekly star refresh, with its
 `DOCS_DISPATCH_TOKEN` secret.
+
+## Effects
+
+`/effects` (`src/components/EffectsWall.astro`, `EffectDetail.astro`) shows motion
+and visual effects from the catalog in
+[`longbridge/nsh-effects`](https://github.com/longbridge/nsh-effects): one folder per
+effect with its source (`App.tsx`), what its page says (`effect.json`) and its media,
+the wall's order (`order.json`) and the photographs the effects share. What an effect
+has to have is described and checked there; its README tells how to add one.
+`src/lib/effects.ts` reads the catalog. For a local preview, clone it next to this
+repository, or set `EFFECTS_DIR`:
+
+```sh
+git clone https://github.com/longbridge/nsh-effects ../nsh-effects
+```
+
+`cargo xtask web` builds each `effects/<id>/App.tsx` for the player as the demo
+`fx-<id>`. An effect that does not build is named in the log and left out of the pages.
+Without the catalog, or with one whose `order.json` or `photos/photos.json` cannot be read,
+the site has no Effects pages and no link to them, and the log says why. The catalog never
+stops a deployment: when it cannot be fetched or read, `website.yml` takes the last good
+copy, which it keeps in CI's cache by commit, and gives up fetching after two minutes at the most. An
+effect whose links are not `https://` addresses is left out as well. A push to the catalog's `main` starts a
+deployment. To try a checkout's effects, or to record them there:
+
+```sh
+bun run dev                                             # the pages, each effect built when it is opened
+EFFECTS_DIR=/path/to/nsh-effects bun run play           # the player and every effect, into public/play
+python3 /path/to/nsh-effects/scripts/record.py <id> --play public/play
+```
+
+The pages are the latest release's and main's; other versions link to the latest's. Both
+run on main's player with the effects built for it, also in the Playground: an effect may
+need what no release has yet. The site has that player once (`scripts/effects.js`), in
+`/effects/play/<build>/`, a folder named after what is in it, so that a browser never puts
+files of two deployments together. Pages and links name `/effects/play/` alone; the build
+is asked for past every cache as an effect is opened (`inBuild`), and by the page at that
+address, so a page kept from before a deployment still finds a whole player. The dev server
+runs the effects on `/play/`. The site's root also serves the files for both, from its own build
+(`src/pages/effects/[id]/[file].ts`): `/effects/<id>/still.webp`, `loop.mp4`,
+`stage.webp` and `stage-<shape>.webp` for a tall, square, short or flat stage, and the photographs at `/effects/photos/<name>.webp`. The effects' sources
+hold those addresses in full: a shader cannot read a picture from another origin. An
+effect's page names the photographers it finds by them.
+
+The pages' text is English: the wall is also at `/zh-CN/effects`, under the Chinese
+header and with its line in Chinese, and its tiles lead to the English pages. From the wall
+to an effect, between effects and back is a change within the document
+(`src/lib/effects-pages.ts`): at the press a stage is laid out from what the tile's
+`data-opens` says and the picture moves into it, while the page is fetched; its parts are
+then put round the stage and the demo starts. The wall stays in memory as it was left.
+What a browser draws for the first time it compiles first, on the thread that draws
+everything. So the wall goes the way to an effect and back once unseen while the reader does
+nothing (`rehearse`), then a page fades as with Previous and Next, all with stand-ins for the
+demo and for a loop and without the player; the loops start after it. And the stage moves
+by one even scale (`flight`), which draws nothing in the demo anew.
+Each address is a page of its own when it is loaded, in a new tab or without JavaScript,
+and all of them have the same scripts and styles (`EffectsPages.astro`). A page that does
+not come, or that is of a newer deployment, is loaded as any other. A page holds the first lines of its
+source and takes the rest (`source.json`) when the reader comes to it. It covers the
+running effect with its still until that has drawn and the pictures in sight have come, five
+seconds at the most (`initStage`; pictures drawn inside a `Canvas` are not waited for); in a browser without
+WebGL 2 the still stays, with a line that says so. On touch, the wall's loops load once the
+page has, for the tile in view, and not when the visitor saves data; the player loads after
+the first touch on the wall there, a scroll too, and with a mouse as soon as the wall is idle; in a
+worker (`loadPlayer`), so that it is never in the way of a scroll. The Playground's list
+leaves the effects out; `#demo=fx-<id>` opens one, from `/effects/<id>/source.txt`, on the effects' player.
+`src/lib/mosaic.ts` places the tiles when the page is built.
 
 ## Playground
 
@@ -318,6 +400,7 @@ player, or editing a demo, invalidates Astro's content cache automatically
 | `src/lib/code-tabs-client.ts` | Switches code tabs, page-wide, and remembers the choice |
 | `src/lib/demo.js` | Demo sources, the demo frame and the demo panel markup |
 | `src/lib/showcases.ts`, `showcase-browser.ts` | App Stories: the catalog, its READMEs and media; search, sorting and pages |
+| `src/lib/effects.ts`, `mosaic.ts`, `effects-client.ts`, `effects-markdown.ts` | Effects: the catalog, the wall's layout, playing, the Markdown |
 | `src/lib/markdown-endpoint.ts`, `llms.ts` | `<page>.md`, `llms.txt`, `llms-full.txt` |
 | `src/pages/[section]/[...slug].astro` | Content pages (and `zh-CN/`); `[section].md.ts` / `[...slug].md.ts` the Markdown |
 | `src/components/Home.astro` | The home page in both languages |

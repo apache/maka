@@ -310,6 +310,28 @@ mod tests {
     }
 
     #[test]
+    fn locale_fallback_skips_sibling_tags() {
+        use crate::platform::Locale;
+
+        let t = Translations::from_json(
+            r#"{
+                "zh-CN": {"hello": "你好"},
+                "en": {"hello": "Hello"}
+            }"#,
+        )
+        .unwrap();
+        let cn = Locale::parse("zh-CN").unwrap();
+        let en = Locale::parse("en").unwrap();
+        assert_eq!(t.pick([cn, en]), Some(cn));
+        assert_eq!(t.translate("zh-CN", "hello", &[]), "你好");
+
+        for tag in ["zh-Hans", "zh-Hans-CN", "zh-Hant"] {
+            assert_eq!(t.pick([Locale::parse(tag).unwrap(), en]), Some(en), "{tag}");
+            assert_eq!(t.translate(tag, "hello", &[]), "Hello", "{tag}");
+        }
+    }
+
+    #[test]
     fn the_first_preferred_language_with_translations_shows() {
         let t = translations();
         let tags = |tags: &[&str]| {

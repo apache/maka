@@ -332,6 +332,7 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
     return store.notes(model.target.sessionId).filter((n) => {
       if (n.diffTarget) return currentDiffTargetKey(n.diffTarget) === curKey;
       return (
+        !model.target.worktreePath &&
         n.path.bytesBase64 === model.target.path.bytesBase64 &&
         (n.area === undefined || n.area === model.target.area)
       );
@@ -545,10 +546,10 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
           </Text>
         </View>
         <If when={renderableState() !== null}>
-          <Text style={{ ...captionTextStyle, color: C.success }}>
+          <Text style={{ ...captionTextStyle, color: C.success, fontVariant: ['tabular-nums'] }}>
             +{formatCount(stats().added)}
           </Text>
-          <Text style={{ ...captionTextStyle, color: C.danger }}>
+          <Text style={{ ...captionTextStyle, color: C.danger, fontVariant: ['tabular-nums'] }}>
             −{formatCount(stats().deleted)}
           </Text>
         </If>

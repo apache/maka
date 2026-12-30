@@ -22,6 +22,13 @@ import { formatDuration } from './duration';
 import type { ActivityFieldContext, ActivityPresentation } from './toolActivityPresentation';
 import { scriptReply } from './scriptReply';
 import { record, toolResult, type ToolSection } from './toolCards';
+import {
+  buildRecallArguments,
+  buildRecallMaterialArguments,
+  buildRecallMoreArguments,
+  buildRecallResult,
+  type RecallLabels,
+} from './recallToolCore';
 
 function section(label: string, text: unknown): ToolSection[] {
   return typeof text === 'string' && text.trim() ? [{ label, text }] : [];
@@ -36,55 +43,45 @@ function textItems(value: unknown, key: string): string[] {
     : [];
 }
 
-function historyArguments(value: unknown): ToolSection[] | null {
-  const terms = record(value)?.terms;
-  return Array.isArray(terms)
-    ? section(tr('Search query'), terms.filter((term) => typeof term === 'string').join(', '))
-    : null;
+function recallLabels(context?: ActivityFieldContext): RecallLabels {
+  return {
+    searchQuery: tr('Search query'),
+    filters: tr('Filters'),
+    conversation: tr('Conversation'),
+    timeRange: tr('Time range'),
+    memoryCursor: tr('Memory cursor'),
+    toolHistoryCursor: tr('Tool history cursor'),
+    outputOffset: tr('Output offset'),
+    limit: tr('Limit'),
+    anchorMessage: tr('Anchor message'),
+    contextWindow: tr('Context window'),
+    attachment: tr('Attachment'),
+    lineRange: tr('Line range'),
+    searchConversationHistory: tr('Search conversation history'),
+    noMatchingPassages: tr('No matching passages'),
+    noMatchingMemoriesOrPassages: tr('No matching memories or passages'),
+    conversationPassage: tr('Conversation passage'),
+    recallUserMessage: tr('Recall user message'),
+    agentMessage: tr('Agent message'),
+    tool: tr('Tool'),
+    pinned: tr('Pinned'),
+    someConversationsSkipped: tr('Some conversations could not be searched'),
+    moreMemoriesAvailable: tr('More memories available'),
+    moreToolHistoryAvailable: tr('More tool history available'),
+    matchedMemories: (count) => tr('Matched memories ({count})', { count }),
+    expiresDate: (date) => tr('Expires {date}', { date }),
+    expiredDate: (date) => tr('Expired ({date})', { date }),
+    formatTime: (ms) => scheduledTime(ms),
+    sessionTitle: context?.sessionTitle,
+  };
+}
+
+function historyArguments(value: unknown, context: ActivityFieldContext): ToolSection[] | null {
+  return buildRecallArguments(value, recallLabels(context));
 }
 
 function recalled(value: unknown, context: boolean): ToolSection[] | null {
-  const result = record(value);
-  if (!Array.isArray(result?.passages)) return null;
-  const rows: ToolSection[] = [];
-  if (!result.passages.length)
-    rows.push({ label: tr('Search conversation history'), text: tr('No matching passages') });
-  for (const item of result.passages) {
-    const passage = record(item);
-    if (!Array.isArray(passage?.messages)) continue;
-    const messages = passage.messages.map(record);
-    const matched = messages.find((message) => message?.is_anchor === true);
-    const title =
-      typeof passage.session_title === 'string' && passage.session_title.trim()
-        ? passage.session_title
-        : tr('Conversation passage');
-    if (!context) {
-      rows.push({ label: title, text: typeof matched?.text === 'string' ? matched.text : '' });
-      continue;
-    }
-    for (const message of messages) {
-      const label =
-        message?.is_anchor === true
-          ? title
-          : message?.role === 'user'
-            ? tr('Recall user message')
-            : message?.role === 'assistant'
-              ? tr('Agent message')
-              : tr('Tool');
-      rows.push(...section(label, message?.text));
-    }
-  }
-  if (result.searched_every_session === false) {
-    const reason = Array.isArray(result.gaps)
-      ? result.gaps.filter((gap) => typeof gap === 'string').join('\n')
-      : '';
-    rows.push({
-      label: tr('Search conversation history'),
-      text: [tr('Some conversations could not be searched'), reason].filter(Boolean).join('\n'),
-      tone: 'warning',
-    });
-  }
-  return rows;
+  return buildRecallResult(value, context, recallLabels());
 }
 
 function goalState(state: unknown): string | null {
@@ -684,7 +681,7 @@ function scriptResult(value: unknown): ToolSection[] | null {
   return rows.length ? rows : null;
 }
 
-function botResult(value: unknown): ToolSection[] | null {
+function bakaResult(value: unknown): ToolSection[] | null {
   const result = record(value);
   if (typeof result?.count !== 'number') return null;
   return [
@@ -915,11 +912,15 @@ export const nativeToolPresentations: Record<string, ActivityPresentation> = {
   'maka.agent.Builtin@1/RecallMore': {
     title: () => tr('Read surrounding messages'),
     icon: 'file',
+    arguments: (value, context) =>
+      buildRecallMoreArguments(value, context.returned, recallLabels(context)),
     result: (value) => recalled(value, true),
   },
   'maka.agent.Builtin@1/RecallMaterial': {
     title: () => tr('Read historical attachment'),
     icon: 'paperclip',
+    arguments: (value, context) =>
+      buildRecallMaterialArguments(value, context.returned, recallLabels(context)),
     result: (value) => toolResult('read', { kind: 'completed', value }),
   },
   'maka.agent.Builtin@1/CreateGoal': {
@@ -967,6 +968,28 @@ export const nativeToolPresentations: Record<string, ActivityPresentation> = {
     arguments: scheduleArguments,
     result: scheduledResult,
   },
+  'maka.agent.Builtin@1/GroupWork': {
+    title: () => tr('Group tasks'),
+    icon: 'inspector',
+    arguments: (value, { sessionTitle }) => {
+      const input = record(value);
+      if (!input) return null;
+      const members = Array.isArray(input.memberSessionIds)
+        ? input.memberSessionIds.map((id) => sessionTitle?.(id) ?? id)
+        : [];
+      return [
+        ...section(tr('Title'), input.title),
+        ...section(tr('Conversations'), members.join('\n')),
+        ...section(
+          tr('Linked choices'),
+          Array.isArray(input.choiceIds) ? input.choiceIds.join('\n') : '',
+        ),
+        ...(input.blocked
+          ? [{ label: tr('Status'), text: tr('Waiting on you'), tone: 'warning' as const }]
+          : []),
+      ];
+    },
+  },
   'maka.agent.Builtin@1/SendUser': {
     title: () => tr('Send a message to the user'),
     icon: 'inbox',
@@ -975,7 +998,7 @@ export const nativeToolPresentations: Record<string, ActivityPresentation> = {
         tr('Send a message to the user'),
         textItems(record(value)?.messages, 'text').join('\n\n'),
       ),
-    result: botResult,
+    result: bakaResult,
   },
   'maka.agent.Builtin@1/sleep': {
     title: () => tr('Wait for a new event'),

@@ -27,7 +27,12 @@ use maka_agent_facts::model::prompt_source::source::{
 };
 use maka_provider_protocol::json_stream::pull::{JsonEscape, Transform};
 use std::{io, sync::Arc};
-pub(super) fn content(text: TextSource, parts: JsonSource, allow_raw_text: bool) -> io::Result<F> {
+pub(super) fn content(
+    text: TextSource,
+    parts: JsonSource,
+    allow_raw_text: bool,
+    breakpoint_part: Option<usize>,
+) -> io::Result<F> {
     let (layout, _) = std::alloc::Layout::new::<[usize; 2]>()
         .extend(std::alloc::Layout::new::<Content>())
         .map_err(io::Error::other)?;
@@ -36,6 +41,7 @@ pub(super) fn content(text: TextSource, parts: JsonSource, allow_raw_text: bool)
             text,
             parts,
             allow_raw_text,
+            breakpoint_part,
         }))),
         layout.pad_to_align().size(),
     ))
@@ -44,6 +50,7 @@ struct Content {
     text: TextSource,
     parts: JsonSource,
     allow_raw_text: bool,
+    breakpoint_part: Option<usize>,
 }
 impl ByteSource for Content {
     fn len(&self) -> Option<u64> {
@@ -54,6 +61,9 @@ impl ByteSource for Content {
             shared_text: TextStream::new(recipe::text::cursor(self.text.clone(), budget.clone())),
             raw_text: None,
             allow_raw_text: self.allow_raw_text,
+            breakpoint_part: self.breakpoint_part,
+            section_index: 0,
+            section_has_breakpoint: false,
             raw_mode: None,
             parts_source: Some(self.parts.clone()),
             parts: None,
@@ -127,6 +137,9 @@ struct Cursor {
     shared_text: TextStream,
     raw_text: Option<TextStream>,
     allow_raw_text: bool,
+    breakpoint_part: Option<usize>,
+    section_index: usize,
+    section_has_breakpoint: bool,
     raw_mode: Option<bool>,
     parts_source: Option<JsonSource>,
     parts: Option<ArrayCursor>,
@@ -158,6 +171,9 @@ impl Cursor {
             self.phase = Phase::Validate;
             return Ok(());
         };
+        let current_index = self.section_index;
+        self.section_index += 1;
+        self.section_has_breakpoint = self.breakpoint_part == Some(current_index);
         let values = json::fields(
             &part.source,
             &["bytes", "key", "fields", "rawText"],
@@ -174,10 +190,15 @@ impl Cursor {
             .flatten()
             .ok_or_else(|| invalid("accepted Responses key missing"))?
             .text()?;
-        self.key = if json::text_eq(&key, "text", self.budget.clone()).await? {
-            "text"
+        let is_encrypted = if json::text_eq(&key, "text", self.budget.clone()).await? {
+            self.key = "text";
+            false
         } else if json::text_eq(&key, "refusal", self.budget.clone()).await? {
-            "refusal"
+            self.key = "refusal";
+            false
+        } else if json::text_eq(&key, "encrypted_content", self.budget.clone()).await? {
+            self.key = "encrypted_content";
+            true
         } else {
             return Err(invalid("invalid accepted Responses content key"));
         };
@@ -186,6 +207,33 @@ impl Cursor {
             .flatten()
             .ok_or_else(|| invalid("accepted Responses content fields missing"))?;
         let raw_text = values.next().flatten();
+        if is_encrypted {
+            if !self.allow_raw_text || raw_text.is_some() {
+                return Err(invalid(
+                    "invalid accepted Responses encrypted content metadata",
+                ));
+            }
+            if json::u64_value(&length.source, self.budget.clone()).await? != 0 {
+                return Err(invalid(
+                    "invalid accepted Responses encrypted content length",
+                ));
+            }
+            let encrypted_values =
+                json::fields(&fields.source, &["encrypted_content"], self.budget.clone()).await?;
+            let Some(encrypted) = encrypted_values.into_iter().next().flatten() else {
+                return Err(invalid("accepted Responses encrypted content missing"));
+            };
+            let _ = encrypted.text()?;
+            let first = std::mem::replace(&mut self.first_section, false);
+            let mut fragments = Vec::with_capacity(2);
+            if !first {
+                fragments.push(F::literal(b","));
+            }
+            fragments.push(F::Raw(fields.source));
+            self.fragments(fragments);
+            self.phase = Phase::Section;
+            return Ok(());
+        }
         match (self.raw_mode, raw_text) {
             (Some(false), Some(_)) | (Some(true), None) => {
                 return Err(invalid(
@@ -219,53 +267,73 @@ impl Cursor {
         Ok(())
     }
     async fn field(&mut self) -> io::Result<()> {
-        let mut fragments = Vec::with_capacity(5);
-        if let Some((field, selected)) = self
-            .fields
-            .as_mut()
-            .expect("field cursor")
-            .next_named_spans([self.key].into_iter())
-            .await?
-        {
-            let source = self.fields_source.as_ref().expect("section fields");
-            let key = source.bytes().slice(field.key_range)?;
-            let is_text = selected.is_some();
-            if !std::mem::replace(&mut self.first_field, false) {
-                fragments.push(F::literal(b","));
-            }
-            fragments.push(F::Raw(JsonSource::new(key)));
-            fragments.push(F::literal(b":"));
-            if is_text {
-                if self.injected {
-                    return Err(invalid("duplicate accepted Responses text key"));
+        loop {
+            let mut fragments = Vec::with_capacity(6);
+            let next = if self.section_has_breakpoint {
+                self.fields
+                    .as_mut()
+                    .expect("field cursor")
+                    .next_named_spans([self.key, "prompt_cache_breakpoint"].into_iter())
+                    .await?
+            } else {
+                self.fields
+                    .as_mut()
+                    .expect("field cursor")
+                    .next_named_spans([self.key].into_iter())
+                    .await?
+            };
+            if let Some((field, selected)) = next {
+                if selected == Some(1) {
+                    continue;
                 }
+                let source = self.fields_source.as_ref().expect("section fields");
+                let key = source.bytes().slice(field.key_range)?;
+                let is_text = selected == Some(0);
+                if !std::mem::replace(&mut self.first_field, false) {
+                    fragments.push(F::literal(b","));
+                }
+                fragments.push(F::Raw(JsonSource::new(key)));
+                fragments.push(F::literal(b":"));
+                if is_text {
+                    if self.injected {
+                        return Err(invalid("duplicate accepted Responses text key"));
+                    }
+                    self.injected = true;
+                    self.phase = Phase::Text;
+                    fragments.push(F::literal(b"\""));
+                } else {
+                    fragments.push(F::Raw(JsonSource::new(
+                        source.bytes().slice(field.value_range)?,
+                    )));
+                }
+            } else if !self.injected {
                 self.injected = true;
+                if !std::mem::replace(&mut self.first_field, false) {
+                    fragments.push(F::literal(b","));
+                }
+                fragments.push(F::literal(if self.key == "text" {
+                    b"\"text\":\""
+                } else {
+                    b"\"refusal\":\""
+                }));
                 self.phase = Phase::Text;
-                fragments.push(F::literal(b"\""));
             } else {
-                fragments.push(F::Raw(JsonSource::new(
-                    source.bytes().slice(field.value_range)?,
-                )));
+                self.fields = None;
+                self.fields_source = None;
+                self.phase = Phase::Section;
+                if self.section_has_breakpoint {
+                    if !std::mem::replace(&mut self.first_field, false) {
+                        fragments.push(F::literal(b","));
+                    }
+                    fragments.push(F::literal(
+                        b"\"prompt_cache_breakpoint\":{\"mode\":\"explicit\"}",
+                    ));
+                }
+                fragments.push(F::literal(b"}"));
             }
-        } else if !self.injected {
-            self.injected = true;
-            if !std::mem::replace(&mut self.first_field, false) {
-                fragments.push(F::literal(b","));
-            }
-            fragments.push(F::literal(if self.key == "text" {
-                b"\"text\":\""
-            } else {
-                b"\"refusal\":\""
-            }));
-            self.phase = Phase::Text;
-        } else {
-            self.fields = None;
-            self.fields_source = None;
-            self.phase = Phase::Section;
-            fragments.push(F::literal(b"}"));
+            self.fragments(fragments);
+            return Ok(());
         }
-        self.fragments(fragments);
-        Ok(())
     }
     fn boundary(&self) -> io::Result<()> {
         if self.utf8_remaining == 0 {

@@ -17,7 +17,7 @@ export interface ExtensionInfo {
   readonly state: "running" | "trial" | "incompatible" | "failed";
 }
 
-/** How one extension's activation went (`Extensions.activate`). */
+/** How one extension's activation went (`Extensions.activate`, `Extensions.install`). */
 export interface ExtensionActivation {
   /** The extension's id. */
   readonly id: string;
@@ -33,16 +33,24 @@ export interface ExtensionsModule {
   list(): ExtensionInfo[];
   /** Imports each loaded extension (`"running"` or `"trial"`) in id order and
    * calls its default export with `api`, the app's API for extensions, waiting
-   * for the promise it returns. Each runs in its own `try`: one that throws or
-   * rejects is reported and fails its trial, the others still run. Resolves
-   * with how each went; never rejects. The app calls it once its registries
-   * exist; later calls resolve with the first call's results. */
+   * for the promise it returns. If `activate(api)` returns a cleanup function,
+   * it is invoked on runtime upgrade or `uninstall`. Each runs in its own
+   * `try`: one that throws or rejects is reported and fails its trial, the
+   * others still run. Resolves with how each went; never rejects. The app
+   * calls it once its registries exist; later calls resolve with the first
+   * call's results. */
   activate(api: unknown): Promise<ExtensionActivation[]>;
+  /** Verifies, installs, and activates a signed extension package from bytes
+   * or a staged extension id without restarting the app. */
+  install(source: Uint8Array | ArrayBuffer | string): Promise<ExtensionActivation>;
+  /** Runs the extension's cleanup function, removes its installed files while
+   * keeping rollback protection, and removes it from `Extensions.list()`. */
+  uninstall(id: string): Promise<void>;
 }
 
 /**
  * The extension packages this run of the app has: add-ons signed for the app,
  * built against the API it declares (`nsh.json` `"extensions"`), which its
- * launcher installed and checked.
+ * launcher installed and checked or which were installed at run time.
  */
 export declare const Extensions: ExtensionsModule;

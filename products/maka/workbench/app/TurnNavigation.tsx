@@ -52,6 +52,7 @@ import {
   C,
   controlStyle,
   captionTextStyle,
+  floatingElevation,
   layered,
   quietFocusStyle,
   richTooltipStyle,
@@ -145,7 +146,7 @@ function TurnMark(props: { active: boolean; busy: boolean; distance: number }) {
               width: 26,
               height: 2,
               backgroundColor: props.distance === 0 || active() ? C.text : C.secondary,
-              opacity: active() || props.distance === 0 ? 1 : 0.4,
+              opacity: active() || props.distance === 0 ? 1 : props.distance <= 2 ? 0.5 : 0.24,
               transformOrigin: 'left',
               transform: [
                 { scaleX: Math.max(markerScale[props.distance] ?? 0, active() ? 14 / 26 : 6 / 26) },
@@ -585,56 +586,108 @@ export function TurnNavigation(props: {
  * `paused`: the view is already at the end but stopped following live output
  * (an expanded tool is being read), so the button resumes rather than descends.
  */
-export function ReturnToLatest(props: { visible: boolean; paused?: boolean; activate(): void }) {
+export function ReturnToLatest(props: {
+  visible: boolean;
+  paused?: boolean;
+  activate(): void;
+  returnPrevious?: {
+    visible: boolean;
+    label: string;
+    activate(): void;
+  };
+}) {
   const terminal = platform.idiom === 'terminal';
+  const motionClass = terminal
+    ? undefined
+    : `transition-[opacity,transform] duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`;
+  const startingClass = terminal ? undefined : 'opacity-0 translate-y-[8px] scale-[0.96]';
+  const endingClass = terminal
+    ? undefined
+    : `opacity-0 translate-y-[6px] scale-[0.96] duration-${motion.overlayExit}`;
+  const anyVisible = () => props.visible || Boolean(props.returnPrevious?.visible);
   return (
-    <Presence
-      when={props.visible}
-      class={
-        terminal
-          ? undefined
-          : `transition-[opacity,transform] duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
-      }
-      startingClass={terminal ? undefined : 'opacity-0 translate-y-[8px] scale-[0.96]'}
-      endingClass={
-        terminal
-          ? undefined
-          : `opacity-0 translate-y-[6px] scale-[0.96] duration-${motion.overlayExit}`
-      }
+    <View
       style={[
         {
           position: 'absolute',
-          left: 0,
-          right: 0,
+          left: 12,
+          right: 12,
           bottom: 8,
-          alignItems: 'center',
-        },
-        { pointerEvents: props.visible ? 'box-none' : 'none' },
-      ]}
-    >
-      <Button
-        accessibilityLabel={props.paused ? tr('Resume following') : tr('Return to latest')}
-        disabled={!props.visible}
-        onPress={() => {
-          if (props.visible) props.activate();
-        }}
-        style={{
-          ...controlStyle(),
           flexDirection: 'row',
+          flexWrap: 'wrap',
+          justifyContent: 'center',
           alignItems: 'center',
           gap: 8,
-          backgroundColor: C.cardRaised,
-        }}
-        surface="filled"
-        focusStyle={quietFocusStyle()}
+          zIndex: 25,
+        },
+        { pointerEvents: anyVisible() ? 'box-none' : 'none' },
+      ]}
+    >
+      <Presence
+        when={props.visible}
+        class={motionClass}
+        startingClass={startingClass}
+        endingClass={endingClass}
+        style={{ pointerEvents: props.visible ? 'box-none' : 'none' }}
       >
-        <If when={!props.paused}>
-          <Icon name="latest" color={C.secondary} />
-        </If>
-        <Text style={{ ...captionTextStyle, color: C.text }}>
-          {props.paused ? tr('Resume following') : tr('Latest')}
-        </Text>
-      </Button>
-    </Presence>
+        <Button
+          accessibilityLabel={props.paused ? tr('Resume following') : tr('Return to latest')}
+          disabled={!props.visible}
+          onPress={() => {
+            if (props.visible) props.activate();
+          }}
+          style={{
+            ...controlStyle(),
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 8,
+            backgroundColor: C.cardRaised,
+            ...(terminal
+              ? {}
+              : { borderWidth: 1, borderColor: C.line, boxShadow: floatingElevation() }),
+          }}
+          surface="filled"
+          focusStyle={quietFocusStyle()}
+        >
+          <If when={!props.paused}>
+            <Icon name="latest" color={C.secondary} />
+          </If>
+          <Text style={{ ...captionTextStyle, color: C.text }}>
+            {props.paused ? tr('Resume following') : tr('Latest')}
+          </Text>
+        </Button>
+      </Presence>
+      <If when={props.returnPrevious !== undefined}>
+        <Presence
+          when={Boolean(props.returnPrevious?.visible)}
+          class={motionClass}
+          startingClass={startingClass}
+          endingClass={endingClass}
+          style={{ pointerEvents: props.returnPrevious?.visible ? 'box-none' : 'none' }}
+        >
+          <Button
+            accessibilityLabel={props.returnPrevious?.label ?? tr('Return to previous position')}
+            disabled={!props.returnPrevious?.visible}
+            onPress={() => {
+              if (props.returnPrevious?.visible) props.returnPrevious.activate();
+            }}
+            style={{
+              ...controlStyle(),
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 6,
+              backgroundColor: C.cardRaised,
+            }}
+            surface="filled"
+            focusStyle={quietFocusStyle()}
+          >
+            <Icon name="undo" size={13} color={C.secondary} />
+            <Text style={{ ...captionTextStyle, color: C.text }}>
+              {props.returnPrevious?.label ?? tr('Return to previous position')}
+            </Text>
+          </Button>
+        </Presence>
+      </If>
+    </View>
   );
 }

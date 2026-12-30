@@ -103,13 +103,37 @@ impl<'a> ReplayTarget<'a> {
         model: &str,
         source: Option<&CodexRequestProvenance>,
     ) -> Result<Option<AssistantPart>, RunError> {
+        self.with_reasoning(part, self.reasoning(model, source))
+    }
+
+    /// Claude signs its thinking together with the system prompt, the tools and the messages
+    /// before it. They are different after an import, and newer models refuse thinking whose
+    /// signature doesn't fit.
+    pub fn imported_part(self, part: &ModelPart) -> Result<Option<AssistantPart>, RunError> {
+        let signed = matches!(part, ModelPart::Text { provider_options: Some(options), .. }
+            if ["signature", "redactedData"]
+                .iter()
+                .any(|key| options["anthropic"].get(key).is_some()));
+        let reasoning = if signed {
+            self.incompatible()
+        } else {
+            self.reasoning("", None)
+        };
+        self.with_reasoning(part, reasoning)
+    }
+
+    fn with_reasoning(
+        self,
+        part: &ModelPart,
+        reasoning: Reasoning,
+    ) -> Result<Option<AssistantPart>, RunError> {
         let mut projected = preparation::assistant_part(part)?;
         if let ModelPart::Text {
             text_kind: TextKind::Thinking,
             ..
         } = part
         {
-            match self.reasoning(model, source) {
+            match reasoning {
                 Reasoning::Original => {}
                 Reasoning::Omit => return Ok(None),
                 Reasoning::Plaintext => {

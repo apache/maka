@@ -17,26 +17,13 @@
  * under the License.
  */
 
-import { message as uiMessage, UiError } from './text';
+import { errorText, message as uiMessage, renderText, UiError } from './text';
+import { toast } from './toastStore';
+import type { SessionActionTarget } from './sessionLifecycleErrors.ts';
 import { tr, type MessageKey } from './locale';
-import type {
-  AgentForkPosition,
-  AgentForkResult,
-  AgentSession,
-} from '../../../../packages/plugin-sdk/src/index.js';
+import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
 import type { ConversationSessionHandle } from '../../../../packages/plugin-sdk/src/workbench-views.js';
-import type { Control } from '../../../../plugins/agent/conversations/ui/Conversation';
 
-export type SessionActionTarget = Pick<
-  AgentSession,
-  'id' | 'revision' | 'title' | 'labels' | 'archived' | 'pinned'
-> & {
-  workspace: Pick<AgentSession['workspace'], 'path'>;
-  groupId?: AgentSession['groupId'];
-  appliedRole?: AgentSession['appliedRole'];
-  backend?: AgentSession['backend'];
-  hasSystemPrompt?: boolean;
-};
 // Catalog activity is presentation data; it must not rebind a metadata action.
 export function sessionActionTarget(
   session: Pick<AgentSession, 'id' | 'title' | 'pinned' | 'workspace'> &
@@ -47,6 +34,7 @@ export function sessionActionTarget(
         | 'labels'
         | 'archived'
         | 'groupId'
+        | 'homeRoom'
         | 'appliedRole'
         | 'backend'
         | 'hasSystemPrompt'
@@ -61,6 +49,7 @@ export function sessionActionTarget(
     archived: Boolean(session.archived),
     pinned: session.pinned,
     groupId: session.groupId ?? null,
+    homeRoom: session.homeRoom,
     workspace: { path: session.workspace.path },
     appliedRole: session.appliedRole ?? null,
     backend: session.backend ?? null,
@@ -68,60 +57,15 @@ export function sessionActionTarget(
   };
 }
 
-export type SessionAction =
-  | { kind: 'rename'; session: SessionActionTarget; title: string }
-  | { kind: 'fork'; session: SessionActionTarget; title: string; position: AgentForkPosition }
-  | { kind: 'compaction_prompt'; session: SessionActionTarget; prompt: string | null }
-  | { kind: 'system_prompt'; session: SessionActionTarget; prompt: string | null }
-  | { kind: 'archive' | 'restore' | 'remove' | 'pin' | 'unpin'; session: SessionActionTarget };
-export type SessionActionResult =
-  | { kind: 'updated' | 'forked'; session: AgentSession }
-  | { kind: 'removed'; sessionId: string };
-
-const SESSION_REVISION_CONFLICT_BRAND = Symbol.for('maka.ui.SessionRevisionConflict');
-
-export class SessionRevisionConflict extends UiError {
-  readonly [SESSION_REVISION_CONFLICT_BRAND] = true as const;
-  constructor() {
-    super('This conversation changed. Review its current details, then try the action again.');
-  }
-  static [Symbol.hasInstance](value: unknown): boolean {
-    if (this !== SessionRevisionConflict) {
-      return Boolean(Function.prototype[Symbol.hasInstance].call(this, value));
-    }
-    return (
-      Boolean(Function.prototype[Symbol.hasInstance].call(this, value)) ||
-      (value instanceof UiError &&
-        (value as unknown as Record<symbol, unknown>)[SESSION_REVISION_CONFLICT_BRAND] === true)
-    );
-  }
-}
-
-export type ForkFailureResult = Exclude<AgentForkResult, { kind: 'forked' }>;
-
-const FORK_REJECTION_MESSAGES: Readonly<Partial<Record<string, MessageKey>>> = {
-  history_unavailable:
-    'The Host cannot fork at this point. If work is still running, wait for it to finish. Otherwise, try an earlier turn.',
-  busy: 'This conversation is working, has queued messages, or still needs your input. Finish it before changing its lifecycle.',
-  closed: 'Maka is shutting down. Continue after it restarts.',
-  workspace_unavailable: 'Workspace is unavailable',
-  session_unavailable: 'Conversation is unavailable',
-};
-
-export function forkRejectionError(
-  result: ForkFailureResult,
-  fallbackKey:
-    | 'Conversation action rejected: {reason}'
-    | 'Conversation creation rejected: {reason}' = 'Conversation creation rejected: {reason}',
-): UiError {
-  if (result.kind === 'revision_conflict') return new SessionRevisionConflict();
-  const reason = result.kind === 'rejected' ? result.reason : undefined;
-  if (reason && Object.hasOwn(FORK_REJECTION_MESSAGES, reason)) {
-    const mapped = FORK_REJECTION_MESSAGES[reason];
-    if (mapped) return new UiError(mapped);
-  }
-  return new UiError(fallbackKey, { reason: reason ?? (result as { kind: string }).kind });
-}
+export {
+  SessionRevisionConflict,
+  forkRejectionError,
+  performSessionAction,
+  type ForkFailureResult,
+  type SessionAction,
+  type SessionActionResult,
+  type SessionActionTarget,
+} from './sessionLifecycleErrors.ts';
 
 // A prefix stays visible when the sidebar truncates the title, and forking a
 // fork keeps a single prefix.
@@ -131,6 +75,63 @@ export const forkTitle = (title: string) => {
   const name = title || tr('Untitled conversation');
   return hasForkPrefix(name) ? name : tr('Fork · {title}', { title: name });
 };
+
+export function archiveFailure(title: string, reason: unknown): string {
+  const detail = renderText(errorText(reason, 'Could not update the conversation.'));
+  return tr('{message} {detail}', {
+    message: title || tr('Untitled conversation'),
+    detail: detail || tr('Could not update the conversation.'),
+  });
+}
+
+export function showArchiveUndo<T extends SessionActionTarget>(
+  archived: readonly T[],
+  restore: (action: { kind: 'restore'; session: T }) => Promise<unknown>,
+  failures: readonly string[] = [],
+) {
+  const count = archived.length;
+  const total = count + failures.length;
+  if (!total) return;
+  if (total === 1 && !count) {
+    toast.show({ tone: 'danger', message: failures[0]! });
+    return;
+  }
+  const undo = async () => {
+    const errors: string[] = [];
+    await Promise.all(
+      archived.map(async (session) => {
+        try {
+          await restore({ kind: 'restore', session });
+        } catch (reason) {
+          errors.push(archiveFailure(session.title, reason));
+        }
+      }),
+    );
+    if (errors.length)
+      toast.show({
+        tone: 'danger',
+        message:
+          errors.length === 1
+            ? errors[0]!
+            : tr('Restored {count} of {total} conversations', {
+                count: count - errors.length,
+                total: count,
+              }),
+        details: errors.length > 1 ? { text: errors.join('\n') } : undefined,
+      });
+  };
+  toast.show({
+    tone: !count ? 'danger' : failures.length ? 'warning' : 'info',
+    title: total === 1 ? archived[0]!.title : undefined,
+    message: failures.length
+      ? tr('Archived {count} of {total} conversations', { count, total })
+      : count === 1
+        ? tr('Conversation is archived')
+        : tr('Archived {count} conversations', { count }),
+    details: failures.length ? { text: failures.join('\n') } : undefined,
+    actions: count ? [{ label: tr('Undo'), onPress: () => void undo() }] : [],
+  });
+}
 
 const SESSION_CONTROL_LABELS: Readonly<Partial<Record<string, MessageKey>>> = {
   changeSession: 'Update conversation',
@@ -170,52 +171,6 @@ export function unwrapControlReceipt(method: string, reply: unknown): any {
     throw new Error(typeof result.diagnostic === 'string' ? result.diagnostic : `${method} failed`);
   }
   return result?.value;
-}
-
-// The captured Session is the user's original revision and labels. A conflict
-// requires another explicit action; never silently replace its CAS identity.
-export async function performSessionAction(
-  control: Control,
-  action: SessionAction,
-): Promise<SessionActionResult> {
-  const session = action.session;
-  const identity = { sessionId: session.id, expectedRevision: session.revision };
-  const result =
-    action.kind === 'rename' || action.kind === 'pin' || action.kind === 'unpin'
-      ? await control('metadata', {
-          ...identity,
-          title: action.kind === 'rename' ? action.title : session.title,
-          labels: [...session.labels],
-          ...(action.kind === 'rename' ? {} : { pinned: action.kind === 'pin' }),
-        })
-      : action.kind === 'fork'
-        ? await control('fork', {
-            ...identity,
-            position: action.position,
-            title: action.title,
-            labels: [...session.labels],
-          })
-        : action.kind === 'compaction_prompt'
-          ? await control('setCompactionPrompt', { ...identity, prompt: action.prompt })
-          : action.kind === 'system_prompt'
-            ? await control('setSystemPrompt', { ...identity, prompt: action.prompt })
-            : await control('changeSession', { ...identity, action: action.kind });
-  if (result.kind === 'revision_conflict') throw new SessionRevisionConflict();
-  if (result.kind === 'rejected') {
-    if (action.kind === 'fork') {
-      throw forkRejectionError(result, 'Conversation action rejected: {reason}');
-    }
-    throw result.reason === 'busy'
-      ? new UiError(
-          'This conversation is working, has queued messages, or still needs your input. Finish it before changing its lifecycle.',
-        )
-      : new UiError('Conversation action rejected: {reason}', { reason: result.reason });
-  }
-  if (result.kind === 'removed') return { kind: 'removed', sessionId: result.sessionId };
-  if (result.kind === 'forked') return { kind: 'forked', session: result.session };
-  if (result.kind === 'changed' || result.kind === 'committed')
-    return { kind: 'updated', session: result.session };
-  throw new UiError('Host returned an unexpected conversation action result.');
 }
 
 export type SessionPaneSlot = {

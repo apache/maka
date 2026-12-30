@@ -24,10 +24,10 @@ import {
   readMarkdownDestination,
   renderMarkdownToHtml,
 } from '../../../../plugins/shared/markdownHtml.ts';
-import { type BotChoicePromptLike, formatBotMessagePlainText } from './botChoicesCore.ts';
+import { type BakaChoicePromptLike, formatBakaMessagePlainText } from './bakaChoicesCore.ts';
 import { exportImagePalette } from './exportImageTheme.ts';
 
-export type ExportMessageRole = 'user' | 'assistant' | 'bot' | 'system';
+export type ExportMessageRole = 'user' | 'assistant' | 'baka' | 'system';
 
 export interface ExportAttachment {
   name: string;
@@ -80,11 +80,11 @@ export interface HistoryRowLike {
   replyInfo?: { modelId?: string | null } | null;
 }
 
-export interface BotMessageLike {
+export interface BakaMessageLike {
   sequence: number;
   messageId: string;
   text: string;
-  choices?: BotChoicePromptLike | null;
+  choices?: BakaChoicePromptLike | null;
   at: number;
 }
 
@@ -136,20 +136,20 @@ export function exportMessageFromHistoryRow(
   };
 }
 
-export function exportMessageFromBotMessage(
-  message: BotMessageLike,
+export function exportMessageFromBakaMessage(
+  message: BakaMessageLike,
   options: {
-    botLabel?: string;
+    bakaLabel?: string;
     modelName?: string;
     conversationTitle?: string;
   } = {},
 ): ExportMessage {
   return {
-    id: message.messageId || `bot-${message.sequence}`,
-    role: 'bot',
-    author: options.botLabel?.trim() || 'Baka',
+    id: message.messageId || `baka-${message.sequence}`,
+    role: 'baka',
+    author: options.bakaLabel?.trim() || 'Baka',
     timestamp: message.at,
-    markdown: formatBotMessagePlainText(message),
+    markdown: formatBakaMessagePlainText(message),
     modelName: options.modelName?.trim() || undefined,
     conversationTitle: options.conversationTitle?.trim() || undefined,
   };
@@ -174,7 +174,10 @@ export function exportMessageFromRoomMessage(
       typeof message.author.execution.sessionId === 'string'
         ? message.author.execution.sessionId
         : null;
-    author = (execution && options.resolveSessionName?.(execution)?.trim()) || 'Assistant';
+    author =
+      message.author.kind === 'scheduled'
+        ? 'Scheduled'
+        : (execution && options.resolveSessionName?.(execution)?.trim()) || 'Assistant';
   }
   return {
     id: message.id,
@@ -573,8 +576,8 @@ export function buildMessageExportHtml(
       const roleClass =
         msg.role === 'user'
           ? 'role-user'
-          : msg.role === 'bot'
-            ? 'role-bot'
+          : msg.role === 'baka'
+            ? 'role-baka'
             : msg.role === 'system'
               ? 'role-system'
               : 'role-assistant';
@@ -734,9 +737,9 @@ export function buildMessageExportHtml(
       background: ${palette.aiAvatarBg};
       color: ${palette.aiAvatarFg};
     }
-    .role-bot .avatar {
-      background: ${palette.botAvatarBg};
-      color: ${palette.botAvatarFg};
+    .role-baka .avatar {
+      background: ${palette.bakaAvatarBg};
+      color: ${palette.bakaAvatarFg};
     }
     .author-name {
       font-size: 14px;

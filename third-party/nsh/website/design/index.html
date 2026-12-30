@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>The NSH mark and its glass</title>
+<style>
+  body { margin: 0; font: 14px/1.5 system-ui, sans-serif; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); }
+  figure { margin: 0; padding: 24px; text-align: center; background: #fff; color: #333; }
+  figure.dark { background: #0b0d0c; color: #ccc; }
+  canvas { width: 100%; max-width: 400px; }
+</style>
+<body>
+<script src="mark.js"></script>
+<script>
+  // Open this file in a browser: the two marks, the arch in each glass material, then its variants.
+  for (const [name, options] of [
+    ["The mark on light", { ground: "light" }],
+    ["The mark on dark", { ground: "dark" }],
+    ["Clear glass on light", { ground: "light", material: "clear" }],
+    ["Clear glass on dark", { ground: "dark", material: "clear" }],
+    ["White glass", { ground: "dark", material: "white" }],
+    ...["light", "dark"].flatMap((ground) => [
+      ["Progress", { ground, material: "lit", at: 0.14, length: 0.2 }],
+      ["Rainbow", { ground, material: "rainbow" }],
+      ["Mascot", { ground, eyes: true }],
+    ]),
+    ...["light", "dark"].flatMap((ground) =>
+      Object.entries(COLOURS).map(([name, color]) => [name[0].toUpperCase() + name.slice(1), { ground, material: "colour", color }]),
+    ),
+  ]) {
+    const figure = document.createElement("figure");
+    figure.className = options.ground;
+    const canvas = Object.assign(document.createElement("canvas"), { width: 1200, height: 1080 });
+    drawMark(canvas, options);
+    figure.append(canvas, Object.assign(document.createElement("figcaption"), { textContent: name }));
+    document.body.append(figure);
+  }
+</script>
+</body>
+</html>

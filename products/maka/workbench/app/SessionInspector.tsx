@@ -30,7 +30,8 @@ import {
   type ScrollRef,
   type ViewRef,
 } from 'nsh';
-import { Input, Popover, Tab } from 'nsh/base';
+import { Popover, Tab } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 
 import type {
   WorkspacePullRequestTarget,
@@ -90,9 +91,10 @@ import {
 import { compactHomePath, WorktreePicker } from './WorktreePicker';
 import { countPatchLines } from './patchStats';
 
-type InspectorTab = 'assets' | 'workspace';
+export type InspectorTab = 'assets' | 'workspace';
 
 const ASSET_PAGE_SIZE = 100;
+const OPEN_TABS_PREVIEW_LIMIT = 6;
 
 const ASSET_FILTERS: readonly {
   id: SessionAssetFilter;
@@ -118,8 +120,10 @@ function actorLabel(actor: SessionAssetActor): string {
 }
 
 export function SessionInspector(props: {
+  embedded?: boolean;
   sessionId: string;
   workspacePath?: string;
+  visible?(): boolean;
   floating: boolean;
   assetsFocusTick?(): number;
   activeWorktree?(): string | null;
@@ -140,6 +144,7 @@ export function SessionInspector(props: {
   openFiles?(): void;
   openLaunchpad?(): void;
   openPullRequest?(target: Omit<WorkspacePullRequestTarget, 'sessionId'>): void;
+  onTabChange?(tab: InspectorTab): void;
 }) {
   const host = useHost();
   const attachmentKind = inspectorAttachmentKinds(props.links, (ref) =>
@@ -157,6 +162,7 @@ export function SessionInspector(props: {
   const searchFocused = signal(false);
   const assetFilter = signal<SessionAssetFilter>('all');
   const visibleLimit = signal(ASSET_PAGE_SIZE);
+  const openTabsExpanded = signal(false);
   const scrollY = signal(0);
   const viewportHeight = signal(0);
   const contentHeight = signal(0);
@@ -197,6 +203,10 @@ export function SessionInspector(props: {
   };
 
   effect(() => {
+    props.onTabChange?.(activeTab());
+  });
+
+  effect(() => {
     const tick = props.assetsFocusTick?.() ?? 0;
     if (tick > lastAssetsFocusTick) {
       lastAssetsFocusTick = tick;
@@ -208,6 +218,12 @@ export function SessionInspector(props: {
     void query();
     void assetFilter();
     visibleLimit.set(ASSET_PAGE_SIZE);
+  });
+
+  effect(() => {
+    if (openSources().length <= OPEN_TABS_PREVIEW_LIMIT) {
+      openTabsExpanded.set(false);
+    }
   });
 
   const refreshGit = async () => {
@@ -297,7 +313,12 @@ export function SessionInspector(props: {
     ]);
   };
 
+  const isVisible = () => props.visible?.() ?? true;
   effect(() => {
+    if (!isVisible()) {
+      repoMenuOpen.set(false);
+      return;
+    }
     void props.workspacePath;
     void selectedWorktree();
     untracked(() => {
@@ -991,6 +1012,7 @@ export function SessionInspector(props: {
                         ...menuDetailTextStyle,
                         color: C.success,
                         fontWeight: fontWeights.medium,
+                        fontVariant: ['tabular-nums'],
                       }}
                     >
                       {`+${formatCount(diffStats()!.added)}`}
@@ -1000,6 +1022,7 @@ export function SessionInspector(props: {
                         ...menuDetailTextStyle,
                         color: C.danger,
                         fontWeight: fontWeights.medium,
+                        fontVariant: ['tabular-nums'],
                       }}
                     >
                       {`-${formatCount(diffStats()!.deleted)}`}
@@ -1127,7 +1150,14 @@ export function SessionInspector(props: {
                 </Text>
               }
             >
-              <Each of={openSources().slice(0, 6)} key={(item) => item.id}>
+              <Each
+                of={
+                  openTabsExpanded()
+                    ? openSources()
+                    : openSources().slice(0, OPEN_TABS_PREVIEW_LIMIT)
+                }
+                key={(item) => item.id}
+              >
                 {(item) => (
                   <Button
                     accessibilityLabel={item().title}
@@ -1172,10 +1202,10 @@ export function SessionInspector(props: {
                 )}
               </Each>
             </If>
-            <If when={props.openFiles !== undefined}>
+            <If when={openSources().length > OPEN_TABS_PREVIEW_LIMIT}>
               <Button
-                accessibilityLabel={tr('View all')}
-                onPress={() => props.openFiles?.()}
+                accessibilityLabel={openTabsExpanded() ? tr('Show less') : tr('View all')}
+                onPress={() => openTabsExpanded.set(!openTabsExpanded())}
                 style={{
                   minHeight: 28,
                   paddingHorizontal: 8,
@@ -1185,9 +1215,13 @@ export function SessionInspector(props: {
                   flexDirection: 'row',
                   alignItems: 'center',
                 }}
+                hoverStyle={quietHoverStyle()}
+                activeStyle={quietActiveStyle()}
                 focusStyle={quietFocusStyle()}
               >
-                <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{tr('View all')}</Text>
+                <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                  {openTabsExpanded() ? tr('Show less') : tr('View all')}
+                </Text>
               </Button>
             </If>
           </View>
@@ -1201,35 +1235,44 @@ export function SessionInspector(props: {
       accessibilityLabel={tr('Session details')}
       style={{
         position: 'relative',
-        width: 272,
-        maxHeight: '100%',
-        flexShrink: 1,
-        minHeight: 0,
-        marginTop: props.floating ? 4 : 8,
-        marginBottom: 12,
-        marginRight: 12,
-        borderRadius: radius(12),
-        backgroundColor: panelColor(),
-        ...(props.floating
-          ? {
-              borderWidth: lineWidth(),
-              borderColor: C.lineSoft,
-              boxShadow: floatingElevation(),
-            }
-          : sheetStyle(12)),
-        overflow: 'hidden',
+        ...(props.embedded
+          ? { flex: 1, minHeight: 0 }
+          : {
+              width: 272,
+              maxHeight: '100%',
+              flexShrink: 1,
+              minHeight: 0,
+              marginTop: props.floating ? 4 : 8,
+              marginBottom: 12,
+              marginRight: 12,
+              borderRadius: radius(12),
+              backgroundColor: panelColor(),
+              ...(props.floating
+                ? {
+                    borderWidth: lineWidth(),
+                    borderColor: C.lineSoft,
+                    boxShadow: floatingElevation(),
+                  }
+                : sheetStyle(12)),
+              overflow: 'hidden',
+            }),
       }}
     >
-      <View style={{ paddingHorizontal: 12, paddingTop: 10, paddingBottom: 8, flexShrink: 0 }}>
-        <ViewSegmentGroup accessibilityLabel={tr('Inspector sections')}>
-          <InspectorTabButton id="assets" label={tr('Assets')} count={() => props.links().length} />
-          <If when={hasWorkspaceTab()}>
-            <InspectorTabButton id="workspace" label={tr('Workspace')} />
-          </If>
-        </ViewSegmentGroup>
-      </View>
-      <View style={{ height: 1, backgroundColor: C.lineSoft, flexShrink: 0 }} />
-
+      <If when={!props.embedded}>
+        <View style={{ paddingHorizontal: 12, paddingTop: 10, paddingBottom: 8, flexShrink: 0 }}>
+          <ViewSegmentGroup accessibilityLabel={tr('Inspector sections')}>
+            <InspectorTabButton
+              id="assets"
+              label={tr('Assets')}
+              count={() => props.links().length}
+            />
+            <If when={hasWorkspaceTab()}>
+              <InspectorTabButton id="workspace" label={tr('Workspace')} />
+            </If>
+          </ViewSegmentGroup>
+        </View>
+        <View style={{ height: 1, backgroundColor: C.lineSoft, flexShrink: 0 }} />
+      </If>
       <View
         onLayout={({ bounds }) => viewportHeight.set(bounds.size.height)}
         style={{ position: 'relative', flexShrink: 1, minHeight: 0 }}

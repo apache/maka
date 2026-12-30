@@ -259,12 +259,12 @@ pub(crate) async fn generate_remote_image(
     .await
     .map_err(|e| e.to_string())?;
     for img in &reference_images {
-        write_blob_cancellable(&mut writer, &img.bytes, &cancellation)
+        write_blob_cancellable(&mut writer, &img.bytes, cancellation)
             .await
             .map_err(|e| e.to_string())?;
     }
     if let Some(mask) = &mask {
-        write_blob_cancellable(&mut writer, &mask.bytes, &cancellation)
+        write_blob_cancellable(&mut writer, &mask.bytes, cancellation)
             .await
             .map_err(|e| e.to_string())?;
     }
@@ -314,6 +314,15 @@ pub(crate) async fn generate_remote_image(
         Some(ModelServerFrame::GeneratedImages(Err(err))) => Err(err),
         Some(ModelServerFrame::Error(err)) => Err(err.to_string()),
         _ => Err("remote peer returned unexpected image generation response".into()),
+    }
+}
+
+/// Provider-side session of a remote request: conversations of one peer must
+/// not share it.
+fn provider_session(isolation_key: &str, conversation_id: Option<uuid::Uuid>) -> String {
+    match conversation_id {
+        Some(id) => format!("remote:{isolation_key}:{id}"),
+        None => format!("remote:{isolation_key}"),
     }
 }
 
@@ -816,7 +825,7 @@ pub(crate) async fn handle_model_stream(
                 owner.credentials_clone(),
                 selection,
                 None,
-                format!("remote:{isolation_key}"),
+                provider_session(&isolation_key, conversation_id),
                 owner.source_revision_clone(),
             )
             .await
@@ -1215,6 +1224,8 @@ async fn prepare_local_for_remote(
         public_model,
         model_override,
         route_fingerprint,
+        ephemeral_effort: prepared.ephemeral_effort,
+        thinking_levels: prepared.thinking_levels,
     })
 }
 
@@ -1585,4 +1596,23 @@ async fn materialize_prompt_messages(
         messages.push(msg);
     }
     Ok((messages, blobs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::provider_session;
+
+    #[test]
+    fn provider_session_separates_conversations_of_one_peer() {
+        let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        assert_eq!(
+            provider_session("root", Some(a)),
+            provider_session("root", Some(a))
+        );
+        assert_ne!(
+            provider_session("root", Some(a)),
+            provider_session("root", Some(b))
+        );
+        assert_eq!(provider_session("root", None), "remote:root");
+    }
 }

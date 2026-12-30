@@ -54,7 +54,7 @@ import { Icon } from '../Icon';
 import { errorText, renderText } from '../text';
 import { toast } from '../toastStore';
 import type { ImagePreview } from '../ImageThumbnail';
-import { PreviewImageCanvas, ImageViewerButton, type OpenImageViewer } from '../ImageViewer';
+import { createImageCanvas, type OpenImageViewer } from '../ImageViewer';
 import { MediaViewer } from '../viewers/MediaViewer';
 import { tr, isRtlLayout } from '../locale';
 import { PullRequestTab } from '../PullRequestTab';
@@ -72,17 +72,22 @@ import {
   controlHoverStyle,
   controlStyle,
   layered,
+  lineWidth,
   PILL,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
   shortcut,
+  singleLineText,
+  stateLayer,
   textTooltip,
   fontWeights,
 } from '../ui';
 import { WorkspaceFiles } from '../WorkspaceFiles';
 import { isWorkspacePath, type WorkspaceFileTarget } from '../workspaceFileState';
+import { CompactStageHeader, type StageTabDisplay } from './CompactStageHeader';
+import { buildImageTabLabels } from './imagePreviewCore';
 import { isLaunchpadWorkspaceAllowed } from './launchpadCore';
 import type { Resources, ResourceTab, StageSectionTab } from './resources';
 
@@ -94,22 +99,28 @@ export function bindStageShortcuts(
       }
     | undefined,
   resources: Pick<Resources, 'openPluginStage' | 'toggleTerminal'>,
-  options?: { active?: () => boolean; sessionId?: () => string | null },
+  options?: {
+    active?: () => boolean;
+    sessionId?: () => string | null;
+    run?(action: () => void): void;
+  },
 ) {
+  const run = options?.run ?? ((action: () => void) => action());
   effect(() => {
     const bindings: (() => void)[] = [];
-    bindings.push(
-      keymap.bind(
-        'ctrl+`',
-        () => {
-          if (options?.active && !options.active()) return;
-          const sid = options?.sessionId ? options.sessionId() : null;
-          if (!sid) return;
-          resources.toggleTerminal(sid);
-        },
-        { when: 'always', overFocused: true },
-      ),
-    );
+    if (platform.os !== 'web') {
+      bindings.push(
+        keymap.bind(
+          'ctrl+`',
+          () => {
+            if (options?.active && !options.active()) return;
+            const sid = options?.sessionId ? options.sessionId() : null;
+            run(() => resources.toggleTerminal(sid));
+          },
+          { when: 'always', overFocused: true },
+        ),
+      );
+    }
     if (runtime) {
       for (const item of runtime.stages()) {
         if (item.declaration.kind === 'stage' && item.declaration.shortcut) {
@@ -118,7 +129,7 @@ export function bindStageShortcuts(
               if (options?.active && !options.active()) return;
               const sid = options?.sessionId ? options.sessionId() : undefined;
               if (options?.sessionId && !sid) return;
-              resources.openPluginStage(item, sid ? { sessionId: sid } : undefined);
+              run(() => resources.openPluginStage(item, sid ? { sessionId: sid } : undefined));
             }),
           );
         }
@@ -146,9 +157,13 @@ export function ResourcePane(props: {
   resources: Resources;
   docked: boolean;
   sidebarDocked?: boolean;
+  compact?: boolean;
+  hidden?: boolean;
   fileDropTarget?: WorkspaceViewInput['fileDropTarget'];
 }) {
   const resources = props.resources;
+  const compact = () => props.compact && !resources.fullscreen();
+  const visible = () => !props.hidden && resources.shown();
   const sessionId = resources.sessionId();
   const paneScope =
     sessionId !== null ? ({ kind: 'session', sessionId } as const) : ({ kind: 'root' } as const);
@@ -173,7 +188,7 @@ export function ResourcePane(props: {
     resources.setFocused(false);
   });
   effect(() => {
-    if (!focused() || !resources.shown() || hasOpenModalSurface()) return;
+    if (!focused() || !visible() || hasOpenModalSurface()) return;
     cleanup(
       keymap.bind(
         'escape',
@@ -206,7 +221,7 @@ export function ResourcePane(props: {
   effect(() => {
     if (
       !canCloseActiveWithShortcut ||
-      !resources.shown() ||
+      !visible() ||
       resources.blocked() ||
       hasOpenModalSurface() ||
       resources.imageViewer() !== null ||
@@ -218,10 +233,22 @@ export function ResourcePane(props: {
     return keymap.bind('mod+w', () => resources.closeActive(closeTarget()), { when: 'always' });
   });
 
-  effect(() => {
-    if (resources.focusRequest() && firstControl) {
+  const focusHeader = () => {
+    if (!props.hidden && resources.focusRequest() && firstControl) {
       resources.focusHandled();
       if (props.docked || platform.idiom !== 'terminal') firstControl.focus();
+    }
+  };
+  const attachFirstControl = (node: ViewRef) => {
+    firstControl = node;
+    focusHeader();
+  };
+  effect(focusHeader);
+  effect(() => {
+    if (props.hidden) {
+      firstControl = undefined;
+      focused.set(false);
+      resources.setFocused(false);
     }
   });
 
@@ -236,7 +263,13 @@ export function ResourcePane(props: {
       case 'files':
         return { icon: 'folder', label: tr('Files'), a11y: tr('Browse files') };
       case 'terminals':
-        return { icon: 'terminal', label: tr('Terminal'), a11y: tr('Terminal') };
+        return resources.humanOnlyTerminal()
+          ? {
+              icon: 'terminal',
+              label: tr('Quick terminal'),
+              a11y: tr('Quick terminal (local only)'),
+            }
+          : { icon: 'terminal', label: tr('Terminal'), a11y: tr('Terminal') };
       case 'agent-terminals':
         return { icon: 'app', label: tr('Agent commands'), a11y: tr('Agent commands') };
     }
@@ -264,14 +297,28 @@ export function ResourcePane(props: {
     }
   };
 
-  const tabDisplayTitle = (tab: ReturnType<typeof tabs>[number]): string => {
+  const imageTabLabels = computed(() => buildImageTabLabels(tabs(), tr('Original image')));
+
+  const tabDisplayParts = (tab: ReturnType<typeof tabs>[number]): StageTabDisplay => {
+    if (tab.kind === 'image') {
+      const label = imageTabLabels().get(tab.instance);
+      const base = label?.base ?? (tab.image.title?.trim() || tr('Original image'));
+      return { text: base, badge: label?.badge ?? null, full: label?.full ?? base };
+    }
     if (tab.kind === 'stage') {
       const meta = tab.meta();
-      return meta.title + (meta.dirty ? ' •' : '');
+      const text = meta.title + (meta.dirty ? ' •' : '');
+      return { text, badge: null, full: text };
     }
-    if (tab.kind === 'pr' || tab.kind === 'image' || tab.kind === 'media') return tab.title;
-    if (tab.kind === 'diff') return basenameLabel(tab.model.target.title);
-    return basenameLabel(tab.title) + (tab.kind === 'file' && tab.model.dirty() ? ' •' : '');
+    if (tab.kind === 'pr' || tab.kind === 'media') {
+      return { text: tab.title, badge: null, full: tab.title };
+    }
+    if (tab.kind === 'diff') {
+      const text = basenameLabel(tab.model.target.title);
+      return { text, badge: null, full: text };
+    }
+    const text = basenameLabel(tab.title) + (tab.kind === 'file' && tab.model.dirty() ? ' •' : '');
+    return { text, badge: null, full: text };
   };
 
   const tabIcon = (tab: ReturnType<typeof tabs>[number]): Parameters<typeof Icon>[0]['name'] => {
@@ -379,41 +426,8 @@ export function ResourcePane(props: {
     cleanup(() => target.highlight(null));
   });
 
-  return (
-    <View
-      ref={(node) => {
-        resources.attach(node);
-      }}
-      onLayout={({ bounds }) => {
-        const scale = Math.max(0.5, fontScale());
-        const cellW = 13 * 0.6 * scale;
-        const cellH = 18 * scale;
-        const bodyW = bounds.size.width - 16;
-        const bodyH = bounds.size.height - PANEL_HEADER_HEIGHT - 1 - 16 - 32;
-        if (bodyW >= cellW * 2 && bodyH >= cellH) {
-          const cols = Math.max(2, Math.min(1024, Math.floor(bodyW / cellW)));
-          const rows = Math.max(
-            1,
-            Math.min(1024, Math.floor(65536 / cols), Math.floor(bodyH / cellH)),
-          );
-          resources.terminals.setInitialSize({ cols, rows });
-        }
-      }}
-      onFocusIn={() => {
-        focused.set(true);
-        resources.setFocused(true);
-      }}
-      onFocusOut={() => {
-        focused.set(false);
-        resources.setFocused(false);
-      }}
-      style={{
-        flex: 1,
-        minHeight: 0,
-        backgroundColor: C.panel,
-      }}
-    >
-      {/* Unified Browser-Style Stage Tab Bar (36pt high; aligned with conversation header) */}
+  function BrowserHeader() {
+    return (
       <View
         desktop={props.docked && inlineTitleBar ? windowDrag : undefined}
         style={{
@@ -475,21 +489,6 @@ export function ResourcePane(props: {
           </Button>
         </If>
 
-        <DragGhostOverlay
-          active={() => {
-            const sec = sectionReorder.state();
-            if (sec) {
-              return { label: sec.label, point: sec.point, icon: sectionReorder.icon() };
-            }
-            const tab = tabReorder.state();
-            if (tab) {
-              return { label: tab.label, point: tab.point, icon: tabReorder.icon() };
-            }
-            const file = treeDrag.state();
-            if (file) return { label: file.label, point: file.point, icon: treeDrag.icon() };
-            return null;
-          }}
-        />
         <Scroll
           horizontal
           focusable={false}
@@ -509,17 +508,6 @@ export function ResourcePane(props: {
               paddingVertical: 3,
               paddingHorizontal: 2,
             }}
-            indicatorStyle={
-              platform.idiom === 'terminal'
-                ? undefined
-                : {
-                    bottom: 0,
-                    height: 2,
-                    marginHorizontal: 6,
-                    borderRadius: 1,
-                    backgroundColor: C.accent,
-                  }
-            }
           >
             {/* Section Stage Tabs */}
             <If when={resources.openSections().length > 0}>
@@ -553,27 +541,21 @@ export function ResourcePane(props: {
                           flexDirection: 'row',
                           alignItems: 'center',
                           borderRadius: radius(8),
-                          backgroundColor: selected() ? layered(C.card, 'selected') : C.card,
+                          backgroundColor: selected() ? C.card : 'transparent',
+                          borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
+                          borderColor: selected() ? C.lineSoft : 'transparent',
                           opacity: dragging() ? 0.35 : 1,
                         }}
+                        hoverStyle={
+                          selected() ? undefined : { backgroundColor: stateLayer('hover') }
+                        }
                       >
                         <View
                           {...dragHandlers}
                           style={{ flexDirection: 'row', alignItems: 'center' }}
                         >
                           <Tab
-                            ref={
-                              idx() === 0
-                                ? (node) => {
-                                    firstControl = node;
-                                    if (resources.focusRequest()) {
-                                      resources.focusHandled();
-                                      if (props.docked || platform.idiom !== 'terminal')
-                                        node.focus();
-                                    }
-                                  }
-                                : undefined
-                            }
+                            ref={idx() === 0 ? attachFirstControl : undefined}
                             selected={selected()}
                             accessibilityLabel={meta().a11y}
                             onPress={inputAction(resources.inventory, {
@@ -581,11 +563,11 @@ export function ResourcePane(props: {
                               kind: sec(),
                             })}
                             style={{
-                              minHeight: 26,
-                              height: 26,
+                              minHeight: platform.idiom === 'terminal' ? 26 : 24,
+                              height: platform.idiom === 'terminal' ? 26 : 24,
                               paddingLeft: 8,
                               paddingRight: 4,
-                              borderRadius: radius(8),
+                              borderRadius: radius(7),
                               flexDirection: 'row',
                               alignItems: 'center',
                               justifyContent: 'flex-start',
@@ -598,9 +580,8 @@ export function ResourcePane(props: {
                                     : 'grab'
                                   : 'pointer',
                             }}
-                            hoverStyle={{ opacity: 0.9 }}
-                            activeStyle={{ opacity: 0.78 }}
-                            focusStyle={{ backgroundColor: C.pressed }}
+                            activeStyle={quietActiveStyle()}
+                            focusVisibleStyle={quietFocusStyle()}
                           >
                             <Icon
                               name={meta().icon}
@@ -704,12 +685,13 @@ export function ResourcePane(props: {
                 <Each of={tabs()} key={(tab) => tab.instance}>
                   {(tab, idx) => {
                     const selected = () => resources.active() === tab().instance;
-                    const shortTitle = () => tabDisplayTitle(tab());
+                    const parts = () => tabDisplayParts(tab());
+                    const tabLabel = () => (tab().kind === 'image' ? parts().full : tab().title);
                     const tabId = () => String(tab().instance);
                     const dragging = () => tabReorder.state()?.id === tabId();
                     const draggable = () => tabs().length > 1 || fileDrop(tab()) !== null;
                     const dragHandlers = tabReorder.draggableProps(tabId, () => ({
-                      label: shortTitle(),
+                      label: parts().full,
                       icon: tabIcon(tab()),
                       disabled: !draggable(),
                     }));
@@ -721,9 +703,14 @@ export function ResourcePane(props: {
                           flexDirection: 'row',
                           alignItems: 'center',
                           borderRadius: radius(8),
-                          backgroundColor: selected() ? layered(C.card, 'selected') : C.card,
+                          backgroundColor: selected() ? C.card : 'transparent',
+                          borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
+                          borderColor: selected() ? C.lineSoft : 'transparent',
                           opacity: dragging() ? 0.35 : 1,
                         }}
+                        hoverStyle={
+                          selected() ? undefined : { backgroundColor: stateLayer('hover') }
+                        }
                       >
                         <View
                           {...dragHandlers}
@@ -732,14 +719,7 @@ export function ResourcePane(props: {
                           <Tab
                             ref={
                               resources.openSections().length === 0 && idx() === 0
-                                ? (node) => {
-                                    firstControl = node;
-                                    if (resources.focusRequest()) {
-                                      resources.focusHandled();
-                                      if (props.docked || platform.idiom !== 'terminal')
-                                        node.focus();
-                                    }
-                                  }
+                                ? attachFirstControl
                                 : undefined
                             }
                             selected={selected()}
@@ -748,15 +728,15 @@ export function ResourcePane(props: {
                               instance: tab().instance,
                             })}
                             accessibilityLabel={tr('Preview {name}', {
-                              name: tab().title,
+                              name: tabLabel(),
                             })}
-                            tooltip={textTooltip(() => tab().title, 'bottom')}
+                            tooltip={textTooltip(tabLabel, 'bottom')}
                             style={{
-                              minHeight: 26,
-                              height: 26,
+                              minHeight: platform.idiom === 'terminal' ? 26 : 24,
+                              height: platform.idiom === 'terminal' ? 26 : 24,
                               paddingLeft: 8,
                               paddingRight: 4,
-                              borderRadius: radius(8),
+                              borderRadius: radius(7),
                               flexDirection: 'row',
                               alignItems: 'center',
                               justifyContent: 'flex-start',
@@ -764,9 +744,8 @@ export function ResourcePane(props: {
                               maxWidth: 192,
                               cursor: draggable() ? (dragging() ? 'grabbing' : 'grab') : 'pointer',
                             }}
-                            hoverStyle={{ opacity: 0.9 }}
-                            activeStyle={{ opacity: 0.78 }}
-                            focusStyle={{ backgroundColor: C.pressed }}
+                            activeStyle={quietActiveStyle()}
+                            focusVisibleStyle={quietFocusStyle()}
                           >
                             <Icon
                               name={tabIcon(tab())}
@@ -788,11 +767,23 @@ export function ResourcePane(props: {
                                   flexShrink: 1,
                                   minWidth: 0,
                                 },
-                                { numberOfLines: 1 },
+                                singleLineText,
                               ]}
                             >
-                              {shortTitle()}
+                              {parts().text}
                             </Text>
+                            <If when={Boolean(parts().badge)}>
+                              <Text
+                                style={{
+                                  ...captionTextStyle,
+                                  fontFamily: 'monospace',
+                                  color: C.muted,
+                                  flexShrink: 0,
+                                }}
+                              >
+                                {parts().badge!}
+                              </Text>
+                            </If>
                           </Tab>
                         </View>
                         <Button
@@ -801,9 +792,9 @@ export function ResourcePane(props: {
                             instance: tab().instance,
                           })}
                           accessibilityLabel={tr('Close {name}', {
-                            name: tab().title,
+                            name: tabLabel(),
                           })}
-                          tooltip={closeTabTooltip(() => tab().title, selected)}
+                          tooltip={closeTabTooltip(tabLabel, selected)}
                           style={{
                             width: 22,
                             height: 22,
@@ -940,12 +931,91 @@ export function ResourcePane(props: {
           </Button>
         </If>
       </View>
+    );
+  }
+
+  return (
+    <View
+      ref={(node) => {
+        resources.attach(node);
+      }}
+      onLayout={({ bounds }) => {
+        const scale = Math.max(0.5, fontScale());
+        const cellW = 13 * 0.6 * scale;
+        const cellH = 18 * scale;
+        const bodyW = bounds.size.width - (compact() ? 20 : 16);
+        const bodyH = bounds.size.height - PANEL_HEADER_HEIGHT - (compact() ? 12 : 49);
+        if (bodyW >= cellW * 2 && bodyH >= cellH) {
+          const cols = Math.max(2, Math.min(1024, Math.floor(bodyW / cellW)));
+          const rows = Math.max(
+            1,
+            Math.min(1024, Math.floor(65536 / cols), Math.floor(bodyH / cellH)),
+          );
+          resources.terminals.setInitialSize({ cols, rows });
+        }
+      }}
+      onFocusIn={() => {
+        if (props.hidden) return;
+        focused.set(true);
+        resources.setFocused(true);
+      }}
+      onFocusOut={() => {
+        focused.set(false);
+        resources.setFocused(false);
+      }}
+      style={{
+        flex: 1,
+        minHeight: 0,
+        backgroundColor: C.panel,
+      }}
+    >
+      <DragGhostOverlay
+        active={() => {
+          const sec = sectionReorder.state();
+          if (sec) {
+            return {
+              label: sec.label,
+              point: sec.point,
+              icon: sectionReorder.icon(),
+            };
+          }
+          const tab = tabReorder.state();
+          if (tab) {
+            return {
+              label: tab.label,
+              point: tab.point,
+              icon: tabReorder.icon(),
+            };
+          }
+          const file = treeDrag.state();
+          if (file)
+            return {
+              label: file.label,
+              point: file.point,
+              icon: treeDrag.icon(),
+            };
+          return null;
+        }}
+      />
+      <If when={!props.hidden}>
+        <If when={compact()} else={<BrowserHeader />}>
+          <CompactStageHeader
+            resources={resources}
+            docked={props.docked}
+            attachFirstControl={attachFirstControl}
+            sectionMeta={sectionMeta}
+            tabDisplayParts={tabDisplayParts}
+            tabIcon={tabIcon}
+          />
+        </If>
+      </If>
 
       {/* New Tab Launchpad */}
       <If when={resources.active() === 'launchpad'}>
         <StageLaunchpad
           sessionId={sessionId}
-          hideWorkspaceTools={resources.hideWorkspaceTools(sessionId)}
+          hideWorkspaceTools={() => resources.hideWorkspaceTools(sessionId)}
+          canOpenHumanQuickTerminal={() => resources.canOpenHumanQuickTerminal(sessionId)}
           reviewStore={resources.reviewStore}
           openTerminals={showTerminals('terminals')}
           openAgentTerminals={showTerminals('agent-terminals')}
@@ -1000,31 +1070,35 @@ export function ResourcePane(props: {
           style={{
             flex: 1,
             minHeight: 0,
-            padding: 8,
+            padding: compact() ? 0 : 8,
+            flexDirection: 'column',
             display: personal() ? 'flex' : 'none',
           }}
         >
           <PersonalTerminals
             model={resources.terminals}
-            cwd={resources.directory()}
-            active={personal}
-            openFile={(target, cwd, line, column) => {
-              if (sessionId !== null) {
-                resources.openTerminalFile(sessionId, target, cwd, line, column);
-              }
-            }}
-            askAgent={
-              sessionId !== null && resources.canPrompt()
-                ? (quote) => {
-                    resources.deliverPrompt(sessionId, { quotes: [quote] }, 'insert');
-                  }
-                : undefined
+            cwd={() => (resources.humanOnlyTerminal() ? undefined : resources.directory())}
+            compact={compact()}
+            active={() => visible() && personal()}
+            humanOnly={resources.humanOnlyTerminal}
+            canAskAgent={() =>
+              !resources.humanOnlyTerminal() && sessionId !== null && resources.canPrompt()
             }
+            openFile={(target, cwd, line, column) => {
+              if (resources.humanOnlyTerminal() || sessionId === null) return;
+              resources.openTerminalFile(sessionId, target, cwd, line, column);
+            }}
+            askAgent={(quote) => {
+              if (resources.humanOnlyTerminal() || sessionId === null || !resources.canPrompt()) {
+                return;
+              }
+              resources.deliverPrompt(sessionId, { quotes: [quote] }, 'insert');
+            }}
           />
         </View>
       </If>
 
-      <TerminalCloseConfirmDialog model={resources.terminals} />
+      <TerminalCloseConfirmDialog model={resources.terminals} hidden={props.hidden} />
 
       {/* Agent Commands inventory & live output viewer */}
       <If when={agent()}>
@@ -1036,7 +1110,9 @@ export function ResourcePane(props: {
               finished={resources.finishedAgentTerminals()}
               open={resources.showTerminal}
               openShellInDir={
-                sessionId !== null ? (cwd) => resources.openShellInDir(sessionId, cwd) : undefined
+                sessionId !== null && platform.os !== 'web'
+                  ? (cwd) => resources.openShellInDir(sessionId, cwd)
+                  : undefined
               }
             />
           </If>
@@ -1049,6 +1125,7 @@ export function ResourcePane(props: {
               return (
                 <Terminal
                   model={model}
+                  active={() => visible() && agent()}
                   back={resources.terminals.clearAgent}
                   actions={{
                     fontSize: resources.terminals.fontSize,
@@ -1098,7 +1175,7 @@ export function ResourcePane(props: {
                     ),
                   tabKey: current.tabKey,
                   params: current.params,
-                  active: () => resources.shown() && resources.active() === current.instance,
+                  active: () => visible() && resources.active() === current.instance,
                   docked: () => props.docked,
                   fullscreen: resources.fullscreen,
                   stage: {
@@ -1235,7 +1312,17 @@ export function ResourcePane(props: {
             );
           return (
             <View style={{ flex: 1, minHeight: 0, padding: 8 }}>
-              <OriginalImage image={current.image} openImageViewer={openImageViewer} />
+              <OriginalImage
+                image={current.image}
+                displayTitle={() => tabDisplayParts(current).full}
+                active={() =>
+                  visible() &&
+                  !resources.blocked() &&
+                  resources.imageViewer() === null &&
+                  resources.overlays().length === 0
+                }
+                openImageViewer={openImageViewer}
+              />
             </View>
           );
         }}
@@ -1266,24 +1353,195 @@ export function ResourcePane(props: {
   );
 }
 
+function OriginalImageCanvas(props: {
+  uri: string;
+  displayTitle(): string;
+  active(): boolean;
+  onError(message: string): void;
+  openImageViewer: OpenImageViewer;
+}) {
+  const resolvedUri = signal<string | null>(null);
+  let mounted = true;
+  let fullscreenButton: ViewRef | undefined;
+  cleanup(() => {
+    mounted = false;
+  });
+  const canvas = createImageCanvas(() => ({ uri: props.uri, title: props.displayTitle() }), {
+    inline: true,
+    loaded(_value, resolved) {
+      if (!mounted) return;
+      if (resolved) resolvedUri.set(resolved);
+    },
+    failed(message) {
+      if (mounted) props.onError(message);
+    },
+  });
+  effect(() => {
+    if (!props.active() || !canvas.size() || hasOpenModalSurface()) return;
+    const uri = props.uri;
+    const unbind = keymap.bind(
+      {
+        plus: () => canvas.control({ uri, kind: 'in' }),
+        'shift+plus': () => canvas.control({ uri, kind: 'in' }),
+        minus: () => canvas.control({ uri, kind: 'out' }),
+        '0': () => canvas.control({ uri, kind: 'fit' }),
+        '1': () => canvas.control({ uri, kind: 'actual' }),
+      },
+      { when: 'notEditing', repeat: true },
+    );
+    cleanup(unbind);
+  });
+  const openFullscreen = () => {
+    const dimensions = canvas.size();
+    if (!mounted || !dimensions) return;
+    const original = fullscreenButton;
+    props.openImageViewer(
+      {
+        uri: resolvedUri() ?? props.uri,
+        width: dimensions.width,
+        height: dimensions.height,
+        title: props.displayTitle(),
+      },
+      () => {
+        if (!mounted || !original || fullscreenButton !== original) return false;
+        original.focus();
+        return true;
+      },
+    );
+  };
+  const controlButtonStyle = () => ({
+    width: 28,
+    height: 28,
+    borderRadius: radius(8),
+    alignItems: 'center' as const,
+    justifyContent: 'center' as const,
+    flexShrink: 0,
+  });
+  return (
+    <View style={{ flex: 1, minHeight: 0, gap: 8 }}>
+      <canvas.Canvas />
+      <View
+        testID="image-preview-footer"
+        style={{
+          height: 32,
+          flexShrink: 0,
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 8,
+        }}
+      >
+        <Text
+          testID="image-preview-dimensions"
+          style={[
+            {
+              ...captionTextStyle,
+              fontFamily: 'monospace',
+              flex: 1,
+              minWidth: 0,
+              color: C.muted,
+            },
+            singleLineText,
+          ]}
+        >
+          {canvas.size() ? `${canvas.size()!.width} × ${canvas.size()!.height}` : ''}
+        </Text>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0 }}>
+          <Button
+            pressScale="icon"
+            accessibilityLabel={tr('Zoom image out')}
+            tooltip={textTooltip(() => shortcut(tr('Zoom image out'), 'minus'))}
+            disabled={!canvas.size()}
+            onPress={() => canvas.control({ uri: props.uri, kind: 'out' })}
+            style={controlButtonStyle()}
+          >
+            <Icon name="minus" size={14} color={C.secondary} />
+          </Button>
+          <Button
+            testID="image-preview-zoom-toggle"
+            accessibilityLabel={
+              canvas.nextToggleKind() === 'actual'
+                ? tr('Show image at actual size')
+                : tr('Fit image to window')
+            }
+            tooltip={textTooltip(() =>
+              canvas.nextToggleKind() === 'actual'
+                ? shortcut(tr('Show image at actual size'), '1')
+                : shortcut(tr('Fit image to window'), '0'),
+            )}
+            disabled={!canvas.size()}
+            onPress={canvas.toggleZoom}
+            style={{
+              height: 28,
+              minWidth: 48,
+              paddingHorizontal: 6,
+              borderRadius: radius(8),
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+            }}
+          >
+            <Text
+              style={{
+                ...captionTextStyle,
+                fontFamily: 'monospace',
+                color: C.secondary,
+              }}
+            >
+              {canvas.size() ? `${canvas.zoomPercent()}%` : ''}
+            </Text>
+          </Button>
+          <Button
+            pressScale="icon"
+            accessibilityLabel={tr('Zoom image in')}
+            tooltip={textTooltip(() => shortcut(tr('Zoom image in'), 'plus'))}
+            disabled={!canvas.size()}
+            onPress={() => canvas.control({ uri: props.uri, kind: 'in' })}
+            style={controlButtonStyle()}
+          >
+            <Icon name="plus" size={14} color={C.secondary} />
+          </Button>
+          <View
+            style={{
+              width: 1,
+              height: 14,
+              backgroundColor: C.lineSoft,
+              marginHorizontal: 2,
+              flexShrink: 0,
+            }}
+          />
+          <Button
+            ref={(node) => {
+              fullscreenButton = node;
+            }}
+            pressScale="icon"
+            accessibilityLabel={tr('Open image full screen')}
+            tooltip={textTooltip(() => tr('Open full screen'))}
+            disabled={!canvas.size()}
+            onPress={openFullscreen}
+            style={controlButtonStyle()}
+          >
+            <Icon name="expand" size={14} color={C.secondary} />
+          </Button>
+        </View>
+      </View>
+    </View>
+  );
+}
+
 function OriginalImage(props: {
   image: Pick<ImagePreview, 'uri'> & {
     title?: string;
     externalUrl?: string;
     hostname?: string;
   };
+  displayTitle(): string;
+  active(): boolean;
   openImageViewer: OpenImageViewer;
 }) {
   const host = useHost();
   const error = signal('');
   const attempt = signal(0);
-  const size = signal<{ width: number; height: number } | null>(null);
-  const resolvedUri = signal<string | null>(null);
-  let mounted = true;
-  cleanup(() => {
-    mounted = false;
-  });
-  const displayTitle = () => props.image.title || tr('Original image');
+  const showSourceHeader = () => Boolean(props.image.externalUrl || props.image.hostname);
   const openExternal = () => {
     const url = props.image.externalUrl;
     if (!url) return;
@@ -1297,45 +1555,47 @@ function OriginalImage(props: {
   };
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 8 }}>
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <Text
-            style={[
-              { ...captionTextStyle, color: C.secondary, fontWeight: fontWeights.medium },
-              { numberOfLines: 1 },
-            ]}
-          >
-            {props.image.title || tr('Image preview')}
-          </Text>
-          <If when={Boolean(props.image.hostname)}>
+      <If when={showSourceHeader()}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
             <Text
-              tooltip={textTooltip(() => props.image.externalUrl ?? props.image.hostname!)}
-              style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}
+              style={[
+                { ...captionTextStyle, color: C.secondary, fontWeight: fontWeights.medium },
+                { numberOfLines: 1 },
+              ]}
             >
-              {props.image.hostname!}
+              {props.displayTitle()}
             </Text>
+            <If when={Boolean(props.image.hostname)}>
+              <Text
+                tooltip={textTooltip(() => props.image.externalUrl ?? props.image.hostname!)}
+                style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}
+              >
+                {props.image.hostname!}
+              </Text>
+            </If>
+          </View>
+          <If when={Boolean(props.image.externalUrl)}>
+            <Button
+              accessibilityLabel={tr('Open in browser')}
+              tooltip={textTooltip(() => tr('Open in browser'))}
+              onPress={inputAction(openExternal, null)}
+              style={{
+                ...controlStyle(),
+                minHeight: 28,
+                paddingHorizontal: 8,
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 5,
+              }}
+              focusStyle={quietFocusStyle()}
+            >
+              <Icon name="arrow" size={13} color={C.secondary} />
+              <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Open in browser')}</Text>
+            </Button>
           </If>
         </View>
-        <If when={Boolean(props.image.externalUrl)}>
-          <Button
-            accessibilityLabel={tr('Open in browser')}
-            tooltip={textTooltip(() => tr('Open in browser'))}
-            onPress={inputAction(openExternal, null)}
-            style={{
-              ...controlStyle(),
-              minHeight: 28,
-              paddingHorizontal: 8,
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 5,
-            }}
-            focusStyle={quietFocusStyle()}
-          >
-            <Icon name="arrow" size={13} color={C.secondary} />
-            <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Open in browser')}</Text>
-          </Button>
-        </If>
-      </View>
+      </If>
       <If
         when={!error()}
         else={
@@ -1345,8 +1605,6 @@ function OriginalImage(props: {
             title={error()}
             retry={() => {
               error.set('');
-              size.set(null);
-              resolvedUri.set(null);
               attempt.set(attempt() + 1);
             }}
             secondaryAction={
@@ -1359,36 +1617,15 @@ function OriginalImage(props: {
       >
         <Each of={[attempt()]} key={(n) => n}>
           {() => (
-            <PreviewImageCanvas
+            <OriginalImageCanvas
               uri={props.image.uri}
-              title={displayTitle()}
-              onLoad={(value, resolved) => {
-                if (!mounted) return;
-                size.set(value);
-                if (resolved) resolvedUri.set(resolved);
-              }}
-              onError={(message) => {
-                if (mounted) error.set(message);
-              }}
+              displayTitle={props.displayTitle}
+              active={props.active}
+              onError={(message) => error.set(message)}
+              openImageViewer={props.openImageViewer}
             />
           )}
         </Each>
-        <If when={size()}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-            <Text style={{ ...captionTextStyle, flex: 1, color: C.muted }}>
-              {size()!.width} × {size()!.height} · {displayTitle()}
-            </Text>
-            <ImageViewerButton
-              open={props.openImageViewer}
-              image={{
-                uri: resolvedUri() ?? props.image.uri,
-                width: size()!.width,
-                height: size()!.height,
-                title: displayTitle(),
-              }}
-            />
-          </View>
-        </If>
       </If>
     </View>
   );

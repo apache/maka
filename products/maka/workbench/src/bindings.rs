@@ -22,12 +22,11 @@
 mod app_icons;
 mod assets;
 mod browser_export;
-mod community;
 mod diagrams;
 mod dictation;
-mod exchange_rates;
 mod file_search;
 mod files;
+mod input_source;
 mod links;
 mod media_viewer;
 mod message_export;
@@ -665,7 +664,6 @@ fn register_space_web_scheme() {
 pub fn ui_registry() -> Registry {
     let mut registry = Registry::ui_set("maka/host");
     registry.register::<crate::composer_input::ComposerInput>();
-    registry.register::<crate::live_image::LiveImage>();
     registry.register::<crate::composer_input::file::MarkdownFileEditor>();
     registry.class::<crate::composer_input::ComposerInputState>();
     registry.register::<uploads::AttachmentPicker>();
@@ -1253,7 +1251,7 @@ impl ApplicationHost {
                 write.endpoint == "agent"
                     && matches!(
                         write.method.as_str(),
-                        "create" | "send" | "respond" | "openBot"
+                        "create" | "send" | "respond" | "openBaka"
                     )
             });
             serde_json::to_value(writes).map_err(|error| error.to_string())
@@ -1438,28 +1436,6 @@ impl ApplicationHost {
         remote_access::leave_maka_server(this, role).await
     }
 
-    pub async fn community_plugins(
-        this: Instance<Self>,
-        query: String,
-        page: u32,
-        locale: String,
-    ) -> Result<community::Page, String> {
-        let owner = this.with(|host| host.owner.clone());
-        drop(this);
-        execute(owner, community::search(query, page, locale)).await
-    }
-
-    pub async fn community_room_plugins(
-        this: Instance<Self>,
-        query: String,
-        page: u32,
-        locale: String,
-    ) -> Result<community::Page, String> {
-        let owner = this.with(|host| host.owner.clone());
-        drop(this);
-        execute(owner, community::search_room(query, page, locale)).await
-    }
-
     pub fn register_space_web_assets(
         &self,
         space_id: String,
@@ -1487,24 +1463,6 @@ impl ApplicationHost {
 
     pub fn unregister_space_web_assets(&self, mount_id: String) {
         self.web_mounts.unregister(&mount_id);
-    }
-
-    pub async fn community_plugin(
-        this: Instance<Self>,
-        repo: String,
-        locale: String,
-    ) -> Result<community::Repository, String> {
-        let owner = this.with(|host| host.owner.clone());
-        drop(this);
-        execute(owner, community::inspect(repo, locale)).await
-    }
-
-    pub async fn exchange_rates(
-        this: Instance<Self>,
-    ) -> Result<exchange_rates::ExchangeRates, String> {
-        let owner = this.with(|host| host.owner.clone());
-        drop(this);
-        execute(owner, exchange_rates::fetch()).await
     }
 
     pub async fn installed_applications(
@@ -1691,6 +1649,21 @@ impl ApplicationHost {
         execute(owner, quick_tools::frontmost_application()).await
     }
 
+    pub async fn list_input_sources(this: Instance<Self>) -> Vec<input_source::InputSourceInfo> {
+        drop(this);
+        input_source::list_input_sources().await
+    }
+
+    pub async fn current_input_source(this: Instance<Self>) -> Option<String> {
+        drop(this);
+        input_source::current_input_source().await
+    }
+
+    pub async fn select_input_source(this: Instance<Self>, id: String) -> bool {
+        drop(this);
+        input_source::select_input_source(id).await
+    }
+
     pub async fn clipboard_text_change(
         this: Instance<Self>,
         seen: Option<f64>,
@@ -1828,18 +1801,20 @@ impl ApplicationHost {
         Ok(())
     }
 
-    pub fn markdown_link(&self, target: String) -> Result<links::MarkdownLink, String> {
-        links::markdown_link(&target)
-    }
-
     /// Convert diagram labels to paths locally; NSH keeps its existing SVG loader.
-    pub async fn diagram_image(this: Instance<Self>, svg: String) -> Result<String, String> {
+    pub async fn diagram_image(
+        this: Instance<Self>,
+        svg: String,
+        reject_omitted_images: Option<bool>,
+    ) -> Result<String, String> {
         let owner = this.with(|host| host.owner.clone());
         drop(this);
         execute(owner, async move {
-            tokio::task::spawn_blocking(move || diagrams::image(&svg))
-                .await
-                .map_err(|error| format!("Diagram worker failed: {error}"))?
+            tokio::task::spawn_blocking(move || {
+                diagrams::image(&svg, reject_omitted_images.unwrap_or_default())
+            })
+            .await
+            .map_err(|error| format!("Diagram worker failed: {error}"))?
         })
         .await
     }

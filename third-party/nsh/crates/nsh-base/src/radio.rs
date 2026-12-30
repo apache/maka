@@ -181,12 +181,14 @@ pub struct RadioGroupProps {
 #[component]
 pub fn RadioGroup(props: RadioGroupProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     let axis = props.axis.get_untracked();
+    let root = (axis != Some(Axis::Vertical)).then(element_ref);
     provide_context(RadioGroupContext(
-        Roving::new(Pattern::Radios(axis)),
+        Roving::new(Pattern::Radios(axis), root),
         props.accessibility_described_by,
         props.invalid,
     ));
     view()
+        .when_some(root, |v, r| v.element_ref(&r))
         .role(AccessibilityRole::Radiogroup)
         .optional_label(props.accessibility_label)
         .accessibility_orientation(axis)

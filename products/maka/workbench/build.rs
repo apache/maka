@@ -24,13 +24,16 @@ fn main() {
         cc::Build::new()
             .file(source)
             .flag("-fobjc-arc")
+            .flag_if_supported("-fno-objc-msgsend-class-selector-stubs")
             .compile("maka_dictation");
         for framework in [
             "ApplicationServices",
             "AVFoundation",
             "AppKit",
             "AudioToolbox",
+            "Carbon",
             "CoreAudio",
+            "CoreFoundation",
             "Security",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");

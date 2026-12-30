@@ -796,7 +796,7 @@ impl RoomHome {
                     incoming = endpoint.accept() => {
                         let incoming = incoming.ok_or("Room endpoint closed")?;
                         let Ok(permit) = slots.clone().try_acquire_owned() else {
-                            let _ = incoming.refuse();
+                            incoming.refuse();
                             continue;
                         };
                         let home = home.clone();
@@ -1120,9 +1120,7 @@ impl RoomHome {
             } => {
                 let mut core = rooms.guest_core(peer, &membership_id, request).await;
                 if let Ok(core) = &mut core {
-                    for space in &mut core.layout.spaces {
-                        space.config = serde_json::json!({});
-                    }
+                    maka_agent_state::room::strip_guest_layout(&mut core.layout);
                 }
                 reply(io, core).await
             }
@@ -1216,7 +1214,14 @@ impl RoomHome {
                             result = self.send_attachment(io,(mime_type,bytes),scope,&relative_path) => result,
                         }
                     }
-                    result => reply(io, result).await,
+                    mut result => {
+                        if let Ok(page) = &mut result
+                            && let Some(layout) = &mut page.layout
+                        {
+                            maka_agent_state::room::strip_guest_layout(layout);
+                        }
+                        reply(io, result).await
+                    }
                 }
             }
             Stream::Events { membership_id } => {

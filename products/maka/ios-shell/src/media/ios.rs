@@ -17,19 +17,20 @@
  * under the License.
  */
 
-pub(super) mod quick_look;
+pub(crate) mod quick_look;
 
-use super::{
-    Loaded, MediaBlob, Selection, Source, StagedFile, UploadFile, check_size, error, exported_video,
-};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
+use maka_mobile_core::media::{
+    MediaBlob, MediaLoaded as Loaded, MediaSelection as Selection, MediaSource as Source,
+    StagedFile, UploadFile, check_size, error, exported_video,
+};
 use nsh_core::{element::JsError, geometry::DevicePixels, picker::PickRequest};
 use objc2::{
     ClassType, DefinedClass, Encode, Encoding, MainThreadMarker, MainThreadOnly, RefEncode,
     define_class, msg_send,
     rc::{Allocated, Retained, autoreleasepool},
-    runtime::{AnyClass, AnyObject, Bool},
+    runtime::{AnyClass, AnyObject, Bool, ProtocolObject},
 };
 use objc2_av_foundation::{
     AVAsset, AVAssetExportPresetMediumQuality, AVAssetExportSession, AVAssetExportSessionStatus,
@@ -43,12 +44,16 @@ use objc2_foundation::{
 use objc2_ui_kit::{
     UIActivityType, UIActivityViewController, UIApplication, UIImage, UIImagePickerController,
     UIImagePickerControllerMediaURL, UIImagePickerControllerOriginalImage,
-    UIImagePickerControllerSourceType, UISceneActivationState, UIViewController, UIWindowScene,
+    UIImagePickerControllerSourceType, UISceneActivationState, UIViewController,
+    UIViewControllerTransitionCoordinator, UIViewControllerTransitionCoordinatorContext,
+    UIWindowScene,
 };
 use serde_json::json;
 use std::{
     cell::RefCell,
     path::Path,
+    ptr::NonNull,
+    rc::Rc,
     sync::{Arc, Mutex, OnceLock, mpsc},
     time::Duration,
 };
@@ -74,15 +79,30 @@ fn root_presenter(mtm: MainThreadMarker) -> Result<Retained<UIViewController>, J
         .ok_or_else(|| error("No active window"))
 }
 
-fn presenter(mtm: MainThreadMarker) -> Result<Retained<UIViewController>, JsError> {
+enum Presenter {
+    Ready(Retained<UIViewController>),
+    Dismissing {
+        top: Retained<UIViewController>,
+        leaving: Retained<UIViewController>,
+    },
+}
+
+fn find_presenter(mtm: MainThreadMarker) -> Result<Presenter, JsError> {
     let mut top = root_presenter(mtm)?;
     while let Some(next) = top.presentedViewController() {
         if next.isBeingDismissed() {
-            return Err(error("Presentation in transition"));
+            return Ok(Presenter::Dismissing { top, leaving: next });
         }
         top = next;
     }
-    Ok(top)
+    Ok(Presenter::Ready(top))
+}
+
+fn presenter(mtm: MainThreadMarker) -> Result<Retained<UIViewController>, JsError> {
+    match find_presenter(mtm)? {
+        Presenter::Ready(top) => Ok(top),
+        Presenter::Dismissing { .. } => Err(error("Presentation in transition")),
+    }
 }
 
 type PickReply = oneshot::Sender<Result<Vec<Selection>, JsError>>;
@@ -197,7 +217,7 @@ fn library(_: MainThreadMarker, limit: u32) -> Result<Retained<UIViewController>
     }
 }
 
-pub(super) async fn pick(use_camera: bool, limit: u32) -> Result<Vec<Selection>, JsError> {
+pub(crate) async fn pick(use_camera: bool, limit: u32) -> Result<Vec<Selection>, JsError> {
     let (tx, rx) = oneshot::channel();
     DispatchQueue::main().exec_async(move || {
         let mtm = MainThreadMarker::new().expect("main queue");
@@ -252,7 +272,7 @@ fn selection(video: bool, name: &str) -> (Selection, LoadReply) {
             name,
             video,
             loaded: Some(loaded),
-            transfer: None,
+            on_drop: None,
             original: None,
         },
         tx,
@@ -306,12 +326,12 @@ fn library_item(provider: &NSItemProvider) -> Selection {
             if video {
                 inspect(Arc::new(file))
             } else {
-                if file.path.metadata().map_err(error)?.len()
+                if file.path().metadata().map_err(error)?.len()
                     > nsh_platform_ios::file_budget::CAPACITY as u64
                 {
                     return Err(error("Not enough photo memory").with_code("memory"));
                 }
-                photo(std::fs::read(file.path).map_err(error)?, &name)
+                photo(std::fs::read(file.path()).map_err(error)?, &name)
             }
         });
     });
@@ -321,9 +341,19 @@ fn library_item(provider: &NSItemProvider) -> Selection {
         NSString::from_str("public.image")
     };
     // SAFETY: the provider copies the block; its captures are Send + Sync.
-    item.transfer = Some(unsafe {
+    let progress = unsafe {
         provider.loadFileRepresentationForTypeIdentifier_completionHandler(&uti, &handler)
-    });
+    };
+    let progress = dispatch2::MainThreadBound::new(
+        progress,
+        MainThreadMarker::new().expect("PHPicker callback runs on main thread"),
+    );
+    item.on_drop = Some(Box::new(move || {
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            progress.get(mtm).cancel();
+        });
+    }));
     item
 }
 
@@ -347,7 +377,7 @@ fn capture(info: &NSDictionary<NSString, AnyObject>) -> Result<Selection, JsErro
         // Take ownership before dismissing the picker. Both paths are in the
         // app's temporary directory, so this moves a directory entry, not video bytes.
         let file = Arc::new(StagedFile::new("Video.mov")?);
-        std::fs::rename(path, &file.path).map_err(error)?;
+        std::fs::rename(path, file.path()).map_err(error)?;
         item.original = Some(file.clone());
         prepare(tx, move || inspect(file));
         Ok(item)
@@ -421,7 +451,7 @@ fn file_url(path: &Path) -> Retained<NSURL> {
 
 fn inspect(file: Arc<StagedFile>) -> Result<Loaded, JsError> {
     // SAFETY: the local asset is immutable and confined to the media worker.
-    let asset = unsafe { AVAsset::assetWithURL(&file_url(&file.path)) };
+    let asset = unsafe { AVAsset::assetWithURL(&file_url(file.path())) };
     // SAFETY: AVAsset.duration returns the CMTime layout defined above.
     let time: Time = unsafe { msg_send![&asset, duration] };
     if time.flags & 0x1d != 1 || time.scale <= 0 || time.value <= 0 {
@@ -486,7 +516,7 @@ fn thumbnail(asset: &AVAsset) -> Result<String, JsError> {
     ))
 }
 
-pub(super) fn export(path: &Path, cancel: CancellationToken) -> Result<UploadFile, JsError> {
+pub(crate) fn export(path: &Path, cancel: CancellationToken) -> Result<UploadFile, JsError> {
     let file = StagedFile::new("clip.mp4")?;
     let (tx, rx) = mpsc::channel();
     // SAFETY: immutable local asset, fresh output URL, and a copied Send completion.
@@ -503,7 +533,7 @@ pub(super) fn export(path: &Path, cancel: CancellationToken) -> Result<UploadFil
             return Err(error("MP4 export unsupported"));
         }
         session.setOutputFileType(Some(mp4));
-        session.setOutputURL(Some(&file_url(&file.path)));
+        session.setOutputURL(Some(&file_url(file.path())));
         session.setShouldOptimizeForNetworkUse(true);
         session.setMetadataItemFilter(Some(&AVMetadataItemFilter::metadataItemFilterForSharing()));
         session.exportAsynchronouslyWithCompletionHandler(&RcBlock::new(move || {
@@ -534,51 +564,92 @@ pub(super) fn export(path: &Path, cancel: CancellationToken) -> Result<UploadFil
     exported_video(file)
 }
 
-pub(super) async fn share(file: Arc<StagedFile>) -> Result<(), JsError> {
+fn present_share(
+    mtm: MainThreadMarker,
+    file: Arc<StagedFile>,
+    tx: oneshot::Sender<Result<(), JsError>>,
+    allow_wait: bool,
+) {
+    let top = match find_presenter(mtm) {
+        Ok(Presenter::Ready(top)) => top,
+        Ok(Presenter::Dismissing { top, leaving }) => {
+            if allow_wait
+                && let Some(coordinator) = leaving
+                    .transitionCoordinator()
+                    .or_else(|| top.transitionCoordinator())
+            {
+                let pending = Rc::new(RefCell::new(Some((file, tx))));
+                let next = pending.clone();
+                let done = RcBlock::new(
+                    move |_: NonNull<
+                        ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>,
+                    >| {
+                        let Some((file, tx)) = next.borrow_mut().take() else {
+                            return;
+                        };
+                        DispatchQueue::main().exec_async(move || {
+                            let mtm = MainThreadMarker::new().expect("main queue");
+                            present_share(mtm, file, tx, false);
+                        });
+                    },
+                );
+                if coordinator.animateAlongsideTransition_completion(None, Some(&done)) {
+                    return;
+                }
+                if let Some((_, tx)) = pending.borrow_mut().take() {
+                    let _ = tx.send(Err(error("Presentation in transition")));
+                }
+                return;
+            }
+            let _ = tx.send(Err(error("Presentation in transition")));
+            return;
+        }
+        Err(err) => {
+            let _ = tx.send(Err(err));
+            return;
+        }
+    };
+    let Some(view) = top.view() else {
+        let _ = tx.send(Err(error("No view for sharing")));
+        return;
+    };
+    let url = file_url(file.path());
+    let items = NSArray::<AnyObject>::from_slice(&[&url]);
+    let tx = RefCell::new(Some(tx));
+    let done = RcBlock::new(
+        move |_: *mut UIActivityType, _: Bool, _: *mut NSArray, err: *mut NSError| {
+            let _keep_alive = &file;
+            // SAFETY: UIKit lends the optional NSError for the duration of the callback.
+            let result = unsafe { err.as_ref() }
+                .map_or(Ok(()), |err| Err(error(err.localizedDescription())));
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(result);
+            }
+        },
+    );
+    // SAFETY: a local NSURL is a valid activity item; UIKit copies this completion block.
+    let activity = unsafe {
+        let activity = UIActivityViewController::initWithActivityItems_applicationActivities(
+            UIActivityViewController::alloc(mtm),
+            &items,
+            None,
+        );
+        activity.setCompletionWithItemsHandler(RcBlock::as_ptr(&done));
+        activity
+    };
+    if let Some(popover) = activity.popoverPresentationController() {
+        popover.setSourceView(Some(&view));
+        let bounds = view.bounds();
+        popover.setSourceRect(CGRect::new(bounds.mid(), CGSize::new(1.0, 1.0)));
+    }
+    top.presentViewController_animated_completion(&activity, true, None);
+}
+
+pub(crate) async fn share(file: Arc<StagedFile>) -> Result<(), JsError> {
     let (tx, rx) = oneshot::channel();
     DispatchQueue::main().exec_async(move || {
         let mtm = MainThreadMarker::new().expect("main queue");
-        let top = match presenter(mtm) {
-            Ok(top) => top,
-            Err(err) => {
-                let _ = tx.send(Err(err));
-                return;
-            }
-        };
-        let Some(view) = top.view() else {
-            let _ = tx.send(Err(error("No view for sharing")));
-            return;
-        };
-        let url = file_url(&file.path);
-        let items = NSArray::<AnyObject>::from_slice(&[&url]);
-        let tx = RefCell::new(Some(tx));
-        let done = RcBlock::new(
-            move |_: *mut UIActivityType, _: Bool, _: *mut NSArray, err: *mut NSError| {
-                let _keep_alive = &file;
-                // SAFETY: UIKit lends the optional NSError for the duration of the callback.
-                let result = unsafe { err.as_ref() }
-                    .map_or(Ok(()), |err| Err(error(err.localizedDescription())));
-                if let Some(tx) = tx.take() {
-                    let _ = tx.send(result);
-                }
-            },
-        );
-        // SAFETY: a local NSURL is a valid activity item; UIKit copies this completion block.
-        let activity = unsafe {
-            let activity = UIActivityViewController::initWithActivityItems_applicationActivities(
-                UIActivityViewController::alloc(mtm),
-                &items,
-                None,
-            );
-            activity.setCompletionWithItemsHandler(RcBlock::as_ptr(&done));
-            activity
-        };
-        if let Some(popover) = activity.popoverPresentationController() {
-            popover.setSourceView(Some(&view));
-            let bounds = view.bounds();
-            popover.setSourceRect(CGRect::new(bounds.mid(), CGSize::new(1.0, 1.0)));
-        }
-        top.presentViewController_animated_completion(&activity, true, None);
+        present_share(mtm, file, tx, true);
     });
     rx.await.map_err(error)?
 }

@@ -483,15 +483,15 @@ function Pages() {
     <Card icon="nav" title="Pages and dialogs" subtitle="transitionShader">
       <View style={{ gap: 10 }}>
         <View style={{ flexDirection: "row", gap: 8 }}>
-          <Button flex={1} label="Push a page" onPress={() => nav.push({ name: "page", page: IrisPage })} />
-          <Button flex={1} label="Open a dialog" onPress={() => open.set(true)} />
+          <Button variant="secondary" flex={1} label="Push a page" onPress={() => nav.push({ name: "page", page: IrisPage })} />
+          <Button variant="secondary" flex={1} label="Open a dialog" onPress={() => open.set(true)} />
         </View>
         <Caption label="They come and go through an iris instead of the platform's animation." />
         <Dialog open={open()} transitionShader={{ source: IRIS, duration: 600 }} onOpenChange={({ open: o }) => !o && open.set(false)} style={{ flex: 1 }}>
           <View style={{ flex: 1, backgroundColor: "rgba(0,0,0,0.45)", alignItems: "center", justifyContent: "center", padding: 24 }}>
             <View style={{ width: 300, height: 200, gap: 12 }}>
               <Tile title="Dialog" note="Presented through the iris" photo={photoUrl("liftoff")} />
-              <Button label="Close" onPress={() => open.set(false)} />
+              <Button variant="secondary" label="Close" onPress={() => open.set(false)} />
             </View>
           </View>
         </Dialog>

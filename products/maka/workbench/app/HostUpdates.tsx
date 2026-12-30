@@ -20,7 +20,13 @@
 import { Scroll, Text, effect, signal } from 'nsh';
 import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { tr } from './locale';
-import { SettingsButton, SettingsProblem, SettingsRow, SettingsSwitch } from './SettingsPage';
+import {
+  SettingsButton,
+  SettingsProblem,
+  SettingsRow,
+  SettingsSection,
+  SettingsSwitch,
+} from './SettingsPage';
 import { C, captionTextStyle } from './ui';
 
 type UpdateTarget = { deploymentId: string; configRevision: number; policyRevision: number };
@@ -118,8 +124,13 @@ export function HostUpdates({
       operation.set(null);
     }
   };
-  const refresh = () => void run({ kind: 'status' });
-  const cancel = () => (confirming() ? confirming.set(null) : close());
+  const refresh = () => {
+    void run({ kind: 'status' });
+  };
+  const cancel = () => {
+    if (confirming()) confirming.set(null);
+    else close();
+  };
   effect(() => {
     if (busy() || !pending()) return;
     const timer = setTimeout(refresh, 3000);
@@ -166,7 +177,7 @@ export function HostUpdates({
         </If>
         <If when={status()}>
           {(current) => (
-            <>
+            <SettingsSection>
               <SettingsRow
                 line={false}
                 label={tr('Version {version}', { version: current().currentVersion })}
@@ -189,13 +200,13 @@ export function HostUpdates({
                   label={tr('Automatically install nightly updates')}
                   checked={current().policy === 'nightly'}
                   disabled={busy() || pending()}
-                  onPress={() =>
+                  onPress={() => {
                     void run({
                       kind: 'setPolicy',
                       target: current().target,
                       policy: current().policy === 'manual' ? 'nightly' : 'manual',
-                    })
-                  }
+                    });
+                  }}
                 />
               </If>
               <If when={current().availableVersion}>
@@ -208,14 +219,14 @@ export function HostUpdates({
                           label={tr('Update')}
                           tone="primary"
                           disabled={busy()}
-                          onPress={() =>
+                          onPress={() => {
                             confirming.set({
                               kind: 'apply',
                               target: current().target,
                               version: version(),
                               whenIdle: true,
-                            })
-                          }
+                            });
+                          }}
                         />
                       </If>
                     }
@@ -234,7 +245,7 @@ export function HostUpdates({
                   />
                 )}
               </If>
-            </>
+            </SettingsSection>
           )}
         </If>
       </Scroll>
@@ -269,6 +280,7 @@ export function HostUpdates({
               <SettingsButton
                 label={request().whenIdle ? tr('Update when idle') : tr('Update now')}
                 tone={request().whenIdle ? 'primary' : 'danger'}
+                disabled={busy()}
                 onPress={() => void run(request())}
               />
             </>

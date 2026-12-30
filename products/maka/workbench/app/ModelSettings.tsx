@@ -115,7 +115,7 @@ import {
   controlStyle,
   controlDisabledStyle,
   layered,
-  lineWidth,
+  insetPanelShadow,
   motion,
   radius,
   sectionHeaderTextStyle,
@@ -144,7 +144,7 @@ const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> 
   dictation: 'mic',
   connections: 'cpu',
   memory: 'thinking',
-  roles: 'bot',
+  roles: 'baka',
   skills: 'book',
   mcp: 'link',
   'web-search': 'search',
@@ -351,13 +351,26 @@ export function ModelSettings(props: {
     cleanup(props.input.attach({ leave, busy }));
   }
   const choose = (request: { from: string | null; to: string }) => {
+    const sameSection = request.from === request.to;
     const valid = () =>
       alive &&
       !busy() &&
       (contributed()?.key ?? null) === request.from &&
-      request.from !== request.to;
+      (!sameSection || Boolean(page()?.nested() && page()?.returnToRoot));
     if (!valid()) return;
     leave(() => {
+      if (sameSection) {
+        const current = page();
+        if (!valid() || !current?.nested() || !current.returnToRoot) return;
+        if (!operations.pending().length) {
+          operations.error.set('');
+          operations.notice.set('');
+        }
+        anchor.set(null);
+        pending.set(null);
+        current.returnToRoot();
+        return;
+      }
       const target = pages().find((item) => item.key === request.to);
       if (!valid() || !target) return;
       if (!operations.pending().length) {
@@ -379,7 +392,7 @@ export function ModelSettings(props: {
   const initialAnchor = parseImportSettingsPage(props.input.page)
     ? undefined
     : props.input.page?.split('#')[1];
-  if (initialAnchor) highlight(initialAnchor);
+  const pendingInitialAnchor = signal<string | null>(initialAnchor ?? null);
   const resultNodes = new Map<string, ViewRef>();
   const catalog = computed(() =>
     pages().flatMap((item) => {
@@ -427,6 +440,18 @@ export function ModelSettings(props: {
     });
   };
   effect(() => {
+    const initial = pendingInitialAnchor();
+    const registration = navigation();
+    if (!initial || !registration || registration.key !== contributed()?.key) return;
+    untracked(() => {
+      pendingInitialAnchor.set(null);
+      const id = registration.value.revealTarget
+        ? registration.value.revealTarget(initial)
+        : initial;
+      if (id) highlight(id);
+    });
+  });
+  effect(() => {
     const row = pending();
     const registration = navigation();
     if (!row || contributed()?.key !== row.page || registration?.key !== row.page) return;
@@ -467,7 +492,7 @@ export function ModelSettings(props: {
       cleanup(keymap.bind(key, () => move(delta), { when: 'always', repeat: true }));
     cleanup(keymap.bind('escape', clearSearch, { when: 'always' }));
   });
-  const railPadding = () => (terminal ? 8 : 16);
+  const railPadding = () => (terminal ? 8 : PANEL_INSET);
   const railWidth = () => {
     const raw = props.input.sidebarWidth?.();
     const requested = raw !== undefined && Number.isFinite(raw) ? raw : DEFAULT_SIDEBAR_WIDTH;
@@ -609,16 +634,6 @@ export function ModelSettings(props: {
           props.route.set({ instance: target.instance.instance, id: target.id });
           pending.set(targetRow);
         });
-        return;
-      }
-      if (from === target.key) {
-        const current = page();
-        if (current?.nested() && current.returnToRoot) {
-          leave(() => {
-            if (!alive || busy() || (contributed()?.key ?? null) !== target.key) return;
-            current.returnToRoot?.();
-          });
-        }
         return;
       }
       choose({ from, to: target.key });
@@ -823,6 +838,7 @@ export function ModelSettings(props: {
   );
   const hasOuterTopChrome = () => topChromeBar || Boolean(props.input.topChrome?.());
   const useInlineTitleBar = () => inlineTitleBar && !props.input.topChrome?.();
+  const computerSwitcher = () => props.input.computerSwitcher?.() as JSX.Element;
   const narrowBackBar = () => {
     if (useInlineTitleBar()) {
       return (
@@ -836,6 +852,8 @@ export function ModelSettings(props: {
             }}
           >
             {backToApp(false)}
+            <View style={{ flex: 1 }} />
+            {computerSwitcher()}
           </View>
         </TitleBar>
       );
@@ -851,6 +869,8 @@ export function ModelSettings(props: {
         }}
       >
         {backToApp(false)}
+        <View style={{ flex: 1 }} />
+        {computerSwitcher()}
       </View>
     );
   };
@@ -913,6 +933,7 @@ export function ModelSettings(props: {
                 }}
               >
                 {backToApp(false)}
+                {computerSwitcher()}
                 {sectionButtons()}
               </View>
             </If>
@@ -944,10 +965,12 @@ export function ModelSettings(props: {
           <View
             style={{
               paddingHorizontal: railPadding(),
+              gap: 8,
               ...(terminal ? { paddingBottom: 16 } : {}),
             }}
           >
             {backToApp(true)}
+            {computerSwitcher()}
           </View>
           {searchBox()}
           <Scroll
@@ -983,7 +1006,8 @@ export function ModelSettings(props: {
             : {
                 backgroundColor: C.panel,
                 borderRadius: radius(PAGE_RADIUS),
-                borderWidth: lineWidth(),
+                borderWidth: 1,
+                boxShadow: insetPanelShadow(),
                 borderColor: C.lineSoft,
               }),
           overflow: 'hidden',
@@ -1072,7 +1096,11 @@ export function ModelSettings(props: {
           </View>
         </If>
         <SettingsPageTransition
-          routeKey={() => `${contributed()?.key ?? ''}:${page()?.navigation() ?? ''}`}
+          routeKey={() =>
+            page()?.nested()
+              ? `${contributed()?.key ?? ''}:${page()?.navigation() ?? ''}`
+              : (contributed()?.key ?? '')
+          }
           nested={() => Boolean(page()?.nested())}
         >
           <Each of={contributed() ? [contributed()!] : []} key={(item) => item.key}>
@@ -1081,7 +1109,12 @@ export function ModelSettings(props: {
                 <SettingsAnchorProvider value={() => anchor()}>
                   <SettingsAnchorHighlightProvider value={setAnchorHighlight}>
                     <SettingsDraftFocusProvider value={{}}>
-                      {runtime.render(item(), { sessionId: null, input: input(item()) })}
+                      {(() => {
+                        const current = item();
+                        return untracked(() =>
+                          runtime.render(current, { sessionId: null, input: input(current) }),
+                        );
+                      })()}
                     </SettingsDraftFocusProvider>
                   </SettingsAnchorHighlightProvider>
                 </SettingsAnchorProvider>

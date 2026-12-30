@@ -318,6 +318,9 @@ function Harness() {
         >
           <Text>Open Missing PDF</Text>
         </Button>
+        <Button onPress={() => closed.set(!closed())}>
+          <Text>Toggle Viewer Mount</Text>
+        </Button>
         <Button
           accessibilityLabel="Close Stage"
           onPress={() => {

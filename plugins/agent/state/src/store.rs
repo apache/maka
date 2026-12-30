@@ -118,6 +118,16 @@ pub trait AdmissionGuard: Send + Sync {
     fn validate(&self, c: &Connection, run: RunId, spec: &RunSpec) -> Result<(), StoreError>;
 }
 
+pub(crate) trait WorkFactsWrite: Send + Sync {
+    fn apply(&self, c: &Connection) -> Result<Prepared<()>, StoreError>;
+}
+
+impl<S: Statement<Value = (), Output = ()> + Sync> WorkFactsWrite for S {
+    fn apply(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+        self.execute(c)
+    }
+}
+
 /// Prepared once before admission. Retain this original object/id if observing
 /// the commit becomes uncertain; constructing another Admission is another Run.
 #[derive(Clone)]
@@ -129,6 +139,7 @@ pub struct Admission {
     pub(crate) contents: Vec<ContentBlob>,
     pub(crate) queue: Option<crate::queue::Consume>,
     pub(crate) guard: Option<Arc<dyn AdmissionGuard>>,
+    pub(crate) work_facts_write: Option<Arc<dyn WorkFactsWrite>>,
     pub(crate) goal_completion_owner: Option<String>,
 }
 impl Admission {
@@ -149,6 +160,7 @@ impl Admission {
             contents,
             queue: None,
             guard: None,
+            work_facts_write: None,
             goal_completion_owner: None,
         }
     }
@@ -175,6 +187,16 @@ impl Admission {
     }
     pub fn with_queue(mut self, consume: crate::queue::Consume) -> Self {
         self.queue = Some(consume);
+        self
+    }
+    pub fn with_work_facts_delta(
+        mut self,
+        delta: ContentBlob,
+        write: impl Statement<Value = (), Output = ()> + Sync,
+    ) -> Self {
+        self.spec.work_facts_delta = Some(delta.reference().clone());
+        self.contents.push(delta);
+        self.work_facts_write = Some(Arc::new(write));
         self
     }
     pub fn with_goal_completion_owner(mut self, owner: String) -> Self {
@@ -525,7 +547,6 @@ impl DriverDomain {
 pub struct Store {
     data: DataWriter,
     domain: DriverDomain,
-    checkpoint_policy: Option<Arc<dyn crate::memory::automatic::CheckpointMemoryPolicy>>,
 }
 pub struct ProviderToolLookup {
     pub attempt: ModelAttemptId,
@@ -604,9 +625,9 @@ impl Store {
         Ok(Self {
             data,
             domain: self.domain.clone(),
-            checkpoint_policy: self.checkpoint_policy.clone(),
         })
     }
+
     pub async fn imported_sessions(
         &self,
         owner: RunOwner,
@@ -917,41 +938,14 @@ impl Store {
         if !data.same_root(&domain.inner.data) {
             return Err(invalid("driver domain belongs to another Root owner"));
         }
-        Ok(Self {
-            data,
-            domain,
-            checkpoint_policy: None,
-        })
-    }
-    pub fn with_checkpoint_memory_policy(
-        mut self,
-        policy: Arc<dyn crate::memory::automatic::CheckpointMemoryPolicy>,
-    ) -> Self {
-        self.checkpoint_policy = Some(policy);
-        self
-    }
-    async fn checkpoint_memory(
-        &self,
-    ) -> Result<Option<crate::memory::automatic::CheckpointMemoryAuthority>, StoreError> {
-        match &self.checkpoint_policy {
-            Some(policy) => policy.acquire().await.map(Some),
-            None => Ok(None),
-        }
+        Ok(Self { data, domain })
     }
     async fn driver_mode(
         &self,
         claim: &DriverClaim,
-        changes: &[Change],
+        _changes: &[Change],
     ) -> Result<Mode, StoreError> {
-        let authority = if changes
-            .iter()
-            .any(|change| matches!(change.fact, Fact::ContextCompacted { .. }))
-        {
-            self.checkpoint_memory().await?
-        } else {
-            None
-        };
-        Ok(Mode::Driver(claim.clone(), authority))
+        Ok(Mode::Driver(claim.clone()))
     }
     pub fn validate_root(&self, data: &DataWriter) -> Result<(), StoreError> {
         if self.data.same_root(data) {
@@ -1712,7 +1706,7 @@ impl Store {
                 contents: vec![baseline],
                 precomputed_facts: Vec::new(),
                 steering: None,
-                mode: Mode::Driver(claim.clone(), self.checkpoint_memory().await?),
+                mode: Mode::Driver(claim.clone()),
                 artifacts: Default::default(),
             },
             next: Admit(next),
@@ -1733,7 +1727,11 @@ impl Statement for Admit {
         Ok(self)
     }
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
-        vec![Arc::new((self.0.contents.clone(), self.0.guard.clone()))]
+        vec![Arc::new((
+            self.0.contents.clone(),
+            self.0.guard.clone(),
+            self.0.work_facts_write.clone(),
+        ))]
     }
     type Value = Commit;
     type Output = Commit;
@@ -1742,6 +1740,12 @@ impl Statement for Admit {
         let mut notification = sql::notification(connection, value.facts[0].run, changed)?;
         if changed {
             notification = notification.with_topic(CommitTopic::Queue);
+            if let Some(write) = &self.0.work_facts_write {
+                let cursors = write.apply(connection)?;
+                if cursors.changed {
+                    notification = notification.combine(cursors.notification);
+                }
+            }
         }
         Ok(Prepared {
             value,
@@ -1874,10 +1878,7 @@ impl Statement for AppendCellChildAdmission {
 
 pub(crate) enum Mode {
     Historical,
-    Driver(
-        DriverClaim,
-        Option<crate::memory::automatic::CheckpointMemoryAuthority>,
-    ),
+    Driver(DriverClaim),
     Control,
     Late,
 }
@@ -1939,7 +1940,7 @@ impl Statement for Append {
     fn execute(&self, connection: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         // The per-Run slot lock orders takeover with SQL admission without serializing other Runs.
         let _current_guard = match &self.mode {
-            Mode::Driver(claim, _) => {
+            Mode::Driver(claim) => {
                 let current = claim.ticket.slot.current.blocking_read();
                 if !Weak::ptr_eq(&current, &Arc::downgrade(&claim.ticket)) {
                     return Err(invalid("superseded driver claim"));

@@ -21,7 +21,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildPdfQuote } from '../app/stageFileQuote.ts';
 import {
+  appendRoomPrompt,
+  applyRoomWatchUpdate,
   buildRoomMentionChoices,
+  canHydrateRoomTailFromCache,
+  estimateRoomHistoryPageChars,
+  shouldOpenRoomAtUnread,
   extractInlineMentionIds,
   extractInlineRoleMentions,
   formatGuestAgentName,
@@ -34,9 +39,13 @@ import {
   formatRoomQuote,
   isGroupContinuation,
   isHumanRoomMember,
+  mergeRoomMentions,
+  normalizeRestoredRoomDraft,
+  planReplyAutoMention,
   resolveRoomTimelineInitialSurface,
   roomInlineSegments,
   roomOwnerLabel,
+  visibleRoomExtraMentions,
 } from '../app/roomMessage.ts';
 
 const REMOTE_ROOT = 'a'.repeat(64);
@@ -69,6 +78,19 @@ test('Room renders one quote heading and keeps recipient links inert only inside
     formatRoomQuote({ label: '[@A](maka://session/s1)', text: 'line' }),
     '> **\\u005b@A](maka://session/s1)**\n> line',
   );
+});
+
+test('adding a Room quote preserves the draft and supplies only missing line breaks', () => {
+  const block = formatRoomQuote({ label: 'Terms.docx', text: 'Notice within 30 days.' });
+  const code = '    print(42)\n    print(24)  ';
+  assert.equal(appendRoomPrompt('', block), block);
+  assert.equal(appendRoomPrompt(' \t ', block), block);
+  for (const ending of ['', '\n', '\n\n']) {
+    assert.equal(appendRoomPrompt(code + ending, block), code + '\n\n' + block);
+  }
+  for (const ending of ['\n\n\n', '\r\n\r\n']) {
+    assert.equal(appendRoomPrompt(code + ending, block), code + ending + block);
+  }
 });
 
 test('roomInlineSegments splits single-line plain text and inline mention tokens', () => {
@@ -259,7 +281,7 @@ test('buildRoomMentionChoices filters duplicate guest Bakas by owner name', () =
     ],
   );
 
-  const byBot = buildRoomMentionChoices({
+  const byBaka = buildRoomMentionChoices({
     roomId: 's_room',
     members,
     sessions: [],
@@ -269,7 +291,7 @@ test('buildRoomMentionChoices filters duplicate guest Bakas by owner name', () =
     allKeywords: ['all'],
   });
   assert.deepEqual(
-    byBot.map((entry) => [entry.id, entry.title]),
+    byBaka.map((entry) => [entry.id, entry.title]),
     [
       ['guest_agent_m1', 'Baka · Alice'],
       ['guest_agent_m2', 'Baka · Bob'],
@@ -426,4 +448,270 @@ test('isHumanRoomMember distinguishes owner and guest humans from local and gues
   assert.equal(isHumanRoomMember({ sessionId: 'guest_human_m123' }), true);
   assert.equal(isHumanRoomMember({ sessionId: 'guest_agent_m123' }), false);
   assert.equal(isHumanRoomMember({ sessionId: 's_agent_1' }), false);
+});
+
+test('reply auto-mentions stay isolated from manual mentions across cancel, switch, and draft restore', () => {
+  const selfSessionId = 'room-1';
+
+  // Replying to agent A auto-adds A; cancelling clears A completely.
+  let extraMentions = [];
+  let replyAutoMention = planReplyAutoMention({
+    sender: 'agent-a',
+    selfSessionId,
+    text: '',
+    extraMentions,
+  });
+  assert.equal(replyAutoMention, 'agent-a');
+  assert.deepEqual(
+    mergeRoomMentions({ text: '', extraMentions, replyAutoMention, selfSessionId }),
+    ['agent-a'],
+  );
+  assert.deepEqual(
+    visibleRoomExtraMentions({ text: '', extraMentions, replyAutoMention, selfSessionId }),
+    ['agent-a'],
+  );
+
+  // Cancelling reply clears only replyAutoMention.
+  replyAutoMention = null;
+  assert.deepEqual(
+    mergeRoomMentions({ text: '', extraMentions, replyAutoMention, selfSessionId }),
+    [],
+  );
+
+  // Switching reply from A to B replaces A with B instead of accumulating [A, B].
+  replyAutoMention = planReplyAutoMention({
+    sender: 'agent-a',
+    selfSessionId,
+    text: '',
+    extraMentions,
+  });
+  replyAutoMention = planReplyAutoMention({
+    sender: 'agent-b',
+    selfSessionId,
+    text: '',
+    extraMentions,
+  });
+  assert.deepEqual(
+    mergeRoomMentions({ text: '', extraMentions, replyAutoMention, selfSessionId }),
+    ['agent-b'],
+  );
+
+  // Manual inline @A or manual extra chip A is NOT owned by reply, so cancelling reply preserves A.
+  const inlineText = `Hi ${formatInlineMention('agent-a', 'Agent A')}`;
+  assert.equal(
+    planReplyAutoMention({
+      sender: 'agent-a',
+      selfSessionId,
+      text: inlineText,
+      extraMentions: [],
+    }),
+    null,
+  );
+  assert.deepEqual(
+    mergeRoomMentions({
+      text: inlineText,
+      extraMentions: [],
+      replyAutoMention: null,
+      selfSessionId,
+    }),
+    ['agent-a'],
+  );
+
+  extraMentions = ['agent-a'];
+  assert.equal(
+    planReplyAutoMention({
+      sender: 'agent-a',
+      selfSessionId,
+      text: '',
+      extraMentions,
+    }),
+    null,
+  );
+  assert.deepEqual(
+    mergeRoomMentions({ text: '', extraMentions, replyAutoMention: null, selfSessionId }),
+    ['agent-a'],
+  );
+
+  // Restoring a saved draft preserves manual mentions vs replyAutoMention directly — even before
+  // any async history lookup runs — so cancelling or switching reply drops only replyAutoMention.
+  const restored = normalizeRestoredRoomDraft({
+    text: '',
+    mentions: ['agent-c'],
+    replyTo: 'msg-a',
+    replyAutoMention: 'agent-a',
+    selfSessionId,
+  });
+  assert.deepEqual(restored, {
+    extraMentions: ['agent-c'],
+    replyAutoMention: 'agent-a',
+  });
+  // Cancelling reply right after restore drops agent-a and keeps manual agent-c.
+  assert.deepEqual(
+    mergeRoomMentions({
+      text: '',
+      extraMentions: restored.extraMentions,
+      replyAutoMention: null,
+      selfSessionId,
+    }),
+    ['agent-c'],
+  );
+  // Switching reply right after restore from A to B drops A and adds B while keeping manual C.
+  const switchedReplyAuto = planReplyAutoMention({
+    sender: 'agent-b',
+    selfSessionId,
+    text: '',
+    extraMentions: restored.extraMentions,
+  });
+  assert.deepEqual(
+    mergeRoomMentions({
+      text: '',
+      extraMentions: restored.extraMentions,
+      replyAutoMention: switchedReplyAuto,
+      selfSessionId,
+    }),
+    ['agent-c', 'agent-b'],
+  );
+
+  // Manual chip A + reply to A persists as mentions:['agent-a'], replyAutoMention:null,
+  // so reopening and cancelling reply preserves manual A.
+  const manualPlusReplyRestored = normalizeRestoredRoomDraft({
+    text: '',
+    mentions: ['agent-a'],
+    replyTo: 'msg-a',
+    replyAutoMention: null,
+    selfSessionId,
+  });
+  assert.deepEqual(manualPlusReplyRestored, {
+    extraMentions: ['agent-a'],
+    replyAutoMention: null,
+  });
+  assert.deepEqual(
+    mergeRoomMentions({
+      text: '',
+      extraMentions: manualPlusReplyRestored.extraMentions,
+      replyAutoMention: null,
+      selfSessionId,
+    }),
+    ['agent-a'],
+  );
+
+  // Restoring a draft with inline @A or null replyTo drops redundant/orphaned replyAutoMention.
+  assert.deepEqual(
+    normalizeRestoredRoomDraft({
+      text: inlineText,
+      mentions: ['agent-a'],
+      replyTo: 'msg-a',
+      replyAutoMention: 'agent-a',
+      selfSessionId,
+    }),
+    { extraMentions: [], replyAutoMention: null },
+  );
+  assert.deepEqual(
+    normalizeRestoredRoomDraft({
+      text: '',
+      mentions: [],
+      replyTo: null,
+      replyAutoMention: 'agent-a',
+      selfSessionId,
+    }),
+    { extraMentions: [], replyAutoMention: null },
+  );
+});
+
+test('canHydrateRoomTailFromCache allows tail hydration unless saved reading anchor sits off-tail', () => {
+  const tailPage = {
+    items: [
+      {
+        id: 'm1',
+        sequence: 1,
+        at: 1000,
+        author: { kind: 'human' },
+        content: { text: 'hello', attachments: [] },
+        mentions: [],
+        deliveries: [],
+      },
+      {
+        id: 'm2',
+        sequence: 2,
+        at: 2000,
+        author: { kind: 'human' },
+        content: { text: 'world', attachments: [] },
+        mentions: [],
+        deliveries: [],
+      },
+    ],
+    through: 2,
+    before: null,
+    after: null,
+  };
+  assert.equal(canHydrateRoomTailFromCache(null, null), false);
+  assert.equal(canHydrateRoomTailFromCache(tailPage, null), true);
+  assert.equal(canHydrateRoomTailFromCache(tailPage, { messageId: 'm2', nearTail: true }), true);
+  assert.equal(
+    canHydrateRoomTailFromCache(tailPage, { messageId: 'm-older', nearTail: true }),
+    false,
+  );
+  assert.equal(canHydrateRoomTailFromCache(tailPage, { messageId: 'm1', nearTail: false }), false);
+  assert.ok(estimateRoomHistoryPageChars(tailPage) > 100);
+});
+
+test('shouldOpenRoomAtUnread jumps only when the first unread message starts above the viewport', () => {
+  assert.equal(shouldOpenRoomAtUnread(-1, { index: 5, offset: 0 }), false);
+  assert.equal(shouldOpenRoomAtUnread(5, null), false);
+  assert.equal(shouldOpenRoomAtUnread(3, { index: 5, offset: 0 }), true);
+  assert.equal(shouldOpenRoomAtUnread(5, { index: 5, offset: 12 }), true);
+  assert.equal(shouldOpenRoomAtUnread(5, { index: 5, offset: 0 }), false);
+  assert.equal(shouldOpenRoomAtUnread(5, { index: 5, offset: -10 }), false);
+  assert.equal(shouldOpenRoomAtUnread(7, { index: 5, offset: 24 }), false);
+});
+
+test('applyRoomWatchUpdate calibrates metadata when initial revision is unset even at matching through', async () => {
+  const initial = { through: 10, revision: null };
+  let refreshCalls = 0;
+  let appendArgs = null;
+  const okSameThrough = await applyRoomWatchUpdate(
+    initial,
+    { through: 10, revision: 4 },
+    {
+      hasAfterCursor: () => false,
+      loadedThrough: () => 10,
+      onThrough: () => {},
+      onUnseenDelta: () => {},
+      appendNew: async (refreshExisting, targetThrough) => {
+        appendArgs = { refreshExisting, targetThrough };
+        return true;
+      },
+      refreshExisting: async () => {
+        refreshCalls += 1;
+        return true;
+      },
+    },
+  );
+  assert.equal(okSameThrough, true);
+  assert.equal(refreshCalls, 1);
+  assert.equal(appendArgs, null);
+  assert.deepEqual(initial, { through: 10, revision: 4 });
+
+  // When a newer message and edit landed in the concurrent window, appendNew refreshes existing rows too.
+  const behind = { through: 10, revision: null };
+  let loaded = 10;
+  const okBehind = await applyRoomWatchUpdate(
+    behind,
+    { through: 12, revision: 5 },
+    {
+      hasAfterCursor: () => false,
+      loadedThrough: () => loaded,
+      onThrough: () => {},
+      onUnseenDelta: () => {},
+      appendNew: async (refreshExisting, targetThrough) => {
+        appendArgs = { refreshExisting, targetThrough };
+        loaded = targetThrough;
+        return true;
+      },
+      refreshExisting: async () => true,
+    },
+  );
+  assert.equal(okBehind, true);
+  assert.deepEqual(appendArgs, { refreshExisting: true, targetThrough: 12 });
+  assert.deepEqual(behind, { through: 12, revision: 5 });
 });

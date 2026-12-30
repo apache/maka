@@ -31,6 +31,7 @@ import {
   isNoteAlreadyExistsError,
   normalizeTaskText,
 } from './dailyNote.ts';
+import { parseMarkdownTasks } from './noteTasks.ts';
 
 function makeDoc(overrides = {}) {
   return {
@@ -130,6 +131,49 @@ test('appendTaskToMarkdown preserves CRLF/LF, handles missing trailing newline, 
     '# 2026-12-15\r\n- [ ] One\r\n- [ ] Two\r\n',
   );
   assert.equal(appendTaskToMarkdown('# 2026-12-15\n', '   \n  '), '# 2026-12-15\n');
+});
+
+test('appending a task separates it from trailing HTML without indexing examples inside', () => {
+  for (const [body, eol] of [
+    ['<details>\n<summary>Agenda</summary>\n- [ ] Example\n</details>\n', '\n'],
+    ['---\r\ntitle: Today\r\n---\r\n<div>Agenda</div>', '\r\n'],
+    ['<img src="photo.png">\n', '\n'],
+  ]) {
+    const updated = appendTaskToMarkdown(body, 'Buy tea');
+    assert.deepEqual(
+      parseMarkdownTasks(updated).map((task) => task.text),
+      ['Buy tea'],
+    );
+    const prefix = body.endsWith(eol) ? body : body + eol;
+    assert.equal(updated, prefix + eol + '- [ ] Buy tea' + eol);
+    assert.equal(appendTaskToMarkdown(prefix + eol, 'Buy tea'), updated);
+  }
+});
+
+test('appending a task after an open fence leaves examples as code and indexes only the new task', () => {
+  for (const [prefix, closer, eol] of [
+    ['# Today\n\n~~~js\n- [ ] Example\n', '~~~', '\n'],
+    ['\uFEFF---\r\ntitle: Today\r\n---\r\n  ````md\r\n```\r\n- [ ] Example', '````', '\r\n'],
+  ]) {
+    const updated = appendTaskToMarkdown(prefix, 'Buy tea');
+    assert.deepEqual(
+      parseMarkdownTasks(updated).map((task) => task.text),
+      ['Buy tea'],
+    );
+    const separator = prefix.endsWith(eol) ? '' : eol;
+    assert.equal(updated, prefix + separator + closer + eol + '- [ ] Buy tea' + eol);
+  }
+});
+
+test('closed fences and list-contained fences do not need an extra top-level closer', () => {
+  for (const body of ['~~~js\n- [ ] Example\n~~~~\n', '- Sample\n  ```md\n  - [ ] Example\n']) {
+    const updated = appendTaskToMarkdown(body, 'Buy tea');
+    assert.equal(updated, body + '- [ ] Buy tea\n');
+    assert.deepEqual(
+      parseMarkdownTasks(updated).map((task) => task.text),
+      ['Buy tea'],
+    );
+  }
 });
 
 test('appendDailyTask creates daily note if missing and retries once on optimistic-lock conflict', async () => {

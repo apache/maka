@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use maka_agent_facts::durable::RunOwner;
+use maka_agent_facts::durable::{RunId, RunOwner};
 use maka_event_log::{
     StoreError,
     connection::Query,
@@ -298,6 +298,7 @@ impl Query for NextOutgoingPerRoot {
 pub enum Dispatch {
     RetryAt { next_attempt: i64, error: String },
     Settled(Value),
+    WorkDelivered { next: Uuid },
 }
 
 pub struct SetDispatch {
@@ -322,6 +323,20 @@ impl Statement for SetDispatch {
                  WHERE owner=? AND op_id=? AND next_attempt IS NOT NULL AND remote_status IS NULL",
                 params![next_attempt, error, owner, self.op_id],
             )?,
+            Dispatch::WorkDelivered { next } => {
+                let deleted = db.execute(
+                    "DELETE FROM agent_cross_root_outbox WHERE owner=? AND op_id=? AND next_attempt IS NOT NULL",
+                    params![owner, self.op_id],
+                )?;
+                if deleted != 0 {
+                    db.execute(
+                        "UPDATE agent_cross_root_outbox SET next_attempt=0
+                         WHERE owner=? AND op_id=? AND next_attempt IS NULL AND receipt_json IS NULL",
+                        params![owner, next.to_string()],
+                    )?;
+                }
+                deleted
+            }
             Dispatch::Settled(receipt) => {
                 let room: Option<Option<String>> = db
                     .query_row(
@@ -529,7 +544,7 @@ impl Query for PendingWatches {
         let mut statement = db.prepare_cached(
             "SELECT w.session, w.message, w.route_json FROM agent_cross_root_watches w
              LEFT JOIN agent_queue_items q ON q.session=w.session AND q.message=w.message
-             WHERE w.owner=? AND (w.session, w.message)>(?,?) AND q.state IS NOT 'pending'
+             WHERE w.owner=? AND (w.session, w.message)>(?,?) AND w.message NOT GLOB 'work/*' AND q.state IS NOT 'pending'
              ORDER BY w.session, w.message LIMIT 64",
         )?;
         let mut rows = statement.query(params![
@@ -615,6 +630,241 @@ impl Statement for PublishCompletion {
 
     fn committed((): ()) {}
 
+    fn isolated_rejection(_: &StoreError) -> bool {
+        false
+    }
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkRoute {
+    pub root: String,
+    pub manager: String,
+    pub binding_id: Uuid,
+    pub adopted: bool,
+    pub version: u64,
+    pub queue_revision: u64,
+    pub snapshot_digest: String,
+    pub finished: Option<RunId>,
+}
+
+fn work_key(root: &str, manager: &str) -> String {
+    format!("work/{root}/{manager}")
+}
+
+impl WorkRoute {
+    fn exists(db: &Connection, session: &str) -> Result<bool, StoreError> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_cross_root_watches WHERE session=? AND message GLOB 'work/*')",
+            [session],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn ensure_unbound(db: &Connection, session: &str) -> Result<(), StoreError> {
+        if Self::exists(db, session)? {
+            return Err(crate::store::invalid("baka_work_binding_conflict"));
+        }
+        Ok(())
+    }
+
+    pub fn bind(
+        &self,
+        db: &Connection,
+        owner: &RunOwner,
+        session: &str,
+        unbind_id: Uuid,
+    ) -> Result<(), StoreError> {
+        let owner = serde_json::to_string(owner)?;
+        let key = work_key(&self.root, &self.manager);
+        if Self::exists(db, session)? {
+            if work_bound(db, &owner, session, &key, self.binding_id)? {
+                return Ok(());
+            }
+            return Err(crate::store::invalid("baka_work_binding_conflict"));
+        }
+        // Independent peer calls can commit Unbind before Bind finishes reading the worker.
+        let inserted = db.execute(
+            "INSERT INTO agent_cross_root_watches(owner,session,message,route_json)
+             SELECT ?1,?2,?3,?4 WHERE NOT EXISTS (
+                 SELECT 1 FROM agent_cross_root_inbox WHERE source_root=?5 AND op_id=?6
+             )",
+            params![
+                owner,
+                session,
+                key,
+                serde_json::to_string(self)?,
+                self.root,
+                unbind_id.to_string()
+            ],
+        )?;
+        if inserted == 0 {
+            return Err(crate::store::invalid("baka_work_binding_conflict"));
+        }
+        Ok(())
+    }
+}
+
+pub struct WorkRoutes(pub RunOwner);
+
+impl Query for WorkRoutes {
+    type Output = Vec<(String, WorkRoute)>;
+
+    fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
+        let mut stmt = db.prepare_cached(
+            "SELECT session, route_json FROM agent_cross_root_watches WHERE owner=? AND message GLOB 'work/*'",
+        )?;
+        let mut rows = stmt.query([serde_json::to_string(&self.0)?])?;
+        let mut routes = Vec::new();
+        while let Some(row) = rows.next()? {
+            routes.push((
+                row.get(0)?,
+                serde_json::from_str(&row.get::<_, String>(1)?)?,
+            ));
+        }
+        Ok(routes)
+    }
+}
+
+pub struct WorkTarget {
+    pub owner: RunOwner,
+    pub session: String,
+    pub root: String,
+    pub manager: String,
+    pub binding_id: Uuid,
+}
+
+fn work_bound(
+    db: &Connection,
+    owner: &str,
+    session: &str,
+    key: &str,
+    binding_id: Uuid,
+) -> Result<bool, StoreError> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_cross_root_watches WHERE owner=? AND session=? AND message=?
+         AND json_extract(route_json,'$.bindingId')=?)",
+        params![owner, session, key, binding_id.to_string()],
+        |r| r.get(0),
+    )?)
+}
+
+impl WorkTarget {
+    pub fn unbind(&self, db: &Connection) -> Result<(), StoreError> {
+        let deleted = db.execute(
+            "DELETE FROM agent_cross_root_watches WHERE owner=? AND session=? AND message=?
+             AND json_extract(route_json,'$.bindingId')=?",
+            params![
+                serde_json::to_string(&self.owner)?,
+                self.session,
+                work_key(&self.root, &self.manager),
+                self.binding_id.to_string()
+            ],
+        )?;
+        if deleted == 0 && WorkRoute::exists(db, &self.session)? {
+            return Err(crate::store::invalid("cross_root_worker_not_bound"));
+        }
+        Ok(())
+    }
+
+    pub fn verify(&self, db: &Connection) -> Result<(), StoreError> {
+        let bound = work_bound(
+            db,
+            &serde_json::to_string(&self.owner)?,
+            &self.session,
+            &work_key(&self.root, &self.manager),
+            self.binding_id,
+        )?;
+        if !bound {
+            return Err(crate::store::invalid("cross_root_worker_not_bound"));
+        }
+        Ok(())
+    }
+
+    pub fn verify_native(&self, db: &Connection) -> Result<bool, StoreError> {
+        let adopted: Option<i64> = db
+            .query_row(
+                "SELECT coalesce(json_extract(route_json,'$.adopted'), 0)
+                 FROM agent_cross_root_watches
+                 WHERE owner=? AND session=? AND message=?
+                   AND json_extract(route_json,'$.bindingId')=?",
+                params![
+                    serde_json::to_string(&self.owner)?,
+                    self.session,
+                    work_key(&self.root, &self.manager),
+                    self.binding_id.to_string()
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match adopted {
+            Some(0) => Ok(true),
+            Some(_) => Ok(false),
+            None => Err(crate::store::invalid("cross_root_worker_not_bound")),
+        }
+    }
+
+    pub fn is_rejection(error: &StoreError) -> bool {
+        matches!(error.underlying(), StoreError::InvalidTransition(reason)
+            if matches!(reason.as_str(), "baka_work_binding_conflict" | "cross_root_worker_not_bound"))
+    }
+}
+
+impl Query for WorkTarget {
+    type Output = Self;
+    fn execute(self, db: &Connection) -> Result<Self, StoreError> {
+        self.verify(db)?;
+        Ok(self)
+    }
+}
+
+pub struct PublishWork {
+    pub owner: RunOwner,
+    pub session: String,
+    pub route: WorkRoute,
+    pub previous: Uuid,
+    pub outgoing: Outgoing,
+}
+
+impl Statement for PublishWork {
+    type Value = bool;
+    type Output = bool;
+
+    fn execute(&self, db: &Connection) -> Result<Prepared<bool>, StoreError> {
+        let route = &self.route;
+        let owner = serde_json::to_string(&self.owner)?;
+        let changed = db.execute(
+            "UPDATE agent_cross_root_watches SET route_json=? WHERE owner=? AND session=? AND message=?
+             AND json_extract(route_json,'$.bindingId')=? AND json_extract(route_json,'$.version')=?",
+            params![
+                serde_json::to_string(route)?,
+                owner,
+                self.session,
+                work_key(&route.root, &route.manager),
+                route.binding_id.to_string(),
+                route.version - 1
+            ],
+        )? != 0;
+        if changed {
+            self.outgoing.insert(db, &self.owner, None)?;
+            db.execute(
+                "UPDATE agent_cross_root_outbox SET next_attempt=NULL
+                 WHERE owner=?1 AND op_id=?2 AND EXISTS (
+                     SELECT 1 FROM agent_cross_root_outbox WHERE owner=?1 AND op_id=?3 AND receipt_json IS NULL
+                 )",
+                params![owner, self.outgoing.op_id.to_string(), self.previous.to_string()],
+            )?;
+        }
+        Ok(Prepared {
+            value: changed,
+            changed,
+            notification: Notification::METADATA,
+        })
+    }
+
+    fn committed(value: bool) -> bool {
+        value
+    }
     fn isolated_rejection(_: &StoreError) -> bool {
         false
     }

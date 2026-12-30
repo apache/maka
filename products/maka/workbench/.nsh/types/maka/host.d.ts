@@ -24,14 +24,6 @@ export interface ClipboardEntry {
   dimensions?: string | null;
 }
 
-export interface CommunityRoomSpace {
-  id: string;
-  displayName: string;
-  description: string;
-  defaultCompanionSpaces: (string)[];
-  capabilities: (string)[];
-}
-
 export interface ComposerChange {
   value: string;
   count: number;
@@ -55,6 +47,11 @@ export interface ComposerPastedFiles {
   text: string;
   html: string;
   fallbackText?: string | null;
+}
+
+export interface ComposerReference {
+  name: string;
+  session?: ComposerSessionReference | null;
 }
 
 export interface ComposerReplacement {
@@ -87,14 +84,6 @@ export interface ConnectRoot {
   clientInstance?: string | null;
 }
 
-/** Normalized USD-based exchange rates snapshot returned to the calculator UI. */
-export interface ExchangeRates {
-  base: string;
-  date: string;
-  fetchedAt: number;
-  rates: Record<string, number>;
-}
-
 /** One original source line, including its original line ending. */
 export interface FileLine {
   /** Byte offset in the verified UTF-8 source. */
@@ -110,49 +99,20 @@ export interface HistoryChange {
   entry?: ClipboardEntry | null;
 }
 
+export interface InputSourceInfo {
+  id: string;
+  name: string;
+}
+
 export interface InstalledApplication {
   path: string;
   localizedName?: string | null;
   removable: boolean;
 }
 
-export interface LiveImageError {
-  message: string;
-}
-
-export interface LiveImageFrame {
-  mimeType: string;
-  dataBase64: string;
-  width: number;
-  height: number;
-}
-
-export interface LiveImageLoad {
-  width: number;
-  height: number;
-}
-
-export type MarkdownLink = { kind: 'disk'; pathBytes: string; line: number | null; endLine: number | null; column: number | null } | { kind: 'remote'; uri: string } | { kind: 'attachment'; id: string };
-
-export interface Page {
-  repositories: (Repository)[];
-  more: boolean;
-}
-
 export interface Preview {
   id: string;
   preview: string;
-}
-
-export interface Repository {
-  name: string;
-  id?: string | null;
-  description: string;
-  installable: boolean;
-  category: string;
-  title: string;
-  version?: string | null;
-  roomSpaces: (CommunityRoomSpace)[];
 }
 
 /** A file pasted into a `RichEditor` with its bytes (an image, a screenshot). */
@@ -328,6 +288,142 @@ export interface TerminalSearchState {
   current: number;
 }
 
+/** Inline styles of a `TextView`'s parts (`styles={{ link: { color: "#2563eb" } }}`), over its classes. */
+export interface TextViewStyles {
+  /** The native document viewport: outer geometry and text styles. Text styles pass to every part; `contentStyle` lays out its rows. */
+  root?: StyleProp<TextStyle> | null;
+  /** Every paragraph. */
+  paragraph?: StyleProp<TextStyle> | null;
+  /** Every heading (then its level's part). */
+  heading?: StyleProp<TextStyle> | null;
+  /** Level 1 headings. */
+  heading1?: StyleProp<TextStyle> | null;
+  /** Level 2 headings. */
+  heading2?: StyleProp<TextStyle> | null;
+  /** Level 3 headings. */
+  heading3?: StyleProp<TextStyle> | null;
+  /** Level 4 headings. */
+  heading4?: StyleProp<TextStyle> | null;
+  /** Level 5 headings. */
+  heading5?: StyleProp<TextStyle> | null;
+  /** Level 6 headings. */
+  heading6?: StyleProp<TextStyle> | null;
+  /** Headings immediately following a horizontal rule (after `heading` and their level's part). */
+  headingAfterRule?: StyleProp<TextStyle> | null;
+  /** Quotations (a column of their blocks, a line at their side) and alerts. */
+  blockquote?: StyleProp<TextStyle> | null;
+  /** Every alert (`> [!NOTE]`: a tinted box, a row of its icon and the column of its blocks), after `blockquote` (then its kind's part). */
+  alert?: StyleProp<TextStyle> | null;
+  /** `[!NOTE]` alerts. */
+  alertNote?: StyleProp<TextStyle> | null;
+  /** `[!TIP]` alerts. */
+  alertTip?: StyleProp<TextStyle> | null;
+  /** `[!IMPORTANT]` alerts. */
+  alertImportant?: StyleProp<TextStyle> | null;
+  /** `[!WARNING]` alerts. */
+  alertWarning?: StyleProp<TextStyle> | null;
+  /** `[!CAUTION]` alerts. */
+  alertCaution?: StyleProp<TextStyle> | null;
+  /** The icon of an alert (a ring with a glyph in the alert's color). */
+  alertIcon?: StyleProp<TextStyle> | null;
+  /** Every list (a column of its items). */
+  list?: StyleProp<TextStyle> | null;
+  /** Numbered lists, after `list`. */
+  orderedList?: StyleProp<TextStyle> | null;
+  /** Bulleted lists, after `list`. */
+  unorderedList?: StyleProp<TextStyle> | null;
+  /** Every item (a row: its marker, then its blocks). */
+  listItem?: StyleProp<TextStyle> | null;
+  /** The marker of an item (`•`, `◦`, `▪` by depth, or `1.`): placed over the indent, right-aligned against the item's content. */
+  listMarker?: StyleProp<TextStyle> | null;
+  /** The marker of a task item (a box drawn as a view, filled with a `✓` when done), after `listMarker`. */
+  taskMarker?: StyleProp<TextStyle> | null;
+  /** The marker of a done task item, after `taskMarker`. */
+  taskMarkerChecked?: StyleProp<TextStyle> | null;
+  /** The column of an item's blocks. */
+  listItemContent?: StyleProp<TextStyle> | null;
+  /** Code blocks (the code, the actions floating over it). */
+  codeBlock?: StyleProp<TextStyle> | null;
+  /** The row of a code block's actions (`codeBlockActions`), floating over its top right corner (only with actions). */
+  codeBlockHeader?: StyleProp<TextStyle> | null;
+  /** The language a code block names (```` ```rust ````), at the start of its header; empty when it names none. */
+  codeBlockLanguage?: StyleProp<TextStyle> | null;
+  /** The horizontal scroll view of unwrapped code (`wrap: false`). */
+  codeBlockScroll?: StyleProp<TextStyle> | null;
+  /** The code of a code block (monospace, as written). */
+  codeBlockCode?: StyleProp<TextStyle> | null;
+  /** Code in text (monospace). */
+  code?: StyleProp<TextStyle> | null;
+  /** Keys (`<kbd>`, monospace). */
+  keyboard?: StyleProp<TextStyle> | null;
+  /** Strong text (semibold). */
+  strong?: StyleProp<TextStyle> | null;
+  /** Emphasized text (italic). */
+  emphasis?: StyleProp<TextStyle> | null;
+  /** Struck-through text. */
+  strikethrough?: StyleProp<TextStyle> | null;
+  /** Underlined text. */
+  underline?: StyleProp<TextStyle> | null;
+  /** Highlighted text (`<mark>`; on the document's color when it gives one). */
+  highlight?: StyleProp<TextStyle> | null;
+  /** A search match (`searchMatches`; a translucent amber behind it). */
+  searchMatch?: StyleProp<TextStyle> | null;
+  /** The current search match (`currentSearchMatch`), after `searchMatch`'s look (a stronger amber). */
+  currentSearchMatch?: StyleProp<TextStyle> | null;
+  /** Text in styles the document gives it (`<span style="color: …">`, `<font color>`; in the document's color when it gives one). */
+  textStyle?: StyleProp<TextStyle> | null;
+  /** Superscript (smaller, raised: `verticalAlign: "super"`). */
+  superscript?: StyleProp<TextStyle> | null;
+  /** Subscript (smaller, lowered: `verticalAlign: "sub"`). */
+  subscript?: StyleProp<TextStyle> | null;
+  /** Smaller text (`<small>`). */
+  small?: StyleProp<TextStyle> | null;
+  /** Links (in the theme's link color, underlined). */
+  link?: StyleProp<TextStyle> | null;
+  /** Marked prose passages (`marks`: surrounding ink, accent underline). */
+  mark?: StyleProp<TextStyle> | null;
+  /** Active marked prose passages (`marks` with `active: true`). */
+  activeMark?: StyleProp<TextStyle> | null;
+  /** Images: alone in a paragraph or a cell, as wide as they ask (their natural size when they ask for nothing), at most the text's width; in a line of text, the size they ask for, else three quarters of a line tall. */
+  image?: StyleProp<TextStyle> | null;
+  /** Formulas in text, without a `renderMath` (typeset; TeX it cannot read monospace). */
+  math?: StyleProp<TextStyle> | null;
+  /** Formula blocks, without a `renderMath` (typeset and centered; TeX it cannot read monospace, in a box as a code block's). */
+  mathBlock?: StyleProp<TextStyle> | null;
+  /** Tables (a column: the app's `renderTableActions`, then the scroll view of the cells). */
+  table?: StyleProp<TextStyle> | null;
+  /** The horizontal scroll view of a table's cells: they scroll when the columns cannot shrink further. */
+  tableScroll?: StyleProp<TextStyle> | null;
+  /** The grid of a table's cells, in its scroll view. It draws the table's top and left lines, each cell its right and bottom ones. While a table streams in, its rows sit in blocks inside this view, so grid settings such as `gap` do not reach them. */
+  tableGrid?: StyleProp<TextStyle> | null;
+  /** The header row of a table, after `tableRow`. */
+  tableHead?: StyleProp<TextStyle> | null;
+  /** Every row of a table: a view behind its cells, for backgrounds and borders (text styles go on the cells). */
+  tableRow?: StyleProp<TextStyle> | null;
+  /** Every cell of a table. */
+  tableCell?: StyleProp<TextStyle> | null;
+  /** The header row's cells, after `tableCell`. */
+  tableHeaderCell?: StyleProp<TextStyle> | null;
+  /** Thematic breaks (a line: a top border). */
+  rule?: StyleProp<TextStyle> | null;
+  /** Disclosures (`<details>`). */
+  details?: StyleProp<TextStyle> | null;
+  /** The summary of a disclosure (a press toggles it). */
+  summary?: StyleProp<TextStyle> | null;
+  /** The marker of a summary (`▸`, `▾`). */
+  summaryMarker?: StyleProp<TextStyle> | null;
+  /** The footnotes after the blocks (a column). */
+  footnotes?: StyleProp<TextStyle> | null;
+  /** A footnote (a row: its number, then its blocks). */
+  footnote?: StyleProp<TextStyle> | null;
+  /** The number of a footnote. */
+  footnoteLabel?: StyleProp<TextStyle> | null;
+  /** A reference to a footnote in text (its number, smaller). */
+  footnoteReference?: StyleProp<TextStyle> | null;
+  /** Custom nodes shown as their content (no `renderCustom`). */
+  custom?: StyleProp<TextStyle> | null;
+}
+
 export interface WslEnvironmentInfo {
   distro: string;
   wslVersion: number;
@@ -370,18 +466,16 @@ export interface ComposerInputRef {
   replaceRange(request: ComposerReplacement): Promise<boolean>;
 }
 
-export interface ComposerInputProps extends Omit<ComponentHostProps, "ref" | "accessibilityLabel"> {
+export interface ComposerInputProps extends Omit<ComponentHostProps, "ref" | "accessibilityLabel" | "onCompositionChange"> {
   ref?: ComposerInputRef | ((ref: ComposerInputRef) => void);
   value: string;
   valueCount?: number;
   readOnly?: boolean;
-  openSessionReferences?: boolean;
   pasteFiles?: boolean;
   placeholder?: string;
   accessibilityLabel?: string;
-  tokenColor: string;
-  tokenBackgroundColor: string;
-  tokenIcon: string;
+  linkColor: string;
+  renderReference?: (value: ComposerReference) => JSX.Element;
   captureKeys?: (ComposerKeyCapture)[];
   styles?: RichEditorStyles;
   sourceId?: string | null;
@@ -392,7 +486,6 @@ export interface ComposerInputProps extends Omit<ComponentHostProps, "ref" | "ac
   onCompositionChange?: (event: { composing: boolean }) => void;
   onSubmit?: (event: ComposerSubmit) => void;
   onKey?: (event: ComposerKey) => void;
-  onOpenSessionReference?: (event: ComposerSessionReference) => void;
   onFocus?: () => void;
   onBlur?: () => void;
   onPasteFiles?: (event: ComposerPastedFiles) => void;
@@ -400,20 +493,12 @@ export interface ComposerInputProps extends Omit<ComponentHostProps, "ref" | "ac
 
 export declare const ComposerInput: ((props: ComposerInputProps) => JSX.Element);
 
-export interface LiveImageProps extends ComponentHostProps {
-  frame?: LiveImageFrame | null;
-  onLoad?: (event: LiveImageLoad) => void;
-  onError?: (event: LiveImageError) => void;
-}
-
-/** Setting `frame` to null clears the preview; unmounting disposes it. This is a JPEG/PNG live image preview, not a video decoder. */
-export declare const LiveImage: ((props: LiveImageProps) => JSX.Element);
-
 export interface MarkdownFileEditorProps extends Omit<ComponentHostProps, "accessibilityLabel"> {
   initialValue: string;
   linkColor: string;
   accessibilityLabel: string;
   styles: RichEditorStyles;
+  previewStyles?: TextViewStyles;
   renderDiagram?: (value: string) => JSX.Element;
   onChange?: (event: { value: string }) => void;
   onSave?: () => void;
@@ -526,12 +611,8 @@ export declare class ApplicationHost {
   builtinServerInvite(request: unknown): Promise<unknown>;
   joinMakaServer(input: unknown): Promise<void>;
   leaveMakaServer(role: string): Promise<void>;
-  communityPlugins(query: string, page: number, locale: string): Promise<Page>;
-  communityRoomPlugins(query: string, page: number, locale: string): Promise<Page>;
   registerSpaceWebAssets(spaceId: string, entryPath: string, files: unknown): string;
   unregisterSpaceWebAssets(mountId: string): void;
-  communityPlugin(repo: string, locale: string): Promise<Repository>;
-  exchangeRates(): Promise<ExchangeRates>;
   installedApplications(): Promise<(InstalledApplication)[]>;
   applicationIcon(id: string): Promise<string>;
   startMenuApplications(): Promise<(StartMenuApplication)[]>;
@@ -553,6 +634,9 @@ export declare class ApplicationHost {
   revealLocalPath(path: string): Promise<void>;
   trashLocalPath(path: string): Promise<void>;
   frontmostApplication(): Promise<string | null>;
+  listInputSources(): Promise<(InputSourceInfo)[]>;
+  currentInputSource(): Promise<string | null>;
+  selectInputSource(id: string): Promise<boolean>;
   clipboardTextChange(seen?: number | null): Promise<ClipboardChange>;
   clipboardHistoryChange(seen?: number | null): Promise<HistoryChange>;
   restoreClipboardEntry(entry: ClipboardEntry): Promise<void>;
@@ -569,9 +653,8 @@ export declare class ApplicationHost {
   beginUiReload(): Promise<void>;
   cancelUiReload(): void;
   reloadUi(state: unknown): void;
-  markdownLink(target: string): MarkdownLink;
   /** Convert diagram labels to paths locally; NSH keeps its existing SVG loader. */
-  diagramImage(svg: string): Promise<string>;
+  diagramImage(svg: string, rejectOmittedImages?: boolean | null): Promise<string>;
   revealWorkspaceFile(sessionId: string, path: unknown): Promise<void>;
   openWorkspaceFile(sessionId: string, path: unknown): Promise<void>;
   openBrowser(target: string): Promise<void>;
@@ -706,6 +789,8 @@ export declare class MessageDictation {
   private constructor();
   start(connection?: unknown | null, quickLauncher?: boolean | null): Promise<boolean>;
   level(): Promise<number>;
+  /** Pull the next ordered streaming dictation event (`session_started`, `speech_started`, `partial`, `vad_endpoint`, `endpoint`, `final`, `cancelled`, `failed`), or `null` when this session is non-streaming (cloud batch fallback) or the stream has closed. */
+  nextEvent(): Promise<unknown | null>;
   cancel(): void;
   finish(): Promise<string>;
   /** Frees the Rust value now (else when the object is collected); the object throws after. */

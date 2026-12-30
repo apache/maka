@@ -1,0 +1,5 @@
+{
+  "name": "image-cancel",
+  "id": "com.longbridge.nsh.imagecancel",
+  "capabilities": { "network": { "hosts": ["127.0.0.1"] } }
+}

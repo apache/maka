@@ -1029,7 +1029,7 @@ impl NotesStore {
                 for entry in entries {
                     let entry = entry.map_err(|e| format!("notes_read_dir_failed: {e}"))?;
                     let file_name = entry.file_name();
-                    let Some(name) = file_name.to_str() else {
+                    let Some(name) = file_name.to_str().filter(|s| !s.starts_with('.')) else {
                         continue;
                     };
                     let child_path = entry.path();
@@ -2742,13 +2742,13 @@ fn is_yaml_block_header(value: &str) -> bool {
         return false;
     }
     let rest: String = chars.collect();
-    match rest.as_bytes() {
-        [] => true,
-        [b'+' | b'-'] => true,
-        [b'1'..=b'9'] => true,
-        [b'+' | b'-', b'1'..=b'9'] | [b'1'..=b'9', b'+' | b'-'] => true,
-        _ => false,
-    }
+    matches!(
+        rest.as_bytes(),
+        [] | [b'+' | b'-']
+            | [b'1'..=b'9']
+            | [b'+' | b'-', b'1'..=b'9']
+            | [b'1'..=b'9', b'+' | b'-']
+    )
 }
 
 pub(crate) fn normalize_frontmatter_status(raw: &str, was_quoted: bool) -> String {
@@ -2794,7 +2794,7 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                     }
                     i += 1;
                     continue;
-                } else if !trimmed.is_empty() {
+                } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
                     in_tags = false;
                 }
             }
@@ -2817,7 +2817,7 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                             title = Some(clean.to_owned());
                         }
                     }
-                    "status" => {
+                    "status" | "'status'" | "\"status\"" => {
                         let raw_val = val.trim();
                         let first_byte = raw_val.as_bytes().first().copied();
                         if matches!(first_byte, Some(b'"' | b'\'')) {
@@ -2947,7 +2947,7 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                             }
                         }
                     }
-                    "priority" => {
+                    "priority" | "'priority'" | "\"priority\"" => {
                         let (clean, was_quoted) = unquote_yaml_scalar(v);
                         let clean = clean.trim();
                         if !clean.is_empty()
@@ -2959,7 +2959,7 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                             priority = None;
                         }
                     }
-                    "tags" => {
+                    "tags" | "'tags'" | "\"tags\"" => {
                         if v.is_empty() {
                             in_tags = true;
                         } else if let Some(inner) =
@@ -2998,6 +2998,80 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
     }
 }
 
+fn title_span<'a>(raw: &'a str, mut lines: impl Iterator<Item = &'a str>) -> (usize, String) {
+    let (head, suffix) = raw.split_at(strip_yaml_inline_comment(raw).len());
+    let value = head.trim_start();
+    if value.is_empty() {
+        let mut prefix = suffix.to_owned();
+        for line in lines.by_ref() {
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                prefix.push_str(line);
+                continue;
+            }
+            if !line.starts_with([' ', '\t']) {
+                break;
+            }
+            let (extra, tail) = title_span(line, lines);
+            let end = prefix.len() - suffix.len() + line.len() + extra;
+            if !prefix.contains('#') {
+                return (end, tail);
+            }
+            if tail.contains('#') {
+                prefix.push_str(&tail);
+            }
+            return (end, prefix);
+        }
+        return (0, suffix.to_owned());
+    }
+    let quote = value.bytes().next().filter(|b| matches!(b, b'\'' | b'"'));
+    if quote.is_some_and(|q| find_closing_quote_byte(value, q, 1).is_some()) {
+        return (0, suffix.to_owned());
+    }
+    let block = is_yaml_block_header(value);
+    let mut indent = None;
+    let mut scanned = 0;
+    let mut end = 0;
+    for line in lines {
+        scanned += line.len();
+        if line.trim().is_empty() {
+            continue;
+        }
+        if !line.starts_with([' ', '\t']) {
+            break;
+        }
+        if let Some(q) = quote {
+            if let Some(close) = find_closing_quote_byte(line, q, 0) {
+                return (scanned, line[close + 1..].to_owned());
+            }
+            continue;
+        }
+        if block {
+            let spaces = line.len() - line.trim_start_matches(' ').len();
+            let required = indent.get_or_insert_with(|| {
+                value
+                    .bytes()
+                    .find(u8::is_ascii_digit)
+                    .map_or(spaces, |d| usize::from(d - b'0'))
+            });
+            if spaces < *required {
+                break;
+            }
+        } else {
+            let plain = strip_yaml_inline_comment(line);
+            if plain.is_empty() {
+                break;
+            }
+            let tail = &line[plain.len()..];
+            if tail.contains('#') {
+                return (scanned, tail.to_owned());
+            }
+        }
+        end = scanned;
+    }
+    (end, suffix.to_owned())
+}
+
 fn retitle(raw: &str, title: &str) -> Result<String, String> {
     let title = title.trim();
     if title.is_empty() || title.contains(['\n', '\r', '\0']) {
@@ -3011,18 +3085,12 @@ fn retitle(raw: &str, title: &str) -> Result<String, String> {
         let mut start = raw.find('\n').unwrap() + 1;
         let mut lines = fm.split_inclusive('\n');
         while let Some(line) = lines.next() {
-            if line
-                .split_once(':')
-                .is_some_and(|(key, _)| key.trim_end().eq_ignore_ascii_case("title"))
+            if let Some((key, raw_value)) = line.split_once(':')
+                && key.trim_end().eq_ignore_ascii_case("title")
             {
-                let mut end = start + line.len();
-                for continuation in lines
-                    .take_while(|s| s.starts_with([' ', '\t']) && !s.trim_start().starts_with('#'))
-                {
-                    end += continuation.len();
-                }
+                let (extra, suffix) = title_span(raw_value, lines);
+                let end = start + line.len() + extra;
                 let value = title.replace('\'', "''");
-                let suffix = &line[strip_yaml_inline_comment(line).len()..];
                 next.replace_range(start..end, &format!("title: '{value}'{suffix}"));
                 replaced = true;
                 break;
@@ -3033,8 +3101,12 @@ fn retitle(raw: &str, title: &str) -> Result<String, String> {
     if !replaced {
         let offset = raw.len() - body.len();
         let first = body.trim_start();
-        if first.starts_with("# ") || first.starts_with("#\t") {
-            let start = raw.len() - first.len();
+        let start = raw.len() - first.len();
+        let indent = raw[offset..start].rsplit('\n').next().unwrap();
+        if indent.len() <= 3
+            && indent.bytes().all(|b| b == b' ')
+            && (first.starts_with("# ") || first.starts_with("#\t"))
+        {
             next.replace_range(
                 start..start + first.lines().next().unwrap().len(),
                 &format!("# {title}"),
@@ -3380,6 +3452,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn retitle_replaces_the_complete_multiline_title() {
+        for old in [
+            "|- # keep\n  Original\n\n  Subtitle",
+            ">- # keep\n  Original\n  # Example\n  Subtitle",
+            "|2- # keep\n    Original\n  # Example\n  Subtitle",
+            "\"Original\n\n  # Example\n  Subtitle\" # keep",
+            "'It''s\n  # Example\n  Subtitle' # keep",
+            "Original\n\n  Subtitle # keep",
+        ] {
+            let tail = "\n\n # separate\nauthor: Alex\n---\n# Chapter\nKeep.\n";
+            assert_eq!(
+                retitle(&format!("---\ntitle: {old}{tail}"), "New").unwrap(),
+                format!("---\ntitle: 'New' # keep{tail}")
+            );
+        }
+    }
+
+    #[test]
+    fn retitle_classifies_the_first_indented_value() {
+        for (value, suffix) in [
+            ("\n  |- # keep\n    Original\n    Subtitle", " # keep"),
+            ("\n  \"Original\n  # Example\n  Subtitle\"", ""),
+            ("\n  \"Original\n  Part #2\" # keep", " # keep"),
+            ("\n  # note title\n  Original", "\n  # note title"),
+            (" # keep\n  'Original\n  Part #2'", " # keep"),
+            (" # label\n  |- # keep\n    Old", " # label\n # keep"),
+            (" # label", " # label"),
+            ("\n  # comment only", "\n  # comment only"),
+        ] {
+            let tail = "\n\n # separate\nauthor: Alex\n---\n# Chapter\n";
+            assert_eq!(
+                retitle(&format!("---\ntitle:{value}{tail}"), "New").unwrap(),
+                format!("---\ntitle: 'New'{suffix}{tail}")
+            );
+        }
+    }
+
+    #[test]
+    fn retitle_preserves_leading_indented_code() {
+        let prefix = "---\r\ntags: [one]\r\n---\r\n";
+        for indent in ["    ", "\t", "  \t"] {
+            let body = format!("{indent}# sample\r\n{indent}echo OK\r\n\r\n# Real\r\n");
+            assert_eq!(
+                retitle(&format!("{prefix}{body}"), "New").unwrap(),
+                format!("{prefix}# New\r\n\r\n{body}")
+            );
+        }
+        assert_eq!(
+            retitle("\n   #\tOld\nText", "New").unwrap(),
+            "\n   # New\nText"
+        );
+    }
+
     #[tokio::test]
     async fn move_folder_is_atomic_and_rejects_collisions() {
         let (_guard, store) = test_store();
@@ -3546,6 +3672,37 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn move_folder_keeps_hidden_metadata_out_of_the_note_list() {
+        for hidden in ["._one.md", ".hidden/meta.md", ".DS_Store"] {
+            let (_guard, store) = test_store();
+            let note = write_note_sync(&store.notes_dir, "a/one", "# One").unwrap();
+            let metadata = store.notes_dir.join("a").join(hidden);
+            fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+            fs::write(metadata, [0xff]).unwrap();
+
+            let result = store
+                .move_folder(MoveFolderInput {
+                    path: "a".into(),
+                    target_path: "b".into(),
+                })
+                .await;
+            assert_eq!(
+                result.map(|out| out.moved_notes),
+                Ok(vec![MovedNoteRef {
+                    from_id: note.id,
+                    to_id: "b/one".into(),
+                    revision: note.revision,
+                }])
+            );
+            let list = store.list(ListInput::default()).await.unwrap();
+            assert_eq!(list.notes.len(), 1);
+            assert_eq!(list.notes[0].id, "b/one");
+            let moved = store.notes_dir.join("b").join(hidden);
+            assert_eq!(fs::read(moved).unwrap(), [0xff]);
+        }
+    }
+
     #[test]
     fn file_url_round_trips_literal_paths_via_url_crate() {
         let dir = std::env::temp_dir().join(format!(
@@ -3567,6 +3724,16 @@ mod tests {
             let verbatim = PathBuf::from(format!(r"\\?\{}", sample.display()));
             assert_eq!(file_url_for_path(&verbatim).as_deref(), Some(url.as_str()));
         }
+    }
+
+    #[test]
+    fn parse_frontmatter_reads_quoted_property_keys() {
+        let parsed = parse_frontmatter(
+            "---\n\"status\": todo # keep\n'priority': low\n\"Tags\": [ux]\nmeta:\n  \"status\": nested\n---\n",
+        );
+        assert_eq!(parsed.status, "todo");
+        assert_eq!(parsed.priority.as_deref(), Some("low"));
+        assert_eq!(parsed.tags, ["ux"]);
     }
 
     #[test]
@@ -3609,6 +3776,12 @@ mod tests {
         ] {
             assert_eq!(parse_frontmatter(raw).status, expected, "raw={raw:?}");
         }
+
+        let block_tags = parse_frontmatter(
+            "---\ntags:\n  # first\n  - ux\n  # keep\n  - pool\npriority: high\n---\n",
+        );
+        assert_eq!(block_tags.tags, ["ux", "pool"]);
+        assert_eq!(block_tags.priority.as_deref(), Some("high"));
 
         // Quoted flow-list tags with " # " and "," parse losslessly; unquoted null/~ tags stay empty.
         let quoted_tags = parse_frontmatter(

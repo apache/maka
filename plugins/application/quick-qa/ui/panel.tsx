@@ -19,7 +19,7 @@
 
 import { cleanup, keymap, List, openUrl, signal, Text, View, type ListRef } from 'nsh';
 import { Menu, MenuItem } from 'nsh/base';
-import { BotWorking } from '../../../../products/maka/workbench/app/BotWorking';
+import { BakaWorking } from '../../../../products/maka/workbench/app/BakaWorking';
 import { InlineCallout } from '../../../../products/maka/workbench/app/Feedback';
 import type { Row } from '../../../../products/maka/workbench/app/history';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
@@ -36,6 +36,7 @@ import {
   captionTextStyle,
   controlDisabledStyle,
   controlStyle,
+  dropdownMotionProps,
   floatingStyle,
   IconButton,
   lineWidth,
@@ -143,6 +144,7 @@ export function QuickQuestionPanel(props: {
               onOpenChange={({ open }) => menu.set(open)}
               placement="bottom"
               align="end"
+              {...dropdownMotionProps('bottom', 'end')}
               popupStyle={{ ...floatingStyle(), width: 224 }}
               trigger={
                 <Button
@@ -222,9 +224,10 @@ export function QuickQuestionPanel(props: {
               >
                 <MessageRow
                   item={row}
+                  ownerKey={() => row().key}
                   compactChat
                   localQuickReply
-                  sessionId={question.thread()!.id}
+                  sessionId={question.thread()?.id ?? ''}
                   through={() => 0}
                   previewImage={() => {}}
                   toolMaxHeight={() => 400}
@@ -237,7 +240,7 @@ export function QuickQuestionPanel(props: {
             )}
           </List>
           <View style={{ paddingHorizontal: 16 }}>
-            <BotWorking
+            <BakaWorking
               active={() => question.running() && !question.thread()?.turns.at(-1)?.answer}
               detail={() => ''}
             />

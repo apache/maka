@@ -37,3 +37,45 @@ test("a missing or disabled item is refused", async () => {
   await app.closeMenu();
   expect(app.shows("text:last:none")).toBe(true);
 });
+
+test("items that keep a menu button's menu open are chosen in a row", async () => {
+  const app = await open("./SystemMenus.tsx");
+  await app.press("id:filter-button");
+  await app.chooseMenuItem("unread off");
+  await app.waitFor("text:on:unread");
+  // The open menu shows the new check: its row is labelled so now.
+  await app.chooseMenuItem("starred off");
+  await app.waitFor("text:on:unread,starred");
+  await app.chooseMenuItem("unread on");
+  await app.waitFor("text:on:starred");
+  // A submenu stays the level shown while its own items change.
+  await app.chooseMenuItem("People > ann off");
+  await app.waitFor("text:on:starred,ann");
+  await app.chooseMenuItem("bob off");
+  await app.waitFor("text:on:starred,ann,bob");
+  await app.closeMenu();
+  // An item that does not say so closes it, as ever.
+  await app.press("id:filter-button");
+  await app.chooseMenuItem("Clear");
+  await app.waitFor("text:on:");
+  await expect(app.closeMenu()).rejects.toThrow("no context menu is open");
+  // "Clear" comes in above the open submenu, which stays the one shown.
+  await app.press("id:filter-button");
+  await app.chooseMenuItem("People > ann off");
+  await app.waitFor("text:on:ann");
+  await app.chooseMenuItem("bob off");
+  await app.waitFor("text:on:ann,bob");
+  await app.closeMenu();
+});
+
+test("items that keep a context menu open are chosen in a row", async () => {
+  const app = await open("./SystemMenus.tsx");
+  await app.longPress("id:inbox");
+  await app.chooseMenuItem("unread off");
+  await app.waitFor("text:on:unread");
+  await app.chooseMenuItem("starred off");
+  await app.waitFor("text:on:unread,starred");
+  expect(app.shows("text:last:filter:starred")).toBe(true);
+  await app.closeMenu();
+  await app.waitFor("text:last:closed");
+});

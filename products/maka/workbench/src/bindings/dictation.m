@@ -25,6 +25,13 @@
 #import <Security/Security.h>
 
 typedef void (*Completion)(void *, const char *, const char *);
+typedef void (*PcmChunkCallback)(void *, const int16_t *, uint32_t);
+typedef void (*PcmDropCallback)(void *);
+
+static void releasePcmContext(PcmDropCallback dropPcm, void *pcmContext) {
+    if (dropPcm && pcmContext)
+        dropPcm(pcmContext);
+}
 
 static NSDictionary *keyItem(void) {
     return @{
@@ -88,13 +95,31 @@ void maka_input_devices(void *context, void (*append)(void *, const char *, cons
     AudioFileID _file;
     SInt64 _frames;
     OSStatus _failure;
+    void *_pcmContext;
+    PcmChunkCallback _onPcm;
+    PcmDropCallback _dropPcm;
 }
-- (OSStatus)start:(NSURL *)url device:(NSString *)uid;
+- (OSStatus)start:(NSURL *)url
+           device:(NSString *)uid
+       pcmContext:(void *)pcmContext
+            onPcm:(PcmChunkCallback)onPcm
+          dropPcm:(PcmDropCallback)dropPcm;
 - (BOOL)finish;
 - (double)level;
 @end
 
 @implementation MakaMicRecording
+- (void)releasePcm {
+    PcmDropCallback dropPcm = _dropPcm;
+    void *pcmContext = _pcmContext;
+    _onPcm = NULL;
+    _dropPcm = NULL;
+    _pcmContext = NULL;
+    releasePcmContext(dropPcm, pcmContext);
+}
+- (void)dealloc {
+    [self releasePcm];
+}
 - (void)accept:(AudioQueueBufferRef)buffer {
     if (!_queue || _failure)
         return;
@@ -102,6 +127,8 @@ void maka_input_devices(void *context, void (*append)(void *, const char *, cons
     if (frames) {
         _failure =
             AudioFileWritePackets(_file, false, frames * 2, NULL, _frames, &frames, buffer->mAudioData);
+        if (!_failure && _onPcm && _pcmContext && frames > 0)
+            _onPcm(_pcmContext, (const int16_t *)buffer->mAudioData, frames);
         _frames += frames;
     }
     if (!_failure && _frames < 120 * 16000)
@@ -120,7 +147,14 @@ static void inputBuffer(void *context, AudioQueueRef queue, AudioQueueBufferRef 
     (void)packets;
     [(__bridge MakaMicRecording *)context accept:buffer];
 }
-- (OSStatus)start:(NSURL *)url device:(NSString *)uid {
+- (OSStatus)start:(NSURL *)url
+           device:(NSString *)uid
+       pcmContext:(void *)pcmContext
+            onPcm:(PcmChunkCallback)onPcm
+          dropPcm:(PcmDropCallback)dropPcm {
+    _pcmContext = pcmContext;
+    _onPcm = onPcm;
+    _dropPcm = dropPcm;
     AudioStreamBasicDescription pcm = {.mSampleRate = 16000,
                                        .mFormatID = kAudioFormatLinearPCM,
                                        .mFormatFlags =
@@ -175,6 +209,7 @@ static void inputBuffer(void *context, AudioQueueRef queue, AudioQueueBufferRef 
             _failure = err;
         _file = NULL;
     }
+    [self releasePcm];
     return !_failure && _frames > 0;
 }
 @end
@@ -182,10 +217,15 @@ static void inputBuffer(void *context, AudioQueueRef queue, AudioQueueBufferRef 
 static NSMutableDictionary<NSString *, MakaMicRecording *> *recorders;
 static NSMutableSet<NSString *> *pending;
 
-static void showRecorder(NSURL *file, NSString *key, NSString *device, void *context,
+static void showRecorder(NSURL *file, NSString *key, NSString *device, void *pcmContext,
+                         PcmChunkCallback onPcm, PcmDropCallback dropPcm, void *context,
                          Completion done) {
     MakaMicRecording *recorder = [MakaMicRecording new];
-    if ([recorder start:file device:device]) {
+    if ([recorder start:file
+                 device:device
+             pcmContext:pcmContext
+                  onPcm:onPcm
+                dropPcm:dropPcm]) {
         done(context, NULL,
              device.length ? "dictation.error.selected_microphone_unavailable"
                            : "dictation.error.microphone_start_failed");
@@ -217,21 +257,24 @@ void maka_record_stop(const char *path, void *context, Sample done) {
     });
 }
 
-static void recordSpeech(NSURL *file, NSString *key, NSString *device, void *context,
+static void recordSpeech(NSURL *file, NSString *key, NSString *device, void *pcmContext,
+                         PcmChunkCallback onPcm, PcmDropCallback dropPcm, void *context,
                          Completion done) {
     [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
                              completionHandler:^(BOOL allowed) {
                                  dispatch_async(dispatch_get_main_queue(), ^{
                                      if (![pending containsObject:file.path]) {
+                                         releasePcmContext(dropPcm, pcmContext);
                                          done(context, NULL, NULL);
                                          return;
                                      }
                                      [pending removeObject:file.path];
                                      if (!allowed) {
+                                         releasePcmContext(dropPcm, pcmContext);
                                          done(context, NULL, "dictation.error.microphone_permission_denied");
                                          return;
                                      }
-                                     showRecorder(file, key, device, context, done);
+                                     showRecorder(file, key, device, pcmContext, onPcm, dropPcm, context, done);
                                  });
                              }];
 }
@@ -251,7 +294,9 @@ bool maka_has_dictation_key(void) {
     return legacyKey(&error).length > 0;
 }
 
-void maka_record_message(const char *path, const char *uid, bool modelConnection, bool quickLauncher, void *context, Completion done) {
+void maka_record_message(const char *path, const char *uid, bool modelConnection, bool quickLauncher,
+                         void *pcmContext, PcmChunkCallback onPcm, PcmDropCallback dropPcm,
+                         void *context, Completion done) {
     NSString *device = [NSString stringWithUTF8String:uid];
     NSURL *file = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -260,6 +305,7 @@ void maka_record_message(const char *path, const char *uid, bool modelConnection
             pending = [NSMutableSet set];
         }
         if (recorders.count || pending.count) {
+            releasePcmContext(dropPcm, pcmContext);
             done(context, NULL, "dictation.error.already_active");
             return;
         }
@@ -268,6 +314,7 @@ void maka_record_message(const char *path, const char *uid, bool modelConnection
         if (!quickLauncher) {
             NSWindow *window = dictationWindow();
             if (!window.visible || window.sheetParent || window.attachedSheet) {
+                releasePcmContext(dropPcm, pcmContext);
                 done(context, NULL, "dictation.error.chat_window_required");
                 return;
             }
@@ -275,12 +322,14 @@ void maka_record_message(const char *path, const char *uid, bool modelConnection
             [window makeKeyAndOrderFront:nil];
         }
         if (![NSBundle.mainBundle objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"]) {
+            releasePcmContext(dropPcm, pcmContext);
             done(context, NULL, "dictation.error.app_bundle_required");
             return;
         }
         NSError *lookupError = nil;
         NSString *stored = modelConnection ? @"model" : legacyKey(&lookupError);
         if (lookupError) {
+            releasePcmContext(dropPcm, pcmContext);
             done(context, NULL, lookupError.localizedDescription.UTF8String);
             return;
         }
@@ -289,16 +338,18 @@ void maka_record_message(const char *path, const char *uid, bool modelConnection
                 // The composer authorizes separately. A changed grant must never start a new system
                 // prompt (or capture audio after a pending prompt) on its recording path.
                 if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) {
+                    releasePcmContext(dropPcm, pcmContext);
                     done(context, NULL, "dictation.error.microphone_permission_denied");
                     return;
                 }
-                showRecorder(file, stored, device, context, done);
+                showRecorder(file, stored, device, pcmContext, onPcm, dropPcm, context, done);
                 return;
             }
             [pending addObject:file.path];
-            recordSpeech(file, stored, device, context, done);
+            recordSpeech(file, stored, device, pcmContext, onPcm, dropPcm, context, done);
             return;
         }
+        releasePcmContext(dropPcm, pcmContext);
         done(context, NULL, "dictation.error.model_connection_required");
     });
 }

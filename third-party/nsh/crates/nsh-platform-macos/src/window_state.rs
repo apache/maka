@@ -398,6 +398,7 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
             // Shown, hidden, minimized, covered, on another screen or the
             // key one: the display link follows a window that shows.
             surface.follow_windows();
+            crate::shader::window_shown(&surface);
             crate::system::sync_lifecycle();
         }
     });

@@ -11,11 +11,13 @@ use nsh_platform_macos::{
     self as platform,
     objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained},
     objc2_app_kit::{
-        NSAccessibility, NSApplication, NSBackingStoreType, NSCursor, NSEvent,
+        NSAccessibility, NSApplication, NSBackingStoreType, NSCursor, NSEvent, NSEventMask,
         NSEventModifierFlags, NSEventType, NSGraphicsContext, NSTrackingAreaOptions, NSView,
         NSWindow, NSWindowStyleMask,
     },
-    objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSRunLoop, NSSize},
+    objc2_foundation::{
+        NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSRunLoop, NSSize, NSString,
+    },
 };
 
 static POPOVER_STYLE_DEFAULT: AtomicBool = AtomicBool::new(false);
@@ -26,6 +28,9 @@ fn Scene() -> impl IntoElement {
     let default_cursor = signal(false);
     let child_blocked = signal(false);
     let panning = signal(false);
+    // A terminal-like view: Command held over it opens the hand, its own
+    // press handler closes it (no `active` style, so it tracks no PRESSED).
+    let hand = signal(Cursor::Text);
     set_interval(Duration::from_millis(5), move || {
         default_cursor.set(POPOVER_STYLE_DEFAULT.load(Ordering::SeqCst));
         child_blocked.set(CHILD_BLOCKED.load(Ordering::SeqCst));
@@ -101,6 +106,35 @@ fn Scene() -> impl IntoElement {
                         .style_when(move || panning.get(), |s| s.cursor(Cursor::Grabbing))
                         .on_pan_start(move |_: &PanEvent| panning.set(true))
                         .on_pan_end(move |_: &PanEvent| panning.set(false)),
+                )
+                .child(
+                    view()
+                        .test_id("handler-grab")
+                        .w(px(120.0))
+                        .h(px(40.0))
+                        .bg(rgb(0xcbd5e1))
+                        .cursor(move || hand.get())
+                        .on_mouse_move(move |e: &MouseEvent| {
+                            if e.pressed_button.is_none() {
+                                hand.set(if e.modifiers.cmd {
+                                    Cursor::Grab
+                                } else {
+                                    Cursor::Text
+                                });
+                            }
+                        })
+                        .on_press_down(move |e: &PressEvent| {
+                            if e.modifiers.cmd {
+                                hand.set(Cursor::Grabbing);
+                            }
+                        })
+                        .on_mouse_up(move |e: &MouseEvent| {
+                            hand.set(if e.modifiers.cmd {
+                                Cursor::Grab
+                            } else {
+                                Cursor::Text
+                            });
+                        }),
                 ),
         ),
     )
@@ -164,7 +198,7 @@ pub(super) fn run() {
         let local = NSPoint::new(x, y_from_top);
         root.convertPoint_toView(local, None)
     };
-    let send_mouse = |ty: NSEventType, x: f64, y: f64| {
+    let send_mouse_with = |ty: NSEventType, x: f64, y: f64, flags: NSEventModifierFlags| {
         let event_ty = match ty {
             NSEventType::LeftMouseDown
             | NSEventType::LeftMouseUp
@@ -174,7 +208,7 @@ pub(super) fn run() {
         let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
             event_ty,
             win_point(x, y),
-            NSEventModifierFlags::empty(),
+            flags,
             0.0,
             window.windowNumber(),
             None::<&NSGraphicsContext>,
@@ -191,6 +225,39 @@ pub(super) fn run() {
             NSEventType::MouseEntered => root.mouseEntered(&event),
             NSEventType::CursorUpdate => root.cursorUpdate(&event),
             _ => unreachable!(),
+        }
+    };
+    let send_mouse =
+        |ty: NSEventType, x: f64, y: f64| send_mouse_with(ty, x, y, NSEventModifierFlags::empty());
+    // A modifier key's `flagsChanged`, through the application's queue as
+    // AppKit delivers it (its local monitors see it there).
+    let flags_changed = |flags: NSEventModifierFlags| {
+        let app = NSApplication::sharedApplication(mtm);
+        let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::FlagsChanged,
+            NSPoint::new(0.0, 0.0),
+            flags,
+            0.0,
+            window.windowNumber(),
+            None::<&NSGraphicsContext>,
+            &NSString::new(),
+            &NSString::new(),
+            false,
+            55,
+        )
+        .expect("synthetic flagsChanged");
+        app.postEvent_atStart(&event, false);
+        let until = NSDate::dateWithTimeIntervalSinceNow(0.05);
+        // SAFETY: drains the event just posted on the main thread.
+        while let Some(event) = unsafe {
+            app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                NSEventMask::Any,
+                Some(&until),
+                NSDefaultRunLoopMode,
+                true,
+            )
+        } {
+            app.sendEvent(&event);
         }
     };
 
@@ -314,6 +381,57 @@ pub(super) fn run() {
     send_mouse(NSEventType::LeftMouseDragged, start.x + 16.0, start.y);
     send_mouse(NSEventType::LeftMouseUp, start.x + 16.0, start.y);
     wait_for(&arrow, "after the pan");
+
+    // A view whose own handlers switch its cursor (Command held: open hand,
+    // its press: closed hand) without an `active` style: the closed hand
+    // shows for the whole press, even off the view, and the release shows
+    // the open hand again (Nex's pane drag).
+    let ibeam = NSCursor::IBeamCursor();
+    let handler = find(&root, "handler-grab").expect("handler view");
+    let start = handler.convertPoint_toView(NSPoint::new(20.0, 20.0), Some(&root));
+    let cmd = NSEventModifierFlags::Command;
+    send_mouse_with(
+        NSEventType::MouseMoved,
+        start.x,
+        start.y,
+        NSEventModifierFlags::empty(),
+    );
+    wait_for(&ibeam, "hovering the handler view");
+    // Command going down with the mouse still opens the hand.
+    flags_changed(cmd);
+    wait_for(&grab, "Command pressed with the mouse still");
+    flags_changed(NSEventModifierFlags::empty());
+    wait_for(&ibeam, "Command let go with the mouse still");
+    send_mouse_with(NSEventType::MouseMoved, start.x + 2.0, start.y, cmd);
+    wait_for(&grab, "Command held over the handler view");
+    send_mouse_with(NSEventType::LeftMouseDown, start.x + 2.0, start.y, cmd);
+    wait_for(&closed, "pressed with Command");
+    for dx in [4.0, 8.0, 40.0, 200.0] {
+        send_mouse_with(NSEventType::LeftMouseDragged, start.x + dx, start.y, cmd);
+        pump_ms(10);
+        assert_eq!(
+            NSCursor::currentCursor(),
+            closed,
+            "dragged {dx} with Command"
+        );
+    }
+    arrow.set();
+    send_mouse_with(NSEventType::CursorUpdate, start.x + 200.0, start.y, cmd);
+    assert_eq!(
+        NSCursor::currentCursor(),
+        closed,
+        "cursor update during the drag"
+    );
+    send_mouse_with(NSEventType::LeftMouseDragged, start.x + 10.0, start.y, cmd);
+    send_mouse_with(NSEventType::LeftMouseUp, start.x + 10.0, start.y, cmd);
+    wait_for(&grab, "released with Command");
+    send_mouse_with(
+        NSEventType::MouseMoved,
+        start.x + 12.0,
+        start.y,
+        NSEventModifierFlags::empty(),
+    );
+    wait_for(&ibeam, "Command let go");
 
     send_mouse(NSEventType::CursorUpdate, 10.0, 10.0);
     assert_eq!(NSCursor::currentCursor(), arrow);

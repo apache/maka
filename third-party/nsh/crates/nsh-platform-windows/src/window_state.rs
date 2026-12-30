@@ -134,7 +134,7 @@ pub(crate) fn margins(hwnd: HWND, rect: RECT) -> Margins {
 }
 
 /// The work area of the monitor `hwnd` is on, in pixels.
-pub(crate) fn work_area_of(hwnd: HWND) -> Option<RECT> {
+fn work_area_of(hwnd: HWND) -> Option<RECT> {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -195,10 +195,14 @@ fn frame_margins(hwnd: HWND, rect: RECT) -> Option<Margins> {
 /// the normal mode is ([`crate::window::normal_margins`]), else what the
 /// system's frame leaves invisible. A window not shown yet has no frame
 /// in the compositor (its extended frame bounds are its whole rectangle),
-/// so its answer is not asked for.
+/// so its answer is not asked for; nor is a minimized window's, whose
+/// frame is its icon's (no bottom border), not its normal one.
 fn normal_margins(hwnd: HWND) -> Margins {
     let dpi = window::dpi(hwnd);
+    // SAFETY: a plain query.
+    let minimized = unsafe { IsIconic(hwnd) }.as_bool();
     if !zoomed(hwnd)
+        && !minimized
         && !window::is_full_screen(hwnd)
         && let Some(m) = window_rect(hwnd).and_then(|rect| frame_margins(hwnd, rect))
     {
@@ -360,13 +364,19 @@ pub(crate) fn report_main(surface: &Surface) {
     }
 }
 
-/// The displays changed (or may have): tells the engine, and reports the
-/// main window again.
-pub(crate) fn displays_changed(surface: &Surface) {
+/// Re-reads the monitors and sends any display change to the engine without
+/// reporting the main window's state yet.
+pub(crate) fn refresh_displays(surface: &Surface) {
     if refresh() {
         let displays = displays();
         surface.control(|c| c.set_displays(displays));
     }
+}
+
+/// The displays changed (or may have): tells the engine, and reports the
+/// main window again.
+pub(crate) fn displays_changed(surface: &Surface) {
+    refresh_displays(surface);
     report_main(surface);
 }
 
@@ -415,6 +425,9 @@ pub(crate) fn set_mode(hwnd: HWND, mode: WindowMode) {
     if hidden(hwnd) {
         if let Some(placement) = window::held_placement(hwnd) {
             window::hold_placement(hwnd, Some(WindowPlacement::new(mode, placement.bounds)));
+            if mode != WindowMode::Normal {
+                window::clear_held_content_size(hwnd, true, true);
+            }
         }
         hold_mode(hwnd, mode);
         return;
@@ -501,16 +514,17 @@ pub(crate) fn set_bounds(hwnd: HWND, frame: &WindowFrame) {
         flags |= SWP_NOMOVE;
     }
     place_across_dpi(hwnd, native, margins, flags);
-    if hidden(hwnd)
-        && let Some(placement) = window::held_placement(hwnd)
-    {
-        window::hold_placement(
-            hwnd,
-            Some(WindowPlacement::new(
-                placement.mode,
-                moved(placement.bounds, frame),
-            )),
-        );
+    if hidden(hwnd) {
+        window::clear_held_content_size(hwnd, frame.width.is_some(), frame.height.is_some());
+        if let Some(placement) = window::held_placement(hwnd) {
+            window::hold_placement(
+                hwnd,
+                Some(WindowPlacement::new(
+                    placement.mode,
+                    moved(placement.bounds, frame),
+                )),
+            );
+        }
     }
 }
 
@@ -553,11 +567,28 @@ fn place_across_dpi(hwnd: HWND, native: RECT, margins: Margins, flags: SET_WINDO
     }
 }
 
+/// Pure target outer-rect calculation from a window's visible native rect and
+/// DWM margins within `screens`: returns `None` when `frame` moves the window
+/// onto a display of a different DPI scale.
+pub(crate) fn target_outer_rect_same_scale_in(
+    screens: &Screens,
+    current: &Screen,
+    visible: RECT,
+    margins: Margins,
+    frame: &WindowFrame,
+) -> Option<RECT> {
+    let bounds = moved(current.bounds(visible), frame);
+    let target = screens.logical_screen(bounds).unwrap_or(current);
+    if (target.scale - current.scale).abs() > 1e-4 {
+        return None;
+    }
+    Some(outset(target.native_bounds(bounds), margins))
+}
+
 /// The outer window rectangle `hwnd` would take after `frame` (native pixels,
 /// including invisible DWM frame margins) when `frame` keeps `hwnd` on its
 /// current DPI scale; returns `None` if `frame` moves `hwnd` to a display of a
-/// different scale so `prepare_growth` leaves cross-DPI resizing to
-/// `WM_DPICHANGED`.
+/// different scale so `prepare_growth` skips pre-rendering for cross-DPI moves.
 pub(crate) fn target_outer_rect_same_scale(hwnd: HWND, frame: &WindowFrame) -> Option<RECT> {
     if !top_level(hwnd) {
         return None;
@@ -567,12 +598,7 @@ pub(crate) fn target_outer_rect_same_scale(hwnd: HWND, frame: &WindowFrame) -> O
     let visible = inset(rect, margins);
     with_screens(|screens| {
         let current = screen_of(screens, hwnd, visible)?;
-        let bounds = moved(current.bounds(visible), frame);
-        let target = screens.logical_screen(bounds).unwrap_or(&current);
-        if (target.scale - current.scale).abs() > 1e-4 {
-            return None;
-        }
-        Some(outset(target.native_bounds(bounds), margins))
+        target_outer_rect_same_scale_in(screens, &current, visible, margins, frame)
     })
 }
 
@@ -618,6 +644,10 @@ pub(crate) fn moved(mut bounds: Bounds<Points>, frame: &WindowFrame) -> Bounds<P
 /// fitted on the displays by the core). A hidden window stays hidden and
 /// shows in that placement.
 pub(crate) fn set_placement(hwnd: HWND, placement: WindowPlacement) {
+    apply_placement(hwnd, placement, true);
+}
+
+fn apply_placement(hwnd: HWND, placement: WindowPlacement, clear_content_size: bool) {
     if !top_level(hwnd) {
         return;
     }
@@ -627,6 +657,9 @@ pub(crate) fn set_placement(hwnd: HWND, placement: WindowPlacement) {
     place(hwnd, placement);
     if window::dpi(hwnd) != dpi {
         place(hwnd, placement);
+    }
+    if clear_content_size {
+        window::clear_held_content_size(hwnd, true, true);
     }
     window::hold_placement(hwnd, hidden(hwnd).then_some(placement));
 }
@@ -716,7 +749,11 @@ pub(crate) fn center(hwnd: HWND, display: Option<DisplayId>) {
     };
     if hidden(hwnd) {
         // Restoring a hidden window with ShowWindow would make it visible.
-        set_placement(hwnd, WindowPlacement::new(WindowMode::Normal, centered));
+        apply_placement(
+            hwnd,
+            WindowPlacement::new(WindowMode::Normal, centered),
+            false,
+        );
     } else {
         restore_normal(hwnd);
         place_across_dpi(
@@ -732,11 +769,41 @@ fn opening_level(hwnd: HWND) -> WindowLevel {
     window::shell(hwnd).map_or(WindowLevel::Normal, |shell| shell.attrs().level)
 }
 
+fn uses_full_display(level: WindowLevel) -> bool {
+    matches!(level, WindowLevel::AboveDock | WindowLevel::ScreenSaver)
+}
+
 fn opening_area(display: &Display, level: WindowLevel) -> Bounds<Points> {
-    match level {
-        WindowLevel::AboveDock | WindowLevel::ScreenSaver => display.bounds,
-        _ => display.visible_bounds,
+    if uses_full_display(level) {
+        display.bounds
+    } else {
+        display.visible_bounds
     }
+}
+
+fn monitor_area_for_level(monitor: RECT, work: RECT, level: WindowLevel) -> RECT {
+    if uses_full_display(level) {
+        monitor
+    } else {
+        work
+    }
+}
+
+/// The monitor rectangle `hwnd` is clamped to when resizing its content
+/// (pixels): the full display for taskbar-covering levels (`AboveDock`,
+/// `ScreenSaver`), else the work area (matching [`opening_area`]).
+pub(crate) fn resize_area_of(hwnd: HWND) -> Option<RECT> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain calls with a local out value.
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(monitor, &mut info).as_bool()
+    }
+    .then(|| monitor_area_for_level(info.rcMonitor, info.rcWork, opening_level(hwnd)))
 }
 
 /// The outer rectangle (pixels) that a window with content `content`
@@ -922,6 +989,31 @@ mod tests {
         assert_eq!(opening_area(&display, WindowLevel::Normal), work);
         assert_eq!(opening_area(&display, WindowLevel::AboveDock), full);
         assert_eq!(opening_area(&display, WindowLevel::ScreenSaver), full);
+
+        let full_px = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let work_px = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert_eq!(
+            monitor_area_for_level(full_px, work_px, WindowLevel::Normal),
+            work_px
+        );
+        assert_eq!(
+            monitor_area_for_level(full_px, work_px, WindowLevel::AboveDock),
+            full_px
+        );
+        assert_eq!(
+            monitor_area_for_level(full_px, work_px, WindowLevel::ScreenSaver),
+            full_px
+        );
     }
 
     #[test]
@@ -1008,6 +1100,74 @@ mod tests {
             system, suggested,
             "a move of the system's takes the suggestion"
         );
+    }
+
+    #[test]
+    fn dpi_changed_reports_main_window_state_once_after_resize() {
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let surface = Surface::new(Default::default());
+        let hwnd =
+            window::create(&surface, "NSH dpi report test", (400, 300), None, false).unwrap();
+        let before = window_rect(hwnd).unwrap();
+        let real = Screens::read();
+        let seed_stale = || {
+            let mut stale = real.clone();
+            for screen in &mut stale.0 {
+                screen.scale *= 1.5;
+            }
+            SCREENS.with(|s| *s.borrow_mut() = Some(stale));
+            report_main(&surface);
+        };
+        let suggested = RECT {
+            left: before.left,
+            top: before.top,
+            right: before.left + (before.right - before.left) * 3 / 2,
+            bottom: before.top + (before.bottom - before.top) * 3 / 2,
+        };
+        let send = |rect: &RECT| {
+            // SAFETY: the test's own window; lparam points at a live RECT.
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_DPICHANGED,
+                    Some(windows::Win32::Foundation::WPARAM(96 | (96 << 16))),
+                    Some(windows::Win32::Foundation::LPARAM(
+                        rect as *const RECT as isize,
+                    )),
+                )
+            };
+        };
+
+        // Moving to a new scale with SetWindowPos must report once, at the new
+        // rectangle and refreshed scale (never an intermediate old-rect report).
+        seed_stale();
+        surface.record_environments();
+        send(&suggested);
+        let reports = surface.take_environments();
+        let expected_after_resize = state(hwnd);
+        assert_eq!(reports.len(), 1, "expected one report, got {reports:?}");
+        assert_eq!(reports[0].window_state, expected_after_resize);
+
+        // When SetWindowPos is skipped (PLACING), WM_DPICHANGED still reports once.
+        seed_stale();
+        surface.take_environments();
+        PLACING.with(|p| p.set(hwnd.0 as isize));
+        send(&before);
+        PLACING.with(|p| p.set(0));
+        let skipped_reports = surface.take_environments();
+        let expected_skipped = state(hwnd);
+        assert_eq!(
+            skipped_reports.len(),
+            1,
+            "expected one report when resize is skipped, got {skipped_reports:?}"
+        );
+        assert_eq!(skipped_reports[0].window_state, expected_skipped);
+
+        // SAFETY: the test's own window.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        refresh();
     }
 
     /// An unshown window's compositor frame is its whole rectangle, not
@@ -1200,12 +1360,18 @@ mod tests {
         assert_eq!(after.mode, WindowMode::Normal);
         assert_eq!(after.placement.mode, WindowMode::Normal);
         let bounds = after.bounds;
-        assert!((bounds.size.width.0 - 360.0).abs() < 1.0);
-        assert!((bounds.size.height.0 - 240.0).abs() < 1.0);
         let x = area.origin.x.0 + (area.size.width.0 - 360.0) / 2.0;
         let y = area.origin.y.0 + (area.size.height.0 - 240.0) / 2.0;
-        assert!((bounds.origin.x.0 - x).abs() < 1.0);
-        assert!((bounds.origin.y.0 - y).abs() < 1.0);
+        let near = |a: f32, b: f32| (a - b).abs() < 1.0;
+        assert!(
+            near(bounds.size.width.0, 360.0)
+                && near(bounds.size.height.0, 240.0)
+                && near(bounds.origin.x.0, x)
+                && near(bounds.origin.y.0, y),
+            "centered at {bounds:?}, not 360x240 at ({x}, {y}); before: {:?}, after: {:?}",
+            before.placement.bounds,
+            after.placement.bounds,
+        );
         // SAFETY: the test's own window.
         let _ = unsafe { DestroyWindow(hwnd) };
     }
@@ -1295,22 +1461,50 @@ mod tests {
 
     #[test]
     fn restore_normal_restores_maximized_and_minimized_from_maximized_without_activating() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
+
         let surface = Surface::new(Default::default());
+        let other = window::create(
+            &surface,
+            "NSH restore_normal active",
+            (240, 180),
+            None,
+            false,
+        )
+        .unwrap();
         let hwnd =
             window::create(&surface, "NSH restore_normal test", (320, 240), None, false).unwrap();
-        // SAFETY: plain Win32 window state transitions on this test's own window.
+        // SAFETY: plain Win32 window state transitions on this test's own windows.
         unsafe {
+            let _ = ShowWindow(other, SW_SHOW);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = ShowWindow(hwnd, SW_MAXIMIZE);
             assert!(zoomed(hwnd));
+            let _ = SetActiveWindow(other);
+            let active_before = GetActiveWindow();
+            assert_eq!(
+                active_before, other,
+                "control window must be active before restoring maximized window"
+            );
             restore_normal(hwnd);
             assert!(!zoomed(hwnd), "maximized window must return to normal");
             assert!(!IsIconic(hwnd).as_bool());
+            assert_eq!(
+                GetActiveWindow(),
+                active_before,
+                "restoring maximized window must not steal active window"
+            );
 
             // Minimize from maximized (sets WPF_RESTORETOMAXIMIZED).
             let _ = ShowWindow(hwnd, SW_MAXIMIZE);
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
             assert!(IsIconic(hwnd).as_bool());
+            let _ = SetActiveWindow(other);
+            let active_before = GetActiveWindow();
+            assert_eq!(
+                active_before, other,
+                "control window must be active before restoring minimized window"
+            );
             restore_normal(hwnd);
             assert!(
                 !IsIconic(hwnd).as_bool(),
@@ -1320,8 +1514,387 @@ mod tests {
                 !zoomed(hwnd),
                 "minimized-from-maximized window must also leave maximized state"
             );
+            assert_eq!(
+                GetActiveWindow(),
+                active_before,
+                "restoring minimized-from-maximized window must not steal active window"
+            );
 
             let _ = DestroyWindow(hwnd);
+            let _ = DestroyWindow(other);
         }
+    }
+
+    #[test]
+    fn hidden_set_content_size_preserves_fitted_size_when_shown() {
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let hwnd = app.hwnd();
+        let area = work_area_of(hwnd)
+            .and_then(|work| with_screens(|s| Some(s.0.first()?.bounds(work))))
+            .unwrap_or_else(|| {
+                Bounds::new(point(px(100.0), px(100.0)), size(px(1200.0), px(800.0)))
+            });
+        let initial = Bounds::new(
+            point(px(area.origin.x.0 + 40.0), px(area.origin.y.0 + 40.0)),
+            size(px(400.0), px(300.0)),
+        );
+        set_placement(hwnd, WindowPlacement::new(WindowMode::Normal, initial));
+        assert!(window::held_placement(hwnd).is_some());
+
+        // Sequential axis requests (width then height) both survive show.
+        crate::shell::request(
+            hwnd,
+            &nsh_core::desktop::WindowRequest::SetContentSize {
+                width: Some(px(520.0)),
+                height: None,
+            },
+        );
+        crate::shell::request(
+            hwnd,
+            &nsh_core::desktop::WindowRequest::SetContentSize {
+                width: None,
+                height: Some(px(260.0)),
+            },
+        );
+        assert_eq!(
+            window::held_content_size(hwnd),
+            (Some(px(520.0)), Some(px(260.0)))
+        );
+        window::show(hwnd);
+        let shown = state(hwnd).unwrap();
+        assert!(
+            (shown.content_bounds.size.width.0 - 520.0).abs() < 1.0
+                && (shown.content_bounds.size.height.0 - 260.0).abs() < 1.0,
+            "shown content {:?} must preserve fitted 520x260",
+            shown.content_bounds.size
+        );
+        assert_eq!(window::held_content_size(hwnd), (None, None));
+
+        // Near the bottom of the work area, height-only growth shifts origin upward on show.
+        crate::shell::request(hwnd, &nsh_core::desktop::WindowRequest::Hide);
+        let near_bottom = Bounds::new(
+            point(
+                px(area.origin.x.0 + 40.0),
+                px(area.origin.y.0 + area.size.height.0 - 150.0),
+            ),
+            size(px(360.0), px(140.0)),
+        );
+        set_placement(hwnd, WindowPlacement::new(WindowMode::Normal, near_bottom));
+        crate::shell::request(
+            hwnd,
+            &nsh_core::desktop::WindowRequest::SetContentSize {
+                width: None,
+                height: Some(px(240.0)),
+            },
+        );
+        window::show(hwnd);
+        let shown_shifted = state(hwnd).unwrap();
+        assert!(
+            shown_shifted.bounds.origin.y.0 < near_bottom.origin.y.0
+                && (shown_shifted.content_bounds.size.height.0 - 240.0).abs() < 1.0,
+            "shown shifted state {:?} / content {:?} must shift up and keep 240pt height",
+            shown_shifted.bounds,
+            shown_shifted.content_bounds.size
+        );
+
+        // A hidden window held in Maximized mode ignores SetContentSize, keeping mode and normal bounds.
+        crate::shell::request(hwnd, &nsh_core::desktop::WindowRequest::Hide);
+        let held_max = WindowPlacement::new(WindowMode::Maximized, initial);
+        set_placement(hwnd, held_max);
+        crate::shell::request(
+            hwnd,
+            &nsh_core::desktop::WindowRequest::SetContentSize {
+                width: Some(px(500.0)),
+                height: Some(px(500.0)),
+            },
+        );
+        assert_eq!(window::held_placement(hwnd), Some(held_max));
+        assert_eq!(window::held_content_size(hwnd), (None, None));
+
+        // SAFETY: the test's own window.
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    #[test]
+    fn hidden_menu_bar_does_not_inflate_held_placement() {
+        use nsh_core::desktop::{DesktopCommand, MenuItem, OpenWindow};
+        use windows::Win32::UI::WindowsAndMessaging::GetMenu;
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        let area = work_area_of(app.hwnd())
+            .and_then(|work| with_screens(|s| Some(s.0.first()?.bounds(work))))
+            .unwrap_or_else(|| {
+                Bounds::new(point(px(100.0), px(100.0)), size(px(1200.0), px(800.0)))
+            });
+        let saved = WindowPlacement::new(
+            WindowMode::Normal,
+            Bounds::new(
+                point(px(area.origin.x.0 + 60.0), px(area.origin.y.0 + 60.0)),
+                size(px(420.0), px(320.0)),
+            ),
+        );
+
+        let id = 77;
+        let view = crate::view::NshView::new(id, nsh_core::ViewKind::Modal);
+        view.insert_before(&surface.root, None);
+        let mut open = OpenWindow::default();
+        open.placement = Some(saved);
+        crate::app_window::command(
+            &surface,
+            id,
+            Some(&view),
+            &DesktopCommand::OpenWindow(Box::new(open)),
+        );
+        let hwnd = crate::app_window::hwnd_of(&surface, id).expect("app window opened");
+        let held_before = window::held_placement(hwnd).expect("restored placement held");
+        assert_eq!(held_before, saved);
+
+        let mut outer_before = RECT::default();
+        // SAFETY: queries the test window rect before attaching the menu bar.
+        unsafe { GetWindowRect(hwnd, &mut outer_before).unwrap() };
+
+        // Attaching the application menu bar while hidden triggers chrome::update_bar -> fit_content,
+        // which must not bake the menu bar's frame height into held_placement.
+        crate::chrome::command(
+            &surface,
+            &DesktopCommand::SetMenu(Some(
+                vec![MenuItem::Submenu {
+                    label: "File".into(),
+                    enabled: true,
+                    items: Vec::new(),
+                    icon: None,
+                    symbol: None,
+                    inline: false,
+                }]
+                .into(),
+            )),
+        );
+        let mut outer_after = RECT::default();
+        // SAFETY: queries the menu bar and rect of this thread's test window.
+        unsafe {
+            assert!(!GetMenu(hwnd).is_invalid(), "menu bar must attach");
+            GetWindowRect(hwnd, &mut outer_after).unwrap();
+        }
+        assert!(
+            outer_after.bottom - outer_after.top > outer_before.bottom - outer_before.top,
+            "SetMenu on hidden app window must run fit_content and grow outer height (before={outer_before:?}, after={outer_after:?})"
+        );
+        assert_eq!(
+            window::held_placement(hwnd),
+            Some(held_before),
+            "menu bar frame compensation must not inflate held_placement"
+        );
+
+        window::show(hwnd);
+        let shown = state(hwnd).unwrap();
+        assert!(
+            (shown.bounds.size.height.0 - saved.bounds.size.height.0).abs() < 1.0,
+            "shown outer height {:?} must match restored outer height {:?} without menu bar drift",
+            shown.bounds.size.height,
+            saved.bounds.size.height
+        );
+
+        crate::app_window::close_all(&surface);
+        // SAFETY: destroys the test host window owned by this thread.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn hidden_menu_bar_after_set_content_size_preserves_content_height_when_shown() {
+        use nsh_core::desktop::{DesktopCommand, MenuItem, OpenWindow, WindowFrame, WindowRequest};
+        use windows::Win32::UI::WindowsAndMessaging::GetMenu;
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        let area = work_area_of(app.hwnd())
+            .and_then(|work| with_screens(|s| Some(s.0.first()?.bounds(work))))
+            .unwrap_or_else(|| {
+                Bounds::new(point(px(100.0), px(100.0)), size(px(1200.0), px(800.0)))
+            });
+        let saved = WindowPlacement::new(
+            WindowMode::Normal,
+            Bounds::new(
+                point(px(area.origin.x.0 + 60.0), px(area.origin.y.0 + 60.0)),
+                size(px(420.0), px(320.0)),
+            ),
+        );
+
+        let id = 78;
+        let view = crate::view::NshView::new(id, nsh_core::ViewKind::Modal);
+        view.insert_before(&surface.root, None);
+        let mut open = OpenWindow::default();
+        open.placement = Some(saved);
+        crate::app_window::command(
+            &surface,
+            id,
+            Some(&view),
+            &DesktopCommand::OpenWindow(Box::new(open)),
+        );
+        let hwnd = crate::app_window::hwnd_of(&surface, id).expect("app window opened");
+
+        // Request 500x200 content size, center while hidden, then attach menu bar before show.
+        crate::shell::request(
+            hwnd,
+            &WindowRequest::SetContentSize {
+                width: Some(px(500.0)),
+                height: Some(px(200.0)),
+            },
+        );
+        center(hwnd, None);
+        assert_eq!(
+            window::held_content_size(hwnd),
+            (Some(px(500.0)), Some(px(200.0))),
+            "center() on a hidden window must preserve held_content_size"
+        );
+        crate::chrome::command(
+            &surface,
+            &DesktopCommand::SetMenu(Some(
+                vec![MenuItem::Submenu {
+                    label: "File".into(),
+                    enabled: true,
+                    items: Vec::new(),
+                    icon: None,
+                    symbol: None,
+                    inline: false,
+                }]
+                .into(),
+            )),
+        );
+        // SAFETY: queries the menu bar of this thread's test window.
+        assert!(
+            unsafe { !GetMenu(hwnd).is_invalid() },
+            "menu bar must attach"
+        );
+
+        window::show(hwnd);
+        let shown = state(hwnd).unwrap();
+        assert!(
+            (shown.content_bounds.size.width.0 - 500.0).abs() < 1.0
+                && (shown.content_bounds.size.height.0 - 200.0).abs() < 1.0,
+            "late menu bar must not cut into requested 500x200 content size, got {:?}",
+            shown.content_bounds.size
+        );
+
+        // A later set_bounds clears the axis it overrides while keeping the other held axis.
+        crate::shell::request(hwnd, &WindowRequest::Hide);
+        set_placement(hwnd, saved);
+        crate::shell::request(
+            hwnd,
+            &WindowRequest::SetContentSize {
+                width: Some(px(500.0)),
+                height: Some(px(200.0)),
+            },
+        );
+        set_bounds(
+            hwnd,
+            &WindowFrame {
+                height: Some(px(360.0)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(window::held_content_size(hwnd), (Some(px(500.0)), None));
+        window::show(hwnd);
+        let after_bounds = state(hwnd).unwrap();
+        assert!(
+            (after_bounds.content_bounds.size.width.0 - 500.0).abs() < 1.0
+                && (after_bounds.bounds.size.height.0 - 360.0).abs() < 1.0,
+            "set_bounds(height=360) must override held content height while preserving held width: bounds={:?}, content={:?}",
+            after_bounds.bounds.size,
+            after_bounds.content_bounds.size
+        );
+
+        // A later set_placement clears held content size completely.
+        crate::shell::request(hwnd, &WindowRequest::Hide);
+        set_placement(hwnd, saved);
+        crate::shell::request(
+            hwnd,
+            &WindowRequest::SetContentSize {
+                width: Some(px(500.0)),
+                height: Some(px(200.0)),
+            },
+        );
+        let explicit = WindowPlacement::new(
+            WindowMode::Normal,
+            Bounds::new(
+                point(px(area.origin.x.0 + 80.0), px(area.origin.y.0 + 80.0)),
+                size(px(440.0), px(340.0)),
+            ),
+        );
+        set_placement(hwnd, explicit);
+        assert_eq!(window::held_content_size(hwnd), (None, None));
+        window::show(hwnd);
+        let after_placement = state(hwnd).unwrap();
+        assert!(
+            (after_placement.bounds.size.width.0 - 440.0).abs() < 1.0
+                && (after_placement.bounds.size.height.0 - 340.0).abs() < 1.0,
+            "explicit set_placement must clear earlier held content size: got {:?}",
+            after_placement.bounds.size
+        );
+
+        crate::app_window::close_all(&surface);
+        // SAFETY: destroys the test host window owned by this thread.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn hidden_set_content_size_survives_held_mode_without_held_placement() {
+        use nsh_core::desktop::WindowRequest;
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let hwnd = app.hwnd();
+        assert_eq!(window::held_placement(hwnd), None);
+
+        // Hidden window without restoreBounds starts at 400x200, asks for Maximized,
+        // then content grows to 300pt before show: restoring from Maximized must show 300pt.
+        crate::shell::request(
+            hwnd,
+            &WindowRequest::SetContentSize {
+                width: Some(px(400.0)),
+                height: Some(px(200.0)),
+            },
+        );
+        set_mode(hwnd, WindowMode::Maximized);
+        crate::shell::request(
+            hwnd,
+            &WindowRequest::SetContentSize {
+                width: None,
+                height: Some(px(300.0)),
+            },
+        );
+        window::show(hwnd);
+        assert_eq!(state(hwnd).unwrap().mode, WindowMode::Maximized);
+        set_mode(hwnd, WindowMode::Normal);
+        let restored = state(hwnd).unwrap();
+        assert_eq!(restored.mode, WindowMode::Normal);
+        assert!(
+            (restored.content_bounds.size.height.0 - 300.0).abs() < 1.0,
+            "restoring maximized window without held_placement must keep 300pt content height, got {:?}",
+            restored.content_bounds.size
+        );
+
+        // Asking for a size while held FullScreen also survives switching back to Normal before show.
+        crate::shell::request(hwnd, &WindowRequest::Hide);
+        assert_eq!(window::held_placement(hwnd), None);
+        set_mode(hwnd, WindowMode::FullScreen);
+        crate::shell::request(
+            hwnd,
+            &WindowRequest::SetContentSize {
+                width: None,
+                height: Some(px(260.0)),
+            },
+        );
+        set_mode(hwnd, WindowMode::Normal);
+        window::show(hwnd);
+        let shown = state(hwnd).unwrap();
+        assert_eq!(shown.mode, WindowMode::Normal);
+        assert!(
+            (shown.content_bounds.size.height.0 - 260.0).abs() < 1.0,
+            "returning from held FullScreen to Normal before show must keep 260pt content height, got {:?}",
+            shown.content_bounds.size
+        );
+
+        // SAFETY: the test's own window.
+        let _ = unsafe { DestroyWindow(hwnd) };
     }
 }

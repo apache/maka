@@ -18,7 +18,7 @@
  */
 
 use crate::run::{format_rejection, mutate, query, resolve_workspace, write_stdout};
-use maka_agent_api::contract::{BotOpened, Created};
+use maka_agent_api::contract::{BakaOpened, Created};
 use maka_host_runtime::{HostError, application::host::Client};
 use serde_json::{Value, json};
 use std::{num::NonZeroU32, path::PathBuf};
@@ -54,11 +54,11 @@ enum Command {
         name: Option<String>,
         /// Let Room members wake your Baka with its existing conversation and tools.
         #[arg(long, group = "binding")]
-        bot: bool,
+        baka: bool,
         /// Bring an existing local Agent session.
         #[arg(long, group = "binding", value_name = "id")]
         session: Option<String>,
-        /// Create a session with this role in the current directory.
+        /// Create a room agent in the current directory with full access unless the role restricts it.
         #[arg(long, group = "binding", value_name = "slug")]
         new_role: Option<String>,
     },
@@ -113,11 +113,11 @@ impl Command {
             Self::Join {
                 uri,
                 name,
-                bot,
+                baka,
                 session,
                 new_role,
             } => {
-                if bot || session.is_some() || new_role.is_some() {
+                if baka || session.is_some() || new_role.is_some() {
                     let preview: Value =
                         query(host, "agent", "previewRoomInvite", json!({"uri": uri})).await?;
                     if let Some(id) = preview.get("sessionId") {
@@ -144,17 +144,20 @@ impl Command {
                     }
                 }
                 let name = name.unwrap_or_else(maka_remote_pairing::default_host_name);
-                let session = if bot {
-                    match mutate(host, "agent", "openBot", json!({})).await? {
-                        BotOpened::Opened { session_id, .. } => Some(session_id),
-                        BotOpened::Rejected { reason } => {
+                let session = if baka {
+                    match mutate(host, "agent", "openBaka", json!({})).await? {
+                        BakaOpened::Opened { session_id, .. } => Some(session_id),
+                        BakaOpened::Rejected { reason } => {
                             return Err(format!("Baka unavailable: {reason:?}").into());
                         }
                     }
-                } else if let Some(role) = new_role {
+                } else if let Some(role) = &new_role {
                     let path = resolve_workspace(None).await?;
+                    eprintln!(
+                        "This room agent will run with full access unless the role restricts it."
+                    );
                     let input = json!({
-                        "title": role, "role": role, "labels": [],
+                        "title": role, "role": role, "labels": [], "guestAgent": true,
                         "workspace": {"kind": "directory", "path": path}
                     });
                     match mutate(host, "agent", "create", input).await? {
@@ -170,7 +173,7 @@ impl Command {
                 } else {
                     session
                 };
-                let mut input = json!({"uri": uri, "name": name});
+                let mut input = json!({"uri": uri, "name": name, "newAgent": new_role.is_some()});
                 if let Some(id) = session {
                     input["sessionId"] = Value::String(id);
                 }

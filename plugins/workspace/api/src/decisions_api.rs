@@ -20,7 +20,7 @@
 pub use maka_decisions_api::{
     decision::{
         Answer, Choice, ChoiceProbability, ChoiceValue, Evaluation, EvaluationResult, Level,
-        Question, ScoreProbability, Usage,
+        QUICK_JUDGMENT_TIMEOUT, Question, ScoreProbability, Usage, YES_NO_QUESTION, YesNoDecision,
     },
     settings::{Protocol, Settings, Snapshot},
 };

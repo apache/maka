@@ -1148,6 +1148,9 @@ fn a_catch_error_failing_again_as_it_resets_shows_its_fallback_in_place() {
     c.component_event(host, EventKind::Press, &EventPayload::None);
     c.commit().unwrap();
     let old = children(&c, host)[0];
+    // It got there: on its way it would go on (`shared_motion.rs`).
+    c.settle_shared(old);
+    c.commit();
     c.component_event(host, EventKind::Press, &EventPayload::None);
     let batch = c.commit().expect("the view and the fallback made again");
     let [card, beside] = children(&c, host)[..] else {

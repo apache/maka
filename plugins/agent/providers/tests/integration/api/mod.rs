@@ -655,11 +655,7 @@ async fn account_metadata_and_reply_capacity_survive_plugin_policy_resolution() 
         serde_json::to_value(anthropic.prepare(input).await.unwrap_err()).unwrap(),
         json!({"kind":"insufficient_output_budget"})
     );
-    let mut unknown = request(
-        &anthropic,
-        "claude-future-unlisted",
-        ModelOverride::default(),
-    );
+    let mut unknown = request(&anthropic, "claude-4.5-sonnet", ModelOverride::default());
     unknown.model.capabilities = Some(maka_agent_facts::configuration::ModelCapabilities {
         reasoning: Some(true),
         ..Default::default()
@@ -1230,24 +1226,52 @@ fn custom_openai_endpoints_advertise_a_versioned_example_base() {
 }
 
 #[test]
-fn opencode_go_requests_carry_the_session_without_overriding_configuration() {
-    use maka_providers::api::{OPENCODE_SESSION_HEADER, with_session_header};
+fn opencode_go_credentials_carry_the_session_without_overriding_configuration() {
+    use maka_agent_facts::model::request::{Credentials, ProviderKind};
+    use maka_providers::api::{OPENCODE_SESSION_HEADER, with_session_credentials};
     use std::collections::BTreeMap;
 
-    let headers = with_session_header("opencode-go", " session-a ", BTreeMap::new());
-    assert_eq!(
-        headers.get(OPENCODE_SESSION_HEADER).map(String::as_str),
-        Some("session-a")
-    );
-    for provider in ["opencode", "openai", "deepseek"] {
-        assert!(with_session_header(provider, "session-a", BTreeMap::new()).is_empty());
+    let key = || Credentials::ApiKey("sk-test".into());
+    let configured = BTreeMap::new();
+    for (kind, auth, value) in [
+        (ProviderKind::Anthropic, "x-api-key", "sk-test"),
+        (
+            ProviderKind::OpenaiResponses,
+            "authorization",
+            "Bearer sk-test",
+        ),
+    ] {
+        let Credentials::RequestHeaders(headers) =
+            with_session_credentials("opencode-go", &kind, " session-a ", &configured, key())
+        else {
+            panic!("session was not added")
+        };
+        assert_eq!(
+            headers,
+            BTreeMap::from([
+                (auth.into(), value.into()),
+                (OPENCODE_SESSION_HEADER.into(), "session-a".into()),
+            ])
+        );
     }
-    assert!(with_session_header("opencode-go", "  ", BTreeMap::new()).is_empty());
     let explicit = BTreeMap::from([("X-OpenCode-Session".into(), "operator".into())]);
-    assert_eq!(
-        with_session_header("opencode-go", "session-a", explicit.clone()),
-        explicit
-    );
+    for (provider, session, configured) in [
+        ("opencode", "session-a", &configured),
+        ("openai", "session-a", &configured),
+        ("opencode-go", "  ", &configured),
+        ("opencode-go", "session-a", &explicit),
+    ] {
+        assert!(matches!(
+            with_session_credentials(
+                provider,
+                &ProviderKind::OpenaiResponses,
+                session,
+                configured,
+                key(),
+            ),
+            Credentials::ApiKey(_)
+        ));
+    }
 }
 
 #[tokio::test]
@@ -1305,4 +1329,212 @@ async fn opencode_go_probe_identifies_its_session() {
 
 fn uuid_like(value: &str) -> bool {
     value.len() == 36 && value.chars().filter(|c| *c == '-').count() == 4
+}
+
+#[tokio::test]
+async fn ephemeral_effort_requires_canonical_official_endpoints() {
+    let canonical_request = |binding: &Definition, id: &str, overrides: Option<ModelOverride>| {
+        let configuration = binding.configure(json!({})).unwrap();
+        Resolve {
+            service_tier: None,
+            connection: Connection {
+                id: "canonical-account".into(),
+                revision: 1,
+                configuration,
+            },
+            model: ModelInfo::new(id),
+            overrides,
+            thinking_level: None,
+        }
+    };
+
+    // Official OpenAI canonical Responses endpoint enables ephemeral_effort.
+    let openai = binding("openai");
+    let openai_canonical = openai
+        .prepare(canonical_request(&openai, "gpt-5.4", None))
+        .await
+        .unwrap();
+    assert_eq!(openai_canonical.protocol, ProviderKind::OpenaiResponses);
+    assert!(openai_canonical.ephemeral_effort);
+
+    // Explicitly disabling reasoning via model override clears thinking_levels and ephemeral_effort.
+    let openai_reasoning_off = openai
+        .prepare(canonical_request(
+            &openai,
+            "gpt-5.4",
+            Some(ModelOverride {
+                capabilities: Some(maka_agent_facts::configuration::ModelOverrideCapabilities {
+                    reasoning: Some(false),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(openai_reasoning_off.thinking_levels.is_empty());
+    assert!(!openai_reasoning_off.ephemeral_effort);
+
+    // Explicit invalid defaultThinkingLevel overrides must still fail with UnsupportedThinkingLevel
+    // rather than being silently filtered down to None.
+    assert!(matches!(
+        openai
+            .prepare(canonical_request(
+                &openai,
+                "gpt-5.4",
+                Some(ModelOverride {
+                    thinking_levels: Some(vec![Low, High]),
+                    default_thinking_level: Some(Medium),
+                    ..Default::default()
+                }),
+            ))
+            .await,
+        Err(maka_agent_ports::provider::Error::UnsupportedThinkingLevel)
+    ));
+    assert!(matches!(
+        openai
+            .prepare(canonical_request(
+                &openai,
+                "gpt-5.4",
+                Some(ModelOverride {
+                    capabilities: Some(
+                        maka_agent_facts::configuration::ModelOverrideCapabilities {
+                            reasoning: Some(false),
+                            ..Default::default()
+                        },
+                    ),
+                    default_thinking_level: Some(High),
+                    ..Default::default()
+                }),
+            ))
+            .await,
+        Err(maka_agent_ports::provider::Error::UnsupportedThinkingLevel)
+    ));
+
+    // Official OpenAI routed over Chat Completions disables ephemeral_effort.
+    let openai_chat = openai
+        .prepare(canonical_request(
+            &openai,
+            "gpt-5.4",
+            Some(ModelOverride {
+                api_protocol: Some(ApiProtocol::OpenaiChatCompletions),
+                ..Default::default()
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(openai_chat.protocol, ProviderKind::OpenaiChatCompletions);
+    assert!(!openai_chat.ephemeral_effort);
+
+    // Official OpenAI with a custom relay baseUrl disables ephemeral_effort.
+    let openai_relay = openai
+        .prepare(request(&openai, "gpt-5.4", ModelOverride::default()))
+        .await
+        .unwrap();
+    assert_eq!(openai_relay.protocol, ProviderKind::OpenaiResponses);
+    assert!(!openai_relay.ephemeral_effort);
+
+    // Official Anthropic canonical endpoint enables ephemeral_effort.
+    let anthropic = binding("anthropic");
+    let anthropic_canonical = anthropic
+        .prepare(canonical_request(&anthropic, "claude-opus-4-6", None))
+        .await
+        .unwrap();
+    assert_eq!(anthropic_canonical.protocol, ProviderKind::Anthropic);
+    assert!(anthropic_canonical.ephemeral_effort);
+
+    // Official Anthropic with a custom relay baseUrl disables ephemeral_effort.
+    let anthropic_relay = anthropic
+        .prepare(request(
+            &anthropic,
+            "claude-opus-4-6",
+            ModelOverride::default(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(anthropic_relay.protocol, ProviderKind::Anthropic);
+    assert!(!anthropic_relay.ephemeral_effort);
+
+    // Official ChatGPT Codex subscription enables ephemeral_effort.
+    let codex = maka_providers::codex::Codex::new(snapshot())
+        .definition()
+        .unwrap();
+    let codex_model = codex
+        .prepare(canonical_request(&codex, "gpt-5.4", None))
+        .await
+        .unwrap();
+    assert_eq!(codex_model.protocol, ProviderKind::OpenaiResponses);
+    assert!(codex_model.ephemeral_effort);
+
+    // Third-party Anthropic-compatible and OpenResponses providers never enable ephemeral_effort,
+    // even at their own canonical base URLs.
+    for (provider_name, model_id, overrides) in [
+        ("kimi-coding-plan", "kimi-k2.5", None),
+        ("minimax-coding-plan", "MiniMax-M2.5", None),
+        (
+            "deepseek",
+            "deepseek-reasoner",
+            Some(ModelOverride {
+                api_protocol: Some(ApiProtocol::OpenaiResponses),
+                thinking_levels: Some(vec![Low, High]),
+                ..Default::default()
+            }),
+        ),
+        (
+            "moonshot-global",
+            "kimi-k2.6",
+            Some(ModelOverride {
+                thinking_levels: Some(vec![Low, High]),
+                ..Default::default()
+            }),
+        ),
+        (
+            "alibaba-token-plan",
+            "qwen3.8-max",
+            Some(ModelOverride {
+                api_protocol: Some(ApiProtocol::OpenaiResponses),
+                thinking_levels: Some(vec![Low, High]),
+                ..Default::default()
+            }),
+        ),
+    ] {
+        let provider = binding(provider_name);
+        let prepared = provider
+            .prepare(canonical_request(&provider, model_id, overrides))
+            .await
+            .unwrap();
+        assert!(
+            !prepared.ephemeral_effort,
+            "{provider_name}/{model_id} must not enable ephemeral_effort"
+        );
+    }
+
+    // Generic compatible providers never enable ephemeral_effort.
+    for (provider_name, overrides) in [
+        (
+            "anthropic-compatible",
+            ModelOverride {
+                thinking_levels: Some(vec![Low, Medium, High]),
+                ..Default::default()
+            },
+        ),
+        (
+            "openai-responses-compatible",
+            ModelOverride {
+                api_protocol: Some(ApiProtocol::OpenaiResponses),
+                thinking_levels: Some(vec![Low, Medium, High]),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let provider = binding(provider_name);
+        let prepared = provider
+            .prepare(request(&provider, "custom-model", overrides))
+            .await
+            .unwrap();
+        assert!(
+            !prepared.ephemeral_effort,
+            "{provider_name} must not enable ephemeral_effort"
+        );
+    }
 }

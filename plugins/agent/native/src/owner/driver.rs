@@ -1095,6 +1095,59 @@ impl NativeDriver {
 }
 
 impl DriverPorts for NativeDriver {
+    fn work_facts_for_compaction<'a>(
+        &'a self,
+        view: &'a RunView,
+        replays_input: bool,
+    ) -> BoxFuture<'a, Result<Option<String>, RunError>> {
+        async move {
+            let session = &view.spec.session_id;
+            if !self.owner.is_baka_memory_session(session) {
+                return Ok(None);
+            }
+            // A pre-turn checkpoint replays its admitted Host input after the
+            // summary. Only a worker-only delta still needs the card snapshot.
+            if replays_input && let Some(reference) = &view.spec.work_facts_delta {
+                let admitted: maka_agent_facts::input::DeliveredMessage =
+                    self.owner.run_content(view.run, reference).await?;
+                if admitted.content.text.ends_with("</open_choices>") {
+                    return Ok(None);
+                }
+            }
+            let items = self
+                .owner
+                .baka
+                .open_choices(session)
+                .await
+                .map_err(|error| RunError::Internal(error.to_string()))?;
+            Ok(Some(super::baka::format_open_choices(&items)))
+        }
+        .boxed()
+    }
+
+    fn refresh_memory_for_compaction<'a>(
+        &'a self,
+        view: &'a RunView,
+    ) -> BoxFuture<'a, Result<Option<maka_agent_facts::memory::MemoryProjection>, RunError>> {
+        async move {
+            if view.spec.memory_admission != maka_agent_facts::memory::MemoryAdmission::Enabled {
+                return Ok(None);
+            }
+            let Ok(model) = self.model() else {
+                return Ok(None);
+            };
+            if !model.allows_memory_replay() || model.memory.is_none() {
+                return Ok(None);
+            }
+            let refreshed = self
+                .owner
+                .capture_baka_memory_projection(&view.spec.session_id, true, false)
+                .await
+                .map_err(RunError::InvalidInput)?;
+            Ok(refreshed.map(|arc| (*arc).clone()))
+        }
+        .boxed()
+    }
     fn handoff_checkpoint<'a>(
         &'a self,
         view: &'a RunView,

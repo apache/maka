@@ -1,5 +1,5 @@
 //! Decorations: how a plugin asks the view to draw a range (attributes on
-//! inline content or on a node) or a widget at a position, without
+//! inline content or on a node) or a view at a position, without
 //! changing the document. They map through changes as the selection does.
 
 use std::{
@@ -8,14 +8,39 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+use nsh_core::prelude::{AnyElement, IntoElement};
 use serde_json::Value;
 
-use crate::rich_editor::{model::Node, transform::Mappable};
+use crate::rich_editor::{model::Node, transform::Mappable, view::DecorationViewCx};
+
+/// What renders a view decoration ([`Decoration::view`]).
+#[derive(Clone)]
+pub struct DecorationView(Arc<dyn Fn(&DecorationViewCx) -> AnyElement + Send + Sync>);
+
+impl DecorationView {
+    pub(crate) fn render(&self, cx: &DecorationViewCx) -> AnyElement {
+        (self.0)(cx)
+    }
+}
+
+impl fmt::Debug for DecorationView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DecorationView")
+    }
+}
+
+/// Equal when they are the same function (a clone of it).
+impl PartialEq for DecorationView {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 
 /// What a [`Decoration`] draws.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DecorationKind {
-    /// Attributes (classes, styles) on the inline content of the range.
+    /// Attributes (`class`, and `style` as CSS declarations) on the inline
+    /// content of the range.
     Inline {
         /// The attributes.
         attrs: BTreeMap<String, Value>,
@@ -26,10 +51,10 @@ pub enum DecorationKind {
     },
     /// Draw one source character as another, or hide a run of text.
     Replacement(Option<char>),
-    /// A widget the view makes for `key` at `from` (`to` equals `from`).
-    Widget {
-        /// What the view makes the widget from.
-        key: String,
+    /// A view drawn in the text at `from` (`to` equals `from`).
+    View {
+        /// What renders it.
+        view: DecorationView,
         /// Which side of the position it sticks to: negative before
         /// content inserted there, otherwise after.
         side: i32,
@@ -42,7 +67,7 @@ pub enum DecorationKind {
 }
 
 /// One decoration over `from..to`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Decoration {
     /// The start.
     pub from: usize,
@@ -55,7 +80,33 @@ pub struct Decoration {
     pub spec: BTreeMap<String, Value>,
 }
 
+/// Two views with the same `key` in their `spec` are the same view, whatever
+/// function renders them (ProseMirror's rule).
+impl PartialEq for Decoration {
+    fn eq(&self, other: &Self) -> bool {
+        if (self.from, self.to) != (other.from, other.to) {
+            return false;
+        }
+        if let (DecorationKind::View { side: a, .. }, DecorationKind::View { side: b, .. }) =
+            (&self.kind, &other.kind)
+            && self.key().is_some()
+            && self.key() == other.key()
+        {
+            return a == b;
+        }
+        self.kind == other.kind && self.spec == other.spec
+    }
+}
+
 impl Decoration {
+    /// The `key` of its `spec`, a string or a number: which view it is
+    /// across redraws.
+    pub(crate) fn key(&self) -> Option<&Value> {
+        self.spec
+            .get("key")
+            .filter(|key| key.is_string() || key.is_number())
+    }
+
     /// Attributes on the inline content of `from..to`.
     pub fn inline(from: usize, to: usize, attrs: BTreeMap<String, Value>) -> Self {
         Self {
@@ -112,13 +163,27 @@ impl Decoration {
         }
     }
 
-    /// A widget at `pos`.
-    pub fn widget(pos: usize, key: &str, side: i32) -> Self {
+    /// The view `render` makes, drawn in the text at `pos`.
+    ///
+    /// `pos` is inside a textblock: between two blocks nothing is drawn.
+    /// Deleting the character on the view's side (before it when `side` is
+    /// negative, after it otherwise) drops the decoration.
+    ///
+    /// The view is kept while the decoration is the same: the same `render`
+    /// (a clone of the decoration, mapped or not), or the same `key` in its
+    /// [`spec`](Decoration::with_spec). A key names one view in the whole
+    /// editor, whichever plugin draws it, and keeps the `class` of its box
+    /// too.
+    pub fn view<E: IntoElement>(
+        pos: usize,
+        side: i32,
+        render: impl Fn(&DecorationViewCx) -> E + Send + Sync + 'static,
+    ) -> Self {
         Self {
             from: pos,
             to: pos,
-            kind: DecorationKind::Widget {
-                key: key.to_owned(),
+            kind: DecorationKind::View {
+                view: DecorationView(Arc::new(move |cx| render(cx).into_element())),
                 side,
             },
             spec: BTreeMap::new(),
@@ -200,7 +265,7 @@ impl Decoration {
                 let to = mapping.map(self.to, -1);
                 (from < to).then_some((from, to))
             }
-            DecorationKind::Widget { side, .. } => {
+            DecorationKind::View { side, .. } => {
                 let result = mapping.map_result(self.from, if *side < 0 { -1 } else { 1 });
                 (!result.deleted).then_some((result.pos, result.pos))
             }
@@ -519,6 +584,10 @@ mod tests {
         [("class".to_owned(), json!(name))].into_iter().collect()
     }
 
+    fn empty(_: &DecorationViewCx) -> impl IntoElement + use<> {
+        nsh_core::prelude::view()
+    }
+
     #[test]
     fn a_set_maps_to_itself_when_nothing_moves_and_anew_when_something_does() {
         let s = schema();
@@ -665,7 +734,7 @@ mod tests {
         let s = schema();
         let d = doc(&s, vec![p(&s, &"x".repeat(80))]);
         let sz = d.content().size();
-        let mut core = vec![tag(0, sz, 0), Decoration::widget(10, "w", 1)];
+        let mut core = vec![tag(0, sz, 0), Decoration::view(10, 1, empty)];
         core.extend([tag(15, 5, 2), tag(4, 12, 3)]);
         let small = DecorationSet::create(&d, core);
         let indexed = small.add((0..40).map(|i| tag(20 + i, 21 + i, 100 + i)).collect());
@@ -694,7 +763,7 @@ mod tests {
         let shifted = added.map(&tr.mapping, tr.doc());
         assert_eq!(ids(shifted.iter()), [1, 2, 1, 3, 4, 2]);
 
-        let w = Decoration::widget(3, "w", 1).with_spec(tag(0, 0, 10).spec);
+        let w = Decoration::view(3, 1, empty).with_spec(tag(0, 0, 10).spec);
         let rev = DecorationSet::create(st.doc(), vec![w, tag(3, 5, 11).inclusive(true, false)]);
         let mut tr = st.tr();
         tr.insert_text("xy", Some(3), Some(3));
@@ -782,7 +851,7 @@ mod tests {
         for i in 0..1_998usize {
             let p = (i * 10) % 19_500;
             decos.push(match i % 4 {
-                0 => Decoration::widget(p, "w", if i % 8 == 0 { -1 } else { 1 }),
+                0 => Decoration::view(p, if i % 8 == 0 { -1 } else { 1 }, empty),
                 1 => Decoration::inline(p, p + 5 + (i % 40), class("s")),
                 2 => Decoration::inline(p, p + 500, class("m")),
                 _ => Decoration::node(p, p + 10, class("n")),

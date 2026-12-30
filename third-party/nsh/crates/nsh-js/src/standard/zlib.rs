@@ -13,6 +13,7 @@ use rquickjs::{
     class::{ClassKind, JsCell, JsClass, Readable, Trace, Tracer},
     function::{Constructor, Params},
     module::{Declarations, Exports, ModuleDef},
+    object::Property,
 };
 
 /// The largest output one decompression may produce, unless the VM's heap
@@ -154,12 +155,22 @@ fn ceiling(cx: &Ctx<'_>) -> usize {
 /// A copy of the caller's options whose `maxOutputLength` is at most the
 /// ceiling.
 fn bounded_options<'js>(cx: &Ctx<'js>, options: Option<Value<'js>>) -> Result<Object<'js>> {
-    let bounded = Object::new(cx.clone())?;
+    // Null prototype + `[[DefineOwnProperty]]` so neither a caller's own
+    // `__proto__` property nor an `Object.prototype.maxOutputLength` accessor
+    // can intercept or shadow the enforced ceiling.
+    let bounded = Object::new_proto(cx.clone(), None)?;
     let mut limit = ceiling(cx);
     if let Some(options) = options.and_then(Value::into_object) {
-        for entry in options.props::<String, Value>() {
-            let (key, value) = entry?;
-            bounded.set(key, value)?;
+        for key in options.keys::<String>() {
+            let key = key?;
+            if key == "__proto__" || key == "maxOutputLength" {
+                continue;
+            }
+            let value: Value = options.get(&key)?;
+            bounded.prop(
+                key,
+                Property::from(value).enumerable().writable().configurable(),
+            )?;
         }
         let requested: Value = options.get("maxOutputLength")?;
         if !requested.is_undefined() {
@@ -177,7 +188,7 @@ fn bounded_options<'js>(cx: &Ctx<'js>, options: Option<Value<'js>>) -> Result<Ob
             }
         }
     }
-    bounded.set("maxOutputLength", limit)?;
+    bounded.prop("maxOutputLength", Property::from(limit).enumerable())?;
     Ok(bounded)
 }
 
@@ -295,5 +306,144 @@ mod tests {
             host.eval_script("calls", "Object.values(calls).every(v => v === true)")
                 .unwrap()
         );
+    }
+
+    /// Own `__proto__` properties and prototype `maxOutputLength` accessors
+    /// must not shadow the enforced `maxOutputLength` ceiling or bypass a
+    /// lower caller limit.
+    #[test]
+    fn proto_and_accessor_shadowing_cannot_bypass_max_output_length() {
+        const HEAP: usize = 2 * 1024 * 1024;
+        let zeros = vec![0u8; HEAP + 1];
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gzip.write_all(&zeros).unwrap();
+        let bomb = gzip.finish().unwrap();
+        assert!(bomb.len() * 100 < HEAP, "{}", bomb.len());
+
+        for harden in [false, true] {
+            let host = Host::with_options(HostOptions {
+                harden,
+                limits: Limits {
+                    memory_bytes: HEAP,
+                    ..Limits::default()
+                },
+                ..HostOptions::default()
+            })
+            .unwrap();
+            host.eval_source(&format!(
+                r#"
+                import {{ gzipSync, gunzip, gunzipSync }} from 'zlib';
+                function bytes(hex) {{
+                  const out = new Uint8Array(hex.length / 2);
+                  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+                  return out;
+                }}
+                const bomb = {};
+                const small = gzipSync(new Uint8Array(4096));
+                let getterHit = 0;
+                let setterHit = 0;
+                let protoGetterHit = 0;
+                const proto = Object.defineProperty({{}}, 'maxOutputLength', {{
+                  get() {{ getterHit++; return undefined; }},
+                  set() {{ setterHit++; }},
+                }});
+                const refusedCeiling = (e) => e instanceof RangeError && /{HEAP}/.test(String(e));
+                const checks = {{}};
+
+                // Own enumerable `__proto__` trying to reparent `bounded` to `proto`.
+                const opts = Object.defineProperty({{}}, '__proto__', {{
+                  value: proto,
+                  enumerable: true,
+                }});
+                try {{ gunzipSync(bomb, opts); checks.syncBomb = false; }}
+                catch (e) {{ checks.syncBomb = refusedCeiling(e); }}
+
+                // Getter on `__proto__` must not even be read.
+                const getterProtoOpts = Object.defineProperty({{}}, '__proto__', {{
+                  get() {{ protoGetterHit++; return proto; }},
+                  enumerable: true,
+                }});
+                checks.getterProtoSkipped = gunzipSync(small, getterProtoOpts).length === 4096;
+
+                // Explicit lower limit after own `__proto__` must still be honored.
+                const opts2 = {{}};
+                Object.defineProperty(opts2, '__proto__', {{ value: proto, enumerable: true }});
+                opts2.maxOutputLength = 64;
+                try {{ gunzipSync(small, opts2); checks.loweredAfterProto = false; }}
+                catch (e) {{ checks.loweredAfterProto = e instanceof RangeError && /64/.test(String(e)); }}
+
+                // JSON.parse produces an own enumerable `__proto__` property.
+                const jsonOpts = JSON.parse('{{"__proto__":{{"maxOutputLength":999999999}}}}');
+                try {{ gunzipSync(bomb, jsonOpts); checks.jsonProto = false; }}
+                catch (e) {{ checks.jsonProto = refusedCeiling(e); }}
+
+                // `maxOutputLength` getter is read once (no TOCTOU double-read).
+                let reads = 0;
+                const onceOpts = {{
+                  get maxOutputLength() {{
+                    reads++;
+                    return reads === 1 ? 64 : undefined;
+                  }},
+                }};
+                try {{ gunzipSync(small, onceOpts); checks.singleRead = false; }}
+                catch (e) {{ checks.singleRead = e instanceof RangeError && /64/.test(String(e)) && reads === 1; }}
+
+                // On unhardened hosts, poisoning `Object.prototype.maxOutputLength` must not bypass the cap.
+                if (!{harden}) {{
+                  let opGet = 0, opSet = 0;
+                  Object.defineProperty(Object.prototype, 'maxOutputLength', {{
+                    configurable: true,
+                    get() {{ opGet++; return undefined; }},
+                    set() {{ opSet++; }},
+                  }});
+                  try {{
+                    try {{ gunzipSync(bomb); checks.objProtoDefault = false; }}
+                    catch (e) {{ checks.objProtoDefault = refusedCeiling(e); }}
+                    try {{ gunzipSync(bomb, {{}}); checks.objProtoEmpty = false; }}
+                    catch (e) {{ checks.objProtoEmpty = refusedCeiling(e); }}
+                    checks.objProtoUntouched = opSet === 0;
+                  }} finally {{
+                    delete Object.prototype.maxOutputLength;
+                  }}
+                }} else {{
+                  checks.objProtoDefault = true;
+                  checks.objProtoEmpty = true;
+                  checks.objProtoUntouched = true;
+                }}
+
+                checks.accessorsUntouched = getterHit === 0 && setterHit === 0 && protoGetterHit === 0;
+                globalThis.checks = checks;
+
+                globalThis.cbResult = null;
+                gunzip(bomb, opts, (e) => {{
+                  globalThis.cbResult = refusedCeiling(e) && getterHit === 0 && setterHit === 0;
+                }});
+                "#,
+                literal(&bomb),
+            ))
+            .unwrap();
+            assert!(
+                host.eval_script(
+                    "checks",
+                    "Object.keys(checks).length === 9 && Object.values(checks).every(v => v === true)"
+                )
+                .unwrap(),
+                "harden={harden}: proto/accessor bypass check failed"
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while host
+                .eval_script("cb", "globalThis.cbResult === null")
+                .unwrap()
+            {
+                assert!(std::time::Instant::now() < deadline, "callback never ran");
+                host.run_jobs();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(
+                host.eval_script("cb", "globalThis.cbResult === true")
+                    .unwrap(),
+                "harden={harden}: callback bypass check failed"
+            );
+        }
     }
 }

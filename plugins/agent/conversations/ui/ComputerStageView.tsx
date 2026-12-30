@@ -19,7 +19,7 @@
 
 import { cleanup, computed, effect, signal, untracked, View } from 'nsh';
 import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
-import { LiveImage } from 'maka/host';
+import { LiveImage } from '../../../../products/maka/workbench/app/LiveImage';
 import { ComputerStage } from './ComputerStage';
 import {
   createComputerFrames,

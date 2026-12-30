@@ -4,7 +4,7 @@
 
 use std::{collections::BTreeMap, ops::Range};
 
-use super::super::MarkdownExtension;
+use super::{super::MarkdownExtension, MAX_DEPTH};
 
 /// A part of the source: Markdown, or a declared container.
 #[derive(Debug, PartialEq)]
@@ -28,10 +28,11 @@ pub(super) struct Container {
     pub(super) children: Vec<Segment>,
 }
 
-/// `source` split at the containers `extensions` declare.
-pub(super) fn split(source: &str, extensions: &[MarkdownExtension]) -> Vec<Segment> {
+/// `source`, a text inside `depth` levels of another, split at the containers
+/// `extensions` declare.
+pub(super) fn split(source: &str, extensions: &[MarkdownExtension], depth: usize) -> Vec<Segment> {
     let lines = lines(source);
-    segments(source, &lines, 0, lines.len(), extensions)
+    segments(source, &lines, 0, lines.len(), extensions, depth)
 }
 
 /// A line of the source: its range without the line ending, and where the
@@ -59,12 +60,15 @@ fn lines(source: &str) -> Vec<Line> {
     lines
 }
 
+/// The parts of the lines `from..to`, `depth` levels deep. A container at
+/// [`MAX_DEPTH`] is Markdown: they are read recursively.
 fn segments(
     source: &str,
     lines: &[Line],
     from: usize,
     to: usize,
     extensions: &[MarkdownExtension],
+    depth: usize,
 ) -> Vec<Segment> {
     let mut out = Vec::new();
     let Some(first) = lines.get(from) else {
@@ -87,7 +91,7 @@ fn segments(
             i += 1;
             continue;
         }
-        let declared = directive(text).and_then(|d| {
+        let declared = directive(text).filter(|_| depth < MAX_DEPTH).and_then(|d| {
             let ext = extensions.iter().find(|e| {
                 e.container
                     .as_deref()
@@ -113,7 +117,7 @@ fn segments(
             },
             name: ext.name.to_string(),
             attributes,
-            children: segments(source, lines, i + 1, close, extensions),
+            children: segments(source, lines, i + 1, close, extensions, depth + 1),
         }));
         i = close + 1;
         markdown_start = lines.get(i).map_or(source.len(), |l| l.start);
@@ -275,7 +279,7 @@ fn strip_indent(line: &str) -> Option<&str> {
 
 /// The character and length of the code fence `line` opens (```` ``` ````,
 /// `~~~`).
-pub(super) fn fence_opens(line: &str) -> Option<(u8, usize)> {
+pub(crate) fn fence_opens(line: &str) -> Option<(u8, usize)> {
     let rest = strip_indent(line)?;
     let ch = *rest.as_bytes().first()?;
     if ch != b'`' && ch != b'~' {
@@ -293,7 +297,7 @@ pub(super) fn fence_opens(line: &str) -> Option<(u8, usize)> {
 /// (U+00A0) or an ideographic space (U+3000) the line is content, as
 /// `markdown-rs` reads it. A tab before the sequence expands past three
 /// spaces, so the line is content.
-pub(super) fn fence_closes(line: &str, ch: u8, len: usize) -> bool {
+pub(crate) fn fence_closes(line: &str, ch: u8, len: usize) -> bool {
     let bytes = line.as_bytes();
     let indent = bytes.iter().take_while(|&&b| b == b' ').count();
     if indent > 3 || bytes.get(indent) != Some(&ch) {
@@ -312,7 +316,7 @@ pub(super) fn is_blank_line(line: &str) -> bool {
 
 /// `line` without the quote markers and list markers before its content,
 /// so fences inside quotes and list items are seen.
-pub(super) fn strip_containers(mut line: &str) -> &str {
+pub(crate) fn strip_containers(mut line: &str) -> &str {
     loop {
         let trimmed = line.trim_start_matches([' ', '\t']);
         if let Some(rest) = trimmed.strip_prefix('>') {
@@ -361,7 +365,7 @@ mod tests {
         let exts = [MarkdownExtension::container("note", "note")];
         let src = "a\n\n:::note[Heads up]{kind=tip .x .y #n q=\"a b\"}\nin\n:::\nb\n";
         assert_eq!(
-            split(src, &exts),
+            split(src, &exts, 0),
             vec![
                 Segment::Markdown(0..3),
                 container(
@@ -388,7 +392,7 @@ mod tests {
         // box, a fence in code does not either, and an unclosed box runs
         // to the end.
         let src = ":::box\n:::other\nx\n:::\n```\n:::\n```\n";
-        let segs = split(src, &exts);
+        let segs = split(src, &exts, 0);
         assert_eq!(
             segs,
             vec![container(
@@ -400,7 +404,7 @@ mod tests {
         );
         // Longer fences nest by length.
         let src = "::::box\n:::box\ni\n:::\n::::\nafter";
-        let segs = split(src, &exts);
+        let segs = split(src, &exts, 0);
         assert_eq!(
             segs,
             vec![
@@ -419,7 +423,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            split(":::nope\nx\n:::", &exts),
+            split(":::nope\nx\n:::", &exts, 0),
             vec![Segment::Markdown(0..13)]
         );
     }

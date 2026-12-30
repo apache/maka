@@ -1432,7 +1432,7 @@ mod tests {
                 &HostRelayGrantRequest {
                     scope: RelayGrantScope::RoomInvite,
                     peer_id: None,
-                    expires_at_ms: Some(now_ms + 3600_000),
+                    expires_at_ms: Some(now_ms + 3_600_000),
                 },
             )
             .await

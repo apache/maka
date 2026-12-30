@@ -28,11 +28,15 @@ use std::rc::{Rc, Weak};
 #[cfg(feature = "js")]
 use std::sync::Arc;
 
+#[cfg(feature = "js")]
+use nsh_core::space_bridge::SpaceBridgeSink;
 use nsh_core::{
     EventKind, EventPayload, JsonValue, NodeId, PluginSurfaceProps, Size, geometry::Points,
-    platform::Environment, space_bridge::SpaceBridgeSink,
+    platform::Environment,
 };
-use nsh_engine::{EngineControl, Tokens};
+#[cfg(feature = "js")]
+use nsh_engine::EngineControl;
+use nsh_engine::Tokens;
 use objc2_app_kit::NSView;
 
 use crate::{AppOptions, AppView, surface::Surface, view::NshView};
@@ -189,9 +193,9 @@ impl PluginSurfaceHost {
     }
 
     fn start_child(&mut self) {
-        let Some(props) = self.props.as_ref() else {
+        if self.props.is_none() {
             return;
-        };
+        }
         self.running = true;
         #[cfg(not(feature = "js"))]
         {
@@ -199,6 +203,9 @@ impl PluginSurfaceHost {
         }
         #[cfg(feature = "js")]
         {
+            let Some(props) = self.props.as_ref() else {
+                return;
+            };
             let Some(parent) = self.parent.upgrade() else {
                 return;
             };

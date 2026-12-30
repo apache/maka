@@ -20,11 +20,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  captureRoomReadingPosition,
-  computeRoomRestoreScrollY,
   createSessionScrollPositionStore,
   isMissingHistoryAnchorError,
   isTransientHistoryReadError,
+  needsPrefixFillForRestore,
   parseSessionReadingPosition,
   resolveConversationRestoreTarget,
 } from '../app/sessionScrollPositionCore.ts';
@@ -95,8 +94,14 @@ test('store isolates conversation and room positions, persists trajectory mode, 
   assert.equal(await store.loadConversation('s-conv'), null);
 
   const reloaded = createSessionScrollPositionStore(storage, { keyPrefix: 'scroll.' });
+  assert.equal(reloaded.isKnown('s-conv'), false);
   assert.equal(await reloaded.loadConversation('s-conv'), null);
+  assert.equal(reloaded.isKnown('s-conv'), true);
   assert.deepEqual(await reloaded.loadRoom('s-room'), roomPos);
+  assert.equal(reloaded.isKnown('s-room'), true);
+
+  const memoryOnly = createSessionScrollPositionStore(null);
+  assert.equal(memoryOnly.isKnown('never-loaded'), true);
 });
 
 test('per-session storage keys prevent concurrent tabs from clobbering each other and observe fresh cross-tab updates', async () => {
@@ -272,16 +277,28 @@ test('resolveConversationRestoreTarget respects allowTurnFallback and fragmentOf
     { index: 4, offset: 215.5 },
   );
 
-  // Suffix-only fragment must not reuse an offset measured from the message start.
-  assert.deepEqual(
-    resolveConversationRestoreTarget(saved, {
-      indexOfEntryKey: (key) => (key === 'row:15' ? 4 : -1),
-      fragmentOffsetAt: () => 32768,
-      indexOfAnchor: () => 2,
-      indexOfTurnKey: () => 1,
-    }),
-    { index: 4, offset: 0 },
+  // Suffix-only fragment must wait for prefix fill before restoring when older pages exist,
+  // preserving the exact offset once fragmentOffset reaches 0 instead of degrading to 0 early.
+  const partialLookup = {
+    indexOfEntryKey: (key) => (key === 'row:15' ? 4 : -1),
+    fragmentOffsetAt: () => 32768,
+    indexOfAnchor: () => 2,
+    indexOfTurnKey: () => 1,
+  };
+  assert.equal(needsPrefixFillForRestore(saved, partialLookup, true), true);
+  assert.equal(needsPrefixFillForRestore(saved, partialLookup, false), false);
+  assert.equal(
+    needsPrefixFillForRestore(
+      saved,
+      { indexOfEntryKey: (key) => (key === 'row:15' ? 4 : -1), fragmentOffsetAt: () => 0 },
+      true,
+    ),
+    false,
   );
+  assert.deepEqual(resolveConversationRestoreTarget(saved, partialLookup), {
+    index: 4,
+    offset: 0,
+  });
 
   // Tail fast path disables turn fallback so a growing turn does not skip the exact row fetch.
   assert.equal(
@@ -383,46 +400,4 @@ test('isMissingHistoryAnchorError and isTransientHistoryReadError separate ancho
   assert.equal(isTransientHistoryReadError(new Error("Root 'root-1' is disconnected")), true);
   assert.equal(isTransientHistoryReadError(new Error('agent_history_source_missing')), false);
   assert.equal(isTransientHistoryReadError(new Error('invalid history read')), false);
-});
-
-test('room reading position round-trips scrollY across rows and above the first message', () => {
-  const ids = ['m1', 'm2', 'm3'];
-  const rowOffsets = new Map([
-    ['m1', 40],
-    ['m2', 220],
-    ['m3', 680],
-  ]);
-  const paddingTop = 18;
-
-  const insideLongMessage = captureRoomReadingPosition(ids, rowOffsets, 410.75, paddingTop, true);
-  assert.deepEqual(insideLongMessage, {
-    kind: 'room',
-    messageId: 'm2',
-    offset: 172.75,
-    nearTail: true,
-  });
-  assert.equal(
-    computeRoomRestoreScrollY(
-      rowOffsets.get(insideLongMessage.messageId),
-      paddingTop,
-      insideLongMessage.offset,
-    ),
-    410.75,
-  );
-
-  const aboveFirstRow = captureRoomReadingPosition(ids, rowOffsets, 12, paddingTop, false);
-  assert.deepEqual(aboveFirstRow, {
-    kind: 'room',
-    messageId: 'm1',
-    offset: -46,
-    nearTail: false,
-  });
-  assert.equal(
-    computeRoomRestoreScrollY(
-      rowOffsets.get(aboveFirstRow.messageId),
-      paddingTop,
-      aboveFirstRow.offset,
-    ),
-    12,
-  );
 });

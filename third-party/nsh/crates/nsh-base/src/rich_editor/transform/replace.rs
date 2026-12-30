@@ -72,7 +72,8 @@ fn match_all(m: &ContentMatch, fragment: &Fragment) -> Option<ContentMatch> {
 
 /// Fits `slice` into `from..to` of `doc`: the step that inserts it,
 /// closing and wrapping nodes as needed, or `None` when it has no
-/// meaningful place there or replacing would change nothing.
+/// meaningful place there, replacing would change nothing, or the slice is
+/// open deeper than its content goes.
 pub fn replace_step(doc: &Node, from: usize, to: usize, slice: &Slice) -> Option<BoxStep> {
     if from == to && slice.size() == 0 {
         return None;
@@ -81,6 +82,9 @@ pub fn replace_step(doc: &Node, from: usize, to: usize, slice: &Slice) -> Option
     let rt = doc.resolve(to).ok()?;
     if fits_trivially(&rf, &rt, slice) {
         return Some(Box::new(ReplaceStep::new(from, to, slice.clone(), false)));
+    }
+    if slice.size() > 0 && !slice.opens_its_content() {
+        return None;
     }
     Fitter::new(rf, rt, slice.clone())?.fit()
 }

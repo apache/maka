@@ -20,7 +20,7 @@
 //! Agent catalog reads join Root metadata and Agent indexes in one snapshot.
 //! User read/provenance decisions have their own immutable canonical journal.
 use crate::{session_history::HistoryCut, store::invalid};
-use maka_agent_facts::{durable::*, session::Lineage};
+use maka_agent_facts::{durable::*, room::RoomParticipantActivity, session::Lineage};
 use maka_event_log::{
     StoreError,
     connection::Query,
@@ -47,11 +47,36 @@ mod planned;
 mod query;
 pub(crate) use index::{
     fact_message, has_unknown_effects, index_batch, index_fact, index_run, refresh_activity_at,
-    refresh_snapshot_activity, run_status, sets_message_backend,
+    refresh_snapshot_activity, run_status,
 };
+pub use index::{mark_archived_worker_read_in_tx, mark_worker_run_read_in_tx};
 pub use planned::PlannedCatalog;
 pub(crate) use planned::SourceSummary;
-pub(crate) use query::records_in_snapshot;
+pub(crate) use query::{member_activity_sql, read_member_activity, records_in_snapshot};
+
+pub fn promote_to_conversations(
+    c: &Connection,
+    session: &str,
+    source_room: Option<(&str, &str)>,
+) -> Result<bool, StoreError> {
+    let (root, room) = source_room.unzip();
+    let changed = c
+        .prepare_cached(
+            "UPDATE session_control SET configuration=json_remove(configuration,'$.homeRoom')
+             WHERE id=?1 AND json_extract(configuration,'$.homeRoom') IS NOT NULL
+               AND (?2 IS NULL OR NOT EXISTS (
+                   SELECT 1 FROM agent_joined_remote_rooms j
+                   WHERE j.membership_id=json_extract(session_control.configuration,'$.homeRoom.membershipId')
+                     AND j.home_root_id=?2 AND j.room_id=?3
+               ))",
+        )?
+        .execute(params![session, root, room])?
+        != 0;
+    if changed {
+        maka_event_log::sessions::advance_revision(c, session)?;
+    }
+    Ok(changed)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub enum ActivityFilter {
@@ -71,9 +96,16 @@ pub struct Filter {
     pub grouped_only: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HomeRoom {
+    pub session_id: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionMetadata {
     pub id: String,
     pub is_room: bool,
+    pub home_room: Option<HomeRoom>,
     pub title: String,
     pub workspace_path: Option<String>,
     pub parent_session_id: Option<String>,
@@ -138,6 +170,8 @@ pub struct Status {
 pub struct Record {
     pub metadata: SessionRecord,
     pub is_room: bool,
+    pub home_room: Option<HomeRoom>,
+    pub room_activity: RoomParticipantActivity,
     pub room_revision: Option<u64>,
     pub has_active_children: bool,
     pub ancestor_ids: Vec<String>,
@@ -188,7 +222,7 @@ pub struct ControlCommand {
 )]
 enum Event {
     ReadThrough {
-        message_id: String,
+        message_id: Option<String>,
         through_sequence: u64,
     },
     LineageEstablished {
@@ -517,5 +551,130 @@ impl Statement for Rebuild {
             e,
             StoreError::InvalidTransition(_) | StoreError::EventConflict
         )
+    }
+}
+
+const PROGRESS_SQL: &str = "SELECT max(
+    COALESCE((SELECT sequence FROM agent_catalog_messages WHERE owner=?1 AND session=?2 ORDER BY sequence DESC LIMIT 1),0),
+    COALESCE((SELECT terminal_sequence FROM agent_catalog_sessions WHERE owner=?1 AND session=?2),0)),
+    COALESCE((SELECT revision FROM agent_queue_heads WHERE session=?2),0)";
+
+pub struct SessionProgress {
+    pub record: Record,
+    pub output_sequence: u64,
+    pub queue_revision: u64,
+    pub queued: bool,
+    pub held: bool,
+}
+
+struct ReadProgress {
+    catalog: SessionCatalog,
+    sessions: Vec<String>,
+}
+
+impl SessionCatalog {
+    pub async fn progress(
+        &self,
+        sessions: Vec<String>,
+    ) -> Result<Vec<SessionProgress>, StoreError> {
+        crate::session_history::snapshot::run_with_snapshot_rebuild(self.stop.as_ref(), || {
+            self.data.query(ReadProgress {
+                catalog: self.clone(),
+                sessions: sessions.clone(),
+            })
+        })
+        .await
+    }
+}
+
+impl Query for ReadProgress {
+    type Output = crate::session_history::snapshot::IndexedRead<Vec<SessionProgress>>;
+
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        use crate::session_history::snapshot::{IndexedRead, IndexedReadError};
+        let records = match query::records_in_snapshot(c, &self.catalog, &self.sessions) {
+            Ok(records) => records,
+            Err(IndexedReadError::NeedsRebuild(stale)) => {
+                return Ok(IndexedRead::NeedsRebuild(stale));
+            }
+            Err(IndexedReadError::Store(error)) => return Err(error),
+        };
+        let owner = self.catalog.owner_key()?;
+        let mut stmt = c.prepare_cached(
+            &format!("{PROGRESS_SQL},
+                EXISTS(SELECT 1 FROM agent_queue_items WHERE session=?2 AND state='pending' AND lane<>'held'),
+                EXISTS(SELECT 1 FROM agent_queue_items WHERE ?3 AND session=?2 AND state='pending' AND lane='held')"),
+        )?;
+        let mut result = Vec::with_capacity(records.len());
+        for record in records {
+            let id = &record.metadata.id;
+            let stopped = record.status.latest.as_ref().is_some_and(|run| run.stopped);
+            let (output_sequence, queue_revision, queued, held) = stmt
+                .query_row(params![owner, id, stopped], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?;
+            result.push(SessionProgress {
+                record,
+                output_sequence,
+                queue_revision,
+                queued,
+                held,
+            });
+        }
+        Ok(IndexedRead::Ready(result))
+    }
+}
+
+pub struct SessionUpdate {
+    pub queue_revision: u64,
+    pub finished: Option<(RunId, Terminal)>,
+    pub user_preview: Option<maka_agent_facts::message::WorkUserProgress>,
+}
+
+struct ReadUpdates {
+    after: std::collections::BTreeMap<String, u64>,
+}
+
+impl SessionCatalog {
+    pub async fn updates(
+        &self,
+        after: std::collections::BTreeMap<String, u64>,
+    ) -> Result<std::collections::BTreeMap<String, SessionUpdate>, StoreError> {
+        for id in after.keys() {
+            self.check_session(id)?;
+        }
+        self.data.query(ReadUpdates { after }).await
+    }
+}
+
+impl Query for ReadUpdates {
+    type Output = std::collections::BTreeMap<String, SessionUpdate>;
+
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let mut runs = crate::sql::latest_runs(c, self.after.keys().cloned().collect())?;
+        let mut stmt = c.prepare_cached(
+            "SELECT COALESCE((SELECT revision FROM agent_queue_heads WHERE session=?1),0)",
+        )?;
+        let mut updates = std::collections::BTreeMap::new();
+        for (id, after) in self.after {
+            let queue_revision = stmt.query_row([&id], |r| r.get(0))?;
+            let user_preview = if queue_revision > after {
+                crate::queue::delivered_user_preview(c, &id, after)?
+            } else {
+                None
+            };
+            let finished = runs
+                .remove(&id)
+                .and_then(|run| run.terminal.map(|terminal| (run.run, terminal)));
+            updates.insert(
+                id,
+                SessionUpdate {
+                    queue_revision,
+                    finished,
+                    user_preview,
+                },
+            );
+        }
+        Ok(updates)
     }
 }

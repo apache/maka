@@ -49,12 +49,13 @@ impl HistoryCheckpoints {
                 }
                 return Ok(loaded);
             }
-            let (head, manifest) = selected_checkpoint(
+            let (head, manifest, _) = selected_checkpoint(
                 &log,
                 &objects,
                 &request.scope,
                 &request.session_id,
                 request.load.revision,
+                InventoryUse::Verify,
             )
             .await?;
             objects.read(&manifest.history.object)?;
@@ -126,7 +127,7 @@ impl HistoryCheckpoints {
                     return Err(invalid("checkpoint load manifest differs"));
                 }
                 if let Some(workspace) = manifest.workspace() {
-                    workspace::verify(&objects, workspace)?;
+                    workspace::verify(&objects, workspace, InventoryUse::Verify)?;
                 }
                 let snapshot = objects.read(&manifest.history.object)?;
                 Ok(Checkout {

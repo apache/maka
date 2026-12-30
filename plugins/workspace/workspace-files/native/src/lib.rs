@@ -364,7 +364,7 @@ async fn execute(
                 );
                 let cut = history.capture().await.map_err(failed)?;
                 let tree =
-                    maka_agent_state::session_history::source_tree::SourceTree::live(&history, &cut)
+                    maka_agent_state::session_history::source_tree::SourceTree::live(&history, &cut, Some(cancellation))
                         .await
                         .map_err(failed)?;
                 let budget: Arc<dyn SourceBudget> = Arc::new(archive::Budget(Arc::new(
@@ -551,6 +551,19 @@ async fn execute(
                     cancelled(cancellation)?;
                     return serde_json::to_value(page).map(Output::Json).map_err(failed);
                 }
+                ResourceAddress::ExternalHistory(task_id) => {
+                    if !request.is_continuation() {
+                        request
+                            .bind_resource(&ResourceAddress::ExternalHistory(task_id.clone()))
+                            .map_err(failed)?;
+                    }
+                    let budget = workspace_file_read_page_budget(&tool_context.call.origin);
+                    let page = access
+                        .read_external_history(&task_id, &request, budget, context)
+                        .await?;
+                    cancelled(cancellation)?;
+                    return serde_json::to_value(page).map(Output::Json).map_err(failed);
+                }
                 ResourceAddress::SessionImportedToolResult {
                     session_id,
                     address,
@@ -566,7 +579,9 @@ async fn execute(
                     );
                     let cut = history.capture().await.map_err(failed)?;
                     let tree = maka_agent_state::session_history::source_tree::SourceTree::live(
-                        &history, &cut,
+                        &history,
+                        &cut,
+                        Some(cancellation),
                     )
                     .await
                     .map_err(failed)?;

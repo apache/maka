@@ -102,10 +102,8 @@ impl Columns {
         columns
     }
 
-    /// The same columns with new specs, keeping the widths the user set and
-    /// the order they moved to for the columns that stay (matched by
-    /// `same`: a definition of the new specs and the old index it is, if
-    /// any).
+    /// Keep widths by key (`old_of` maps each new definition to its old
+    /// index), and the user's moves only while the key sequence stays the same.
     pub(crate) fn updated(
         &self,
         specs: Vec<Spec>,
@@ -113,8 +111,11 @@ impl Columns {
     ) -> Columns {
         let mut next = Columns::new(specs);
         next.room = self.room;
-        for (new, spec) in next.specs.clone().iter().enumerate() {
-            if let Some(old) = old_of(new).filter(|&old| old < self.bases.len()) {
+        let mut same_keys = next.specs.len() == self.specs.len();
+        for (new, spec) in next.specs.iter().enumerate() {
+            let old = old_of(new);
+            same_keys &= old == Some(new);
+            if let Some(old) = old.filter(|&old| old < self.bases.len()) {
                 next.fitted[new] = self.fitted[old];
                 // A width the user dragged survives; a width the app changed
                 // (its own spec differs) wins.
@@ -124,22 +125,14 @@ impl Columns {
                 }
             }
         }
-        // The order the user moved columns to, among those still there: by
-        // every definition, so a hidden column comes back where it was.
-        let mut place = vec![usize::MAX; self.all.len()];
-        for (at, &def) in self.all.iter().enumerate() {
-            place[def] = at;
+        // A new key sequence already has the app's order in each zone.
+        // Otherwise keep the full dragged order, even for hidden columns,
+        // regrouping it in case a column's fixed side changed.
+        if same_keys && next.all != self.all {
+            next.all.clone_from(&self.all);
+            crate::sort::sort_by_key(&mut next.all, |&i| zone(next.specs[i].fixed));
+            next.reindex();
         }
-        let mut position = vec![usize::MAX; next.specs.len()];
-        for (new, at) in position.iter_mut().enumerate() {
-            if let Some(old) = old_of(new).filter(|&old| old < place.len()) {
-                *at = place[old];
-            }
-        }
-        crate::sort::sort_by_key(&mut next.all, |&n| {
-            (zone(next.specs[n].fixed), position[n], n)
-        });
-        next.reindex();
         next.grow();
         next.rebuild(0);
         next
@@ -216,6 +209,11 @@ impl Columns {
     /// The definition indexes in display order.
     pub(crate) fn order(&self) -> &[usize] {
         &self.order
+    }
+
+    /// Every definition index in model order, hidden ones included.
+    pub(crate) fn all(&self) -> &[usize] {
+        &self.all
     }
 
     /// The width of definition `def`.
@@ -358,6 +356,11 @@ impl Columns {
     /// Whether definition `def` was fitted to its content once.
     pub(crate) fn fitted(&self, def: usize) -> bool {
         self.fitted[def]
+    }
+
+    /// A width set while the column was waiting for text takes precedence.
+    pub(crate) fn can_auto_fit(&self, def: usize) -> bool {
+        !self.fitted(def) && !self.settled[def]
     }
 
     /// The widths shown again from the bases and the room; whether one

@@ -19,9 +19,10 @@
 
 import {
   Button,
-  actionFocusStyle,
+  composerColumnStyle,
   composerFieldStyle,
   composerTrayStyle,
+  COMPOSER_CORNER,
   COMPOSER_TRAY_INSET,
   displayTextStyle,
   fontSizes,
@@ -76,7 +77,9 @@ import {
   captionTextStyle,
   compact,
   controlStyle,
+  dropdownMotionProps,
   floatingStyle,
+  layered,
   menuDetailTextStyle,
   menuRowHoverStyle,
   menuRowStyle,
@@ -112,6 +115,7 @@ import {
 import {
   attachDictation,
   DictationBar,
+  DictationLivePreview,
   dictationRetryStatus,
   microphonePermissionKey,
 } from '../../../../products/maka/workbench/app/InlineDictation';
@@ -348,8 +352,6 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
   const hero = () => props.session() === null || props.session()!.empty();
   // Focused composer highlights its ring via `composerFieldStyle`.
   const editorFocused = signal(false);
-  // Crisp desktop composer corner radius shared with its inline detail strip.
-  const COMPOSER_CORNER = 18;
   const cardRadius = () =>
     platform.idiom === 'terminal' && compact() ? 12 : radius(COMPOSER_CORNER);
   // Desktop only: the terminal keeps its start pane as it is.
@@ -504,6 +506,14 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       return;
     }
     if (completion.composing()) return;
+    const owner = props.session();
+    if (owner && owner.editable()) {
+      const replyIndex = owner.quotes().findIndex((quote) => Boolean(quote.isReply));
+      if (replyIndex >= 0) {
+        owner.removeQuote(replyIndex);
+        return;
+      }
+    }
     const suggestion = suggestedMessage();
     const targetId = props.session()?.sessionId ?? props.pending?.()?.id ?? null;
     if (suggestion && targetId !== null) dismissSuggestedMessage(targetId, suggestion.sourceTurnId);
@@ -576,9 +586,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       </Button>
     );
   const primaryButton = () => (
-    <View
-      role="button"
-      focusable
+    <Button
+      surface="action"
+      pressScale="icon"
       accessibilityLabel={
         stopPrimary()
           ? props.session()!.stopping()
@@ -596,6 +606,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
             : `${tr('Send message')} · Enter`,
       )}
       disabled={primaryDisabled()}
+      busy={showPrimaryLoading()}
       onPress={
         stopPrimary()
           ? inputAction(props.session()!.stop, props.session()!.run())
@@ -628,9 +639,6 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
         borderRadius: radius(PILL),
         ...controlShadow(),
       }}
-      hoverStyle={{ backgroundColor: C.actionHover }}
-      focusVisibleStyle={actionFocusStyle()}
-      activeStyle={{ backgroundColor: C.action }}
       // Disabled, Send drops to the hover layer with muted ink for contrast.
       disabledStyle={{ backgroundColor: stateLayer('hover') }}
     >
@@ -646,7 +654,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       >
         <LoadingIndicator size={composerToolbarIconSize} color={C.muted} />
       </If>
-    </View>
+    </Button>
   );
   const noticeToastId = `composer.${nextComposerToastOwner++}.notice`;
   let lastNoticeKey = '';
@@ -757,14 +765,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
         flexShrink: 1,
         minHeight: 0,
         justifyContent: 'center',
-        width: '100%',
-        // The conversation column's width: the box lines up with the
-        // messages and the turn navigation beside them.
-        maxWidth: 800,
-        alignSelf: 'center',
-        paddingHorizontal: 16,
-        paddingTop: hero() || platform.idiom === 'terminal' ? 0 : 12,
-        paddingBottom: hero() || platform.idiom !== 'terminal' ? 16 : 8,
+        ...composerColumnStyle,
+        paddingTop: 0,
+        paddingBottom: platform.idiom === 'terminal' ? (hero() ? 16 : 8) : hero() ? 16 : 13,
       }}
     >
       <If when={hero() && platform.idiom !== 'terminal'}>
@@ -916,7 +919,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                   paddingBottom: 8,
                   gap: 12,
                 }
-              : { paddingHorizontal: 12, paddingTop: 11, paddingBottom: 9, gap: 8 }),
+              : { paddingHorizontal: 10, paddingTop: 11, paddingBottom: 10, gap: 8 }),
             minHeight: hero() && !compact() ? 104 : undefined,
           }}
         >
@@ -935,7 +938,8 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                   editor,
                   selection,
                   draft: () => (owner ?? local!).draft(),
-                  active: props.active,
+                  quotes: owner?.quotes,
+                  active: () => props.active() && (!owner || owner.editable()),
                   send: (text, previous) => {
                     const target = owner ?? local!;
                     if (!props.active() || (props.session() ?? pending()) !== target) return;
@@ -1033,7 +1037,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                         : {
                             gap: 4,
                             flexGrow: 1,
-                            paddingHorizontal: 4,
+                            paddingHorizontal: 6,
                           },
                       { pointerEvents: 'box-none' },
                     ]}
@@ -1243,6 +1247,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                           };
                           props.attach({
                             focus: () => node.focus(),
+                            blur: () => {
+                              if (untracked(editorFocused)) node.blur();
+                            },
                             bindKey: (key, action, options) => node.bindKey(key, action, options),
                             insertReference: (token: string) =>
                               applyEditorInsert((text, currentSelection) =>
@@ -1357,11 +1364,13 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                         placeholder={
                           suggestedMessage() !== null
                             ? ''
-                            : owner || local
-                              ? (owner?.promptHistory?.().length ?? 0) > 0
-                                ? tr('@ reference · $ skills · / commands · ↑ history')
-                                : tr('@ reference · $ skills · / commands')
-                              : tr('Choose a workspace to begin…')
+                            : props.messageTarget?.()
+                              ? tr('Message “{title}”…', { title: props.messageTarget()! })
+                              : owner || local
+                                ? (owner?.promptHistory?.().length ?? 0) > 0
+                                  ? tr('@ reference · $ skills · / commands · ↑ history')
+                                  : tr('@ reference · $ skills · / commands')
+                                : tr('Choose a workspace to begin…')
                         }
                         fill={(owner !== null || local !== null) && suggestedMessage() !== null}
                         style={[
@@ -1400,6 +1409,11 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
               );
             }}
           </Each>
+          <If when={listening() && dictation()?.hasLivePreview()}>
+            <View style={{ paddingBottom: 6 }}>
+              <DictationLivePreview state={dictation()!} />
+            </View>
+          </If>
           <ToolbarCompactProvider value={narrowToolbar}>
             <View
               onLayout={
@@ -1562,6 +1576,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                   <ContextMenu
                     offset={8}
                     margin={8}
+                    {...dropdownMotionProps('top', 'end')}
                     popupStyle={floatingStyle()}
                     trigger={primaryButton()}
                   >
@@ -1784,7 +1799,7 @@ function SuggestedMessageRise(props: { text: () => string; onAccept: () => void 
           flexWrap: 'wrap',
           alignItems: 'center',
           rowGap: terminal ? 0 : 4,
-          columnGap: 8,
+          columnGap: terminal ? 8 : 6,
           minHeight: inputTextStyle.lineHeight,
           maxHeight: compact() ? 64 : 144,
           overflow: 'hidden',
@@ -1799,6 +1814,7 @@ function SuggestedMessageRise(props: { text: () => string; onAccept: () => void 
         style={[
           {
             ...inputTextStyle,
+            paddingLeft: terminal ? 0 : 2,
             color: `${C.muted}a6`,
             flexShrink: 1,
           },
@@ -1811,32 +1827,51 @@ function SuggestedMessageRise(props: { text: () => string; onAccept: () => void 
       >
         {props.text()}
       </Text>
-      <View
-        role="button"
+      <Button
         accessibilityLabel={tr('Use suggested message')}
+        tooltip={
+          terminal || isTouchIdiom() ? undefined : textTooltip(() => tr('Press Tab to accept'))
+        }
         onPress={props.onAccept}
-        style={{
-          paddingHorizontal: terminal ? 8 : 6,
-          paddingVertical: terminal ? 0 : 1,
-          borderRadius: radius(4),
-          borderWidth: terminal ? 0 : lineWidth(),
-          borderColor: C.line,
-          backgroundColor: C.raised,
-          justifyContent: 'center',
-          alignItems: 'center',
-        }}
+        style={
+          terminal
+            ? {
+                paddingHorizontal: 8,
+                paddingVertical: 0,
+                borderRadius: radius(4),
+                backgroundColor: C.raised,
+                justifyContent: 'center',
+                alignItems: 'center',
+              }
+            : {
+                height: isTouchIdiom() ? 32 : 19,
+                paddingHorizontal: isTouchIdiom() ? 10 : 6,
+                borderRadius: radius(5),
+                borderWidth: lineWidth(),
+                borderColor: C.lineSoft,
+                backgroundColor: C.card,
+                justifyContent: 'center',
+                alignItems: 'center',
+              }
+        }
+        hoverStyle={
+          terminal ? undefined : { backgroundColor: layered(C.card, 'hover'), borderColor: C.line }
+        }
+        activeStyle={terminal ? undefined : { backgroundColor: layered(C.card, 'press') }}
+        focusVisibleStyle={terminal ? { backgroundColor: C.pressed } : undefined}
       >
         <Text
           style={{
             fontSize: terminal ? inputTextStyle.fontSize : fontSizes.caption,
-            lineHeight: terminal ? inputTextStyle.lineHeight : fontSizes.caption + 4,
+            lineHeight: terminal ? inputTextStyle.lineHeight : isTouchIdiom() ? 18 : 14,
             fontWeight: fontWeights.medium,
-            color: C.secondary,
+            ...(terminal ? {} : { letterSpacing: 0.2 }),
+            color: terminal ? C.secondary : C.muted,
           }}
         >
-          {tr('Press Tab to accept')}
+          {terminal || isTouchIdiom() ? tr('Press Tab to accept') : 'Tab'}
         </Text>
-      </View>
+      </Button>
     </View>
   );
 }

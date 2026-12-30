@@ -731,6 +731,60 @@ mod tests {
     }
 
     #[test]
+    fn malformed_slices_and_ranges_fail_instead_of_panicking() {
+        let s = schema();
+        let quoted = el(&s, "blockquote", vec![p(&s, "ab")]);
+        let doc = el(&s, "doc", vec![quoted, p(&s, "cd")]);
+        let text = frag1(s.text("x", vec![]));
+
+        // Open deeper than the content goes: nothing to place, no step.
+        for (content, open_start, open_end) in [
+            (frag1(p(&s, "hello")), 5, 0),
+            (frag1(p(&s, "hello")), 0, 5),
+            (frag1(p(&s, "hello")), usize::MAX, usize::MAX),
+            (text.clone(), 1, 0),
+        ] {
+            let slice = Slice::new(content, open_start, open_end);
+            assert!(crate::rich_editor::transform::replace_step(&doc, 2, 2, &slice).is_none());
+            assert!(crate::rich_editor::transform::drop_point(&doc, 2, &slice).is_none());
+        }
+        let deep = ReplaceStep::new(2, 2, Slice::new(text, 1, 1), false);
+        assert_eq!(
+            deep.apply(&doc),
+            Err(StepError::Apply("Inconsistent open depths".into()))
+        );
+        assert!(
+            ReplaceStep::new(4, 3, Slice::empty(), false)
+                .apply(&doc)
+                .is_err()
+        );
+
+        let json = |json: serde_json::Value| step_from_json(&s, &json);
+        let para = serde_json::json!({"content": [{"type": "paragraph"}]});
+        let around = |from: usize, to: usize, gap: (usize, usize), insert: usize| {
+            json(serde_json::json!({
+                "stepType": "replaceAround", "from": from, "to": to,
+                "gapFrom": gap.0, "gapTo": gap.1, "insert": insert, "slice": para,
+            }))
+        };
+        assert!(around(0, 6, (0, 6), 1).is_ok());
+        for bad in [
+            json(serde_json::json!({"stepType": "replace", "from": 3, "to": 2})),
+            json(serde_json::json!({
+                "stepType": "replace", "from": 2, "to": 2,
+                "slice": {"content": [{"type": "text", "text": "x"}], "openStart": 1, "openEnd": 1},
+            })),
+            around(6, 0, (0, 6), 1),
+            around(1, 6, (0, 6), 1),
+            around(0, 5, (0, 6), 1),
+            around(0, 6, (4, 3), 1),
+            around(0, 6, (0, 6), 3),
+        ] {
+            assert!(matches!(bad, Err(StepError::Json(_))), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn split_and_join() {
         let s = schema();
         let doc = el(&s, "doc", vec![p(&s, "hello")]);

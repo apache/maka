@@ -10,14 +10,17 @@ use nsh_core::{
     js::host::HostInput,
 };
 
-use super::{bindings::Bindings, values::Value};
+use super::{
+    bindings::Bindings,
+    values::{Args, Value},
+};
 #[derive(Default)]
 pub(super) struct Gestures {
     next: Cell<u32>,
     states: RefCell<HashMap<u32, PanGesture>>,
 }
 impl Gestures {
-    pub(super) fn call(&self, host: &Bindings, op: u32, args: &Value) -> Result<Value, PropError> {
+    pub(super) fn call(&self, host: &Bindings, op: u32, args: &Args) -> Result<Value, PropError> {
         if op == 700 {
             let id = self
                 .next

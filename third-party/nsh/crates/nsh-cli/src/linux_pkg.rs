@@ -22,10 +22,40 @@ use sha2::{Digest as _, Sha256};
 
 use crate::linux_store::LinuxApp;
 
-/// What the Linux runner loads, by Debian package name.
-const DEB_DEPENDS: &str = "libgtk-4-1, libwebkitgtk-6.0-4";
-/// What the Linux runner loads, by Fedora package name.
-const RPM_REQUIRES: &[&str] = &["gtk4", "webkitgtk6.0"];
+/// What the Linux runner links, by Debian and by Fedora package name.
+const GTK: (&str, &str) = ("libgtk-4-1", "gtk4");
+/// The oldest GTK the runner starts on: what its crates are built for (the
+/// `v4_14` feature of `gtk4`).
+const GTK_VERSION: &str = "4.14";
+/// The C library, by Debian and by Fedora package name.
+const GLIBC: (&str, &str) = ("libc6", "glibc");
+/// What the Linux runner opens for its first web view, by Debian package name
+/// and by the library as RPM names it, since Fedora (`webkitgtk6.0`) and
+/// openSUSE (`libwebkitgtk-6_0-4`) have no package name in common: only an app
+/// that may make one depends on it.
+const WEBKIT: (&str, &str) = ("libwebkitgtk-6.0-4", "libwebkitgtk-6.0.so.4()(64bit)");
+
+/// A package an app depends on.
+struct Dependency {
+    deb: &'static str,
+    /// A package, or a library one provides.
+    rpm: &'static str,
+    /// The oldest version that does.
+    since: Option<String>,
+}
+
+/// The packages the app of `meta` depends on.
+fn depends(meta: &Meta<'_>) -> Vec<Dependency> {
+    let package = |(deb, rpm), since| Dependency { deb, rpm, since };
+    let mut out = vec![package(GTK, Some(GTK_VERSION.to_owned()))];
+    if let Some((major, minor)) = meta.glibc {
+        out.push(package(GLIBC, Some(format!("{major}.{minor}"))));
+    }
+    if meta.web_view {
+        out.push(package(WEBKIT, None));
+    }
+    out
+}
 
 /// One path a package installs, relative to `/`, without a leading `/`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,10 +174,9 @@ fn package_version(version: &str) -> String {
 }
 
 /// Debian's and RPM's names of the processor the executable `exe` is built
-/// for, read from its ELF header.
-fn arch(exe: &Path) -> anyhow::Result<(&'static str, &'static str)> {
+/// for, read from its ELF header; `data` is what the file holds.
+fn arch(exe: &Path, data: &[u8]) -> anyhow::Result<(&'static str, &'static str)> {
     let mut header = [0; 20];
-    let data = fs::read(exe).with_context(|| format!("read {}", exe.display()))?;
     if data.len() >= 20 {
         header.copy_from_slice(&data[..20]);
     }
@@ -184,10 +213,14 @@ struct Meta<'a> {
     license: Option<&'a str>,
     maintainer: &'a str,
     mtime: u64,
+    /// It may make a web view.
+    web_view: bool,
+    /// The oldest glibc its executable starts on ([`crate::elf::glibc_needed`]).
+    glibc: Option<(u32, u32)>,
 }
 
 impl<'a> Meta<'a> {
-    fn of(app: &'a LinuxApp<'a>) -> Self {
+    fn of(app: &'a LinuxApp<'a>, web_view: bool, glibc: Option<(u32, u32)>) -> Self {
         Self {
             name: package_name(app.name),
             version: package_version(app.version),
@@ -197,6 +230,8 @@ impl<'a> Meta<'a> {
             license: app.store.license.as_deref(),
             maintainer: app.store.developer.as_deref().unwrap_or(app.name),
             mtime: timestamp(),
+            web_view,
+            glibc,
         }
     }
 }
@@ -215,10 +250,18 @@ fn stage(dir: &Path, out: &Path, app: &LinuxApp<'_>) -> anyhow::Result<Vec<Entry
     files
 }
 
-/// `<out>/<name>_<version>_<arch>.deb` from the packaged directory `dir`.
-pub(crate) fn deb(dir: &Path, out: &Path, app: &LinuxApp<'_>) -> anyhow::Result<PathBuf> {
-    let (arch, _) = arch(&dir.join(app.executable))?;
-    let meta = Meta::of(app);
+/// `<out>/<name>_<version>_<arch>.deb` from the packaged directory `dir`, of
+/// an app that may make a web view or not.
+pub(crate) fn deb(
+    dir: &Path,
+    out: &Path,
+    app: &LinuxApp<'_>,
+    web_view: bool,
+) -> anyhow::Result<PathBuf> {
+    let exe = dir.join(app.executable);
+    let data = fs::read(&exe).with_context(|| format!("read {}", exe.display()))?;
+    let (arch, _) = arch(&exe, &data)?;
+    let meta = Meta::of(app, web_view, crate::elf::glibc_needed(&data));
     let files = stage(dir, out, app)?;
     let path = out.join(format!("{}_{}_{arch}.deb", meta.name, meta.version));
     fs::write(&path, deb_bytes(&meta, arch, &files)?)
@@ -226,10 +269,18 @@ pub(crate) fn deb(dir: &Path, out: &Path, app: &LinuxApp<'_>) -> anyhow::Result<
     Ok(path)
 }
 
-/// `<out>/<name>-<version>-1.<arch>.rpm` from the packaged directory `dir`.
-pub(crate) fn rpm(dir: &Path, out: &Path, app: &LinuxApp<'_>) -> anyhow::Result<PathBuf> {
-    let (_, arch) = arch(&dir.join(app.executable))?;
-    let meta = Meta::of(app);
+/// `<out>/<name>-<version>-1.<arch>.rpm` from the packaged directory `dir`,
+/// of an app that may make a web view or not.
+pub(crate) fn rpm(
+    dir: &Path,
+    out: &Path,
+    app: &LinuxApp<'_>,
+    web_view: bool,
+) -> anyhow::Result<PathBuf> {
+    let exe = dir.join(app.executable);
+    let data = fs::read(&exe).with_context(|| format!("read {}", exe.display()))?;
+    let (_, arch) = arch(&exe, &data)?;
+    let meta = Meta::of(app, web_view, crate::elf::glibc_needed(&data));
     let files = stage(dir, out, app)?;
     let path = out.join(format!("{}-{}-1.{arch}.rpm", meta.name, meta.version));
     fs::write(&path, rpm_bytes(&meta, arch, app.id, &files)?)
@@ -242,10 +293,18 @@ pub(crate) fn rpm(dir: &Path, out: &Path, app: &LinuxApp<'_>) -> anyhow::Result<
 fn deb_control(meta: &Meta<'_>, arch: &str, files: &[Entry]) -> String {
     let kib: u64 = files.iter().map(|f| f.size().div_ceil(1024).max(1)).sum();
     let mut out = format!(
-        "Package: {}\nVersion: {}\nArchitecture: {arch}\nMaintainer: {}\nInstalled-Size: {kib}\nDepends: {DEB_DEPENDS}\nSection: misc\nPriority: optional\n",
+        "Package: {}\nVersion: {}\nArchitecture: {arch}\nMaintainer: {}\nInstalled-Size: {kib}\nDepends: {}\nSection: misc\nPriority: optional\n",
         meta.name,
         meta.version,
         one_line(meta.maintainer),
+        depends(meta)
+            .into_iter()
+            .map(|d| match d.since {
+                Some(since) => format!("{} (>= {since})", d.deb),
+                None => d.deb.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
     );
     if let Some(homepage) = meta.homepage {
         out.push_str(&format!("Homepage: {}\n", one_line(homepage)));
@@ -360,6 +419,7 @@ const RPM_I18NSTRING: u32 = 9;
 /// `rpmlib(...)` and versioned dependencies: `<=`, `=`.
 const SENSE_LESS_EQUAL_RPMLIB: u32 = 0x02 | 0x08 | 0x0100_0000;
 const SENSE_EQUAL: u32 = 0x08;
+const SENSE_GREATER_EQUAL: u32 = 0x04 | 0x08;
 
 enum Value {
     Int16(Vec<u16>),
@@ -534,13 +594,18 @@ fn rpm_bytes(meta: &Meta<'_>, arch: &str, id: &str, all: &[Entry]) -> anyhow::Re
     let n = owned.len();
     let strings = |s: &str| Value::Strings(vec![s.to_owned(); n]);
     let full_version = format!("{}-{release}", meta.version);
-    let mut requires = vec![
+    // Name, version, and how the version compares.
+    let mut requires: Vec<(&str, String, u32)> = [
         ("rpmlib(CompressedFileNames)", "3.0.4-1"),
         ("rpmlib(FileDigests)", "4.6.0-1"),
         ("rpmlib(PayloadFilesHavePrefix)", "4.0-1"),
-    ];
-    let rpmlib = requires.len();
-    requires.extend(RPM_REQUIRES.iter().map(|r| (*r, "")));
+    ]
+    .map(|(name, version)| (name, version.to_owned(), SENSE_LESS_EQUAL_RPMLIB))
+    .into();
+    requires.extend(depends(meta).into_iter().map(|d| match d.since {
+        Some(since) => (d.rpm, since, SENSE_GREATER_EQUAL),
+        None => (d.rpm, String::new(), 0),
+    }));
     let size: u64 = owned.iter().map(|f| f.size()).sum();
     let mut tags = vec![
         (100, Value::Strings(vec!["C".into()])),
@@ -607,27 +672,14 @@ fn rpm_bytes(meta: &Meta<'_>, arch: &str, id: &str, all: &[Entry]) -> anyhow::Re
             Value::String(format!("{}-{full_version}.src.rpm", meta.name)),
         ),
         (1047, Value::Strings(vec![meta.name.clone()])),
-        (
-            1048,
-            Value::Int32(
-                (0..requires.len())
-                    .map(|i| {
-                        if i < rpmlib {
-                            SENSE_LESS_EQUAL_RPMLIB
-                        } else {
-                            0
-                        }
-                    })
-                    .collect(),
-            ),
-        ),
+        (1048, Value::Int32(requires.iter().map(|r| r.2).collect())),
         (
             1049,
             Value::Strings(requires.iter().map(|r| r.0.to_owned()).collect()),
         ),
         (
             1050,
-            Value::Strings(requires.iter().map(|r| r.1.to_owned()).collect()),
+            Value::Strings(requires.iter().map(|r| r.1.clone()).collect()),
         ),
         (1064, Value::String("4.16.0".into())),
         (1095, Value::Int32(vec![1; n])),
@@ -703,6 +755,34 @@ mod tests {
             license: Some("MIT"),
             maintainer: "Example",
             mtime: 1_700_000_000,
+            web_view: true,
+            glibc: Some((2, 35)),
+        }
+    }
+
+    /// An app that makes no web view asks for no WebKitGTK, which its
+    /// runner never opens (#7525).
+    #[test]
+    fn only_an_app_with_web_views_depends_on_webkit() {
+        for web_view in [true, false] {
+            let meta = Meta { web_view, ..meta() };
+            let control = deb_control(&meta, "amd64", &files());
+            let depends = control
+                .lines()
+                .find_map(|l| l.strip_prefix("Depends: "))
+                .unwrap();
+            let rpm = rpm_bytes(&meta, "x86_64", "com.example.notes", &files()).unwrap();
+            let requires = |name: &[u8]| rpm.windows(name.len()).any(|w| w == name);
+            assert!(requires(b"\0gtk4\0"));
+            assert_eq!(requires(b"\0libwebkitgtk-6.0.so.4()(64bit)\0"), web_view);
+            assert_eq!(
+                depends,
+                if web_view {
+                    "libgtk-4-1 (>= 4.14), libc6 (>= 2.35), libwebkitgtk-6.0-4"
+                } else {
+                    "libgtk-4-1 (>= 4.14), libc6 (>= 2.35)"
+                }
+            );
         }
     }
 
@@ -792,7 +872,9 @@ mod tests {
         assert!(
             text.starts_with("Package: my-notes\nVersion: 1.2.0~beta.1\nArchitecture: amd64\n")
         );
-        assert!(text.contains("Depends: libgtk-4-1, libwebkitgtk-6.0-4\n"));
+        assert!(
+            text.contains("Depends: libgtk-4-1 (>= 4.14), libc6 (>= 2.35), libwebkitgtk-6.0-4\n")
+        );
         assert!(
             text.ends_with("Description: Notes, quickly\n Write notes.\n .\n Find them again.\n")
         );

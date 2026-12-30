@@ -284,6 +284,34 @@ pub(crate) fn stopped_by_user(c: &Connection, run: RunId) -> Result<bool, StoreE
     )?
     .query_row([run.to_string()], |row| row.get(0))?)
 }
+fn stopped_by_steering_interrupt(c: &Connection, run: RunId) -> Result<bool, StoreError> {
+    Ok(c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM agent_runs r
+         JOIN agent_facts f ON f.id=r.stop_request AND f.run=r.run
+         JOIN contents b ON b.id=f.body_content_id
+         WHERE r.run=?1 AND json_extract(maka_content_text(b.payload,b.encoding),'$.fact.diagnostic')=?2)",
+    )?
+    .query_row(params![run.to_string(), STEERING_INTERRUPT], |row| {
+        row.get(0)
+    })?)
+}
+pub(crate) fn preserves_completions_after_stop(
+    c: &Connection,
+    run: RunId,
+) -> Result<bool, StoreError> {
+    Ok(c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM agent_runs r
+         JOIN agent_facts f ON f.id=r.stop_request AND f.run=r.run
+         JOIN contents b ON b.id=f.body_content_id
+         WHERE r.run=?1 AND (
+             json_extract(maka_content_text(b.payload,b.encoding),'$.fact.requester.kind')='user'
+             OR json_extract(maka_content_text(b.payload,b.encoding),'$.fact.diagnostic')=?2
+         ))",
+    )?
+    .query_row(params![run.to_string(), STEERING_INTERRUPT], |row| {
+        row.get(0)
+    })?)
+}
 fn has_held(c: &Connection, session: &str) -> Result<bool, StoreError> {
     Ok(c.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM agent_queue_items WHERE session=? AND state='pending' AND lane='held')",
@@ -591,11 +619,11 @@ pub(super) fn refresh_room_enqueue(
     Ok(())
 }
 
-/// Refresh queue revision and active Run head inside a Bot choice settlement transaction.
+/// Refresh queue revision and active Run head inside a Baka choice settlement transaction.
 /// Returns `true` when the enqueue will execute as `Placement::Steering`, or `false` when
 /// it executes as `Placement::Followup` (including graceful fallback if the target Run
 /// stopped or completed during the preparation window).
-pub(super) fn refresh_bot_choice_enqueue(
+pub(super) fn refresh_baka_choice_enqueue(
     c: &Connection,
     session: &str,
     command: &mut QueueCommand,
@@ -902,6 +930,7 @@ fn project_with_encoding(
             };
             match edit {
                 QueueEdit::Enqueue { request, placement } => {
+                    use maka_agent_facts::message::MessageOrigin;
                     let source = validate_request_with_encoding(c, session, request, encoded)?;
                     if matches!(placement, Placement::Steering { .. })
                         && !is_interactive(request, &source)
@@ -931,7 +960,6 @@ fn project_with_encoding(
                     if let Placement::Completion { caller } = placement {
                         let (original, _, stopped, _) =
                             run_head_with_encoding(c, *caller, encoded)?;
-                        use maka_agent_facts::message::MessageOrigin;
                         let valid_source = match &source.message.origin {
                             Some(MessageOrigin::SessionCompletion { .. }) => true,
                             Some(MessageOrigin::Session { execution, .. }) => {
@@ -961,6 +989,22 @@ fn project_with_encoding(
                         }
                     }
                     c.execute("INSERT INTO agent_queue_items(session,request,message,owner,position,lane,target_run,state,entry_json,enqueued_at,interrupted_run) VALUES(?,?,?,?,?,?,?,'pending',?,?,?)",params![session,request.id.0,request.message_id,serde_json::to_string(&request.spec.owner)?,position,lane,target,serde_json::to_string(&entry)?,at.0,resume_after_interrupt.map(|run| run.to_string())])?;
+                    if check {
+                        use crate::session_catalog::promote_to_conversations;
+                        match &source.message.origin {
+                            None if !source.from_channel && is_interactive(request, &source) => {
+                                promote_to_conversations(c, session, None)?;
+                            }
+                            Some(MessageOrigin::Room {
+                                root_id: Some(root),
+                                session_id: room,
+                                ..
+                            }) => {
+                                promote_to_conversations(c, session, Some((root, room)))?;
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 QueueEdit::Update { request } => {
                     let mut old = pending(c, session, &request.id)?;
@@ -1007,6 +1051,14 @@ fn project_with_encoding(
                 QueueEdit::Retract { request } => {
                     pending(c, session, request)?;
                     c.execute("UPDATE agent_queue_items SET state='cancelled' WHERE session=? AND request=?",params![session,request.0])?;
+                }
+                QueueEdit::ClaimCompletion { request, reader } => {
+                    pending(c, session, request)?;
+                    c.execute(
+                        "UPDATE agent_queue_items SET state='cancelled',accepted_run=?
+                         WHERE session=? AND request=?",
+                        params![reader.to_string(), session, request.0],
+                    )?;
                 }
                 QueueEdit::RetractAll => {
                     c.execute("UPDATE agent_queue_items SET state='cancelled' WHERE session=? AND state='pending'",[session])?;
@@ -1319,6 +1371,72 @@ pub(super) fn entry(
     id(&request.0)?;
     Ok(row_entry(c, session, request)?.map(|row| row.0))
 }
+macro_rules! steering_interrupt_orphan_sql {
+    () => {
+        "q.state='cancelled'
+         AND q.accepted_run IS NULL
+         AND json_extract(q.entry_json,'$.placement.kind') IS 'completion'
+         AND EXISTS(
+             SELECT 1 FROM agent_runs r
+             JOIN agent_facts f ON f.id=r.stop_request AND f.run=r.run
+             JOIN contents b ON b.id=f.body_content_id
+             WHERE r.run=json_extract(q.entry_json,'$.placement.caller')
+               AND json_extract(maka_content_text(b.payload,b.encoding),'$.fact.diagnostic')=?3
+         )"
+    };
+}
+
+pub(super) fn has_effective_entry(
+    c: &Connection,
+    session: &str,
+    request: &RequestId,
+) -> Result<bool, StoreError> {
+    id(session)?;
+    id(&request.0)?;
+    Ok(c.prepare_cached(concat!(
+        "SELECT EXISTS(
+             SELECT 1 FROM agent_queue_items q
+             WHERE q.session=?1 AND q.request=?2 AND NOT (",
+        steering_interrupt_orphan_sql!(),
+        "))"
+    ))?
+    .query_row(params![session, request.0, STEERING_INTERRUPT], |row| {
+        row.get(0)
+    })?)
+}
+pub(super) fn orphaned_worker_reports(
+    c: &Connection,
+    session: &str,
+    workers: &[(String, RunId)],
+) -> Result<BTreeSet<RunId>, StoreError> {
+    use maka_agent_facts::message::{finished_run_identity, worker_wake_identity};
+    id(session)?;
+    let mut orphaned_query = c.prepare_cached(concat!(
+        "SELECT EXISTS(
+             SELECT 1 FROM agent_queue_items q
+             WHERE q.session=?1 AND q.request=?2 AND ",
+        steering_interrupt_orphan_sql!(),
+        ") AND NOT EXISTS(
+             SELECT 1 FROM agent_queue_items
+             WHERE session=?1 AND request=?4
+         )"
+    ))?;
+    let mut orphaned = BTreeSet::new();
+    for (worker, run) in workers {
+        if orphaned_query.query_row(
+            params![
+                session,
+                finished_run_identity(worker, *run),
+                STEERING_INTERRUPT,
+                worker_wake_identity(worker, *run),
+            ],
+            |row| row.get::<_, bool>(0),
+        )? {
+            orphaned.insert(*run);
+        }
+    }
+    Ok(orphaned)
+}
 pub(super) fn entry_enqueued_at(
     c: &Connection,
     session: &str,
@@ -1576,7 +1694,7 @@ pub(crate) fn consume(
     }
     if let Placement::Completion { caller } = entry.placement {
         let (_, _, stopped, terminal) = run_head(c, caller)?;
-        if stopped || !terminal {
+        if !terminal || (stopped && !stopped_by_steering_interrupt(c, caller)?) {
             return Err(invalid(
                 "completion followup requires a finished, unstopped caller",
             ));
@@ -1746,4 +1864,41 @@ pub(super) fn message_entry(
         .optional()?;
     json.map(|v| serde_json::from_str(&v).map_err(StoreError::from))
         .transpose()
+}
+
+pub(crate) fn delivered_user_preview(
+    c: &Connection,
+    session: &str,
+    after: u64,
+) -> Result<Option<maka_agent_facts::message::WorkUserProgress>, StoreError> {
+    let mut stmt = c.prepare_cached(
+        "SELECT maka_content_bytes(b.payload,b.encoding)
+         FROM agent_queue_events e JOIN agent_facts f ON f.id=e.id
+         JOIN contents b ON b.id=e.body_content_id
+         WHERE e.session=? AND e.revision>? ORDER BY e.revision",
+    )?;
+    let mut rows = stmt.query(params![session, after])?;
+    let mut progress = maka_agent_facts::message::WorkUserProgress::default();
+    while let Some(row) = rows.next()? {
+        let Event::Consumed { cut, .. } = serde_json::from_slice(&row.get::<_, Vec<u8>>(0)?)?
+        else {
+            continue;
+        };
+        let mut first = true;
+        for id in &cut.requests {
+            let entry =
+                entry(c, session, id)?.ok_or_else(|| invalid("missing delivered request"))?;
+            let message = source(c, &entry.request)?;
+            if message.message.origin.is_some() {
+                continue;
+            }
+            let input = message.unprepared_content;
+            let text = input.display_text.as_ref().unwrap_or(&input.text);
+            if !text.is_empty() {
+                progress.append(text, u64::from(first));
+                first = false;
+            }
+        }
+    }
+    Ok((progress.turns > 0).then_some(progress))
 }

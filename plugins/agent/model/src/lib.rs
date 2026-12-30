@@ -617,7 +617,7 @@ impl ModelExecutor {
                 }
                 return Ok(PreparedTarget::Remote {
                     route,
-                    request,
+                    request: Box::new(request),
                     dispatcher,
                 });
             }
@@ -664,17 +664,20 @@ impl ModelExecutor {
             }
             let network = self.networks.get(&request.provider.network)?;
             let request = request.into_adapter()?;
-            Ok(PreparedTarget::Local { request, network })
+            Ok(PreparedTarget::Local {
+                request: Box::new(request),
+                network,
+            })
         }
         .await;
         enum PreparedTarget {
             Local {
-                request: maka_agent_facts::model::request::Request,
+                request: Box<maka_agent_facts::model::request::Request>,
                 network: Arc<network::Network>,
             },
             Remote {
                 route: RemoteProviderRoute,
-                request: ModelRequest,
+                request: Box<ModelRequest>,
                 dispatcher: Arc<dyn RemoteModelDispatcher>,
             },
         }
@@ -742,7 +745,7 @@ impl ModelExecutor {
                         dispatcher
                             .execute(RemoteModelDispatch {
                                 route,
-                                request,
+                                request: *request,
                                 conversation_id: conversation.as_ref().map(Conversation::remote_id),
                                 events,
                                 cancellation: adapter_cancel.clone(),
@@ -750,6 +753,7 @@ impl ModelExecutor {
                             .await
                     }
                     PreparedTarget::Local { request, network } => {
+                        let request = *request;
                         let network = Arc::new(network::Call {
                             transport: network,
                             authorize,

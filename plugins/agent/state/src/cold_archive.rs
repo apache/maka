@@ -2987,6 +2987,192 @@ impl Query for ReadArchiveLastActivity {
     }
 }
 
+/// Streaming v115 migration over `agent_session_archives`: decodes one archive
+/// at a time, rewrites structured legacy `bot` blobs and prefix digest chains,
+/// re-encodes and verifies round-trip decoding, and syncs `agent_recall_heads`.
+pub(crate) struct ArchiveMigrationBatch {
+    pub changed_any: bool,
+    pub desc_remaps: crate::migrate_v115::ShaRemapMap,
+}
+
+#[cfg(test)]
+pub(crate) fn thaw_archive_for_test(
+    c: &Connection,
+    owner_json: &str,
+    session: &str,
+) -> Result<(), StoreError> {
+    let (ns_id, payload): (i64, Vec<u8>) = c.query_row(
+        "SELECT namespace_id, payload FROM agent_session_archives WHERE owner = ?1 AND session = ?2",
+        params![owner_json, session],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let decoded = decode_archive(&payload)?;
+    let _ = restore_decoded_in_tx(c, ns_id, &decoded)?;
+    Ok(())
+}
+
+pub(crate) fn migrate_archives_v115(
+    c: &Connection,
+    external_sha_map: &crate::migrate_v115::ShaRemapMap,
+) -> Result<ArchiveMigrationBatch, StoreError> {
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    let mut select = c.prepare(
+        "SELECT namespace_id, owner, session, tail_sequence, payload
+         FROM agent_session_archives
+         WHERE namespace_id > ?1
+         ORDER BY namespace_id LIMIT 1",
+    )?;
+    let mut update = c.prepare(
+        "UPDATE agent_session_archives
+         SET uncompressed_bytes = ?1, compressed_bytes = ?2, tail_prefix_digest = ?3, payload = ?4
+         WHERE namespace_id = ?5",
+    )?;
+    let mut update_recall = c.prepare(
+        "UPDATE agent_recall_heads SET digest = ?1
+         WHERE owner = ?2 AND session = ?3 AND sequence = ?4",
+    )?;
+    let mut load_content_by_sha = c.prepare(
+        "SELECT maka_content_bytes(payload, encoding) FROM contents WHERE content_sha256 = ?1",
+    )?;
+    let mut load_run_spec_cid =
+        c.prepare("SELECT spec_content_id FROM agent_run_specs WHERE run = ?1")?;
+    let mut update_run_spec_cid =
+        c.prepare("UPDATE agent_run_specs SET spec_content_id = ?1 WHERE run = ?2")?;
+    let mut enqueue_release =
+        c.prepare("INSERT OR IGNORE INTO pending_content_releases(content_id) VALUES (?1)")?;
+    let mut record_archived_digest = c.prepare(
+        "INSERT OR REPLACE INTO v115_archived_history_digests(namespace_id, sequence, digest)
+         VALUES (?1, ?2, ?3)",
+    )?;
+
+    let mut changed_any = false;
+    let mut all_desc_remaps: HashMap<String, (String, u64)> = HashMap::new();
+    let mut after = 0i64;
+    while let Some(row) = select.query([after])?.next()? {
+        after = row.get(0)?;
+        let owner: String = row.get(1)?;
+        let session: String = row.get(2)?;
+        let tail_sequence: i64 = row.get(3)?;
+        let payload: Vec<u8> = row.get(4)?;
+
+        let mut decoded = decode_archive(&payload)?;
+        let fact_blobs: BTreeSet<u32> = decoded.meta.facts.iter().map(|f| f.body_blob).collect();
+        let req_blobs: BTreeSet<u32> = decoded.meta.request_specs.iter().map(|r| r.blob).collect();
+        let ext_steering_blobs: BTreeSet<u32> = decoded
+            .meta
+            .external_steering
+            .iter()
+            .map(|e| e.descriptor_blob)
+            .collect();
+        let fact_blob_by_seq: BTreeMap<i64, u32> = decoded
+            .meta
+            .facts
+            .iter()
+            .map(|f| (f.sequence, f.body_blob))
+            .collect();
+
+        let mut blob_pairs: Vec<(String, Vec<u8>)> = decoded
+            .blobs
+            .iter()
+            .map(|b| (b.sha256.clone(), b.bytes.clone()))
+            .collect();
+        let mut hist_entries: Vec<(i64, String, u32)> = decoded
+            .meta
+            .history
+            .iter()
+            .filter_map(|h| {
+                fact_blob_by_seq
+                    .get(&h.sequence)
+                    .map(|&blob_idx| (h.sequence, h.prefix_digest.clone(), blob_idx))
+            })
+            .collect();
+
+        let Some(migrated) = crate::migrate_v115::migrate_archive_blobs_and_history(
+            &owner,
+            &session,
+            &mut blob_pairs,
+            crate::migrate_v115::ArchiveTypedIndexes {
+                fact_blobs: &fact_blobs,
+                request_spec_blobs: &req_blobs,
+                external_steering_blobs: &ext_steering_blobs,
+            },
+            external_sha_map,
+            &mut hist_entries,
+        )?
+        else {
+            continue;
+        };
+        changed_any = true;
+        let new_tail_digest = migrated.tail_prefix_digest;
+        all_desc_remaps.extend(migrated.remapped_descriptors);
+
+        // Refresh any externally-remapped blob slot (e.g. adopted snapshot manifest)
+        // from SQLite contents so thawed agent_content_pins / agent_history_content_refs
+        // point to the migrated manifest content ID.
+        for (blob_idx, new_sha) in migrated.remapped_external_blobs {
+            if let Some(bytes) = load_content_by_sha
+                .query_row([&new_sha], |r| r.get::<_, Vec<u8>>(0))
+                .optional()?
+                && let Some(slot) = blob_pairs.get_mut(blob_idx)
+            {
+                slot.0 = new_sha;
+                slot.1 = bytes;
+            }
+        }
+
+        // Sync hot agent_run_specs.spec_content_id for any archived Run whose RunSpec changed,
+        // so post-thaw session_history::run_source sees spec == admission.fact.spec.
+        for (run_id, new_spec_bytes) in migrated.remapped_run_specs {
+            let spec_blob = crate::ContentBlob::new(new_spec_bytes);
+            let new_spec_cid = spec_blob.store(c)?;
+            if let Some(old_spec_cid) = load_run_spec_cid
+                .query_row([&run_id], |r| r.get::<_, i64>(0))
+                .optional()?
+                && old_spec_cid != new_spec_cid
+            {
+                update_run_spec_cid.execute(params![new_spec_cid, &run_id])?;
+                enqueue_release.execute([old_spec_cid])?;
+            }
+        }
+
+        decoded.blobs = blob_pairs
+            .into_iter()
+            .map(|(sha256, bytes)| ArchiveBlob { sha256, bytes })
+            .collect();
+        let updated_digests: BTreeMap<i64, String> = hist_entries
+            .into_iter()
+            .map(|(seq, digest, _)| (seq, digest))
+            .collect();
+        for (&seq, digest) in &updated_digests {
+            record_archived_digest.execute(params![after, seq, digest])?;
+        }
+        for h in &mut decoded.meta.history {
+            if let Some(d) = updated_digests.get(&h.sequence) {
+                h.prefix_digest = d.clone();
+            }
+        }
+
+        let encoded = encode_archive(&decoded)?
+            .ok_or_else(|| invalid("v115 migrated cold archive exceeds size limit"))?;
+        // Verify round-trip decoding before committing to SQLite.
+        let _verified = decode_archive(&encoded.payload)?;
+
+        update.execute(params![
+            encoded.uncompressed_bytes,
+            encoded.compressed_bytes,
+            &new_tail_digest[..],
+            &encoded.payload,
+            after
+        ])?;
+        let tail_hex = format!("sha256:{}", hex::encode(new_tail_digest));
+        update_recall.execute(params![&tail_hex, &owner, &session, tail_sequence])?;
+    }
+    Ok(ArchiveMigrationBatch {
+        changed_any,
+        desc_remaps: all_desc_remaps,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3105,6 +3291,7 @@ mod tests {
             mcp_revision: None,
             compaction_prompt: None,
             memory_projection: None,
+            work_facts_delta: None,
             memory_admission: Default::default(),
             automatic_memory_epoch: None,
             system_prompt: blob.clone(),

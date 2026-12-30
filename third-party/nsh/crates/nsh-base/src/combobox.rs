@@ -17,8 +17,8 @@
 //!   With one value the input shows its title, selected while it gets the
 //!   focus, so typing replaces it.
 //!   Tab or Shift+Tab while the list is open closes it with `"focus"`, and
-//!   the focus moves on as the key moves it (as `Select`'s). The list is as
-//!   wide as the root.
+//!   the focus moves on as the key moves it (as `Select`'s). The list is at
+//!   least as wide as the root, and as wide as its widest item.
 //!
 //! - **The value is a list** (`value: string[]`). With `multiple`, a
 //!   choice toggles the item in it and the list stays open; without, it
@@ -31,7 +31,8 @@
 //!   `onQueryChange({ query })` (`gpui-component`'s `query` / `set_query`);
 //!   each opening starts from `defaultQuery`, else empty. With
 //!   `filterable={false}` the app answers it itself (`items`, `loading`).
-//! - **A footer** (`footer`) shows below the rows.
+//! - **A header** (`header`) shows above the rows, **a footer** (`footer`)
+//!   below them.
 
 use std::rc::Rc;
 
@@ -234,6 +235,11 @@ pub struct ComboboxProps {
     pub prefix: Prop<Option<Slot>>,
     /// Content after the trigger button (`gpui-component`'s `suffix`).
     pub suffix: Prop<Option<Slot>>,
+    /// What the popup (the sheet on touch screens) shows above the rows: a
+    /// title. It stays in place while the rows scroll, and its element is
+    /// the app's, styled by its own classes. The keyboard stays with the
+    /// input and the list (Tab closes it), so it holds no controls.
+    pub header: Prop<Option<Slot>>,
     /// What the list shows while no item does (a search that matches
     /// nothing, no items; not while `loading`).
     pub empty: Prop<Option<Slot>>,
@@ -369,8 +375,8 @@ enum Opening {
 /// the focused input for text editing. Return or a press choose (with
 /// `multiple`, toggle and stay open), Cmd+Return confirms and closes,
 /// Escape, back and a press outside close it; with `cleanable` a button
-/// after the input clears the value, and `footer` shows below the rows. The value
-/// is `value` and `onChange` (or the combobox's own, from `defaultValue`),
+/// after the input clears the value; `header` shows above the rows and
+/// `footer` below them. The value is `value` and `onChange` (or the combobox's own, from `defaultValue`),
 /// `onConfirm` tells it as the list closes. With `filterable={false}` the
 /// app answers the query itself (`items`, `loading`). It looks like nothing:
 /// the app styles every part or draws the rows (`renderItem`, `renderGroup`).
@@ -701,6 +707,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
         item_style: props.item_style,
         group_class: props.group_class,
         group_style: props.group_style,
+        header: props.header,
         search: None,
         render_item: props.render_item,
         render_group: props.render_group,
@@ -725,8 +732,22 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
             })
         })
     };
+    // Whether it shows the query. It does while the two are the same too,
+    // so the first letter typed writes nothing the input's text reads: that
+    // would put the input back to its text at once (`docs/dev/elements.md`,
+    // "Controlled inputs"), and an app that sets `query` may answer the
+    // letter later, or never. Written only when it changes, as that too
+    // counts as a write.
+    let by_query = move || props.multiple.get() || typed.get() || chosen_title() == lb.query();
+    let shows_query = signal(untracked(by_query));
+    effect(move || {
+        let now = by_query();
+        if shows_query.get_untracked() != now {
+            shows_query.set(now);
+        }
+    });
     let shown_text = move || {
-        if typed.get() || props.multiple.get() {
+        if shows_query.get() {
             lb.query()
         } else {
             chosen_title()

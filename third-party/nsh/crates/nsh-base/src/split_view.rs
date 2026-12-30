@@ -531,9 +531,11 @@ fn native_columns(
             .w(move || shown().width)
             .h(move || shown().height)
             // The split shows the column: this only lays its stack out,
-            // filling it (a grid of one cell, as a dock panel's place).
+            // filling it (a grid of one cell, as a dock panel's place). It
+            // takes no touches itself, and not `None`: the column's views
+            // would inherit that where the split shows them, outside it.
             .opacity(0.0)
-            .pointer_events(PointerEvents::None)
+            .pointer_events(PointerEvents::BoxNone)
             .grid()
             .grid_cols(1)
             .grid_rows(1)

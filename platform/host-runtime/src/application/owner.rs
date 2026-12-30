@@ -1230,6 +1230,8 @@ impl Owner {
                     activation: activation.clone(),
                     package: instance.package.clone(),
                     root_router: self.native.root_router.clone(),
+                    builtin_server: self.native.builtin_server.clone(),
+                    host_management: self.native.host_management.clone(),
                     root_streams: self.native.root_streams.clone(),
                     active_packages: self.active_packages.subscribe(),
                     services: NativeServices {

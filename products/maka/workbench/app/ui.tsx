@@ -18,8 +18,8 @@
  */
 
 import { tr, isRtlLayout } from './locale';
-import { Text, View } from 'nsh';
-import type { JSX, TextStyle, ViewRef, ViewStyle } from 'nsh';
+import { context, Overlay, Text, View } from 'nsh';
+import type { JSX, OverlayProps, TextStyle, ViewRef, ViewStyle } from 'nsh';
 import { Button as BaseButton, Menu, MenuItem, Presence, Tab, Tabs, Tooltip } from 'nsh/base';
 import {
   cleanup,
@@ -37,6 +37,9 @@ import {
   untracked,
   windowSize,
 } from 'nsh';
+import type { ScopedSessionRef } from './scopedRoots';
+import { BakaComputer, BakaTaskActions, BakaMemberStrip } from './BakaTaskHeader';
+import type { BakaWorkbench } from './bakaWorkbench';
 import { Icon } from './Icon';
 import { CONTROL_RADIUS } from './sideCardLayout';
 import {
@@ -65,6 +68,7 @@ import {
   lookTokens,
   mix,
   PILL,
+  sideMarkPalette,
   presetLooks,
   shapeValue,
   type Look,
@@ -189,6 +193,8 @@ const darkLook = (look: Look | null) => {
 };
 /** Whether the interface is dark. */
 export const isDark = () => darkLook(appearance.look());
+export const insetPanelShadow = () =>
+  isDark() ? 'inset 0 1px 0 #ffffff0d, 0 2px 8px #00000038' : '0 1px 2px #0c121c0e';
 /** Categorical series colors: the accent, then teal, violet, amber, rose and slate at one
  * lightness per appearance, each >= 3:1 on a card. Status colors stay for status. */
 export const chartColors = () => [
@@ -323,6 +329,8 @@ export const fontSizes = {
   /** A third-level heading in a reply: between reading text and a title. */
   subtitle: 15,
   title: 16,
+  /** A second-level section heading in desktop chat replies. */
+  section: 18,
   heading: 20,
   display: 24,
 } as const;
@@ -378,6 +386,8 @@ export const motion = {
 
   overlayEnter: 250,
   overlayExit: 150,
+  panelEnter: 300,
+  panelExit: 200,
   sheetEnter: 400,
   sheetExit: 250,
   toastEnter: 350,
@@ -421,6 +431,12 @@ export const motion = {
 
 const EASE_TW = 'ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none';
 
+export const readingMotion = {
+  class: `transition-[opacity,transform] duration-${motion.overlayEnter} ${EASE_TW}`,
+  startingClass: 'opacity-0 -translate-y-[4px]',
+  endingClass: `opacity-0 duration-${motion.overlayExit}`,
+};
+
 export type DropdownPlacement = 'bottom' | 'top' | 'left' | 'right';
 export type DropdownAlign = 'start' | 'center' | 'end';
 
@@ -461,10 +477,17 @@ function dropdownEnterOffset(placement: DropdownPlacement): string {
   return `-translate-y-[${px}px]`;
 }
 
-/**
- * Shared enter/exit motion props for Popover, Menu, ContextMenu, Select, and HoverCard.
- * Enters from the trigger side (250ms, scale 0.97 + 4px offset); exits quietly (150ms, scale 0.99).
- */
+function dropdownMotion(
+  placement: DropdownPlacement,
+  align: DropdownAlign,
+): { base: string; starting: string; ending: string } {
+  return {
+    base: `${dropdownOrigin(placement, align)} transition-[opacity,transform] duration-${motion.overlayEnter} ${EASE_TW}`,
+    starting: `opacity-0 scale-[${motion.scaleDropdownIn}] ${dropdownEnterOffset(placement)}`,
+    ending: `opacity-0 scale-[${motion.scaleDropdownOut}] duration-${motion.overlayExit}`,
+  };
+}
+
 export function dropdownMotionProps(
   placement: DropdownPlacement = 'bottom',
   align: DropdownAlign = 'start',
@@ -474,11 +497,131 @@ export function dropdownMotionProps(
   popupEndingClass?: string;
 } {
   if (platform.idiom === 'terminal') return {};
+  const m = dropdownMotion(placement, align);
   return {
-    popupClass: `${dropdownOrigin(placement, align)} transition-[opacity,transform] duration-${motion.overlayEnter} ${EASE_TW}`,
-    popupStartingClass: `opacity-0 scale-[${motion.scaleDropdownIn}] ${dropdownEnterOffset(placement)}`,
-    popupEndingClass: `opacity-0 scale-[${motion.scaleDropdownOut}] duration-${motion.overlayExit}`,
+    popupClass: m.base,
+    popupStartingClass: m.starting,
+    popupEndingClass: m.ending,
   };
+}
+
+export function overlayMotionProps(
+  placement: DropdownPlacement = 'bottom',
+  align: DropdownAlign = 'start',
+): {
+  class?: string;
+  startingClass?: string;
+  endingClass?: string;
+} {
+  if (platform.idiom === 'terminal') return {};
+  const m = dropdownMotion(placement, align);
+  return {
+    class: m.base,
+    startingClass: m.starting,
+    endingClass: m.ending,
+  };
+}
+
+/** Keeps an anchored `Overlay` mounted on its last valid anchor through exit, freezing input while closing. */
+export function AnimatedOverlay(props: {
+  open: boolean;
+  anchor: OverlayProps['anchor'] | null | undefined;
+  placement?: DropdownPlacement;
+  align?: DropdownAlign;
+  offset?: number;
+  margin?: number;
+  onPosition?: OverlayProps['onPosition'];
+  onPressOutside?: OverlayProps['onPressOutside'];
+  onCancel?: OverlayProps['onCancel'];
+  onClosed?: () => void;
+  accessibilityLabel?: string;
+  style?: ViewStyle;
+  children: JSX.Element;
+}) {
+  const terminal = platform.idiom === 'terminal';
+  if (terminal) {
+    let wasOpen = false;
+    effect(() => {
+      const nowOpen = props.open && props.anchor != null;
+      if (wasOpen && !nowOpen) props.onClosed?.();
+      wasOpen = nowOpen;
+    });
+    return (
+      <If when={props.open && props.anchor != null}>
+        <Overlay
+          anchor={props.anchor!}
+          placement={props.placement}
+          align={props.align}
+          offset={props.offset}
+          margin={props.margin}
+          onPosition={props.onPosition}
+          onPressOutside={props.onPressOutside}
+          onCancel={props.onCancel}
+          accessibilityLabel={props.accessibilityLabel}
+          style={props.style}
+        >
+          {props.children}
+        </Overlay>
+      </If>
+    );
+  }
+  const phase = signal<'open' | 'closing' | 'closed'>('closed');
+  const lastAnchor = signal<OverlayProps['anchor'] | null>(null);
+  effect(() => {
+    if (props.open && props.anchor != null) {
+      lastAnchor.set(props.anchor);
+      phase.set('open');
+    } else if (untracked(phase) === 'open') {
+      phase.set('closing');
+    }
+  });
+  const anim = () => overlayMotionProps(props.placement ?? 'bottom', props.align ?? 'start');
+  return (
+    <If when={phase() !== 'closed' && lastAnchor() != null}>
+      <Overlay
+        anchor={props.anchor ?? lastAnchor()!}
+        closing={phase() === 'closing'}
+        placement={props.placement}
+        align={props.align}
+        offset={props.offset}
+        margin={props.margin}
+        onPosition={props.onPosition}
+        onPressOutside={
+          props.onPressOutside
+            ? (event) => {
+                if (untracked(phase) === 'open') props.onPressOutside?.(event);
+              }
+            : undefined
+        }
+        onCancel={
+          props.onCancel
+            ? () => {
+                if (untracked(phase) === 'open') props.onCancel?.();
+              }
+            : undefined
+        }
+        accessibilityLabel={props.accessibilityLabel}
+        style={{ backgroundColor: 'transparent', pointerEvents: 'box-none' }}
+      >
+        <Presence
+          when={phase() === 'open'}
+          class={anim().class}
+          startingClass={anim().startingClass}
+          endingClass={anim().endingClass}
+          style={[props.style, phase() === 'open' ? undefined : { pointerEvents: 'none' }]}
+          onClose={() => {
+            if (untracked(phase) === 'closing') {
+              phase.set('closed');
+              lastAnchor.set(null);
+              props.onClosed?.();
+            }
+          }}
+        >
+          {props.children}
+        </Presence>
+      </Overlay>
+    </If>
+  );
 }
 
 function tooltipOrigin(placement: TooltipPlacement): string {
@@ -504,6 +647,34 @@ export function tooltipMotionProps(placement: TooltipPlacement = 'top'): {
   };
 }
 
+export function inspectorPanelMotionProps(variant: 'docked' | 'floating' = 'docked'): {
+  class?: string;
+  startingClass?: string;
+  endingClass?: string;
+} {
+  if (platform.idiom === 'terminal') return {};
+  if (variant === 'floating') {
+    return {
+      class: `transition-[opacity,transform] duration-${motion.overlayEnter} ${EASE_TW}`,
+      startingClass: `opacity-0 translate-x-[16px] scale-[${motion.scaleTooltip}]`,
+      endingClass: `opacity-0 translate-x-[10px] scale-[${motion.scaleDropdownOut}] duration-${motion.overlayExit}`,
+    };
+  }
+  return {
+    class: `transition-[opacity,transform] duration-${motion.panelEnter} ${EASE_TW}`,
+    startingClass: 'opacity-0 translate-x-[12px]',
+    endingClass: `opacity-0 translate-x-[8px] duration-${motion.panelExit}`,
+  };
+}
+
+export function inspectorLayoutTransition(opening: boolean) {
+  return {
+    type: 'bezier' as const,
+    bezier: [...motion.easeCurve] as [number, number, number, number],
+    duration: opening ? motion.panelEnter : motion.panelExit,
+  };
+}
+
 /** How long motion takes: `fast` for press and hover feedback, `base` for what appears or
  * moves in place, `slow` for what crosses the window. */
 export const durations = { fast: 150, base: 200, slow: 300 } as const;
@@ -524,14 +695,76 @@ export const bodyTextStyle = {
   lineHeight: platform.idiom === 'terminal' ? 16 : 24,
 };
 export const chatBodyTextStyle = () =>
-  platform.idiom !== 'terminal' && appearance.chatLineSpacing() === 'compact'
-    ? { ...bodyTextStyle, lineHeight: 22 }
-    : bodyTextStyle;
+  platform.idiom === 'terminal'
+    ? bodyTextStyle
+    : {
+        ...bodyTextStyle,
+        fontWeight: fontWeights.regular,
+        lineHeight: appearance.chatLineSpacing() === 'compact' ? 20 : 22.4,
+      };
 /** A conversation's text: the body style with the look's letter spacing. */
 export const readingTextStyle = () => {
   const spacing = letterSpacing();
   const body = chatBodyTextStyle();
   return spacing ? { ...body, letterSpacing: spacing } : body;
+};
+type SideMarkPartStyles = {
+  mark: {
+    backgroundColor?: string;
+    borderRadius?: number;
+    textDecorationStyle?: 'dashed';
+    textDecorationColor: string;
+    textDecorationThickness?: number;
+  };
+  activeMark: {
+    color: string;
+    backgroundColor?: string;
+    borderRadius?: number;
+    textDecorationStyle?: 'solid';
+    textDecorationColor: string;
+    textDecorationThickness?: number;
+  };
+};
+let sideMarkStylesCache: { key: string; value: SideMarkPartStyles } | null = null;
+/** Shared TextView part styles for side-question and draft-quote inline passage marks. */
+export const sideMarkStyles = (): SideMarkPartStyles => {
+  const background = C.background;
+  const foreground = C.text;
+  const primary = C.accent;
+  const look = appearance.look();
+  const high = highContrast();
+  const markRadius = radius(3);
+  const key = [platform.idiom, background, foreground, primary, high ? 1 : 0, markRadius].join('|');
+  if (sideMarkStylesCache?.key === key) return sideMarkStylesCache.value;
+  const palette = sideMarkPalette({ background, foreground, primary }, look);
+  const value: SideMarkPartStyles =
+    platform.idiom === 'terminal'
+      ? {
+          mark: { textDecorationColor: palette.activeUnderline },
+          activeMark: {
+            color: palette.activeUnderline,
+            textDecorationColor: palette.activeUnderline,
+          },
+        }
+      : {
+          mark: {
+            backgroundColor: palette.tint,
+            borderRadius: markRadius,
+            textDecorationStyle: 'dashed' as const,
+            textDecorationColor: palette.underline,
+            textDecorationThickness: 1.5,
+          },
+          activeMark: {
+            color: foreground,
+            backgroundColor: palette.activeTint,
+            borderRadius: markRadius,
+            textDecorationStyle: 'solid' as const,
+            textDecorationColor: palette.activeUnderline,
+            textDecorationThickness: 2,
+          },
+        };
+  sideMarkStylesCache = { key, value };
+  return value;
 };
 export const secondaryTextStyle = {
   fontSize: fontSizes.secondary,
@@ -558,6 +791,8 @@ export const sidebarLabelStyle: TextStyle =
       };
 /** Single-line text that truncates with an ellipsis instead of hard-clipping characters. */
 export const singleLineText = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
+/** Prevents lone trailing words on static multi-line descriptions; omitted on terminal cells. */
+export const prettyTextClass = platform.idiom === 'terminal' ? undefined : 'text-pretty';
 export const codeTextStyle = {
   fontFamily: 'monospace',
   fontSize: fontSizes.secondary,
@@ -825,7 +1060,7 @@ export function lookDepth(look: () => Look | null, dark?: boolean) {
           boxShadow: `inset 0 0 0 1px ${high ? colors.line : inked(darkInk() ? 0.06 : 0.055)}`,
         };
       }
-      const ring = `inset 0 0 0 1px ${high ? colors.line : inked(darkInk() ? 0.09 : 0.08)}`;
+      const ring = `inset 0 0 0 1px ${high ? colors.line : inked(darkInk() ? 0.09 : 0.05)}`;
       const own = controlShadow();
       const boxShadow =
         'boxShadow' in own
@@ -833,7 +1068,9 @@ export function lookDepth(look: () => Look | null, dark?: boolean) {
           : lit()
             ? darkInk()
               ? `inset 0 1px 0 ${colors.highlight}, ${ring}`
-              : `${ring}, 0 1px 2px ${inked(0.06)}`
+              : high
+                ? `${ring}, 0 1px 2px ${inked(0.06)}`
+                : ring
             : ring;
       return { backgroundColor: colors.sheet, boxShadow };
     },
@@ -869,6 +1106,18 @@ export const sheetStyle = (corner = 12, lifted = false) => ({
   ...(lifted ? sheetElevation() : {}),
 });
 export { controlWellRadius, PILL };
+export const COMPOSER_CORNER = 18;
+export const composerColumnStyle = {
+  width: '100%',
+  maxWidth: 800,
+  alignSelf: 'center',
+  paddingHorizontal: 16,
+} as const;
+export const roomComposerColumnStyle = {
+  ...composerColumnStyle,
+  maxWidth: 960,
+  paddingHorizontal: 24,
+} as const;
 /** The composer's two rings. The tray, a band in the sidebar's fill ringed by `lineSoft`, holds what
  * the conversation docks above the field (its details, a warning) and frames the field, a lifted
  * sheet with its own ring. `corner` is the field's radius; the tray's is concentric with it.
@@ -885,18 +1134,14 @@ export const composerTrayStyle = (corner: number, hasShelf = true) =>
         padding: COMPOSER_TRAY_INSET - lineWidth(),
         ...sheetElevation(),
       };
-/** The composer's field. A focused composer darkens its ring (`line`) rather than drawing the accent:
- * pass `focused`. Standalone renders a full border + elevation (`lineSoft` at rest, `line` on focus);
- * inside a tray, heavy-border/high-contrast looks let the tray's line frame the field at rest while
- * focus still draws `line`. */
 export const composerFieldStyle = (focused = false, standalone = false) => ({
   backgroundColor: C.sheet,
   ...(lineWidth() > 1 || highContrast()
     ? {
         borderWidth: standalone ? lineWidth() : 1,
-        borderColor: focused ? C.line : standalone ? C.lineSoft : 'transparent',
+        borderColor: focused ? focusRingColor() : standalone ? C.lineSoft : 'transparent',
       }
-    : { borderWidth: lineWidth(), borderColor: focused ? C.line : C.lineSoft }),
+    : { borderWidth: lineWidth(), borderColor: focused ? focusRingColor() : C.lineSoft }),
   ...(standalone
     ? sheetElevation()
     : (() => {
@@ -957,6 +1202,36 @@ export const actionPressColor = () =>
     : mix(C.actionHover, C.onAction, isDark() ? 0.14 : 0.12);
 export const actionHoverStyle = () => ({ backgroundColor: C.actionHover });
 export const actionActiveStyle = () => ({ backgroundColor: actionPressColor() });
+
+export const SWITCH_TRACK_CLASS = 'w-[32px] h-[16px] p-[3px] flex-row items-center';
+export const SWITCH_THUMB_CLASS =
+  'size-[10px] checked:translate-x-[16px] rtl:checked:-translate-x-[16px] transition-transform duration-200 ease-[cubic-bezier(0.34,1.36,0.64,1)] motion-reduce:transition-none';
+export const switchTrackStyle = (checked: boolean, disabled = false) => ({
+  borderRadius: radius(PILL),
+  backgroundColor: checked && !disabled ? C.accent : C.pressed,
+  ...(platform.idiom === 'terminal'
+    ? {}
+    : { transition: `colors ${motion.hoverIn}ms ${motion.ease}` }),
+});
+export const switchThumbStyle = (checked: boolean, disabled = false) => ({
+  // Inside the track's 3pt padding, so the two corners stay concentric.
+  borderRadius: Math.max(0, radius(PILL) - 3),
+  backgroundColor: checked && !disabled ? C.onAccent : C.secondary,
+});
+
+/**
+ * Shared desktop hover/focus reveal classes for message action bars.
+ * Always visible on terminal, touch idioms, or while an inline menu/popover is open;
+ * animates opacity over 200ms on desktop unless Reduce Motion is enabled.
+ */
+export function hoverRevealClass(options?: { readonly keepVisible?: boolean }): string | undefined {
+  if (platform.idiom === 'terminal' || isTouchIdiom()) return undefined;
+  const transition = reduceMotion()
+    ? ''
+    : ' transition-opacity duration-200 ease-[cubic-bezier(0,0,0.2,1)]';
+  if (options?.keepVisible) return `opacity-100${transition}`;
+  return `opacity-0 group-hover:opacity-100 group-focus-within:opacity-100${transition}`;
+}
 
 export type ButtonSurface = 'quiet' | 'subtle' | 'filled' | 'action' | 'bare';
 export type ButtonPressScale = 'default' | 'icon' | 'none';
@@ -1206,6 +1481,7 @@ export function ActionButton(props: {
   iconOnly?: boolean;
   /** Optional base fill for `tone="default"` so hover/active layers match an overridden background. */
   fill?: string;
+  tooltip?: JSX.Element;
   autoFocus?: boolean;
   style?: ViewStyle;
 }) {
@@ -1243,7 +1519,8 @@ export function ActionButton(props: {
       pressScale={segment() ? 'none' : props.iconOnly ? 'icon' : 'default'}
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       tooltip={
-        props.iconOnly ? textTooltip(() => props.accessibilityLabel ?? props.label) : undefined
+        props.tooltip ??
+        (props.iconOnly ? textTooltip(() => props.accessibilityLabel ?? props.label) : undefined)
       }
       disabled={props.disabled}
       busy={Boolean(props.loading)}
@@ -1682,7 +1959,6 @@ export function Disclosure(props: {
         }}
         hoverStyle={quietHoverStyle()}
         activeStyle={quietActiveStyle()}
-        focusStyle={quietFocusStyle()}
       >
         <If when={leading() !== 'none'}>
           <View
@@ -1812,7 +2088,7 @@ export function SidebarToggle(props: {
         platform.idiom === 'terminal' ? { backgroundColor: C.surface } : controlHoverStyle()
       }
       activeStyle={quietActiveStyle()}
-      focusStyle={platform.idiom === 'terminal' ? { backgroundColor: C.raised } : quietFocusStyle()}
+      focusStyle={platform.idiom === 'terminal' ? { backgroundColor: C.raised } : undefined}
     >
       <View
         accessibilityElementsHidden
@@ -1925,6 +2201,105 @@ export function ViewSegment(props: {
   );
 }
 
+export function PanelToggle(props: {
+  testID: string;
+  open: boolean;
+  toggle(): void;
+  filesOpener?(node: ViewRef): void;
+  size: number;
+  label: string;
+  hint?: string;
+  dot?: boolean;
+}) {
+  return (
+    <Button
+      class="group/stage-toggle"
+      ref={(node) => props.filesOpener?.(node)}
+      testID={props.testID}
+      expanded={props.open}
+      accessibilityLabel={props.label}
+      tooltip={textTooltip(() => props.hint ?? props.label, 'bottom')}
+      selected={props.open}
+      onPress={props.toggle}
+      style={{
+        ...controlStyle(),
+        width: props.size,
+        height: props.size,
+        minHeight: props.size,
+        flexShrink: 0,
+        paddingHorizontal: 0,
+        paddingVertical: 0,
+        alignItems: 'center',
+        borderRadius: radius(CONTROL_RADIUS),
+        backgroundColor: props.open ? C.card : 'transparent',
+        ...(props.open ? { borderWidth: lineWidth(), borderColor: C.lineSoft } : {}),
+      }}
+      hoverStyle={props.open ? { backgroundColor: layered(C.card, 'hover') } : quietHoverStyle()}
+      activeStyle={props.open ? { backgroundColor: layered(C.card, 'press') } : quietActiveStyle()}
+    >
+      <View
+        accessibilityElementsHidden
+        style={[
+          { width: 18, height: 18, transform: isRtlLayout() ? [{ scaleX: -1 }] : [] },
+          { pointerEvents: 'none' },
+        ]}
+      >
+        <View class="group-hover/stage-toggle:opacity-0">
+          <Icon
+            name="panelRight"
+            size={18}
+            color={props.open ? C.text : C.muted}
+            filled={props.open}
+          />
+        </View>
+        <View
+          class="opacity-0 group-hover/stage-toggle:opacity-100"
+          style={{ position: 'absolute', left: 0, top: 0 }}
+        >
+          <Icon
+            name={props.open ? 'panelRightClose' : 'panelRightOpen'}
+            size={18}
+            color={props.open ? C.text : C.muted}
+            filled={props.open}
+          />
+        </View>
+      </View>
+      <If when={props.dot}>
+        <View
+          testID="baka-panel-dot"
+          style={{
+            position: 'absolute',
+            end: 3,
+            top: 3,
+            width: 6,
+            height: 6,
+            borderRadius: 3,
+            backgroundColor: C.accent,
+            pointerEvents: 'none',
+          }}
+        />
+      </If>
+    </Button>
+  );
+}
+
+// The main pane and the conversation plugin are compiled as separate UI bundles.
+type BakaNavigation = {
+  board(): JSX.Element;
+  ownsDiscovery(): boolean;
+  work: BakaWorkbench;
+  canOpenBeside(ref: ScopedSessionRef): boolean;
+  needsYou(): boolean;
+  showSidebar(): void;
+};
+const bakaNavigationKey = Symbol.for('maka.workbench.bakaNavigation');
+const sharedNavigation = globalThis as {
+  [bakaNavigationKey]?: ReturnType<typeof context<BakaNavigation | null>>;
+};
+export const useBakaNavigation = (sharedNavigation[bakaNavigationKey] ??=
+  context<BakaNavigation | null>(null));
+export const BakaNavigationProvider = useBakaNavigation.Provider;
+
 /**
  * A pane's header. On the desktop it is the content panel's first row, 32
  * points high, so with the panel's top inset its center line is the window
@@ -1934,12 +2309,15 @@ export function Header(props: {
   title: string;
   /** Replaces the plain title text when a conversation shows a breadcrumb switcher. */
   titleSlot?: JSX.Element;
+  backToChat?(): void;
   subtitle?: string;
   workspace?: string;
   /** The command palette, which the terminal's header opens; the desktop's is in the menu bar. */
   commands(): void;
   browser: BrowserHeader;
   files?(): void;
+  toggleFiles?(): void;
+  filesOpen?: boolean;
   filesOpener?(node: ViewRef): void;
   changes?(): void;
   role?: { name: string; open(): void };
@@ -1953,6 +2331,13 @@ export function Header(props: {
   /** Extra MenuItem entries folded into the narrow-viewport overflow menu. */
   overflowItems?: JSX.Element;
 }) {
+  const bakaNavigation = useBakaNavigation();
+  const work = bakaNavigation?.work;
+  const taskView = () => !props.browser.close && work?.active();
+  const task = computed(() => {
+    const ref = work?.selected();
+    return ref && taskView() ? work!.itemFor(ref) : undefined;
+  });
   const desktop = platform.idiom !== 'terminal';
   const narrow = signal(false);
   const toolsWidth = signal(0);
@@ -1991,7 +2376,7 @@ export function Header(props: {
     );
   };
   const toggle = () => !desktop && headerShowsSidebarToggle(props.browser);
-  return (
+  const bar = (
     <View
       onLayout={({ bounds }) => narrow.set(desktop && bounds.size.width < 640)}
       accessibilityElementsHidden={props.browser.hidden}
@@ -2041,8 +2426,41 @@ export function Header(props: {
           <Icon name="command" color={C.secondary} />
         </Button>
       </If>
+      <If when={desktop && props.backToChat}>
+        <Button
+          accessibilityLabel={tr('Back to chat')}
+          onPress={() => props.backToChat!()}
+          style={{ ...headerControlStyle(), flexDirection: 'row', gap: 4, alignItems: 'center' }}
+        >
+          <Icon name="back" size={16} color={C.secondary} />
+          <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Back to chat')}</Text>
+        </Button>
+      </If>
       <If
-        when={Boolean(props.titleSlot)}
+        when={desktop && !props.backToChat && taskView() && (work!.selected() === null || task())}
+      >
+        <Button
+          accessibilityLabel={tr('Back to Baka')}
+          tooltip={textTooltip(() => tr('Back to Baka'), 'bottom')}
+          disabled={!work!.online(work!.managerRootId())}
+          onPress={() => work!.openBaka()}
+          style={{
+            ...iconStyle(),
+            width: 'auto',
+            flexDirection: 'row',
+            paddingHorizontal: 6,
+            gap: 4,
+          }}
+          focusStyle={quietFocusStyle()}
+          hoverStyle={quietHoverStyle()}
+          activeStyle={quietActiveStyle()}
+        >
+          <Icon name="back" size={16} color={C.secondary} />
+          <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Baka')}</Text>
+        </Button>
+      </If>
+      <If
+        when={!task() && Boolean(props.titleSlot)}
         else={
           <Text
             style={[
@@ -2054,7 +2472,8 @@ export function Header(props: {
               { numberOfLines: 1, textOverflow: 'ellipsis' },
             ]}
           >
-            {props.title}
+            {task()?.title ??
+              (taskView() && work!.selected() === null ? tr('New task') : props.title)}
           </Text>
         }
       >
@@ -2080,10 +2499,11 @@ export function Header(props: {
         <Button
           accessibilityLabel={tr('Browse workspace files')}
           tooltip={textTooltip(() => props.workspace || tr('Browse workspace files'), 'bottom')}
+          selected={Boolean(props.filesOpen)}
           ref={(node) => {
             if (!props.stage || props.browser.close) props.filesOpener?.(node);
           }}
-          onPress={props.files}
+          onPress={props.toggleFiles ?? props.files}
           style={{
             ...headerControlStyle(),
             ...(desktop
@@ -2092,11 +2512,12 @@ export function Header(props: {
                   height: 24,
                   paddingHorizontal: 7,
                   borderRadius: radius(8),
-                  backgroundColor: C.card,
-                  borderWidth: lineWidth(),
-                  borderColor: C.lineSoft,
+                  backgroundColor: props.filesOpen ? stateLayer('selected') : 'transparent',
+                  borderWidth: 0,
                 }
-              : {}),
+              : props.filesOpen
+                ? { backgroundColor: stateLayer('selected') }
+                : {}),
             flexDirection: 'row',
             alignItems: 'center',
             gap: desktop ? 5 : 8,
@@ -2106,18 +2527,24 @@ export function Header(props: {
             flexShrink: desktop ? 2 : 1,
           }}
           hoverStyle={
-            desktop ? { backgroundColor: layered(C.card, 'hover') } : { backgroundColor: C.surface }
+            desktop
+              ? { backgroundColor: props.filesOpen ? stateLayer('selected') : stateLayer('hover') }
+              : { backgroundColor: C.surface }
           }
-          activeStyle={desktop ? { backgroundColor: layered(C.card, 'press') } : quietActiveStyle()}
+          activeStyle={desktop ? { backgroundColor: stateLayer('press') } : quietActiveStyle()}
           focusStyle={desktop ? quietFocusStyle() : { backgroundColor: C.raised }}
         >
-          <Icon name="folder" color={desktop ? C.muted : C.secondary} size={desktop ? 13 : 16} />
+          <Icon
+            name="folder"
+            color={props.filesOpen ? C.text : desktop ? C.muted : C.secondary}
+            size={desktop ? 13 : 16}
+          />
           <Text
             style={[
               {
                 fontSize: desktop ? fontSizes.small : fontSizes.secondary,
                 lineHeight: 16,
-                color: C.secondary,
+                color: props.filesOpen ? C.text : C.secondary,
                 minWidth: 0,
                 flexShrink: 1,
               },
@@ -2145,7 +2572,7 @@ export function Header(props: {
           }}
           hoverStyle={desktop ? quietHoverStyle() : { backgroundColor: C.surface }}
           activeStyle={quietActiveStyle()}
-          focusStyle={desktop ? quietFocusStyle() : { backgroundColor: C.raised }}
+          focusStyle={desktop ? undefined : { backgroundColor: C.raised }}
         >
           <Icon name="bot" color={desktop ? C.muted : C.secondary} size={desktop ? 14 : 16} />
           <Text
@@ -2166,7 +2593,14 @@ export function Header(props: {
       <If when={desktop && !narrow()}>
         <View style={{ flex: 1 }} />
       </If>
-      <If when={Boolean(props.actions)}>
+      <If when={desktop && !props.browser.close}>{bakaNavigation?.board()}</If>
+      <If when={taskView() && work!.draftRootId()}>
+        <BakaComputer work={work!} rootId={work!.draftRootId()!} />
+      </If>
+      <If when={task()}>
+        <BakaTaskActions work={work!} item={() => task()!} />
+      </If>
+      <If when={!task() && Boolean(props.actions)}>
         <View style={{ minWidth: 0, flexShrink: 1, overflow: 'hidden' }}>{props.actions}</View>
       </If>
       {/* Newly mounted controls start at their final frame in NSH. Anchor them to the moving toggle. */}
@@ -2195,7 +2629,6 @@ export function Header(props: {
                   style={iconStyle()}
                   hoverStyle={quietHoverStyle()}
                   activeStyle={quietActiveStyle()}
-                  focusStyle={quietFocusStyle()}
                 >
                   <Icon name="more" size={16} color={C.secondary} />
                 </Button>
@@ -2267,7 +2700,6 @@ export function Header(props: {
                   ? { backgroundColor: layered(C.card, 'press') }
                   : quietActiveStyle()
               }
-              focusStyle={quietFocusStyle()}
             >
               <Icon
                 name="inspector"
@@ -2281,60 +2713,15 @@ export function Header(props: {
         </View>
       </View>
       <If when={desktop && props.stage !== undefined && !props.browser.close}>
-        <Button
-          class="group/stage-toggle"
-          ref={(node) => props.filesOpener?.(node)}
+        <PanelToggle
           testID="stage-toggle"
-          expanded={props.stage!.open}
-          accessibilityLabel={tr('Toggle workspace pane')}
-          tooltip={textTooltip(
-            () => shortcut(tr('Toggle workspace pane'), stageShortcut),
-            'bottom',
-          )}
-          selected={props.stage!.open}
-          onPress={props.stage!.toggle}
-          style={{
-            ...iconStyle(Math.min(sidebarToggleSize(), PANEL_HEADER_HEIGHT)),
-            borderRadius: radius(CONTROL_RADIUS),
-            backgroundColor: props.stage!.open ? C.card : 'transparent',
-            ...(props.stage!.open ? { borderWidth: lineWidth(), borderColor: C.lineSoft } : {}),
-          }}
-          hoverStyle={
-            props.stage!.open ? { backgroundColor: layered(C.card, 'hover') } : quietHoverStyle()
-          }
-          activeStyle={
-            props.stage!.open ? { backgroundColor: layered(C.card, 'press') } : quietActiveStyle()
-          }
-          focusStyle={quietFocusStyle()}
-        >
-          <View
-            accessibilityElementsHidden
-            style={[
-              { width: 18, height: 18, transform: isRtlLayout() ? [{ scaleX: -1 }] : [] },
-              { pointerEvents: 'none' },
-            ]}
-          >
-            <View class="group-hover/stage-toggle:opacity-0">
-              <Icon
-                name="panelRight"
-                size={18}
-                color={props.stage!.open ? C.text : C.muted}
-                filled={props.stage!.open}
-              />
-            </View>
-            <View
-              class="opacity-0 group-hover/stage-toggle:opacity-100"
-              style={{ position: 'absolute', left: 0, top: 0 }}
-            >
-              <Icon
-                name={props.stage!.open ? 'panelRightClose' : 'panelRightOpen'}
-                size={18}
-                color={props.stage!.open ? C.text : C.muted}
-                filled={props.stage!.open}
-              />
-            </View>
-          </View>
-        </Button>
+          open={props.stage!.open}
+          toggle={props.stage!.toggle}
+          filesOpener={props.filesOpener}
+          size={Math.min(sidebarToggleSize(), PANEL_HEADER_HEIGHT)}
+          label={tr('Toggle workspace pane')}
+          hint={shortcut(tr('Toggle workspace pane'), stageShortcut)}
+        />
       </If>
       <If when={props.browser.close}>
         <Button
@@ -2344,11 +2731,19 @@ export function Header(props: {
           style={iconStyle(isTouchIdiom() ? 36 : 32)}
           hoverStyle={desktop ? quietHoverStyle() : { backgroundColor: C.surface }}
           activeStyle={quietActiveStyle()}
-          focusStyle={desktop ? quietFocusStyle() : { backgroundColor: C.raised }}
+          focusStyle={desktop ? undefined : { backgroundColor: C.raised }}
         >
           <Icon name="close" color={desktop ? C.muted : C.secondary} />
         </Button>
       </If>
     </View>
+  );
+  return (
+    <>
+      {bar}
+      <If when={task()}>
+        <BakaMemberStrip work={work!} item={() => task()!} />
+      </If>
+    </>
   );
 }

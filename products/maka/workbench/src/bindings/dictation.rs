@@ -24,20 +24,64 @@ mod wasapi;
 
 use super::{ApplicationClient, Client, Owner, execute};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+#[cfg(any(target_os = "macos", windows, test))]
+use maka_settings_native::dictation::{
+    assets::{VoiceAssetManager, WHISPER_BASE_INT8_MODEL_ID, default_voice_assets_dir},
+    local_asr::{LocalWhisperEngine, inspect_local_asr_readiness, resolve_whisper_asset_paths},
+    pipeline::StreamingPipelineConfig,
+    silero_vad::VadSelectionPolicy,
+    streaming::{AudioChunk, AudioFormat, VOICE_SAMPLE_RATE_HZ, VoiceSessionConfig},
+    vad::VadConfig,
+};
+use maka_settings_native::dictation::{
+    pipeline::{
+        SequencedVoiceEvent, StreamingEventReceiver, StreamingVoiceCoordinator,
+        StreamingVoiceEvent, VoiceCancellationHandle,
+    },
+    silero_vad::VadBackendKind,
+    streaming::{TranscriptEvent, VoiceBackendTier, VoiceError},
+    vad::EndpointReason,
+};
 use nsh_core::prelude::*;
 #[cfg(target_os = "macos")]
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::path::Path;
+#[cfg(any(target_os = "macos", windows, test))]
+use std::path::PathBuf;
 use std::sync::{
-    Arc, OnceLock,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
+#[cfg(any(target_os = "macos", windows, test))]
+use std::time::SystemTime;
+#[cfg(any(target_os = "macos", windows, test))]
+use tokio::sync::mpsc;
 #[cfg(target_os = "macos")]
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+/// Bounded PCM chunk channel capacity (~10 seconds even with 10 ms Windows WASAPI packets).
+#[cfg(any(target_os = "macos", windows, test))]
+const PCM_CHANNEL_CAPACITY: usize = 1024;
+/// Coalesce queued mic chunks up to 10 seconds (AudioChunk ceiling) so backlogs drain in one shot.
+#[cfg(any(target_os = "macos", windows, test))]
+const MAX_COALESCED_SAMPLES: usize = (VOICE_SAMPLE_RATE_HZ as usize) * 10;
+
+#[cfg(any(target_os = "macos", test))]
+fn try_send_pcm_chunk(tx: &mpsc::Sender<Vec<i16>>, dropped: &AtomicBool, chunk: Vec<i16>) {
+    if matches!(tx.try_send(chunk), Err(mpsc::error::TrySendError::Full(_))) {
+        dropped.store(true, Ordering::Release);
+    }
+}
+
 #[cfg(target_os = "macos")]
 type Capture = Result<Option<String>, String>;
+#[cfg(target_os = "macos")]
+type PcmChunkCallback = extern "C" fn(*mut c_void, *const i16, u32);
+#[cfg(target_os = "macos")]
+type PcmDropCallback = extern "C" fn(*mut c_void);
+
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn maka_has_dictation_key() -> bool;
@@ -60,9 +104,46 @@ unsafe extern "C" {
         uid: *const c_char,
         model_connection: bool,
         quick_launcher: bool,
+        pcm_context: *mut c_void,
+        on_pcm: Option<PcmChunkCallback>,
+        drop_pcm: Option<PcmDropCallback>,
         context: *mut c_void,
         done: extern "C" fn(*mut c_void, *const c_char, *const c_char),
     );
+}
+
+#[cfg(target_os = "macos")]
+struct PcmStreamSink {
+    tx: mpsc::Sender<Vec<i16>>,
+    cancelled: CancellationToken,
+    dropped: Arc<AtomicBool>,
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn on_pcm_chunk(context: *mut c_void, samples: *const i16, count: u32) {
+    if context.is_null() || samples.is_null() || count == 0 {
+        return;
+    }
+    // SAFETY: `context` stays alive until `drop_pcm_context` is called after AudioQueueDispose,
+    // and `samples` points to `count` initialized i16 frames for the duration of this callback.
+    unsafe {
+        let sink = &*context.cast::<PcmStreamSink>();
+        if sink.cancelled.is_cancelled() {
+            return;
+        }
+        let slice = std::slice::from_raw_parts(samples, count as usize);
+        try_send_pcm_chunk(&sink.tx, &sink.dropped, slice.to_vec());
+    }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn drop_pcm_context(context: *mut c_void) {
+    if !context.is_null() {
+        // SAFETY: `context` was allocated via `Box::into_raw` in `start` and is dropped once.
+        unsafe {
+            drop(Box::from_raw(context.cast::<PcmStreamSink>()));
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -84,6 +165,366 @@ extern "C" fn sampled(context: *mut c_void, value: f64) {
     // Native calls once for each queued sample or stop, including after cancellation.
     let sender = unsafe { Box::from_raw(context.cast::<oneshot::Sender<f64>>()) };
     let _ = sender.send(value);
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+impl FileStamp {
+    fn of(path: &Path) -> Result<Self, String> {
+        let meta = std::fs::metadata(path).map_err(|err| err.to_string())?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LocalEngineFingerprint {
+    model_id: String,
+    encoder: FileStamp,
+    decoder: FileStamp,
+    tokens: FileStamp,
+    ort_dylib: FileStamp,
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+struct CachedLocalEngine {
+    fingerprint: LocalEngineFingerprint,
+    engine: LocalWhisperEngine,
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn local_engine_cache() -> &'static Mutex<Option<CachedLocalEngine>> {
+    static CACHE: OnceLock<Mutex<Option<CachedLocalEngine>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LocalNativeRequest {
+    model_id: String,
+    language: Option<String>,
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn parse_local_native_request(
+    connection: Option<&serde_json::Value>,
+) -> Option<LocalNativeRequest> {
+    let conn = connection?;
+    if conn.get("localNative").and_then(serde_json::Value::as_bool) != Some(true) {
+        return None;
+    }
+    let model_id = conn
+        .get("modelId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(WHISPER_BASE_INT8_MODEL_ID)
+        .to_owned();
+    let language = conn
+        .get("language")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(LocalNativeRequest { model_id, language })
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+async fn resolve_cached_local_engine(
+    model_id: String,
+) -> Result<(VoiceAssetManager, LocalWhisperEngine), String> {
+    if model_id != WHISPER_BASE_INT8_MODEL_ID {
+        return Err(format!("Unsupported local voice model '{model_id}'"));
+    }
+    tokio::task::spawn_blocking(move || {
+        let root_dir = default_voice_assets_dir()
+            .ok_or_else(|| "Unable to determine local voice assets directory".to_owned())?;
+        let manager = VoiceAssetManager::for_local_reads(root_dir);
+        let readiness = inspect_local_asr_readiness(Some(&manager), Some(&model_id), false);
+        if !readiness.ready {
+            let message = match readiness.blocked_reason.as_deref() {
+                Some("local_assets_not_installed") => {
+                    "Local voice model is not installed. Download Whisper Base in Dictation settings."
+                        .to_owned()
+                }
+                Some("local_assets_corrupted") => {
+                    "Local voice model failed integrity verification. Reinstall Whisper Base in Dictation settings."
+                        .to_owned()
+                }
+                Some("local_runtime_missing") => {
+                    "ONNX Runtime library is not installed. Install ONNX Runtime or set ORT_DYLIB_PATH to use on-device dictation."
+                        .to_owned()
+                }
+                _ => readiness
+                    .detail
+                    .unwrap_or_else(|| "Local voice transcription is not ready".to_owned()),
+            };
+            return Err(message);
+        }
+
+        let paths = resolve_whisper_asset_paths(&manager)
+            .map_err(|err| err.to_string())?;
+        let fingerprint = LocalEngineFingerprint {
+            model_id: model_id.clone(),
+            encoder: FileStamp::of(&paths.encoder_path)?,
+            decoder: FileStamp::of(&paths.decoder_path)?,
+            tokens: FileStamp::of(&paths.tokens_path)?,
+            ort_dylib: FileStamp::of(&paths.ort_dylib_path)?,
+        };
+
+        let mut cache = local_engine_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = cache.as_ref()
+            && cached.fingerprint == fingerprint
+        {
+            return Ok((manager, cached.engine.clone()));
+        }
+
+        let engine = LocalWhisperEngine::from_asset_manager(manager.clone());
+        *cache = Some(CachedLocalEngine {
+            fingerprint,
+            engine: engine.clone(),
+        });
+        Ok((manager, engine))
+    })
+    .await
+    .map_err(|_| "Local voice engine initialization task panicked".to_owned())?
+}
+
+struct PcmPumpOutcome {
+    coordinator: StreamingVoiceCoordinator,
+    pushed_samples: usize,
+    fatal_error: Option<String>,
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+async fn run_pcm_pump(
+    mut pcm_rx: mpsc::Receiver<Vec<i16>>,
+    mut coordinator: StreamingVoiceCoordinator,
+    cancelled: CancellationToken,
+    dropped_pcm: Arc<AtomicBool>,
+) -> PcmPumpOutcome {
+    let mut pushed_samples = 0usize;
+    let mut fatal_error: Option<String> = None;
+
+    loop {
+        if dropped_pcm.load(Ordering::Acquire) {
+            let _ = coordinator.cancel().await;
+            break;
+        }
+
+        let first = tokio::select! {
+            biased;
+            _ = cancelled.cancelled() => {
+                let _ = coordinator.cancel().await;
+                break;
+            }
+            next = pcm_rx.recv() => match next {
+                Some(samples) => samples,
+                None => break,
+            },
+        };
+
+        if dropped_pcm.load(Ordering::Acquire) {
+            let _ = coordinator.cancel().await;
+            break;
+        }
+
+        let mut batch = first;
+        while batch.len() < MAX_COALESCED_SAMPLES {
+            match pcm_rx.try_recv() {
+                Ok(more) => {
+                    batch.extend_from_slice(&more);
+                }
+                Err(_) => break,
+            }
+        }
+        if batch.is_empty() {
+            continue;
+        }
+
+        let mut stop_loop = false;
+        let mut offset = 0usize;
+        while offset < batch.len() {
+            if dropped_pcm.load(Ordering::Acquire) {
+                let _ = coordinator.cancel().await;
+                stop_loop = true;
+                break;
+            }
+            let end = (offset + MAX_COALESCED_SAMPLES).min(batch.len());
+            let slice = batch[offset..end].to_vec();
+            offset = end;
+            let timestamp_ms = AudioFormat::PCM_16KHZ_MONO.duration_ms_for_samples(pushed_samples);
+            let sample_count = slice.len();
+            let chunk = match AudioChunk::pcm_16khz_mono(slice, Some(timestamp_ms)) {
+                Ok(chunk) => chunk,
+                Err(err) => {
+                    fatal_error = Some(err.to_string());
+                    stop_loop = true;
+                    break;
+                }
+            };
+
+            let push_result = tokio::select! {
+                biased;
+                _ = cancelled.cancelled() => {
+                    let _ = coordinator.cancel().await;
+                    stop_loop = true;
+                    break;
+                }
+                res = coordinator.push_audio(chunk) => res,
+            };
+
+            match push_result {
+                Ok(()) => {
+                    pushed_samples = pushed_samples.saturating_add(sample_count);
+                }
+                Err(
+                    VoiceError::BufferLimitExceeded { .. }
+                    | VoiceError::DurationLimitExceeded { .. },
+                ) => {
+                    // Stop accepting further chunks at ceiling while keeping buffered speech committable.
+                    stop_loop = true;
+                    break;
+                }
+                Err(VoiceError::SessionCancelled) => {
+                    stop_loop = true;
+                    break;
+                }
+                Err(err) => {
+                    fatal_error = Some(err.to_string());
+                    stop_loop = true;
+                    break;
+                }
+            }
+        }
+        if stop_loop {
+            break;
+        }
+    }
+
+    PcmPumpOutcome {
+        coordinator,
+        pushed_samples,
+        fatal_error,
+    }
+}
+
+fn vad_backend_label(backend: VadBackendKind) -> &'static str {
+    match backend {
+        VadBackendKind::SileroV5 => "silero_v5",
+        VadBackendKind::EnergyFallback => "energy_fallback",
+        VadBackendKind::Custom => "custom",
+    }
+}
+
+fn voice_tier_label(tier: VoiceBackendTier) -> &'static str {
+    match tier {
+        VoiceBackendTier::FastCpu => "fast_cpu",
+        VoiceBackendTier::QualityGpu => "quality_gpu",
+        VoiceBackendTier::Remote => "remote",
+    }
+}
+
+fn endpoint_reason_label(reason: EndpointReason) -> &'static str {
+    match reason {
+        EndpointReason::SilenceHangover => "silence_hangover",
+        EndpointReason::MaxUtteranceDuration => "max_utterance_duration",
+        EndpointReason::ExplicitFlush => "explicit_flush",
+    }
+}
+
+fn serialize_stream_event(envelope: SequencedVoiceEvent) -> serde_json::Value {
+    let seq = envelope.seq;
+    match envelope.event {
+        StreamingVoiceEvent::SessionStarted {
+            engine_id,
+            tier,
+            vad,
+        } => serde_json::json!({
+            "seq": seq,
+            "type": "session_started",
+            "engineId": engine_id,
+            "tier": voice_tier_label(tier),
+            "vadBackend": vad.as_ref().map(|info| vad_backend_label(info.backend)),
+            "vadFallbackReason": vad.and_then(|info| info.fallback_reason),
+        }),
+        StreamingVoiceEvent::SpeechStarted { start_ms } => serde_json::json!({
+            "seq": seq,
+            "type": "speech_started",
+            "startMs": start_ms,
+        }),
+        StreamingVoiceEvent::VadEndpoint { range_ms, reason } => serde_json::json!({
+            "seq": seq,
+            "type": "vad_endpoint",
+            "startMs": range_ms.start_ms,
+            "endMs": range_ms.end_ms,
+            "reason": endpoint_reason_label(reason),
+        }),
+        StreamingVoiceEvent::Transcript(TranscriptEvent::Partial {
+            stable_prefix,
+            unstable_tail,
+            seq: partial_seq,
+        }) => serde_json::json!({
+            "seq": seq,
+            "type": "partial",
+            "stablePrefix": stable_prefix,
+            "unstableTail": unstable_tail,
+            "partialSeq": partial_seq,
+        }),
+        StreamingVoiceEvent::Transcript(TranscriptEvent::Endpoint {
+            utterance_id,
+            text,
+            refined,
+            range_ms,
+        }) => serde_json::json!({
+            "seq": seq,
+            "type": "endpoint",
+            "utteranceId": utterance_id,
+            "text": text,
+            "refined": refined,
+            "startMs": range_ms.start_ms,
+            "endMs": range_ms.end_ms,
+        }),
+        StreamingVoiceEvent::Transcript(TranscriptEvent::Final { text, refined }) => {
+            serde_json::json!({
+                "seq": seq,
+                "type": "final",
+                "text": text,
+                "refined": refined,
+            })
+        }
+        StreamingVoiceEvent::Transcript(TranscriptEvent::Cancelled) => serde_json::json!({
+            "seq": seq,
+            "type": "cancelled",
+        }),
+        StreamingVoiceEvent::Failed { code, message } => serde_json::json!({
+            "seq": seq,
+            "type": "failed",
+            "code": code,
+            "message": message,
+        }),
+    }
+}
+
+struct StreamingSessionBridge {
+    pump_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<PcmPumpOutcome>>>,
+    events_rx: tokio::sync::Mutex<Option<StreamingEventReceiver>>,
+    cancel_handle: VoiceCancellationHandle,
+    finishing: Arc<AtomicBool>,
+    dropped_pcm: Arc<AtomicBool>,
 }
 
 pub(super) fn microphones() -> Vec<serde_json::Value> {
@@ -127,11 +568,19 @@ pub(super) fn legacy_key() -> bool {
 fn cancel_recording(
     recorded: &AtomicBool,
     cancelled: &CancellationToken,
-    wav_path: &std::path::Path,
+    stream_cancel: &Mutex<Option<VoiceCancellationHandle>>,
+    wav_path: &Path,
     stop: impl FnOnce(),
 ) {
     let was_cancelled = cancelled.is_cancelled();
     cancelled.cancel();
+    if let Some(handle) = stream_cancel
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+    {
+        handle.cancel();
+    }
     let was_recorded = recorded.swap(false, Ordering::AcqRel);
     if !was_cancelled && !was_recorded {
         stop();
@@ -140,7 +589,7 @@ fn cancel_recording(
 }
 
 async fn finish_audio<S, SFut, T, TFut>(
-    wav_path: &std::path::Path,
+    wav_path: &Path,
     recorded: &AtomicBool,
     cancelled: &CancellationToken,
     stop_recording: S,
@@ -192,6 +641,8 @@ pub struct MessageDictation {
     owner: Arc<Owner>,
     source: ApplicationClient,
     model: OnceLock<(Client, serde_json::Value)>,
+    streaming: OnceLock<Arc<StreamingSessionBridge>>,
+    stream_cancel: Arc<Mutex<Option<VoiceCancellationHandle>>>,
     directory: Arc<tempfile::TempDir>,
     #[cfg(target_os = "macos")]
     path: CString,
@@ -218,6 +669,8 @@ impl MessageDictation {
             owner,
             source,
             model: OnceLock::new(),
+            streaming: OnceLock::new(),
+            stream_cancel: Arc::new(Mutex::new(None)),
             directory: Arc::new(directory),
             #[cfg(target_os = "macos")]
             path,
@@ -271,6 +724,7 @@ impl MessageDictation {
             }
             #[cfg(target_os = "macos")]
             let model_connection = connection.is_some();
+            let local_native = parse_local_native_request(connection.as_ref());
             if let Some(connection) = connection {
                 let (owner, source) = this.with(|r| (r.owner.clone(), r.source.clone()));
                 let client =
@@ -281,6 +735,88 @@ impl MessageDictation {
                         .map_err(|_| "Already recording")
                 })?;
             }
+
+            // Start the real-time streaming pipeline + Silero/Energy VAD when localNative is active.
+            let pcm_tx = if let Some(req) = local_native {
+                let (owner, cancelled) = this.with(|r| (r.owner.clone(), r.cancelled.clone()));
+                if cancelled.is_cancelled() {
+                    return Err("Dictation cancelled".into());
+                }
+                let (pcm_tx, cancel_handle, bridge) = execute(owner, async move {
+                    let (manager, engine) = resolve_cached_local_engine(req.model_id).await?;
+                    let config = StreamingPipelineConfig {
+                        session: VoiceSessionConfig {
+                            format: AudioFormat::PCM_16KHZ_MONO,
+                            language_hint: req.language,
+                            vad: Some(VadConfig::default()),
+                            ..VoiceSessionConfig::default()
+                        },
+                        vad_policy: VadSelectionPolicy::AutoPreferSilero,
+                        ..StreamingPipelineConfig::default()
+                    };
+                    let (coordinator, events_rx) = StreamingVoiceCoordinator::start_with_engine(
+                        &engine,
+                        config,
+                        Some(&manager),
+                    )
+                    .await
+                    .map_err(|err| err.to_string())?;
+                    let cancel_handle = coordinator.cancellation_handle();
+                    let finishing = coordinator.finishing_handle();
+                    let dropped_pcm = Arc::new(AtomicBool::new(false));
+                    let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<i16>>(PCM_CHANNEL_CAPACITY);
+                    let pump_task = tokio::spawn(run_pcm_pump(
+                        pcm_rx,
+                        coordinator,
+                        cancelled,
+                        dropped_pcm.clone(),
+                    ));
+                    Ok::<_, String>((
+                        (pcm_tx, dropped_pcm.clone()),
+                        cancel_handle.clone(),
+                        Arc::new(StreamingSessionBridge {
+                            pump_task: tokio::sync::Mutex::new(Some(pump_task)),
+                            events_rx: tokio::sync::Mutex::new(Some(events_rx)),
+                            cancel_handle,
+                            finishing,
+                            dropped_pcm,
+                        }),
+                    ))
+                })
+                .await?;
+                let cancelled_now = this.with(|r| {
+                    if r.cancelled.is_cancelled() {
+                        cancel_handle.cancel();
+                        return true;
+                    }
+                    *r.stream_cancel
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        Some(cancel_handle.clone());
+                    let _ = r.streaming.set(bridge);
+                    false
+                });
+                if cancelled_now {
+                    return Ok(false);
+                }
+                Some(pcm_tx)
+            } else {
+                None
+            };
+
+            let cancel_streaming_on_error = || {
+                this.with(|r| {
+                    if let Some(handle) = r
+                        .stream_cancel
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take()
+                    {
+                        handle.cancel();
+                    }
+                });
+            };
+
             #[cfg(windows)]
             {
                 let _ = quick_launcher;
@@ -288,10 +824,19 @@ impl MessageDictation {
                     if r.cancelled.is_cancelled() {
                         return Err("Dictation cancelled".into());
                     }
-                    r.capture.start(device)
-                })?;
+                    let pcm_sink = pcm_tx.map(|(tx, dropped)| wasapi::PcmSink { tx, dropped });
+                    r.capture.start(device, pcm_sink)
+                });
+                let ready = match ready {
+                    Ok(ready) => ready,
+                    Err(err) => {
+                        cancel_streaming_on_error();
+                        return Err(err);
+                    }
+                };
                 if let Err(e) = ready.await.unwrap_or_else(|e| Err(e.to_string())) {
                     this.with(|r| r.capture.cancel());
+                    cancel_streaming_on_error();
                     return Err(e);
                 }
                 this.with(|r| {
@@ -307,26 +852,65 @@ impl MessageDictation {
             #[cfg(target_os = "macos")]
             {
                 let (tx, rx) = oneshot::channel::<Capture>();
-                this.with(|recording| {
+                let start_res = this.with(|recording| {
                     if recording.cancelled.is_cancelled() {
                         return Err("Dictation cancelled".to_string());
                     }
-                    // The native callback owns tx until the permission or recording request resolves.
+                    let (pcm_ctx, on_pcm, drop_pcm) = match pcm_tx {
+                        Some((tx, dropped)) => {
+                            let sink = PcmStreamSink {
+                                tx,
+                                cancelled: recording.cancelled.clone(),
+                                dropped,
+                            };
+                            (
+                                Box::into_raw(Box::new(sink)).cast::<c_void>(),
+                                Some(on_pcm_chunk as PcmChunkCallback),
+                                Some(drop_pcm_context as PcmDropCallback),
+                            )
+                        }
+                        None => (std::ptr::null_mut(), None, None),
+                    };
+                    // The native callback owns tx until the permission or recording request resolves,
+                    // and owns pcm_ctx until releasePcmContext drops it after AudioQueueDispose.
                     unsafe {
                         maka_record_message(
                             recording.path.as_ptr(),
                             device.as_ptr(),
                             model_connection,
                             quick_launcher.unwrap_or(false),
+                            pcm_ctx,
+                            on_pcm,
+                            drop_pcm,
                             Box::into_raw(Box::new(tx)).cast(),
                             captured,
                         )
                     };
                     Ok(())
-                })?;
-                let key = rx.await.map_err(|e| e.to_string())??;
+                });
+                if let Err(err) = start_res {
+                    cancel_streaming_on_error();
+                    return Err(err);
+                }
+                let key = match rx.await.map_err(|e| e.to_string()).and_then(|res| res) {
+                    Ok(key) => key,
+                    Err(err) => {
+                        cancel_streaming_on_error();
+                        return Err(err);
+                    }
+                };
                 this.with(|recording| {
-                    let Some(key) = key else { return Ok(false) };
+                    let Some(key) = key else {
+                        if let Some(handle) = recording
+                            .stream_cancel
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .take()
+                        {
+                            handle.cancel();
+                        }
+                        return Ok(false);
+                    };
                     if recording.cancelled.is_cancelled() {
                         return Ok(false);
                     }
@@ -365,22 +949,71 @@ impl MessageDictation {
         }
     }
 
+    /// Pull the next ordered streaming dictation event (`session_started`, `speech_started`,
+    /// `partial`, `vad_endpoint`, `endpoint`, `final`, `cancelled`, `failed`), or `null`
+    /// when this session is non-streaming (cloud batch fallback) or the stream has closed.
+    pub async fn next_event(this: Instance<Self>) -> Result<Option<serde_json::Value>, String> {
+        let (owner, bridge, cancelled) = this.with(|r| {
+            (
+                r.owner.clone(),
+                r.streaming.get().cloned(),
+                r.cancelled.clone(),
+            )
+        });
+        let Some(bridge) = bridge else {
+            return Ok(None);
+        };
+        execute(owner, async move {
+            let mut guard = bridge.events_rx.lock().await;
+            let Some(rx) = guard.as_mut() else {
+                return Ok(None);
+            };
+            let next = tokio::select! {
+                biased;
+                _ = cancelled.cancelled() => {
+                    // Drain at most one already-queued Cancelled event if available, then close.
+                    let ev = rx.try_recv().ok();
+                    if ev.is_none() {
+                        *guard = None;
+                    }
+                    ev
+                }
+                ev = rx.recv() => ev,
+            };
+            match next {
+                Some(envelope) => {
+                    if envelope.event.is_terminal() {
+                        *guard = None;
+                    }
+                    Ok(Some(serialize_stream_event(envelope)))
+                }
+                None => {
+                    *guard = None;
+                    Ok(None)
+                }
+            }
+        })
+        .await
+    }
+
     pub fn cancel(&self) {
         cancel_recording(
             &self.recorded,
             &self.cancelled,
+            &self.stream_cancel,
             &self.directory.path().join("speech.wav"),
             || self.stop(),
         );
     }
 
     pub async fn finish(this: Instance<Self>) -> Result<String, String> {
-        let (owner, directory, key, model, recorded, cancelled, path) = this.with(|r| {
+        let (owner, directory, key, model, streaming, recorded, cancelled, path) = this.with(|r| {
             (
                 r.owner.clone(),
                 r.directory.clone(),
                 r.key.get().cloned(),
                 r.model.get().cloned(),
+                r.streaming.get().cloned(),
                 r.recorded.clone(),
                 r.cancelled.clone(),
                 #[cfg(target_os = "macos")]
@@ -396,66 +1029,210 @@ impl MessageDictation {
             let wav_path = directory.path().join("speech.wav");
             #[cfg(windows)]
             let (destination, stop_cancelled) = (wav_path.clone(), cancelled.clone());
-            finish_audio(
-                &wav_path,
-                &recorded,
-                &cancelled,
-                || async move {
-                    #[cfg(target_os = "macos")]
-                    {
-                        // Wait until the input queue has stopped and the WAV is finalized.
-                        let (tx, rx) = oneshot::channel::<f64>();
-                        unsafe {
-                            maka_record_stop(
-                                path.as_ptr(),
-                                Box::into_raw(Box::new(tx)).cast(),
-                                Some(sampled),
-                            )
-                        };
-                        Ok(rx.await.map_err(|e| e.to_string())? >= 0.0)
-                    }
-                    #[cfg(windows)]
-                    {
-                        tokio::task::spawn_blocking(move || {
-                            let result = path.finish(&destination);
-                            // Cancellation can race WAV publication after the async waiter exits.
-                            if stop_cancelled.is_cancelled() {
-                                let _ = std::fs::remove_file(&destination);
-                            }
-                            result
-                        })
-                        .await
-                        .map_err(|e| e.to_string())?
-                    }
-                    #[cfg(not(any(target_os = "macos", windows)))]
-                    {
-                        let () = path;
-                        Ok(true)
-                    }
-                },
-                |wav| async move {
-                    if let Some((client, connection)) = model {
-                        let result = client
-                            .query(
-                                "settings",
-                                "transcribeDictation",
-                                serde_json::json!({
-                                    "connection": connection,
-                                    "audio": STANDARD.encode(wav),
-                                }),
-                            )
-                            .await
-                            .map_err(|e| e.to_string())?;
+
+            let stop_capture = || async move {
+                #[cfg(target_os = "macos")]
+                {
+                    // Wait until the input queue has stopped, PCM sink is dropped, and WAV is finalized.
+                    let (tx, rx) = oneshot::channel::<f64>();
+                    unsafe {
+                        maka_record_stop(
+                            path.as_ptr(),
+                            Box::into_raw(Box::new(tx)).cast(),
+                            Some(sampled),
+                        )
+                    };
+                    Ok(rx.await.map_err(|e| e.to_string())? >= 0.0)
+                }
+                #[cfg(windows)]
+                {
+                    tokio::task::spawn_blocking(move || {
+                        let result = path.finish(&destination);
+                        // Cancellation can race WAV publication after the async waiter exits.
+                        if stop_cancelled.is_cancelled() {
+                            let _ = std::fs::remove_file(&destination);
+                        }
                         result
-                            .as_str()
-                            .map(str::to_owned)
-                            .ok_or_else(|| "Missing transcript".into())
-                    } else {
-                        transcribe(wav, &key).await
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                }
+                #[cfg(not(any(target_os = "macos", windows)))]
+                {
+                    let () = path;
+                    Ok(true)
+                }
+            };
+
+            let transcribe_wav = |wav: Vec<u8>| async move {
+                if let Some((client, connection)) = model {
+                    let payload = tokio::task::spawn_blocking(move || {
+                        let encoded = STANDARD.encode(wav);
+                        if connection
+                            .get("localNative")
+                            .and_then(serde_json::Value::as_bool)
+                            == Some(true)
+                        {
+                            let mut obj = serde_json::json!({
+                                "localNative": true,
+                                "audio": encoded,
+                            });
+                            if let Some(model_id) = connection
+                                .get("modelId")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                obj["model"] = serde_json::Value::String(model_id.to_owned());
+                            }
+                            if let Some(language) = connection
+                                .get("language")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                obj["language"] = serde_json::Value::String(language.to_owned());
+                            }
+                            obj
+                        } else {
+                            serde_json::json!({
+                                "connection": connection,
+                                "audio": encoded,
+                            })
+                        }
+                    })
+                    .await
+                    .map_err(|err| format!("Dictation payload encoding failed: {err}"))?;
+                    let result = client
+                        .query("settings", "transcribeDictation", payload)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    result
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| "Missing transcript".into())
+                } else {
+                    transcribe(wav, &key).await
+                }
+            };
+
+            // Live local streaming path: stop mic capture (closing PCM channel), drain pump,
+            // and commit final transcript via StreamingVoiceCoordinator.
+            if let Some(bridge) = streaming
+                && !recorded.load(Ordering::Acquire)
+            {
+                let pump_handle = bridge.pump_task.lock().await.take();
+                if let Some(pump_handle) = pump_handle {
+                    if cancelled.is_cancelled() {
+                        return Err("Dictation cancelled".into());
                     }
-                },
-            )
-            .await
+                    // Skip any remaining intermediate partials immediately while capture stops
+                    // and queued PCM packets finish draining. If live frames already overflowed,
+                    // cancel the streaming coordinator right away so no in-flight decode stalls.
+                    bridge.finishing.store(true, Ordering::Release);
+                    if bridge.dropped_pcm.load(Ordering::Acquire) {
+                        bridge.cancel_handle.cancel();
+                    }
+
+                    let stopped = tokio::select! {
+                        biased;
+                        _ = cancelled.cancelled() => return Err("Dictation cancelled".into()),
+                        result = stop_capture() => result?,
+                    };
+                    if cancelled.is_cancelled() {
+                        return Err("Dictation cancelled".into());
+                    }
+                    let has_wav = tokio::fs::metadata(&wav_path)
+                        .await
+                        .is_ok_and(|meta| meta.is_file() && meta.len() > 0);
+                    if stopped && has_wav {
+                        recorded.store(true, Ordering::Release);
+                    }
+
+                    // If the bounded live PCM queue overflowed during capture, cancel the
+                    // streaming session immediately without waiting for backlogged PCM to drain,
+                    // and fall back to transcribing the complete saved WAV file from disk.
+                    if bridge.dropped_pcm.load(Ordering::Acquire) {
+                        bridge.cancel_handle.cancel();
+                        drop(pump_handle);
+                        if !recorded.load(Ordering::Acquire) {
+                            return Err(
+                                "Streaming audio buffer overflowed and no fallback recording was saved"
+                                    .into(),
+                            );
+                        }
+                        return finish_audio(
+                            &wav_path,
+                            &recorded,
+                            &cancelled,
+                            || async { Ok(true) },
+                            transcribe_wav,
+                        )
+                        .await;
+                    }
+
+                    let mut outcome = tokio::select! {
+                        biased;
+                        _ = cancelled.cancelled() => return Err("Dictation cancelled".into()),
+                        joined = pump_handle => joined.map_err(|err| format!("Streaming dictation pump failed: {err}"))?,
+                    };
+
+                    if cancelled.is_cancelled() {
+                        let _ = outcome.coordinator.cancel().await;
+                        return Err("Dictation cancelled".into());
+                    }
+
+                    if bridge.dropped_pcm.load(Ordering::Acquire) {
+                        let _ = outcome.coordinator.cancel().await;
+                        if !recorded.load(Ordering::Acquire) {
+                            return Err(
+                                "Streaming audio buffer overflowed and no fallback recording was saved"
+                                    .into(),
+                            );
+                        }
+                        return finish_audio(
+                            &wav_path,
+                            &recorded,
+                            &cancelled,
+                            || async { Ok(true) },
+                            transcribe_wav,
+                        )
+                        .await;
+                    }
+
+                    if let Some(err) = outcome.fatal_error {
+                        let _ = outcome.coordinator.cancel().await;
+                        return Err(err);
+                    }
+                    if outcome.pushed_samples == 0 {
+                        let _ = outcome.coordinator.cancel().await;
+                        return Err("dictation.error.no_audio_recorded".into());
+                    }
+
+                    let finished = tokio::select! {
+                        biased;
+                        _ = cancelled.cancelled() => {
+                            let _ = outcome.coordinator.cancel().await;
+                            return Err("Dictation cancelled".into());
+                        }
+                        res = outcome.coordinator.finish() => res,
+                    };
+
+                    return match finished {
+                        Ok(TranscriptEvent::Final { text, .. }) => Ok(text),
+                        Ok(TranscriptEvent::Cancelled) | Err(VoiceError::SessionCancelled) => {
+                            Err("Dictation cancelled".into())
+                        }
+                        Err(VoiceError::EmptyAudio) => {
+                            Err("dictation.error.no_audio_recorded".into())
+                        }
+                        Err(err) => Err(err.to_string()),
+                        Ok(_) => Err("Missing final transcript".into()),
+                    };
+                }
+            }
+
+            // Batch cloud STT (Deepgram / DashScope / Volcengine / OpenAI / DeepSeek), legacy key,
+            // or retry from saved WAV buffer.
+            finish_audio(&wav_path, &recorded, &cancelled, stop_capture, transcribe_wav).await
         })
         .await
     }
@@ -492,4 +1269,518 @@ async fn transcribe(wav: Vec<u8>, key: &str) -> Result<String, String> {
         serde_json::from_slice(&response.bytes().await.map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
     Ok(result.text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_settings_native::dictation::{
+        local_asr::{
+            LocalAsrWorker, WHISPER_DEFAULT_EOT, WhisperCrossCache, WhisperInferenceBackend,
+            WhisperModelConfig, WhisperSelfCache, WhisperTokenTable, WhisperTranscriber,
+        },
+        streaming::UtteranceRangeMs,
+    };
+    use std::collections::VecDeque;
+
+    struct ScriptedBackend {
+        config: WhisperModelConfig,
+        tokens: VecDeque<i64>,
+    }
+
+    impl WhisperInferenceBackend for ScriptedBackend {
+        fn config(&self) -> &WhisperModelConfig {
+            &self.config
+        }
+        fn encode(
+            &mut self,
+            _mel: &[f32],
+            _n_mels: usize,
+            _n_frames: usize,
+        ) -> Result<WhisperCrossCache, VoiceError> {
+            Ok(WhisperCrossCache {
+                k: vec![0.0; 2],
+                v: vec![0.0; 2],
+                layers: 1,
+                audio_ctx: 1,
+                state_dim: 2,
+            })
+        }
+        fn decode_step(
+            &mut self,
+            tokens: &[i64],
+            offset: i64,
+            _self_cache: &mut WhisperSelfCache,
+            _cross_cache: &WhisperCrossCache,
+        ) -> Result<Vec<f32>, VoiceError> {
+            let mut logits = vec![-10.0f32; self.config.n_vocab];
+            if tokens == [self.config.sot] && offset == 0 {
+                logits[50_260] = 10.0;
+                return Ok(logits);
+            }
+            let next = self.tokens.pop_front().unwrap_or(self.config.eot);
+            logits[next as usize] = 10.0;
+            Ok(logits)
+        }
+    }
+
+    fn test_token_table() -> WhisperTokenTable {
+        let hello = STANDARD.encode("你好".as_bytes());
+        let world = STANDARD.encode("世界".as_bytes());
+        let txt = format!("{hello} 10\n{world} 11\n= 50257\n");
+        WhisperTokenTable::parse(&txt).unwrap()
+    }
+
+    #[test]
+    fn parse_local_native_request_handles_cloud_and_local_targets() {
+        assert_eq!(parse_local_native_request(None), None);
+        assert_eq!(
+            parse_local_native_request(Some(&serde_json::json!({
+                "connectionId": "conn-deepgram",
+                "revision": 3
+            }))),
+            None
+        );
+        assert_eq!(
+            parse_local_native_request(Some(&serde_json::json!({
+                "localNative": true,
+                "modelId": "whisper-base-int8",
+                "language": "zh"
+            }))),
+            Some(LocalNativeRequest {
+                model_id: "whisper-base-int8".into(),
+                language: Some("zh".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn serialize_stream_event_formats_all_variants_consistently() {
+        let partial = serialize_stream_event(SequencedVoiceEvent {
+            seq: 3,
+            event: StreamingVoiceEvent::Transcript(TranscriptEvent::Partial {
+                stable_prefix: "你好".into(),
+                unstable_tail: "世界".into(),
+                seq: 2,
+            }),
+        });
+        assert_eq!(partial["seq"], 3);
+        assert_eq!(partial["type"], "partial");
+        assert_eq!(partial["stablePrefix"], "你好");
+        assert_eq!(partial["unstableTail"], "世界");
+        assert_eq!(partial["partialSeq"], 2);
+
+        let ep = serialize_stream_event(SequencedVoiceEvent {
+            seq: 4,
+            event: StreamingVoiceEvent::Transcript(TranscriptEvent::Endpoint {
+                utterance_id: 1,
+                text: "你好世界".into(),
+                refined: false,
+                range_ms: UtteranceRangeMs {
+                    start_ms: 100,
+                    end_ms: 1500,
+                },
+            }),
+        });
+        assert_eq!(ep["type"], "endpoint");
+        assert_eq!(ep["utteranceId"], 1);
+        assert_eq!(ep["text"], "你好世界");
+        assert_eq!(ep["startMs"], 100);
+        assert_eq!(ep["endMs"], 1500);
+    }
+
+    #[tokio::test]
+    async fn pcm_pump_coalesces_streams_partials_and_commits_final() {
+        let worker = LocalAsrWorker::spawn_with_loader(|| {
+            let backend = ScriptedBackend {
+                config: WhisperModelConfig::default(),
+                tokens: VecDeque::from(vec![
+                    10,
+                    WHISPER_DEFAULT_EOT,
+                    10,
+                    11,
+                    WHISPER_DEFAULT_EOT,
+                    10,
+                    11,
+                    WHISPER_DEFAULT_EOT,
+                ]),
+            };
+            Ok(WhisperTranscriber::with_backend(
+                backend,
+                test_token_table(),
+            ))
+        });
+        let engine = LocalWhisperEngine::with_worker(worker)
+            .with_partial_cadence(2048, 2048)
+            .with_blocking_partials(true);
+        let (coordinator, events) = StreamingVoiceCoordinator::start_with_engine(
+            &engine,
+            StreamingPipelineConfig {
+                session: VoiceSessionConfig {
+                    language_hint: Some("zh".into()),
+                    vad: Some(VadConfig::default()),
+                    ..VoiceSessionConfig::default()
+                },
+                vad_policy: VadSelectionPolicy::ForceEnergy,
+                ..StreamingPipelineConfig::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let cancelled = CancellationToken::new();
+        let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<i16>>(16);
+        let pump = tokio::spawn(run_pcm_pump(
+            pcm_rx,
+            coordinator,
+            cancelled,
+            Arc::new(AtomicBool::new(false)),
+        ));
+
+        // Chunk 1 covers VAD speech onset (1536 samples) + 2560 active samples so partial #1 runs;
+        // chunk 2 adds another 2048 active samples so partial #2 runs and finish() reuses its exact decode.
+        pcm_tx.send(vec![3000i16; 4096]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        pcm_tx.send(vec![3000i16; 2048]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        pcm_tx.send(vec![3000i16; 512]).await.unwrap();
+        drop(pcm_tx);
+
+        let mut outcome = pump.await.unwrap();
+        assert!(outcome.fatal_error.is_none());
+        assert_eq!(outcome.pushed_samples, 6656);
+
+        let final_ev = outcome.coordinator.finish().await.unwrap();
+        assert_eq!(
+            final_ev,
+            TranscriptEvent::Final {
+                text: "你好世界".into(),
+                refined: false,
+            }
+        );
+
+        let collected: Vec<serde_json::Value> = events
+            .collect_all()
+            .await
+            .into_iter()
+            .map(serialize_stream_event)
+            .collect();
+        assert!(collected.iter().any(|ev| ev["type"] == "session_started"));
+        assert!(collected.iter().any(|ev| ev["type"] == "partial"));
+        assert!(
+            collected
+                .iter()
+                .any(|ev| ev["type"] == "final" && ev["text"] == "你好世界")
+        );
+    }
+
+    #[tokio::test]
+    async fn pcm_pump_cancel_aborts_immediately_and_emits_cancelled() {
+        let worker = LocalAsrWorker::spawn_with_loader(|| {
+            let backend = ScriptedBackend {
+                config: WhisperModelConfig::default(),
+                tokens: VecDeque::from(vec![10, 11, WHISPER_DEFAULT_EOT]),
+            };
+            Ok(WhisperTranscriber::with_backend(
+                backend,
+                test_token_table(),
+            ))
+        });
+        let engine = LocalWhisperEngine::with_worker(worker);
+        let (coordinator, events) = StreamingVoiceCoordinator::start_with_engine(
+            &engine,
+            StreamingPipelineConfig {
+                session: VoiceSessionConfig {
+                    vad: Some(VadConfig::default()),
+                    ..VoiceSessionConfig::default()
+                },
+                vad_policy: VadSelectionPolicy::ForceEnergy,
+                ..StreamingPipelineConfig::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let cancelled = CancellationToken::new();
+        let stream_cancel = Mutex::new(Some(coordinator.cancellation_handle()));
+        let recorded = AtomicBool::new(false);
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("speech.wav");
+        std::fs::write(&wav, b"stub").unwrap();
+
+        let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<i16>>(16);
+        let pump = tokio::spawn(run_pcm_pump(
+            pcm_rx,
+            coordinator,
+            cancelled.clone(),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        pcm_tx.send(vec![2000i16; 1024]).await.unwrap();
+
+        let stopped = AtomicBool::new(false);
+        cancel_recording(&recorded, &cancelled, &stream_cancel, &wav, || {
+            stopped.store(true, Ordering::SeqCst);
+        });
+        assert!(stopped.load(Ordering::SeqCst));
+        assert!(!wav.exists(), "cancel must delete temporary WAV buffer");
+
+        let _ = pump.await.unwrap();
+        let collected: Vec<serde_json::Value> = events
+            .collect_all()
+            .await
+            .into_iter()
+            .map(serialize_stream_event)
+            .collect();
+        assert!(collected.iter().any(|ev| ev["type"] == "cancelled"));
+        assert!(!collected.iter().any(|ev| ev["type"] == "final"));
+    }
+
+    #[tokio::test]
+    async fn pcm_pump_handles_duration_ceiling_without_fatal_error() {
+        let worker = LocalAsrWorker::spawn_with_loader(|| {
+            let backend = ScriptedBackend {
+                config: WhisperModelConfig::default(),
+                tokens: VecDeque::from(vec![10, 11, WHISPER_DEFAULT_EOT]),
+            };
+            Ok(WhisperTranscriber::with_backend(
+                backend,
+                test_token_table(),
+            ))
+        });
+        let engine = LocalWhisperEngine::with_worker(worker);
+        let (coordinator, _events) = StreamingVoiceCoordinator::start_with_engine(
+            &engine,
+            StreamingPipelineConfig {
+                session: VoiceSessionConfig {
+                    max_duration_ms: 250,
+                    vad: Some(VadConfig::default()),
+                    ..VoiceSessionConfig::default()
+                },
+                vad_policy: VadSelectionPolicy::ForceEnergy,
+                ..StreamingPipelineConfig::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let cancelled = CancellationToken::new();
+        let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<i16>>(16);
+        let pump = tokio::spawn(run_pcm_pump(
+            pcm_rx,
+            coordinator,
+            cancelled,
+            Arc::new(AtomicBool::new(false)),
+        ));
+
+        // 200 ms accepted, next 200 ms exceeds 250 ms ceiling and gracefully stops pump
+        pcm_tx.send(vec![2000i16; 3200]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = pcm_tx.send(vec![2000i16; 3200]).await;
+        drop(pcm_tx);
+
+        let mut outcome = pump.await.unwrap();
+        assert!(outcome.fatal_error.is_none());
+        assert_eq!(outcome.pushed_samples, 3200);
+        let final_ev = outcome.coordinator.finish().await.unwrap();
+        assert_eq!(
+            final_ev,
+            TranscriptEvent::Final {
+                text: "你好世界".into(),
+                refined: false,
+            }
+        );
+    }
+
+    #[test]
+    fn try_send_pcm_chunk_marks_dropped_only_on_channel_full() {
+        let (tx, rx) = mpsc::channel::<Vec<i16>>(1);
+        let dropped = AtomicBool::new(false);
+
+        try_send_pcm_chunk(&tx, &dropped, vec![1, 2, 3]);
+        assert!(!dropped.load(Ordering::Acquire));
+
+        // Channel is now full: overflow must be recorded so finish() falls back to full WAV.
+        try_send_pcm_chunk(&tx, &dropped, vec![4, 5, 6]);
+        assert!(dropped.load(Ordering::Acquire));
+
+        // Closing receiver without overflow must not falsely flag dropped frames.
+        let (tx2, rx2) = mpsc::channel::<Vec<i16>>(1);
+        let dropped2 = AtomicBool::new(false);
+        drop(rx2);
+        try_send_pcm_chunk(&tx2, &dropped2, vec![7, 8, 9]);
+        assert!(!dropped2.load(Ordering::Acquire));
+
+        drop(rx);
+    }
+
+    #[tokio::test]
+    async fn pcm_pump_skips_intermediate_partials_when_finishing_and_coalesces_backlog() {
+        let decode_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let decode_calls_clone = decode_calls.clone();
+        struct CountingBackend {
+            config: WhisperModelConfig,
+            tokens: VecDeque<i64>,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl WhisperInferenceBackend for CountingBackend {
+            fn config(&self) -> &WhisperModelConfig {
+                &self.config
+            }
+            fn encode(
+                &mut self,
+                _mel: &[f32],
+                _n_mels: usize,
+                _n_frames: usize,
+            ) -> Result<WhisperCrossCache, VoiceError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(WhisperCrossCache {
+                    k: vec![0.0; 2],
+                    v: vec![0.0; 2],
+                    layers: 1,
+                    audio_ctx: 1,
+                    state_dim: 2,
+                })
+            }
+            fn decode_step(
+                &mut self,
+                tokens: &[i64],
+                offset: i64,
+                _self_cache: &mut WhisperSelfCache,
+                _cross_cache: &WhisperCrossCache,
+            ) -> Result<Vec<f32>, VoiceError> {
+                let mut logits = vec![-10.0f32; self.config.n_vocab];
+                if tokens == [self.config.sot] && offset == 0 {
+                    logits[50_260] = 10.0;
+                    return Ok(logits);
+                }
+                let next = self.tokens.pop_front().unwrap_or(self.config.eot);
+                logits[next as usize] = 10.0;
+                Ok(logits)
+            }
+        }
+
+        let worker = LocalAsrWorker::spawn_with_loader(move || {
+            let backend = CountingBackend {
+                config: WhisperModelConfig::default(),
+                tokens: VecDeque::from(vec![10, 11, WHISPER_DEFAULT_EOT]),
+                calls: decode_calls_clone.clone(),
+            };
+            Ok(WhisperTranscriber::with_backend(
+                backend,
+                test_token_table(),
+            ))
+        });
+        let engine = LocalWhisperEngine::with_worker(worker).with_partial_cadence(1600, 1600);
+        let (coordinator, events) = StreamingVoiceCoordinator::start_with_engine(
+            &engine,
+            StreamingPipelineConfig {
+                session: VoiceSessionConfig {
+                    language_hint: Some("zh".into()),
+                    vad: Some(VadConfig::default()),
+                    ..VoiceSessionConfig::default()
+                },
+                vad_policy: VadSelectionPolicy::ForceEnergy,
+                ..StreamingPipelineConfig::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Mark finishing before draining 3 seconds of queued PCM chunks (>1s old coalesce cap).
+        coordinator.mark_finishing();
+        let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<i16>>(64);
+        for _ in 0..30 {
+            pcm_tx.try_send(vec![3000i16; 1600]).unwrap();
+        }
+        drop(pcm_tx);
+
+        let mut outcome = run_pcm_pump(
+            pcm_rx,
+            coordinator,
+            CancellationToken::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        assert!(outcome.fatal_error.is_none());
+        assert_eq!(outcome.pushed_samples, 48_000);
+
+        let final_ev = outcome.coordinator.finish().await.unwrap();
+        assert_eq!(
+            final_ev,
+            TranscriptEvent::Final {
+                text: "你好世界".into(),
+                refined: false,
+            }
+        );
+        assert_eq!(
+            decode_calls.load(Ordering::SeqCst),
+            1,
+            "finishing drain must skip intermediate partials and run exactly one final decode"
+        );
+        let collected: Vec<serde_json::Value> = events
+            .collect_all()
+            .await
+            .into_iter()
+            .map(serialize_stream_event)
+            .collect();
+        assert!(
+            !collected.iter().any(|ev| ev["type"] == "partial"),
+            "no intermediate partial should be emitted once finishing is signaled"
+        );
+    }
+
+    #[tokio::test]
+    async fn pcm_pump_short_circuits_immediately_when_dropped_pcm_is_set() {
+        let worker = LocalAsrWorker::spawn_with_loader(|| {
+            let backend = ScriptedBackend {
+                config: WhisperModelConfig::default(),
+                tokens: VecDeque::from(vec![10, 11, WHISPER_DEFAULT_EOT]),
+            };
+            Ok(WhisperTranscriber::with_backend(
+                backend,
+                test_token_table(),
+            ))
+        });
+        let engine = LocalWhisperEngine::with_worker(worker);
+        let (coordinator, events) = StreamingVoiceCoordinator::start_with_engine(
+            &engine,
+            StreamingPipelineConfig {
+                session: VoiceSessionConfig {
+                    language_hint: Some("zh".into()),
+                    vad: Some(VadConfig::default()),
+                    ..VoiceSessionConfig::default()
+                },
+                vad_policy: VadSelectionPolicy::ForceEnergy,
+                ..StreamingPipelineConfig::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<i16>>(16);
+        for _ in 0..8 {
+            pcm_tx.try_send(vec![3000i16; 1600]).unwrap();
+        }
+        drop(pcm_tx);
+
+        // Overflow flag already set: pump must cancel coordinator and skip draining backlog.
+        let dropped = Arc::new(AtomicBool::new(true));
+        let outcome = run_pcm_pump(pcm_rx, coordinator, CancellationToken::new(), dropped).await;
+        assert_eq!(outcome.pushed_samples, 0);
+        assert!(outcome.fatal_error.is_none());
+
+        let collected: Vec<serde_json::Value> = events
+            .collect_all()
+            .await
+            .into_iter()
+            .map(serialize_stream_event)
+            .collect();
+        assert!(collected.iter().any(|ev| ev["type"] == "cancelled"));
+        assert!(!collected.iter().any(|ev| ev["type"] == "partial"));
+    }
 }

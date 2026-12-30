@@ -34,7 +34,6 @@ import {
   svgToDataUri,
 } from './lib/contentDigest';
 import { collectCapturedFile } from './lib/fileCapture';
-import { parseMarkdownLink } from './lib/markdownLink';
 import {
   SessionOperationStore,
   stageWebIntake,
@@ -63,7 +62,6 @@ import {
 export {
   AttachmentPicker,
   ComposerInput,
-  LiveImage,
   MarkdownFileEditor,
   TerminalGrid,
   TerminalView,
@@ -96,8 +94,6 @@ type RpcStream<T> = {
 const STORAGE_TOKEN_KEY = 'maka.web.token';
 const STORAGE_RECENT_MODEL_KEY = 'maka.web.recentModel';
 const STORAGE_RECENT_WORKSPACES_KEY = 'maka.web.recentWorkspaces';
-
-export { parseMarkdownLink };
 
 const TOOL_IMAGE_PREFIX = 'asset:/tool-image/';
 const ATTACHMENT_IMAGE_PREFIX = 'asset:/attachment-image/';
@@ -1032,7 +1028,6 @@ class WebHostRuntime {
         const rpc = await this.getRpc(resolveRoot());
         return resolveHostImageUri(rpc, uri);
       },
-      markdownLink: parseMarkdownLink,
       openBrowser: (url: string) => openBrowserUrl(url),
       pdfViewerOrigin: () => getServerOrigin(),
       loadDiagramSvg: () => import('../../workbench/app/mermaid'),
@@ -1262,10 +1257,6 @@ class WebHostRuntime {
       requestSystemPermission: async () => {},
       openSystemPermissionSetup: () => {},
       revealPermissionApplication: () => {},
-      communityPlugins: async () => [],
-      communityPlugin: async () => {
-        throw new Error('Community plugin inspection is not supported in this client.');
-      },
       canManageHost: async () => false,
       setHostAdmin: async () => {
         throw new Error('Host administration unavailable on web');

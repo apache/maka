@@ -4,6 +4,8 @@ import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.Path;
+import android.graphics.Rect;
 import android.os.Build;
 import java.util.LinkedHashSet;
 import java.util.Set;
@@ -75,10 +77,30 @@ final class CanvasBox extends Box {
         invalidateInside();
     }
 
+    private Path selfClipPath;
+
+    private Path selfClipPath() {
+        if (selfClipPath == null) selfClipPath = new Path();
+        return selfClipPath;
+    }
+
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         if (painter.isEmpty()) return;
+        if (outlinePathClip()) {
+            // clipToOutline is off while the outline shows and CanvasPainter
+            // clips to the rectangle only: clip the drawing to the shape here.
+            int save = canvas.save();
+            canvas.clipPath(decor.shape(new Rect(0, 0, getWidth(), getHeight()), 0, selfClipPath()));
+            drawPicture(canvas);
+            canvas.restoreToCount(save);
+            return;
+        }
+        drawPicture(canvas);
+    }
+
+    private void drawPicture(Canvas canvas) {
         int w = getWidth(), h = getHeight();
         float density = mounter.density;
         boolean shadowLayers = Build.VERSION.SDK_INT >= 28 || !canvas.isHardwareAccelerated();
@@ -137,6 +159,12 @@ final class CanvasBox extends Box {
         }
         canvas.drawRenderNode(prefix);
         painter.paintSuffix(canvas, w, h, density, shadowLayers);
+    }
+
+    /** The fonts its text is drawn with changed: draws it again. */
+    void fontsChanged() {
+        prefixStale = true;
+        invalidateInside();
     }
 
     @Override
