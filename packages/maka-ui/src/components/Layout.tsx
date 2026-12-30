@@ -205,12 +205,12 @@ export function ListRow(props: ListRowProps): JSX.Element {
     </View>
   );
 
-  const rowPadding: ViewStyle = {
+  const rowPadding = (): ViewStyle => ({
     paddingHorizontal: theme().terminal ? 8 : 12,
     paddingVertical: theme().terminal ? 4 : 8,
     minHeight: theme().terminal ? 24 : 38,
     justifyContent: 'flex-start',
-  };
+  });
 
   return (
     <View>
@@ -221,7 +221,7 @@ export function ListRow(props: ListRowProps): JSX.Element {
             testID={props.testID}
             accessibilityLabel={props.accessibilityLabel ?? props.title}
             style={[
-              rowPadding,
+              rowPadding(),
               {
                 flexDirection: 'row',
                 alignItems: 'center',
@@ -240,14 +240,14 @@ export function ListRow(props: ListRowProps): JSX.Element {
           testID={props.testID}
           emphasis="subtle"
           tone={props.tone ?? 'neutral'}
+          fullWidth
           selected={props.selected}
           disabled={props.disabled}
           accessibilityLabel={props.accessibilityLabel ?? props.title}
           onPress={props.onPress}
           style={[
-            rowPadding,
+            rowPadding(),
             {
-              width: '100%',
               borderRadius: 0,
             },
             props.style,

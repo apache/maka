@@ -72,6 +72,9 @@ export function TextField(props: TextFieldProps): JSX.Element {
   const theme = () => useResolvedTheme();
   const shared = useUiShared();
   const focused = signal(Boolean(rest.autoFocus));
+  const uncontrolledValue = signal(rest.defaultValue ?? '');
+  const isControlled = () => rest.value !== undefined;
+  const currentValue = () => (isControlled() ? (rest.value ?? '') : uncontrolledValue());
   const invalid = () => Boolean(own.invalid || own.error);
   let inputRef: InputRef | null = null;
 
@@ -84,11 +87,7 @@ export function TextField(props: TextFieldProps): JSX.Element {
     });
 
   const canClear = () =>
-    Boolean(own.clearable) &&
-    !rest.disabled &&
-    !rest.readonly &&
-    typeof rest.value === 'string' &&
-    rest.value.length > 0;
+    Boolean(own.clearable) && !rest.disabled && !rest.readonly && currentValue().length > 0;
 
   return (
     <View style={[{ gap: 6 }, own.containerStyle]}>
@@ -133,6 +132,7 @@ export function TextField(props: TextFieldProps): JSX.Element {
         <If when={own.leading !== undefined}>{own.leading}</If>
         <BaseInput
           {...rest}
+          value={isControlled() ? rest.value : own.clearable ? uncontrolledValue() : undefined}
           ref={(node) => {
             inputRef = node;
             own.ref?.(node);
@@ -147,6 +147,7 @@ export function TextField(props: TextFieldProps): JSX.Element {
             own.onBlur?.();
           }}
           onChange={(event) => {
+            if (!isControlled()) uncontrolledValue.set(event.value);
             own.onChange?.(event.value);
             own.onChangeEvent?.(event);
           }}
@@ -173,6 +174,7 @@ export function TextField(props: TextFieldProps): JSX.Element {
             iconSize={12}
             label={own.clearLabel ?? 'Clear'}
             onPress={() => {
+              if (!isControlled()) uncontrolledValue.set('');
               own.onChange?.('');
               inputRef?.focus();
             }}

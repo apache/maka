@@ -3873,7 +3873,7 @@ export function Automations(props: AutomationsProps) {
                           surface="subtle"
                           focusStyle={quietFocusStyle()}
                         >
-                          <View style={{ paddingTop: 3 }}>
+                          <View style={{ paddingTop: 4 }}>
                             <StatusDot
                               status={task().status}
                               hasError={Boolean(task().lastError)}

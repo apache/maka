@@ -632,9 +632,9 @@ export interface UiToastOptions {
 }
 
 export interface UiIconProps {
-  readonly size?: number;
+  readonly size?: number | (() => number);
   readonly color?: string | (() => string);
-  readonly filled?: boolean;
+  readonly filled?: boolean | (() => boolean);
 }
 
 /**

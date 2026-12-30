@@ -20,12 +20,14 @@
 import { colorScheme, context, platform, reduceMotion, Text, type Context, type JSX } from 'nsh';
 import { resolveTheme, type ResolvedTheme } from '../tokens/index.ts';
 import {
+  createRuntimeRegistry,
   createUiThemeAdapter,
   MAKA_UI_FALLBACK_RUNTIMES_KEY,
   MAKA_UI_RUNTIME_CONTEXTS_KEY,
   resolveSharedContextSlot,
   resolveThemeFromUiTheme,
   UI_RUNTIME_CONTRACT_VERSION,
+  type RuntimeRegistry,
   type UiRuntimeContract,
   type UiRuntimeIconProps,
   type UiRuntimeOverlays,
@@ -49,29 +51,19 @@ export function getSharedUiRuntimeContext(): RuntimeContext {
   );
 }
 
-type FallbackRegistry = {
-  current: UiRuntimeContract<JSX.Element> | null;
-};
-
-function getFallbackRegistry(): FallbackRegistry {
-  return resolveSharedContextSlot(globalSymbols(), MAKA_UI_FALLBACK_RUNTIMES_KEY, context, () => ({
-    current: null,
-  }));
+function getFallbackRegistry(): RuntimeRegistry<UiRuntimeContract<JSX.Element>> {
+  return resolveSharedContextSlot(globalSymbols(), MAKA_UI_FALLBACK_RUNTIMES_KEY, context, () =>
+    createRuntimeRegistry<UiRuntimeContract<JSX.Element>>(),
+  );
 }
 
 /**
- * Registers the active UI root's runtime contract as the isolate fallback for detached
- * portals/overlays rendered outside a nested `MakaUiProvider`. Returns a disposer.
+ * Registers the active UI root's runtime contract on the isolate fallback stack for detached
+ * portals/overlays rendered outside a nested `MakaUiProvider`. Returns an idempotent disposer
+ * that removes only this registration (safe under out-of-order multi-root unmounts).
  */
 export function registerHostUiRuntime(runtime: UiRuntimeContract<JSX.Element>): () => void {
-  const registry = getFallbackRegistry();
-  const previous = registry.current;
-  registry.current = runtime;
-  return () => {
-    if (registry.current === runtime) {
-      registry.current = previous;
-    }
-  };
+  return getFallbackRegistry().register(runtime);
 }
 
 const FALLBACK_GLYPHS: Readonly<Record<string, string>> = {
@@ -91,15 +83,21 @@ const FALLBACK_GLYPHS: Readonly<Record<string, string>> = {
 
 function renderFallbackIcon(name: string, props?: UiRuntimeIconProps): JSX.Element {
   const glyph = FALLBACK_GLYPHS[name] ?? '•';
-  const size = props?.size ?? 14;
-  const color = typeof props?.color === 'function' ? props.color() : props?.color;
+  const size = () => {
+    const raw = props?.size;
+    return typeof raw === 'function' ? raw() : (raw ?? 14);
+  };
+  const color = () => {
+    const raw = props?.color;
+    return typeof raw === 'function' ? raw() : raw;
+  };
   return (
     <Text
       accessibilityElementsHidden
       style={{
-        fontSize: size,
-        lineHeight: size,
-        ...(color ? { color } : {}),
+        fontSize: size(),
+        lineHeight: size(),
+        ...(color() ? { color: color() } : {}),
       }}
     >
       {glyph}
@@ -165,16 +163,10 @@ export function MakaUiProvider(props: {
  */
 export function useUiRuntime(): UiRuntimeContract<JSX.Element> {
   const ctx = getSharedUiRuntimeContext();
-  return ctx() ?? getFallbackRegistry().current ?? createStandaloneFallbackRuntime();
+  return ctx() ?? getFallbackRegistry().current() ?? createStandaloneFallbackRuntime();
 }
 
-/**
- * Returns the active `ResolvedTheme` snapshot from the current UI root.
- * Reads reactive signals inside `theme.resolved()` so components re-render automatically on
- * appearance, Look, contrast, or motion updates.
- */
-export function useResolvedTheme(): ResolvedTheme {
-  const runtime = useUiRuntime();
+function resolveThemeForRuntime(runtime: UiRuntimeContract<JSX.Element>): ResolvedTheme {
   return resolveThemeFromUiTheme(
     runtime.theme,
     {
@@ -188,6 +180,15 @@ export function useResolvedTheme(): ResolvedTheme {
       uiScale: runtime.shared?.uiScale?.(),
     },
   );
+}
+
+/**
+ * Returns the active `ResolvedTheme` snapshot from the current UI root.
+ * Reads reactive signals inside `theme.resolved()` so components re-render automatically on
+ * appearance, Look, contrast, or motion updates.
+ */
+export function useResolvedTheme(): ResolvedTheme {
+  return resolveThemeForRuntime(useUiRuntime());
 }
 
 /**
@@ -221,7 +222,32 @@ export function useUiIcon(name: string, props?: UiRuntimeIconProps): JSX.Element
 }
 
 /**
+ * Reactive icon component delegating to `UiContext.ui.icon()` so dynamic changes to `name`,
+ * `size`, `color`, and `filled` always update cleanly across component renders.
+ */
+export function UiIcon(props: {
+  name: string;
+  size?: number;
+  color?: string | (() => string);
+  filled?: boolean;
+}): JSX.Element {
+  const runtime = useUiRuntime();
+  return (
+    <Each of={[props.name]} key={(iconName) => iconName}>
+      {(iconName) =>
+        runtime.icon(iconName(), {
+          size: () => props.size ?? 14,
+          color: () => (typeof props.color === 'function' ? props.color() : (props.color ?? '')),
+          filled: () => Boolean(props.filled),
+        })
+      }
+    </Each>
+  );
+}
+
+/**
  * Returns reactive shared root environment helpers from `UiContext.ui.shared`.
+ * Captures the active `runtime` up front so getters stay safe inside async/event callbacks.
  */
 export function useUiShared(): Required<UiRuntimeSharedContext> {
   const runtime = useUiRuntime();
@@ -229,9 +255,9 @@ export function useUiShared(): Required<UiRuntimeSharedContext> {
   return {
     locale: () => shared?.locale?.() ?? 'en',
     isRtl: () => shared?.isRtl?.() ?? false,
-    highContrast: () => shared?.highContrast?.() ?? useResolvedTheme().highContrast,
+    highContrast: () => shared?.highContrast?.() ?? resolveThemeForRuntime(runtime).highContrast,
     reducedMotion: () => shared?.reducedMotion?.() ?? reduceMotion(),
-    uiScale: () => shared?.uiScale?.() ?? useResolvedTheme().uiScale,
+    uiScale: () => shared?.uiScale?.() ?? resolveThemeForRuntime(runtime).uiScale,
     isTouchIdiom: () =>
       shared?.isTouchIdiom?.() ?? (platform.idiom === 'phone' || platform.idiom === 'pad'),
   };

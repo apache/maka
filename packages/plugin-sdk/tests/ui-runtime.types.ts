@@ -37,6 +37,9 @@ export function verifyUiRuntimeContract(context: UiContext): void {
     void [_appearance, _elevation, _modalBg];
   }
 
+  void ui.icon('globe', { size: () => 14, color: () => '#000000', filled: () => true });
+  void ui.icon('globe', { size: 16, color: '#ffffff', filled: false });
+
   const overlays: UiOverlays | undefined = ui.overlays;
   overlays?.toast({ tone: 'info', message: 'Saved' });
   const _modalOpen: boolean | undefined = overlays?.hasOpenModal?.();

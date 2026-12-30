@@ -19,7 +19,7 @@
 
 import { split, Text, View, type JSX, type TextStyle, type ViewRef, type ViewStyle } from 'nsh';
 import { Button as BaseButton, Presence } from 'nsh/base';
-import { useResolvedTheme, useUiIcon, useUiShared } from '../runtime/context.tsx';
+import { UiIcon, useResolvedTheme, useUiShared } from '../runtime/context.tsx';
 import {
   resolveButtonRecipe,
   type ButtonEmphasis,
@@ -64,6 +64,8 @@ export type ButtonProps = ButtonForwardProps & {
   /** Tooltip string or custom Tooltip element. */
   tooltip?: string | JSX.Element;
   tooltipPlacement?: TooltipPlacement;
+  /** Stretch button and its inner content wrapper to 100% width (e.g. interactive list rows). */
+  fullWidth?: boolean;
   /** Optional auto-focus on mount. */
   autoFocus?: boolean;
   textStyle?: TextStyle;
@@ -108,6 +110,7 @@ export function Button(props: ButtonProps): JSX.Element {
       'pressScale',
       'tooltip',
       'tooltipPlacement',
+      'fullWidth',
       'autoFocus',
       'textStyle',
       'children',
@@ -182,8 +185,9 @@ export function Button(props: ButtonProps): JSX.Element {
       position: 'relative',
       flexDirection: 'row',
       alignItems: 'center',
-      justifyContent: 'center',
+      justifyContent: own.fullWidth ? 'flex-start' : 'center',
       flexShrink: 0,
+      ...(own.fullWidth ? { width: '100%' } : {}),
       ...(r.emphasis === 'bare'
         ? {}
         : {
@@ -311,10 +315,11 @@ export function Button(props: ButtonProps): JSX.Element {
         style={{
           flexDirection: 'row',
           alignItems: 'center',
-          justifyContent: 'center',
+          justifyContent: own.fullWidth ? 'flex-start' : 'center',
           gap: 6,
           flexShrink: 1,
           minWidth: 0,
+          ...(own.fullWidth ? { flexGrow: 1, width: '100%' } : {}),
           opacity: spinnerVisible() ? 0 : 1,
           scale: spinnerVisible() && !theme().reducedMotion && !theme().terminal ? 0.6 : 1,
           ...swapTransition(),
@@ -325,10 +330,11 @@ export function Button(props: ButtonProps): JSX.Element {
         ) : (
           <>
             <If when={Boolean(own.icon)}>
-              {useUiIcon(own.icon!, {
-                size: recipe().size === 'sm' ? 13 : 14,
-                color: () => recipe().iconColor,
-              })}
+              <UiIcon
+                name={own.icon!}
+                size={recipe().size === 'sm' ? 13 : 14}
+                color={() => recipe().iconColor}
+              />
             </If>
             <If when={own.label !== undefined}>
               <Text
@@ -346,10 +352,11 @@ export function Button(props: ButtonProps): JSX.Element {
               </Text>
             </If>
             <If when={Boolean(own.trailingIcon)}>
-              {useUiIcon(own.trailingIcon!, {
-                size: recipe().size === 'sm' ? 12 : 14,
-                color: () => recipe().iconColor,
-              })}
+              <UiIcon
+                name={own.trailingIcon!}
+                size={recipe().size === 'sm' ? 12 : 14}
+                color={() => recipe().iconColor}
+              />
             </If>
           </>
         )}
@@ -391,7 +398,7 @@ export function Button(props: ButtonProps): JSX.Element {
               animationFrameRate: 30,
             }}
           >
-            {useUiIcon('loader', { size: 14, color: () => recipe().foregroundColor })}
+            <UiIcon name="loader" size={14} color={() => recipe().foregroundColor} />
           </View>
         </If>
       </Presence>
@@ -475,12 +482,14 @@ export function IconButton(props: IconButtonProps): JSX.Element {
         own.style,
       ]}
     >
-      {own.iconElement ??
-        useUiIcon(own.icon, {
-          size: glyphSize(),
-          filled: own.filled ?? Boolean(rest.selected),
-          color: () => recipe().iconColor,
-        })}
+      {own.iconElement ?? (
+        <UiIcon
+          name={own.icon}
+          size={glyphSize()}
+          filled={own.filled ?? Boolean(rest.selected)}
+          color={() => recipe().iconColor}
+        />
+      )}
     </Button>
   );
 }

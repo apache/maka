@@ -29,7 +29,7 @@ import {
   type PopoverProps as BasePopoverProps,
 } from 'nsh/base';
 import { resolveCornerRadius, withAlpha } from '../tokens/index.ts';
-import { useResolvedTheme, useUiIcon, useUiOverlays } from '../runtime/context.tsx';
+import { UiIcon, useResolvedTheme, useUiOverlays } from '../runtime/context.tsx';
 
 export type PopoverProps = BasePopoverProps;
 
@@ -195,16 +195,16 @@ export function MenuItem(props: MenuItemProps): JSX.Element {
         own.hoverStyle ?? {
           backgroundColor:
             isDanger() && !theme().terminal
-              ? withAlpha(theme().colors.danger, theme().dark ? 0.16 : 0.1)
-              : theme().states.hover,
+              ? withAlpha(theme().colors.danger, theme().dark ? 0.12 : 0.08)
+              : theme().surfaces.floating.states.hover,
         }
       }
       activeStyle={
         own.activeStyle ?? {
           backgroundColor:
             isDanger() && !theme().terminal
-              ? withAlpha(theme().colors.danger, theme().dark ? 0.24 : 0.16)
-              : theme().states.press,
+              ? withAlpha(theme().colors.danger, theme().dark ? 0.18 : 0.13)
+              : theme().surfaces.floating.states.press,
         }
       }
       focusVisibleStyle={
@@ -224,10 +224,11 @@ export function MenuItem(props: MenuItemProps): JSX.Element {
       ) : (
         <>
           <If when={Boolean(own.icon)}>
-            {useUiIcon(own.icon!, {
-              size: 14,
-              color: () => (isDanger() ? theme().colors.danger : theme().colors.secondary),
-            })}
+            <UiIcon
+              name={own.icon!}
+              size={14}
+              color={() => (isDanger() ? theme().colors.danger : theme().colors.secondary)}
+            />
           </If>
           <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
             <If when={own.label !== undefined}>
@@ -267,7 +268,7 @@ export function MenuItem(props: MenuItemProps): JSX.Element {
             </Text>
           </If>
           <If when={rest.checked === true}>
-            {useUiIcon('check', { size: 13, color: () => theme().colors.accentText })}
+            <UiIcon name="check" size={13} color={() => theme().colors.accentText} />
           </If>
         </>
       )}

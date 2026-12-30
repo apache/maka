@@ -23,10 +23,11 @@ import {
   STATUS_DOT_RADIUS,
   STATUS_DOT_SIZE,
   capsuleRadius,
+  layeredColor,
   resolveStatusDot,
   type StatusDotTone,
 } from '../tokens/index.ts';
-import { useResolvedTheme, useUiIcon } from '../runtime/context.tsx';
+import { UiIcon, useResolvedTheme } from '../runtime/context.tsx';
 import { Button } from './Button.tsx';
 import {
   resolveBadgeAnchor,
@@ -108,10 +109,11 @@ export function Pill(props: PillProps): JSX.Element {
         <StatusDot tone={props.dot} />
       </If>
       <If when={props.icon !== undefined}>
-        {useUiIcon(props.icon!, {
-          size: props.size === 'sm' ? 11 : 12,
-          color: () => recipe().foregroundColor,
-        })}
+        <UiIcon
+          name={props.icon!}
+          size={props.size === 'sm' ? 11 : 12}
+          color={() => recipe().foregroundColor}
+        />
       </If>
       <Text
         style={{
@@ -161,11 +163,34 @@ export function Pill(props: PillProps): JSX.Element {
     >
       <Button
         testID={props.testID}
-        emphasis="bare"
+        emphasis="default"
+        fill={recipe().backgroundColor}
         disabled={props.disabled}
         selected={props.selected}
         accessibilityLabel={props.accessibilityLabel ?? props.label}
         onPress={props.onPress}
+        hoverStyle={{
+          backgroundColor: theme().terminal
+            ? theme().colors.pressed
+            : layeredColor(
+                recipe().backgroundColor,
+                theme().colors.text,
+                'hover',
+                theme().dark,
+                theme().highContrast,
+              ),
+        }}
+        activeStyle={{
+          backgroundColor: theme().terminal
+            ? theme().colors.pressed
+            : layeredColor(
+                recipe().backgroundColor,
+                theme().colors.text,
+                'press',
+                theme().dark,
+                theme().highContrast,
+              ),
+        }}
         style={[shellStyle(), props.style]}
       >
         {inner()}

@@ -18,11 +18,23 @@
  */
 
 import {
+  MODAL_RADIUS,
+  MODAL_TERMINAL_RADIUS,
+  PILL,
+  compositeSurfaceState,
+  darkBackground,
+  layeredColor,
   lookRadius,
   presetLooks,
+  resolveStateLayers,
   resolveTheme,
+  type Look,
   type ResolvedTheme,
   type SemanticPalette,
+  type StateOverlay,
+  type SurfaceHierarchy,
+  type SurfaceLevel,
+  type SurfaceRecipe,
   type ThemeEnvironment,
 } from '../tokens/index.ts';
 
@@ -37,7 +49,7 @@ export const UI_RUNTIME_CONTRACT_VERSION = 1 as const;
 export const MAKA_UI_RUNTIME_CONTEXTS_KEY = Symbol.for('maka.ui.runtimeContexts');
 
 /**
- * Isolate-wide symbol storing a `WeakMap<contextFactory, UiRuntimeContract>` for root-level
+ * Isolate-wide symbol storing a `WeakMap<contextFactory, RuntimeRegistry>` for root-level
  * fallback lookup when a detached portal or overlay renders outside a nested provider subtree.
  */
 export const MAKA_UI_FALLBACK_RUNTIMES_KEY = Symbol.for('maka.ui.fallbackRuntimes');
@@ -94,9 +106,9 @@ export interface UiRuntimeToastOptions {
 }
 
 export interface UiRuntimeIconProps {
-  readonly size?: number;
+  readonly size?: number | (() => number);
   readonly color?: string | (() => string);
-  readonly filled?: boolean;
+  readonly filled?: boolean | (() => boolean);
 }
 
 export interface UiRuntimeOverlays<Element = unknown> {
@@ -151,6 +163,39 @@ export function resolveSharedContextSlot<Factory extends object, Slot>(
     map.set(factory, slot);
   }
   return slot;
+}
+
+/**
+ * Stack-backed runtime registry so out-of-order root unmount/disposal never resurrects
+ * an already-disposed runtime instance.
+ */
+export type RuntimeRegistry<T> = {
+  register(runtime: T): () => void;
+  current(): T | null;
+  size(): number;
+};
+
+export function createRuntimeRegistry<T>(): RuntimeRegistry<T> {
+  const stack: Array<{ readonly token: symbol; readonly runtime: T }> = [];
+  return {
+    register(runtime: T): () => void {
+      const token = Symbol('maka.ui.runtimeEntry');
+      stack.push({ token, runtime });
+      let disposed = false;
+      return () => {
+        if (disposed) return;
+        disposed = true;
+        const idx = stack.findIndex((entry) => entry.token === token);
+        if (idx !== -1) stack.splice(idx, 1);
+      };
+    },
+    current(): T | null {
+      return stack.length > 0 ? stack[stack.length - 1]!.runtime : null;
+    },
+    size(): number {
+      return stack.length;
+    },
+  };
 }
 
 /**
@@ -268,6 +313,64 @@ export function createUiThemeAdapter(resolved: () => ResolvedTheme): UiRuntimeTh
   };
 }
 
+function rebuildLegacySurface(
+  baseSurface: SurfaceRecipe,
+  background: string,
+  colors: SemanticPalette,
+  borderWidth: number,
+  highContrast: boolean,
+  terminal: boolean,
+): SurfaceRecipe {
+  const isCanvas = baseSurface.level === 'canvas';
+  const surfaceDark = darkBackground(background);
+  const foregrounds = isCanvas
+    ? {
+        text: colors.sidebarText,
+        secondary: colors.sidebarSecondary,
+        muted: colors.sidebarMuted,
+        accentText: colors.sidebarAccentText,
+      }
+    : {
+        text: colors.text,
+        secondary: colors.secondary,
+        muted: colors.muted,
+        accentText: colors.accentText,
+      };
+  const border =
+    baseSurface.level === 'group' || baseSurface.level === 'sheet' || baseSurface.level === 'inline'
+      ? colors.lineSoft
+      : colors.line;
+
+  const stateColor = (state: StateOverlay): string => {
+    if (terminal) return state === 'press' ? colors.pressed : colors.raised;
+    return compositeSurfaceState(background, foregrounds.text, state, surfaceDark, highContrast);
+  };
+  const filledColor = (state: 'hover' | 'press'): string => {
+    if (terminal) return state === 'press' ? colors.pressed : colors.raised;
+    return layeredColor(background, foregrounds.text, state, surfaceDark, highContrast);
+  };
+
+  return {
+    ...baseSurface,
+    background,
+    border,
+    borderWidth,
+    foregrounds,
+    states: {
+      rest: background,
+      quiet: stateColor('quiet'),
+      hover: stateColor('hover'),
+      selected: stateColor('selected'),
+      press: stateColor('press'),
+    },
+    filledStates: {
+      rest: background,
+      hover: filledColor('hover'),
+      press: filledColor('press'),
+    },
+  };
+}
+
 /**
  * Resolves a full `ResolvedTheme` from any `UiRuntimeTheme`, supporting both modern UI roots
  * that expose `theme.resolved()` and legacy hosts that only provide `isDark/colors/radius/lineWidth`.
@@ -293,6 +396,11 @@ export function resolveThemeFromUiTheme(
   });
   if (!theme) return base;
   const c = theme.colors;
+  const lineWidth = theme.lineWidth();
+  const controlRadius = base.terminal ? 8 : theme.radius(PILL);
+  const modalRadius = base.terminal ? MODAL_TERMINAL_RADIUS : theme.radius(MODAL_RADIUS);
+  const sampleRadius = base.terminal ? 0 : theme.radius(8);
+
   const mergedColors: SemanticPalette = {
     ...base.colors,
     background: c.background,
@@ -321,14 +429,101 @@ export function resolveThemeFromUiTheme(
     scrim: c.scrim,
     shadow: c.shadow,
   };
+
+  const legacyBackgrounds: Record<SurfaceLevel, string> = {
+    canvas: c.chrome || c.sidebar,
+    panel: c.panel || c.background,
+    group: c.card || c.surface,
+    sheet: c.sheet || c.surface,
+    inline: c.cardRaised || c.raised,
+    floating: c.floating || c.surface,
+    modal: c.floating || c.sheet || c.surface,
+  };
+
+  const surfaces: SurfaceHierarchy = {
+    canvas: rebuildLegacySurface(
+      base.surfaces.canvas,
+      legacyBackgrounds.canvas,
+      mergedColors,
+      lineWidth,
+      base.highContrast,
+      base.terminal,
+    ),
+    panel: rebuildLegacySurface(
+      base.surfaces.panel,
+      legacyBackgrounds.panel,
+      mergedColors,
+      lineWidth,
+      base.highContrast,
+      base.terminal,
+    ),
+    group: rebuildLegacySurface(
+      base.surfaces.group,
+      legacyBackgrounds.group,
+      mergedColors,
+      lineWidth,
+      base.highContrast,
+      base.terminal,
+    ),
+    sheet: rebuildLegacySurface(
+      base.surfaces.sheet,
+      legacyBackgrounds.sheet,
+      mergedColors,
+      lineWidth,
+      base.highContrast,
+      base.terminal,
+    ),
+    inline: rebuildLegacySurface(
+      base.surfaces.inline,
+      legacyBackgrounds.inline,
+      mergedColors,
+      lineWidth,
+      base.highContrast,
+      base.terminal,
+    ),
+    floating: rebuildLegacySurface(
+      base.surfaces.floating,
+      legacyBackgrounds.floating,
+      mergedColors,
+      lineWidth,
+      base.highContrast,
+      base.terminal,
+    ),
+    modal: rebuildLegacySurface(
+      base.surfaces.modal,
+      legacyBackgrounds.modal,
+      mergedColors,
+      lineWidth,
+      base.highContrast,
+      base.terminal,
+    ),
+  };
+
+  const adaptedLook: Look = {
+    ...base.look,
+    cssVars: {
+      ...base.look.cssVars,
+      theme: {
+        ...base.look.cssVars.theme,
+        radius: sampleRadius,
+        'border-width': lineWidth,
+      },
+    },
+  };
+
   return {
     ...base,
+    look: adaptedLook,
     dark,
     appearance: dark ? 'dark' : 'light',
     colors: mergedColors,
+    surfaces,
+    states: resolveStateLayers(mergedColors, dark, base.highContrast, base.terminal),
     geometry: {
       ...base.geometry,
-      lineWidth: theme.lineWidth(),
+      controlRadius,
+      modalRadius,
+      lineWidth,
     },
   };
 }

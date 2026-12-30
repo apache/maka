@@ -23,8 +23,8 @@ import {
   FONT_WEIGHTS,
   MakaUiProvider,
   Surface,
+  UiIcon,
   useResolvedTheme,
-  useUiIcon,
   type UiRuntimeContract,
 } from '@maka-agent/ui';
 import type {
@@ -78,10 +78,11 @@ function BrowserToolCardBody(props: {
         gap: 10,
       }}
     >
-      {useUiIcon('globe', {
-        size: 14,
-        color: () => (payload.ok ? theme().colors.accentText : theme().colors.warning),
-      })}
+      <UiIcon
+        name="globe"
+        size={14}
+        color={() => (payload.ok ? theme().colors.accentText : theme().colors.warning)}
+      />
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
         <Text
           style={{

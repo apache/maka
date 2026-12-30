@@ -19,7 +19,7 @@
 
 import { Text, View, type JSX, type ViewStyle } from 'nsh';
 import { FONT_WEIGHTS, resolveCornerRadius } from '../tokens/index.ts';
-import { useResolvedTheme, useUiIcon } from '../runtime/context.tsx';
+import { UiIcon, useResolvedTheme } from '../runtime/context.tsx';
 import { Button, IconButton } from './Button.tsx';
 import {
   resolveCalloutRecipe,
@@ -96,10 +96,11 @@ export function EmptyState(props: EmptyStateProps): JSX.Element {
             justifyContent: 'center',
           }}
         >
-          {useUiIcon(props.icon ?? callout().defaultIcon, {
-            size: compact() ? 16 : 20,
-            color: () => callout().accentColor,
-          })}
+          <UiIcon
+            name={props.icon ?? callout().defaultIcon}
+            size={compact() ? 16 : 20}
+            color={() => callout().accentColor}
+          />
         </View>
       </If>
       <Text
@@ -207,10 +208,11 @@ export function Callout(props: CalloutProps): JSX.Element {
       ]}
     >
       <View style={{ paddingTop: 2, flexShrink: 0 }}>
-        {useUiIcon(props.icon ?? recipe().defaultIcon, {
-          size: 14,
-          color: () => recipe().accentColor,
-        })}
+        <UiIcon
+          name={props.icon ?? recipe().defaultIcon}
+          size={14}
+          color={() => recipe().accentColor}
+        />
       </View>
       <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
         <If when={Boolean(props.title)}>

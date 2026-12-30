@@ -24,6 +24,7 @@ import {
   actionPressColorOf,
   alphaHex,
   capsuleRadius,
+  compositeOver,
   concentricRadius,
   contrast,
   layeredColor,
@@ -121,20 +122,47 @@ export function resolveOnSolidColor(
   return { fill: adjustedFill, foreground: best.fg };
 }
 
+/** Flattens an optional `#rrggbbaa` overlay against an opaque backdrop for WCAG checks. */
+export function resolveOpaqueLayer(layer: string | undefined, backdrop: string): string {
+  if (!layer || layer === 'transparent') return backdrop;
+  const trimmed = layer.trim();
+  if (trimmed.length === 9 && trimmed.startsWith('#')) {
+    return compositeOver(trimmed, backdrop);
+  }
+  return trimmed;
+}
+
+/**
+ * Ensures a semantic text color (e.g. danger label) maintains WCAG contrast across every
+ * supplied opaque background state (rest, selected, hover, press).
+ */
+export function resolveReadableToneAcross(
+  toneColor: string,
+  surfaceBackgrounds: readonly string[],
+  theme: Pick<ResolvedTheme, 'dark' | 'highContrast'>,
+): string {
+  const minContrast = theme.highContrast ? 7.0 : 4.5;
+  const worst = (fg: string) =>
+    surfaceBackgrounds.reduce(
+      (acc, bg) => Math.min(acc, contrast(fg, bg)),
+      Number.POSITIVE_INFINITY,
+    );
+  if (worst(toneColor) >= minContrast) return toneColor;
+  const toward = theme.dark ? '#ffffff' : '#0d1016';
+  for (let step = 1; step <= 25; step += 1) {
+    const candidate = mix(toneColor, toward, step * 0.04);
+    if (worst(candidate) >= minContrast) return candidate;
+  }
+  return toward;
+}
+
 /** Ensures a semantic text color (e.g. danger label) stays legible on a given opaque surface. */
 export function resolveReadableToneForeground(
   toneColor: string,
   surfaceBackground: string,
   theme: Pick<ResolvedTheme, 'dark' | 'highContrast'>,
 ): string {
-  const minContrast = theme.highContrast ? 7.0 : 4.5;
-  if (contrast(toneColor, surfaceBackground) >= minContrast) return toneColor;
-  const toward = theme.dark ? '#ffffff' : '#0d1016';
-  for (let step = 1; step <= 10; step += 1) {
-    const candidate = mix(toneColor, toward, step * 0.08);
-    if (contrast(candidate, surfaceBackground) >= minContrast) return candidate;
-  }
-  return toward;
+  return resolveReadableToneAcross(toneColor, [surfaceBackground], theme);
 }
 
 /**
@@ -274,6 +302,7 @@ export function resolveButtonRecipe(
 
   if (emphasis === 'default') {
     const baseFill = input.fill ?? theme.surfaces.inline.background;
+    const selectedBg = !terminal ? theme.surfaces.sheet.background : baseFill;
     const hoverBg = terminal
       ? c.pressed
       : layeredColor(
@@ -296,7 +325,7 @@ export function resolveButtonRecipe(
       terminal && disabled
         ? c.muted
         : tone === 'danger'
-          ? resolveReadableToneForeground(c.danger, baseFill, theme)
+          ? resolveReadableToneAcross(c.danger, [baseFill, selectedBg, hoverBg, pressBg], theme)
           : c.text;
     return {
       emphasis,
@@ -306,7 +335,7 @@ export function resolveButtonRecipe(
       paddingHorizontal,
       paddingVertical,
       borderRadius,
-      backgroundColor: selected && !terminal ? theme.surfaces.sheet.background : baseFill,
+      backgroundColor: selected ? selectedBg : baseFill,
       hoverBackgroundColor: hoverBg,
       pressBackgroundColor: pressBg,
       borderColor:
@@ -323,15 +352,35 @@ export function resolveButtonRecipe(
   }
 
   if (emphasis === 'subtle') {
-    const surfaceBg = theme.surfaces.panel.background;
+    const panelBg = theme.surfaces.panel.background;
+    const groupBg = theme.surfaces.group.background;
+    const selectedBg = theme.surfaces.group.states.selected;
+    const hoverBg =
+      tone === 'danger' && !terminal
+        ? withAlpha(c.danger, theme.dark ? 0.12 : 0.08)
+        : theme.states.quiet;
+    const pressBg =
+      tone === 'danger' && !terminal
+        ? withAlpha(c.danger, theme.dark ? 0.18 : 0.13)
+        : theme.states.press;
     const fg =
       terminal && disabled
         ? c.muted
         : tone === 'danger'
-          ? resolveReadableToneForeground(c.danger, surfaceBg, theme)
-          : selected
-            ? c.text
-            : c.text;
+          ? resolveReadableToneAcross(
+              c.danger,
+              [
+                panelBg,
+                groupBg,
+                resolveOpaqueLayer(selectedBg, groupBg),
+                resolveOpaqueLayer(hoverBg, panelBg),
+                resolveOpaqueLayer(pressBg, panelBg),
+                resolveOpaqueLayer(hoverBg, groupBg),
+                resolveOpaqueLayer(pressBg, groupBg),
+              ],
+              theme,
+            )
+          : c.text;
     return {
       emphasis,
       tone,
@@ -340,15 +389,9 @@ export function resolveButtonRecipe(
       paddingHorizontal,
       paddingVertical,
       borderRadius,
-      backgroundColor: selected ? theme.surfaces.group.states.selected : undefined,
-      hoverBackgroundColor:
-        tone === 'danger' && !terminal
-          ? withAlpha(c.danger, theme.dark ? 0.14 : 0.08)
-          : theme.states.quiet,
-      pressBackgroundColor:
-        tone === 'danger' && !terminal
-          ? withAlpha(c.danger, theme.dark ? 0.22 : 0.14)
-          : theme.states.press,
+      backgroundColor: selected ? selectedBg : undefined,
+      hoverBackgroundColor: hoverBg,
+      pressBackgroundColor: pressBg,
       borderColor: undefined,
       borderWidth: 0,
       foregroundColor: fg,
@@ -362,12 +405,35 @@ export function resolveButtonRecipe(
   }
 
   if (emphasis === 'quiet') {
-    const surfaceBg = theme.surfaces.panel.background;
+    const panelBg = theme.surfaces.panel.background;
+    const groupBg = theme.surfaces.group.background;
+    const selectedBg = theme.states.selected;
+    const hoverBg =
+      tone === 'danger' && !terminal
+        ? withAlpha(c.danger, theme.dark ? 0.12 : 0.08)
+        : theme.states.hover;
+    const pressBg =
+      tone === 'danger' && !terminal
+        ? withAlpha(c.danger, theme.dark ? 0.18 : 0.13)
+        : theme.states.press;
     const fg =
       terminal && disabled
         ? c.muted
         : tone === 'danger'
-          ? resolveReadableToneForeground(c.danger, surfaceBg, theme)
+          ? resolveReadableToneAcross(
+              c.danger,
+              [
+                panelBg,
+                groupBg,
+                resolveOpaqueLayer(selectedBg, panelBg),
+                resolveOpaqueLayer(selectedBg, groupBg),
+                resolveOpaqueLayer(hoverBg, panelBg),
+                resolveOpaqueLayer(pressBg, panelBg),
+                resolveOpaqueLayer(hoverBg, groupBg),
+                resolveOpaqueLayer(pressBg, groupBg),
+              ],
+              theme,
+            )
           : selected
             ? c.accentText
             : c.secondary;
@@ -379,15 +445,9 @@ export function resolveButtonRecipe(
       paddingHorizontal,
       paddingVertical,
       borderRadius,
-      backgroundColor: selected ? theme.states.selected : undefined,
-      hoverBackgroundColor:
-        tone === 'danger' && !terminal
-          ? withAlpha(c.danger, theme.dark ? 0.14 : 0.08)
-          : theme.states.hover,
-      pressBackgroundColor:
-        tone === 'danger' && !terminal
-          ? withAlpha(c.danger, theme.dark ? 0.22 : 0.14)
-          : theme.states.press,
+      backgroundColor: selected ? selectedBg : undefined,
+      hoverBackgroundColor: hoverBg,
+      pressBackgroundColor: pressBg,
       borderColor: undefined,
       borderWidth: 0,
       foregroundColor: fg,

@@ -21,10 +21,17 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { presetLooks, resolveTheme } from '@maka-agent/ui/tokens';
+import {
+  PILL,
+  MODAL_RADIUS,
+  presetLooks,
+  resolveCornerRadius,
+  resolveTheme,
+} from '@maka-agent/ui/tokens';
 import {
   MAKA_UI_RUNTIME_CONTEXTS_KEY,
   UI_RUNTIME_CONTRACT_VERSION,
+  createRuntimeRegistry,
   createUiThemeAdapter,
   resolveSharedContextSlot,
   resolveThemeFromUiTheme,
@@ -102,30 +109,71 @@ test('resolveThemeFromUiTheme returns host resolved() directly and falls back cl
   const adapter = createUiThemeAdapter(() => full);
   assert.equal(resolveThemeFromUiTheme(adapter), full);
 
-  // Legacy UiTheme without resolved()
+  // Legacy UiTheme without resolved() must preserve surfaces.*, radius(), and lineWidth()
   const legacyTheme = {
-    isDark: () => true,
+    isDark: () => false,
     colors: {
       ...full.colors,
-      background: '#111111',
-      text: '#eeeeee',
-      chrome: '#0d0d0d',
-      panel: '#111111',
-      sheet: '#1a1a1a',
-      card: '#1a1a1a',
-      cardRaised: '#222222',
-      floating: '#1a1a1a',
-      floatingRaised: '#222222',
+      background: '#f5efe6',
+      text: '#1f1b16',
+      chrome: '#ede6da',
+      panel: '#f5efe6',
+      sheet: '#faf6ef',
+      card: '#f2ebe0',
+      cardRaised: '#e8dfd0',
+      floating: '#fffdf9',
+      floatingRaised: '#e8dfd0',
     },
-    radius: (n) => n,
+    radius: (n) => (n >= PILL ? 16 : n * 2),
     lineWidth: () => 2,
   };
   const derived = resolveThemeFromUiTheme(legacyTheme);
-  assert.equal(derived.dark, true);
-  assert.equal(derived.appearance, 'dark');
-  assert.equal(derived.colors.background, '#111111');
-  assert.equal(derived.colors.text, '#eeeeee');
+  assert.equal(derived.dark, false);
+  assert.equal(derived.appearance, 'light');
+  assert.equal(derived.colors.background, '#f5efe6');
+  assert.equal(derived.colors.text, '#1f1b16');
+  assert.equal(derived.surfaces.canvas.background, '#ede6da');
+  assert.equal(derived.surfaces.panel.background, '#f5efe6');
+  assert.equal(derived.surfaces.group.background, '#f2ebe0');
+  assert.equal(derived.surfaces.sheet.background, '#faf6ef');
+  assert.equal(derived.surfaces.inline.background, '#e8dfd0');
+  assert.equal(derived.surfaces.floating.background, '#fffdf9');
+  assert.equal(derived.surfaces.modal.background, '#fffdf9');
+  assert.equal(derived.surfaces.sheet.states.rest, '#faf6ef');
+  assert.equal(derived.surfaces.floating.borderWidth, 2);
   assert.equal(derived.geometry.lineWidth, 2);
+  assert.equal(derived.geometry.controlRadius, 16);
+  assert.equal(derived.geometry.modalRadius, MODAL_RADIUS * 2);
+  assert.equal(resolveCornerRadius(derived.look, { kind: 'row' }), 16);
+});
+
+test('createRuntimeRegistry handles out-of-order disposal without resurrecting unmounted runtimes', () => {
+  const registry = createRuntimeRegistry();
+  const rtA = { id: 'A' };
+  const rtB = { id: 'B' };
+  const rtC = { id: 'C' };
+
+  assert.equal(registry.current(), null);
+  const disposeA = registry.register(rtA);
+  assert.equal(registry.current(), rtA);
+  const disposeB = registry.register(rtB);
+  assert.equal(registry.current(), rtB);
+
+  // Out-of-order unmount: A unmounts before B -> B stays active, and when B unmounts A must NOT come back.
+  disposeA();
+  assert.equal(registry.current(), rtB);
+  assert.equal(registry.size(), 1);
+  disposeB();
+  assert.equal(registry.current(), null);
+  assert.equal(registry.size(), 0);
+
+  // Idempotent double-dispose must not disturb newer registrations.
+  const disposeC = registry.register(rtC);
+  disposeA();
+  disposeB();
+  assert.equal(registry.current(), rtC);
+  disposeC();
+  assert.equal(registry.current(), null);
 });
 
 test('pure runtime contract module stays free of NSH runtime imports', () => {

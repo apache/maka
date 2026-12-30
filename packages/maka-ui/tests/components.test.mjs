@@ -35,6 +35,7 @@ import {
   createDelayedLoadingController,
   resolveBadgeAnchor,
   resolveButtonRecipe,
+  resolveOpaqueLayer,
   resolveCalloutRecipe,
   resolvePillRecipe,
   resolveSegmentedRecipe,
@@ -101,11 +102,50 @@ test('orthogonal Button emphasis x tone matrix maintains WCAG contrast across al
         }
 
         if (emphasis === 'default' && tone === 'danger') {
-          assert.ok(recipe.backgroundColor);
-          assert.ok(
-            contrast(recipe.foregroundColor, recipe.backgroundColor) >= minRatio,
-            `${label} default+danger rest contrast below ${minRatio}`,
-          );
+          const selectedRecipe = resolveButtonRecipe(theme, {
+            emphasis,
+            tone,
+            selected: true,
+          });
+          for (const [stateName, bg] of [
+            ['rest', recipe.backgroundColor],
+            ['selected', selectedRecipe.backgroundColor],
+            ['hover', recipe.hoverBackgroundColor],
+            ['press', recipe.pressBackgroundColor],
+          ]) {
+            assert.ok(bg, `${label} default+danger ${stateName} needs fill`);
+            const ratio = contrast(recipe.foregroundColor, bg);
+            assert.ok(
+              ratio >= minRatio,
+              `${label} default+danger ${stateName} contrast below ${minRatio}: ${ratio.toFixed(2)}`,
+            );
+          }
+        }
+
+        if ((emphasis === 'subtle' || emphasis === 'quiet') && tone === 'danger') {
+          const selectedRecipe = resolveButtonRecipe(theme, {
+            emphasis,
+            tone,
+            selected: true,
+          });
+          for (const backdrop of [
+            theme.surfaces.panel.background,
+            theme.surfaces.group.background,
+          ]) {
+            for (const [stateName, layer] of [
+              ['rest', recipe.backgroundColor],
+              ['selected', selectedRecipe.backgroundColor],
+              ['hover', recipe.hoverBackgroundColor],
+              ['press', recipe.pressBackgroundColor],
+            ]) {
+              const opaqueBg = resolveOpaqueLayer(layer, backdrop);
+              const ratio = contrast(recipe.foregroundColor, opaqueBg);
+              assert.ok(
+                ratio >= minRatio,
+                `${label} ${emphasis}+danger ${stateName} on ${backdrop} contrast below ${minRatio}: ${ratio.toFixed(2)}`,
+              );
+            }
+          }
         }
 
         if (emphasis === 'bare') {
@@ -306,4 +346,16 @@ test('pure component recipes stay zero-NSH and pilot plugin BrowserToolCard has 
   const pilotSrc = readFileSync(pilotFile, 'utf8');
   assert.equal(/workbench\/app\//.test(pilotSrc), false);
   assert.ok(/from\s+['"]@maka-agent\/ui['"]/.test(pilotSrc));
+
+  // Verify interactive ListRow stretches Button inner wrapper to full width so trailing aligns to end.
+  const layoutSrc = readFileSync(
+    fileURLToPath(new URL('../src/components/Layout.tsx', import.meta.url)),
+    'utf8',
+  );
+  const buttonSrc = readFileSync(
+    fileURLToPath(new URL('../src/components/Button.tsx', import.meta.url)),
+    'utf8',
+  );
+  assert.ok(/fullWidth/.test(layoutSrc));
+  assert.ok(/own\.fullWidth \? \{ flexGrow: 1, width: '100%' \}/.test(buttonSrc));
 });

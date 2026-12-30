@@ -38,7 +38,7 @@ import {
   type SwitchProps as BaseSwitchProps,
 } from 'nsh/base';
 import { FONT_WEIGHTS, resolveCornerRadius } from '../tokens/index.ts';
-import { useResolvedTheme, useUiIcon, useUiOverlays, useUiShared } from '../runtime/context.tsx';
+import { UiIcon, useResolvedTheme, useUiOverlays, useUiShared } from '../runtime/context.tsx';
 import { resolveSegmentedRecipe, resolveSwitchRecipe } from './recipes.ts';
 
 export type SwitchProps = Omit<BaseSwitchProps, 'onChange'> & {
@@ -257,7 +257,7 @@ export function Select<T extends string = string>(props: SelectProps<T>): JSX.El
         >
           {chosen ? chosen.label : (rest.placeholder ?? '')}
         </Text>
-        {useUiIcon('chevronDown', { size: 12, color: () => t.colors.muted })}
+        <UiIcon name="chevronDown" size={12} color={() => t.colors.muted} />
       </View>
     );
   };
@@ -339,7 +339,7 @@ export function Select<T extends string = string>(props: SelectProps<T>): JSX.El
                 </If>
               </View>
               <If when={isSelected}>
-                {useUiIcon('check', { size: 13, color: () => t.colors.accentText })}
+                <UiIcon name="check" size={13} color={() => t.colors.accentText} />
               </If>
             </View>
           );
@@ -467,13 +467,15 @@ export function SegmentedControl<T extends string = string>(
               ]}
             >
               <If when={Boolean(option().icon)}>
-                {useUiIcon(option().icon!, {
-                  size: 13,
-                  color: () =>
+                <UiIcon
+                  name={option().icon!}
+                  size={13}
+                  color={() =>
                     isSelected()
                       ? recipe().selectedForegroundColor
-                      : recipe().unselectedForegroundColor,
-                })}
+                      : recipe().unselectedForegroundColor
+                  }
+                />
               </If>
               <Text
                 style={[
