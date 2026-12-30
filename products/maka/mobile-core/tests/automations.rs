@@ -264,9 +264,7 @@ fn host_queries(
                     call.reply(Ok(json!({"value": page})));
                 }
                 "list" => {
-                    call.reply(Err(
-                        format!("unexpected schedule list query: {input}").into()
-                    ));
+                    call.reply(Err(format!("unexpected schedule list query: {input}")));
                 }
                 "get" => {
                     let id = input["taskId"].as_str().unwrap_or("");
