@@ -43,7 +43,6 @@ const MARK = 16;
 const bubble =
   'M5 1.8h6a3.7 3.7 0 0 1 3.7 3.7v2.7a3.7 3.7 0 0 1-3.7 3.7H7.8l-3 2.7c-.5.4-1.1.1-1.1-.5v-2.5A3.7 3.7 0 0 1 1.3 8.2V5.5A3.7 3.7 0 0 1 5 1.8z';
 const question = 'M6.4 5.4a1.65 1.65 0 1 1 2.3 1.5c-.5.2-.7.45-.7.9';
-const roomTail = 'M3.2 13v8.3c0 .7.8 1 1.3.5L9.5 17z';
 
 const paths = new Map<string, Path2D>();
 function path(d: string): Path2D {
@@ -220,99 +219,6 @@ export function SidebarStatusMark(props: {
         }
       >
         <Icon name="check" size={size} color={C.muted} />
-      </If>
-    </View>
-  );
-}
-
-const seatLayouts: readonly (readonly (readonly [number, number])[])[] = [
-  [
-    [6, 10],
-    [14, 10],
-  ],
-  [
-    [10, 6],
-    [6, 14],
-    [14, 14],
-  ],
-  [
-    [6, 6],
-    [14, 6],
-    [6, 14],
-    [14, 14],
-  ],
-];
-
-/** A room's own tile: quiet when read, filled with its color as a bubble when something is new. */
-export function SidebarRoomTile(props: {
-  id(): string;
-  color(): string;
-  unread(): boolean;
-  kind(): Exclude<SidebarStatusKind, 'unread' | 'done'> | null;
-  visible?: () => boolean;
-}) {
-  const seats = () => seatLayouts[identityIndex(props.id()) % seatLayouts.length]!;
-  const working = () => props.kind() === 'working';
-  const badge = () => {
-    const kind = props.kind();
-    return kind === 'working' ? null : kind;
-  };
-  return (
-    <View style={{ width: 20, height: 20, flexShrink: 0 }}>
-      <Canvas
-        accessibilityElementsHidden
-        style={[
-          { position: 'absolute', left: -2, top: -2, width: 24, height: 26 },
-          { pointerEvents: 'none' },
-        ]}
-        draw={(cx) => {
-          cx.translate(2, 2);
-          const full = props.unread();
-          cx.fillStyle = props.color();
-          if (full) cx.fill(path(roomTail));
-          else cx.globalAlpha = isDark() ? 0.2 : 0.14;
-          cx.beginPath();
-          cx.roundRect(0, 0, 20, 20, 6);
-          cx.fill();
-          cx.globalAlpha = 1;
-          if (full) cx.fillStyle = C.chrome;
-          seats().forEach(([x, y], index) => {
-            if (working() && index === 0) return;
-            cx.globalAlpha = working() ? 0.4 : 1;
-            dotAt(cx, x, y, 2.9);
-          });
-          cx.globalAlpha = 1;
-          if (badge()) {
-            cx.fillStyle = C.chrome;
-            dotAt(cx, 18, 2, 6.8);
-          }
-        }}
-      />
-      <If when={working()}>
-        <View
-          accessibilityElementsHidden
-          style={{
-            position: 'absolute',
-            left: seats()[0]![0] - 2.9,
-            top: seats()[0]![1] - 2.9,
-            width: 5.8,
-            height: 5.8,
-            borderRadius: 2.9,
-            backgroundColor: props.unread() ? C.chrome : props.color(),
-            animationName: (props.visible?.() ?? true) && !reduceMotion() ? 'pulse' : 'none',
-            animationDuration: SIDEBAR_SPIN_MS,
-            animationTimingFunction: 'ease-in-out',
-            animationIterationCount: 'infinite',
-            animationFrameRate: 30,
-          }}
-        />
-      </If>
-      <If when={badge()}>
-        {(kind) => (
-          <View style={{ position: 'absolute', right: -4, top: -4 }}>
-            <SidebarStatusMark kind={kind} size={12} />
-          </View>
-        )}
       </If>
     </View>
   );

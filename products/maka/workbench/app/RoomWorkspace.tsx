@@ -30,6 +30,7 @@ import {
   Storage,
   reduceMotion,
   Scroll,
+  type ScrollRef,
   signal,
   Text,
   untracked,
@@ -152,14 +153,15 @@ import {
   type RoomComposerHandle,
   type RoomComposerPromptAction,
 } from './RoomComposer';
-import { SidebarFoldRow, SidebarSectionChevron } from './SidebarFoldRow';
 import {
-  assignIdentityColors,
-  identityColor,
-  type IdentityColors,
-  SidebarRoomTile,
-  SidebarStatusMark,
-} from './SidebarStatusMark';
+  SIDEBAR_STACK_GAP,
+  SidebarFoldRow,
+  SidebarSectionChevron,
+  SidebarStackEdge,
+  SidebarStackedRows,
+} from './SidebarFoldRow';
+import { SidebarRoomIcon } from './SidebarRoomIcon';
+import { SidebarStatusMark } from './SidebarStatusMark';
 import { RoomMessageRow } from './RoomMessageRow';
 import { RoomRemovalDialog, type RoomRemoval } from './RoomRemovalDialog';
 import { exportMessageFromRoomMessage } from './messageExport';
@@ -407,6 +409,9 @@ export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDire
 type RoomRow = AgentSession | JoinedRoom;
 const roomId = (room: RoomRow) => ('membershipId' in room ? room.sessionId : room.id);
 const ROOM_LIMIT = 5;
+// Hiding two or three rows saves less than the extra press costs.
+const ROOM_FOLD_FROM = 9;
+const ROOM_ROWS_BELOW = 5.5;
 
 export function createRoomWorkspace(options: {
   deploymentRevision?: () => number | undefined;
@@ -1221,12 +1226,7 @@ export function createRoomWorkspace(options: {
             }}
             focusStyle={quietFocusStyle()}
           >
-            <SidebarRoomTile
-              id={() => roomId(room())}
-              color={() => identityColor(roomColors(), roomId(room()))}
-              unread={unread}
-              kind={kind}
-            />
+            <SidebarRoomIcon title={() => room().title} unread={unread} kind={kind} />
             <Text
               onTextLayout={({ lines }) =>
                 clipped.set(lines.length > 1 || lines[0]?.text.trimEnd() !== room().title.trimEnd())
@@ -1270,45 +1270,64 @@ export function createRoomWorkspace(options: {
   const headerHovered = signal(false);
   /** Rooms shared by others sit in the same list; a globe at the end of the row tells them. */
   const roomRows = computed<RoomRow[]>(() => [...browser.sessions(), ...sharedRooms()]);
-  const roomColors = computed((known?: IdentityColors) =>
-    assignIdentityColors(roomRows().map(roomId), known),
-  );
-  /** The fold opens downward from its own row; the room on screen stays below it when closed. */
+  /** What stays out of the fold keeps its place in the order, below the edge the others lie under. */
   const foldedRooms = computed(() => {
-    const always = (item: RoomRow, index: number) =>
-      index < ROOM_LIMIT ||
-      item.activity === 'waiting' ||
-      ('pinned' in item && Boolean(item.pinned));
     const list = roomRows();
-    const above = list.filter(always);
-    const rest = list.filter((item, index) => !always(item, index));
+    const pinned = list.filter((item) => 'pinned' in item && item.pinned).length;
+    const head = list.length < ROOM_FOLD_FROM ? list.length : Math.max(ROOM_LIMIT, pinned);
     const id = currentRoomId();
-    return { above, rest, below: allRooms() ? rest : rest.filter((item) => roomId(item) === id) };
+    const rest = list.slice(head);
+    const runs: { key: string; stays: boolean; rooms: RoomRow[] }[] = [];
+    for (const item of rest) {
+      const stays =
+        roomId(item) === id ||
+        item.activity === 'waiting' ||
+        ('hasUnread' in item && item.hasUnread);
+      const last = runs.at(-1);
+      if (last && last.stays === stays) last.rooms.push(item);
+      else runs.push({ key: `${stays}:${roomId(item)}`, stays, rooms: [item] });
+    }
+    const hidden = runs.reduce((sum, run) => sum + (run.stays ? 0 : run.rooms.length), 0);
+    return { above: list.slice(0, head), rest, runs, hidden };
   });
+  const foldable = () => foldedRooms().hidden > 0;
   const moreRooms = () => browser.hasMore() && (allRooms() || foldedRooms().rest.length === 0);
-  const roomList = () => (
-    <If when={roomRows().length > 0}>
+  // A finger needs a whole row to press, and a terminal has no half rows.
+  const stacked = () => platform.idiom !== 'terminal' && !isTouchIdiom();
+  const foldLabel = () =>
+    allRooms() ? tr('Show less') : tr('{count} more rooms', { count: foldedRooms().hidden });
+  const toggleRooms = () => {
+    animateDisclosure();
+    allRooms.set(!allRooms());
+  };
+  const roomsAbove = () => (
+    <>
       <Each of={foldedRooms().above} key={roomId}>
         {(room) => roomRow(room)}
       </Each>
-      <If when={foldedRooms().rest.length > 0}>
-        <SidebarFoldRow
-          label={
-            allRooms()
-              ? tr('Show less')
-              : tr('{count} more rooms', {
-                  count: foldedRooms().rest.length - foldedRooms().below.length,
-                })
-          }
-          open={allRooms()}
-          toggle={() => {
-            animateDisclosure();
-            allRooms.set(!allRooms());
-          }}
-        />
+      <If when={foldable()}>
+        <If
+          when={stacked()}
+          else={<SidebarFoldRow label={foldLabel()} open={allRooms()} toggle={toggleRooms} />}
+        >
+          <View style={{ height: allRooms() ? 0 : SIDEBAR_STACK_GAP }} />
+        </If>
       </If>
-      <Each of={foldedRooms().below} key={roomId}>
-        {(room) => roomRow(room)}
+    </>
+  );
+  const roomsBelow = () => (
+    <>
+      <Each of={foldedRooms().runs} key={(run) => run.key}>
+        {(run) => (
+          <SidebarStackedRows
+            open={run().stays || allRooms()}
+            height={run().rooms.length * sidebarRowHeight()}
+          >
+            <Each of={run().rooms} key={roomId}>
+              {(room) => roomRow(room)}
+            </Each>
+          </SidebarStackedRows>
+        )}
       </Each>
       <If when={moreRooms()}>
         <SidebarFoldRow
@@ -1318,28 +1337,35 @@ export function createRoomWorkspace(options: {
           toggle={() => void browser.loadMore()}
         />
       </If>
-    </If>
+      <If when={showRoomsLoading()}>
+        <View style={{ height: sidebarRowHeight(), justifyContent: 'center' }}>
+          <LoadingIndicator />
+        </View>
+      </If>
+    </>
   );
-  const roomListHeight = () =>
-    (foldedRooms().above.length +
-      foldedRooms().below.length +
-      (foldedRooms().rest.length > 0 ? 1 : 0) +
-      (moreRooms() ? 1 : 0)) *
-    sidebarRowHeight();
+  const foldHeight = () => {
+    if (!foldable()) return 0;
+    if (!stacked()) return sidebarRowHeight();
+    return allRooms() ? 0 : SIDEBAR_STACK_GAP;
+  };
+  const roomsBelowHeight = () => {
+    const { rest, hidden } = foldedRooms();
+    const rows = rest.length - (allRooms() ? 0 : hidden);
+    return (rows + (moreRooms() ? 1 : 0) + (showRoomsLoading() ? 1 : 0)) * sidebarRowHeight();
+  };
 
   const browserErrorHeight = signal(88);
   const joinedErrorHeight = signal(88);
-  const navigationContentHeight = () => {
-    if (!expanded()) return 0;
-    const parts: number[] = [];
-    if (!appUpdater.isInstalling() && Boolean(browser.error())) parts.push(browserErrorHeight());
-    if (Boolean(joinedError())) parts.push(joinedErrorHeight());
-    const rooms = roomListHeight();
-    if (rooms > 0) parts.push(rooms);
-    if (showRoomsLoading()) parts.push(sidebarRowHeight());
-    if (parts.length === 0) return 0;
-    return parts.reduce((sum, item) => sum + item, 0);
-  };
+  const noticesHeight = () =>
+    (!appUpdater.isInstalling() && Boolean(browser.error()) ? browserErrorHeight() : 0) +
+    (Boolean(joinedError()) ? joinedErrorHeight() : 0);
+  const edgeTop = () => noticesHeight() + foldedRooms().above.length * sidebarRowHeight();
+  const roomsAboveHeight = () => edgeTop() + foldHeight();
+  const navigationContentHeight = () =>
+    expanded()
+      ? roomsAboveHeight() + Math.min(roomsBelowHeight(), sidebarRowHeight() * ROOM_ROWS_BELOW)
+      : 0;
 
   const navigationView = (layout?: {
     contentHeight?: () => number | undefined;
@@ -1347,7 +1373,7 @@ export function createRoomWorkspace(options: {
     scrollbarInset?: () => { left?: number; right?: number } | undefined;
     listMarginEnd?: number;
   }) => {
-    const body = () => (
+    const above = () => (
       <>
         <If when={!appUpdater.isInstalling() && Boolean(browser.error())}>
           <View
@@ -1383,18 +1409,40 @@ export function createRoomWorkspace(options: {
             />
           </View>
         </If>
-        {roomList()}
-        <If when={showRoomsLoading()}>
-          <View style={{ height: sidebarRowHeight(), justifyContent: 'center' }}>
-            <LoadingIndicator />
-          </View>
-        </If>
+        {roomsAbove()}
       </>
+    );
+    const edge = () => (
+      <If when={foldable() && stacked()}>
+        <SidebarStackEdge
+          label={foldLabel()}
+          open={allRooms()}
+          top={edgeTop()}
+          toggle={toggleRooms}
+        />
+      </If>
     );
     const listHeight = () => {
       const limit = layout?.contentHeight?.();
       return limit === undefined ? undefined : Math.min(navigationContentHeight(), limit);
     };
+    // The first rooms and the edge stay in place while the rest scrolls, unless the window is too
+    // low to leave the rest any room.
+    const held = () =>
+      listHeight()! - roomsAboveHeight() >= Math.min(roomsBelowHeight(), sidebarRowHeight() * 2.6);
+    let rest: ScrollRef | undefined;
+    let restOffset = 0;
+    const scrollStyle = () => ({
+      contentStyle: layout?.contentStyle?.(),
+      scrollbarInset: layout?.scrollbarInset?.(),
+    });
+    const whole = () => (
+      <View>
+        {above()}
+        {roomsBelow()}
+        {edge()}
+      </View>
+    );
     return (
       <HostProvider value={host}>
         <View
@@ -1496,19 +1544,57 @@ export function createRoomWorkspace(options: {
             </Menu>
           </View>
           <If when={expanded()}>
-            <If when={listHeight() !== undefined} else={<View>{body()}</View>}>
-              <Scroll
-                style={{
-                  height: listHeight()!,
-                  minHeight: 0,
-                  marginEnd: layout?.listMarginEnd ?? 0,
-                }}
-                contentStyle={layout?.contentStyle?.()}
-                scrollbarInset={layout?.scrollbarInset?.()}
-                fadingEdgeLength={12}
+            <If when={listHeight() !== undefined} else={whole()}>
+              <If
+                when={held()}
+                else={
+                  <Scroll
+                    style={{
+                      height: listHeight()!,
+                      minHeight: 0,
+                      marginEnd: layout?.listMarginEnd ?? 0,
+                    }}
+                    {...scrollStyle()}
+                    fadingEdgeLength={12}
+                  >
+                    {whole()}
+                  </Scroll>
+                }
               >
-                {body()}
-              </Scroll>
+                <View>
+                  <View
+                    onWheel={({ delta, deltaMode }) => {
+                      const room = roomsBelowHeight() - (listHeight()! - roomsAboveHeight());
+                      if (room <= 0) return;
+                      const step = delta.y * (deltaMode === 'lines' ? sidebarRowHeight() : 1);
+                      rest?.scrollTo({
+                        y: Math.max(0, Math.min(room, restOffset + step)),
+                        animated: false,
+                      });
+                    }}
+                  >
+                    {above()}
+                  </View>
+                  <Scroll
+                    ref={(node) => {
+                      rest = node;
+                    }}
+                    onScroll={({ offset }) => {
+                      restOffset = offset.y;
+                    }}
+                    style={{
+                      height: Math.max(0, listHeight()! - roomsAboveHeight()),
+                      minHeight: 0,
+                      marginEnd: layout?.listMarginEnd ?? 0,
+                    }}
+                    {...scrollStyle()}
+                    fadingEdgeLength={24}
+                  >
+                    {roomsBelow()}
+                  </Scroll>
+                  {edge()}
+                </View>
+              </If>
             </If>
           </If>
         </View>

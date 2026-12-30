@@ -5417,6 +5417,6 @@
   "{count} in progress": "{count} 件進行中",
   "{count} more waiting for you": "其餘 {count} 件等你",
   "Never started": "從未開始",
-  "{count} more rooms": "其餘 {count} 個房間",
+  "{count} more rooms": "還有 {count} 個群組",
   "{count} more conversations": "其餘 {count} 個對話"
 }
