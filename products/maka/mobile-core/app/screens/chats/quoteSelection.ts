@@ -118,7 +118,8 @@ export async function firstSideQuotes(
 }
 
 export type SideDraftSource =
-  { kind: 'row'; anchor: SideAnchor; preview: string } | { kind: 'tray' };
+  | { kind: 'row'; anchor: SideAnchor; preview: string }
+  | { kind: 'tray' };
 
 export function sideDraftAnchor(source: SideDraftSource, quotes: readonly DraftQuote[]) {
   let latest = source.kind === 'row' ? source.anchor : undefined;
