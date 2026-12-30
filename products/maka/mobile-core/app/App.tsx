@@ -69,7 +69,7 @@ import { canCompose, type ChatListRows, ChatListScreen } from './screens/chats/C
 import { RunningChatsAccessory, RunningChatsSheet } from './screens/chats/RunningChats';
 import { RoomInviteScreen } from './screens/chats/RoomInviteScreen';
 import { JoinedRoomScreen } from './screens/chats/JoinedRoomScreen';
-import { BakaHome, bakaRoot } from './screens/chats/BakaHome';
+import { BakaHome, bakaRoot, createBakaFeedback } from './screens/chats/BakaHome';
 import { ChatScreen } from './screens/chats/ChatScreen';
 import {
   ServerEnrollmentScreen,
@@ -393,6 +393,7 @@ function MainTabShell() {
     if (page?.name === 'chat') return page.item.rootId;
   });
   if (nativeTabs) watchBakaAppearance(homeRoot);
+  const feedback = createBakaFeedback(homeRoot);
   const showPending = (review?: Extract<InboxRoute, { name: 'review' }>) => {
     const routes = homeNav.routes().slice();
     if (routes.at(-1)?.name === 'review') routes.pop();
@@ -979,6 +980,7 @@ function MainTabShell() {
     if (route.name === 'baka')
       return (
         <BakaHome
+          feedback={feedback()}
           rootId={route.rootId}
           active={() =>
             activeTab() === homeTab &&
@@ -1108,7 +1110,12 @@ function MainTabShell() {
           onShowChats={() => openRootLink('chats')}
           bakaHome={
             home && nav.routes()[0] === route
-              ? { switchComputer, pending: () => showPending(), settings: () => handleTabChange(2) }
+              ? {
+                  feedback,
+                  switchComputer,
+                  pending: () => showPending(),
+                  settings: () => handleTabChange(2),
+                }
               : undefined
           }
           onStepChat={(step) => {

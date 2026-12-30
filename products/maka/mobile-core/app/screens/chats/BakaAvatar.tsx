@@ -29,10 +29,13 @@ import {
   visualState,
   type BakaAvatarState,
 } from '../../../../workbench/app/bakaAvatarState';
-import { hostBakaAvatar } from '../../state/sessions';
 
-export function BakaAvatar(props: { rootId: string; state: BakaAvatarState; size: number }) {
-  const avatar = () => hostBakaAvatar(props.rootId) ?? defaultBakaAppearance.avatar;
+export function BakaAvatar(props: {
+  portrait?: typeof defaultBakaAppearance.avatar;
+  state: BakaAvatarState;
+  size: number;
+}) {
+  const avatar = () => props.portrait ?? defaultBakaAppearance.avatar;
   const image = computed(() => {
     const value = avatar();
     return value.kind === 'custom'

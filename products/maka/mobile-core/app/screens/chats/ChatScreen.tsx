@@ -22,6 +22,7 @@ import {
   batch,
   cleanup,
   computed,
+  createAnimatedValue,
   effect,
   fontScale,
   keyboardFrame,
@@ -131,12 +132,14 @@ import {
   showToast,
 } from '../../state/hostPool';
 import { workbenchAvatar } from '../../../../workbench/app/bakaAvatarState';
+import { connecting, disconnected, type Feedback } from './bakaFeedback';
 import { BakaTitle, chatsButton, pendingButton } from './BakaHome';
 import { hapticSelection } from '../../state/preferences';
 import { roomPlacement, roomVisitDestination } from '../../state/roomVisit';
 import { createTextCopy } from '../../copyText';
 import {
   changeHostBakaWorkItem,
+  hostBakaAvatar,
   hostBakaWorkError,
   hostBakaWorkItemForSession,
   hostBakaWorkItems,
@@ -966,6 +969,7 @@ export function ChatScreen(
     item: ScopedSession;
     backToChat?: boolean;
     bakaHome?: {
+      feedback: Accessor<Feedback>;
       settings: () => void;
       switchComputer: (rootId: string) => void;
       pending: () => void;
@@ -1140,6 +1144,15 @@ export function ChatScreen(
     const snapshot = hostBakaWorkItems(rootId);
     return snapshot?.sessionId === sessionId ? snapshot.items : [];
   });
+  // UIKit rebuilds the title on disconnect. Keep this portrait with its chat instead.
+  const portrait = signal<ReturnType<typeof hostBakaAvatar>>();
+  if (props.bakaHome) {
+    const { feedback } = props.bakaHome;
+    effect(() => {
+      const avatar = hostBakaAvatar(rootId);
+      if (avatar || disconnected(feedback())) portrait.set(avatar);
+    });
+  }
   const avatarState = computed(() =>
     workbenchAvatar(bakaWork(), session(), false, choices().length),
   );
@@ -1395,7 +1408,9 @@ export function ChatScreen(
   let reconnecting = false;
   effect(() => {
     if (!props.active() || lifecycle() !== 'active') return;
-    const retrying = hostConnectionProgress(rootId) === 'reconnecting';
+    const retrying =
+      (props.bakaHome ? props.bakaHome.feedback() : hostConnectionProgress(rootId)) ===
+      'reconnecting';
     if (retrying === reconnecting) return;
     if (retrying) announce(tr('Reconnecting…'));
     else if (hostOnline()) announce(tr('Connected'));
@@ -3987,7 +4002,7 @@ export function ChatScreen(
     }
   };
   const titleStatus = computed(() => {
-    if (!hostOnline()) return hostStatusText(rootId);
+    if (!hostOnline()) return props.bakaHome ? null : hostStatusText(rootId);
     if (props.bakaHome && (choices().length || inlineInteractions().length))
       return tr('Waiting for your response');
     const run = ctrl.runTarget();
@@ -4210,8 +4225,10 @@ export function ChatScreen(
       headerTitle={
         props.bakaHome && !dropHint() && !selection.active() ? (
           <BakaTitle
+            feedback={props.bakaHome.feedback()}
             rightItems={nativeHeader().headerRightItems.length}
             avatarState={avatarState()}
+            portrait={portrait()}
             rootId={rootId}
             choose={props.bakaHome.switchComputer}
             settings={props.bakaHome.settings}
@@ -4280,6 +4297,15 @@ export function ChatScreen(
   function ChatContent() {
     // The page scope includes a transparent UIKit bar, but not the in-flow fallback header.
     const insets = safeAreaInsets();
+    const arrival = props.bakaHome?.feedback();
+    const transcriptOpacity =
+      arrival && (connecting(arrival) || arrival === 'confirmed') && !reduceMotion()
+        ? createAnimatedValue(0)
+        : undefined;
+    if (transcriptOpacity) {
+      void transcriptOpacity.timing(1, { duration: motion.connectionFade, easing: 'easeOut' });
+      cleanup(() => transcriptOpacity.stop());
+    }
     const composerLayout = signal<{ compact: boolean; height: number } | undefined>(undefined);
     const selectedPin = signal<ContextPin['id']>();
     const contextPins = computed(() => {
@@ -5093,7 +5119,11 @@ export function ChatScreen(
     );
 
     const primaryAction = computed(() => {
-      if (canReconnect() && manualHostConnection(rootId)) return { kind: 'reconnect' } as const;
+      if (
+        canReconnect() &&
+        (props.bakaHome ? disconnected(props.bakaHome.feedback()) : manualHostConnection(rootId))
+      )
+        return { kind: 'reconnect' } as const;
       const run = ctrl.runTarget();
       if (dictation.active())
         return { kind: 'finish', enabled: dictation.recording()?.phase === 'listening' } as const;
@@ -5234,9 +5264,13 @@ export function ChatScreen(
           : []),
       ];
     };
+    const quietPrimary = () => glyph() === 'mic' || (!!props.bakaHome && glyph() === 'refresh');
+    const dimPrimary = () =>
+      disabled() && (hostOnline() || props.bakaHome?.feedback() !== 'online');
     const primaryButton = () => (
       <Button
         testID="chat-primary-action"
+        disabledStyle={{ opacity: dimPrimary() ? 0.45 : 1 }}
         hitSlop={4}
         ios={{
           largeContentSymbol: primarySymbols[glyph()],
@@ -5254,7 +5288,7 @@ export function ChatScreen(
         }}
         onPress={pressPrimary}
         activeStyle={
-          glyph() === 'mic'
+          quietPrimary()
             ? glassContentPressStyle()
             : {
                 backgroundColor: token(
@@ -5269,30 +5303,29 @@ export function ChatScreen(
           alignItems: 'center',
           justifyContent: 'center',
           flexShrink: 0,
-          backgroundColor:
-            glyph() === 'mic'
-              ? 'transparent'
-              : token(
-                  disabled()
-                    ? 'surface-muted'
-                    : glyph() === 'stop'
-                      ? 'surface-elevated'
-                      : 'glass-accent',
-                ),
+          backgroundColor: quietPrimary()
+            ? 'transparent'
+            : token(
+                dimPrimary()
+                  ? 'surface-muted'
+                  : glyph() === 'stop'
+                    ? 'surface-elevated'
+                    : 'glass-accent',
+              ),
         }}
       >
         <Icon
           name={glyph()}
           color={token(
-            disabled()
+            dimPrimary()
               ? 'glass-muted'
-              : glyph() === 'mic'
+              : quietPrimary()
                 ? 'glass-foreground'
                 : glyph() === 'stop'
                   ? 'glass-destructive'
                   : 'glass-primary-fg',
           )}
-          size={glyph() === 'mic' ? 20 : 18}
+          size={quietPrimary() ? 20 : 18}
           strokeWidth={2.3}
         />
       </Button>
@@ -5538,7 +5571,7 @@ export function ChatScreen(
           each={transcript()}
           keyExtractor={(item) => item.key}
           estimatedItemSize={100}
-          style={{ flex: 1 }}
+          style={{ flex: 1, opacity: transcriptOpacity }}
           keyboardDismissMode="on-drag"
           keyboardShouldPersistTaps="handled"
           maintainVisibleContentPosition={
@@ -6573,7 +6606,13 @@ export function ChatScreen(
                 </View>
               </If>
               <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 6 }}>
-                <If when={!hostOnline() && (!showContext() || (tuckedPin() && !fitsTitleStatus()))}>
+                <If
+                  when={
+                    !props.bakaHome &&
+                    !hostOnline() &&
+                    (!showContext() || (tuckedPin() && !fitsTitleStatus()))
+                  }
+                >
                   <View
                     accessible
                     accessibilityLabel={hostStatusText(rootId)}
