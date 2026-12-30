@@ -438,3 +438,95 @@ fn image_viewer_remounts_and_resets_when_same_id_resource_uri_or_version_changes
     dispatch_image_load(&mut app, "disk-img.png", 280, 180);
     wait_for_viewer_meta(&mut app, "280 × 180 · 100%");
 }
+
+#[test]
+fn repeated_and_distinct_images_inside_tables_keep_document_order_after_body_images() {
+    let mut app = gallery_app();
+    app.send_host_event("set-mode", serde_json::json!("table"))
+        .unwrap();
+
+    dispatch_image_load(&mut app, "Body lead", 48, 24);
+    dispatch_image_load(&mut app, "Table repeated", 48, 24);
+    dispatch_image_load(&mut app, "Table distinct", 44, 22);
+    dispatch_image_load(&mut app, "Table third", 48, 24);
+    dispatch_image_load(&mut app, "Table fourth", 40, 20);
+    dispatch_image_load(&mut app, "Body tail", 48, 24);
+
+    // Clicking a repeated image inside a table after a body image opens 2 / 6 (not 1 / 6).
+    app.press("role:button[View full image: Table repeated]")
+        .unwrap();
+    wait_for_viewer_meta(&mut app, "2 / 6 · 48 × 24 · 100%");
+    assert!(app.shows("Table repeated"));
+
+    app.press_key("left").unwrap();
+    wait_for_viewer_meta(&mut app, "1 / 6 · 48 × 24 · 100%");
+    assert!(app.shows("Body lead"));
+
+    app.press_key("escape").unwrap();
+    wait_for_viewer_closed(&mut app, "1 / 6");
+
+    // Clicking a distinct-URI image inside the table joins the full gallery at 3 / 6
+    // rather than failing ID lookup and falling back to single-image preview.
+    app.press("role:button[View full image: Table distinct]")
+        .unwrap();
+    wait_for_viewer_meta(&mut app, "3 / 6 · 44 × 22 · 100%");
+    assert!(app.shows("Table distinct"));
+
+    app.press_key("right").unwrap();
+    wait_for_viewer_meta(&mut app, "4 / 6 · 48 × 24 · 100%");
+    assert!(app.shows("Table third"));
+
+    app.press_key("right").unwrap();
+    wait_for_viewer_meta(&mut app, "5 / 6 · 40 × 20 · 100%");
+    assert!(app.shows("Table fourth"));
+
+    app.press_key("right").unwrap();
+    wait_for_viewer_meta(&mut app, "6 / 6 · 48 × 24 · 100%");
+    assert!(app.shows("Body tail"));
+
+    app.press_key("escape").unwrap();
+    wait_for_viewer_closed(&mut app, "6 / 6");
+}
+
+#[test]
+fn streaming_list_and_streaming_table_images_keep_document_order_after_body_images() {
+    let mut app = gallery_app();
+    app.send_host_event("set-mode", serde_json::json!("streaming"))
+        .unwrap();
+
+    dispatch_image_load(&mut app, "Stream lead", 48, 24);
+    dispatch_image_load(&mut app, "List first", 48, 24);
+    dispatch_image_load(&mut app, "List second", 44, 22);
+    dispatch_image_load(&mut app, "Grid first", 48, 24);
+    dispatch_image_load(&mut app, "Grid second", 40, 20);
+
+    // Clicking the second streaming list image opens 3 / 5 (not 1 / 5 or single-image fallback).
+    app.press("role:button[View full image: List second]")
+        .unwrap();
+    wait_for_viewer_meta(&mut app, "3 / 5 · 44 × 22 · 100%");
+    assert!(app.shows("List second"));
+
+    app.press_key("left").unwrap();
+    wait_for_viewer_meta(&mut app, "2 / 5 · 48 × 24 · 100%");
+    assert!(app.shows("List first"));
+
+    app.press_key("left").unwrap();
+    wait_for_viewer_meta(&mut app, "1 / 5 · 48 × 24 · 100%");
+    assert!(app.shows("Stream lead"));
+
+    app.press_key("escape").unwrap();
+    wait_for_viewer_closed(&mut app, "1 / 5");
+
+    // Clicking the second streaming grid table image opens 5 / 5 and steps left to 4 / 5.
+    app.press("role:button[View full image: Grid second]")
+        .unwrap();
+    wait_for_viewer_meta(&mut app, "5 / 5 · 40 × 20 · 100%");
+    assert!(app.shows("Grid second"));
+
+    app.press_key("left").unwrap();
+    wait_for_viewer_meta(&mut app, "4 / 5 · 48 × 24 · 100%");
+    assert!(app.shows("Grid first"));
+
+    app.press_key("escape").unwrap();
+    wait_for_viewer_closed(&mut app, "4 / 5");
+}

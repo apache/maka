@@ -86,6 +86,32 @@ const DETAILS_MD = [
   '![Third same](attachment:same)',
 ].join('\n');
 
+const TABLE_MD = [
+  'Body lead:',
+  '',
+  '![Body lead](attachment:same)',
+  '',
+  '| Preview | Variant |',
+  '| --- | --- |',
+  '| ![Table repeated](attachment:same) | ![Table distinct](attachment:baka-md) |',
+  '| ![Table third](attachment:same) | ![Table fourth](attachment:room-md) |',
+  '',
+  '![Body tail](attachment:same)',
+].join('\n');
+
+const STREAMING_MD = [
+  'Streaming lead:',
+  '',
+  '![Stream lead](attachment:same)',
+  '',
+  '- ![List first](attachment:same)',
+  '- ![List second](attachment:baka-md)',
+  '',
+  '| Col A | Col B |',
+  '| --- | --- |',
+  '| ![Grid first](attachment:same) | ![Grid second](attachment:room-md) |',
+].join('\n');
+
 const assistantRow: Row = {
   key: 'a1',
   messageId: 'a1',
@@ -104,6 +130,25 @@ const detailsRow: Row = {
   text: DETAILS_MD,
   prefix: true,
   closedAt: 1,
+};
+
+const tableRow: Row = {
+  key: 'tbl1',
+  messageId: 'tbl1',
+  role: 'assistant',
+  field: 'body',
+  text: TABLE_MD,
+  prefix: true,
+  closedAt: 1,
+};
+
+const streamingRow: Row = {
+  key: 'str1',
+  messageId: 'str1',
+  role: 'assistant',
+  field: 'body',
+  text: STREAMING_MD,
+  prefix: true,
 };
 
 const userPosition = {
@@ -215,7 +260,7 @@ function createFixtureHost(): Host {
 function Harness() {
   installWorkbenchLocaleCatalog();
   const host = createFixtureHost();
-  const mode = signal<'agent' | 'room' | 'details' | 'resource'>('agent');
+  const mode = signal<'agent' | 'room' | 'details' | 'table' | 'streaming' | 'resource'>('agent');
   const conversationVisible = signal(true);
   const idleTick = signal(0);
   let agentCollectCalls = 0;
@@ -332,6 +377,36 @@ function Harness() {
       ]),
   });
 
+  const tableGallery = createBodyImageGallery({
+    host,
+    collectEntries: () =>
+      buildBodyImageDescriptors([
+        {
+          ownerKey: 'row:tbl1',
+          sessionId: SESSION_ID,
+          markdownSegments: extractBodyMarkdownSegmentImages(TABLE_MD, {
+            streaming: false,
+            interactiveBlocks: true,
+          }),
+        },
+      ]),
+  });
+
+  const streamingGallery = createBodyImageGallery({
+    host,
+    collectEntries: () =>
+      buildBodyImageDescriptors([
+        {
+          ownerKey: 'row:str1',
+          sessionId: SESSION_ID,
+          markdownSegments: extractBodyMarkdownSegmentImages(STREAMING_MD, {
+            streaming: true,
+            interactiveBlocks: true,
+          }),
+        },
+      ]),
+  });
+
   const roomGallery = createBodyImageGallery({
     host,
     collectEntries: () =>
@@ -368,9 +443,12 @@ function Harness() {
     roomFallbackViewer.set(image);
   };
 
-  fixture.on('set-mode', (next: 'agent' | 'room' | 'details' | 'resource') => {
-    mode.set(next);
-  });
+  fixture.on(
+    'set-mode',
+    (next: 'agent' | 'room' | 'details' | 'table' | 'streaming' | 'resource') => {
+      mode.set(next);
+    },
+  );
   fixture.on('set-appearance', (payload: { theme: 'dark' | 'light' }) => {
     appearance.chooseTheme(payload.theme);
   });
@@ -516,6 +594,54 @@ function Harness() {
                 images={detailsGallery.images}
                 start={detailsGallery.viewing()!.id}
                 close={detailsGallery.close}
+              />
+            </If>
+          </BodyImageGalleryProvider>
+        </If>
+
+        <If when={mode() === 'table'}>
+          <BodyImageGalleryProvider value={tableGallery}>
+            <Scroll style={{ flex: 1, minHeight: 0 }}>
+              <View style={{ padding: 20 }}>
+                <MarkdownBody
+                  sessionId={SESSION_ID}
+                  row={() => tableRow}
+                  sourceId="tbl1"
+                  galleryOwner={() => 'row:tbl1'}
+                  openLink={async () => {}}
+                  userScroll={() => {}}
+                />
+              </View>
+            </Scroll>
+            <If when={tableGallery.viewing() !== null}>
+              <ImageViewer
+                images={tableGallery.images}
+                start={tableGallery.viewing()!.id}
+                close={tableGallery.close}
+              />
+            </If>
+          </BodyImageGalleryProvider>
+        </If>
+
+        <If when={mode() === 'streaming'}>
+          <BodyImageGalleryProvider value={streamingGallery}>
+            <Scroll style={{ flex: 1, minHeight: 0 }}>
+              <View style={{ padding: 20 }}>
+                <MarkdownBody
+                  sessionId={SESSION_ID}
+                  row={() => streamingRow}
+                  sourceId="str1"
+                  galleryOwner={() => 'row:str1'}
+                  openLink={async () => {}}
+                  userScroll={() => {}}
+                />
+              </View>
+            </Scroll>
+            <If when={streamingGallery.viewing() !== null}>
+              <ImageViewer
+                images={streamingGallery.images}
+                start={streamingGallery.viewing()!.id}
+                close={streamingGallery.close}
               />
             </If>
           </BodyImageGalleryProvider>
