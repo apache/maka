@@ -336,20 +336,40 @@ async fn read_during_other_turn(delivery: Option<&str>) {
         };
         if mode == "queue" {
             let withdrawn = fx
-                .send(&baka, json!({"message":"discard this","delivery":"steer"}))
+                .send(&baka, json!({"message":"discard this","delivery":"queue"}))
                 .await;
+            // Freeze an admission candidate but withdraw it before its queue CAS.
+            // A live steer interrupts the mock request immediately, racing the edit.
+            let mut pending = queue.read(baka.clone()).await.unwrap();
+            assert!(
+                fx.owner
+                    .prepare_steering_delivery(&baka, &mut pending)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
             edit(json!({"kind":"retract","messageId":withdrawn["messageId"]})).await;
         }
-        let sent=fx.send(&baka,json!({"message":if mode=="queue"{"placeholder"}else{"read the original"},"delivery":mode})).await;
+        let message = if mode == "queue" {
+            "placeholder"
+        } else {
+            "read the original"
+        };
+        let sent = fx
+            .send(&baka, json!({"message":message,"delivery":mode}))
+            .await;
         if mode == "queue" {
-            edit(json!({"kind":"promote","messageId":sent["messageId"]})).await;
             edit(json!({"kind":"update","messageId":sent["messageId"],"message":"read the original"})).await;
+            edit(json!({"kind":"promote","messageId":sent["messageId"]})).await;
         }
         Some(sent)
     } else {
         None
     };
-    resume.send(()).unwrap();
+    // Steering can cancel the in-flight request before the mock is released.
+    if resume.send(()).is_err() {
+        assert!(steer, "the unsteered request must stay live");
+    }
     fx.wait_done(&baka, &other).await;
     let next = fx
         .send(
