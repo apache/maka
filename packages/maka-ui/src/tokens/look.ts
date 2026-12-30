@@ -213,7 +213,7 @@ export const defaultRuntimePalette = {
     secondary: '#3b4250',
     muted: '#57606f',
     accent: '#2563eb',
-    accentText: '#2563eb',
+    accentText: '#1f55cd',
   },
   dark: {
     background: '#141922',
@@ -222,9 +222,9 @@ export const defaultRuntimePalette = {
     sidebar: '#0b0e14',
     text: '#eceff5',
     secondary: '#c0c8d4',
-    muted: '#939eb0',
+    muted: '#a3adbc',
     accent: '#60a5fa',
-    accentText: '#60a5fa',
+    accentText: '#72affb',
   },
 };
 
@@ -646,50 +646,94 @@ export function lookTokens(
   return tokens;
 }
 
+const ALL_SURFACE_STATES = ['rest', 'quiet', 'hover', 'selected', 'press'] as const;
+
+function whiteOverlayOn(hex6: string, opacity: number): string {
+  return hex6.replace(/[0-9a-f]{2}/gi, (segment) => {
+    const channel = Number.parseInt(segment, 16);
+    return Math.round(channel + (255 - channel) * opacity)
+      .toString(16)
+      .padStart(2, '0');
+  });
+}
+
+// High-contrast mode multiplies state overlays by 1.7x; mid-luminance dark backgrounds such as
+// Blueprint navy cannot physically reach 7:1 on raised+press against even pure white unless
+// deepened minimally toward the background pole.
+function ensureHighContrastHeadroom(content: string, ink: string, dark: boolean): string {
+  const pole = dark ? '#ffffff' : '#000000';
+  const bgPole = dark ? '#000000' : '#ffffff';
+  const hasHeadroom = (bg: string): boolean => {
+    const raised = dark ? whiteOverlayOn(bg, 0.045) : mix(bg, ink, 0.06);
+    const worst = compositeSurfaceState(raised, pole, 'press', dark, true);
+    return contrast(pole, worst) >= 7.45;
+  };
+  if (hasHeadroom(content)) return content;
+  let [low, high] = [0, 1];
+  for (let i = 0; i < 20; i++) {
+    const mid = (low + high) / 2;
+    if (hasHeadroom(mix(content, bgPole, mid))) high = mid;
+    else low = mid;
+  }
+  return mix(content, bgPole, high);
+}
+
 function deriveTokens(colors: LookColors, high: boolean, fill: ButtonFill): LookTokens {
-  const { background: content, foreground: text, primary: accent } = colors;
-  const dark = darkBackground(content);
+  const { background: pickedContent, foreground: pickedText, primary: accent } = colors;
+  const dark = darkBackground(pickedContent);
   const minimum = high ? 7 : 4.5;
+  const content = high
+    ? ensureHighContrastHeadroom(pickedContent, pickedText, dark)
+    : pickedContent;
 
-  const whiteOverlay = (opacity: number) =>
-    content.replace(/[0-9a-f]{2}/gi, (segment) => {
-      const channel = Number.parseInt(segment, 16);
-      return Math.round(channel + (255 - channel) * opacity)
-        .toString(16)
-        .padStart(2, '0');
-    });
-
-  const surface = dark ? whiteOverlay(0.055) : mix(content, text, 0.04);
+  const surface = dark
+    ? whiteOverlayOn(content, high ? 0.025 : 0.055)
+    : mix(content, pickedText, high ? 0.03 : 0.04);
   const sidebar = colors.card ?? (dark ? mix(content, '#000000', 0.3) : surface);
-  const raised = dark ? whiteOverlay(0.08) : mix(content, text, 0.08);
-  const pressed = dark ? whiteOverlay(0.12) : mix(content, text, 0.14);
+  const raised = dark
+    ? whiteOverlayOn(content, high ? 0.045 : 0.08)
+    : mix(content, pickedText, high ? 0.06 : 0.08);
+  const pressed = dark
+    ? whiteOverlayOn(content, high ? 0.08 : 0.12)
+    : mix(content, pickedText, high ? 0.1 : 0.14);
 
   const restSurfaces = [content, sidebar, surface, raised];
-  // Interactive surfaces (canvas, panel, group/sheet/floating/modal) composite hover & selected ink
-  // layers over their base fill; standard derived muted text must hold >= 4.5:1 across those too.
-  const mutedTargetSurfaces = high
-    ? restSurfaces
-    : [
-        ...restSurfaces,
-        ...[content, sidebar, surface].flatMap((bg) => [
-          compositeSurfaceState(bg, text, 'hover', dark, false),
-          compositeSurfaceState(bg, text, 'selected', dark, false),
-        ]),
-      ];
+  const expandStates = (ink: string): string[] =>
+    restSurfaces.flatMap((bg) =>
+      ALL_SURFACE_STATES.map((state) => compositeSurfaceState(bg, ink, state, dark, high)),
+    );
 
+  // Iterate until fixed point when high-contrast lifts `text`, since state overlays blend `text`.
+  let text = pickedText;
+  if (high) {
+    for (let pass = 0; pass < 4; pass++) {
+      const next = readableAcross(text, expandStates(text), minimum);
+      if (next === text) break;
+      text = next;
+    }
+  }
+
+  const allSurfaceStates = expandStates(text);
   const pickedMuted = colors['muted-foreground'];
   const muted =
     pickedMuted && !high
       ? pickedMuted
       : readableAcross(
           pickedMuted ?? mix(text, content, dark ? 0.38 : 0.42),
-          mutedTargetSurfaces,
+          allSurfaceStates,
           minimum,
         );
 
   const border =
     colors.border && high
-      ? readable(colors.border, content, contrast(mix(content, text, 0.55), content))
+      ? readableAcross(
+          colors.border,
+          content === pickedContent ? [content] : [content, pickedContent],
+          Math.max(
+            contrast(mix(content, text, 0.55), content),
+            contrast(mix(pickedContent, pickedText, 0.55), pickedContent),
+          ),
+        )
       : colors.border;
 
   return {
@@ -707,7 +751,7 @@ function deriveTokens(colors: LookColors, high: boolean, fill: ButtonFill): Look
     muted,
     accent,
     accentHover: lighten(accent, dark ? 0.08 : -0.07),
-    accentText: readableAcross(accent, restSurfaces, minimum),
+    accentText: readableAcross(accent, allSurfaceStates, minimum),
     onAccent: contrast('#ffffff', accent) >= contrast('#111111', accent) ? '#ffffff' : '#111111',
     ...actionTokens(fill === 'accent' ? accent : text, content),
     brand: accent,

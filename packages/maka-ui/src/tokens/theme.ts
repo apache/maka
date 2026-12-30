@@ -351,6 +351,8 @@ export function resolveTheme(input: ResolveThemeInput = {}): ResolvedTheme {
   const fontFamily = resolveSansFont(normalizedLook, env.os ?? 'macos', env.idiom ?? 'desktop');
 
   const statusTokens = dark ? DEFAULT_STATUS_DARK : DEFAULT_STATUS_LIGHT;
+  // Unchanged default in standard mode uses hand-tuned defaultPaletteColors; any custom look or
+  // high-contrast override derives tokens through lookTokens so surface/state contracts hold.
   const colors: SemanticPalette =
     !isCustomLook && !highContrast
       ? defaultPaletteColors(dark)

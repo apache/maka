@@ -20,6 +20,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  CONTRAST_FOREGROUND_ROLES,
+  CONTRAST_SURFACE_STATES,
   SURFACE_LEVELS,
   auditLookContrast,
   auditThemeContrast,
@@ -44,6 +46,7 @@ test('WCAG relative luminance and alpha compositing follow exact sRGB formulas',
   assert.equal(compositeOver('#ff000000', '#00ff00'), '#00ff00');
   assert.equal(compositeStack(['#ffffff80', '#00000080'], '#000000'), '#404040');
   assert.equal(contrast('#ffffff80', '#000000'), contrast('#808080', '#000000'));
+  assert.equal(contrast(' #ffffff ', ' #000000ff '), contrast('#ffffff', '#000000'));
 });
 
 test('all built-in Looks keep muted and accentText >= 4.5:1 on C.surface (Paper, Morandi, Blueprint, etc.)', () => {
@@ -66,66 +69,55 @@ test('all built-in Looks keep muted and accentText >= 4.5:1 on C.surface (Paper,
   }
 });
 
-test('full per-surface contrast matrix passes across all built-in Looks, 7 surface levels, and state overlays', () => {
-  const interactiveSurfaces = ['canvas', 'panel', 'group', 'sheet', 'floating', 'modal'];
+test('full 4x7x5 per-surface contrast matrix passes with zero tolerance across all built-in Looks and states', () => {
+  const expectedEntries =
+    CONTRAST_FOREGROUND_ROLES.length * SURFACE_LEVELS.length * CONTRAST_SURFACE_STATES.length;
 
   for (const id of lookIds) {
     const look = presetLooks[id];
     for (const appearance of ['light', 'dark']) {
       const theme = resolveTheme({ look, environment: { systemColorScheme: appearance } });
-      const min = theme.highContrast ? 7 : 4.5;
-
-      // 1. All 4 text roles across all 7 semantic surfaces at rest + auxiliary fills & capsule glass.
-      const restReport = auditThemeContrast(theme, {
-        surfaces: SURFACE_LEVELS,
-        states: ['rest'],
-      });
+      const report = auditThemeContrast(theme, { tolerance: 0 });
+      assert.equal(report.entries.length, expectedEntries);
       assert.equal(
-        restReport.pass,
+        report.pass,
         true,
-        `${id} (${appearance}) rest failures: ${JSON.stringify([...restReport.failures, ...restReport.auxiliaryFailures])}`,
+        `${id} (${appearance}) failures: ${JSON.stringify([...report.failures, ...report.auxiliaryFailures])}`,
       );
-      assert.equal(restReport.entries.length, 4 * 7);
+    }
+  }
 
-      // 2. Primary & secondary text across all 7 surfaces x all 5 state layers (rest/quiet/hover/selected/press).
-      const primaryStateReport = auditThemeContrast(theme, {
-        foregrounds: ['text', 'secondary'],
-        surfaces: SURFACE_LEVELS,
-        states: ['rest', 'quiet', 'hover', 'selected', 'press'],
-      });
+  // Both unchanged default (look: null) and modified-default derived paths must pass full 4x7x5.
+  const modifiedDefault = {
+    ...presetLooks.default,
+    cssVars: {
+      ...presetLooks.default.cssVars,
+      theme: { ...presetLooks.default.cssVars.theme, radius: 12 },
+    },
+  };
+  for (const look of [null, modifiedDefault]) {
+    for (const appearance of ['light', 'dark']) {
+      const report = auditLookContrast(look, appearance, undefined, { tolerance: 0 });
+      assert.equal(report.entries.length, expectedEntries);
       assert.equal(
-        primaryStateReport.pass,
+        report.pass,
         true,
-        `${id} (${appearance}) primary/secondary state failures: ${JSON.stringify(primaryStateReport.failures)}`,
-      );
-
-      // 3. Muted text across interactive surfaces under rest, quiet, hover, and selected overlays.
-      const mutedInteractiveReport = auditThemeContrast(theme, {
-        foregrounds: ['muted'],
-        surfaces: interactiveSurfaces,
-        states: ['rest', 'quiet', 'hover', 'selected'],
-        minimum: min,
-      });
-      assert.equal(
-        mutedInteractiveReport.pass,
-        true,
-        `${id} (${appearance}) muted interactive failures: ${JSON.stringify(mutedInteractiveReport.failures)}`,
+        `default variant (${appearance}) failures: ${JSON.stringify([...report.failures, ...report.auxiliaryFailures])}`,
       );
     }
   }
 });
 
-test('highContrast accessibility override enforces >= 7:1 across all 7 rest surfaces and capsule glass', () => {
+test('highContrast accessibility override enforces >= 7:1 across full 4x7x5 matrix and capsule glass', () => {
+  const expectedEntries =
+    CONTRAST_FOREGROUND_ROLES.length * SURFACE_LEVELS.length * CONTRAST_SURFACE_STATES.length;
+
   for (const id of lookIds) {
     const look = presetLooks[id];
     for (const appearance of ['light', 'dark']) {
-      const report = auditLookContrast(
-        look,
-        appearance,
-        { highContrast: true },
-        { surfaces: SURFACE_LEVELS, states: ['rest'] },
-      );
+      const report = auditLookContrast(look, appearance, { highContrast: true }, { tolerance: 0 });
       assert.equal(report.minimum, 7);
+      assert.equal(report.entries.length, expectedEntries);
       assert.equal(
         report.pass,
         true,

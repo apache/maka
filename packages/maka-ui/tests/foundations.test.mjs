@@ -18,7 +18,8 @@
  */
 
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -55,6 +56,18 @@ test('@maka-agent/ui/tokens has zero NSH or workbench runtime imports', () => {
   }
   assert.equal(typeof rootEntry.resolveTheme, 'function');
   assert.equal(typeof rootEntry.auditThemeContrast, 'function');
+});
+
+test('@maka-agent/ui passes standalone strict tsconfig (types: [], ES2023, erasableSyntaxOnly)', () => {
+  const pkgRoot = fileURLToPath(new URL('..', import.meta.url));
+  const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
+  const tscBin = join(repoRoot, 'node_modules/typescript/bin/tsc');
+  assert.ok(existsSync(tscBin), `Expected TypeScript binary at ${tscBin}`);
+  execFileSync(process.execPath, [tscBin, '-p', join(pkgRoot, 'tsconfig.json')], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    stdio: 'pipe',
+  });
 });
 
 test('resolveTheme is pure and deterministic across repeated invocations', () => {

@@ -181,6 +181,11 @@ export function parseRgbaHex(hex: string): [r: number, g: number, b: number, a: 
   return [r, g, b, a];
 }
 
+/**
+ * Gamma-encoded sRGB source-over compositing over an opaque #rrggbb backdrop (matches browser,
+ * CoreGraphics, and GPUI default blending rather than linear-light Porter-Duff; background alpha
+ * is ignored and each stacked layer quantizes to 8-bit channels).
+ */
 export function compositeOver(foregroundHex: string, backgroundHex: string): string {
   const [fr, fg, fb, fa] = parseRgbaHex(foregroundHex);
   const [br, bg, bb] = parseRgbaHex(backgroundHex);
@@ -206,11 +211,14 @@ export function relativeLuminance(color: string): number {
 
 /** WCAG 2.1 contrast ratio in [1, 21]; translucent foregrounds composite over `against`. */
 export function contrast(foreground: string, against: string): number {
-  const opaqueBg = against.length === 9 ? against.slice(0, 7) : against;
+  const trimmedBg = against.trim();
+  const opaqueBg =
+    trimmedBg.replace(/^#/, '').length === 8
+      ? `#${trimmedBg.replace(/^#/, '').slice(0, 6)}`
+      : trimmedBg;
+  const trimmedFg = foreground.trim();
   const opaqueFg =
-    foreground.trim().replace(/^#/, '').length === 8
-      ? compositeOver(foreground, opaqueBg)
-      : foreground;
+    trimmedFg.replace(/^#/, '').length === 8 ? compositeOver(trimmedFg, opaqueBg) : trimmedFg;
   const [x, y] = [relativeLuminance(opaqueFg), relativeLuminance(opaqueBg)].sort((p, q) => q - p);
   return (x! + 0.05) / (y! + 0.05);
 }
@@ -238,7 +246,7 @@ export function readableAcross(color: string, surfaces: readonly string[], ratio
   const blackMin = Math.min(...surfaces.map((surface) => contrast('#000000', surface)));
   const target = whiteMin >= blackMin ? '#ffffff' : '#000000';
   let [low, high] = [0, 1];
-  for (let i = 0; i < 18; i++) {
+  for (let i = 0; i < 20; i++) {
     const middle = (low + high) / 2;
     const candidate = mix(color, target, middle);
     if (surfaces.every((surface) => contrast(candidate, surface) >= ratio)) high = middle;
