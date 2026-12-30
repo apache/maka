@@ -66,8 +66,9 @@ export function ConversationFindBar(props: {
       if (props.hasMore?.()) return '0+';
       return tr('No matches');
     }
+    const current = props.current();
     const suffix = props.failed?.() ? '!' : props.hasMore?.() ? '+' : '';
-    return `${props.current() + 1}/${total}${suffix}`;
+    return `${current >= 0 ? current + 1 : 0}/${total}${suffix}`;
   };
 
   effect(() => {

@@ -70,6 +70,7 @@ pub(crate) async fn search(
                 &tree,
                 &found.position,
                 found.order,
+                input.chat_mode,
                 &mut cache,
                 &scope.cancellation,
             )

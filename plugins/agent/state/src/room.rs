@@ -2371,20 +2371,29 @@ impl Query for SearchQuery {
             )?
             .collect::<Result<Vec<_>, _>>()?
         } else {
-            // SQLite's built-in lower() folds ASCII only; scan (sequence, text) first so
-            // body_json is only fetched for the <= limit + 1 matched rows.
-            let needle_lower = needle.to_lowercase();
+            // SQLite's built-in lower() folds ASCII only; read the already-extracted FTS
+            // body column via agent_room_search_docs to avoid per-row json_extract on body_json.
+            let fold = |s: &str| {
+                s.to_lowercase()
+                    .replace('ς', "σ")
+                    .replace('ſ', "s")
+                    .replace('K', "k")
+            };
+            let needle_folded = fold(needle);
             let mut scan_stmt = c.prepare_cached(
-                "SELECT sequence, CAST(COALESCE(json_extract(body_json, '$.content.text'), '') AS TEXT)
-                 FROM agent_room_messages
-                 WHERE owner=?1 AND session=?2 AND deleted_at IS NULL AND sequence<=?3
-                 ORDER BY sequence DESC",
+                "SELECT m.sequence, s.body
+                 FROM agent_room_messages m
+                 JOIN agent_room_search_docs d
+                   ON d.owner=m.owner AND d.session=m.session AND d.message=m.message
+                 JOIN agent_room_search s ON s.rowid=d.doc_id
+                 WHERE m.owner=?1 AND m.session=?2 AND m.deleted_at IS NULL AND m.sequence<=?3
+                 ORDER BY m.sequence DESC",
             )?;
             let mut rows = scan_stmt.query(params![owner, self.session, max_sequence])?;
             let mut matched_sequences = Vec::with_capacity(fetch_limit as usize);
             while let Some(row) = rows.next()? {
                 let text = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
-                if text.to_lowercase().contains(&needle_lower) {
+                if fold(text).contains(&needle_folded) {
                     matched_sequences.push(row.get::<_, i64>(0)?);
                     if matched_sequences.len() >= fetch_limit as usize {
                         break;

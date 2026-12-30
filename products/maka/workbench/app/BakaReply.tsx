@@ -762,6 +762,7 @@ export function BakaReply(props: {
                                         (searchPart()?.ranges() ??
                                           EMPTY_FIND_RANGES) as FindTextRange[]
                                       }
+                                      searchMatchesVersion={searchPart()?.version() ?? null}
                                       currentSearchMatch={searchPart()?.current() ?? null}
                                       markdown={(() => {
                                         const s = seg();

@@ -101,6 +101,11 @@ pub struct TextViewProps {
     /// given.
     #[prop(default)]
     pub search_matches: Prop<Vec<TextViewRange>>,
+    /// Optional document-version token for `searchMatches`. When updated alongside
+    /// a new or appended document, matching highlights stay bound to the new
+    /// document even when the numeric UTF-16 ranges are unchanged.
+    #[prop(default)]
+    pub search_matches_version: Prop<Option<SharedString>>,
     /// The match of `searchMatches` (its place, from 0) the find is on:
     /// drawn over its others (the `currentSearchMatch` part, a stronger
     /// amber). `revealRange` with its range brings it into view.
@@ -864,9 +869,20 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             })
         }
     }
-    let given = RefCell::new(None::<(Vec<TextViewRange>, Document)>);
+    let input_rev_counter = std::cell::Cell::new(0u64);
+    let input_rev = computed(move || {
+        props.markdown.with(|_| ());
+        props.html.with(|_| ());
+        props.document.with(|_| ());
+        let next = input_rev_counter.get().wrapping_add(1);
+        input_rev_counter.set(next);
+        next
+    });
+    let given = RefCell::new(None::<(Vec<TextViewRange>, Option<SharedString>, u64)>);
     let marked = computed(move || {
         let current = props.current_search_match.get();
+        let version = props.search_matches_version.get();
+        let doc_rev = input_rev.get();
         props.marks.with(|marks| {
             props.search_matches.with(|ranges| {
                 if ranges.is_empty() {
@@ -883,10 +899,12 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                         false
                     } else {
                         let mut given = given.borrow_mut();
-                        if given.as_ref().is_none_or(|(old, _)| old != ranges) {
-                            *given = Some((ranges.clone(), projection.document.clone()));
+                        if given.as_ref().is_none_or(|(old_ranges, old_version, _)| {
+                            old_ranges != ranges || old_version != &version
+                        }) {
+                            *given = Some((ranges.clone(), version.clone(), doc_rev));
                         }
-                        matches!(&*given, Some((_, of)) if *of == projection.document)
+                        matches!(&*given, Some((_, _, of_rev)) if *of_rev == doc_rev)
                     };
                     if marks.is_empty() && !active_ranges {
                         return None;

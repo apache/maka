@@ -20,7 +20,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { splitSkillTokenSegments } from '../app/skillTokenText.ts';
+import { skillTokenVisibleText, splitSkillTokenSegments } from '../app/skillTokenText.ts';
 import {
   BoundedPlainTextCache,
   RowFindSegmentCache,
@@ -333,7 +333,7 @@ test('shouldLoadMoreOnStep and resolveStepAfterLoadMore advance into newly paged
 
 test('RowFindSegmentCache caches unchanged rows and throttles streaming updates', () => {
   const cache = new RowFindSegmentCache();
-  cache.prepareQuery('literal needle ');
+  cache.prepareQuery('literal\0needle\0');
   let calls = 0;
   const deferred = [];
   const seg1 = [{ entryKey: 'r1', segmentKey: 'md', ranges: [{ start: 0, end: 6 }] }];
@@ -402,7 +402,7 @@ test('RowFindSegmentCache caches unchanged rows and throttles streaming updates'
   assert.equal(calls, 2);
 
   // Query change invalidates cached entries.
-  cache.prepareQuery('literal other ');
+  cache.prepareQuery('literal\0other\0');
   cache.getOrCompute(
     'r1',
     'needle and needle',
@@ -429,4 +429,99 @@ test('splitSkillTokenSegments preserves /skill and session reference pills with 
   );
   assert.equal(segments[2].kind === 'session' ? segments[2].label : '', '@Design Doc');
   assert.equal(segments[2].kind === 'session' ? segments[2].sessionId : '', 'sess_42');
+});
+
+test('splitSourceFragments accumulates UTF-8 byte offsets across CJK and emoji', () => {
+  const fragments = [{ offset: 100, text: '中🦀needle文' }];
+  const ranges = findLiteralRanges(fragments[0].text, 'needle');
+  assert.deepEqual(ranges, [{ start: 3, end: 9 }]);
+  assert.deepEqual(splitSourceFragments(fragments, ranges, 0), [
+    { offset: 100, text: '中🦀', kind: 'plain' },
+    { offset: 107, text: 'needle', kind: 'current' },
+    { offset: 113, text: '文', kind: 'plain' },
+  ]);
+});
+
+test('findLiteralRanges aligns Unicode simple case folding (final sigma, long s, Kelvin)', () => {
+  assert.deepEqual(findLiteralRanges('ΟΣ', 'σ'), [{ start: 1, end: 2 }]);
+  assert.deepEqual(findLiteralRanges('ος', 'Σ'), [{ start: 1, end: 2 }]);
+  assert.deepEqual(findLiteralRanges('ſimple', 'S'), [{ start: 0, end: 1 }]);
+  assert.deepEqual(findLiteralRanges('Kelvin', 'k'), [{ start: 0, end: 1 }]);
+});
+
+test('resolveActiveFindIndex leaves remote-only results unrevealed so first Next visits index 0', () => {
+  const items = buildUnifiedFindItems(
+    [],
+    [
+      { key: 'r1', placement: 'before', target: 't1' },
+      { key: 'r2', placement: 'before', target: 't2' },
+    ],
+  );
+  const initial = resolveActiveFindIndex({ items, previous: null });
+  assert.equal(initial, -1);
+  assert.equal(stepFindMatchIndex(initial, items.length, 1), 0);
+  assert.equal(stepFindMatchIndex(initial, items.length, -1), 1);
+});
+
+test('RowFindSegmentCache tracks text separately without concatenating into signature', () => {
+  const cache = new RowFindSegmentCache();
+  cache.prepareQuery('literal\0needle\0');
+  let calls = 0;
+  const s1 = [{ entryKey: 'r1', segmentKey: 'md', ranges: [{ start: 0, end: 6 }] }];
+  const s2 = [
+    {
+      entryKey: 'r1',
+      segmentKey: 'md',
+      ranges: [
+        { start: 0, end: 6 },
+        { start: 7, end: 13 },
+      ],
+    },
+  ];
+  assert.equal(
+    cache.getOrCompute(
+      'r1',
+      'assistant\0body',
+      { text: 'needle', streaming: false, now: 100, throttleMs: 0 },
+      () => (++calls, s1),
+    ),
+    s1,
+  );
+  assert.equal(
+    cache.getOrCompute(
+      'r1',
+      'assistant\0body',
+      { text: 'needle', streaming: false, now: 101, throttleMs: 0 },
+      () => (++calls, s2),
+    ),
+    s1,
+  );
+  assert.equal(calls, 1);
+  assert.equal(
+    cache.getOrCompute(
+      'r1',
+      'assistant\0body',
+      { text: 'needle needle', streaming: false, now: 102, throttleMs: 0 },
+      () => (++calls, s2),
+    ),
+    s2,
+  );
+  assert.equal(calls, 2);
+});
+
+test('skillTokenVisibleText aligns matching to visible chip labels and excludes hidden URIs', () => {
+  const group = {
+    text: '/skill:review check [@Design Doc](maka://session/sess_42) for needle',
+    offset: 0,
+  };
+  const visible = skillTokenVisibleText([group]);
+  assert.equal(visible, '/skill:review check @Design Doc for needle');
+  assert.deepEqual(findLiteralRanges(visible, 'sess_42'), []);
+  assert.deepEqual(findLiteralRanges(visible, 'maka://'), []);
+  assert.deepEqual(findLiteralRanges(visible, 'Design'), [{ start: 21, end: 27 }]);
+  const segments = splitSkillTokenSegments(group);
+  assert.equal(segments[2].visibleStart, 20);
+  assert.equal(segments[2].visibleEnd, 31);
+  assert.equal(segments[3].visibleStart, 31);
+  assert.equal(segments[3].visibleEnd, visible.length);
 });

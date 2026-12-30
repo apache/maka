@@ -31,6 +31,7 @@ import {
   View,
   windowSize,
   type JSX,
+  type Signal,
 } from 'nsh';
 import { ContextMenu, Menu, MenuItem } from 'nsh/base';
 import type { AgentRoomMessage } from '../../../../packages/plugin-sdk/src/index.js';
@@ -44,6 +45,8 @@ import {
   searchMatchBackground,
   splitHighlightRuns,
   type BindSearchHighlight,
+  type PreviewSearchHighlighter,
+  type SegmentSearchHighlight,
 } from './conversationFindCore';
 import { MarkdownBody } from './MarkdownBody';
 import { hasOpenModalSurface } from './ModalDialog';
@@ -123,6 +126,9 @@ export function RoomMessageRow(props: {
   isHighlighted(): boolean;
   highlightTick(): number;
   bindSearch?: BindSearchHighlight;
+  highlightPreview?: PreviewSearchHighlighter;
+  isExpanded?(): boolean;
+  setExpanded?(value: boolean): void;
   isEditing(): boolean;
   isSavingEdit?(): boolean;
   editDraft(): string;
@@ -158,7 +164,17 @@ export function RoomMessageRow(props: {
 }) {
   const pickerOpen = signal(false);
   const editFocused = signal(false);
-  const expanded = signal(false);
+  const localExpanded = signal(false);
+  const readExpanded = () => (props.isExpanded ? props.isExpanded() : localExpanded());
+  const writeExpanded = (value: boolean) => {
+    if (props.setExpanded) props.setExpanded(value);
+    else localExpanded.set(value);
+  };
+  const expanded = Object.assign(() => readExpanded(), {
+    set: writeExpanded,
+    update: (fn: (value: boolean) => boolean) => writeExpanded(fn(readExpanded())),
+    peek: () => readExpanded(),
+  }) as unknown as Signal<boolean>;
   const selection = createMessageSelection();
   const canExport = () =>
     isMessageExportSupported() &&
@@ -421,16 +437,19 @@ export function RoomMessageRow(props: {
                   if (bound) cleanup(() => bound.dispose());
                   return bound;
                 });
-                const runsFor = (text: string) => {
-                  const active = inlinePart()?.highlight();
+                const segmentText = () => {
+                  const seg = item();
+                  return seg.kind === 'text' ? seg.text : seg.label;
+                };
+                const runs = computed(() => {
+                  const text = segmentText();
+                  const active: SegmentSearchHighlight | null = inlinePart()?.highlight() ?? null;
                   if (!active || active.ranges.length === 0) return null;
                   return splitHighlightRuns(text, active.ranges, active.current);
-                };
-                const renderRuns = (text: string) => {
-                  const runs = runsFor(text);
-                  if (!runs) return text;
-                  return (
-                    <Each of={runs} key={(run) => `${run.offset}:${run.text.length}`}>
+                });
+                const highlightedRuns = () => (
+                  <If when={runs() !== null} else={segmentText()}>
+                    <Each of={runs() ?? []} key={(run) => `${run.offset}:${run.text.length}`}>
                       {(run) => (
                         <Text
                           style={
@@ -448,8 +467,8 @@ export function RoomMessageRow(props: {
                         </Text>
                       )}
                     </Each>
-                  );
-                };
+                  </If>
+                );
                 return (
                   <If
                     when={item().kind === 'text'}
@@ -483,19 +502,11 @@ export function RoomMessageRow(props: {
                             : undefined
                         }
                       >
-                        {(() => {
-                          const seg = item();
-                          return seg.kind === 'text' ? '' : renderRuns(seg.label);
-                        })()}
+                        {highlightedRuns()}
                       </Text>
                     }
                   >
-                    <Text>
-                      {(() => {
-                        const seg = item();
-                        return seg.kind === 'text' ? renderRuns(seg.text) : '';
-                      })()}
-                    </Text>
+                    <Text>{highlightedRuns()}</Text>
                   </If>
                 );
               }}
@@ -598,6 +609,11 @@ export function RoomMessageRow(props: {
             onToggle={(open) => {
               if (!open) selection.clear();
             }}
+            highlightPreview={
+              props.highlightPreview
+                ? (previewText) => props.highlightPreview!(previewText, props.message().id)
+                : undefined
+            }
           >
             {messageBody()}
           </UserMessageBody>

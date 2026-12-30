@@ -53,8 +53,22 @@ export function skillTextGroups(fragments: readonly { offset: number; text: stri
 }
 
 export type SkillTokenSegment =
-  | { readonly kind: 'text'; readonly text: string; readonly start: number; readonly end: number }
-  | { readonly kind: 'skill'; readonly text: string; readonly start: number; readonly end: number }
+  | {
+      readonly kind: 'text';
+      readonly text: string;
+      readonly start: number;
+      readonly end: number;
+      readonly visibleStart: number;
+      readonly visibleEnd: number;
+    }
+  | {
+      readonly kind: 'skill';
+      readonly text: string;
+      readonly start: number;
+      readonly end: number;
+      readonly visibleStart: number;
+      readonly visibleEnd: number;
+    }
   | {
       readonly kind: 'session';
       readonly text: string;
@@ -64,6 +78,8 @@ export type SkillTokenSegment =
       readonly rootId?: string;
       readonly start: number;
       readonly end: number;
+      readonly visibleStart: number;
+      readonly visibleEnd: number;
     };
 
 function parseSessionReferenceToken(
@@ -90,6 +106,7 @@ export function splitSkillTokenSegments(group: {
   const out: SkillTokenSegment[] = [];
   const pattern = new RegExp(COMPOSER_TOKEN_PATTERN, 'gu');
   let cursor = 0;
+  let visibleCursor = 0;
   for (const found of group.text.matchAll(pattern)) {
     const matchIndex = found.index ?? 0;
     const session = found.groups?.session;
@@ -97,15 +114,28 @@ export function splitSkillTokenSegments(group: {
       const parsed = parseSessionReferenceToken(session);
       if (!parsed) continue;
       if (matchIndex > cursor) {
+        const plain = group.text.slice(cursor, matchIndex);
         out.push({
           kind: 'text',
-          text: group.text.slice(cursor, matchIndex),
+          text: plain,
           start: cursor,
           end: matchIndex,
+          visibleStart: visibleCursor,
+          visibleEnd: visibleCursor + plain.length,
         });
+        visibleCursor += plain.length;
       }
       const end = matchIndex + session.length;
-      out.push({ kind: 'session', text: session, ...parsed, start: matchIndex, end });
+      out.push({
+        kind: 'session',
+        text: session,
+        ...parsed,
+        start: matchIndex,
+        end,
+        visibleStart: visibleCursor,
+        visibleEnd: visibleCursor + parsed.label.length,
+      });
+      visibleCursor += parsed.label.length;
       cursor = end;
       continue;
     }
@@ -114,25 +144,56 @@ export function splitSkillTokenSegments(group: {
     const start = matchIndex + found[0].length - skill.length;
     if (start === 0 && group.offset > 0) continue;
     if (start > cursor) {
+      const plain = group.text.slice(cursor, start);
       out.push({
         kind: 'text',
-        text: group.text.slice(cursor, start),
+        text: plain,
         start: cursor,
         end: start,
+        visibleStart: visibleCursor,
+        visibleEnd: visibleCursor + plain.length,
       });
+      visibleCursor += plain.length;
     }
     const end = start + skill.length;
-    out.push({ kind: 'skill', text: skill, start, end });
+    out.push({
+      kind: 'skill',
+      text: skill,
+      start,
+      end,
+      visibleStart: visibleCursor,
+      visibleEnd: visibleCursor + skill.length,
+    });
+    visibleCursor += skill.length;
     cursor = end;
   }
   if (cursor < group.text.length) {
+    const plain = group.text.slice(cursor);
     out.push({
       kind: 'text',
-      text: group.text.slice(cursor),
+      text: plain,
       start: cursor,
       end: group.text.length,
+      visibleStart: visibleCursor,
+      visibleEnd: visibleCursor + plain.length,
     });
   }
+  return out;
+}
+
+/** Returns the rendered visible text of a token group (session chips use their visible label). */
+export function skillTokenGroupVisibleText(group: { text: string; offset: number }): string {
+  let out = '';
+  for (const seg of splitSkillTokenSegments(group)) {
+    out += seg.kind === 'session' ? seg.label : seg.text;
+  }
+  return out;
+}
+
+/** Returns the concatenated visible text across all token groups. */
+export function skillTokenVisibleText(groups: readonly { text: string; offset: number }[]): string {
+  let out = '';
+  for (const group of groups) out += skillTokenGroupVisibleText(group);
   return out;
 }
 

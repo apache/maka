@@ -140,6 +140,56 @@ fn empty_ranges_or_a_new_text_show_no_match() {
     wait(&mut app, "café", &[None]);
 }
 
+#[component]
+fn ReusedSameRange() -> impl IntoElement {
+    let markdown = signal("alpha beta");
+    let ranges = signal(vec![TextViewRange::new(0, 5)]);
+    let version = signal(Some(SharedString::from("row-a:1")));
+    view()
+        .child(
+            view().w(px(240.0)).child(
+                text_view()
+                    .test_id("view")
+                    .markdown(move || Some(markdown.get().into()))
+                    .search_matches(move || ranges.get())
+                    .search_matches_version(move || version.get())
+                    .current_search_match(Some(0)),
+            ),
+        )
+        .child(button("Recycle with version", move || {
+            markdown.set("alpha gamma");
+            version.set(Some("row-b:1".into()));
+        }))
+        .child(button("Stream append with version", move || {
+            markdown.set("alpha gamma delta");
+            version.set(Some("row-b:2".into()));
+        }))
+        .child(button("Switch without version", move || {
+            markdown.set("alpha stale");
+        }))
+}
+
+#[test]
+fn reused_or_streamed_document_with_same_range_keeps_highlight_when_version_advances() {
+    let config = EngineConfig {
+        viewport: Size::new(px(400.0), px(800.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ReusedSameRange>())
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    wait(&mut app, "alpha", &[Some(0.55)]);
+    app.press("text:Recycle with version").unwrap();
+    app.wait_for("text:/gamma/").unwrap();
+    wait(&mut app, "alpha", &[Some(0.55)]);
+    app.press("text:Stream append with version").unwrap();
+    app.wait_for("text:/delta/").unwrap();
+    wait(&mut app, "alpha", &[Some(0.55)]);
+    // Changing document without advancing version or ranges still clears stale highlights.
+    app.press("text:Switch without version").unwrap();
+    app.wait_for("text:/stale/").unwrap();
+    wait(&mut app, "alpha", &[None]);
+}
+
 const CODE_DOC: &str = "Use `needle` here:\n\n```rust\nfn needle() {\n    let needle = 1;\n}\n```";
 
 #[component]

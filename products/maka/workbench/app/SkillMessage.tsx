@@ -31,7 +31,7 @@ import { SourceText } from './SourceText';
 import { messageBytes, type Row } from './history';
 import type { MessageSelection } from './messageSelection';
 import { userMessagePresentation } from './skillMessageCore';
-import { splitSkillTokenSegments } from './skillTokenText';
+import { skillTokenGroupVisibleText, splitSkillTokenSegments } from './skillTokenText';
 import { C, isDark, readingTextStyle } from './ui';
 
 export { userMessagePresentation };
@@ -73,8 +73,10 @@ export function SkillMessage(props: {
     const active = plainHighlight?.();
     if (!active || active.ranges.length === 0) return null;
     let groupStart = 0;
-    for (let i = 0; i < groupIndex; i += 1) groupStart += groups[i]!.text.length;
-    const groupEnd = groupStart + groups[groupIndex]!.text.length;
+    for (let i = 0; i < groupIndex; i += 1) {
+      groupStart += skillTokenGroupVisibleText(groups[i]!).length;
+    }
+    const groupEnd = groupStart + skillTokenGroupVisibleText(groups[groupIndex]!).length;
     const local: { range: FindTextRange; globalIndex: number }[] = [];
     for (let i = 0; i < active.ranges.length; i += 1) {
       const range = active.ranges[i]!;
@@ -152,37 +154,83 @@ export function SkillMessage(props: {
                       <Text style={{ ...readingTextStyle(), color: C.text }}>
                         <Each of={segments()} key={(seg) => `${seg.kind}:${seg.start}`}>
                           {(seg) => {
-                            const item = seg();
-                            const byteOffset = () =>
-                              group().offset + messageBytes(group().text.slice(0, item.start));
-                            if (item.kind === 'text') {
-                              const slices = (): readonly {
-                                text: string;
-                                kind: 'plain' | 'match' | 'current';
-                                offset: number;
-                              }[] => {
-                                const info = matchInfo();
-                                if (!info) return [{ text: item.text, kind: 'plain', offset: 0 }];
-                                const segRanges: FindTextRange[] = [];
-                                let currentLocal: number | null = null;
-                                for (const entryRange of info.local) {
-                                  const start = Math.max(entryRange.range.start, item.start);
-                                  const end = Math.min(entryRange.range.end, item.end);
-                                  if (end <= start) continue;
-                                  if (entryRange.globalIndex === info.current) {
-                                    currentLocal = segRanges.length;
-                                  }
-                                  segRanges.push({
-                                    start: start - item.start,
-                                    end: end - item.start,
-                                  });
-                                }
-                                return splitHighlightRuns(item.text, segRanges, currentLocal);
-                              };
+                            const byteOffset = () => {
+                              const item = seg();
                               return (
+                                group().offset + messageBytes(group().text.slice(0, item.start))
+                              );
+                            };
+                            const slices = (): readonly {
+                              text: string;
+                              kind: 'plain' | 'match' | 'current';
+                              offset: number;
+                            }[] => {
+                              const item = seg();
+                              if (item.kind !== 'text') return [];
+                              const info = matchInfo();
+                              if (!info) return [{ text: item.text, kind: 'plain', offset: 0 }];
+                              const segRanges: FindTextRange[] = [];
+                              let currentLocal: number | null = null;
+                              for (const entryRange of info.local) {
+                                const start = Math.max(entryRange.range.start, item.visibleStart);
+                                const end = Math.min(entryRange.range.end, item.visibleEnd);
+                                if (end <= start) continue;
+                                if (entryRange.globalIndex === info.current) {
+                                  currentLocal = segRanges.length;
+                                }
+                                segRanges.push({
+                                  start: start - item.visibleStart,
+                                  end: end - item.visibleStart,
+                                });
+                              }
+                              return splitHighlightRuns(item.text, segRanges, currentLocal);
+                            };
+                            const hitKind = (): 'none' | 'match' | 'current' => {
+                              const item = seg();
+                              if (item.kind === 'text') return 'none';
+                              const info = matchInfo();
+                              if (!info) return 'none';
+                              let matched = false;
+                              for (const entryRange of info.local) {
+                                if (
+                                  entryRange.range.end <= item.visibleStart ||
+                                  entryRange.range.start >= item.visibleEnd
+                                ) {
+                                  continue;
+                                }
+                                if (entryRange.globalIndex === info.current) return 'current';
+                                matched = true;
+                              }
+                              return matched ? 'match' : 'none';
+                            };
+                            return (
+                              <If
+                                when={seg().kind === 'text'}
+                                else={
+                                  <Text
+                                    textSource={{ id: props.sourceId, offset: byteOffset() }}
+                                    onPress={
+                                      seg().kind === 'session' && props.openSession
+                                        ? () => {
+                                            const item = seg();
+                                            if (item.kind === 'session') {
+                                              openSessionRef(item.sessionId, item.rootId);
+                                            }
+                                          }
+                                        : undefined
+                                    }
+                                    style={tokenPillStyle(hitKind())}
+                                  >
+                                    {(() => {
+                                      const item = seg();
+                                      return item.kind === 'session' ? item.label : item.text;
+                                    })()}
+                                  </Text>
+                                }
+                              >
                                 <Each
                                   of={slices()}
-                                  key={(slice) => `${slice.offset}:${slice.kind}`}
+                                  key={(slice) => `${slice.offset}:${slice.text.length}`}
                                 >
                                   {(slice) => (
                                     <Text
@@ -190,7 +238,7 @@ export function SkillMessage(props: {
                                         id: props.sourceId,
                                         offset:
                                           byteOffset() +
-                                          messageBytes(item.text.slice(0, slice().offset)),
+                                          messageBytes(seg().text.slice(0, slice().offset)),
                                       }}
                                       style={
                                         slice().kind === 'plain'
@@ -207,37 +255,7 @@ export function SkillMessage(props: {
                                     </Text>
                                   )}
                                 </Each>
-                              );
-                            }
-                            const hitKind = (): 'none' | 'match' | 'current' => {
-                              const info = matchInfo();
-                              if (!info) return 'none';
-                              let matched = false;
-                              for (const entryRange of info.local) {
-                                if (
-                                  entryRange.range.end <= item.start ||
-                                  entryRange.range.start >= item.end
-                                ) {
-                                  continue;
-                                }
-                                if (entryRange.globalIndex === info.current) return 'current';
-                                matched = true;
-                              }
-                              return matched ? 'match' : 'none';
-                            };
-                            const displayText = item.kind === 'skill' ? item.text : item.label;
-                            return (
-                              <Text
-                                textSource={{ id: props.sourceId, offset: byteOffset() }}
-                                onPress={
-                                  item.kind === 'session' && props.openSession
-                                    ? () => openSessionRef(item.sessionId, item.rootId)
-                                    : undefined
-                                }
-                                style={tokenPillStyle(hitKind())}
-                              >
-                                {displayText}
-                              </Text>
+                              </If>
                             );
                           }}
                         </Each>

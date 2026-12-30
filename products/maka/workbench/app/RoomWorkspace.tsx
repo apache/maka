@@ -40,6 +40,7 @@ import {
   type InputRef,
   type JSX,
   type ListRef,
+  type Signal,
   type ViewRef,
 } from 'nsh';
 import { Checkbox, Menu, MenuItem, MenuSeparator, Presence, TextView } from 'nsh/base';
@@ -3238,8 +3239,8 @@ export function RoomTimeline(props: {
     messageId: string,
     searchQuery?: string,
     isCurrent: () => boolean = () => true,
-  ) => {
-    if (!isCurrent()) return;
+  ): Promise<boolean> => {
+    if (!isCurrent()) return false;
     cancelRoomRestore();
     const revealAction = planRoomMessageReveal(roomLayout(), {
       pluginSpaceActive: pluginSpaceActive(),
@@ -3253,12 +3254,14 @@ export function RoomTimeline(props: {
       localEscapedToChat.set(true);
     }
     try {
+      let located = false;
       await runTimeline(async () => {
         if (!alive || !isCurrent()) return;
         if (!map().has(messageId)) {
           const page = await read({ kind: 'around_message', messageId });
           if (!alive || !isCurrent()) return;
           const hasTarget = page.items.some((item) => item.id === messageId);
+          located = hasTarget;
           if (hasTarget) {
             pendingScrollId = messageId;
             if (page.after !== null) atEnd.set(false);
@@ -3267,11 +3270,14 @@ export function RoomTimeline(props: {
             if (page.after !== null) atEnd.set(false);
           }
           publish(page, 'replace');
-        } else if (!scrollToMessage(messageId)) {
-          pendingScrollId = messageId;
+        } else {
+          located = true;
+          if (!scrollToMessage(messageId)) {
+            pendingScrollId = messageId;
+          }
         }
       });
-      if (alive && isCurrent()) {
+      if (located && alive && isCurrent()) {
         flashHighlight(messageId);
         if (searchQuery?.trim()) {
           roomFind.openFind({
@@ -3282,9 +3288,11 @@ export function RoomTimeline(props: {
           });
         }
       }
+      return located && alive && isCurrent();
     } catch (reason) {
       if (pendingScrollId === messageId) pendingScrollId = null;
       if (alive && isCurrent()) error.set(reasonText(reason));
+      return false;
     }
   };
 
@@ -3365,6 +3373,16 @@ export function RoomTimeline(props: {
     }
   };
 
+  const expandedMessages = new Map<string, Signal<boolean>>();
+  const messageExpanded = (messageId: string) => {
+    let state = expandedMessages.get(messageId);
+    if (!state) {
+      state = signal(false);
+      expandedMessages.set(messageId, state);
+    }
+    return state;
+  };
+
   const roomFind = createConversationFindController<string>({
     isAlive: () => alive,
     isSurfaceActive: () => props.visible(),
@@ -3376,11 +3394,10 @@ export function RoomTimeline(props: {
       for (const msg of messages()) {
         if (msg.deletedAt || !msg.content.text) continue;
         activeKeys.add(msg.id);
-        const signature = `${msg.author.kind}\0${msg.content.text}`;
         const cached = roomSegmentCache.getOrCompute(
           msg.id,
-          signature,
-          { streaming: false, now: 0, throttleMs: 0 },
+          msg.author.kind,
+          { text: msg.content.text, streaming: false, now: 0, throttleMs: 0 },
           () => {
             const local: SearchableSegment[] = [];
             const isHuman =
@@ -3437,12 +3454,15 @@ export function RoomTimeline(props: {
     remoteFailed: roomRemoteFailed,
     revealLoaded: (match) => {
       cancelRoomRestore();
+      messageExpanded(match.entryKey).set(true);
       if (!scrollToMessage(match.entryKey)) pendingScrollId = match.entryKey;
     },
     revealRemote: async (messageId, _delta, isCurrent) => {
       if (!isCurrent()) return null;
-      await focusMessage(messageId, undefined, isCurrent);
-      return isCurrent() ? { entryKey: messageId } : null;
+      const located = await focusMessage(messageId, undefined, isCurrent);
+      if (!located || !isCurrent()) return null;
+      messageExpanded(messageId).set(true);
+      return { entryKey: messageId };
     },
     loadMoreRemote: async () => {
       if (!alive || !roomRemoteQuery || roomRemoteCursor === null || roomRemoteSearching()) {
@@ -3525,6 +3545,21 @@ export function RoomTimeline(props: {
       roomRemoteTimer = undefined;
       void fetchRoomRemotePages(seq, trimmed, ROOM_FIND_INITIAL_MAX_PAGES);
     }, 140);
+  });
+
+  effect(() => {
+    if (!props.visible()) {
+      roomRemoteSeq += 1;
+      if (roomRemoteTimer !== undefined) {
+        clearTimeout(roomRemoteTimer);
+        roomRemoteTimer = undefined;
+      }
+      untracked(() => {
+        roomRemoteSearching.set(false);
+        roomFind.cancelPending();
+        roomFind.clearCache();
+      });
+    }
   });
 
   effect(() => {
@@ -4785,6 +4820,12 @@ export function RoomTimeline(props: {
                           isHighlighted={() => highlightedId() === message().id}
                           highlightTick={highlightTick}
                           bindSearch={bindSearch()}
+                          highlightPreview={roomFind.highlightPreview}
+                          isExpanded={() => messageExpanded(message().id)()}
+                          setExpanded={(value) => {
+                            const state = messageExpanded(message().id);
+                            if (state() !== value) state.set(value);
+                          }}
                           isEditing={() => editingMessageId() === message().id}
                           isSavingEdit={savingEdit}
                           editDraft={editDraft}

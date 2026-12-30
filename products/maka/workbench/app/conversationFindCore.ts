@@ -34,6 +34,8 @@ export interface SearchHighlightPartBinding {
   ranges(): readonly FindTextRange[];
   /** Local index of the active match within this part, or null. */
   current(): number | null;
+  /** Revision token bound to the document snapshot that produced `ranges()`. */
+  version(): string | null;
   /** Combined highlight snapshot for plain-text inline renderers. */
   highlight(): SegmentSearchHighlight | null;
   onRef(ref: { revealRange(range: FindTextRange): void } | null | undefined): void;
@@ -97,10 +99,24 @@ export function searchPartKey(entryKey: string, segmentKey: string): string {
  * Case-insensitive non-overlapping UTF-16 ranges of `query` inside `text`.
  * Returns an empty array when `query` is empty or whitespace-only.
  */
+/**
+ * Aligns JS lowercasing with Rust `regex` Unicode simple case folding for
+ * 1:1 code-point equivalents (final sigma ς -> σ, long s ſ -> s, Kelvin K -> k)
+ * without altering UTF-16 code-unit lengths.
+ */
+function foldSimpleUnicodeCase(value: string): string {
+  const lowered = value.toLowerCase();
+  if (!/[\u03c2\u017f\u212a]/.test(lowered)) return lowered;
+  return lowered
+    .replace(/\u03c2/g, '\u03c3')
+    .replace(/\u017f/g, 's')
+    .replace(/\u212a/g, 'k');
+}
+
 export function findLiteralRanges(text: string, query: string): FindTextRange[] {
   if (!text || !query || !query.trim()) return [];
-  const needle = query.toLowerCase();
-  const haystack = text.toLowerCase();
+  const needle = foldSimpleUnicodeCase(query);
+  const haystack = foldSimpleUnicodeCase(text);
   if (haystack.length !== text.length) {
     return findCaseInsensitiveFallback(text, haystack, needle);
   }
@@ -185,7 +201,7 @@ function findCaseInsensitiveFallback(
   for (let i = 0; i < text.length; ) {
     const code = text.codePointAt(i)!;
     const width = code > 0xffff ? 2 : 1;
-    const folded = text.slice(i, i + width).toLowerCase();
+    const folded = foldSimpleUnicodeCase(text.slice(i, i + width));
     for (let j = 0; j < folded.length; j += 1) {
       unitStartToOriginal.push(i);
       unitEndToOriginal.push(i + width);
@@ -254,6 +270,17 @@ export interface SourceFragmentSlice {
  * Splits SourceText fragments against ranges indexed in the concatenated
  * fragment text, preserving each slice's `textSource` offset.
  */
+function utf8ByteLength(text: string): number {
+  let length = 0;
+  for (let i = 0; i < text.length; ) {
+    const code = text.codePointAt(i)!;
+    const width = code > 0xffff ? 2 : 1;
+    length += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+    i += width;
+  }
+  return length;
+}
+
 export function splitSourceFragments(
   fragments: readonly { readonly offset: number; readonly text: string }[],
   ranges: readonly FindTextRange[],
@@ -277,24 +304,29 @@ export function splitSourceFragments(
       rangeIndex += 1;
     }
     let localCursor = 0;
+    let localByteOffset = fragment.offset;
     let scan = rangeIndex;
     while (scan < ranges.length && ranges[scan]!.start < fragEnd) {
       const range = ranges[scan]!;
       const relStart = Math.max(localCursor, range.start - fragStart);
       const relEnd = Math.min(fragment.text.length, range.end - fragStart);
       if (relStart > localCursor) {
+        const slice = fragment.text.slice(localCursor, relStart);
         out.push({
-          offset: fragment.offset + localCursor,
-          text: fragment.text.slice(localCursor, relStart),
+          offset: localByteOffset,
+          text: slice,
           kind: 'plain',
         });
+        localByteOffset += utf8ByteLength(slice);
       }
       if (relEnd > relStart) {
+        const slice = fragment.text.slice(relStart, relEnd);
         out.push({
-          offset: fragment.offset + relStart,
-          text: fragment.text.slice(relStart, relEnd),
+          offset: localByteOffset,
+          text: slice,
           kind: scan === currentLocalIndex ? 'current' : 'match',
         });
+        localByteOffset += utf8ByteLength(slice);
         localCursor = relEnd;
       }
       if (range.end <= fragEnd) scan += 1;
@@ -302,7 +334,7 @@ export function splitSourceFragments(
     }
     if (localCursor < fragment.text.length) {
       out.push({
-        offset: fragment.offset + localCursor,
+        offset: localByteOffset,
         text: fragment.text.slice(localCursor),
         kind: 'plain',
       });
@@ -494,7 +526,7 @@ export function resolveActiveFindIndex<TTarget>(options: {
     if (sameEntry >= 0) return sameEntry;
   }
   const firstLoaded = items.findIndex((item) => item.kind === 'loaded');
-  return firstLoaded >= 0 ? firstLoaded : 0;
+  return firstLoaded >= 0 ? firstLoaded : -1;
 }
 
 /**
@@ -539,6 +571,7 @@ export class BoundedPlainTextCache {
 
 export interface CachedRowSegments {
   readonly signature: string;
+  readonly text: string;
   readonly segments: readonly SearchableSegment[];
   readonly updatedAt: number;
 }
@@ -559,6 +592,7 @@ export class RowFindSegmentCache {
     key: string,
     signature: string,
     options: {
+      text?: string;
       streaming: boolean;
       now: number;
       throttleMs: number;
@@ -566,9 +600,10 @@ export class RowFindSegmentCache {
     },
     compute: () => readonly SearchableSegment[],
   ): readonly SearchableSegment[] {
+    const text = options.text ?? '';
     const existing = this.entries.get(key);
     if (existing) {
-      if (existing.signature === signature) return existing.segments;
+      if (existing.signature === signature && existing.text === text) return existing.segments;
       if (options.streaming && options.throttleMs > 0) {
         const elapsed = options.now - existing.updatedAt;
         if (elapsed >= 0 && elapsed < options.throttleMs) {
@@ -578,7 +613,7 @@ export class RowFindSegmentCache {
       }
     }
     const segments = compute();
-    this.entries.set(key, { signature, segments, updatedAt: options.now });
+    this.entries.set(key, { signature, text, segments, updatedAt: options.now });
     return segments;
   }
 

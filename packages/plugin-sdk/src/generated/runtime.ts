@@ -5461,6 +5461,7 @@ export type SourceField =
   | 'receipt'
   | 'provider_metadata'
   | 'original';
+export type AgentHistorySearchChatMode = 'ordinary' | 'baka';
 export type AgentHistorySearchPage = {
   kind: 'ready';
   through: number;
@@ -10306,6 +10307,10 @@ export interface AgentHistorySearch {
    * Optional allow-list of canonical fields to match during backend pagination.
    */
   fields?: SourceField[] | null;
+  /**
+   * Optional chat projection filter so in-conversation find only returns rows visible in chat.
+   */
+  chatMode?: AgentHistorySearchChatMode | null;
 }
 export interface AgentHistoryMatch {
   order: HistoryOrder;

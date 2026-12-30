@@ -1960,6 +1960,17 @@ pub struct HistorySearch {
     /// Optional allow-list of canonical fields to match during backend pagination.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<Vec<maka_agent_ports::session::history::SourceField>>,
+    /// Optional chat projection filter so in-conversation find only returns rows visible in chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_mode: Option<HistorySearchChatMode>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentHistorySearchChatMode")]
+pub enum HistorySearchChatMode {
+    Ordinary,
+    Baka,
 }
 
 #[derive(Serialize, JsonSchema)]

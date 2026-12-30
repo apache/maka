@@ -706,10 +706,33 @@ async fn scan_step_group(
     }
     Ok((edge.1 == *target, edge))
 }
+fn chat_mode_allows_chunk(chunk: &wire::Chunk, mode: ui::HistorySearchChatMode) -> bool {
+    use maka_agent_facts::message::MessageOrigin;
+    if chunk.tool.is_some() || chunk.source_citation {
+        return false;
+    }
+    match mode {
+        ui::HistorySearchChatMode::Ordinary => match chunk.role {
+            wire::Role::Compaction | wire::Role::ToolCall | wire::Role::ToolResult => false,
+            wire::Role::User => !matches!(chunk.origin, Some(MessageOrigin::Goal { .. })),
+            _ => true,
+        },
+        ui::HistorySearchChatMode::Baka => match chunk.role {
+            wire::Role::Failure => true,
+            wire::Role::User => chunk
+                .origin
+                .as_ref()
+                .is_none_or(|origin| matches!(origin, MessageOrigin::Session { .. })),
+            _ => false,
+        },
+    }
+}
+
 pub(super) async fn search_anchor(
     tree: &SourceTree,
     address: &wire::HistoryRowAddress,
     order: wire::HistoryOrder,
+    chat_mode: Option<ui::HistorySearchChatMode>,
     cache: &mut Cache,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<Option<(wire::HistoryRowAddress, wire::HistoryOrder)>, String> {
@@ -720,6 +743,7 @@ pub(super) async fn search_anchor(
         .item(address)
         .await
         .map_err(|error| error.to_string())?;
+    let mut needs_projection = chat_mode.is_some();
     if let SourceItem::Canonical(item) = &item {
         use maka_agent_facts::executor::Output;
         if !projection::visible(&item.recorded.fact) {
@@ -731,28 +755,35 @@ pub(super) async fn search_anchor(
         {
             return Ok(None);
         }
-        if !matches!(
+        if matches!(
             item.recorded.fact,
             Fact::ExternalTaskObserved {
                 output: Output::OutputDelta { .. } | Output::ThinkingDelta { .. },
                 ..
             }
         ) {
-            return Ok(Some((address.clone(), order)));
+            needs_projection = true;
         }
-    } else {
+    }
+    if !needs_projection {
         return Ok(Some((address.clone(), order)));
     }
     let row = project_item(tree, address, order, item, cache, false, stop)
         .await?
         .row;
     if row.visible {
+        if chat_mode.is_some_and(|mode| !chat_mode_allows_chunk(&row.chunk, mode)) {
+            return Ok(None);
+        }
         return Ok(Some((row.chunk.position, row.chunk.order)));
     }
     if let Some(position) = row.continuation {
         let first = unpaired_without_media(tree, &position, None, cache, stop)
             .await?
             .row;
+        if chat_mode.is_some_and(|mode| !chat_mode_allows_chunk(&first.chunk, mode)) {
+            return Ok(None);
+        }
         return Ok(Some((first.chunk.position, first.chunk.order)));
     }
     Ok(None)

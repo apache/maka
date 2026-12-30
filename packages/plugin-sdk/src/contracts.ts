@@ -61886,6 +61886,18 @@ export const contracts: {
                   $ref: '#/$defs/SourceField',
                 },
               },
+              chatMode: {
+                description:
+                  'Optional chat projection filter so in-conversation find only returns rows visible in chat.',
+                anyOf: [
+                  {
+                    $ref: '#/$defs/AgentHistorySearchChatMode',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
             },
             additionalProperties: false,
             required: [
@@ -62035,6 +62047,10 @@ export const contracts: {
                     const: 'original',
                   },
                 ],
+              },
+              AgentHistorySearchChatMode: {
+                type: 'string',
+                enum: ['ordinary', 'baka'],
               },
             },
           },

@@ -1195,39 +1195,46 @@ export function MessageRow(props: {
                       <If when={platform.idiom === 'terminal'}>
                         <Icon name="thinking" color={C.muted} />
                       </If>
-                      <Text
-                        style={[
-                          { ...disclosureTitleStyle, color: C.secondary },
-                          { numberOfLines: 1, textOverflow: 'ellipsis' },
-                        ]}
-                      >
-                        {(() => {
+                      {(() => {
+                        const titleRuns = computed(() => {
                           const titleText = preview();
                           const active = props.highlightPreview?.(titleText, rowKey(row()));
-                          if (!active || active.ranges.length === 0) return titleText;
-                          const runs = splitHighlightRuns(titleText, active.ranges, active.current);
-                          return (
-                            <Each of={runs} key={(run) => `${run.offset}:${run.text.length}`}>
-                              {(run) => (
-                                <Text
-                                  style={
-                                    run().kind === 'plain'
-                                      ? undefined
-                                      : {
-                                          backgroundColor: searchMatchBackground(
-                                            isDark(),
-                                            run().kind === 'current',
-                                          ),
-                                        }
-                                  }
-                                >
-                                  {run().text}
-                                </Text>
-                              )}
-                            </Each>
-                          );
-                        })()}
-                      </Text>
+                          if (!active || active.ranges.length === 0) return null;
+                          return splitHighlightRuns(titleText, active.ranges, active.current);
+                        });
+                        return (
+                          <Text
+                            style={[
+                              { ...disclosureTitleStyle, color: C.secondary },
+                              { numberOfLines: 1, textOverflow: 'ellipsis' },
+                            ]}
+                          >
+                            <If when={titleRuns() !== null} else={preview()}>
+                              <Each
+                                of={titleRuns() ?? []}
+                                key={(run) => `${run.offset}:${run.text.length}`}
+                              >
+                                {(run) => (
+                                  <Text
+                                    style={
+                                      run().kind === 'plain'
+                                        ? undefined
+                                        : {
+                                            backgroundColor: searchMatchBackground(
+                                              isDark(),
+                                              run().kind === 'current',
+                                            ),
+                                          }
+                                    }
+                                  >
+                                    {run().text}
+                                  </Text>
+                                )}
+                              </Each>
+                            </If>
+                          </Text>
+                        );
+                      })()}
                     </Disclosure>
                     <If when={streamingThought() !== null}>
                       <ThinkingPeek

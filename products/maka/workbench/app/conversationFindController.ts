@@ -72,6 +72,7 @@ export interface ConversationFindControllerOptions<TRemote> {
   loadMoreRemote?(direction: -1 | 1): Promise<boolean>;
   onOpen?(): void;
   onClose?(restoreFocus: boolean): void;
+  onError?(reason: unknown): void;
 }
 
 export interface ConversationFindController<TRemote> {
@@ -98,6 +99,7 @@ export interface ConversationFindController<TRemote> {
   setQuery(value: string): void;
   step(delta: -1 | 1): void;
   close(restoreFocus?: boolean): void;
+  cancelPending(): void;
   bindOwner(ownerKey: string): BindSearchHighlight;
   highlightPreview: PreviewSearchHighlighter;
   clearCache(): void;
@@ -113,6 +115,7 @@ export function createConversationFindController<TRemote = never>(
   const findFocusSeq = signal(0);
   const findActiveIndex = signal(-1);
   const remoteLoading = signal(false);
+  const navigationFailed = signal(false);
 
   let preferredEntryKey: string | null = null;
   let preferredRowId: string | null = null;
@@ -121,6 +124,7 @@ export function createConversationFindController<TRemote = never>(
   let previousMatch: ConversationFindMatch | null = null;
   let remoteRequestSeq = 0;
   let activeLoadMoreSeq: number | null = null;
+  let indexRevisionSeq = 0;
 
   const plainTextCache = new BoundedPlainTextCache(512);
   const textViewRefs = new Map<string, { revealRange(range: FindTextRange): void }>();
@@ -136,13 +140,19 @@ export function createConversationFindController<TRemote = never>(
 
   const active = () => findOpen() && options.isSurfaceActive();
 
-  const findIndex = computed<ConversationFindIndex | null>(() => {
+  const findIndexState = computed<{
+    readonly index: ConversationFindIndex;
+    readonly revision: number;
+  } | null>(() => {
     if (!active()) return null;
     const query = findQuery();
     if (!query.trim()) return null;
     const segments = options.collectSegments(query, findMode(), findTerms(), plainTextCache);
-    return buildConversationFindIndex(segments);
+    indexRevisionSeq += 1;
+    return { index: buildConversationFindIndex(segments), revision: indexRevisionSeq };
   });
+
+  const findIndex = () => findIndexState()?.index ?? null;
 
   const unifiedItems = computed<readonly UnifiedFindItem<TRemote>[]>(() => {
     if (!active() || !findQuery().trim()) return [];
@@ -179,22 +189,58 @@ export function createConversationFindController<TRemote = never>(
     }
   };
 
-  const navigateToRemote = (remote: RemoteFindMatch<TRemote>, delta: -1 | 1) => {
-    if (!options.revealRemote) return;
+  const restoreFailedIndex = (previousIndex: number) => {
+    const items = unifiedItems();
+    if (previousIndex >= 0 && previousIndex < items.length) {
+      findActiveIndex.set(previousIndex);
+    } else {
+      findActiveIndex.set(
+        resolveActiveFindIndex({
+          items,
+          previous: previousMatch,
+        }),
+      );
+    }
+  };
+
+  const navigateToRemote = (
+    remote: RemoteFindMatch<TRemote>,
+    delta: -1 | 1,
+    previousIndex: number,
+  ) => {
+    if (!options.revealRemote) {
+      restoreFailedIndex(previousIndex);
+      return;
+    }
     const req = ++remoteRequestSeq;
-    const isCurrent = () => options.isAlive() && req === remoteRequestSeq && findOpen();
+    const isCurrent = () =>
+      options.isAlive() && options.isSurfaceActive() && req === remoteRequestSeq && findOpen();
     preferredRemoteKey = remote.key;
     preferLastInPreferred = delta < 0;
+    navigationFailed.set(false);
     remoteLoading.set(true);
     void options
       .revealRemote(remote.target, delta, isCurrent)
       .then((resolved) => {
         if (!isCurrent()) return;
         preferredRemoteKey = null;
-        if (resolved?.rowId) preferredRowId = resolved.rowId;
-        if (resolved?.entryKey) preferredEntryKey = resolved.entryKey;
+        if (!resolved) {
+          preferredEntryKey = null;
+          preferredRowId = null;
+          preferLastInPreferred = false;
+          navigationFailed.set(true);
+          restoreFailedIndex(previousIndex);
+          return;
+        }
+        if (resolved.rowId) preferredRowId = resolved.rowId;
+        if (resolved.entryKey) preferredEntryKey = resolved.entryKey;
         const items = unifiedItems();
-        if (items.length === 0) return;
+        if (items.length === 0) {
+          preferredEntryKey = null;
+          preferredRowId = null;
+          preferLastInPreferred = false;
+          return;
+        }
         const next = resolveActiveFindIndex({
           items,
           previous: previousMatch,
@@ -202,7 +248,7 @@ export function createConversationFindController<TRemote = never>(
           preferredRowId,
           preferLastInPreferred,
         });
-        const item = items[next] ?? null;
+        const item = next >= 0 ? (items[next] ?? null) : null;
         preferredEntryKey = null;
         preferredRowId = null;
         preferLastInPreferred = false;
@@ -211,6 +257,16 @@ export function createConversationFindController<TRemote = never>(
           previousMatch = item.match;
           revealLoadedMatch(item.match);
         }
+      })
+      .catch((reason) => {
+        if (!isCurrent()) return;
+        preferredRemoteKey = null;
+        preferredEntryKey = null;
+        preferredRowId = null;
+        preferLastInPreferred = false;
+        navigationFailed.set(true);
+        restoreFailedIndex(previousIndex);
+        options.onError?.(reason);
       })
       .finally(() => {
         if (options.isAlive() && req === remoteRequestSeq) remoteLoading.set(false);
@@ -240,7 +296,7 @@ export function createConversationFindController<TRemote = never>(
         preferredRemoteKey,
         preferLastInPreferred,
       });
-      const resolved = items[next] ?? null;
+      const resolved = next >= 0 ? (items[next] ?? null) : null;
       const resolvedLoaded = resolved?.kind === 'loaded' ? resolved.match : null;
       const changed =
         hadPreference ||
@@ -278,6 +334,7 @@ export function createConversationFindController<TRemote = never>(
     }
     preferLastInPreferred = false;
     batch(() => {
+      navigationFailed.set(false);
       if (openOptions?.initialQuery !== undefined) {
         findQuery.set(openOptions.initialQuery);
         findMode.set(openOptions.mode ?? 'literal');
@@ -294,13 +351,14 @@ export function createConversationFindController<TRemote = never>(
   const setQuery = (value: string) => {
     remoteRequestSeq += 1;
     activeLoadMoreSeq = null;
-    remoteLoading.set(false);
     previousMatch = null;
     preferredEntryKey = null;
     preferredRowId = null;
     preferredRemoteKey = null;
     preferLastInPreferred = false;
     batch(() => {
+      remoteLoading.set(false);
+      navigationFailed.set(false);
       findMode.set('literal');
       findTerms.set(undefined);
       findQuery.set(value);
@@ -321,34 +379,62 @@ export function createConversationFindController<TRemote = never>(
       }
       const req = ++remoteRequestSeq;
       activeLoadMoreSeq = req;
+      navigationFailed.set(false);
       remoteLoading.set(true);
       void options
         .loadMoreRemote(delta)
-        .then(() => {
-          if (!options.isAlive() || req !== remoteRequestSeq || !findOpen()) return;
+        .then((loadedMore) => {
+          if (
+            !options.isAlive() ||
+            !options.isSurfaceActive() ||
+            req !== remoteRequestSeq ||
+            !findOpen()
+          ) {
+            return;
+          }
+          if (!loadedMore) {
+            if (options.remoteFailed?.() || options.remoteHasMore?.()) {
+              navigationFailed.set(true);
+              return;
+            }
+          }
           const afterItems = unifiedItems();
           if (afterItems.length === 0) return;
-          const fallbackIndex = resolveActiveFindIndex({
-            items: afterItems,
-            previous: previousMatch,
-          });
+          const fallbackIndex =
+            current >= 0 && current < afterItems.length
+              ? current
+              : resolveActiveFindIndex({
+                  items: afterItems,
+                  previous: previousMatch,
+                });
           const next = resolveStepAfterLoadMore({
             items: afterItems,
             previousRemoteKeys,
             fallbackIndex,
             delta,
           });
-          const item = afterItems[next] ?? null;
+          const item = next >= 0 ? (afterItems[next] ?? null) : null;
           findActiveIndex.set(next);
           if (!item) return;
           if (item.kind === 'loaded') {
             previousMatch = item.match;
             revealLoadedMatch(item.match);
           } else {
-            navigateToRemote(item.remote, delta);
+            navigateToRemote(item.remote, delta, current);
           }
         })
-        .catch(() => {})
+        .catch((reason) => {
+          if (
+            !options.isAlive() ||
+            !options.isSurfaceActive() ||
+            req !== remoteRequestSeq ||
+            !findOpen()
+          ) {
+            return;
+          }
+          navigationFailed.set(true);
+          options.onError?.(reason);
+        })
         .finally(() => {
           if (activeLoadMoreSeq === req) activeLoadMoreSeq = null;
           if (options.isAlive() && req === remoteRequestSeq) {
@@ -358,6 +444,7 @@ export function createConversationFindController<TRemote = never>(
       return;
     }
     if (items.length === 0) return;
+    navigationFailed.set(false);
     const next = stepFindMatchIndex(current, items.length, delta);
     const item = items[next] ?? null;
     findActiveIndex.set(next);
@@ -369,22 +456,27 @@ export function createConversationFindController<TRemote = never>(
       previousMatch = item.match;
       revealLoadedMatch(item.match);
     } else {
-      navigateToRemote(item.remote, delta);
+      navigateToRemote(item.remote, delta, current);
     }
   };
 
-  const close = (restoreFocus = false) => {
+  const cancelPending = () => {
     remoteRequestSeq += 1;
     activeLoadMoreSeq = null;
-    plainTextCache.clear();
     pendingReveal = null;
-    previousMatch = null;
+    preferredRemoteKey = null;
     preferredEntryKey = null;
     preferredRowId = null;
-    preferredRemoteKey = null;
     preferLastInPreferred = false;
+    remoteLoading.set(false);
+  };
+
+  const close = (restoreFocus = false) => {
+    cancelPending();
+    plainTextCache.clear();
+    previousMatch = null;
     batch(() => {
-      remoteLoading.set(false);
+      navigationFailed.set(false);
       findOpen.set(false);
       findQuery.set('');
       findMode.set('literal');
@@ -402,6 +494,13 @@ export function createConversationFindController<TRemote = never>(
       return {
         ranges: () => rangesForPart(findIndex(), ownerKey, segmentKey),
         current: () => currentForPart(activeMatch(), ownerKey, segmentKey),
+        version: () => {
+          const state = findIndexState();
+          if (!state) return null;
+          const ranges = rangesForPart(state.index, ownerKey, segmentKey);
+          if (ranges.length === 0) return null;
+          return `${partKey}:${state.revision}`;
+        },
         highlight: () => highlightForPart(findIndex(), activeMatch(), ownerKey, segmentKey),
         onRef: (ref) => {
           const prev = currentRef;
@@ -448,15 +547,16 @@ export function createConversationFindController<TRemote = never>(
     terms: findTerms,
     focusSeq: findFocusSeq,
     count: () => unifiedItems().length,
-    current: () => Math.max(0, findActiveIndex()),
+    current: () => findActiveIndex(),
     searching: () => remoteLoading() || Boolean(options.remoteSearching?.()),
     hasMore: () => Boolean(options.remoteHasMore?.()),
-    failed: () => Boolean(options.remoteFailed?.()),
+    failed: () => Boolean(options.remoteFailed?.()) || navigationFailed(),
     activeMatch,
     openFind,
     setQuery,
     step,
     close,
+    cancelPending,
     bindOwner,
     highlightPreview,
     clearCache: () => plainTextCache.clear(),
