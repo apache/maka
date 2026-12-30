@@ -1408,6 +1408,7 @@ pub(super) fn orphaned_worker_reports(
     c: &Connection,
     session: &str,
     workers: &[(String, RunId)],
+    older_reviews: &BTreeSet<RunId>,
 ) -> Result<BTreeSet<RunId>, StoreError> {
     use maka_agent_facts::message::{finished_run_identity, worker_wake_identity};
     id(session)?;
@@ -1419,15 +1420,16 @@ pub(super) fn orphaned_worker_reports(
         ") AND NOT EXISTS(
              SELECT 1 FROM agent_queue_items
              WHERE session=?1 AND request=?4
-         ) OR (EXISTS(
+         ) OR (?5 AND EXISTS(
              SELECT 1 FROM agent_queue_items w JOIN agent_runs r ON r.run=w.accepted_run
-             WHERE w.session=?1 AND w.request=?4 AND w.state='delivered'
+             WHERE w.session=?1 AND w.request IN (?2,?4) AND w.state='delivered'
+               AND NOT EXISTS (SELECT 1 FROM agent_queue_items other
+                               WHERE other.session=?1 AND other.request IN (?2,?4)
+                                 AND other.request<>w.request)
                AND r.terminal IN (json_quote('failed'), json_quote('cancelled'))
                AND r.stop_request IS NULL
                AND NOT EXISTS (SELECT 1 FROM agent_continuation_successors WHERE source_run=r.run)
                AND NOT EXISTS (SELECT 1 FROM agent_queue_items WHERE session=?1 AND interrupted_run=r.run)
-         ) AND NOT EXISTS(
-             SELECT 1 FROM agent_queue_items WHERE session=?1 AND request=?2
          ))"
     ))?;
     let mut orphaned = BTreeSet::new();
@@ -1438,6 +1440,7 @@ pub(super) fn orphaned_worker_reports(
                 finished_run_identity(worker, *run),
                 STEERING_INTERRUPT,
                 worker_wake_identity(worker, *run),
+                older_reviews.contains(run),
             ],
             |row| row.get::<_, bool>(0),
         )? {

@@ -372,9 +372,14 @@ impl QueueStore {
         &self,
         session: String,
         workers: Vec<(String, RunId)>,
+        older_reviews: BTreeSet<RunId>,
     ) -> Result<BTreeSet<RunId>, StoreError> {
         self.data
-            .query(OrphanedWorkerReports { session, workers })
+            .query(OrphanedWorkerReports {
+                session,
+                workers,
+                older_reviews,
+            })
             .await
     }
 
@@ -915,13 +920,14 @@ impl Query for ConsumedWorkerReports {
 
 struct OrphanedWorkerReports {
     session: String,
+    older_reviews: BTreeSet<RunId>,
     workers: Vec<(String, RunId)>,
 }
 
 impl Query for OrphanedWorkerReports {
     type Output = BTreeSet<RunId>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        sql::orphaned_worker_reports(c, &self.session, &self.workers)
+        sql::orphaned_worker_reports(c, &self.session, &self.workers, &self.older_reviews)
     }
 }
 

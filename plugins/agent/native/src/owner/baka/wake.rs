@@ -546,9 +546,26 @@ impl Owner {
             return Ok(None);
         }
         let mut awaiting = Vec::new();
+        let mut older_reviews = BTreeSet::new();
         for (worker, _, watch) in &watches {
             let Ok(watch) = watch else { continue };
             awaiting.extend(watch.reviewing.keys().map(|run| (worker.clone(), *run)));
+            // Only superseded reviews need a second identity. Leave the current
+            // failed turn available to the user's normal Continue action.
+            if let Some(latest) = watch.remote.as_ref().map_or(watch.notified, |remote| {
+                let snapshot = &remote.snapshot;
+                snapshot
+                    .run
+                    .filter(|_| !snapshot.member.working && !snapshot.member.archived)
+            }) {
+                older_reviews.extend(
+                    watch
+                        .reviewing
+                        .keys()
+                        .filter(|&&run| run != latest)
+                        .copied(),
+                );
+            }
             if let Some(run) = watch.notified
                 && watch.report == Report::Pending
                 && !watch.reviewing.contains_key(&run)
@@ -574,7 +591,7 @@ impl Owner {
             } else {
                 self.durable
                     .queue()
-                    .orphaned_worker_reports(baka.clone(), unconsumed)
+                    .orphaned_worker_reports(baka.clone(), unconsumed, older_reviews)
                     .await
                     .map_err(|e| e.to_string())?
             };
@@ -932,12 +949,15 @@ impl Owner {
             let reported = RequestId(crate::owner::completions::finished_run_identity(
                 worker, run,
             ));
-            if self
-                .durable
-                .queue()
-                .has_effective_entry(baka.clone(), reported)
-                .await
-                .map_err(|e| e.to_string())?
+            // Orphaned local reviews have a delivered but failed completion.
+            // Reuse the other deterministic identity once, as for remote wakes.
+            if !watch.reviewing.contains_key(&run)
+                && self
+                    .durable
+                    .queue()
+                    .has_effective_entry(baka.clone(), reported)
+                    .await
+                    .map_err(|e| e.to_string())?
             {
                 if !self.remember(&wake, watch, Some(terminal)).await? {
                     outcome.needs_poll_retry |= self.owns(worker);
@@ -3204,6 +3224,15 @@ mod tests {
 
     #[tokio::test]
     async fn local_delivery_waits_for_the_previous_review_even_when_completions_arrive_reversed() {
+        check_previous_local_review(Terminal::Completed).await;
+    }
+
+    #[tokio::test]
+    async fn failed_older_local_review_uses_the_remaining_wake_identity_once() {
+        check_previous_local_review(Terminal::Failed).await;
+    }
+
+    async fn check_previous_local_review(result: Terminal) {
         let fx = WakeFixture::open().await;
         let gate = fx.owner.producer_gate.lock().await;
         let baka = fx.open_baka().await;
@@ -3211,6 +3240,8 @@ mod tests {
         fx.create_worker_from(&baka, &worker, "review", Some(&baka))
             .await;
         fx.watch_worker(&worker, None).await;
+        let ordered = fx.owner.runs.ordered(&baka).await;
+        let runs = fx.owner.runs.state().await;
         let review = fx.admit_run(&worker, 100).await;
         fx.finish_run(review, Terminal::Failed, 101).await;
         let latest = fx.admit_run(&worker, 102).await;
@@ -3219,6 +3250,7 @@ mod tests {
         let reader = fx
             .admit_queued_message(&baka, &id, &format!("m_{id}"), 104)
             .await;
+        drop(runs);
         let message_id = delivery::delivery_id(&worker, latest);
         fx.owner
             .baka
@@ -3260,7 +3292,43 @@ mod tests {
                 .bucket
         };
         assert_eq!(bucket().await, WorkBucket::InProgress);
-        fx.finish_run(reader, Terminal::Completed, 105).await;
+        fx.finish_run(reader, result.clone(), 105).await;
+        if result == Terminal::Failed {
+            let active = fx.admit_run(&baka, 106).await;
+            drop(ordered);
+            fx.owner.wake_baka_pass().await.unwrap();
+            let queue = fx.owner.durable.queue();
+            let retry = wake_request_id(&worker, review);
+            let entry = queue
+                .entry(baka.clone(), retry.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            let revision = queue.revision(baka.clone()).await.unwrap();
+            fx.owner.wake_baka_pass().await.unwrap();
+            assert_eq!(queue.revision(baka.clone()).await.unwrap(), revision);
+            let _ordered = fx.owner.runs.ordered(&baka).await;
+            fx.finish_run(active, Terminal::Completed, 107).await;
+            let accepted = fx
+                .owner
+                .durable
+                .admit(
+                    Admission::new(entry.request.spec, UnixMillis(108), vec![]).with_queue(
+                        maka_agent_state::queue::Consume {
+                            session: baka.clone(),
+                            requests: vec![retry],
+                            expected_revision: revision,
+                        },
+                    ),
+                )
+                .await
+                .unwrap()
+                .facts[0]
+                .run;
+            fx.finish_run(accepted, Terminal::Completed, 109).await;
+        } else {
+            drop(ordered);
+        }
         fx.owner.wake_baka_pass().await.unwrap();
         assert_eq!(bucket().await, WorkBucket::Done);
         drop(gate);
@@ -3312,10 +3380,12 @@ mod tests {
         let review = RunId::new();
         let latest = RunId::new();
         let wake = wake_request_id(&worker, review);
+        let runs = fx.owner.runs.state().await;
         let reader = fx
             .admit_queued_message(&baka, &wake.0, &format!("m_{}", wake.0), 100)
             .await;
         fx.finish_run(reader, Terminal::Failed, 101).await;
+        drop(runs);
         let (rev, watch) = fx.owner.baka.read::<Watch>(&key).await.unwrap();
         let mut watch = watch.unwrap();
         let snapshot = &mut watch.remote.as_mut().unwrap().snapshot;
@@ -5035,6 +5105,7 @@ mod tests {
                         (pending_worker.clone(), pending_run),
                         (unnotified_worker.clone(), unnotified_run),
                     ],
+                    BTreeSet::new(),
                 )
                 .await
                 .expect("orphaned_worker_reports")
