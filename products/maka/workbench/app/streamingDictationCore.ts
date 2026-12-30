@@ -17,6 +17,10 @@
  * under the License.
  */
 
+export function elapsedDictationSeconds(began: number, now: number): number {
+  return Math.floor((now - began) / 1000);
+}
+
 export type DictationVadBackend = 'silero_v5' | 'energy_fallback' | 'custom' | null;
 
 export type DictationStreamEvent =

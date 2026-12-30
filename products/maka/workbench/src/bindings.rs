@@ -1607,7 +1607,16 @@ impl ApplicationHost {
     }
 
     pub fn dictation_microphones(&self) -> Vec<serde_json::Value> {
-        dictation::microphones()
+        match maka_audio_duplex::microphones() {
+            Ok(devices) => devices
+                .into_iter()
+                .map(|mic| serde_json::json!(mic))
+                .collect(),
+            Err(error) => {
+                log::warn!("Microphone enumeration failed: {error}");
+                Vec::new()
+            }
+        }
     }
 
     pub fn legacy_dictation_key(&self) -> bool {
