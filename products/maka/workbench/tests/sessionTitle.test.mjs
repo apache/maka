@@ -40,8 +40,9 @@ test('session title summaries strip prompt-template suffixes and markup', () => 
   );
   assert.equal(
     sessionTitleSummary('## Fix the parser\n\nwith tests', labels),
-    'Fix the parser with tests',
+    '## Fix the parser with tests',
   );
+  assert.equal(sessionTitleSummary('# Release plan', labels), '# Release plan');
   assert.equal(
     sessionTitleSummary(
       '继续 【若你生成了要交付给用户的文件或图片，请在最终回复中对每个文件单独一行写 MEDIA:<绝对路径>。只标记最终交付物，不要标记中间文件；引用仓库里已有的文件时用普通路径或',
@@ -106,11 +107,11 @@ test('session title summaries recognize system wrappers and bound long titles', 
   );
   assert.equal(sessionTitleSummary('<command-name>/compact', labels), '/compact');
   assert.equal(
-    sessionTitleSummary(
+    sessionTitleFull(
       'You are Codex, an agent based on GPT-6. You and the user share one workspace, and your job is to collaborate.',
       labels,
     ),
-    'System prompt',
+    'You are Codex, an agent based on GPT-6. You and the user share one workspace, and your job is to collaborate.',
   );
   assert.equal(
     sessionTitleSummary(
@@ -150,6 +151,17 @@ test('session title summaries recognize system wrappers and bound long titles', 
     'a'.repeat(72),
   );
   assert.equal(sessionTitleSummary('a'.repeat(77) + ' 【若', labels), 'a'.repeat(77));
+  assert.equal(
+    sessionTitleSummary('<user_shell_command> ' + 'a'.repeat(56) + ' 【若', labels),
+    'a'.repeat(56),
+  );
+  assert.equal(
+    sessionTitleSummary('## ' + 'a'.repeat(74) + ' 【若', labels),
+    '## ' + 'a'.repeat(74),
+  );
+  assert.equal(sessionTitleSummary('a'.repeat(78) + ' 【', labels), 'a'.repeat(78));
+  assert.equal(sessionTitleSummary('a'.repeat(78) + '👩🏽x', labels), 'a'.repeat(78) + '…');
+  assert.equal(sessionTitleSummary('a'.repeat(77) + '👨‍💻x', labels), 'a'.repeat(77) + '…');
   assert.equal(sessionTitleSummary('a'.repeat(50) + ' 【若', labels), 'a'.repeat(50) + ' 【若');
   assert.equal(sessionTitleFull('<skills_instructions> ## Skills ...', labels), 'Skills');
   assert.equal(

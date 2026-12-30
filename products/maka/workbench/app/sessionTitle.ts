@@ -46,7 +46,7 @@ function normalizeRaw(raw: string): string {
 
 function matchesPromptSuffix(content: string, unclosed: boolean, truncated = false): boolean {
   const trimmed = content.trim();
-  if (!trimmed) return false;
+  if (!trimmed) return truncated && unclosed;
   if (!unclosed) return PROMPT_SUFFIX_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
   if (!truncated && Array.from(trimmed).length < 4) return false;
   return PROMPT_SUFFIX_PREFIXES.some(
@@ -54,7 +54,7 @@ function matchesPromptSuffix(content: string, unclosed: boolean, truncated = fal
   );
 }
 
-function stripPromptSuffix(text: string): string {
+function stripPromptSuffix(text: string, truncated: boolean): string {
   let value = text;
   for (;;) {
     const match = /\s*【([^【】]*)】\s*$/u.exec(value);
@@ -67,7 +67,7 @@ function stripPromptSuffix(text: string): string {
   if (
     open >= 0 &&
     !value.includes('】', open) &&
-    matchesPromptSuffix(value.slice(open + 1), true, Array.from(value).length >= SUMMARY_LIMIT)
+    matchesPromptSuffix(value.slice(open + 1), true, truncated)
   ) {
     value = value.slice(0, open).trim();
   }
@@ -75,17 +75,25 @@ function stripPromptSuffix(text: string): string {
 }
 
 function stripMarkup(text: string): string {
-  return text
-    .replace(PROMPT_WRAPPER_TAGS, ' ')
-    .replace(/^#{1,6}\s+/, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+  return text.replace(PROMPT_WRAPPER_TAGS, ' ').replace(/\s+/g, ' ').trim();
 }
 
+const GRAPHEME_CLUSTER =
+  /\p{Regional_Indicator}{2}|.[\p{M}\p{Emoji_Modifier}\u{E0020}-\u{E007F}]*(?:\u200d.[\p{M}\p{Emoji_Modifier}]*)*/gsu;
+
 function truncateSummary(text: string): string {
-  const codePoints = Array.from(text);
-  if (codePoints.length <= SUMMARY_LIMIT) return text;
-  return `${codePoints.slice(0, SUMMARY_LIMIT - 1).join('')}…`;
+  if (Array.from(text).length <= SUMMARY_LIMIT) return text;
+  const budget = SUMMARY_LIMIT - 1;
+  let used = 0;
+  let kept = '';
+  for (const match of text.matchAll(GRAPHEME_CLUSTER)) {
+    const cluster = match[0];
+    const length = Array.from(cluster).length;
+    if (used + length > budget) break;
+    kept += cluster;
+    used += length;
+  }
+  return `${kept}…`;
 }
 
 function cleanSessionTitle(raw: string, labels: SessionTitleLabels): string {
@@ -98,14 +106,8 @@ function cleanSessionTitle(raw: string, labels: SessionTitleLabels): string {
   if (/^<skills_instructions\b/i.test(normalized)) return labels.skills;
   if (/^<(?:environment_context|app-context)\b/i.test(normalized)) return labels.context;
   if (/^<user_instructions\b/i.test(normalized)) return labels.instructions;
-  if (
-    /^You are (?:Codex|Claude|ChatGPT|Gemini|an? (?:AI )?(?:assistant|agent))\b/i.test(
-      normalized,
-    ) &&
-    normalized.length > 60
-  )
-    return labels.systemPrompt;
-  return stripPromptSuffix(stripMarkup(normalized)) || labels.untitled;
+  const truncated = Array.from(normalized).length >= SUMMARY_LIMIT;
+  return stripPromptSuffix(stripMarkup(normalized), truncated) || labels.untitled;
 }
 
 export function sessionTitleSummary(raw: string, labels: SessionTitleLabels): string {
