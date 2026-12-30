@@ -7665,6 +7665,7 @@ export function Conversation(props: ConversationProps) {
     ready() &&
     runId() === null &&
     rows().length === 0 &&
+    baka.calls().length === 0 &&
     live().length === 0 &&
     unresolved().length === 0 &&
     opening() === null &&

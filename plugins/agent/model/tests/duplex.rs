@@ -204,7 +204,8 @@ fn client_delegation_and_provable_playout() {
             }),
             Event::Action(ActionRequest::Delegation {
                 id: "d".into(),
-                offset_ms: 900
+                offset_ms: 900,
+                message: Some("查一下".into()),
             })
         ]
     );
@@ -994,4 +995,157 @@ async fn full_controls_pause_reads_and_preserve_silence_and_cancellation() {
         stop.cancel();
         task.await.unwrap().unwrap();
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn session_close_is_bounded_even_when_the_peer_keeps_pinging() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::{
+        net::TcpListener,
+        sync::mpsc,
+        time::{Duration, timeout},
+    };
+    use tokio_tungstenite::tungstenite::Message;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (tx, input) = mpsc::channel(2);
+    let (events, mut output) = mpsc::channel(2);
+    let session = Session {
+        connect: maka_agent_ports::model::Connect {
+            url: format!("ws://{}/", listener.local_addr().unwrap()),
+            headers: vec![],
+        },
+        adapter: Box::new(OpenAiLive::default()),
+        setup: setup(),
+        input,
+        events,
+    };
+    let task = tokio::spawn(async move {
+        executor()
+            .run_realtime(
+                &maka_network::Policy::default(),
+                allow(),
+                session,
+                Default::default(),
+            )
+            .await
+    });
+    timeout(Duration::from_secs(6), async {
+        let (conn, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(conn).await.unwrap();
+        ws.next().await.unwrap().unwrap();
+        ws.send(Message::text(r#"{"type":"session.started"}"#))
+            .await
+            .unwrap();
+        assert_eq!(
+            output.recv().await,
+            Some(Event::ActivityHint(ActivityHint::Ready))
+        );
+        tx.send(Input::Close).await.unwrap();
+        assert!(
+            ws.next()
+                .await
+                .unwrap()
+                .unwrap()
+                .to_text()
+                .unwrap()
+                .contains("session.close")
+        );
+        let peer = async {
+            loop {
+                if ws.send(Message::Ping(Default::default())).await.is_err() {
+                    break;
+                }
+                if !matches!(ws.next().await, Some(Ok(Message::Pong(_)))) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let (result, ()) = tokio::join!(task, peer);
+        assert!(
+            result
+                .unwrap()
+                .unwrap_err()
+                .contains("acknowledge session close")
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn late_openai_input_does_not_merge_with_the_next_utterance() {
+    let mut live = OpenAiLive::default();
+    live.open(setup()).unwrap();
+    live.receive(json!({"type":"session.started"})).unwrap();
+    live.append_context(Context::UserEndpoint { through_ms: 400 })
+        .unwrap();
+    for (delta, start) in [("one", 0), (" more", 120)] {
+        live.receive(json!({"type":"session.input_transcript.delta","delta":delta,"start_ms":start,"end_ms":start+80})).unwrap();
+    }
+    let next=live.receive(json!({"type":"session.input_transcript.delta","delta":"two","start_ms":600,"end_ms":800})).unwrap();
+    assert!(matches!(next.events.as_slice(), [
+        Event::Transcript(TranscriptEvent::Finalized {text:first, start_ms:Some(0),..}),
+        Event::Transcript(TranscriptEvent::Updated {text:second,..})
+    ] if first=="one more" && second=="two"));
+    let end = live
+        .append_context(Context::UserEndpoint { through_ms: 960 })
+        .unwrap();
+    assert!(
+        matches!(end.events.as_slice(), [Event::Transcript(TranscriptEvent::Finalized {text, start_ms:Some(600),..})] if text=="two")
+    );
+}
+
+#[test]
+fn a_fully_late_turn_never_reuses_an_earlier_delegation_prefix() {
+    let mut live = OpenAiLive::default();
+    live.open(setup()).unwrap();
+    live.receive(json!({"type":"session.started"})).unwrap();
+    live.receive(json!({"type":"session.input_transcript.delta","delta":"previous","start_ms":0,"end_ms":300})).unwrap();
+    for through_ms in [400, 960] {
+        live.append_context(Context::UserEndpoint { through_ms })
+            .unwrap();
+    }
+    live.receive(
+        json!({"type":"session.input_transcript.delta","delta":"next","start_ms":600,"end_ms":800}),
+    )
+    .unwrap();
+    for (id, expected) in [("a", Some("next")), ("b", None)] {
+        let batch = live.receive(json!({"type":"session.delegation.created","offset_ms":960,"delegation":{"id":id,"target":"client"}})).unwrap();
+        let Some(Event::Action(ActionRequest::Delegation { message, .. })) = batch.events.last()
+        else {
+            panic!("missing delegation")
+        };
+        assert_eq!(message.as_deref(), expected);
+    }
+}
+
+#[test]
+fn consecutive_late_openai_turns_delegate_only_the_latest_utterance() {
+    let mut live = OpenAiLive::default();
+    live.open(setup()).unwrap();
+    live.receive(json!({"type":"session.started"})).unwrap();
+    live.append_context(Context::UserEndpoint { through_ms: 400 })
+        .unwrap();
+    live.receive(json!({
+        "type":"session.input_transcript.delta", "delta":"previous", "start_ms":0, "end_ms":300
+    }))
+    .unwrap();
+    let boundary = live
+        .append_context(Context::UserEndpoint { through_ms: 960 })
+        .unwrap();
+    live.receive(json!({
+        "type":"session.input_transcript.delta", "delta":"next", "start_ms":600, "end_ms":800
+    }))
+    .unwrap();
+    let batch = live.receive(json!({
+        "type":"session.delegation.created", "offset_ms":960, "delegation":{"id":"d","target":"client"}
+    })).unwrap();
+    let Some(Event::Action(ActionRequest::Delegation { message, .. })) = batch.events.last() else {
+        panic!("missing delegation")
+    };
+    assert_eq!(message.as_deref(), Some("next"));
+    assert!(matches!(boundary.events.as_slice(), [
+        Event::Transcript(TranscriptEvent::Finalized { text, start_ms: Some(0), .. })
+    ] if text == "previous"));
 }

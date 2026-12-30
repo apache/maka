@@ -50,6 +50,7 @@ import { registerQuickToolsShortcutReconciler } from './quickToolsSettingsBus';
 import { createShortcutCoordinator, type ShortcutBindingTarget } from './quickToolsSettingsCore';
 import { inputEditor } from './ComposerEditor';
 import { attachDictation, DictationLivePreview } from './InlineDictation';
+import { realtime } from './bakaRealtime';
 import { holdDictation, holdDictationWindowContext } from './holdDictation';
 import { dictationPreferences, supportsDictation } from './dictationPreferences';
 import { InlineCallout, Toaster } from './Feedback';
@@ -104,8 +105,8 @@ import {
 } from './QuickBar';
 import { tr } from './locale';
 import { SettingsButton } from './SettingsPage';
-import { toolStoragePath, type ToolEntry } from './QuickCommands';
-import { entryMatch } from './quick-commands';
+import { realtimeConflict, toolStoragePath, type ToolEntry } from './QuickCommands';
+import { entryMatch, isTypingShortcut } from './quick-commands';
 import { inlineScopeKeywords, isEntryScopeable, matchScopePrefix } from './quick-scope';
 import {
   applyFallbackPrefs,
@@ -2336,20 +2337,33 @@ export function QuickLauncher(
     cleanup(props.registerTrayLauncher({ toggle, launch }));
   }
   const shortcutCoordinator = createShortcutCoordinator(GlobalShortcut);
+  const availableToLauncher = ({ shortcut }: ShortcutBindingTarget) =>
+    !isTypingShortcut(shortcut, platform.os === 'macos');
+  const callShortcut = computed(() =>
+    realtime.preferences().enabled ? realtime.preferences().call : null,
+  );
   const buildShortcutTargets = (
     enabled: boolean,
     launcherShortcut: string,
     commandList: readonly { key: string; shortcut: string }[],
   ): ShortcutBindingTarget[] => {
-    if (!enabled) return [];
-    const targets: ShortcutBindingTarget[] = [
-      {
-        shortcut: launcherShortcut,
-        field: 'launcherShortcut',
-        ownerId: 'launcher',
-        onPress: () => toggle(),
-      },
-    ];
+    const targets: ShortcutBindingTarget[] = [];
+    const call = callShortcut();
+    if (call) {
+      targets.push({
+        shortcut: call,
+        field: 'bakaRealtime.call',
+        ownerId: 'bakaRealtime',
+        onPress: realtime.toggle,
+      });
+    }
+    if (!enabled) return targets;
+    targets.push({
+      shortcut: launcherShortcut,
+      field: 'launcherShortcut',
+      ownerId: 'launcher',
+      onPress: () => toggle(),
+    });
     for (const item of commandList) {
       targets.push({
         shortcut: item.shortcut,
@@ -2375,8 +2389,19 @@ export function QuickLauncher(
       );
       const requiredFields =
         !changedFields || changedFields.has('toolsEnabled') ? undefined : changedFields;
+      const targets = buildShortcutTargets(
+        next.toolsEnabled,
+        next.launcherShortcut,
+        commandTargets,
+      );
+      const conflicts = targets.flatMap(({ ownerId, shortcut, field }) => {
+        if (ownerId === 'bakaRealtime' || (requiredFields && !requiredFields.has(field))) return [];
+        const detail = realtimeConflict(shortcut);
+        return detail ? [{ field, shortcut, detail, reason: 'registration_failed' as const }] : [];
+      });
+      if (conflicts.length) return Promise.resolve(conflicts);
       return shortcutCoordinator.applyTransactional(
-        buildShortcutTargets(next.toolsEnabled, next.launcherShortcut, commandTargets),
+        targets.filter(availableToLauncher),
         (shortcut, problem) => commands.registered(shortcut, problem),
         requiredFields,
       );
@@ -2417,7 +2442,9 @@ export function QuickLauncher(
         return { key, shortcut };
       });
     void shortcutCoordinator.sync(
-      buildShortcutTargets(quick.enabled(), commands.launcher(), commandTargets),
+      buildShortcutTargets(quick.enabled(), commands.launcher(), commandTargets).filter(
+        availableToLauncher,
+      ),
       (shortcut, problem) => commands.registered(shortcut, problem),
     );
   });

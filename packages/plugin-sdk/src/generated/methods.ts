@@ -2129,6 +2129,50 @@ export type AgentReadRemoteImageOutput_AgentFileContent =
       mimeType: string;
     };
 export type AgentReadRemoteImageOutput_AgentFileKind = 'file' | 'directory' | 'symlink' | 'other';
+export type AgentRealtimeCallOutput_Output =
+  | {
+      Fc: {
+        generation: number;
+        unit: number;
+        [k: string]: unknown | undefined;
+      };
+    }
+  | {
+      Stream: string;
+    };
+export type AgentRealtimePushInput_RealtimeCommand =
+  | {
+      kind: 'media';
+      audio: string;
+      jpeg?: string | null;
+      force_listen: boolean;
+    }
+  | {
+      kind: 'playout';
+      report: AgentRealtimePushInput_Playout;
+    }
+  | {
+      kind: 'userEndpoint';
+      through_ms: number;
+    }
+  | {
+      kind: 'interrupt';
+    }
+  | {
+      kind: 'hangup';
+    };
+export type AgentRealtimePushInput_Output =
+  | {
+      Fc: {
+        generation: number;
+        unit: number;
+        [k: string]: unknown | undefined;
+      };
+    }
+  | {
+      Stream: string;
+    };
+export type AgentRealtimePushInput_Playback = 'Progress' | 'Complete' | 'Interrupted';
 export type AgentRequestSystemPermissionOutput_AgentSystemPermissionOutcome =
   | {
       kind: 'system_permission_granted';
@@ -7506,6 +7550,50 @@ export interface ServiceMethods {
             data: string;
           };
     };
+    realtimeCall: {
+      mode: 'subscription';
+      input: {
+        backend: string;
+        url: string;
+        screen: boolean;
+        test: boolean;
+      };
+      output:
+        | {
+            kind: 'ready';
+            id: string;
+          }
+        | {
+            kind: 'audio';
+            data: string;
+            output: AgentRealtimeCallOutput_Output;
+          }
+        | {
+            kind: 'stopAudio';
+          }
+        | {
+            kind: 'awaitPlayout';
+            id: string;
+            output: AgentRealtimeCallOutput_Output;
+          }
+        | {
+            kind: 'caption';
+            text: string;
+            thinking: boolean;
+          }
+        | {
+            kind: 'closed';
+          };
+    };
+    realtimePush: {
+      mode: 'query';
+      input: {
+        id: string;
+        command: AgentRealtimePushInput_RealtimeCommand;
+        [k: string]: unknown | undefined;
+      };
+      output: null;
+    };
     recall: {
       mode: 'subscription';
       input: Runtime.RecallQuery;
@@ -12544,6 +12632,18 @@ export interface AgentReadPatchOutput_AgentWorkspacePatch {
   turnId: string;
   baseCommit: string;
   bytes: number;
+}
+/**
+ * Complete confirms continuous playback of the identified unit or stopped transcript.
+ * OpenAI uses session-relative milliseconds. FC and Gemini use local playback offsets.
+ */
+export interface AgentRealtimePushInput_Playout {
+  output: AgentRealtimePushInput_Output;
+  transcript_id?: string | null;
+  from_ms: number;
+  through_ms: number;
+  state: AgentRealtimePushInput_Playback;
+  [k: string]: unknown | undefined;
 }
 export interface AgentRequestSystemPermissionOutput_AgentSystemPermissionState {
   grant: AgentRequestSystemPermissionOutput_SystemPermissionGrant;

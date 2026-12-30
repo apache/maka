@@ -23,3 +23,30 @@ pub struct Bootstrap {
     pub digest: String,
     pub recent: Vec<String>,
 }
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Output {
+    Fc { generation: u64, unit: u64 },
+    Stream(String),
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Playback {
+    Progress,
+    Complete,
+    Interrupted,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone)]
+/// Complete confirms continuous playback of the identified unit or stopped transcript.
+/// OpenAI uses session-relative milliseconds. FC and Gemini use local playback offsets.
+pub struct Playout {
+    pub output: Output,
+    pub transcript_id: Option<String>,
+    pub from_ms: u64,
+    pub through_ms: u64,
+    pub state: Playback,
+}

@@ -64,7 +64,9 @@ export function VoiceCallCard(props: {
     if (expanded() && count > 0) untracked(() => void load());
   });
   return (
-    <View style={{ backgroundColor: C.card, borderRadius: radius(12), padding: 4 }}>
+    <View
+      style={{ backgroundColor: C.card, borderRadius: radius(12), padding: 4, marginVertical: 4 }}
+    >
       <Button
         accessibilityLabel={tr('Voice call')}
         onPress={() => expanded.set(!expanded())}

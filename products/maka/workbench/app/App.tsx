@@ -87,6 +87,8 @@ import {
   type ConversationPreviewHandle,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { Application, currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
+import { BakaRealtimeSettings, realtimeSearch } from './BakaRealtimeSettings';
+import { realtime, supportsRealtime } from './bakaRealtime';
 import { QuickLauncher } from './QuickLauncher';
 import { revealFromLauncher } from './systemPermissionsCore';
 import { startDesktopQuickToolsSync } from './quickToolsSettingsSync';
@@ -513,6 +515,7 @@ function App(
       pageId === 'system-permissions' ||
       pageId === 'tray-menu' ||
       pageId === 'dictation' ||
+      pageId === 'bakaRealtime' ||
       pageId === quickToolsSettings
     );
   };
@@ -1800,6 +1803,13 @@ function App(
     pendingOpenBaka.set(targetRootId, task);
     return task;
   };
+
+  if (supportsRealtime()) {
+    void realtime.initialize(() => ensureBakaSession(localRootId));
+    cleanup(() => {
+      void realtime.stop();
+    });
+  }
 
   effect(() => {
     const targetAutomations = pendingAutomations();
@@ -4525,6 +4535,13 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   );
   return {
     exports: {
+      bakaRealtime: {
+        kind: 'settings',
+        search: realtimeSearch,
+        render: ({ input }) => (
+          <BakaRealtimeSettings quick={quick} input={input as SettingsPageInput | undefined} />
+        ),
+      },
       quickTools: {
         kind: 'settings',
         search: () => quickSettingsItems(quick),
@@ -4549,7 +4566,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       },
     },
     prepareReload: async () => {
-      await quick.whenIdle();
+      await Promise.all([quick.whenIdle(), realtime.stop()]);
       return prepare();
     },
   };

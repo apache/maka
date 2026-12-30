@@ -19,6 +19,8 @@
 
 use super::{InterruptState, PhysicalStop};
 use anyhow::Result;
+#[cfg(any(windows, test))]
+use cua_driver_core::windows_interruption::{InterruptionSink, PhysicalInput};
 #[cfg(target_os = "macos")]
 use objc2_core_graphics::{
     CGEventField as Field, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
@@ -27,10 +29,14 @@ use objc2_core_graphics::{
 #[cfg(target_os = "macos")]
 use platform_macos::input::native_focus::tap::{Disposition, Tap};
 #[cfg(windows)]
-use platform_windows::interruption::{
-    InterruptionSink, PhysicalInput, WindowsInterruptionMonitor as Tap,
-};
+use platform_windows::interruption::WindowsInterruptionMonitor;
 use std::sync::Arc;
+#[cfg(any(windows, test))]
+use std::{
+    sync::{Weak, mpsc},
+    thread,
+};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 // CUA's HeldState::post stamps both HID and PID events with this private tag.
@@ -39,18 +45,48 @@ const CUA_TAG: i64 = i64::from_be_bytes(*b"maka-cua");
 #[cfg(target_os = "macos")]
 const PERMISSION: &str = "macOS physical stop requires Input Monitoring or Accessibility permission in System Settings > Privacy & Security";
 
+enum Listener {
+    Foreground(InterruptState),
+    Escapes(Arc<Notify>),
+}
+
+impl Listener {
+    fn record(&self, reason: PhysicalStop) {
+        match self {
+            Self::Foreground(state) => state.record(reason),
+            Self::Escapes(wake) if reason == PhysicalStop::Escape => wake.notify_one(),
+            Self::Escapes(_) => {}
+        }
+    }
+}
+
 pub struct PhysicalStopMonitor {
     tap: Option<Tap>,
-    state: Arc<InterruptState>,
+    state: Arc<Listener>,
 }
 
 impl PhysicalStopMonitor {
     pub fn start(cancel: CancellationToken) -> Result<Self> {
-        let state = Arc::new(InterruptState::new(cancel));
+        Self::listen(Listener::Foreground(InterruptState::new(cancel)))
+    }
+
+    pub fn escapes(wake: Arc<Notify>) -> Result<Self> {
+        Self::listen(Listener::Escapes(wake))
+    }
+
+    fn listen(listener: Listener) -> Result<Self> {
+        let state = Arc::new(listener);
         #[cfg(target_os = "macos")]
         let tap = listen(state.clone())?;
         #[cfg(windows)]
-        let tap = Tap::start(state.clone()).map_err(anyhow::Error::msg)?;
+        let tap = match state.as_ref() {
+            Listener::Foreground(_) => Tap::Foreground(
+                WindowsInterruptionMonitor::start(state.clone()).map_err(anyhow::Error::msg)?,
+            ),
+            Listener::Escapes(wake) => Tap::Escapes(WindowsEscapes::start(wake.clone(), |sink| {
+                WindowsInterruptionMonitor::start(sink).map(|monitor| move || monitor.close())
+            })?),
+        };
         Ok(Self {
             tap: Some(tap),
             state,
@@ -58,7 +94,10 @@ impl PhysicalStopMonitor {
     }
 
     pub fn reason(&self) -> Option<PhysicalStop> {
-        self.state.get()
+        match self.state.as_ref() {
+            Listener::Foreground(state) => state.get(),
+            Listener::Escapes(_) => None,
+        }
     }
 
     pub fn close(mut self) -> Result<Option<PhysicalStop>> {
@@ -74,7 +113,10 @@ impl PhysicalStopMonitor {
                 tap.stop_and_join()?;
             }
             #[cfg(windows)]
-            tap.close().map_err(anyhow::Error::msg)?;
+            match tap {
+                Tap::Foreground(monitor) => monitor.close().map_err(anyhow::Error::msg)?,
+                Tap::Escapes(monitor) => monitor.close()?,
+            }
         }
         Ok(())
     }
@@ -89,7 +131,74 @@ impl Drop for PhysicalStopMonitor {
 }
 
 #[cfg(windows)]
-impl InterruptionSink for InterruptState {
+enum Tap {
+    Foreground(WindowsInterruptionMonitor),
+    Escapes(WindowsEscapes),
+}
+
+#[cfg(any(windows, test))]
+struct EscapeSink(Weak<mpsc::Sender<()>>);
+
+#[cfg(any(windows, test))]
+impl InterruptionSink for EscapeSink {
+    fn notify(&self, input: PhysicalInput) -> Result<(), String> {
+        if input == PhysicalInput::Escape
+            && let Some(tx) = self.0.upgrade()
+        {
+            tx.send(())
+                .map_err(|_| "Escape monitor stopped".to_owned())?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(windows, test))]
+struct WindowsEscapes {
+    active: Arc<mpsc::Sender<()>>,
+    worker: thread::JoinHandle<Result<(), String>>,
+}
+
+#[cfg(any(windows, test))]
+impl WindowsEscapes {
+    fn start<C>(
+        wake: Arc<Notify>,
+        install: impl Fn(Arc<dyn InterruptionSink>) -> Result<C, String> + Send + 'static,
+    ) -> Result<Self>
+    where
+        C: FnOnce() -> Result<(), String> + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel();
+        let active = Arc::new(tx);
+        let sink = Arc::new(EscapeSink(Arc::downgrade(&active)));
+        let mut close = install(sink.clone()).map_err(anyhow::Error::msg)?;
+        // CUA stops after one Escape. Its callback cannot join its own hook thread.
+        let worker = thread::Builder::new()
+            .name("maka-call-escape".into())
+            .spawn(move || {
+                while rx.recv().is_ok() {
+                    wake.notify_one();
+                    close()?;
+                    if sink.0.strong_count() == 0 {
+                        return Ok(());
+                    }
+                    close = install(sink.clone())?;
+                }
+                close()
+            })?;
+        Ok(Self { active, worker })
+    }
+
+    fn close(self) -> Result<()> {
+        drop(self.active);
+        self.worker
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            .map_err(anyhow::Error::msg)
+    }
+}
+
+#[cfg(windows)]
+impl InterruptionSink for Listener {
     fn notify(&self, input: PhysicalInput) -> Result<(), String> {
         self.record(match input {
             PhysicalInput::Escape => PhysicalStop::Escape,
@@ -100,22 +209,26 @@ impl InterruptionSink for InterruptState {
 }
 
 #[cfg(target_os = "macos")]
-fn listen(listener: Arc<InterruptState>) -> Result<Tap> {
+fn listen(listener: Arc<Listener>) -> Result<Tap> {
     anyhow::ensure!(CGPreflightListenEventAccess(), PERMISSION);
-    let mask = [
-        Event::KeyDown,
-        Event::FlagsChanged,
-        Event::LeftMouseDown,
-        Event::RightMouseDown,
-        Event::OtherMouseDown,
-        Event::MouseMoved,
-        Event::LeftMouseDragged,
-        Event::RightMouseDragged,
-        Event::OtherMouseDragged,
-        Event::ScrollWheel,
-    ]
-    .into_iter()
-    .fold(0, |mask, kind| mask | (1u64 << kind.0));
+    let mask = if matches!(&*listener, Listener::Escapes(_)) {
+        1u64 << Event::KeyDown.0
+    } else {
+        [
+            Event::KeyDown,
+            Event::FlagsChanged,
+            Event::LeftMouseDown,
+            Event::RightMouseDown,
+            Event::OtherMouseDown,
+            Event::MouseMoved,
+            Event::LeftMouseDragged,
+            Event::RightMouseDragged,
+            Event::OtherMouseDragged,
+            Event::ScrollWheel,
+        ]
+        .into_iter()
+        .fold(0, |mask, kind| mask | (1u64 << kind.0))
+    };
     let mut motion = [0, 0];
     Tap::global(
         CGEventTapLocation::SessionEventTap.0,
@@ -156,10 +269,57 @@ fn classify(
     Some(PhysicalStop::Activity)
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn call_ignores_activity_and_accepts_repeated_escape_without_playback() {
+        let wake = Arc::new(Notify::new());
+        let listener = Listener::Escapes(wake.clone());
+        for _ in 0..2 {
+            listener.record(PhysicalStop::Activity);
+            let mut next = Box::pin(wake.notified());
+            assert!(futures_util::poll!(&mut next).is_pending());
+            listener.record(PhysicalStop::Escape);
+            assert!(futures_util::poll!(next).is_ready());
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_rearms_one_shot_hooks_without_waiting_for_audio() {
+        let wake = Arc::new(Notify::new());
+        let (installed, hooks) = mpsc::channel();
+        let (closed, joins) = mpsc::channel();
+        let monitor = WindowsEscapes::start(wake.clone(), move |sink| {
+            installed.send(sink).unwrap();
+            let closed = closed.clone();
+            Ok(move || {
+                closed.send(()).unwrap();
+                Ok(())
+            })
+        })
+        .unwrap();
+        let limit = std::time::Duration::from_secs(2);
+        for _ in 0..2 {
+            let hook = hooks.recv_timeout(limit).unwrap();
+            hook.notify(PhysicalInput::Activity).unwrap();
+            assert!(futures_util::poll!(Box::pin(wake.notified())).is_pending());
+            hook.notify(PhysicalInput::Escape).unwrap();
+            drop(hook);
+            tokio::time::timeout(limit, wake.notified()).await.unwrap();
+            joins.recv_timeout(limit).unwrap();
+        }
+        let _armed = hooks.recv_timeout(limit).unwrap();
+        monitor.close().unwrap();
+        joins.recv_timeout(limit).unwrap();
+        assert!(matches!(
+            hooks.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn injected_input_and_jitter_do_not_stop_a_foreground_operation() {
         let mut motion = [0, 0];

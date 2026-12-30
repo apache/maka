@@ -361,3 +361,24 @@ test('re-checks eligibility, rejects non-empty selection expansion, and invokes 
   assert.equal(machine.phase(), 'recording');
   machine.cancel();
 });
+
+test('a held shortcut starts immediately, ignores repeats and releases one recording', () => {
+  const events = [];
+  const machine = createHoldDictationMachine({
+    isEligible: () => true,
+    onStartRecording: () => events.push('start'),
+    onStopAndTranscribe: () => events.push('transcribe'),
+    onCancelRecording: () => events.push('cancel'),
+  });
+  machine.shortcutDown();
+  assert.deepEqual(events, ['start']);
+  machine.shortcutDown();
+  machine.pointerUp();
+  machine.pointerUp();
+  machine.shortcutDown();
+  assert.deepEqual(events, ['start', 'transcribe']);
+  machine.finishTranscription();
+  machine.shortcutDown();
+  machine.pointerCancel();
+  assert.deepEqual(events, ['start', 'transcribe', 'start', 'cancel']);
+});

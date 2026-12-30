@@ -84,6 +84,8 @@ const icons = {
   unread: { material: 'circle', glyph: '●' },
   app: { material: 'web_asset', glyph: '▢' },
   calculator: { material: 'calculate', glyph: '=' },
+  micOff: { material: 'mic', glyph: 'M' },
+  speaker: { material: 'mic', glyph: 'S' },
   mic: { material: 'mic', glyph: '🎙' },
   camera: { material: 'photo_camera', glyph: '◉' },
   clipboard: { material: 'assignment', glyph: '▤' },
@@ -271,6 +273,20 @@ export function Icon(props: { name: IconName; color: string; size?: number; fill
           cx.lineJoin = 'round';
           cx.stroke(path('M18 6 7 17l-5-5'));
           cx.stroke(path('m22 10-7.5 7.5L13 16'));
+          return;
+        }
+        if (props.name === 'micOff' || props.name === 'speaker') {
+          cx.scale(size / 24, size / 24);
+          cx.lineWidth = lucideLineWidth;
+          cx.lineCap = 'round';
+          cx.lineJoin = 'round';
+          cx.stroke(
+            path(
+              props.name === 'speaker'
+                ? 'M3 9h4l5-5v16l-5-5H3Z M16 9q3 3 0 6 M19 6q6 6 0 12'
+                : 'M3 3l18 18 M9 5a3 3 0 0 1 6 0v6 M9 9v2a3 3 0 0 0 4 3 M5 11a7 7 0 0 0 11 6 M19 11l-.5 2 M12 18v3 M9 21h6',
+            ),
+          );
           return;
         }
         if (props.name === 'mute') {

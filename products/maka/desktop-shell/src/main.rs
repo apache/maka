@@ -59,6 +59,8 @@ mod leases;
 mod linux;
 #[cfg(target_os = "linux")]
 mod placement;
+#[cfg(any(target_os = "macos", windows))]
+mod realtime;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod relaunch;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

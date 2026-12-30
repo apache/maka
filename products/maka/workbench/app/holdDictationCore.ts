@@ -186,6 +186,13 @@ export function createHoldDictationMachine(
   return {
     phase: (): HoldDictationPhase => phase,
 
+    shortcutDown(): boolean {
+      if (phase !== 'idle' || !callbacks.isEligible()) return false;
+      phase = 'recording';
+      callbacks.onStartRecording();
+      return true;
+    },
+
     pointerDown(event: HoldDictationPointerStart): boolean {
       const prev = lastClick;
       const isRapidRepeat =

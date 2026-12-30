@@ -33,6 +33,7 @@ import {
   type ViewRef,
   windowSize,
 } from 'nsh';
+import { realtime as live, capabilities } from './bakaRealtime';
 import { subscribeStreamFrame } from './streamPacing';
 import { headerHeight } from './floating/FloatingOverlayController';
 import { Popover, Presence } from 'nsh/base';
@@ -89,17 +90,156 @@ export function desktopGlass(active: boolean) {
   };
 }
 
+function CallStatus() {
+  const phase = computed(() => (live.muted() ? 'muted' : live.state().phase));
+  const caption = computed(() => (live.muted() ? '' : live.state().caption));
+  const label = () => {
+    switch (phase()) {
+      case 'muted':
+        return tr('Muted');
+      case 'listening':
+        return tr('Listening');
+      case 'speaking':
+        return tr('Speaking');
+      case 'thinking':
+        return tr('Thinking');
+      default:
+        return tr('Connecting…');
+    }
+  };
+  const bars = signal([0, 0, 0, 0, 0]);
+  effect(() => {
+    if (phase() !== 'listening') return;
+    const level = live.state().level;
+    bars.set([...untracked(bars).slice(1), level]);
+  });
+  return (
+    <View style={{ flex: 1, minWidth: 0, pointerEvents: 'none' }}>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, height: 20 }}>
+        <If
+          when={phase() === 'listening'}
+          else={
+            <Icon
+              name={
+                phase() === 'speaking' ? 'speaker' : phase() === 'muted' ? 'micOff' : 'thinking'
+              }
+              color={C.text}
+              size={16}
+            />
+          }
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+            <Each of={[0, 1, 2, 3, 4]} key={(i) => i}>
+              {(i) => (
+                <View
+                  style={{
+                    height: 20,
+                    width: 2,
+                    borderRadius: 1,
+                    backgroundColor: C.text,
+                    transform: [{ scaleY: 0.2 + 0.8 * bars()[i()]! }],
+                    transition: reduceMotion() ? undefined : `transform 100ms ${motion.easeOut}`,
+                  }}
+                />
+              )}
+            </Each>
+          </View>
+        </If>
+        <Text
+          style={{
+            ...singleLineText,
+            flex: 1,
+            fontSize: fontSizes.secondary,
+            color: C.text,
+            fontWeight: fontWeights.semibold,
+          }}
+        >
+          {label()}
+        </Text>
+      </View>
+      <If when={caption()}>
+        <Text
+          style={{
+            ...singleLineText,
+            textOverflow: 'ellipsis-start',
+            color: C.secondary,
+            fontSize: fontSizes.small,
+            lineHeight: 16,
+          }}
+        >
+          {caption()}
+        </Text>
+      </If>
+    </View>
+  );
+}
+
+function CallButton(props: { label: string; icon: IconName; disabled?: boolean; onPress(): void }) {
+  return (
+    <Button
+      surface="bare"
+      desktop={{ windowDrag: false }}
+      accessibilityLabel={props.label}
+      tooltip={textTooltip(() => props.label)}
+      disabled={live.stopping() || props.disabled}
+      onPress={props.onPress}
+      style={{
+        width: 32,
+        height: 32,
+        borderRadius: 16,
+        alignItems: 'center',
+        justifyContent: 'center',
+      }}
+    >
+      <Icon name={props.icon} color={C.text} size={18} />
+    </Button>
+  );
+}
+
+function CallControls() {
+  const calling = () => live.session() === 'call';
+  const caps = capabilities();
+  const sharing = computed(() => live.state().screen);
+  return (
+    <View focusable={false} style={{ flexDirection: 'row', gap: 4 }}>
+      <If when={calling()}>
+        <CallButton
+          label={live.muted() ? tr('Unmute microphone') : tr('Mute microphone')}
+          icon={live.muted() ? 'micOff' : 'mic'}
+          disabled={live.state().phase === 'connecting'}
+          onPress={live.mute}
+        />
+        <If when={caps[live.preferences().backend].vision}>
+          <CallButton
+            label={sharing() ? tr('Stop sharing screen') : tr('Share screen')}
+            icon={sharing() ? 'eye' : 'eyeOff'}
+            disabled={live.state().phase === 'connecting'}
+            onPress={() => live.change({ screen: !sharing() })}
+          />
+        </If>
+      </If>
+      <CallButton
+        label={calling() ? tr('End live call') : tr('Start live call')}
+        icon={calling() ? 'stop' : 'mic'}
+        disabled={live.session() === 'test'}
+        onPress={live.toggle}
+      />
+    </View>
+  );
+}
+
 export function DesktopCapsule(props: {
   work: BakaWorkbench;
   rootId: string;
   expanded: boolean;
   progress: number;
   notice: object | null;
-  toggle(): void;
+  toggle?: (() => void) | undefined;
   open(): void;
 }) {
   const appearance = () => props.work.appearance(props.rootId);
   const name = () => appearance().displayName || tr('Baka');
+  const calling = computed(() => live.session() === 'call');
   const tilt = signal(0);
   effect(() => {
     tilt.set(0);
@@ -139,7 +279,7 @@ export function DesktopCapsule(props: {
         >
           <BakaSidebarAvatar
             appearance={appearance()}
-            state={() => 'idle'}
+            state={() => (calling() && live.state().phase === 'thinking' ? 'thinking' : 'idle')}
             size={() => 36}
             selected={() => false}
             cutoutColor={() => C.background}
@@ -147,19 +287,29 @@ export function DesktopCapsule(props: {
           />
         </If>
       </View>
-      <Text
-        style={{
-          ...singleLineText,
-          flex: 1,
-          color: C.text,
-          fontSize: fontSizes.body,
-          fontWeight: fontWeights.semibold,
-          pointerEvents: 'none',
-        }}
+      <If
+        when={calling()}
+        else={
+          <Text
+            style={{
+              ...singleLineText,
+              flex: 1,
+              color: C.text,
+              fontSize: fontSizes.body,
+              fontWeight: fontWeights.semibold,
+              pointerEvents: 'none',
+            }}
+          >
+            {name()}
+          </Text>
+        }
       >
-        {name()}
-      </Text>
-      <If when={props.progress > 0.35}>
+        <CallStatus />
+      </If>
+      <If when={live.preferences().enabled || calling()}>
+        <CallControls />
+      </If>
+      <If when={props.toggle && props.progress > 0.35}>
         <Button
           surface="bare"
           desktop={{ windowDrag: false }}
@@ -180,8 +330,8 @@ export function DesktopCapsule(props: {
       <Button
         surface="bare"
         desktop={{ windowDrag: false }}
-        accessibilityLabel={name()}
-        onPress={props.toggle}
+        accessibilityLabel={props.toggle ? name() : tr('Open Baka')}
+        onPress={props.toggle ?? props.open}
         style={{
           width: 32,
           height: 32,
@@ -190,7 +340,11 @@ export function DesktopCapsule(props: {
           borderRadius: 16,
         }}
       >
-        <Icon name={props.expanded ? 'up' : 'down'} color={C.text} size={16} />
+        <Icon
+          name={!props.toggle ? 'expand' : props.expanded ? 'up' : 'down'}
+          color={C.text}
+          size={16}
+        />
       </Button>
     </View>
   );
@@ -486,6 +640,14 @@ export function BakaCapsule(props: {
           onPress={() => run(props.chat.trajectory)}
         />
         <Divider />
+        <If when={live.preferences().enabled && props.fleet.localRootId === rootId}>
+          <Shortcut
+            icon={live.session() ? 'stop' : 'mic'}
+            label={live.session() ? tr('End live call') : tr('Start live call')}
+            disabled={live.stopping() || live.session() === 'test'}
+            onPress={() => run(live.toggle)}
+          />
+        </If>
         <Shortcut icon="thinking" label={tr('Memory')} onPress={() => run(props.memory)} />
         <If when={props.notes}>
           <Shortcut icon="note" label={tr('Notes')} onPress={() => run(props.notes!)} />

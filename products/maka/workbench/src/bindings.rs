@@ -37,6 +37,8 @@ mod permission_settings;
 mod permission_window;
 mod plugins;
 mod quick_tools;
+mod realtime;
+pub use realtime::DeviceSession;
 mod remote_access;
 mod resources;
 mod roots;
@@ -218,6 +220,7 @@ pub struct Bindings {
 type RestartReply = tokio::sync::oneshot::Sender<Result<(), String>>;
 type RestartHandler = Box<dyn Fn(RestartReply) + Send + Sync>;
 struct Owner {
+    realtime: realtime::Controller,
     restart: OnceLock<RestartHandler>,
     ssh_onboarding: OnceLock<Arc<dyn SshOnboarding>>,
     fleet: FleetClient,
@@ -407,6 +410,7 @@ impl Bindings {
                 plugins: Default::default(),
                 reload: Default::default(),
                 staged_images: Default::default(),
+                realtime: Default::default(),
                 restart: Default::default(),
                 ssh_onboarding: Default::default(),
                 guide: Default::default(),
@@ -423,6 +427,10 @@ impl Bindings {
 
     pub fn video_frames(&self) -> maka_room_media::VideoFrameStore {
         self.owner.video_frames.clone()
+    }
+
+    pub fn attach_realtime(&self, run: realtime::DeviceRunner) {
+        self.owner.realtime.attach(run);
     }
 
     pub fn attach_ssh_onboarding(&self, provider: Arc<dyn SshOnboarding>) {
@@ -1617,6 +1625,44 @@ impl ApplicationHost {
                 Vec::new()
             }
         }
+    }
+
+    pub fn realtime_capabilities(&self) -> JsonValue {
+        realtime::capabilities()
+    }
+
+    pub async fn start_realtime(this: Instance<Self>, input: JsonValue) -> Result<(), String> {
+        let owner = this.with(realtime::desktop)?;
+        realtime::start(&owner, input)
+    }
+
+    pub async fn stop_realtime(this: Instance<Self>) -> Result<(), String> {
+        let owner = this.with(realtime::desktop)?;
+        drop(this);
+        owner.realtime.stop().await;
+        Ok(())
+    }
+
+    pub fn mute_realtime(&self, muted: bool) -> Result<(), String> {
+        realtime::desktop(self)?.realtime.mute(muted)
+    }
+
+    pub async fn next_realtime(this: Instance<Self>) -> Result<JsonValue, String> {
+        let owner = this.with(realtime::desktop)?;
+        drop(this);
+        execute(owner.clone(), async move { owner.realtime.next().await }).await
+    }
+
+    pub async fn probe_realtime(
+        this: Instance<Self>,
+        input: JsonValue,
+    ) -> Result<JsonValue, String> {
+        let owner = this.with(realtime::desktop)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            realtime::probe(&owner, input).await
+        })
+        .await
     }
 
     pub fn legacy_dictation_key(&self) -> bool {
