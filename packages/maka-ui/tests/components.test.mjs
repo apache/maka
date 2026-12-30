@@ -222,7 +222,7 @@ test('mixed dark-sidebar (Paper Light + #101010 / #333333 sidebar) maintains rea
         );
       }
 
-      for (const emphasis of ['quiet', 'subtle', 'default']) {
+      for (const emphasis of ['primary', 'quiet', 'subtle', 'default', 'bare']) {
         for (const tone of ['neutral', 'danger']) {
           for (const selected of [false, true]) {
             const btn = resolveButtonRecipe(theme, {
@@ -233,11 +233,15 @@ test('mixed dark-sidebar (Paper Light + #101010 / #333333 sidebar) maintains rea
             });
             const states =
               emphasis === 'default' && tone === 'neutral' && highContrast
-                ? [['rest', btn.backgroundColor]]
+                ? [
+                    ['rest', btn.backgroundColor],
+                    ['terminalFocus', btn.terminalFocusBackgroundColor],
+                  ]
                 : [
                     ['rest', btn.backgroundColor],
                     ['hover', btn.hoverBackgroundColor],
                     ['press', btn.pressBackgroundColor],
+                    ['terminalFocus', btn.terminalFocusBackgroundColor],
                   ];
             for (const [stateName, layer] of states) {
               const bg = resolveOpaqueLayer(layer, canvasBg);

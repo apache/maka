@@ -419,14 +419,22 @@ export function resolveButtonRecipe(
           baseDark,
           theme.highContrast,
         );
+    const terminalFocusBg =
+      surface === 'canvas' || hasExplicitBackdrop
+        ? resolveOpaqueLayer(selectedBg, actualBackdrop)
+        : c.pressed;
     const fg =
       terminal && disabled
         ? c.muted
         : tone === 'danger'
-          ? resolveReadableToneAcross(c.danger, [baseFill, selectedBg, hoverBg, pressBg], {
-              dark: baseDark,
-              highContrast: theme.highContrast,
-            })
+          ? resolveReadableToneAcross(
+              c.danger,
+              [baseFill, selectedBg, hoverBg, pressBg, terminalFocusBg],
+              {
+                dark: baseDark,
+                highContrast: theme.highContrast,
+              },
+            )
           : surface === 'canvas'
             ? surfaceFg.text
             : c.text;
@@ -442,7 +450,7 @@ export function resolveButtonRecipe(
       backgroundColor: selected ? selectedBg : baseFill,
       hoverBackgroundColor: hoverBg,
       pressBackgroundColor: pressBg,
-      terminalFocusBackgroundColor: c.pressed,
+      terminalFocusBackgroundColor: terminalFocusBg,
       borderColor:
         tone === 'danger'
           ? withAlpha(c.danger, theme.highContrast ? 0.8 : 0.35)
@@ -498,6 +506,10 @@ export function resolveButtonRecipe(
       hasExplicitBackdrop || surface === 'canvas'
         ? actualBackdrop
         : theme.surfaces.sheet.background;
+    const terminalFocusBg =
+      surface === 'canvas' || hasExplicitBackdrop
+        ? resolveOpaqueLayer(selectedBg, restBg)
+        : c.raised;
     const fg =
       terminal && disabled
         ? c.muted
@@ -508,6 +520,7 @@ export function resolveButtonRecipe(
                 restBg,
                 groupBg,
                 sheetBg,
+                terminalFocusBg,
                 resolveOpaqueLayer(selectedBg, groupBg),
                 ...(hasExplicitBackdrop || surface === 'canvas'
                   ? []
@@ -527,6 +540,7 @@ export function resolveButtonRecipe(
                 surfaceFg.text,
                 [
                   restBg,
+                  terminalFocusBg,
                   resolveOpaqueLayer(selectedBg, restBg),
                   resolveOpaqueLayer(hoverBg, restBg),
                   resolveOpaqueLayer(pressBg, restBg),
@@ -546,7 +560,7 @@ export function resolveButtonRecipe(
       backgroundColor: selected ? selectedBg : undefined,
       hoverBackgroundColor: hoverBg,
       pressBackgroundColor: pressBg,
-      terminalFocusBackgroundColor: c.raised,
+      terminalFocusBackgroundColor: terminalFocusBg,
       borderColor: undefined,
       borderWidth: 0,
       foregroundColor: fg,
@@ -592,6 +606,10 @@ export function resolveButtonRecipe(
           : theme.states.press,
       'press',
     );
+    const terminalFocusBg =
+      surface === 'canvas' || hasExplicitBackdrop
+        ? resolveOpaqueLayer(selectedBg, restBg)
+        : c.raised;
     const fg =
       terminal && disabled
         ? c.muted
@@ -601,6 +619,7 @@ export function resolveButtonRecipe(
               [
                 restBg,
                 groupBg,
+                terminalFocusBg,
                 resolveOpaqueLayer(selectedBg, restBg),
                 resolveOpaqueLayer(selectedBg, groupBg),
                 resolveOpaqueLayer(hoverBg, restBg),
@@ -615,6 +634,7 @@ export function resolveButtonRecipe(
                 surfaceFg.accentText,
                 [
                   restBg,
+                  terminalFocusBg,
                   resolveOpaqueLayer(selectedBg, restBg),
                   resolveOpaqueLayer(hoverBg, restBg),
                   resolveOpaqueLayer(pressBg, restBg),
@@ -626,6 +646,7 @@ export function resolveButtonRecipe(
                   surfaceFg.secondary,
                   [
                     restBg,
+                    terminalFocusBg,
                     resolveOpaqueLayer(hoverBg, restBg),
                     resolveOpaqueLayer(pressBg, restBg),
                   ],
@@ -644,7 +665,7 @@ export function resolveButtonRecipe(
       backgroundColor: selected ? selectedBg : undefined,
       hoverBackgroundColor: hoverBg,
       pressBackgroundColor: pressBg,
-      terminalFocusBackgroundColor: c.raised,
+      terminalFocusBackgroundColor: terminalFocusBg,
       borderColor: undefined,
       borderWidth: 0,
       foregroundColor: fg,
@@ -658,14 +679,19 @@ export function resolveButtonRecipe(
   }
 
   // emphasis === 'bare'
+  const terminalFocusBg =
+    surface === 'canvas' || hasExplicitBackdrop
+      ? resolveOpaqueLayer(surfaceRecipe.states.selected, actualBackdrop)
+      : c.raised;
   const bareBackdrops = hasExplicitBackdrop
-    ? [actualBackdrop]
+    ? [actualBackdrop, terminalFocusBg]
     : surface === 'canvas'
-      ? [surfaceRecipe.background]
+      ? [surfaceRecipe.background, terminalFocusBg]
       : [
           theme.surfaces.panel.background,
           theme.surfaces.group.background,
           theme.surfaces.sheet.background,
+          terminalFocusBg,
         ];
   const fg =
     terminal && disabled
@@ -688,7 +714,7 @@ export function resolveButtonRecipe(
     backgroundColor: undefined,
     hoverBackgroundColor: undefined,
     pressBackgroundColor: undefined,
-    terminalFocusBackgroundColor: c.raised,
+    terminalFocusBackgroundColor: terminalFocusBg,
     borderColor: undefined,
     borderWidth: 0,
     foregroundColor: fg,

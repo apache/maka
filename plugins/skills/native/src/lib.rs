@@ -1742,6 +1742,67 @@ mod plugin_skills_tests {
         assert!(source_index_text.contains("plugins/application/stage-browser/package.ts"));
         assert!(!source_index_text.contains("noteTasks.ts"));
 
+        // 2a-bis. Bundled maka-design skill loads in one call and exposes its build-time decision index.
+        let design = call_skills(
+            "load",
+            serde_json::to_value(&SkillToolRequest {
+                workspace: None,
+                tools: vec![],
+                input: ModelLoad {
+                    name: "bundled:maka-design".into(),
+                    revision: search_rev.clone(),
+                    resource: None,
+                    instruction_offset: None,
+                },
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(design["kind"], json!("loaded"), "{design}");
+        assert!(
+            design["next"].is_null(),
+            "maka-design SKILL.md must fit in one Skill load call: {design}"
+        );
+        let design_instructions = design["instructions"].as_str().unwrap();
+        for expected_ref in [
+            "references/index.md",
+            "references/foundations-and-recipes.md",
+            "references/components-and-runtime.md",
+            "references/task-patterns.md",
+            "references/anti-patterns-and-verification.md",
+        ] {
+            assert!(
+                design_instructions.contains(expected_ref),
+                "maka-design SKILL.md missing reference link {expected_ref}"
+            );
+            let loaded_ref = call_skills(
+                "load",
+                serde_json::to_value(&SkillToolRequest {
+                    workspace: None,
+                    tools: vec![],
+                    input: ModelLoad {
+                        name: "bundled:maka-design".into(),
+                        revision: search_rev.clone(),
+                        resource: Some(maka_agent_facts::read::ReadInput {
+                            path: expected_ref.into(),
+                            offset: None,
+                            limit: None,
+                        }),
+                        instruction_offset: None,
+                    },
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(loaded_ref["kind"], json!("resource"), "{loaded_ref}");
+            assert!(
+                !loaded_ref["content"].as_str().unwrap_or("").is_empty(),
+                "empty maka-design resource {expected_ref}"
+            );
+        }
+
         // 2b. Selecting /skill:plugin:community.guide-b:guide executes guide-b (not guide-a)
         //     even though both plugins share leaf skill_id "guide" and trailing ':' is punctuation.
         let prep_val = call_skills(
