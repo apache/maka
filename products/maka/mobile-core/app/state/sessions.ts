@@ -126,27 +126,61 @@ type SessionWindow =
 
 const sessionsByHost = signal<Record<string, SessionWindow>>({});
 type BakaOutbox = ServiceMethods['agent']['bakaOutbox']['output'];
+const bakasByHost = signal<Record<string, BakaHead>>({});
 type Preferences = ServiceMethods['settings']['watchAssistantPreferences']['output'];
-type HostAvatar = { generation: number; avatar: Preferences['bakaAppearance']['avatar'] };
-const avatars = signal<Partial<Record<string, HostAvatar>>>({});
-
-function forgetAvatar(rootId: string) {
-  avatars.update(({ [rootId]: removed, ...rest }) => rest);
-}
-
-function stopAppearance(rootId: string, sub: SessionSubscription) {
-  if (!sub.stopAppearance) return;
-  sub.stopAppearance();
-  sub.stopAppearance = undefined;
-  forgetAvatar(rootId);
-}
+const appearance = signal<{
+  rootId: string;
+  generation: number;
+  avatar: Preferences['bakaAppearance']['avatar'];
+}>();
 
 export function hostBakaAvatar(rootId: string) {
-  const entry = avatars()[rootId];
-  if (entry && entry.generation === activeHostInfo(rootId)?.generation) return entry.avatar;
+  const current = appearance();
+  if (current?.rootId === rootId && current.generation === activeHostInfo(rootId)?.generation)
+    return current.avatar;
 }
 
-const bakasByHost = signal<Record<string, BakaHead>>({});
+export function watchBakaAppearance(selected: () => string | undefined) {
+  effect(() => {
+    const rootId = selected();
+    if (!rootId) return;
+    const generation = computed(() => {
+      const connection = activeHostInfo(rootId);
+      const head = bakasByHost()[rootId];
+      if (
+        connection?.endpoints.includes('settings') &&
+        head?.enabled &&
+        head.generation === connection.generation
+      )
+        return connection.generation;
+    });
+    effect(() => {
+      const epoch = generation();
+      if (epoch === undefined) return;
+      const stop = watchHost<Preferences>(
+        rootId,
+        epoch,
+        'bakaAppearance:' + rootId + ':' + ++subSeq,
+        'watchAssistantPreferences',
+        {},
+        ({ bakaAppearance }) =>
+          appearance.set({ rootId, generation: epoch, avatar: bakaAppearance.avatar }),
+        (cause) => {
+          appearance.set(undefined);
+          console.warn('Could not watch Baka appearance', cause);
+        },
+        undefined,
+        'settings',
+      );
+      onWatchAvailability(stop.setAvailable);
+      cleanup(() => {
+        stop();
+        appearance.set(undefined);
+      });
+    });
+  });
+}
+
 const bakaWorkItemsByHost = signal<Record<string, BakaWorkHostState>>({});
 const knownBakaSessionsByHost = signal<Record<string, ReadonlySet<string>>>({});
 
@@ -446,7 +480,6 @@ interface SessionSubscription {
   connectionGeneration: number;
   stopCatalog?: HostWatch;
   catalogWatchError: Signal<string | null>;
-  stopAppearance?: HostWatch;
   stopBaka: HostWatch;
   stopBakaWork: HostWatch;
   headRequest?: { watchRevision?: string };
@@ -1991,7 +2024,6 @@ export function startSessionsStore() {
   onWatchAvailability((available) => {
     for (const sub of activeSubscriptions.values()) {
       sub.stopCatalog?.setAvailable(available);
-      sub.stopAppearance?.setAvailable(available);
       sub.stopBaka.setAvailable(available);
       sub.stopBakaWork.setAvailable(available);
     }
@@ -2006,7 +2038,6 @@ export function startSessionsStore() {
       if (roots.has(rootId) && roots.get(rootId) === sub.connectionGeneration) continue;
       activeSubscriptions.delete(rootId);
       sub.stopCatalog?.();
-      stopAppearance(rootId, sub);
       sub.stopBaka();
       sub.stopBakaWork();
       const window = untracked(() => sessionsByHost()[rootId]);
@@ -2029,7 +2060,7 @@ export function startSessionsStore() {
     pruneForgottenHosts(joinedByHost, saved);
     for (const {
       host,
-      connection: { generation, endpoints },
+      connection: { generation },
     } of current) {
       const { rootId, hostName } = host;
       const existing = activeSubscriptions.get(rootId);
@@ -2048,26 +2079,6 @@ export function startSessionsStore() {
           'watchBakaOutbox',
           { limit: 0 },
           (outbox) => {
-            if (outbox.enabled && endpoints.includes('settings')) {
-              sub.stopAppearance ??= watchHost<Preferences>(
-                rootId,
-                generation,
-                'bakaAppearance:' + rootId + ':' + ++subSeq,
-                'watchAssistantPreferences',
-                {},
-                ({ bakaAppearance }) =>
-                  avatars.update((prev) => ({
-                    ...prev,
-                    [rootId]: { generation, avatar: bakaAppearance.avatar },
-                  })),
-                (cause) => {
-                  forgetAvatar(rootId);
-                  console.warn('Could not watch Baka appearance', cause);
-                },
-                undefined,
-                'settings',
-              );
-            } else stopAppearance(rootId, sub);
             sub.bakaRequest = undefined;
             rememberHostBakaSession(rootId, outbox.sessionId);
             rememberHostBakaSession(rootId, outbox.activeSessionId);

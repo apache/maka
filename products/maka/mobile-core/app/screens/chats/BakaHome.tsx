@@ -58,14 +58,7 @@ import {
 import { pendingCountForHost, totalPendingCount } from '../../state/inbox';
 import { spacing, type } from '../../theme/tokens';
 import { ConnectionProgress } from '../../ui/ConnectionProgress';
-import {
-  ActionButton,
-  EmptyState,
-  Icon,
-  StatusDot,
-  glassSurfaceStyle,
-  useLiquidGlass,
-} from '../../ui';
+import { ActionButton, EmptyState, Icon, StatusDot, glassSurfaceStyle } from '../../ui';
 import { bakaReadTarget } from './chatListSelection';
 
 export function chatsButton(onPress: () => void) {
@@ -85,6 +78,12 @@ export function pendingButton(onPress: () => void) {
         : tr('Pending'),
     onPress,
   };
+}
+
+export function bakaRoot(id?: string) {
+  if (id && hostById(id)) return id;
+  const hosts = savedHosts();
+  return (hosts.find((h) => hasAgentEndpoint(activeHostInfo(h.rootId))) ?? hosts[0])?.rootId;
 }
 
 export function BakaTitle(props: {
@@ -107,8 +106,8 @@ export function BakaTitle(props: {
   const peek = () =>
     hasLiquidGlass &&
     windowSize().height >= windowSize().width &&
-    titleWidth() >= 96 &&
-    (type.subheadlineMedium.lineHeight + 14) * fontScale() <= 38;
+    titleWidth() >= 104 &&
+    (type.subheadlineMedium.lineHeight + 14) * fontScale() <= 44;
   const activity = () => {
     if (!isHostConnected(props.rootId)) return 'offline';
     if (props.avatarState === 'failed') return 'error';
@@ -212,8 +211,10 @@ export function BakaTitle(props: {
             }}
           >
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-              <BakaAvatar rootId={props.rootId} state={props.avatarState} size={21} />
-              <If when={!hasLiquidGlass || titleWidth() >= 90}>
+              <If when={!hasLiquidGlass || titleWidth() >= 90 || savedHosts().length === 1}>
+                <BakaAvatar rootId={props.rootId} state={props.avatarState} size={21} />
+              </If>
+              <If when={!hasLiquidGlass || titleWidth() >= 90 || savedHosts().length > 1}>
                 <Text
                   maxFontSizeMultiplier={hasLiquidGlass ? 1.3 : undefined}
                   adjustsFontSizeToFit={hasLiquidGlass}
@@ -226,7 +227,7 @@ export function BakaTitle(props: {
                     flexShrink: 1,
                   }}
                 >
-                  {hasLiquidGlass || savedHosts().length === 1 ? 'Baka' : name()}
+                  {savedHosts().length === 1 ? 'Baka' : name()}
                 </Text>
               </If>
               <If when={unreadElsewhere().size}>
@@ -244,62 +245,49 @@ export function BakaTitle(props: {
       >
         <View
           style={{
+            ...glassSurfaceStyle(22, { interactive: true }),
             alignItems: 'center',
-            maxWidth: titleWidth(),
-            height: 44,
             justifyContent: 'center',
+            paddingHorizontal: 6,
+            height: 44,
+            width: titleWidth(),
           }}
         >
-          <View style={{ height: 14, flexShrink: 0, overflow: 'hidden', pointerEvents: 'none' }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}>
             <BakaAvatar rootId={props.rootId} state={props.avatarState} size={21} />
+            <Text
+              style={{
+                ...type.subheadlineMedium,
+                fontSize: 16,
+                fontWeight: '600',
+                color: token('glass-foreground'),
+              }}
+            >
+              Baka
+            </Text>
+            <If when={unreadElsewhere().size}>
+              <StatusDot kind="unread" size={7} />
+            </If>
+            <Icon name="chevronDown" size={13} color={token('glass-muted')} />
           </View>
-          <View
-            style={{
-              ...(useLiquidGlass() ? glassSurfaceStyle(19, { interactive: true }) : {}),
-              alignItems: 'center',
-              justifyContent: 'center',
-              paddingHorizontal: 6,
-              flexShrink: 0,
-              height: 38,
-              maxWidth: titleWidth(),
-              minWidth: 96,
-            }}
-          >
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-              <Text
-                style={{
-                  ...type.subheadlineMedium,
-                  fontSize: 16,
-                  fontWeight: '600',
-                  color: token('glass-foreground'),
-                }}
-              >
-                Baka
-              </Text>
-              <If when={unreadElsewhere().size}>
-                <StatusDot kind="unread" size={7} />
-              </If>
-              <Icon name="chevronDown" size={13} color={token('glass-muted')} />
-            </View>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3, maxWidth: '100%' }}>
-              <StatusDot kind={activity()} size={5} />
-              <Text
-                adjustsFontSizeToFit
-                minimumFontScale={0.78}
-                style={{
-                  ...type.caption,
-                  fontSize: 10.5,
-                  lineHeight: 14,
-                  letterSpacing: -0.25,
-                  color: token('glass-muted'),
-                  numberOfLines: 1,
-                  textOverflow: 'ellipsis-middle',
-                  flexShrink: 1,
-                }}
-              >
-                {name()}
-              </Text>
-            </View>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3, maxWidth: '100%' }}>
+            <StatusDot kind={activity()} size={5} />
+            <Text
+              adjustsFontSizeToFit
+              minimumFontScale={0.78}
+              style={{
+                ...type.caption,
+                fontSize: 10.5,
+                lineHeight: 14,
+                letterSpacing: -0.25,
+                color: token('glass-muted'),
+                numberOfLines: 1,
+                textOverflow: 'ellipsis-middle',
+                flexShrink: 1,
+              }}
+            >
+              {name()}
+            </Text>
           </View>
         </View>
       </If>
@@ -317,11 +305,7 @@ export function BakaHome(props: {
   pending: () => void;
   chats: () => void;
 }) {
-  const root = computed(() => {
-    if (props.rootId && hostById(props.rootId)) return props.rootId;
-    const hosts = savedHosts();
-    return (hosts.find((h) => hasAgentEndpoint(activeHostInfo(h.rootId))) ?? hosts[0])?.rootId;
-  });
+  const root = computed(() => bakaRoot(props.rootId));
   const generation = computed(() => {
     const id = root();
     const info = id && activeHostInfo(id);
@@ -381,7 +365,7 @@ export function BakaHome(props: {
       headerTitle={
         root() ? (
           <BakaTitle
-            rightItems={1}
+            rightItems={2}
             avatarState="idle"
             rootId={root()!}
             choose={props.choose}
