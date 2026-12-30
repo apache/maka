@@ -25,6 +25,7 @@ export function ComputerSettingsScreen(props: {
   rootId: string;
   onBack: () => void;
   onOpenNotes: (rootId: string) => void;
+  onOpenAutomations: (rootId: string) => void;
   onOpen: (domain: HostSettingDomain, rootId: string) => void;
 }) {
   return (
@@ -32,6 +33,7 @@ export function ComputerSettingsScreen(props: {
       rootId={props.rootId}
       onBack={props.onBack}
       onOpenNotes={props.onOpenNotes}
+      onOpenAutomations={props.onOpenAutomations}
       settings={<HostSettingsRows rootId={props.rootId} onOpen={props.onOpen} />}
     />
   );
