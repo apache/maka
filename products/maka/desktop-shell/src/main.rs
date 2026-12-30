@@ -44,9 +44,9 @@ mod permission_window;
 mod screenshot;
 #[cfg(windows)]
 mod screenshot_windows;
-mod window_list;
 #[cfg(windows)]
 use direct2d as backend;
+use maka_desktop_shell::window_list;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod bootstrap_snapshot;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

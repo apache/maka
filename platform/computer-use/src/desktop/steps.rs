@@ -986,7 +986,9 @@ impl Desktop {
                         held.clear();
                         let input = match &mut self.input {
                             Some(i) => i,
-                            None => self.input.insert(DesktopInput::listen()?),
+                            None => self.input.insert(DesktopInput::listen().context(
+                                "macOS desktop input requires Input Monitoring or Accessibility permission",
+                            )?),
                         };
                         let Some(_device) = rt.block_on(async {
                             tokio::select! {biased;_=cancel.cancelled()=>None,g=DEVICE.lock()=>Some(g)}
@@ -1203,4 +1205,48 @@ impl Desktop {
             json!({"target":key,"executed":executed,"results":results,"stop":stop.map(|reason|json!({"reason":reason,"nextStep":executed+usize::from(unknown.is_some())})),"unknownStep":unknown,"observation":observation,"frame":frame,"elements":elements,"error":error}),
         )
     }
+}
+
+#[test]
+#[ignore = "requires an interactive macOS desktop with Input Monitoring and Accessibility"]
+fn background_input_survives_the_same_motion_that_stops_drive() -> Result<()> {
+    use objc2_core_graphics::{CGEvent, CGEventTapLocation, CGEventType, CGMouseButton};
+
+    let window = windows::visible_windows()
+        .into_iter()
+        .find(|w| w.layer == 0)
+        .context("requires a visible window")?;
+    let mut input = DesktopInput::listen()?;
+    let mut exercise = |target: FrameTarget, expected| {
+        let geometry = FrameGeometry {
+            bounds: target.bounds()?,
+            display_scale: 1.,
+        };
+        input.batch(target, &geometry, TargetedDelivery::Auto, |batch| {
+            assert_eq!(batch.route()?, expected);
+            for _ in 0..4 {
+                let point = CGEvent::location(CGEvent::new(None).as_deref());
+                let event = CGEvent::new_mouse_event(
+                    None,
+                    CGEventType::MouseMoved,
+                    point,
+                    CGMouseButton::Left,
+                )
+                .context("create mouse motion")?;
+                CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+                batch.wait(Duration::from_millis(35))?;
+            }
+            batch.wait(Duration::from_millis(100))
+        })
+    };
+    exercise(
+        FrameTarget::Window(window.window_id),
+        Route::Background(window.pid),
+    )?;
+    // SAFETY: CoreGraphics returns the main display ID by value.
+    let display = FrameTarget::Display(unsafe { CGMainDisplayID() });
+    let stop = exercise(display, Route::Drive).unwrap_err();
+    assert_eq!(stop.downcast_ref::<Stop>(), Some(&Stop::UserInput));
+    assert!(!input.stopped());
+    Ok(())
 }
