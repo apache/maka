@@ -55,6 +55,11 @@ fn closing(native_compaction: bool, comma: bool) -> http::Bytes {
     })
 }
 impl RequestBody {
+    pub fn with_prompt(mut self, prompt: Prompt) -> Self {
+        self.prompt = prompt;
+        self
+    }
+
     pub fn new(
         request: &ModelRequest,
         plaintext: Option<PlaintextResponses>,

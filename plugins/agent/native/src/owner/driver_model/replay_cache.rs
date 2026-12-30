@@ -312,6 +312,7 @@ pub(in crate::owner) struct ReplayCache {
             StepId,
             ModelPurpose,
             Option<maka_agent_facts::durable::ModelAttemptId>,
+            Option<maka_agent_facts::durable::ModelAttemptId>,
         )>,
     >,
     pub(super) pending_chunks: Mutex<Option<(StepId, Vec<ChunkKey>)>>,
