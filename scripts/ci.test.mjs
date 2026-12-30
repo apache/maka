@@ -1974,10 +1974,25 @@ test('CI setup keys support standard LLVM builds without MAKA_CI_FORGE_VERSION a
   assert.match(llvmKeys.downloads, /^cargo-sources-root-[0-9a-f]{64}$/u);
   assert.equal(llvmKeys.downloads, forgeKeys.downloads);
   assert.notEqual(llvmKeys.compiled, forgeKeys.compiled);
+  assert.match(llvmKeys.nsh_target, /^nsh-target-Linux-ARM64-[0-9a-f]{64}-/u);
+  const nshKeys = await readOutputs({ MAKA_CI_WORKSPACE: 'nsh' });
+  assert.equal(nshKeys.nsh_target, '');
 });
 
 test('web-nsh build script isolates nested Cargo builds from outer Forge wrapper and session state', async () => {
-  const { nestedCargoConfig } = await import('../products/maka/web-nsh/scripts/build.mjs');
+  const { nestedCargoConfig, nshTargetDirectory } = await import(
+    '../products/maka/web-nsh/scripts/build.mjs'
+  );
+  const nshRoot = '/repo/third-party/nsh';
+  assert.equal(nshTargetDirectory({}, nshRoot, 'linux'), '/repo/third-party/nsh/target');
+  assert.equal(
+    nshTargetDirectory({ MAKA_NSH_TARGET_DIR: '/tmp/shared-nsh-target' }, nshRoot, 'linux'),
+    '/tmp/shared-nsh-target',
+  );
+  assert.throws(
+    () => nshTargetDirectory({ MAKA_NSH_TARGET_DIR: 'relative/target' }, nshRoot, 'linux'),
+    /absolute/u,
+  );
   const posix = nestedCargoConfig(
     {
       PATH: '/tmp/maka-forge-abc/bin:/usr/bin:/bin',

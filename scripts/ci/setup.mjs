@@ -432,26 +432,72 @@ async function main(action) {
       ]),
     );
     const compiled = `rust-deps-${process.env.RUNNER_OS}-${process.env.RUNNER_ARCH}-${hash(compiler)}-${cacheRole}-${configuration}`;
+    let nshTarget = '';
+    if (workspace === 'root') {
+      let nshTree = null;
+      try {
+        nshTree = (
+          await command('git', ['rev-parse', 'HEAD:third-party/nsh'], { capture: true })
+        ).trim();
+      } catch {
+        nshTree = null;
+      }
+      if (nshTree) {
+        const nshConfiguration = hash(
+          Buffer.concat([
+            readFileSync('third-party/nsh/Cargo.toml'),
+            readFileSync('third-party/nsh/Cargo.lock'),
+            existsSync('third-party/nsh/.cargo/config.toml')
+              ? readFileSync('third-party/nsh/.cargo/config.toml')
+              : Buffer.alloc(0),
+            readFileSync('products/maka/web-nsh/scripts/build.mjs'),
+            readFileSync('.cargo/config.toml'),
+            readFileSync('.github/actions/ci-setup/action.yml'),
+            readFileSync('.github/actions/ci-cache/action.yml'),
+            Buffer.from(katexLock),
+            Buffer.from(
+              [
+                process.env.CARGO_INCREMENTAL ?? '',
+                process.env.CARGO_PROFILE_DEV_DEBUG ?? '',
+                process.env.CARGO_PROFILE_TEST_DEBUG ?? '',
+              ].join('|'),
+            ),
+          ]),
+        );
+        const nshPrefix = `nsh-target-${process.env.RUNNER_OS}-${process.env.RUNNER_ARCH}-${hash(compiler)}-${nshConfiguration}`;
+        nshTarget = `${nshPrefix}-${nshTree}-${hash(readFileSync('third-party/nsh/Cargo.lock'))}`;
+      }
+    }
     output({
       compiled: `${compiled}-${thirdPartyTree}-${lock}-${hash(readFileSync(new URL(import.meta.url)))}`,
       compiled_prefix: `${compiled}-`,
       downloads: `cargo-sources-${workspace}-${lock}`,
       downloads_prefix: `cargo-sources-${workspace}-`,
       downloads_writer: role === 'root' || role === 'nsh' || role === 'termina',
+      nsh_target: nshTarget,
     });
   } else if (action === 'stamp-third-party') {
     const fixed = new Date('2020-01-01T00:00:00Z');
+    const nestedTargets = new Set([join('third-party', 'nsh', 'target')]);
     const visit = (dir) => {
       for (const entry of readdirSync(dir)) {
         const full = join(dir, entry);
         const info = lstatSync(full);
         if (info.isSymbolicLink()) continue;
-        if (info.isDirectory()) visit(full);
-        else if (info.isFile()) utimesSync(full, fixed, fixed);
+        if (info.isDirectory()) {
+          if (!nestedTargets.has(full)) visit(full);
+        } else if (info.isFile()) utimesSync(full, fixed, fixed);
       }
     };
     if (existsSync('third-party')) visit('third-party');
     if (existsSync('node_modules/katex/dist/fonts')) visit('node_modules/katex/dist/fonts');
+  } else if (action === 'clean-nsh-target') {
+    for (const dir of [
+      join('third-party', 'nsh', 'target', 'wasm32-unknown-unknown'),
+      join('third-party', 'nsh', 'target', 'web'),
+    ]) {
+      rmSync(dir, { recursive: true, force: true });
+    }
   } else if (action === 'clean-third-party') {
     if (!existsSync(TARGET_ROOT)) return;
     ensureCargoTargetTag();

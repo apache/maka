@@ -30,6 +30,16 @@ Scripts under `scripts/rust/` and `scripts/ci/` manage native cross-platform pac
 - **Windows** — Visual Studio Build Tools (MSVC), Git for Windows (`sh` on `PATH`), and LLVM (`clang` with `wasm32` target support on `PATH` and `libclang`, e.g. `LIBCLANG_PATH=C:\Program Files\LLVM\bin`, required when `maka-server-web` builds the embedded NSH Web bundle and for `bindgen`).
 - **V8 cache** — Release builds pull pinned V8 archives (with LGPL glibc math disabled) from [`v8-prebuilts.json`](v8-prebuilts.json) into `target/v8` (`$CARGO_TARGET_DIR/v8`) and verify SHA-256 digests. A missing pin falls back to a full V8 source build (requires Python, Git, Clang/libclang 19+, and significant disk/CPU).
 
+## Shared nested NSH build output
+
+The embedded NSH Web build normally targets `third-party/nsh/target` (about 7 GB with debug info). To share it across worktrees, point it at one absolute directory before building:
+
+```sh
+export MAKA_NSH_TARGET_DIR="$HOME/.cache/maka-nsh-target"
+```
+
+`MAKA_NSH_TARGET_DIR` cannot be combined with `NSH_BIN`; leave it unset to keep the default per-checkout target directory.
+
 ## Dependency and notice inventories
 
 After changing Cargo or bundled JavaScript dependencies, regenerate and verify the license inventories:

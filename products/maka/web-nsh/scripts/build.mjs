@@ -20,7 +20,7 @@
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve, win32 as win32Path } from 'node:path';
+import { dirname, isAbsolute, join, resolve, win32 as win32Path } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildPdfViewerAssets } from '../../workbench/scripts/build-pdf-viewer.mjs';
 
@@ -60,6 +60,16 @@ function normalizePathEntry(entry, platform) {
  * Forge session log and abort Pass 1, forcing Forge to rebuild the entire
  * outer Maka workspace from scratch.
  */
+export function nshTargetDirectory(sourceEnv = process.env, nshRoot, platform = process.platform) {
+  const configured = sourceEnv.MAKA_NSH_TARGET_DIR?.trim();
+  if (!configured) return join(nshRoot, 'target');
+  const absolute = platform === 'win32' ? win32Path.isAbsolute(configured) : isAbsolute(configured);
+  if (!absolute) {
+    throw new Error(`MAKA_NSH_TARGET_DIR must be an absolute path (got ${configured})`);
+  }
+  return resolve(configured);
+}
+
 export function nestedCargoConfig(
   sourceEnv = process.env,
   { platform = process.platform, llvmDir = null } = {},
@@ -168,7 +178,12 @@ async function main() {
     assertWasmTargetInstalled();
   }
 
+  if (process.env.NSH_BIN && process.env.MAKA_NSH_TARGET_DIR?.trim()) {
+    throw new Error('MAKA_NSH_TARGET_DIR cannot be combined with NSH_BIN');
+  }
+  const nshTargetDir = nshTargetDirectory(process.env, nshRoot);
   const { cargoBin, env } = nestedCargoConfig(process.env, { llvmDir: rustupLlvmBinDir() });
+  if (process.env.MAKA_NSH_TARGET_DIR?.trim()) env.CARGO_TARGET_DIR = nshTargetDir;
   if (process.platform === 'darwin' && !env.CC_wasm32_unknown_unknown) {
     const probe = spawnSync(
       'clang',
@@ -191,8 +206,7 @@ async function main() {
   }
 
   const defaultNshBin = join(
-    nshRoot,
-    'target',
+    nshTargetDir,
     'debug',
     process.platform === 'win32' ? 'nsh.exe' : 'nsh',
   );

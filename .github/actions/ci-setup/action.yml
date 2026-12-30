@@ -46,6 +46,12 @@ outputs:
   compiled_hit:
     description: Whether the exact compiler cache was restored.
     value: ${{ steps.compiled.outputs.cache-hit }}
+  nsh_key:
+    description: Nested NSH target cache key for publishing.
+    value: ${{ steps.keys.outputs.nsh_target }}
+  nsh_hit:
+    description: Whether the exact nested NSH target cache was restored.
+    value: ${{ steps.nsh.outputs.cache-hit }}
 runs:
   using: composite
   steps:
@@ -157,6 +163,19 @@ runs:
       if: inputs.compile == 'true' && inputs.workspace == 'root' && steps.compiled.outputs.cache-hit != 'true'
       shell: bash
       run: node scripts/ci/setup.mjs clean-third-party
+    - name: Restore nested NSH build outputs
+      uses: actions/cache/restore@v6
+      id: nsh
+      if: inputs.compile == 'true' && inputs.workspace == 'root' && inputs.role != 'replay'
+      with:
+        path: |
+          third-party/nsh/target/wasm32-unknown-unknown
+          third-party/nsh/target/web
+        key: ${{ steps.keys.outputs.nsh_target }}
+    - name: Clean stale nested NSH outputs on cache miss
+      if: inputs.compile == 'true' && inputs.workspace == 'root' && inputs.role != 'replay' && steps.nsh.outputs.cache-hit != 'true'
+      shell: bash
+      run: node scripts/ci/setup.mjs clean-nsh-target
     - name: Stage prebuilt V8 archive
       if: inputs.workspace == 'root' && inputs.role != 'replay' && steps.compiled.outputs.cache-hit != 'true'
       shell: bash
@@ -176,6 +195,6 @@ runs:
         npm install --global --no-audit --no-fund npm@latest
         node scripts/setup.mjs
     - name: Stabilize third-party timestamps on exact cache hit
-      if: inputs.compile == 'true' && inputs.workspace == 'root' && steps.compiled.outputs.cache-hit == 'true'
+      if: inputs.compile == 'true' && inputs.workspace == 'root' && (steps.compiled.outputs.cache-hit == 'true' || steps.nsh.outputs.cache-hit == 'true')
       shell: bash
       run: node scripts/ci/setup.mjs stamp-third-party

@@ -147,11 +147,14 @@ jobs:
         with:
           key: ${{ steps.setup.outputs.compiled_key }}
           hit: ${{ steps.setup.outputs.compiled_hit }}
+          nsh_key: ${{ steps.setup.outputs.nsh_key }}
+          nsh_hit: ${{ steps.setup.outputs.nsh_hit }}
       - name: Report producer storage
         if: always()
         run: |
           df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
           if [ -d target ]; then du -sh target; fi
+          if [ -d third-party/nsh/target ]; then du -sh third-party/nsh/target; fi
 
   root-tests:
     needs: root-build
@@ -249,11 +252,14 @@ jobs:
           key: ${{ steps.setup.outputs.compiled_key }}
           hit: ${{ steps.setup.outputs.compiled_hit }}
           workspace: ${{ matrix.workspace }}
+          nsh_key: ${{ steps.setup.outputs.nsh_key }}
+          nsh_hit: ${{ steps.setup.outputs.nsh_hit }}
       - name: Report worker storage
         if: always()
         run: |
           df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
           if [ -d target ]; then du -sh target; fi
+          if [ -d third-party/nsh/target ]; then du -sh third-party/nsh/target; fi
 
   test:
     name: ${{ inputs.worker && format('test ({0})', inputs.worker) || 'test' }}
