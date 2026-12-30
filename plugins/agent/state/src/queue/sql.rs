@@ -1053,12 +1053,22 @@ fn project_with_encoding(
                     c.execute("UPDATE agent_queue_items SET state='cancelled' WHERE session=? AND request=?",params![session,request.0])?;
                 }
                 QueueEdit::ClaimCompletion { request, reader } => {
-                    pending(c, session, request)?;
-                    c.execute(
+                    if check
+                        && !matches!(
+                            report_entry(c, session, &request.0)?,
+                            Some(ReportEntry::Pending | ReportEntry::RetiredReader)
+                        )
+                    {
+                        return Err(invalid("completion is no longer claimable"));
+                    }
+                    let changed = c.execute(
                         "UPDATE agent_queue_items SET state='cancelled',accepted_run=?
-                         WHERE session=? AND request=?",
+                         WHERE session=? AND request=? AND (state='pending' OR accepted_run IS NOT NULL)",
                         params![reader.to_string(), session, request.0],
                     )?;
+                    if changed == 0 {
+                        return Err(invalid("missing claimable completion"));
+                    }
                 }
                 QueueEdit::RetractAll => {
                     c.execute("UPDATE agent_queue_items SET state='cancelled' WHERE session=? AND state='pending'",[session])?;
@@ -1371,19 +1381,151 @@ pub(super) fn entry(
     id(&request.0)?;
     Ok(row_entry(c, session, request)?.map(|row| row.0))
 }
-macro_rules! steering_interrupt_orphan_sql {
-    () => {
-        "q.state='cancelled'
-         AND q.accepted_run IS NULL
-         AND json_extract(q.entry_json,'$.placement.kind') IS 'completion'
-         AND EXISTS(
-             SELECT 1 FROM agent_runs r
-             JOIN agent_facts f ON f.id=r.stop_request AND f.run=r.run
-             JOIN contents b ON b.id=f.body_content_id
-             WHERE r.run=json_extract(q.entry_json,'$.placement.caller')
-               AND json_extract(maka_content_text(b.payload,b.encoding),'$.fact.diagnostic')=?3
-         )"
+
+enum ReportEntry {
+    Pending,
+    SteeringOrphan,
+    RetiredReader,
+    Occupied,
+}
+
+impl ReportEntry {
+    fn recoverable(self) -> bool {
+        matches!(self, Self::SteeringOrphan | Self::RetiredReader)
+    }
+}
+
+const REPORT_ENTRY_SQL: &str = "SELECT q.state='pending' AND q.lane<>'held',
+    q.accepted_run IS NOT NULL,
+    CASE WHEN q.accepted_run IS NOT NULL THEN EXISTS(
+        SELECT 1 FROM agent_runs r
+        JOIN agent_facts f ON f.id=r.stop_request AND f.run=r.run
+        JOIN contents b ON b.id=f.body_content_id
+        WHERE r.run=q.accepted_run AND r.session=q.session AND r.terminal=json_quote('cancelled')
+          AND json_extract(maka_content_text(b.payload,b.encoding),'$.fact.requester.kind')='internal'
+          AND json_extract(maka_content_text(b.payload,b.encoding),'$.fact.diagnostic')=?4
+          AND NOT EXISTS(SELECT 1 FROM agent_continuation_successors WHERE source_run=r.run)
+          AND NOT EXISTS(SELECT 1 FROM agent_queue_items h
+              WHERE h.session=q.session AND h.interrupted_run=r.run AND h.accepted_run IS NOT NULL)
+    ) WHEN q.state='cancelled' AND json_extract(q.entry_json,'$.placement.kind') IS 'completion'
+      THEN EXISTS(
+        SELECT 1 FROM agent_runs r
+        JOIN agent_facts f ON f.id=r.stop_request AND f.run=r.run
+        JOIN contents b ON b.id=f.body_content_id
+        WHERE r.run=json_extract(q.entry_json,'$.placement.caller')
+          AND json_extract(maka_content_text(b.payload,b.encoding),'$.fact.diagnostic')=?3
+    ) ELSE 0 END
+    FROM agent_queue_items q WHERE q.session=?1 AND q.request=?2";
+
+fn report_entry(
+    c: &Connection,
+    session: &str,
+    request: &str,
+) -> Result<Option<ReportEntry>, StoreError> {
+    Ok(c.prepare_cached(REPORT_ENTRY_SQL)?
+        .query_row(
+            params![session, request, STEERING_INTERRUPT, EXECUTOR_REPLACED],
+            |row| {
+                let pending = row.get(0)?;
+                let accepted = row.get(1)?;
+                let orphaned = row.get(2)?;
+                Ok(match (pending, accepted, orphaned) {
+                    (true, _, _) => ReportEntry::Pending,
+                    (_, true, true) => ReportEntry::RetiredReader,
+                    (_, false, true) => ReportEntry::SteeringOrphan,
+                    _ => ReportEntry::Occupied,
+                })
+            },
+        )
+        .optional()?)
+}
+
+enum WorkerReport {
+    New(RequestId),
+    Recover {
+        retry: RequestId,
+        claim: Option<RequestId>,
+    },
+    Claim(RequestId),
+    Occupied,
+}
+
+fn worker_report(
+    c: &Connection,
+    session: &str,
+    completion: RequestId,
+    wake: RequestId,
+) -> Result<WorkerReport, StoreError> {
+    use ReportEntry::{Occupied, Pending, RetiredReader, SteeringOrphan};
+    let finished = report_entry(c, session, &completion.0)?;
+    if matches!(finished, Some(Occupied)) {
+        return Ok(WorkerReport::Occupied);
+    }
+    Ok(match (finished, report_entry(c, session, &wake.0)?) {
+        (None, None) => WorkerReport::New(wake),
+        (Some(SteeringOrphan), None) => WorkerReport::Recover {
+            retry: wake,
+            claim: None,
+        },
+        (Some(RetiredReader), None) => WorkerReport::Recover {
+            retry: wake,
+            claim: Some(completion),
+        },
+        (None, Some(RetiredReader)) => WorkerReport::Recover {
+            retry: completion,
+            claim: Some(wake),
+        },
+        (Some(Pending), None | Some(RetiredReader)) => WorkerReport::Claim(completion),
+        (Some(RetiredReader), Some(Pending | RetiredReader)) => WorkerReport::Claim(wake),
+        _ => WorkerReport::Occupied,
+    })
+}
+
+fn worker_report_for_run(
+    c: &Connection,
+    session: &str,
+    worker: &str,
+    run: RunId,
+) -> Result<WorkerReport, StoreError> {
+    use maka_agent_facts::message::{finished_run_identity, worker_wake_identity};
+    worker_report(
+        c,
+        session,
+        RequestId(finished_run_identity(worker, run)),
+        RequestId(worker_wake_identity(worker, run)),
+    )
+}
+
+pub(super) fn worker_report_delivery(
+    c: &Connection,
+    session: &str,
+    worker: &str,
+    run: RunId,
+) -> Result<Option<RequestId>, StoreError> {
+    Ok(match worker_report_for_run(c, session, worker, run)? {
+        WorkerReport::New(id) | WorkerReport::Recover { retry: id, .. } => Some(id),
+        _ => None,
+    })
+}
+
+pub(super) fn claimable_completion(
+    c: &Connection,
+    session: &str,
+    request: RequestId,
+    wake: Option<RequestId>,
+) -> Result<Option<RequestId>, StoreError> {
+    let Some(wake) = wake else {
+        return Ok(matches!(
+            report_entry(c, session, &request.0)?,
+            Some(ReportEntry::Pending)
+        )
+        .then_some(request));
     };
+    Ok(match worker_report(c, session, request, wake)? {
+        WorkerReport::Recover { claim, .. } => claim,
+        WorkerReport::Claim(id) => Some(id),
+        _ => None,
+    })
 }
 
 pub(super) fn has_effective_entry(
@@ -1393,50 +1535,27 @@ pub(super) fn has_effective_entry(
 ) -> Result<bool, StoreError> {
     id(session)?;
     id(&request.0)?;
-    Ok(c.prepare_cached(concat!(
-        "SELECT EXISTS(
-             SELECT 1 FROM agent_queue_items q
-             WHERE q.session=?1 AND q.request=?2 AND NOT (",
-        steering_interrupt_orphan_sql!(),
-        "))"
-    ))?
-    .query_row(params![session, request.0, STEERING_INTERRUPT], |row| {
-        row.get(0)
-    })?)
+    Ok(report_entry(c, session, &request.0)?.is_some_and(|entry| !entry.recoverable()))
 }
+
 pub(super) fn orphaned_worker_reports(
     c: &Connection,
     session: &str,
     workers: &[(String, RunId)],
 ) -> Result<BTreeSet<RunId>, StoreError> {
-    use maka_agent_facts::message::{finished_run_identity, worker_wake_identity};
     id(session)?;
-    let mut orphaned_query = c.prepare_cached(concat!(
-        "SELECT EXISTS(
-             SELECT 1 FROM agent_queue_items q
-             WHERE q.session=?1 AND q.request=?2 AND ",
-        steering_interrupt_orphan_sql!(),
-        ") AND NOT EXISTS(
-             SELECT 1 FROM agent_queue_items
-             WHERE session=?1 AND request=?4
-         )"
-    ))?;
     let mut orphaned = BTreeSet::new();
     for (worker, run) in workers {
-        if orphaned_query.query_row(
-            params![
-                session,
-                finished_run_identity(worker, *run),
-                STEERING_INTERRUPT,
-                worker_wake_identity(worker, *run),
-            ],
-            |row| row.get::<_, bool>(0),
-        )? {
+        if matches!(
+            worker_report_for_run(c, session, worker, *run)?,
+            WorkerReport::Recover { .. }
+        ) {
             orphaned.insert(*run);
         }
     }
     Ok(orphaned)
 }
+
 pub(super) fn entry_enqueued_at(
     c: &Connection,
     session: &str,
@@ -1914,4 +2033,33 @@ pub(crate) fn delivered_user_preview(
         }
     }
     Ok((progress.turns > 0).then_some(progress))
+}
+
+#[cfg(test)]
+#[test]
+fn report_entry_uses_only_indexed_lookups() {
+    let db = Connection::open_in_memory().unwrap();
+    maka_event_log::content::register_sql_functions(&db).unwrap();
+    let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+        .iter()
+        .chain(crate::MIGRATIONS)
+        .copied()
+        .collect();
+    maka_event_log::migration::run(&db, &migrations).unwrap();
+    let plan = db
+        .prepare(&format!("EXPLAIN QUERY PLAN {REPORT_ENTRY_SQL}"))
+        .unwrap()
+        .query_map(
+            params!["baka", "request", STEERING_INTERRUPT, EXECUTOR_REPLACED],
+            |row| row.get::<_, String>(3),
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("\n");
+    println!("{plan}");
+    assert!(plan.contains("agent_queue_items_interrupted_run"), "{plan}");
+    for bad in ["SCAN ", "TEMP B-TREE", "AUTOMATIC"] {
+        assert!(!plan.contains(bad), "{plan}");
+    }
 }
