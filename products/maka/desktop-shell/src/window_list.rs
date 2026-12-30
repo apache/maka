@@ -19,13 +19,17 @@
 
 //! WindowServer geometry in global display points. Reading bounds requires no TCC grant.
 
+#[cfg(target_os = "macos")]
 use nsh_platform_macos::{
     objc2::{rc::Retained, runtime::AnyObject},
     objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString},
 };
+#[cfg(target_os = "macos")]
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
+#[cfg(target_os = "macos")]
 use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
 
+#[cfg(target_os = "macos")]
 /// A window as the window server lists it, in global points.
 #[derive(Clone, Copy)]
 pub(crate) struct Window {
@@ -33,6 +37,7 @@ pub(crate) struct Window {
     pub bounds: CGRect,
 }
 
+#[cfg(target_os = "macos")]
 /// The on-screen windows of the normal level, front to back.
 pub(crate) fn on_screen(owner: Option<i32>) -> Vec<Window> {
     let Some(list) = CGWindowListCopyWindowInfo(
@@ -76,4 +81,36 @@ pub(crate) fn on_screen(owner: Option<i32>) -> Vec<Window> {
             })
         })
         .collect()
+}
+
+pub(crate) fn register(host: &nsh_engine::HostChannel, runtime: Option<tokio::runtime::Handle>) {
+    host.handle("desktop.windowBounds", move |call| {
+        #[cfg(target_os = "macos")]
+        {
+            let Some(runtime) = &runtime else {
+                call.reject("desktop.windowBounds requires an active runtime");
+                return;
+            };
+            runtime.spawn_blocking(move || {
+                let bounds = nsh_platform_macos::objc2::rc::autoreleasepool(|_| {
+                    on_screen(None)
+                        .into_iter()
+                        .map(|window| {
+                            let CGRect { origin, size } = window.bounds;
+                            serde_json::json!({
+                                "x": origin.x, "y": origin.y,
+                                "width": size.width, "height": size.height,
+                            })
+                        })
+                        .collect()
+                });
+                call.resolve(nsh_engine::JsonValue::Array(bounds));
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = &runtime;
+            call.resolve(nsh_engine::JsonValue::Null);
+        }
+    });
 }

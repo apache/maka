@@ -44,7 +44,6 @@ mod permission_window;
 mod screenshot;
 #[cfg(windows)]
 mod screenshot_windows;
-#[cfg(target_os = "macos")]
 mod window_list;
 #[cfg(windows)]
 use direct2d as backend;

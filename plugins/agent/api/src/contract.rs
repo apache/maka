@@ -2836,6 +2836,10 @@ pub fn contract() -> Contract {
                     method::<BakaOutboxRead, BakaOutbox>(MethodMode::Query),
                 ),
                 (
+                    "watchDesktopOverlay".into(),
+                    method::<DesktopOverlayRead, DesktopOverlayState>(MethodMode::Subscription),
+                ),
+                (
                     "watchBakaOutbox".into(),
                     method::<BakaOutboxRead, BakaOutbox>(MethodMode::Subscription),
                 ),

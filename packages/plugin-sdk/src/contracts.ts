@@ -78881,6 +78881,126 @@ export const contracts: {
           },
           resources: {},
         },
+        watchDesktopOverlay: {
+          mode: 'subscription',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'DesktopOverlayRead',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'DesktopOverlayState',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'hidden',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'shown',
+                  },
+                  target: {
+                    $ref: '#/$defs/DesktopTarget',
+                  },
+                  attention: {
+                    $ref: '#/$defs/DesktopAttention',
+                  },
+                  placement: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/DesktopPlacement',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'target', 'attention'],
+              },
+            ],
+            $defs: {
+              DesktopTarget: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'message',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionId', 'sequence'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'stage',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionId', 'sequence'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'session',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionId'],
+                  },
+                ],
+              },
+              DesktopAttention: {
+                type: 'string',
+                enum: ['glance', 'expand'],
+              },
+              DesktopPlacement: {
+                type: 'string',
+                enum: ['nearby', 'left', 'right'],
+              },
+            },
+          },
+          resources: {},
+        },
         watchDiagnostics: {
           mode: 'subscription',
           input: {
