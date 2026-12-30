@@ -668,5 +668,8 @@
   "Room agents that will also be deleted ({count})": "亦會刪除 {count} 個群組專屬 Agent。",
   "Others collaborating in this room ({count})": "群組內仍有 {count} 人正在協作。",
   "Group tasks": "整合任務",
-  "Linked choices": "已連結的選擇卡"
+  "Linked choices": "已連結的選擇卡",
+  "Title, body, folder, and tags": "標題、內容、檔案夾與標籤",
+  "Invalid folder path.": "檔案夾路徑無效。",
+  "Folders": "檔案夾"
 }

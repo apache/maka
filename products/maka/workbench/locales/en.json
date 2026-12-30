@@ -5362,5 +5362,20 @@
   "Scheduled message required": "Enter the message to send.",
   "Scheduled message failed.": "Could not deliver the scheduled message.",
   "Defaults to the message preview": "Defaults to the message preview",
-  "Room schedules are managed in their Room": "Room schedules are managed in their Room"
+  "Room schedules are managed in their Room": "Room schedules are managed in their Room",
+  "Quick capture": "Quick capture",
+  "Quick capture note": "Quick capture note",
+  "Title, body, folder, and tags": "Title, body, folder, and tags",
+  "Capture": "Capture",
+  "Capture with body & tags": "Capture with body & tags",
+  "Enter a note title.": "Enter a note title.",
+  "Note title is too long.": "Note title is too long.",
+  "Invalid folder path.": "Invalid folder path.",
+  "Note title": "Note title",
+  "Write note content in Markdown…": "Write note content in Markdown…",
+  "Folders": "Folders",
+  "Default: inbox (e.g. projects/wiki)": "Default: inbox (e.g. projects/wiki)",
+  "Optional tags (comma-separated)": "Optional tags (comma-separated)",
+  "Save and open": "Save and open",
+  "Note saved, but it could not be opened.": "Note saved, but it could not be opened."
 }

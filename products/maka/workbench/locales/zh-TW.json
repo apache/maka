@@ -5362,5 +5362,20 @@
   "Scheduled message required": "請輸入要傳送的訊息。",
   "Scheduled message failed.": "排程訊息傳送失敗。",
   "Defaults to the message preview": "留空時使用訊息預覽",
-  "Room schedules are managed in their Room": "群組排程訊息請在對應群組中管理"
+  "Room schedules are managed in their Room": "群組排程訊息請在對應群組中管理",
+  "Quick capture": "快速擷取",
+  "Quick capture note": "快速擷取筆記",
+  "Title, body, folder, and tags": "標題、內容、資料夾與標籤",
+  "Capture": "擷取",
+  "Capture with body & tags": "填寫內容與標籤擷取",
+  "Enter a note title.": "請輸入筆記標題。",
+  "Note title is too long.": "筆記標題過長。",
+  "Invalid folder path.": "資料夾路徑無效。",
+  "Note title": "筆記標題",
+  "Write note content in Markdown…": "輸入 Markdown 筆記內容…",
+  "Folders": "資料夾",
+  "Default: inbox (e.g. projects/wiki)": "預設：inbox（例如 projects/wiki）",
+  "Optional tags (comma-separated)": "選填標籤（以逗號分隔）",
+  "Save and open": "儲存並開啟",
+  "Note saved, but it could not be opened.": "筆記已儲存，但暫時無法開啟。"
 }

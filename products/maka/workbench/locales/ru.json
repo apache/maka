@@ -5362,5 +5362,20 @@
   "Scheduled message required": "Введите сообщение для отправки.",
   "Scheduled message failed.": "Не удалось доставить запланированное сообщение.",
   "Defaults to the message preview": "По умолчанию — предпросмотр сообщения",
-  "Room schedules are managed in their Room": "Запланированные сообщения группы управляются в самой группе"
+  "Room schedules are managed in their Room": "Запланированные сообщения группы управляются в самой группе",
+  "Quick capture": "Быстрая запись",
+  "Quick capture note": "Быстро создать заметку",
+  "Title, body, folder, and tags": "Заголовок, текст, папка и теги",
+  "Capture": "Записать",
+  "Capture with body & tags": "Создать с текстом и тегами",
+  "Enter a note title.": "Введите заголовок заметки.",
+  "Note title is too long.": "Заголовок заметки слишком длинный.",
+  "Invalid folder path.": "Недопустимый путь к папке.",
+  "Note title": "Заголовок заметки",
+  "Write note content in Markdown…": "Введите текст заметки в Markdown…",
+  "Folders": "Папки",
+  "Default: inbox (e.g. projects/wiki)": "По умолчанию: inbox (напр. projects/wiki)",
+  "Optional tags (comma-separated)": "Теги (необязательно, через запятую)",
+  "Save and open": "Сохранить и открыть",
+  "Note saved, but it could not be opened.": "Заметка сохранена, но открыть её не удалось."
 }

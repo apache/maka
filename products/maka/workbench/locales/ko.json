@@ -5362,5 +5362,20 @@
   "Scheduled message required": "보낼 메시지를 입력하세요.",
   "Scheduled message failed.": "예약된 메시지를 전달하지 못했습니다.",
   "Defaults to the message preview": "기본값은 메시지 미리보기",
-  "Room schedules are managed in their Room": "그룹 예약 메시지는 해당 그룹에서 관리합니다"
+  "Room schedules are managed in their Room": "그룹 예약 메시지는 해당 그룹에서 관리합니다",
+  "Quick capture": "빠른 캡처",
+  "Quick capture note": "노트 빠르게 기록",
+  "Title, body, folder, and tags": "제목, 본문, 폴더 및 태그",
+  "Capture": "캡처",
+  "Capture with body & tags": "본문 및 태그와 함께 기록",
+  "Enter a note title.": "노트 제목을 입력하세요.",
+  "Note title is too long.": "노트 제목이 너무 깁니다.",
+  "Invalid folder path.": "잘못된 폴더 경로입니다.",
+  "Note title": "노트 제목",
+  "Write note content in Markdown…": "Markdown으로 노트 내용을 작성하세요…",
+  "Folders": "폴더",
+  "Default: inbox (e.g. projects/wiki)": "기본값: inbox (예: projects/wiki)",
+  "Optional tags (comma-separated)": "태그(선택 사항, 쉼표로 구분)",
+  "Save and open": "저장하고 열기",
+  "Note saved, but it could not be opened.": "노트가 저장되었지만 열 수 없습니다."
 }

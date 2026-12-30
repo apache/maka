@@ -5362,5 +5362,20 @@
   "Scheduled message required": "Inserisci il messaggio da inviare.",
   "Scheduled message failed.": "Impossibile recapitare il messaggio pianificato.",
   "Defaults to the message preview": "Per impostazione predefinita, l'anteprima del messaggio",
-  "Room schedules are managed in their Room": "I messaggi pianificati di un gruppo si gestiscono nel gruppo"
+  "Room schedules are managed in their Room": "I messaggi pianificati di un gruppo si gestiscono nel gruppo",
+  "Quick capture": "Acquisizione rapida",
+  "Quick capture note": "Acquisisci nota rapidamente",
+  "Title, body, folder, and tags": "Titolo, testo, cartella e tag",
+  "Capture": "Acquisisci",
+  "Capture with body & tags": "Acquisisci con testo e tag",
+  "Enter a note title.": "Inserisci un titolo per la nota.",
+  "Note title is too long.": "Il titolo della nota è troppo lungo.",
+  "Invalid folder path.": "Percorso della cartella non valido.",
+  "Note title": "Titolo della nota",
+  "Write note content in Markdown…": "Scrivi il contenuto della nota in Markdown…",
+  "Folders": "Cartelle",
+  "Default: inbox (e.g. projects/wiki)": "Predefinita: inbox (es. projects/wiki)",
+  "Optional tags (comma-separated)": "Tag facoltativi (separati da virgola)",
+  "Save and open": "Salva e apri",
+  "Note saved, but it could not be opened.": "Nota salvata, ma non è stato possibile aprirla."
 }

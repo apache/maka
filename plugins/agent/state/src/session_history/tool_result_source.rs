@@ -29,13 +29,70 @@ use maka_agent_facts::{
     },
 };
 use sha2::{Digest, Sha256};
-use std::{io, ops::Range, sync::Arc};
+use std::{
+    io,
+    ops::Range,
+    sync::{Arc, Mutex},
+};
 use tokio_util::sync::CancellationToken;
+
+type LiveRead = (SessionHistory, HistoryCut, CancellationToken);
+
+#[derive(Default)]
+pub struct LiveReadLease(Arc<Mutex<Option<LiveRead>>>);
+
+pub struct LiveReadGuard<'a>(&'a LiveReadLease);
+
+impl LiveReadLease {
+    pub fn bind(
+        &mut self,
+        history: &SessionHistory,
+        cut: &HistoryCut,
+        stop: &CancellationToken,
+    ) -> LiveReadGuard<'_> {
+        *self.0.lock().unwrap() = Some((history.clone(), cut.clone(), stop.clone()));
+        LiveReadGuard(self)
+    }
+
+    fn current(&self) -> io::Result<LiveRead> {
+        let read = self.0.lock().unwrap().clone().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "original source read has no lease",
+            )
+        })?;
+        check_stop(&read.2)?;
+        Ok(read)
+    }
+}
+
+impl LiveReadGuard<'_> {
+    pub fn reader(&self, run: RunId) -> ToolResultReader {
+        ToolResultReader {
+            access: Arc::new(Access::Leased {
+                lease: LiveReadLease(self.0.0.clone()),
+                run,
+            }),
+            stop: CancellationToken::new(),
+            preloaded: None,
+        }
+    }
+}
+
+impl Drop for LiveReadGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.0.lock().unwrap() = None;
+    }
+}
 
 enum Access {
     Live {
         history: SessionHistory,
         cut: HistoryCut,
+        run: RunId,
+    },
+    Leased {
+        lease: LiveReadLease,
         run: RunId,
     },
     Snapshot {
@@ -687,10 +744,14 @@ impl ToolResultReader {
         reference: &ContentRef,
         consume: impl FnOnce(&mut dyn io::Read) -> Result<T, StoreError> + Send + 'static,
     ) -> io::Result<T> {
-        self.cancelled()?;
+        let current = self.cancelled()?;
         match self.access.as_ref() {
             Access::Live { history, cut, run } => {
                 history.with_content(cut, *run, reference, consume).await
+            }
+            Access::Leased { run, .. } => {
+                let (history, cut, _) = current.expect("bound reader");
+                history.with_content(&cut, *run, reference, consume).await
             }
             Access::Snapshot { snapshot, run } => {
                 snapshot.with_content(*run, reference, consume).await
@@ -1248,15 +1309,23 @@ impl ToolResultReader {
         })
     }
 
-    fn cancelled(&self) -> io::Result<()> {
-        if self.stop.is_cancelled() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "original source read cancelled",
-            ));
+    fn cancelled(&self) -> io::Result<Option<LiveRead>> {
+        if let Access::Leased { lease, .. } = self.access.as_ref() {
+            return lease.current().map(Some);
         }
-        Ok(())
+        check_stop(&self.stop)?;
+        Ok(None)
     }
+}
+
+fn check_stop(stop: &CancellationToken) -> io::Result<()> {
+    if stop.is_cancelled() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "original source read cancelled",
+        ));
+    }
+    Ok(())
 }
 async fn checked_hash(
     source: &JsonSource,
@@ -1883,7 +1952,7 @@ struct Cursor {
 impl ByteCursor for Cursor {
     fn read_chunk(&mut self, mut buffer: ChargedBuffer) -> pull::ReadSource<'_> {
         Box::pin(async move {
-            self.source.reader.cancelled()?;
+            let current = self.source.reader.cancelled()?;
             let count = (self.source.range.end - self.offset)
                 .min(buffer.as_ref().len() as u64)
                 .min(u64::from(u32::MAX)) as u32;
@@ -1897,6 +1966,12 @@ impl ByteCursor for Cursor {
                     Access::Live { history, cut, run } => {
                         history
                             .chunk(cut, *run, &self.source.reference, self.offset, count)
+                            .await
+                    }
+                    Access::Leased { run, .. } => {
+                        let (history, cut, _) = current.expect("bound reader");
+                        history
+                            .chunk(&cut, *run, &self.source.reference, self.offset, count)
                             .await
                     }
                     Access::Snapshot { snapshot, .. } | Access::Imported { snapshot, .. } => {
@@ -2100,6 +2175,33 @@ mod tests {
             outcome: AcceptedResult::ProviderOutcomeUnknown,
         };
         let budget: Arc<dyn SourceBudget> = Arc::new(TestBudget);
+
+        let mut lease = LiveReadLease::default();
+        let first_stop = CancellationToken::new();
+        let guard = lease.bind(&history, &cut, &first_stop);
+        let source = guard.reader(run).source(&return_ref).await.unwrap();
+        let mut cursor = source.bytes().open(budget.clone());
+        let first = cursor
+            .read_chunk(budget.allocate(8).await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(first.bytes_read, 8);
+        drop(guard);
+        assert!(lease.0.lock().unwrap().is_none());
+        assert_eq!(
+            cursor.read_chunk(first.buffer).await.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied,
+        );
+
+        first_stop.cancel();
+        let guard = lease.bind(&history, &cut, &stop);
+        let next = cursor
+            .read_chunk(budget.allocate(8).await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(next.bytes_read, 8);
+        drop(guard);
+        assert!(lease.0.lock().unwrap().is_none());
 
         let variants = vec![
             AcceptedToolResult::ProviderOutcomeUnknown,

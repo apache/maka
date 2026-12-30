@@ -5362,5 +5362,20 @@
   "Scheduled message required": "请输入要发送的消息。",
   "Scheduled message failed.": "定时消息发送失败。",
   "Defaults to the message preview": "留空时使用消息预览",
-  "Room schedules are managed in their Room": "群组定时消息请在对应群组中管理"
+  "Room schedules are managed in their Room": "群组定时消息请在对应群组中管理",
+  "Quick capture": "速记",
+  "Quick capture note": "速记笔记",
+  "Title, body, folder, and tags": "标题、正文、目录和标签",
+  "Capture": "速记",
+  "Capture with body & tags": "填写正文和标签",
+  "Enter a note title.": "请输入笔记标题。",
+  "Note title is too long.": "笔记标题过长。",
+  "Invalid folder path.": "无效的目录路径。",
+  "Note title": "笔记标题",
+  "Write note content in Markdown…": "输入 Markdown 笔记内容…",
+  "Folders": "目录",
+  "Default: inbox (e.g. projects/wiki)": "默认：inbox（例如 projects/wiki）",
+  "Optional tags (comma-separated)": "可选标签（逗号分隔）",
+  "Save and open": "保存并打开",
+  "Note saved, but it could not be opened.": "笔记已保存，但暂时无法打开。"
 }
