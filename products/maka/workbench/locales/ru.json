@@ -5358,5 +5358,8 @@
   "Could not save the scheduled message.": "Не удалось сохранить запланированное сообщение.",
   "This scheduled message no longer exists.": "Это запланированное сообщение больше не существует.",
   "Message to post in this Room": "Сообщение для публикации в этой комнате",
-  "Write the message to post in this Room": "Введите сообщение для публикации в этой комнате"
+  "Write the message to post in this Room": "Введите сообщение для публикации в этой комнате",
+  "Scheduled message required": "Введите сообщение для отправки.",
+  "Scheduled message failed.": "Не удалось доставить запланированное сообщение.",
+  "Defaults to the message preview": "По умолчанию — предпросмотр сообщения"
 }

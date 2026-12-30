@@ -31,7 +31,7 @@ import type {
   Status,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import { pathBasename } from './pathUtils.ts';
-import { extractInlineMentionIds, formatRoomPreviewText } from './roomMessage.ts';
+import { extractRoomMentionIdsForDelivery, formatRoomPreviewText } from './roomMessage.ts';
 function toModelSelection(
   backend: Extract<NonNullable<AgentSession['backend']>, { kind: 'model' }>,
 ) {
@@ -80,6 +80,7 @@ export interface EditorDraft {
   maxFires: string;
   expiresDate: string;
   expiresTime: string;
+  mentions: string[];
 }
 
 export type DraftFieldErrorKey =
@@ -99,6 +100,7 @@ export type DraftFieldErrorKey =
 
 export type DraftValidationError =
   | 'Automation message required'
+  | 'Scheduled message required'
   | 'Choose a target conversation'
   | 'Enter a valid date'
   | 'Enter a valid time'
@@ -649,7 +651,9 @@ export function createEditorDraft(
     title: task?.title ?? '',
     intentBody: task?.intent.body ?? '',
     sessionId:
-      effect?.kind === 'room_message' ? effect.roomId : effect?.target.sessionId ?? defaultSessionId,
+      effect?.kind === 'room_message'
+        ? effect.roomId
+        : (effect?.target.sessionId ?? defaultSessionId),
     deliveryMode,
     busyBehavior,
     triggerKind,
@@ -671,6 +675,7 @@ export function createEditorDraft(
     maxFires: task?.maxFires != null ? String(task.maxFires) : '',
     expiresDate,
     expiresTime,
+    mentions: effect?.kind === 'room_message' ? [...(effect.mentions ?? [])] : [],
   };
 }
 
@@ -731,9 +736,14 @@ export function applyDraftTimeZoneChange(
 }
 
 export function isDraftDirty(current: EditorDraft, initial: EditorDraft): boolean {
-  return (Object.keys(initial) as (keyof EditorDraft)[]).some(
-    (key) => current[key] !== initial[key],
-  );
+  return (Object.keys(initial) as (keyof EditorDraft)[]).some((key) => {
+    if (key === 'mentions') {
+      const next = current.mentions;
+      const prev = initial.mentions;
+      return next.length !== prev.length || next.some((id) => !prev.includes(id));
+    }
+    return current[key] !== initial[key];
+  });
 }
 
 export function buildDraftSchedule(
@@ -1050,7 +1060,7 @@ export function validateAndBuildRoomInput(
 ): { input: AgentScheduledInput; errors: DraftErrors } | { input: null; errors: DraftErrors } {
   const errors: DraftErrors = {};
   if (!draft.intentBody.trim()) {
-    errors.intentBody = 'Automation message required';
+    errors.intentBody = 'Scheduled message required';
   }
   if (!roomId.trim()) {
     errors.sessionId = 'Choose a target conversation';
@@ -1066,7 +1076,9 @@ export function validateAndBuildRoomInput(
   if (Object.keys(errors).length > 0 || !scheduleResult.schedule || !roomId.trim()) {
     return { input: null, errors };
   }
-  const mentions = [...new Set(extractInlineMentionIds(draft.intentBody))];
+  const mentions = [
+    ...new Set([...draft.mentions, ...extractRoomMentionIdsForDelivery(draft.intentBody)]),
+  ];
   return {
     input: {
       timezone: draft.timezone.trim(),

@@ -5358,5 +5358,8 @@
   "Could not save the scheduled message.": "Could not save the scheduled message.",
   "This scheduled message no longer exists.": "This scheduled message no longer exists.",
   "Message to post in this Room": "Message to post in this Room",
-  "Write the message to post in this Room": "Write the message to post in this Room"
+  "Write the message to post in this Room": "Write the message to post in this Room",
+  "Scheduled message required": "Enter the message to send.",
+  "Scheduled message failed.": "Could not deliver the scheduled message.",
+  "Defaults to the message preview": "Defaults to the message preview"
 }

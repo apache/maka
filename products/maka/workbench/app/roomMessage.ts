@@ -517,6 +517,20 @@ export function extractInlineMentionIds(text: string): string[] {
   return ids;
 }
 
+/** Extract inline mention IDs exactly as Host Room delivery scans them, including blockquote lines. */
+export function extractRoomMentionIdsForDelivery(text: string): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const match of text.matchAll(INLINE_MENTION_RE)) {
+    const id = match[1] ?? match[2];
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
 /** Extract deduplicated Role slugs referenced via inline [@Role](maka://role/<slug>) tokens outside blockquotes. */
 export function extractInlineRoleMentions(text: string): string[] {
   const slugs: string[] = [];

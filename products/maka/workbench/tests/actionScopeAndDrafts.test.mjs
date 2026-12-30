@@ -140,5 +140,38 @@ test('Room schedule input requires a non-empty message', () => {
   const draft = createEditorDraft(null, 'room-1', 'Asia/Shanghai', now, 'create');
   const checked = validateAndBuildRoomInput({ ...draft, intentBody: '   ' }, 'room-1', null, now);
   assert.equal(checked.input, null);
-  assert.equal(checked.errors.intentBody, 'Automation message required');
+  assert.equal(checked.errors.intentBody, 'Scheduled message required');
+});
+
+test('Room schedule keeps explicit mentions separate and merges Host-scanned inline mentions', () => {
+  const now = Date.UTC(2026, 0, 1, 0, 0, 0);
+  const draft = createEditorDraft(null, 'room-1', 'Asia/Shanghai', now, 'create');
+  const separate = validateAndBuildRoomInput(
+    { ...draft, intentBody: 'Standup', mentions: ['agent-2'] },
+    'room-1',
+    null,
+    now,
+  );
+  assert.deepEqual(separate.input?.task.effect, {
+    kind: 'room_message',
+    roomId: 'room-1',
+    mentions: ['agent-2'],
+  });
+  assert.equal(separate.input?.task.intentBody, 'Standup');
+
+  const quoted = validateAndBuildRoomInput(
+    {
+      ...draft,
+      intentBody: 'Body\n> [@Agent](maka://session/agent-1)',
+      mentions: ['agent-2'],
+    },
+    'room-1',
+    null,
+    now,
+  );
+  assert.deepEqual(quoted.input?.task.effect, {
+    kind: 'room_message',
+    roomId: 'room-1',
+    mentions: ['agent-2', 'agent-1'],
+  });
 });

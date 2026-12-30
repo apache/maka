@@ -5358,5 +5358,8 @@
   "Could not save the scheduled message.": "無法儲存定時訊息。",
   "This scheduled message no longer exists.": "這則定時訊息已不存在。",
   "Message to post in this Room": "要發到群組的訊息",
-  "Write the message to post in this Room": "輸入要發到群組的訊息"
+  "Write the message to post in this Room": "輸入要發到群組的訊息",
+  "Scheduled message required": "請輸入要傳送的訊息。",
+  "Scheduled message failed.": "排程訊息傳送失敗。",
+  "Defaults to the message preview": "留空時使用訊息預覽"
 }

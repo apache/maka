@@ -5358,5 +5358,8 @@
   "Could not save the scheduled message.": "スケジュール済みメッセージを保存できませんでした。",
   "This scheduled message no longer exists.": "このスケジュール済みメッセージは存在しません。",
   "Message to post in this Room": "このルームに投稿するメッセージ",
-  "Write the message to post in this Room": "このルームに投稿するメッセージを入力"
+  "Write the message to post in this Room": "このルームに投稿するメッセージを入力",
+  "Scheduled message required": "送信するメッセージを入力してください。",
+  "Scheduled message failed.": "予約メッセージを配信できませんでした。",
+  "Defaults to the message preview": "デフォルトではメッセージのプレビュー"
 }

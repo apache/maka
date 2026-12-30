@@ -5358,5 +5358,8 @@
   "Could not save the scheduled message.": "Die geplante Nachricht konnte nicht gespeichert werden.",
   "This scheduled message no longer exists.": "Diese geplante Nachricht existiert nicht mehr.",
   "Message to post in this Room": "Nachricht für diesen Raum",
-  "Write the message to post in this Room": "Nachricht schreiben, die in diesem Raum veröffentlicht wird"
+  "Write the message to post in this Room": "Nachricht schreiben, die in diesem Raum veröffentlicht wird",
+  "Scheduled message required": "Geben Sie die zu sendende Nachricht ein.",
+  "Scheduled message failed.": "Die geplante Nachricht konnte nicht zugestellt werden.",
+  "Defaults to the message preview": "Standardmäßig die Nachrichtenvorschau"
 }

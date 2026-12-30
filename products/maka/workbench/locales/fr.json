@@ -5358,5 +5358,8 @@
   "Could not save the scheduled message.": "Impossible d’enregistrer le message programmé.",
   "This scheduled message no longer exists.": "Ce message programmé n’existe plus.",
   "Message to post in this Room": "Message à publier dans cette salle",
-  "Write the message to post in this Room": "Écrivez le message à publier dans cette salle"
+  "Write the message to post in this Room": "Écrivez le message à publier dans cette salle",
+  "Scheduled message required": "Saisissez le message à envoyer.",
+  "Scheduled message failed.": "Impossible d’envoyer le message programmé.",
+  "Defaults to the message preview": "Par défaut, l’aperçu du message"
 }

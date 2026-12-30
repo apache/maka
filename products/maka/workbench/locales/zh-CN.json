@@ -5358,5 +5358,8 @@
   "Could not save the scheduled message.": "无法保存定时消息。",
   "This scheduled message no longer exists.": "这条定时消息已不存在。",
   "Message to post in this Room": "要发到群组的消息",
-  "Write the message to post in this Room": "输入要发到群组的消息"
+  "Write the message to post in this Room": "输入要发到群组的消息",
+  "Scheduled message required": "请输入要发送的消息。",
+  "Scheduled message failed.": "定时消息发送失败。",
+  "Defaults to the message preview": "留空时使用消息预览"
 }

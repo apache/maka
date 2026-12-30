@@ -5358,5 +5358,8 @@
   "Could not save the scheduled message.": "예약 메시지를 저장할 수 없습니다.",
   "This scheduled message no longer exists.": "이 예약 메시지는 더 이상 존재하지 않습니다.",
   "Message to post in this Room": "이 방에 게시할 메시지",
-  "Write the message to post in this Room": "이 방에 게시할 메시지 입력"
+  "Write the message to post in this Room": "이 방에 게시할 메시지 입력",
+  "Scheduled message required": "보낼 메시지를 입력하세요.",
+  "Scheduled message failed.": "예약된 메시지를 전달하지 못했습니다.",
+  "Defaults to the message preview": "기본값은 메시지 미리보기"
 }

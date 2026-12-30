@@ -172,7 +172,12 @@ import {
   RoomWorkingFooter,
   type RoomInspectorTab,
 } from './RoomPanels';
-import { RoomScheduleEditorModal, RoomSchedulesDialog, useRoomSchedules } from './RoomSchedules';
+import {
+  RoomScheduleEditorModal,
+  RoomSchedulesDialog,
+  useRoomScheduleCount,
+  useRoomSchedules,
+} from './RoomSchedules';
 
 import { CreateRoomSpaceSelector, RoomSpacesModal, RoomSpaceStage } from './RoomSpacePicker';
 import {
@@ -1993,11 +1998,6 @@ export function RoomTimeline(props: {
 }) {
   const guest = props.guest;
   const canManageSchedules = () => !guest && Boolean(props.localOwner);
-  const roomSchedules = useRoomSchedules(
-    props.host,
-    () => props.sessionId,
-    () => canManageSchedules() && props.visible(),
-  );
   const scheduleEditor = signal<{ taskId: string | null } | null>(null);
   const schedulesDialog = signal(false);
   const own = (message: AgentRoomMessage) => isOwnRoomMessage(message, guest?.membershipId);
@@ -2128,6 +2128,18 @@ export function RoomTimeline(props: {
     !props.browser?.().previewDocked &&
     windowSize().width >= 960;
   const showInspector = () => canDockInspector() && !pluginSpaceActive() && inspectorOpen();
+  const schedulePanelVisible = () =>
+    schedulesDialog() || (showInspector() && inspectorTab() === 'scheduled');
+  const roomSchedules = useRoomSchedules(
+    props.host,
+    () => props.sessionId,
+    () => canManageSchedules() && props.visible() && schedulePanelVisible(),
+  );
+  const roomScheduleCount = useRoomScheduleCount(
+    props.host,
+    () => props.sessionId,
+    () => canManageSchedules() && props.visible(),
+  );
   const editingTopic = signal(false);
   const topicDraft = signal('');
   const editingMessageId = signal<string | null>(null);
@@ -3579,10 +3591,7 @@ export function RoomTimeline(props: {
 
   const dayLabelOf = (at: number) => dayLabel(at);
 
-  const scheduledCount = () =>
-    roomSchedules
-      .tasks()
-      .filter((task) => task.status === 'active' || task.status === 'paused').length;
+  const scheduledCount = () => roomScheduleCount();
   const openScheduledPanel = () => {
     if (!canManageSchedules()) return;
     if (canDockInspector() && !pluginSpaceActive()) {
@@ -4359,6 +4368,7 @@ export function RoomTimeline(props: {
                 onJump={(id) => void focusMessage(id)}
                 onUnpin={(id) => togglePin(id, false)}
                 scheduled={canManageSchedules() ? roomSchedules.tasks : undefined}
+                scheduledCount={canManageSchedules() ? roomScheduleCount : undefined}
                 scheduledLoading={roomSchedules.loading}
                 scheduledError={roomSchedules.error}
                 onRetrySchedules={roomSchedules.retry}
@@ -4389,7 +4399,6 @@ export function RoomTimeline(props: {
       <RoomSchedulesDialog
         open={() => props.visible() && schedulesDialog()}
         host={props.host}
-        roomId={props.sessionId}
         tasks={roomSchedules.tasks}
         loading={roomSchedules.loading}
         error={roomSchedules.error}

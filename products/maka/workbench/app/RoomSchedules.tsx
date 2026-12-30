@@ -23,14 +23,13 @@ import type {
   AgentRoomMember,
   AgentScheduleChange,
   AgentScheduleResult,
-  AgentScheduledDetail,
   AgentScheduledSummary,
-  AgentSchedules,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import {
   AutomationEditor,
   formatDateTime,
   formatScheduleCaption,
+  outcomeLabelKey,
   scriptTestKey,
   StatusDot,
   statusLabelKey,
@@ -47,11 +46,7 @@ import type { Host } from './host';
 import { LoadingIndicator } from './Loading';
 import { ModalDialog } from './ModalDialog';
 import { tr } from './locale';
-import {
-  extractInlineMentionIds,
-  formatInlineMention,
-  roomMemberId,
-} from './roomMessage';
+import { watchScheduleCount, watchSchedulePages } from './scheduleList';
 import { settingsValue } from './settingsOperations';
 import { createText, errorText, message, renderText } from './text';
 import {
@@ -67,11 +62,7 @@ import {
 
 type AgentScheduleScriptTestResult = ServiceMethods['agent']['testScheduleScript']['output'];
 
-export function useRoomSchedules(
-  host: Host,
-  roomId: () => string,
-  enabled: () => boolean,
-) {
+export function useRoomSchedules(host: Host, roomId: () => string, enabled: () => boolean) {
   const tasks = signal<AgentScheduledSummary[]>([]);
   const loading = signal(true);
   const error = createText();
@@ -86,73 +77,60 @@ export function useRoomSchedules(
       return;
     }
     let active = true;
-    let stream: Awaited<ReturnType<typeof host.subscribe<'agent', 'watchSchedules'>>> | null =
-      null;
     loading.set(true);
     error.set('');
-    cleanup(() => {
-      active = false;
-      void stream?.close();
-    });
-    void (async () => {
-      try {
-        const opened = await host.subscribe('agent', 'watchSchedules', {
-          kind: 'list',
-          sessionId: id,
-          room: true,
-        });
-        if (!active) {
-          await opened.close();
-          return;
-        }
-        stream = opened;
-        for (;;) {
-          const page = await opened.next();
-          if (!active || page === null) break;
-          if (page.kind !== 'page') continue;
-          const merged = new Map<string, AgentScheduledSummary>();
-          for (const row of page.tasks) {
-            if (row.room) merged.set(row.id, row);
-          }
-          let cursor = page.nextCursor ?? null;
-          while (cursor && active) {
-            const next: AgentSchedules = await host.query('agent', 'schedules', {
-              kind: 'list',
-              sessionId: id,
-              room: true,
-              cursor,
-              expectedRevision: page.revision,
-            });
-            if (!active) return;
-            if (next.kind !== 'page') break;
-            for (const row of next.tasks) {
-              if (row.room) merged.set(row.id, row);
-            }
-            cursor = next.nextCursor ?? null;
-          }
-          if (!active) return;
-          tasks.set([...merged.values()]);
+    const stop = watchSchedulePages(
+      host,
+      { sessionId: id, room: true },
+      () => active,
+      {
+        onRows: (rows) => {
+          tasks.set(rows);
           loading.set(false);
           error.set('');
-        }
-      } catch (reason) {
-        if (active) {
+        },
+        onError: (reason) => {
           error.set(errorText(reason, 'Could not load scheduled messages.'));
           loading.set(false);
-        }
-      } finally {
-        const opened = stream;
-        stream = null;
-        await opened?.close().catch(() => {});
-      }
-    })();
+        },
+      },
+      (row) => Boolean(row.room),
+    );
+    cleanup(() => {
+      active = false;
+      stop();
+    });
   });
   return { tasks, loading, error, retry: () => generation.set(generation() + 1) };
 }
 
+export function useRoomScheduleCount(host: Host, roomId: () => string, enabled: () => boolean) {
+  const count = signal(0);
+  effect(() => {
+    const id = roomId();
+    if (!enabled() || !id) {
+      count.set(0);
+      return;
+    }
+    let active = true;
+    const stop = watchScheduleCount(
+      host,
+      id,
+      () => active,
+      (snapshot) => {
+        count.set(snapshot.active + snapshot.paused);
+      },
+    );
+    cleanup(() => {
+      active = false;
+      stop();
+    });
+  });
+  return count;
+}
+
 export function RoomScheduledPanel(props: {
   host: Host;
-  roomId: string;
   tasks(): readonly AgentScheduledSummary[];
   loading(): boolean;
   error(): string;
@@ -162,12 +140,12 @@ export function RoomScheduledPanel(props: {
 }) {
   const localTz = localTimeZone();
   const actionError = createText();
-  const busy = signal<string | null>(null);
-  const confirmDelete = signal<string | null>(null);
+  const busy = signal<readonly string[]>([]);
+  const confirmDelete = signal<{ id: string; revision: number } | null>(null);
 
-  const change = async (task: AgentScheduledSummary, change: AgentScheduleChange) => {
-    if (busy()) return;
-    busy.set(task.id);
+  const change = async (taskId: string, change: AgentScheduleChange) => {
+    if (busy().includes(taskId)) return;
+    busy.set([...busy(), taskId]);
     actionError.set('');
     try {
       const result = settingsValue(
@@ -177,24 +155,28 @@ export function RoomScheduledPanel(props: {
         actionError.set(tr('Scheduled message changed. Reopen it to edit the latest version.'));
       } else if (result.kind === 'rejected') {
         actionError.set(
-          renderText(errorText(new Error(result.reason), 'Could not update the scheduled message.')),
+          renderText(
+            errorText(new Error(result.reason), 'Could not update the scheduled message.'),
+          ),
         );
-      } else {
-        confirmDelete.set(null);
       }
     } catch (reason) {
-      actionError.set(
-        renderText(errorText(reason, 'Could not update the scheduled message.')),
-      );
+      actionError.set(renderText(errorText(reason, 'Could not update the scheduled message.')));
     } finally {
-      busy.set(null);
+      busy.set(busy().filter((id) => id !== taskId));
     }
   };
 
+  const failedOutcome = (task: AgentScheduledSummary) =>
+    isFinishedStatus(task.status) && task.lastOutcome && task.lastOutcome !== 'ok';
   const statusLine = (task: AgentScheduledSummary) => {
     if (task.pendingFire) return tr('Automation is delivering a message');
-    if (task.lastError && !isFinishedStatus(task.status)) {
-      return renderText(errorText(new Error(task.lastError), 'Automation failed'));
+    if (task.lastError) {
+      return renderText(errorText(new Error(task.lastError), 'Scheduled message failed.'));
+    }
+    if (failedOutcome(task)) {
+      const when = task.lastFireAt ?? task.updatedAt;
+      return `${tr(outcomeLabelKey(task.lastOutcome!))} · ${formatDateTime(when, task.timezone)}`;
     }
     if (task.status === 'active' && task.nextFireAt != null) {
       return tr(task.script ? 'Automation next check: {time}' : 'Automation next run: {time}', {
@@ -202,7 +184,14 @@ export function RoomScheduledPanel(props: {
       });
     }
     if (task.status === 'paused') return tr('Schedule paused');
-    return tr(statusLabelKey(task.status));
+    const when = task.lastFireAt ?? task.updatedAt;
+    return `${tr(statusLabelKey(task.status))} · ${formatDateTime(when, task.timezone)}`;
+  };
+  const statusColor = (task: AgentScheduledSummary) => {
+    if (task.lastError || failedOutcome(task)) {
+      return task.lastOutcome === 'blocked' && !task.lastError ? C.muted : C.danger;
+    }
+    return task.pendingFire ? C.accentText : C.muted;
   };
 
   return (
@@ -217,12 +206,7 @@ export function RoomScheduledPanel(props: {
         }}
       >
         <Text style={{ ...sectionHeaderTextStyle(), flex: 1 }}>{tr('Scheduled messages')}</Text>
-        <ActionButton
-          label={tr('New')}
-          icon="plus"
-          tone="quiet"
-          onPress={props.onNew}
-        />
+        <ActionButton label={tr('New')} icon="plus" tone="quiet" onPress={props.onNew} />
       </View>
 
       <If when={Boolean(actionError())}>
@@ -242,13 +226,7 @@ export function RoomScheduledPanel(props: {
         </View>
       </If>
 
-      <If
-        when={
-          !props.loading() &&
-          !props.error() &&
-          props.tasks().length === 0
-        }
-      >
+      <If when={!props.loading() && !props.error() && props.tasks().length === 0}>
         <Text
           style={{
             ...captionTextStyle,
@@ -264,7 +242,7 @@ export function RoomScheduledPanel(props: {
       <Each of={props.tasks()} key={(task) => task.id}>
         {(item) => {
           const task = () => item();
-          const pending = () => busy() === task().id;
+          const pending = () => busy().includes(task().id);
           return (
             <View
               style={{
@@ -297,22 +275,11 @@ export function RoomScheduledPanel(props: {
                   {task().title || tr('Scheduled message')}
                 </Text>
               </View>
-              <Text
-                style={[
-                  { ...captionTextStyle, color: C.secondary },
-                  { numberOfLines: 2 },
-                ]}
-              >
+              <Text style={[{ ...captionTextStyle, color: C.secondary }, { numberOfLines: 2 }]}>
                 {formatScheduleCaption(task().schedule, task().timezone, localTz)}
               </Text>
               <Text
-                style={[
-                  {
-                    ...captionTextStyle,
-                    color: task().lastError && !isFinishedStatus(task().status) ? C.danger : C.muted,
-                  },
-                  { numberOfLines: 2 },
-                ]}
+                style={[{ ...captionTextStyle, color: statusColor(task()) }, { numberOfLines: 2 }]}
               >
                 {statusLine(task())}
               </Text>
@@ -324,7 +291,7 @@ export function RoomScheduledPanel(props: {
                     tone="quiet"
                     disabled={pending()}
                     onPress={() =>
-                      void change(task(), {
+                      void change(task().id, {
                         kind: 'pause',
                         taskId: task().id,
                         revision: task().revision,
@@ -339,7 +306,7 @@ export function RoomScheduledPanel(props: {
                     tone="quiet"
                     disabled={pending()}
                     onPress={() =>
-                      void change(task(), {
+                      void change(task().id, {
                         kind: 'resume',
                         taskId: task().id,
                         revision: task().revision,
@@ -347,22 +314,26 @@ export function RoomScheduledPanel(props: {
                     }
                   />
                 </If>
-                <ActionButton
-                  label={tr('Edit')}
-                  icon="edit"
-                  tone="quiet"
-                  disabled={pending()}
-                  onPress={() => props.onEdit(task().id)}
-                />
+                <If when={!isFinishedStatus(task().status)}>
+                  <ActionButton
+                    label={tr('Edit')}
+                    icon="edit"
+                    tone="quiet"
+                    disabled={pending()}
+                    onPress={() => props.onEdit(task().id)}
+                  />
+                </If>
                 <If
-                  when={confirmDelete() === task().id}
+                  when={confirmDelete()?.id === task().id}
                   else={
                     <ActionButton
                       label={tr('Delete')}
                       icon="trash"
                       tone="quiet"
                       disabled={pending()}
-                      onPress={() => confirmDelete.set(task().id)}
+                      onPress={() =>
+                        confirmDelete.set({ id: task().id, revision: task().revision })
+                      }
                     />
                   }
                 >
@@ -371,13 +342,16 @@ export function RoomScheduledPanel(props: {
                     icon="trash"
                     tone="danger"
                     disabled={pending()}
-                    onPress={() =>
-                      void change(task(), {
+                    onPress={() => {
+                      const captured = confirmDelete();
+                      if (!captured) return;
+                      confirmDelete.set(null);
+                      void change(task().id, {
                         kind: 'delete',
                         taskId: task().id,
-                        revision: task().revision,
-                      })
-                    }
+                        revision: captured.revision,
+                      });
+                    }}
                   />
                   <ActionButton
                     label={tr('Cancel')}
@@ -393,30 +367,6 @@ export function RoomScheduledPanel(props: {
       </Each>
     </View>
   );
-}
-
-function roomInitialDraft(
-  detail: AgentScheduledDetail | null,
-  roomId: string,
-  localTz: string,
-  members: readonly AgentRoomMember[],
-  name: (id: string) => string,
-): EditorDraft {
-  const draft = createEditorDraft(detail, roomId, localTz, Date.now(), detail ? 'edit' : 'create');
-  const effect = detail?.task.effect;
-  const mentions = effect?.kind === 'room_message' ? (effect.mentions ?? []) : [];
-  if (mentions.length === 0) return draft;
-  const existing = new Set(extractInlineMentionIds(draft.intentBody));
-  let body = draft.intentBody;
-  for (const id of mentions) {
-    if (existing.has(id)) continue;
-    const member = members.find((row) => roomMemberId(row) === id);
-    const label = name(id) || member?.title || id;
-    const token = formatInlineMention(id, label);
-    body = body.trim() ? `${body.trimEnd()} ${token}` : token;
-    existing.add(id);
-  }
-  return { ...draft, intentBody: body };
 }
 
 export function RoomScheduleEditorModal(props: {
@@ -477,15 +427,15 @@ export function RoomScheduleEditorModal(props: {
             loadError.set(message('This scheduled message no longer exists.'));
             return;
           }
-          const initial = roomInitialDraft(
+          const initial = createEditorDraft(
             res.detail,
             props.sessionId,
             localTz,
-            props.members(),
-            props.name,
+            Date.now(),
+            'edit',
           );
           editor.set({ mode: 'edit', detail: res.detail, initial });
-          draft.set({ ...initial });
+          draft.set({ ...initial, mentions: [...initial.mentions] });
         } catch (reason) {
           if (requestAlive && alive) {
             loadError.set(errorText(reason, 'Could not load scheduled messages.'));
@@ -495,15 +445,9 @@ export function RoomScheduleEditorModal(props: {
         }
       })();
     } else {
-      const initial = roomInitialDraft(
-        null,
-        props.sessionId,
-        localTz,
-        props.members(),
-        props.name,
-      );
+      const initial = createEditorDraft(null, props.sessionId, localTz, Date.now(), 'create');
       editor.set({ mode: 'create', detail: null, initial });
-      draft.set({ ...initial });
+      draft.set({ ...initial, mentions: [...initial.mentions] });
       loading.set(false);
     }
   });
@@ -532,9 +476,7 @@ export function RoomScheduleEditorModal(props: {
       return true;
     } catch (reason) {
       if (alive) {
-        saveError.set(
-          renderText(errorText(reason, 'Could not save the scheduled message.')),
-        );
+        saveError.set(renderText(errorText(reason, 'Could not save the scheduled message.')));
       }
       return false;
     } finally {
@@ -584,9 +526,7 @@ export function RoomScheduleEditorModal(props: {
       <ModalDialog
         size="editor"
         height={800}
-        accessibilityLabel={tr(
-          props.taskId() ? 'Edit scheduled message' : 'New scheduled message',
-        )}
+        accessibilityLabel={tr(props.taskId() ? 'Edit scheduled message' : 'New scheduled message')}
         onCancel={() => {
           if (!pending()) props.onClose();
         }}
@@ -648,7 +588,6 @@ export function RoomScheduleEditorModal(props: {
 export function RoomSchedulesDialog(props: {
   open(): boolean;
   host: Host;
-  roomId: string;
   tasks(): readonly AgentScheduledSummary[];
   loading(): boolean;
   error(): string;
@@ -672,7 +611,6 @@ export function RoomSchedulesDialog(props: {
           <Scroll style={{ flex: 1, minHeight: 0 }} contentStyle={{ paddingRight: 4 }}>
             <RoomScheduledPanel
               host={props.host}
-              roomId={props.roomId}
               tasks={props.tasks}
               loading={props.loading}
               error={props.error}

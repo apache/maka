@@ -2613,6 +2613,7 @@ export function RoomInspectorPane(props: {
   onJump(messageId: string): void;
   onUnpin(messageId: string): void;
   scheduled?: () => readonly AgentScheduledSummary[];
+  scheduledCount?: () => number;
   scheduledLoading?: () => boolean;
   scheduledError?: () => string;
   onRetrySchedules?: () => void;
@@ -2797,9 +2798,7 @@ export function RoomInspectorPane(props: {
         )}
         <If when={!props.guest && Boolean(props.scheduled)}>
           {inspectorTab('scheduled', () => {
-            const count = (props.scheduled?.() ?? []).filter(
-              (task) => task.status === 'active' || task.status === 'paused',
-            ).length;
+            const count = props.scheduledCount?.() ?? 0;
             return count > 0 ? `${tr('Scheduled')} (${count})` : tr('Scheduled');
           })}
         </If>
@@ -2972,7 +2971,6 @@ export function RoomInspectorPane(props: {
         <If when={tab() === 'scheduled' && !props.guest && Boolean(props.scheduled)}>
           <RoomScheduledPanel
             host={props.host}
-            roomId={props.sessionId}
             tasks={() => props.scheduled?.() ?? []}
             loading={() => props.scheduledLoading?.() ?? false}
             error={() => props.scheduledError?.() ?? ''}

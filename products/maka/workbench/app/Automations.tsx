@@ -27,6 +27,7 @@ import {
   Scroll,
   signal,
   Text,
+  untracked,
   View,
   windowSize,
   type JSX,
@@ -88,12 +89,13 @@ import {
 } from './automationsCore';
 import { useHost } from './host';
 import {
-  extractInlineMentionIds,
-  formatInlineMention,
+  extractRoomMentionIdsForDelivery,
+  formatRoomPreviewText,
   isHumanRoomMember,
   roomMemberId,
   stripInlineMention,
 } from './roomMessage';
+import { watchSchedulePages } from './scheduleList';
 import { Icon, type IconName } from './Icon';
 import { LoadingIndicator } from './Loading';
 import { appUpdater } from './appUpdater';
@@ -1006,31 +1008,31 @@ export function AutomationEditor(props: {
       : validateAndBuildInput(next, selectedSession(next.sessionId), existing, Date.now());
   };
 
-  const roomMentionIds = () => new Set(extractInlineMentionIds(draft().intentBody));
+  const roomMentionIds = () =>
+    new Set([...draft().mentions, ...extractRoomMentionIdsForDelivery(draft().intentBody)]);
   const roomMentionMembers = () =>
     props.room
-      ? props
-          .room
-          .members()
-          .filter(
-            (member) =>
-              !member.unavailable &&
-              !member.archived &&
-              !isHumanRoomMember(member) &&
-              roomMemberId(member) !== props.room!.id,
-          )
+      ? untracked(() => props.room!.members()).filter(
+          (member) =>
+            !member.unavailable &&
+            !member.archived &&
+            !isHumanRoomMember(member) &&
+            roomMemberId(member) !== props.room!.id,
+        )
       : [];
   const toggleRoomMention = (member: AgentRoomMember) => {
     if (props.pending()) return;
     const id = roomMemberId(member);
     const body = draft().intentBody;
     if (roomMentionIds().has(id)) {
-      patch({ intentBody: stripInlineMention(body, id).trimEnd() });
+      const mentionedInline = extractRoomMentionIdsForDelivery(body).includes(id);
+      patch({
+        mentions: draft().mentions.filter((entry) => entry !== id),
+        intentBody: mentionedInline ? stripInlineMention(body, id).trimEnd() : body,
+      });
       return;
     }
-    const token = formatInlineMention(id, props.room?.name(id) || member.title);
-    const trimmed = body.trimEnd();
-    patch({ intentBody: trimmed ? `${trimmed} ${token}` : token });
+    patch({ mentions: [...draft().mentions, id] });
   };
 
   const submitted = signal(false);
@@ -1309,7 +1311,9 @@ export function AutomationEditor(props: {
             error={errText('intentBody')}
           >
             <Input
-              accessibilityLabel={tr(props.room ? 'Message to post in this Room' : 'Automation message')}
+              accessibilityLabel={tr(
+                props.room ? 'Message to post in this Room' : 'Automation message',
+              )}
               autoFocus
               multiline
               submitBehavior="newline"
@@ -1371,7 +1375,10 @@ export function AutomationEditor(props: {
             hint={
               !draft().title.trim() && draft().intentBody.trim()
                 ? tr('Will default to: {title}', {
-                    title: deriveAutomationTitle('', draft().intentBody),
+                    title: deriveAutomationTitle(
+                      '',
+                      props.room ? formatRoomPreviewText(draft().intentBody) : draft().intentBody,
+                    ),
                   })
                 : undefined
             }
@@ -1379,7 +1386,11 @@ export function AutomationEditor(props: {
             <Input
               accessibilityLabel={tr(props.room ? 'Scheduled message name' : 'Automation name')}
               value={draft().title}
-              placeholder={tr('Optional — defaults to the first line of the message')}
+              placeholder={tr(
+                props.room
+                  ? 'Defaults to the message preview'
+                  : 'Optional — defaults to the first line of the message',
+              )}
               onChange={({ value }) => patch({ title: value })}
               autoCapitalize="none"
               autoCorrect={false}
@@ -1399,57 +1410,57 @@ export function AutomationEditor(props: {
               borderTopColor: C.lineSoft,
             }}
           >
-          <SessionPicker
-            value={draft().sessionId}
-            sessions={props.sessions}
-            hasMore={props.hasMoreSessions}
-            loadingMore={props.loadingSessions}
-            autoLoadPaused={props.sessionAutoLoadPaused}
-            loadError={props.sessionLoadError}
-            loadMore={props.loadMoreSessions}
-            retryLoad={props.retrySessions}
-            onOpen={props.onOpenSessions}
-            error={errText('sessionId')}
-            disabled={props.pending()}
-            change={(sessionId) => patch({ sessionId })}
-          />
+            <SessionPicker
+              value={draft().sessionId}
+              sessions={props.sessions}
+              hasMore={props.hasMoreSessions}
+              loadingMore={props.loadingSessions}
+              autoLoadPaused={props.sessionAutoLoadPaused}
+              loadError={props.sessionLoadError}
+              loadMore={props.loadMoreSessions}
+              retryLoad={props.retrySessions}
+              onOpen={props.onOpenSessions}
+              error={errText('sessionId')}
+              disabled={props.pending()}
+              change={(sessionId) => patch({ sessionId })}
+            />
 
-          <If when={!isExecutor()}>
-            <FieldLabel
-              label={tr('Automation delivery')}
-              hint={
-                draft().deliveryMode === 'new_session'
-                  ? tr(
-                      'Starts a fresh conversation using the selected conversation’s workspace and model.',
-                    )
-                  : undefined
-              }
-            >
-              <SegmentedBar<DeliveryMode>
-                value={draft().deliveryMode}
-                disabled={props.pending()}
-                options={[
-                  { value: 'same_session', label: tr('Run in target conversation') },
-                  { value: 'new_session', label: tr('Start a new conversation') },
-                ]}
-                change={(deliveryMode) => patch({ deliveryMode })}
-              />
-            </FieldLabel>
-
-            <If when={draft().deliveryMode === 'same_session'}>
-              <FieldLabel label={tr('When conversation is busy')}>
-                <SegmentedBar<AutomationDelivery>
-                  value={draft().busyBehavior}
+            <If when={!isExecutor()}>
+              <FieldLabel
+                label={tr('Automation delivery')}
+                hint={
+                  draft().deliveryMode === 'new_session'
+                    ? tr(
+                        'Starts a fresh conversation using the selected conversation’s workspace and model.',
+                      )
+                    : undefined
+                }
+              >
+                <SegmentedBar<DeliveryMode>
+                  value={draft().deliveryMode}
                   disabled={props.pending()}
                   options={[
-                    { value: 'steering', label: tr('Steer current turn') },
-                    { value: 'followup', label: tr('Wait for the next turn') },
+                    { value: 'same_session', label: tr('Run in target conversation') },
+                    { value: 'new_session', label: tr('Start a new conversation') },
                   ]}
-                  change={(busyBehavior) => patch({ busyBehavior })}
+                  change={(deliveryMode) => patch({ deliveryMode })}
                 />
               </FieldLabel>
+
+              <If when={draft().deliveryMode === 'same_session'}>
+                <FieldLabel label={tr('When conversation is busy')}>
+                  <SegmentedBar<AutomationDelivery>
+                    value={draft().busyBehavior}
+                    disabled={props.pending()}
+                    options={[
+                      { value: 'steering', label: tr('Steer current turn') },
+                      { value: 'followup', label: tr('Wait for the next turn') },
+                    ]}
+                    change={(busyBehavior) => patch({ busyBehavior })}
+                  />
+                </FieldLabel>
+              </If>
             </If>
-          </If>
           </View>
         </If>
 
@@ -2697,6 +2708,7 @@ export function Automations(props: AutomationsProps) {
   const roomTasks = signal<AgentScheduledSummary[]>([]);
   const roomLoading = signal(true);
   const roomListError = createText();
+  const roomReload = signal(0);
 
   const sessions = signal<AgentSession[]>([]);
   const nextSession = signal<string | null>(null);
@@ -2906,63 +2918,36 @@ export function Automations(props: AutomationsProps) {
   });
 
   effect(() => {
-    let active = true;
-    let subscription: { close(): Promise<void> } | null = null;
-    roomLoading.set(true);
+    const hidden = Boolean(props.sessionFilter());
+    roomReload();
     roomListError.set('');
-    void (async () => {
-      try {
-        const opened = await host.subscribe('agent', 'watchSchedules', {
-          kind: 'list',
-          room: true,
-        });
-        if (!active) {
-          await opened.close();
-          return;
-        }
-        subscription = opened;
-        for (;;) {
-          const page = await opened.next();
-          if (!active || page === null) break;
-          if (page.kind !== 'page') continue;
-          const merged = new Map<string, AgentScheduledSummary>();
-          for (const row of page.tasks) {
-            if (row.room) merged.set(row.id, row);
-          }
-          let cursor = page.nextCursor ?? null;
-          while (cursor && active) {
-            const next = await host.query('agent', 'schedules', {
-              kind: 'list',
-              room: true,
-              cursor,
-              expectedRevision: page.revision,
-            });
-            if (!active) return;
-            if (next.kind !== 'page') break;
-            for (const row of next.tasks) {
-              if (row.room) merged.set(row.id, row);
-            }
-            cursor = next.nextCursor ?? null;
-          }
-          if (!active) return;
-          roomTasks.set([...merged.values()]);
+    if (hidden) {
+      roomTasks.set([]);
+      roomLoading.set(false);
+      return;
+    }
+    let active = true;
+    roomLoading.set(true);
+    const stop = watchSchedulePages(
+      host,
+      { room: true },
+      () => active,
+      {
+        onRows: (rows) => {
+          roomTasks.set(rows);
           roomLoading.set(false);
           roomListError.set('');
-        }
-      } catch (reason) {
-        if (active) {
+        },
+        onError: (reason) => {
           roomLoading.set(false);
           roomListError.set(errorText(reason, 'Could not load scheduled messages.'));
-        }
-      } finally {
-        const opened = subscription;
-        subscription = null;
-        await opened?.close().catch(() => {});
-      }
-    })();
+        },
+      },
+      (row) => Boolean(row.room),
+    );
     cleanup(() => {
       active = false;
-      void subscription?.close();
+      stop();
     });
   });
 
@@ -3034,6 +3019,13 @@ export function Automations(props: AutomationsProps) {
       tab: tab(),
       query: search(),
       sessionId: props.sessionFilter(),
+    }),
+  );
+  const filteredRoomTasks = computed(() =>
+    filterAutomations(roomTasks(), {
+      tab: tab(),
+      query: search(),
+      sessionId: null,
     }),
   );
 
@@ -3362,7 +3354,12 @@ export function Automations(props: AutomationsProps) {
   const showListColumn = () => !globalEmpty() && (split() || !showRightPane());
   const showDetailColumn = () => globalEmpty() || split() || showRightPane();
   const detailEmptyAction = () =>
-    showDetailColumn() && !editor() && !selectedSummary() && !loading() && counts().all === 0;
+    showDetailColumn() &&
+    !editor() &&
+    !selectedSummary() &&
+    !loading() &&
+    counts().all === 0 &&
+    !roomSectionVisible();
 
   return (
     <View
@@ -3597,7 +3594,12 @@ export function Automations(props: AutomationsProps) {
               </If>
 
               <If
-                when={!loading() && filteredTasks().length === 0 && !listError() && !roomSectionVisible()}
+                when={
+                  !loading() &&
+                  filteredTasks().length === 0 &&
+                  !listError() &&
+                  !roomSectionVisible()
+                }
               >
                 <View style={{ padding: 24, alignItems: 'center', gap: 8 }}>
                   <Text style={{ ...captionTextStyle, color: C.muted, textAlign: 'center' }}>
@@ -3626,10 +3628,16 @@ export function Automations(props: AutomationsProps) {
                         text: tr('Automation is delivering a message'),
                         tone: 'accent' as const,
                       };
-                    if (t.lastError && !finished()) {
+                    if (t.lastError) {
                       return {
                         text: renderText(errorText(new Error(t.lastError), 'Automation failed')),
                         tone: 'danger' as const,
+                      };
+                    }
+                    if (finished() && t.lastOutcome && t.lastOutcome !== 'ok') {
+                      return {
+                        text: tr(outcomeLabelKey(t.lastOutcome)),
+                        tone: t.lastOutcome === 'failed' ? ('danger' as const) : ('muted' as const),
                       };
                     }
                     if (t.status === 'active' && t.nextFireAt != null) {
@@ -3777,20 +3785,92 @@ export function Automations(props: AutomationsProps) {
                       paddingVertical: 4,
                     }}
                   >
-                    {tr('Scheduled in rooms ({count})', { count: roomTasks().length })}
+                    {tr('Scheduled in rooms ({count})', { count: filteredRoomTasks().length })}
                   </Text>
                   <If when={roomLoading() && roomTasks().length === 0}>
                     <View style={{ paddingHorizontal: 10, paddingVertical: 6 }}>
                       <LoadingIndicator label={tr('Loading…')} color={C.muted} />
                     </View>
                   </If>
-                  <Each of={roomTasks()} key={(task) => task.id}>
+                  <If
+                    when={
+                      !roomLoading() &&
+                      !roomListError() &&
+                      roomTasks().length > 0 &&
+                      filteredRoomTasks().length === 0
+                    }
+                  >
+                    <Text
+                      style={{
+                        ...captionTextStyle,
+                        color: C.muted,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                      }}
+                    >
+                      {search().trim()
+                        ? tr('No matching automations')
+                        : tab() === 'finished'
+                          ? tr('No finished automations')
+                          : tr('No automations yet')}
+                    </Text>
+                  </If>
+                  <Each of={filteredRoomTasks()} key={(task) => task.id}>
                     {(item) => {
                       const task = () => item();
                       const roomTitle = () =>
-                        task().sessionTitle || task().workspacePath || tr('Rooms');
+                        task().sessionTitle || task().workspacePath || tr('Room');
+                      const statusLine = () => {
+                        const t = task();
+                        if (t.pendingFire) {
+                          return {
+                            text: tr('Automation is delivering a message'),
+                            tone: 'accent' as const,
+                          };
+                        }
+                        if (t.lastError) {
+                          return {
+                            text: renderText(
+                              errorText(new Error(t.lastError), 'Scheduled message failed.'),
+                            ),
+                            tone: 'danger' as const,
+                          };
+                        }
+                        if (isFinishedStatus(t.status) && t.lastOutcome && t.lastOutcome !== 'ok') {
+                          return {
+                            text: tr(outcomeLabelKey(t.lastOutcome)),
+                            tone:
+                              t.lastOutcome === 'failed' ? ('danger' as const) : ('muted' as const),
+                          };
+                        }
+                        const caption = formatScheduleCaption(t.schedule, t.timezone, localTz);
+                        if (t.status === 'active' && t.nextFireAt != null) {
+                          return {
+                            text: `${caption} · ${tr(
+                              t.script
+                                ? 'Automation next check: {time}'
+                                : 'Automation next run: {time}',
+                              { time: formatDateTime(t.nextFireAt, t.timezone) },
+                            )}`,
+                            tone: 'muted' as const,
+                          };
+                        }
+                        if (t.status === 'paused') {
+                          return {
+                            text: `${caption} · ${tr('Schedule paused')}`,
+                            tone: 'muted' as const,
+                          };
+                        }
+                        const when = t.lastFireAt ?? t.updatedAt;
+                        return {
+                          text: `${caption} · ${tr(statusLabelKey(t.status))} · ${formatDateTime(when, t.timezone)}`,
+                          tone: 'muted' as const,
+                        };
+                      };
                       return (
-                        <View
+                        <Button
+                          accessibilityLabel={task().title}
+                          onPress={() => guardDirty(() => props.openConversation(task().sessionId))}
                           style={{
                             flexDirection: 'row',
                             alignItems: 'flex-start',
@@ -3799,6 +3879,8 @@ export function Automations(props: AutomationsProps) {
                             paddingVertical: 8,
                             borderRadius: radius(8),
                           }}
+                          surface="subtle"
+                          focusStyle={quietFocusStyle()}
                         >
                           <View style={{ paddingTop: 3 }}>
                             <StatusDot
@@ -3831,28 +3913,45 @@ export function Automations(props: AutomationsProps) {
                             </Text>
                             <Text
                               style={[
-                                { ...captionTextStyle, color: C.muted },
-                                { numberOfLines: 1, textOverflow: 'ellipsis' },
+                                {
+                                  ...captionTextStyle,
+                                  color:
+                                    statusLine().tone === 'danger'
+                                      ? C.danger
+                                      : statusLine().tone === 'accent'
+                                        ? C.accentText
+                                        : C.muted,
+                                },
+                                { numberOfLines: 2, textOverflow: 'ellipsis' },
                               ]}
                             >
-                              {`${formatScheduleCaption(task().schedule, task().timezone, localTz)} · ${tr(statusLabelKey(task().status))}`}
+                              {statusLine().text}
                             </Text>
                           </View>
-                        </View>
+                        </Button>
                       );
                     }}
                   </Each>
                   <If when={Boolean(roomListError())}>
-                    <Text
+                    <View
                       style={{
-                        ...captionTextStyle,
-                        color: C.danger,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
                         paddingHorizontal: 10,
                         paddingBottom: 4,
                       }}
                     >
-                      {roomListError()}
-                    </Text>
+                      <Text style={{ ...captionTextStyle, color: C.danger, flex: 1 }}>
+                        {roomListError()}
+                      </Text>
+                      <ActionButton
+                        label={tr('Retry')}
+                        tone="quiet"
+                        onPress={() => roomReload.set(roomReload() + 1)}
+                      />
+                    </View>
                   </If>
                 </View>
               </If>
@@ -3971,9 +4070,13 @@ export function Automations(props: AutomationsProps) {
               >
                 <Icon name="activity" color={C.muted} size={28} />
                 <Text style={{ ...bodyTextStyle, color: C.secondary }}>
-                  {tr(counts().all === 0 ? 'No automations yet' : 'Select an automation')}
+                  {tr(
+                    counts().all === 0 && !roomSectionVisible()
+                      ? 'No automations yet'
+                      : 'Select an automation',
+                  )}
                 </Text>
-                <If when={counts().all === 0}>
+                <If when={counts().all === 0 && !roomSectionVisible()}>
                   <ActionButton
                     label={tr('New automation')}
                     icon="plus"
