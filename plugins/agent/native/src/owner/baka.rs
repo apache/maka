@@ -534,6 +534,7 @@ pub(super) mod delivery;
 mod publication;
 mod wake;
 mod work;
+pub(in crate::owner) use work::WorkWrite;
 
 pub(in crate::owner) use choices::{
     BakaChoiceImSelection, combine_baka_message_text_and_choices,

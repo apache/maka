@@ -89,7 +89,7 @@ impl Owner {
                 skills: None,
             }));
         }
-        let (message, required_tools) = match preprepared {
+        let (mut message, required_tools) = match preprepared {
             Some(prepared) => prepared,
             None => match self
                 .prepare_skills(
@@ -119,6 +119,25 @@ impl Owner {
                     }));
                 }
             },
+        };
+        // Steering replays the frozen input, not the opening Run's work delta.
+        // Keep the submitted text and digest intact for history and retries.
+        let delivered = if self.baka.is(session)
+            && origin.is_none()
+            && !from_channel
+            && let Some((facts, write)) = self.with_delivered_answers(session, None, None).await?
+        {
+            message
+                .display_text
+                .get_or_insert_with(|| message.text.clone());
+            message.text.push('\n');
+            message
+                .text
+                .push_str(&MessageOrigin::WorkFactsDelta {}.prompt_header(basis.language));
+            message.text.push_str(&facts);
+            Some(Box::new(write))
+        } else {
+            None
         };
         let source = RootSourceMessage {
             message: DeliveredMessage {
@@ -174,6 +193,7 @@ impl Owner {
             .map(|_| CompletionRegistration::Registered);
         let statement = PreparedAgentSend {
             independent_append: false,
+            delivered,
             copies: None,
             order: None,
             queue: durable_queue::PreparedEnqueue {

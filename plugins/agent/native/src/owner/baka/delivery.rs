@@ -266,24 +266,10 @@ impl Owner {
         if !message_id.starts_with(MESSAGE_PREFIX) || !self.baka.is(session) {
             return Err("agent_history_field_invalid".into());
         }
-        let view = self
-            .session_run(session, caller.run_id)
-            .await?
-            .ok_or("agent_history_field_invalid")?;
-        let input: RunInput = self
-            .run_content(view.run, &view.spec.input)
-            .await
-            .map_err(|e| e.to_string())?;
-        let RunInput::Message {
-            source_messages, ..
-        } = input
-        else {
-            return Err("agent_history_field_invalid".into());
-        };
-        if source_messages.is_empty()
-            || source_messages
-                .iter()
-                .any(|m| m.message.origin.is_some() || m.from_channel)
+        // Read access follows the originating Baka session, not the type of
+        // input that happened to start this run. Keep room origins isolated.
+        if self.session_run(session, caller.run_id).await?.is_none()
+            || self.room_triggered(caller.run_id).await?
         {
             return Err("agent_history_field_invalid".into());
         }

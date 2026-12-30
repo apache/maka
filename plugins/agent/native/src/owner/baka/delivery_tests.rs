@@ -144,6 +144,15 @@ async fn worker_delivery_keeps_the_original_answer_across_reactivation_without_w
 
 #[tokio::test]
 async fn worker_delivery_during_another_turn_does_not_steer_and_keeps_a_readable_source() {
+    read_during_other_turn(false).await;
+}
+
+#[tokio::test]
+async fn worker_delivery_is_available_to_a_busy_user_steer_once() {
+    read_during_other_turn(true).await;
+}
+
+async fn read_during_other_turn(steer: bool) {
     let (script, started, release) = Script::new();
     let (busy, entered, resume) = Script::new();
     let expected = format!(
@@ -173,6 +182,18 @@ async fn worker_delivery_during_another_turn_does_not_steer_and_keeps_a_readable
             }
             if last_baka_user(&req).contains("separate question") {
                 busy.pause().await;
+            }
+            if last_baka_user(&req).contains("check context") {
+                let count: usize = req
+                    .messages
+                    .iter()
+                    .map(|m| m.text.matches("<delivered_worker_answers>").count())
+                    .sum();
+                script
+                    .outputs
+                    .lock()
+                    .await
+                    .push(format!("delivery envelopes: {count}"));
             }
             if last_baka_user(&req).contains("read the original") && n < 18 {
                 let record = req.messages.iter().find_map(|m| {
@@ -291,6 +312,17 @@ async fn worker_delivery_during_another_turn_does_not_steer_and_keeps_a_readable
     assert_eq!(page["messages"][0]["text"], expected);
     assert_eq!(queue.revision(baka.clone()).await.unwrap(), before);
     assert_eq!(script.calls.load(Ordering::SeqCst), calls);
+    let follow = if steer {
+        Some(
+            fx.send(
+                &baka,
+                json!({"message":"read the original", "delivery":"steer"}),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
     resume.send(()).unwrap();
     fx.wait_done(&baka, &other).await;
     let next = fx
@@ -304,7 +336,17 @@ async fn worker_delivery_during_another_turn_does_not_steer_and_keeps_a_readable
         fx.owner.durable.latest_run(worker.clone()).await.unwrap(),
         Some(run)
     );
-    let follow = send_baka(&fx, &baka, "read the original").await;
+    let follow = if let Some(follow) = follow {
+        assert_eq!(
+            fx.owner.durable.latest_run(baka.clone()).await.unwrap(),
+            Some(reader_run)
+        );
+        let next = send_baka(&fx, &baka, "check context").await;
+        fx.wait_done(&baka, &next).await;
+        follow
+    } else {
+        send_baka(&fx, &baka, "read the original").await
+    };
     tokio::time::timeout(
         std::time::Duration::from_secs(60),
         fx.wait_done(&baka, &follow),
@@ -312,6 +354,9 @@ async fn worker_delivery_during_another_turn_does_not_steer_and_keeps_a_readable
     .await
     .expect("Baka did not finish reading the delivery and its Worker history");
     let responses = script.all().await;
+    if steer {
+        assert!(responses.iter().any(|text| text == "delivery envelopes: 1"));
+    }
     let pages: Vec<Value> = responses
         .iter()
         .filter_map(|s| serde_json::from_str::<Value>(s).ok())

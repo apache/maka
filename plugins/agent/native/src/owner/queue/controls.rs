@@ -493,6 +493,7 @@ impl Owner {
             (Some(fence), host_authority) => {
                 self.message_writer(parent)?.prepare(PreparedAgentSend {
                     independent_append: false,
+                    delivered: None,
                     copies: None,
                     queue: durable_queue::PreparedEnqueue {
                         session: input.session_id,
@@ -508,6 +509,7 @@ impl Owner {
             (None, Some(host_authority)) => {
                 self.message_writer(parent)?.prepare(PreparedAgentSend {
                     independent_append: false,
+                    delivered: None,
                     copies: None,
                     queue: durable_queue::PreparedEnqueue {
                         session: input.session_id,

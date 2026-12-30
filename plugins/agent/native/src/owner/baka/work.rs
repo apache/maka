@@ -1309,21 +1309,42 @@ impl Owner {
         ) {
             return Ok(base);
         }
-        let prefix = format!("{}{session}/", delivery::PENDING);
-        let pending = self.baka.records::<u64>(&prefix).await?;
-        if pending.is_empty() {
-            return Ok(base);
-        }
-        let bytes = self
-            .durable
-            .queue()
-            .content(session.into(), request.id.clone(), request.source.clone())
+        self.with_delivered_answers(session, Some(request), base)
+            .await
+    }
+
+    pub(in crate::owner) async fn with_delivered_answers(
+        &self,
+        session: &str,
+        request: Option<&maka_agent_state::queue::PreparedRequest>,
+        base: Option<(String, WorkWrite)>,
+    ) -> Result<Option<(String, WorkWrite)>, String> {
+        // Sequence-padded keys make a single live page sufficient. Leave the
+        // remaining records for subsequent inputs, even across a restart.
+        let pending = self
+            .baka
+            .storage
+            .live_scan(Scan {
+                prefix: format!("{}{session}/", delivery::PENDING),
+                after: None,
+            })
             .await
             .map_err(|e| e.to_string())?;
-        let origin: RootSourceMessage =
-            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        if origin.from_channel || origin.message.origin.is_some() {
+        if pending.entries.is_empty() {
             return Ok(base);
+        }
+        if let Some(request) = request {
+            let bytes = self
+                .durable
+                .queue()
+                .content(session.into(), request.id.clone(), request.source.clone())
+                .await
+                .map_err(|e| e.to_string())?;
+            let origin: RootSourceMessage =
+                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            if origin.from_channel || origin.message.origin.is_some() {
+                return Ok(base);
+            }
         }
         let (mut text, mut write) = match base {
             Some(pair) => pair,
@@ -1331,7 +1352,13 @@ impl Owner {
         };
         let mut delivered = vec![];
         let mut inline_bytes: usize = 16 * 1024;
-        for (key, (rev, sequence)) in pending.into_iter().rev().take(32) {
+        for entry in pending.entries.into_iter().take(32) {
+            let sequence = entry
+                .record
+                .data
+                .value()
+                .and_then(|v| v.as_u64())
+                .ok_or("Invalid published worker sequence")?;
             let message = self
                 .baka
                 .outbox_message(session, sequence)
@@ -1366,9 +1393,8 @@ impl Owner {
                 item["text"] = message.text.into();
             }
             delivered.push(item);
-            write.delete(format!("{prefix}{key}"), rev);
+            write.delete(entry.key, Some(entry.record.revision));
         }
-        delivered.reverse();
         let json = serde_json::to_string(&delivered)
             .map_err(|e| e.to_string())?
             .replace('<', "\\u003c");
