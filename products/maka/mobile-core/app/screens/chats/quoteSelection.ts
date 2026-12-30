@@ -47,21 +47,6 @@ export function sentQuoteSource(quote: SentQuote, sessionId: string) {
     (sourceMessageId == null ? row.role === 'assistant' : row.messageId === sourceMessageId);
 }
 
-export function uniqueQuoteSource(
-  turns: readonly { bodies: readonly HistoryRow[] }[],
-  matches: (row: AgentHistoryChunk) => boolean,
-): number | undefined {
-  let found: number | undefined;
-  for (const [index, turn] of turns.entries()) {
-    for (const body of turn.bodies) {
-      if (!matches(body.first)) continue;
-      if (found !== undefined || !isCompleteHistoryRow(body)) return;
-      found = index;
-    }
-  }
-  return found;
-}
-
 export function passageRange(plain: string, text: string) {
   if (!text) return;
   const start = plain.indexOf(text);
@@ -72,11 +57,10 @@ export function passageRange(plain: string, text: string) {
 export function quoteTurnIndex(
   turns: readonly DisplayTurn[],
   matches: (row: AgentHistoryChunk) => boolean,
-  messageId?: string | null,
+  publication?: string,
 ) {
-  if (messageId?.startsWith('baka/'))
-    return turns.findIndex((turn) => turn.baka?.part === messageId && matches(turn.first));
-  if (messageId) return uniqueQuoteSource(turns, matches) ?? -1;
+  if (publication)
+    return turns.findIndex((turn) => turn.baka?.part === publication && matches(turn.first));
   return turns.findLastIndex((turn) => turn.bodies.some(({ first }) => matches(first)));
 }
 

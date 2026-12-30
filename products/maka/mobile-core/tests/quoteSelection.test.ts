@@ -29,7 +29,6 @@ import {
   lastAnchoredRow,
   replyQuoteRows,
   sentQuoteSource,
-  uniqueQuoteSource,
 } from '../app/screens/chats/quoteSelection.ts';
 import { groupHistoryTurns } from '../app/state/historyTurns.ts';
 import { bakaRows } from '../app/screens/chats/bakaTranscript.ts';
@@ -145,34 +144,37 @@ test('quote seek keeps duplicate excerpts in order and stops at the original pag
   );
 });
 
-test('a history quote never jumps to an ambiguous or incomplete source body', () => {
-  const quote = { text: 'same', truncated: false, sourceMessageId: 'original', sourceTurnId: 't' };
-  const source = sentQuoteSource(quote, 'chat')!;
-  const body = (key: string, messageId: string, totalBytes = 4) => {
-    const chunk = {
-      role: 'assistant',
-      field: 'body',
-      messageId,
-      turnId: 't',
-      offset: 0,
-      text: 'same',
-      totalBytes,
-    } as AgentHistoryChunk;
-    return { key, text: chunk.text, first: chunk, last: chunk } as HistoryRow;
+test('history keeps message navigation but never highlights an ambiguous or incomplete source body', () => {
+  const quote = {
+    text: 'same',
+    truncated: false,
+    sourceMessageId: 'original',
+    sourceTurnId: 'turn',
   };
-  const original = body('original', 'original');
-  const other = body('other', 'other');
-  const turns = [{ bodies: [other] }, { bodies: [original] }];
-  assert.equal(uniqueQuoteSource(turns, source), 1);
-  assert.equal(
-    uniqueQuoteSource([{ bodies: [body('partial', 'original', 8)] }], source),
-    undefined,
-  );
-  assert.equal(
-    uniqueQuoteSource([...turns, { bodies: [body('duplicate', 'original')] }], source),
-    undefined,
-  );
-  assert.equal(uniqueQuoteSource([{ bodies: [other] }], source), undefined);
+  const matches = sentQuoteSource(quote, 'chat')!;
+  const original = answer('original', 2);
+  const other = answer('other', 1);
+  const turns = [...groupHistoryTurns([other]), ...groupHistoryTurns([original])];
+  assert.equal(quoteTurnIndex(turns, matches), 1);
+  assert.equal(passageSources(turns, false)(quote, 'chat'), original.key);
+
+  const partial = answer('original', 3);
+  partial.last.totalBytes = 8;
+  const clipped = groupHistoryTurns([partial]);
+  assert.equal(quoteTurnIndex(clipped, matches), 0);
+  assert.equal(passageSources(clipped, false)(quote, 'chat'), undefined);
+
+  const duplicate = answer('original', 4);
+  const repeated = [...turns, ...groupHistoryTurns([duplicate])];
+  assert.equal(quoteTurnIndex(repeated, matches), 2);
+  assert.equal(passageSources(repeated, false)(quote, 'chat'), undefined);
+  const sameTurn = groupHistoryTurns([original, duplicate]);
+  assert.equal(quoteTurnIndex(sameTurn, matches), 0);
+  assert.equal(passageSources(sameTurn, false)(quote, 'chat'), undefined);
+
+  const missing = groupHistoryTurns([other]);
+  assert.equal(quoteTurnIndex(missing, matches), -1);
+  assert.equal(passageSources(missing, false)(quote, 'chat'), undefined);
 });
 
 function answer(messageId: string, sequence: number): HistoryRow {

@@ -3087,7 +3087,11 @@ export function ChatScreen(
         id: 'draft/' + id,
         text: reference.text,
         title: reference.note ? tr('Edit comment') : tr('Add comment'),
-        active: !!reveal || !!sideDraft || (editing?.kind === 'edit' && editing.quote.id === id),
+        active:
+          !!reference.note ||
+          !!reveal ||
+          !!sideDraft ||
+          (editing?.kind === 'edit' && editing.quote.id === id),
         reveal,
         press: () => {
           if (!props.active() || sideDraft?.busy() || ctrl.sending()) return;
@@ -4561,12 +4565,7 @@ export function ChatScreen(
           return order < 0 || (order === 0 && row.offset === 0);
         };
         const head = ctrl.chunks()[0];
-        const findSource = () =>
-          quoteTurnIndex(
-            turns(),
-            matches,
-            publication ?? (platform.os === 'ios' && !anchor ? quote.sourceMessageId : undefined),
-          );
+        const findSource = () => quoteTurnIndex(turns(), matches, publication);
         let index = findSource();
         const turnLoaded = index < 0 && publication && turns().some(({ first }) => matches(first));
         if (index < 0 && !turnLoaded && head && hasMoreBefore() && !reached(head)) {
