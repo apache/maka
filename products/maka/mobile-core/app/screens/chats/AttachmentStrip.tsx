@@ -32,7 +32,11 @@ import {
 } from 'nsh';
 import { ContextMenu, type MenuButtonItem } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
-import type { AgentAttachmentImageSource, AttachmentPreview } from '../../state/attachmentPreview';
+import {
+  sourceKey,
+  type AgentAttachmentImageSource,
+  type AttachmentPreview,
+} from '../../state/attachmentPreview';
 import {
   isPreviewableImage,
   isVideo,
@@ -174,7 +178,8 @@ export function AttachmentMenu(props: {
   let shown: { name: string; key?: string } | undefined;
   const select = ({ id }: { id: string }) => {
     const file = props.file;
-    if (!shown || shown.name !== props.name || shown.key !== identity()) return;
+    if (!shown || shown.key !== identity() || (!props.identity && shown.name !== props.name))
+      return;
     if (id === 'open') return props.open();
     if (!file) return;
     if ('path' in file) {
@@ -573,6 +578,9 @@ export function HistoryAttachments<T extends AttachmentInfo>(props: {
                     visible={props.thumbnails!.visible}
                     multiple={multipleImages()}
                     inlineAttachment={props.thumbnails!.inlineAttachment}
+                    cachedUrl={() =>
+                      props.onPreview!.cachedUrl(item(), props.source(item(), index())!)
+                    }
                     open={(zoom) =>
                       props.onPreview!.open(
                         item(),
@@ -620,6 +628,7 @@ function HistoryImage(props: {
   visible: boolean;
   multiple: boolean;
   inlineAttachment: AttachmentPreview['inlineAttachment'];
+  cachedUrl: () => string | undefined;
   open: (zoom?: string) => void;
 }) {
   const address = computed(
@@ -651,18 +660,13 @@ function HistoryImage(props: {
   };
   const file = () => {
     const value = url();
-    if (value) return { url: value, name: props.item.name };
+    if (value && props.cachedUrl() === value) return { url: value, name: props.item.name };
   };
   return (
     <AttachmentMenu
       name={props.item.name}
       detail={sizeLabel(props.item.bytes)}
-      identity={JSON.stringify([
-        props.source,
-        props.item.name,
-        props.item.mimeType,
-        props.item.bytes,
-      ])}
+      identity={JSON.stringify(sourceKey(props.source, false))}
       image={url()}
       file={file()}
       open={() => props.open(zoomSource())}

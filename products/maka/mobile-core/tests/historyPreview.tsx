@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { computed, effect, mount, signal, Text, View } from 'nsh';
+import { computed, effect, host, mount, signal, Text, View } from 'nsh';
 import { hostSnapshot } from '../app/bridge';
 import { HistoryAttachments } from '../app/screens/chats/AttachmentStrip';
 import { createAttachmentPreview, type AttachmentPreview } from '../app/state/attachmentPreview';
@@ -52,6 +52,7 @@ mount(() => {
     () => 1,
   );
   const through = signal(20);
+  host.on('test.advance', () => through.update((value) => value + 1));
   const visibleRows = signal<readonly string[]>([]);
   const visibleKeys = computed(() => new Set(visibleRows()));
   const leaked = signal(false);
@@ -85,7 +86,7 @@ mount(() => {
       <Button accessibilityLabel="Scroll" onPress={() => visibleRows.set(['row', 'adjacent'])}>
         <Text>Scroll</Text>
       </Button>
-      <Button accessibilityLabel="Advance" onPress={() => through.set(21)}>
+      <Button accessibilityLabel="Advance" onPress={() => through.update((value) => value + 1)}>
         <Text>Advance</Text>
       </Button>
       <Button accessibilityLabel="Open" onPress={open}>
@@ -93,6 +94,15 @@ mount(() => {
       </Button>
       <Button accessibilityLabel="Close" onPress={preview.close}>
         <Text>Close</Text>
+      </Button>
+      <Button
+        accessibilityLabel="Decode failure"
+        onPress={() => {
+          const state = preview.state();
+          if (state?.kind === 'ready') preview.displayFailed(state.url, 'test decode failure');
+        }}
+      >
+        <Text>Decode failure</Text>
       </Button>
       <HistoryAttachments
         items={[info]}

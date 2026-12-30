@@ -116,6 +116,11 @@ mod history_preview;
 
 #[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]
 fn preview_fixture(path: &str, host: HostChannel) -> nsh_testing::Headless {
+    preview_fixture_platform(path, host, false)
+}
+
+#[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]
+fn preview_fixture_platform(path: &str, host: HostChannel, ios: bool) -> nsh_testing::Headless {
     use std::path::Path;
     let out = tempfile::tempdir().unwrap();
     let fixture = maka_ui_build::compile_cached_with_modules(
@@ -134,12 +139,15 @@ fn preview_fixture(path: &str, host: HostChannel) -> nsh_testing::Headless {
     assert!(caps.fs.read.is_empty());
     assert_eq!(caps.host, bridge::ALLOWED_HOST_CALLS);
     bundle.code = nsh_engine::BundleCode::Source(std::fs::read_to_string(fixture.module).unwrap());
-    nsh_testing::Headless::start(EngineConfig {
+    let mut config = EngineConfig {
         host,
         ui_sets: ui_sets(None, None),
         ..EngineConfig::new(bundle)
-    })
-    .unwrap()
+    };
+    if ios {
+        config.environment.os = nsh_core::platform::Os::Ios;
+    }
+    nsh_testing::Headless::start(config).unwrap()
 }
 
 #[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]

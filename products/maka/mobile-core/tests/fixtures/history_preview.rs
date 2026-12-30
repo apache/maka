@@ -193,3 +193,288 @@ fn opening_a_new_fence_does_not_adopt_the_old_fences_inflight_read() {
     assert!(app.shows("new fence clean"));
     assert!(reads.try_recv().is_err());
 }
+
+#[test]
+fn streaming_fences_keep_assembly_but_require_the_latest_authorization() {
+    let host = HostChannel::new();
+    let (send, reads) = std::sync::mpsc::channel();
+    host.handle("ios.hostQuery", move |call| send.send(call).unwrap());
+    let mut app = preview_fixture("tests/historyPreview.tsx", host);
+    app.wait_for("role:button[Show]").unwrap();
+    let png = image();
+    app.press("role:button[Show]").unwrap();
+    let first = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(first.data(), 20, 0);
+    first.resolve(page(20, 0, &png));
+    let second = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(second.data(), 20, 32768);
+    app.press("role:button[Advance]").unwrap();
+    app.press("role:button[Advance]").unwrap();
+    app.wait_for("text:fence 22").unwrap();
+    second.resolve(page(20, 32768, &png));
+    let probe = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(probe.data(), 22, 0);
+    assert!(app.shows("inline loading"));
+    probe.resolve(page(22, 0, &png));
+    app.wait_for("text:inline ready").unwrap();
+    assert!(reads.try_recv().is_err());
+}
+
+#[test]
+fn newer_gallery_reuses_assembly_only_after_its_own_fence_authorizes_it() {
+    let host = HostChannel::new();
+    let (send, reads) = std::sync::mpsc::channel();
+    host.handle("ios.hostQuery", move |call| send.send(call).unwrap());
+    let mut app = preview_fixture("tests/historyPreview.tsx", host);
+    app.wait_for("role:button[Show]").unwrap();
+    let png = image();
+    app.press("role:button[Show]").unwrap();
+    let first = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(first.data(), 20, 0);
+    first.resolve(page(20, 0, &png));
+    let second = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(second.data(), 20, 32768);
+    app.press("role:button[Advance]").unwrap();
+    app.press("role:button[Open]").unwrap();
+    let probe = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(probe.data(), 21, 0);
+    probe.resolve(page(21, 0, &png));
+    app.wait_for("text:gallery loading").unwrap();
+    assert!(app.shows("inline loading"));
+    second.resolve(page(20, 32768, &png));
+    app.wait_for("text:gallery ready").unwrap();
+    app.wait_for("text:inline ready").unwrap();
+    assert!(reads.try_recv().is_err());
+}
+
+#[test]
+fn fullscreen_decode_failure_marks_the_matching_visible_row_failed() {
+    let host = HostChannel::new();
+    let (send, reads) = std::sync::mpsc::channel();
+    host.handle("ios.hostQuery", move |call| send.send(call).unwrap());
+    let mut app = preview_fixture("tests/historyPreview.tsx", host);
+    app.wait_for("role:button[Show]").unwrap();
+    let png = image();
+    app.press("role:button[Show]").unwrap();
+    let first = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(first.data(), 20, 0);
+    first.resolve(page(20, 0, &png));
+    let second = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(second.data(), 20, 32768);
+    second.resolve(page(20, 32768, &png));
+    app.wait_for("text:inline ready").unwrap();
+    app.press("role:button[Open]").unwrap();
+    app.wait_for("text:gallery ready").unwrap();
+    app.press("role:button[Decode failure]").unwrap();
+    app.wait_for("text:gallery failed").unwrap();
+    app.wait_for("text:inline failed").unwrap();
+    app.press("role:button[Close]").unwrap();
+    assert!(app.shows("inline failed"));
+    assert!(reads.try_recv().is_err());
+}
+
+#[test]
+fn old_gallery_decode_failure_does_not_poison_a_new_fence() {
+    let host = HostChannel::new();
+    let (send, reads) = std::sync::mpsc::channel();
+    host.handle("ios.hostQuery", move |call| send.send(call).unwrap());
+    let mut app = preview_fixture("tests/historyPreview.tsx", host);
+    app.wait_for("role:button[Show]").unwrap();
+    let png = image();
+    app.press("role:button[Show]").unwrap();
+    let first = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(first.data(), 20, 0);
+    first.resolve(page(20, 0, &png));
+    let second = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(second.data(), 20, 32768);
+    second.resolve(page(20, 32768, &png));
+    app.wait_for("text:inline ready").unwrap();
+    app.press("role:button[Open]").unwrap();
+    app.wait_for("text:gallery ready").unwrap();
+    app.press("role:button[Advance]").unwrap();
+    app.wait_for("text:fence 21").unwrap();
+    app.press("role:button[Decode failure]").unwrap();
+    app.wait_for("text:gallery failed").unwrap();
+    let first = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(first.data(), 21, 0);
+    first.resolve(page(21, 0, &png));
+    let second = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(second.data(), 21, 32768);
+    second.resolve(page(21, 32768, &png));
+    app.wait_for("text:inline ready").unwrap();
+    assert!(reads.try_recv().is_err());
+}
+
+#[test]
+fn newer_gallery_with_changed_digest_downloads_the_authorized_bytes() {
+    let host = HostChannel::new();
+    let (send, reads) = std::sync::mpsc::channel();
+    host.handle("ios.hostQuery", move |call| send.send(call).unwrap());
+    let mut app = preview_fixture("tests/historyPreview.tsx", host);
+    app.wait_for("role:button[Show]").unwrap();
+    let png = image();
+    let mut changed = png.clone();
+    *changed.last_mut().unwrap() = 1;
+    app.press("role:button[Show]").unwrap();
+    let first = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(first.data(), 20, 0);
+    first.resolve(page(20, 0, &png));
+    let old = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(old.data(), 20, 32768);
+    app.press("role:button[Advance]").unwrap();
+    app.press("role:button[Open]").unwrap();
+    let probe = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(probe.data(), 21, 0);
+    probe.resolve(page(21, 0, &changed));
+    let second = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(second.data(), 21, 32768);
+    old.resolve(page(20, 32768, &png));
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert!(app.shows("gallery loading"));
+    assert!(app.shows("inline loading"));
+    second.resolve(page(21, 32768, &changed));
+    app.wait_for("text:gallery ready").unwrap();
+    app.wait_for("text:inline ready").unwrap();
+    assert!(reads.try_recv().is_err());
+}
+
+#[test]
+fn menu_preview_uses_the_current_fence_after_native_dismissal() {
+    use nsh_core::{MountItem, NodeId, platform::CONTEXT_MENU_COMPONENT};
+    use std::sync::{Arc, Mutex};
+
+    let host = HostChannel::new();
+    let (send, reads) = std::sync::mpsc::channel();
+    host.handle("ios.hostQuery", move |call| send.send(call).unwrap());
+    let mut app = super::preview_fixture_platform("tests/historyPreview.tsx", host, true);
+    let menu = Arc::new(Mutex::new(None::<NodeId>));
+    let observed = menu.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::Component { id, name } = item {
+                if &**name == CONTEXT_MENU_COMPONENT {
+                    *observed.lock().unwrap() = Some(*id);
+                }
+            }
+        }
+    });
+    app.wait_for("role:button[Show]").unwrap();
+    app.press("role:button[Show]").unwrap();
+    let old = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(old.data(), 20, 0);
+    let menu_id = menu.lock().unwrap().expect("native context menu mounted");
+    let selector = format!("view:{menu_id}");
+    app.native_event(&selector, "open", json!(null)).unwrap();
+    app.send_host_event("test.advance", json!(null)).unwrap();
+    app.wait_for("text:fence 21").unwrap();
+    app.native_event(&selector, "close", json!(null)).unwrap();
+    app.native_event(&selector, "select", json!("open"))
+        .unwrap();
+    let current = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(current.data(), 21, 0);
+    current.resolve(json!({"value":{"kind":"missing"}}));
+    app.wait_for("text:gallery failed").unwrap();
+    old.resolve(page(20, 0, &image()));
+    assert!(reads.try_recv().is_err());
+}
+
+#[test]
+fn loaded_history_is_not_exposed_if_the_new_fence_fails_revalidation() {
+    let host = HostChannel::new();
+    let (send, reads) = std::sync::mpsc::channel();
+    host.handle("ios.hostQuery", move |call| send.send(call).unwrap());
+    let mut app = preview_fixture("tests/historyPreview.tsx", host);
+    app.wait_for("role:button[Show]").unwrap();
+    let png = image();
+    app.press("role:button[Show]").unwrap();
+    let first = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(first.data(), 20, 0);
+    first.resolve(page(20, 0, &png));
+    let second = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(second.data(), 20, 32768);
+    second.resolve(page(20, 32768, &png));
+    app.wait_for("text:inline ready").unwrap();
+    app.press("role:button[Advance]").unwrap();
+    app.wait_for("text:fence 21").unwrap();
+    let probe = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(probe.data(), 21, 0);
+    app.wait_for("text:inline loading").unwrap();
+    probe.resolve(json!({"value":{"kind":"missing"}}));
+    app.wait_for("text:inline failed").unwrap();
+    assert!(reads.try_recv().is_err());
+}
+
+#[test]
+fn menu_share_requires_the_current_fence_and_survives_a_fence_bump() {
+    use nsh_core::{MountItem, NodeId, platform::CONTEXT_MENU_COMPONENT};
+    use std::{
+        sync::{Arc, Mutex},
+        time::Instant,
+    };
+
+    let host = HostChannel::new();
+    let (send, reads) = std::sync::mpsc::channel();
+    host.handle("ios.hostQuery", move |call| send.send(call).unwrap());
+    let mut app = super::preview_fixture_platform("tests/historyPreview.tsx", host, true);
+    let menu = Arc::new(Mutex::new(None::<NodeId>));
+    let observed = menu.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::Component { id, name } = item {
+                if &**name == CONTEXT_MENU_COMPONENT {
+                    *observed.lock().unwrap() = Some(*id);
+                }
+            }
+        }
+    });
+    app.wait_for("role:button[Show]").unwrap();
+    let png = image();
+    app.press("role:button[Show]").unwrap();
+    let first = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(first.data(), 20, 0);
+    first.resolve(page(20, 0, &png));
+    let second = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(second.data(), 20, 32768);
+    second.resolve(page(20, 32768, &png));
+    app.wait_for("text:inline ready").unwrap();
+    let selector = format!(
+        "view:{}",
+        menu.lock().unwrap().expect("native context menu mounted")
+    );
+    app.native_event(&selector, "open", json!(null)).unwrap();
+    app.send_host_event("test.advance", json!(null)).unwrap();
+    app.wait_for("text:fence 21").unwrap();
+    let probe = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(probe.data(), 21, 0);
+    app.native_event(&selector, "close", json!(null)).unwrap();
+    app.native_event(&selector, "select", json!("share"))
+        .unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(
+        app.call_fake("nsh-extra/share", "shares", &[]).unwrap(),
+        json!([])
+    );
+    probe.resolve(page(21, 0, &png));
+    app.wait_for("text:inline ready").unwrap();
+
+    app.native_event(&selector, "open", json!(null)).unwrap();
+    app.send_host_event("test.advance", json!(null)).unwrap();
+    app.wait_for("text:fence 22").unwrap();
+    let probe = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(probe.data(), 22, 0);
+    probe.resolve(page(22, 0, &png));
+    app.wait_for("text:inline ready").unwrap();
+    app.native_event(&selector, "close", json!(null)).unwrap();
+    app.native_event(&selector, "select", json!("share"))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let shares = app.call_fake("nsh-extra/share", "shares", &[]).unwrap();
+        if shares.as_array().unwrap().len() == 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "share not presented: {shares}");
+        app.wait(Duration::from_millis(10)).unwrap();
+    }
+    assert!(reads.try_recv().is_err());
+}
