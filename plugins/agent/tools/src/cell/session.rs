@@ -1360,7 +1360,7 @@ impl CodeCells {
             CellObservation::Running { cell_id, content } => (
                 content,
                 serde_json::to_string(&Summary::Running {
-                    state: "running",
+                    state: CellReplyState::RUNNING,
                     cell_id,
                 })
                 .expect("typed Cell summary"),
@@ -1372,7 +1372,7 @@ impl CodeCells {
             } => (
                 content,
                 serde_json::to_string(&Summary::Completed {
-                    state: "completed",
+                    state: CellReplyState::COMPLETED,
                     cell_id,
                     result,
                 })
@@ -1381,7 +1381,7 @@ impl CodeCells {
             CellObservation::Interrupted { cell_id, report } => (
                 prior_output,
                 serde_json::to_string(&Summary::Interrupted {
-                    state: "interrupted",
+                    state: CellReplyState::INTERRUPTED,
                     cell_id,
                     diagnostic: &report["diagnostic"],
                     heap: "expired",

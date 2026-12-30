@@ -68,6 +68,7 @@ import {
   replyMarkdownInput,
   type GalleryTile,
 } from './replyGallery';
+import { standaloneCitation, type CitationLink, type InlineCitation } from './inlineCitations';
 import { formatCount, tr } from '../../locale';
 import {
   isCompleteHistoryRow,
@@ -446,6 +447,67 @@ function collectSpecNodes(blocks: TextViewBlock[], nodes: TextViewCustomNode[]) 
   }
 }
 
+function CitationLabel(props: { citation: CitationLink }) {
+  return (
+    <Text
+      style={{
+        ...type.caption,
+        color: token('muted-foreground'),
+        maxWidth: 180,
+        numberOfLines: 1,
+        textOverflow: 'ellipsis',
+      }}
+    >
+      {props.citation.site}
+    </Text>
+  );
+}
+
+function CitationChip(props: {
+  citation: CitationLink;
+  onLink: (url: string) => void;
+  standalone?: boolean;
+}) {
+  const pill = () => ({
+    backgroundColor: token('surface-muted'),
+    borderRadius: spacing.pillRadius,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  });
+  if (props.standalone) {
+    return (
+      <Button
+        role="link"
+        accessibilityLabel={`${props.citation.title} · ${props.citation.site}`}
+        onPress={() => props.onLink(props.citation.url)}
+        class="active:opacity-60"
+        style={{ minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' }}
+      >
+        <View style={pill()}>
+          <CitationLabel citation={props.citation} />
+        </View>
+      </Button>
+    );
+  }
+  return (
+    <Button
+      role="link"
+      accessibilityLabel={`${props.citation.title} · ${props.citation.site}`}
+      onPress={() => props.onLink(props.citation.url)}
+      hitSlop={{ top: 2, bottom: 2 }}
+      class="active:opacity-60"
+      style={{ ...pill(), verticalAlign: 'middle', alignSelf: 'flex-start', marginHorizontal: 2 }}
+    >
+      <CitationLabel citation={props.citation} />
+    </Button>
+  );
+}
+
+export function replyExtensions(extensions: TextViewProps['extensions']) {
+  if (!specExtensions) return extensions;
+  return extensions?.length ? [...specExtensions, ...extensions] : specExtensions;
+}
+
 export function ReplyMarkdown(
   props: TextViewProps & {
     body: string;
@@ -454,8 +516,22 @@ export function ReplyMarkdown(
     media?: ReplyMedia;
     onLink: (url: string) => void;
     onShareFile?: (path: string) => void;
+    citations?: readonly InlineCitation[];
   },
 ) {
+  const extensions = computed(() =>
+    replyExtensions(
+      props.citations?.length
+        ? [
+            ...(props.extensions ?? []),
+            ...(props.citations ?? []).map((citation, index) => ({
+              name: `source-${index}`,
+              afterByte: citation.afterByte,
+            })),
+          ]
+        : props.extensions,
+    ),
+  );
   const resolve = (url: string): ReplyImageSource | undefined => {
     if (!props.media) return;
     const artifact = props.media.artifact(url);
@@ -475,7 +551,7 @@ export function ReplyMarkdown(
       specExtensions && typeof part === 'string' && /[\x60~]{3,}[ \t]*spec\b/i.test(props.body);
     const images = candidate() && !props.options?.streaming;
     if (!images && !historySpec) return;
-    const document = TextView.parse(props.body, props.options, specExtensions);
+    const document = TextView.parse(props.body, props.options, extensions());
     if (historySpec) {
       const offset = props.sourceOffset ?? 0;
       const cards = replySegments(part, props.body, offset).filter((s) => s.kind === 'spec');
@@ -542,13 +618,21 @@ export function ReplyMarkdown(
     );
     return (
       <ChatMarkdown
-        extensions={specExtensions}
         {...props}
+        extensions={extensions()}
         markdown={markdownInput().markdown}
         document={markdownInput().document}
         onLinkPress={({ url }) => link(url)}
         renderImage={candidate() ? renderImage : undefined}
         renderCustom={(node) => {
+          if (node.name.startsWith('source-')) {
+            const index = Number(node.name.slice(7));
+            return (
+              <If when={props.citations?.[index]}>
+                {(citation) => <CitationChip citation={citation()} onLink={props.onLink} />}
+              </If>
+            );
+          }
           if (node.name === 'spec')
             return (
               <SpecView
@@ -693,7 +777,6 @@ export function ReplyMarkdown(
 }
 
 export type ReplyOutline = {
-  key: string;
   view: TextViewRef;
   headings: readonly TextViewHeading[];
 };
@@ -706,6 +789,7 @@ export function MessageBody(props: {
   onShareFile?: (path: string) => void;
   onLink: (url: string) => void;
   row: HistoryRow;
+  citations?: readonly InlineCitation[];
   media?: ReplyMedia;
   share?: ReplyShare;
   selecting?: boolean;
@@ -716,6 +800,11 @@ export function MessageBody(props: {
   onComment?: (row: HistoryRow, text: string) => void;
   onAskSide?: (row: HistoryRow, text: string) => boolean;
 }) {
+  const source = computed(() =>
+    platform.os === 'ios' && props.row.first.sourceCitation
+      ? standaloneCitation(props.row, () => TextView.parse(props.row.text))
+      : undefined,
+  );
   const selection = signal<{ key: string; body: string; text: string } | null>(null);
   const selectedExcerpt = () => {
     const selected = selection();
@@ -743,7 +832,7 @@ export function MessageBody(props: {
     const parsed = outline();
     const view = document();
     if (!parsed || !view || sourceId()) return;
-    return props.publishOutline?.({ key: props.row.key, view, headings: parsed });
+    return props.publishOutline?.({ view, headings: parsed });
   });
   // UIKit retains the presented action IDs; rebinding contextMenu retires them in NSH.
   const showMenu = computed(() => !props.selecting && isQuotable(props.row));
@@ -851,24 +940,34 @@ export function MessageBody(props: {
         <If
           when={props.row.first.role === 'user'}
           else={
-            <ReplyMarkdown
-              sessions={props.sessions}
-              part={historyBodyKey(props.row.first)}
-              codeBlockActions={props.selecting ? [] : undefined}
-              ref={(view) => document.set(view)}
-              onHeadingsChange={({ headings }) =>
-                outline.set(headings.length >= 2 ? headings : undefined)
+            <If
+              when={source()}
+              else={
+                <ReplyMarkdown
+                  sessions={props.sessions}
+                  part={historyBodyKey(props.row.first)}
+                  codeBlockActions={props.selecting ? [] : undefined}
+                  ref={(view) => document.set(view)}
+                  onHeadingsChange={({ headings }) =>
+                    outline.set(headings.length >= 2 ? headings : undefined)
+                  }
+                  body={props.row.text}
+                  citations={props.citations}
+                  media={props.media}
+                  sourceId={sourceId()}
+                  sourceOffset={props.row.first.offset}
+                  styles={{
+                    paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
+                  }}
+                  onShareFile={props.onShareFile}
+                  onLink={props.onLink}
+                />
               }
-              body={props.row.text}
-              media={props.media}
-              sourceId={sourceId()}
-              sourceOffset={props.row.first.offset}
-              styles={{
-                paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
-              }}
-              onShareFile={props.onShareFile}
-              onLink={props.onLink}
-            />
+            >
+              {(citation) => (
+                <CitationChip citation={citation()} onLink={props.onLink} standalone />
+              )}
+            </If>
           }
         >
           <UserText

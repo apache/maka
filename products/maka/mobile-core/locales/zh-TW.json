@@ -723,6 +723,8 @@
   "Start over": "重新開始",
   "Starting over…": "正在重新開始…",
   "This opens a new Baka. The current Baka and its sub-conversations are archived. Its checklist and scheduled tasks are not carried over.": "會開始一個新的 Baka。目前的 Baka 及其子對話會一併封存，它的待辦和定時任務不會帶到新 Baka。",
+  "Mark all as read": "全部標為已讀",
+  "No unread chats": "沒有未讀對話",
   "Mark as read": "標為已讀",
   "Could not mark conversations as read.": "無法將對話標示為已讀。",
   "Unpair": "取消配對",

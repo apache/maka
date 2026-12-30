@@ -19,11 +19,14 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { groupLogicalProjects } from '../../workbench/app/scopedRoots.ts';
 import {
   adjacentChat,
   adjacentChatKey,
   beginBatch,
   bakaReadTarget,
+  canMarkUnreadRows,
+  unreadTargets,
   planBatch,
   reconcile,
   selectableChats,
@@ -37,7 +40,12 @@ import {
   agentLookupInput,
   chatTabMembership,
   catalogInput,
+  catalogWatchGate,
   includeRoomAgents,
+  mergeUnreadRows,
+  readConfirmation,
+  unreadCatalogReady,
+  isUnreadProjectSession,
   roomRemovalPlan,
 } from '../app/state/sessionCatalogCore.ts';
 
@@ -117,6 +125,7 @@ test('search and Pending can surface a room agent without duplicating an already
   const waiting = row('b', 'agent', { activity: 'waiting' });
   const roots = [room, promoted];
   assert.equal(catalogInput('all').rootsOnly, true);
+  assert.equal(catalogInput('active_or_unread').rootsOnly, true);
   assert.equal(catalogInput('needs_you').rootsOnly, false);
   assert.equal(agentLookupInput('Agent').rootsOnly, false);
   assert.equal(agentLookupInput('Agent').titleQuery, 'Agent');
@@ -425,4 +434,196 @@ test('Baka marks only unread cursors, including an outbox outside the loaded cat
     through: 7,
     messageId: 'tail',
   });
+});
+
+test('unread windows replace stale tails and include off-page chats without losing offline rows', () => {
+  const item = (rootId: string, id: string, tail: string, hasUnread = true) => ({
+    key: rootId + '::' + id,
+    rootId,
+    session: { id, tailMessageId: tail, hasUnread, archived: false },
+  });
+  const old = item('a', 'old', '1');
+  const offline = item('b', 'shared', '2');
+  const prior = item('a', 'shared', '3', false);
+  const current = item('a', 'shared', '4');
+  const older = item('a', 'older', '5');
+  const rows = mergeUnreadRows([old, offline, prior], new Map([['a', [current, older]]]));
+  assert.deepEqual(rows, [offline, current, older]);
+  assert.deepEqual(mergeUnreadRows(rows, new Map([['a', []]])), [offline]);
+  const targets = unreadTargets(rows, new Map([['a', 7]]));
+  current.session.tailMessageId = 'new arrival';
+  assert.deepEqual(
+    [...targets],
+    [
+      [
+        'a',
+        {
+          generation: 7,
+          messages: [
+            { sessionId: 'shared', messageId: '4' },
+            { sessionId: 'older', messageId: '5' },
+          ],
+        },
+      ],
+    ],
+  );
+});
+
+test('unread project groups exclude read sessions without losing the Pending count', () => {
+  const item = (id: string, path: string, hasUnread: boolean, activity: 'waiting' | 'idle') => ({
+    rootId: 'a',
+    key: 'a::' + id,
+    session: {
+      id,
+      title: id,
+      kind: 'agent' as const,
+      workspace: { path },
+      hasUnread,
+      activity,
+      archived: false,
+      pinned: false,
+      updatedAt: 1,
+    },
+  });
+  const pending = item('pending', '/pending', false, 'waiting');
+  const readInProject = item('read', '/unread', false, 'idle');
+  const unread = item('unread', '/unread', true, 'idle');
+  const rows = mergeUnreadRows([pending, readInProject], new Map([['a', [unread]]]));
+  const projectRows = rows
+    .filter(({ session }) => isUnreadProjectSession(session))
+    .map(({ rootId, session }) => ({
+      ref: { rootId, sessionId: session.id, kind: session.kind },
+      session,
+    }));
+  const projects = groupLogicalProjects(projectRows, new Map(), new Map()).filter(
+    (group) => group.sessions.length,
+  );
+  assert.deepEqual(
+    projects.map((group) => [group.name, group.sessions.map(({ session }) => session.id)]),
+    [['/unread', ['unread']]],
+  );
+  assert.equal(rows.filter(({ session }) => chatTabMembership(session, false).attention).length, 1);
+  assert.equal(isUnreadProjectSession({ hasUnread: true, archived: true }), false);
+  assert.equal(isUnreadProjectSession({ hasUnread: true, homeRoom: {} }), false);
+});
+
+test('agentless cached unread rows are not submitted while online agents remain writable', () => {
+  const item = (rootId: string, id: string, hasUnread: boolean) => ({
+    rootId,
+    key: rootId + '::' + id,
+    session: { id, hasUnread, archived: false, tailMessageId: 'tail' },
+  });
+  const old = item('disabled', 'old', true);
+  const pending = item('disabled', 'pending', false);
+  const current = item('a', 'current', true);
+  const rows = mergeUnreadRows(
+    [old, pending],
+    new Map([
+      ['disabled', []],
+      ['a', [current]],
+    ]),
+  );
+  assert.deepEqual(rows, [pending, current]);
+  assert.equal(canMarkUnreadRows(rows, hosts), true);
+  assert.deepEqual(
+    [...unreadTargets(rows, hosts)],
+    [['a', { generation: 1, messages: [{ sessionId: 'current', messageId: 'tail' }] }]],
+  );
+});
+
+test('unread readiness skips agentless hosts but never offline or stale agent pages', () => {
+  const agentless = {
+    generation: 4,
+    hasAgent: false,
+    page: { generation: 3, kind: 'failed' as const },
+  };
+  const ready = { generation: 8, hasAgent: true, page: { generation: 8, kind: 'idle' as const } };
+  assert.equal(unreadCatalogReady([]), false);
+  assert.equal(unreadCatalogReady([agentless, ready]), true);
+  assert.equal(unreadCatalogReady([agentless, null]), false);
+  assert.equal(
+    unreadCatalogReady([agentless, { ...ready, page: { generation: 7, kind: 'idle' } }]),
+    false,
+  );
+  assert.equal(
+    unreadCatalogReady([agentless, { ...ready, page: { generation: 8, kind: 'syncing' } }]),
+    false,
+  );
+});
+
+test('observed advanced tails remain unread without turning successful RPCs into rejections', () => {
+  const observed = {
+    kind: 'observed' as const,
+    session: {
+      id: 'chat',
+      hasUnread: false,
+      lastReadMessageId: 'old',
+    } as import('../app/bridge.ts').AgentSession,
+  };
+  assert.equal(readConfirmation(observed, 'chat', 'old'), true);
+  assert.equal(
+    readConfirmation(
+      { ...observed, session: { ...observed.session, hasUnread: true } },
+      'chat',
+      'old',
+    ),
+    false,
+  );
+  assert.equal(
+    readConfirmation(
+      { ...observed, session: { ...observed.session, lastReadMessageId: 'new' } },
+      'chat',
+      'old',
+    ),
+    false,
+  );
+  const reason = 'session_unavailable' as const;
+  assert.throws(
+    () => readConfirmation({ kind: 'rejected', reason }, 'chat', 'old'),
+    (error) => error instanceof Error && error.cause === reason,
+  );
+});
+
+test('mark all keeps same-named chats separate across computers and skips missing tails', () => {
+  const item = (rootId: string, tailMessageId: string | null) => ({
+    rootId,
+    session: { id: 'same', tailMessageId, hasUnread: true, archived: false },
+  });
+  const targets = unreadTargets([item('a', 'first'), item('b', 'second'), item('a', null)], hosts);
+  assert.deepEqual(
+    [...targets],
+    [
+      ['a', { generation: 1, messages: [{ sessionId: 'same', messageId: 'first' }] }],
+      ['b', { generation: 2, messages: [{ sessionId: 'same', messageId: 'second' }] }],
+    ],
+  );
+});
+
+test('unread watch coalesces a batch and deduplicates each revision', () => {
+  const reads: string[] = [];
+  const gate = catalogWatchGate((page: { revision: string }) => reads.push(page.revision));
+  gate.receive({ revision: 'one' });
+  gate.receive({ revision: 'one' });
+  gate.pause();
+  gate.receive({ revision: 'two' });
+  gate.receive({ revision: 'two' });
+  gate.receive({ revision: 'three' });
+  assert.deepEqual(reads, ['one']);
+  gate.resume();
+  gate.receive({ revision: 'three' });
+  assert.deepEqual(reads, ['one', 'three']);
+  gate.reset();
+  gate.receive({ revision: 'three' });
+  assert.deepEqual(reads, ['one', 'three', 'three']);
+});
+
+test('visible offline or cursorless unread rows disable the whole batch', () => {
+  const row = (rootId: string, tailMessageId: string | null, hasUnread = true) => ({
+    rootId,
+    session: { tailMessageId, hasUnread },
+  });
+  const online = row('a', 'tail');
+  assert.equal(canMarkUnreadRows([online, row('offline', 'tail')], hosts), false);
+  assert.equal(canMarkUnreadRows([online, row('a', null)], hosts), false);
+  assert.equal(canMarkUnreadRows([online, row('offline', null, false)], hosts), true);
 });

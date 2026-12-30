@@ -1122,6 +1122,20 @@ pub enum CellReplyState {
     Interrupted { report: ContentRef },
 }
 
+impl CellReplyState {
+    pub const RUNNING: &'static str = "running";
+    pub const COMPLETED: &'static str = "completed";
+    pub const INTERRUPTED: &'static str = "interrupted";
+
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Running => Self::RUNNING,
+            Self::Completed { .. } => Self::COMPLETED,
+            Self::Interrupted { .. } => Self::INTERRUPTED,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CellOutput {

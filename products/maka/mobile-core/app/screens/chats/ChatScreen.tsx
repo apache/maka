@@ -61,6 +61,7 @@ import {
 } from 'nsh/base';
 import { InputAccessoryView } from 'nsh/mobile';
 import { codeBlockOpen } from '../../CodeBlockModal';
+import { citationRowKind, groupCitationItems, mountedCitations } from './inlineCitations';
 import { pendingRequests } from '../../approvalDeck';
 import {
   attachmentRange,
@@ -270,6 +271,7 @@ import {
   QuoteReturnButton,
   MessageBody,
   ReplyMarkdown,
+  replyExtensions,
   createReplyActions,
   ReplyActions,
   type ReplyOutline,
@@ -293,7 +295,12 @@ import {
 import { chatDrag } from './chatDrag';
 import { dragScope, dragReference } from './dragReference';
 import { SwipeReply } from './SwipeReply';
-import { createReadingDrag, firstVisibleReplyKey } from './readingDrag';
+import {
+  createReadingDrag,
+  firstVisibleReplyKey,
+  outlineBodyKey,
+  outlineTurnIndex,
+} from './readingDrag';
 import { GoalContinuation, GoalSheet } from './GoalSheet';
 import { createDictation, DictationStatus } from './Dictation';
 import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './ComposerPendingDock';
@@ -555,6 +562,27 @@ type ActivityRead = {
   value?: HistoryRow[];
 };
 
+function CitationGroups<T extends { key: string }>(props: {
+  items: readonly T[];
+  classify: (item: T) => 'source' | 'hidden' | 'other';
+  render: (item: Accessor<T>) => JSX.Element;
+}) {
+  const groups = computed(() => groupCitationItems(props.items, props.classify));
+  return (
+    <Each of={groups()} key={(group) => group.key}>
+      {(group) => (
+        <If when={group().source} else={props.render(() => group().items[0]!)}>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', columnGap: 6, rowGap: 0 }}>
+            <Each of={group().items} key={(item) => item.key}>
+              {(item) => props.render(item)}
+            </Each>
+          </View>
+        </If>
+      )}
+    </Each>
+  );
+}
+
 function CollapsibleActivity(props: {
   activity: readonly ActivityEntry[];
   live?: {
@@ -581,6 +609,7 @@ function CollapsibleActivity(props: {
   expanded?: boolean;
   onToggle?: () => void;
   renderBody?: (entry: Accessor<ActivityBody>) => JSX.Element;
+  classifyBody?: (row: HistoryRow) => 'source' | 'hidden' | 'other';
 }) {
   const clock = signal<number | undefined>(undefined);
   const ticking = computed(() => props.live?.active && props.live.startedAt != null);
@@ -799,8 +828,12 @@ function CollapsibleActivity(props: {
                 onPress={() => props.history?.onRetry()}
               />
             </If>
-            <Each of={steps()} key={(entry) => entry.key}>
-              {(entry) => {
+            <CitationGroups
+              items={steps()}
+              classify={(entry) =>
+                entry.kind === 'body' ? (props.classifyBody?.(entry.row) ?? 'other') : 'other'
+              }
+              render={(entry) => {
                 const thought = () => {
                   const item = entry();
                   return item.kind === 'thinking' ? item : undefined;
@@ -868,12 +901,14 @@ function CollapsibleActivity(props: {
                   </>
                 );
               }}
-            </Each>
+            />
           </View>
         </If>
-        <Each of={prose()} key={(entry) => entry.key}>
-          {(entry) => props.renderBody?.(entry)}
-        </Each>
+        <CitationGroups
+          items={prose()}
+          classify={(entry) => props.classifyBody?.(entry.row) ?? 'other'}
+          render={(entry) => props.renderBody?.(entry)}
+        />
       </View>
     </If>
   );
@@ -2308,7 +2343,7 @@ export function ChatScreen(
   const topReplyKey = computed(() =>
     props.active() && !ctrl.isRoom() ? firstVisibleReplyKey(turns(), visibleRange()) : undefined,
   );
-  const outline = signal<ReplyOutline & { row: ViewRef }>();
+  const outline = signal<ReplyOutline & { key: string; row: ViewRef }>();
   const sectionOrigin = signal<{ key: string; viewOffset: number }>();
   const readingWidth = signal(0);
   let sectionRequest = 0;
@@ -2836,6 +2871,7 @@ export function ChatScreen(
   const AssistantBody = (props: {
     turn: DisplayTurn;
     row: HistoryRow;
+    citations?: ReturnType<typeof mountedCitations>;
     projected: boolean;
     share?: ReplyShare;
     publishOutline?: (value: ReplyOutline) => () => void;
@@ -2851,7 +2887,6 @@ export function ChatScreen(
         sessions={specSessions}
         publishOutline={
           props.publishOutline &&
-          topReplyKey() === props.row.key &&
           isCompleteHistoryRow(props.row) &&
           !(
             props.row.last.position.kind === 'live' &&
@@ -2864,6 +2899,7 @@ export function ChatScreen(
         onLink={onLink}
         onShareFile={shareWorkspaceFile}
         row={props.row}
+        citations={props.citations?.markers.get(props.row.key)}
         media={imagesFor(props.row.first)}
         details={
           props.hasReplyMenu && detailsKey(props.turn, props.row) === props.turn.key
@@ -3108,7 +3144,7 @@ export function ChatScreen(
     let row: ViewRef;
     const compactReply = () => platform.os === 'ios' && !ctrl.isRoom() && !isBaka();
     const publishOutline = (value: ReplyOutline) => {
-      const target = { ...value, row };
+      const target = { ...value, key: props.turn.key, row };
       outline.set(target);
       return () => outline.update((active) => (active === target ? undefined : active));
     };
@@ -3116,6 +3152,7 @@ export function ChatScreen(
       if (props.turn.key === turns()[0]?.key) headSize = { key: props.turn.key, height };
     };
 
+    const outlineRowKey = computed(() => outlineBodyKey(props.turn, topReplyKey()));
     const detail = () => activityDetail(props.turn.activityKey);
     const expanded = () => expandedTurns().has(props.turn.activityKey);
     const bodies = computed(() =>
@@ -3126,6 +3163,30 @@ export function ChatScreen(
     const activity = computed(() =>
       orderedActivity(props.turn, detail()?.value, bodies().middle, bodies().tail),
     );
+    const citations = computed(() =>
+      platform.os === 'ios'
+        ? mountedCitations(
+            [
+              ...(expanded()
+                ? activity().flatMap((entry) =>
+                    entry.kind === 'body' &&
+                    !workerReceipt(entry.row) &&
+                    (!isBaka() || entry.row.first.role === 'assistant')
+                      ? [entry.row]
+                      : [],
+                  )
+                : []),
+              ...bodies().tail,
+            ],
+            (text, extensions) => TextView.parse(text, undefined, replyExtensions(extensions)),
+          )
+        : undefined,
+    );
+    const classifyBody = (body: HistoryRow) => {
+      if (platform.os !== 'ios') return 'other' as const;
+      const kind = citationRowKind(body, citations()!.hidden, () => TextView.parse(body.text));
+      return kind === 'source' && workerReceipt(body) ? ('other' as const) : kind;
+    };
     return (
       <If
         when={props.turn.role === 'user'}
@@ -3166,6 +3227,7 @@ export function ChatScreen(
             >
               <CollapsibleActivity
                 activity={activity()}
+                classifyBody={classifyBody}
                 live={
                   liveTurn()?.activityKey === props.turn.activityKey
                     ? { ...liveProps()!, extraActivity: liveActivity() }
@@ -3186,6 +3248,7 @@ export function ChatScreen(
                       <AssistantBody
                         turn={props.turn}
                         row={entry().row}
+                        citations={citations()}
                         projected={entry().projected}
                       />
                     }
@@ -3240,15 +3303,18 @@ export function ChatScreen(
                   </If>
                 )}
               />
-              <Each of={bodies().tail} key={(row) => row.key}>
-                {(row) => (
+              <CitationGroups
+                items={bodies().tail}
+                classify={classifyBody}
+                render={(row) => (
                   <AssistantBody
                     turn={props.turn}
                     row={row()}
+                    citations={citations()}
                     projected
                     share={props.share}
                     publishOutline={
-                      props.turn.bodies.length === 1 &&
+                      outlineRowKey() === row().key &&
                       !expanded() &&
                       (!hasMoreBefore() || props.turn.key !== turns()[0]?.key)
                         ? publishOutline
@@ -3258,7 +3324,7 @@ export function ChatScreen(
                     onSelectMessages={props.hasReply ? undefined : props.onSelectMessages}
                   />
                 )}
-              </Each>
+              />
             </ReplyActions>
             <Each of={props.turn.failures ?? []} key={(row) => row.key}>
               {(row) => <TurnFailure text={row().text} />}
@@ -4382,7 +4448,7 @@ export function ChatScreen(
           target.view.headingOffset(heading.blockIndex),
         ]);
         if (!current() || sections() !== target) return;
-        const index = turns().findIndex((turn) => turn.key === target.key);
+        const index = outlineTurnIndex(turns(), target.key);
         if (index < 0 || !viewport || !row || !body || y === null) return unavailable();
         pagingDrag = undefined;
         followLatest.set(true);
@@ -4406,7 +4472,7 @@ export function ChatScreen(
       const list = transcriptRef();
       clearSections();
       if (!origin || !list) return;
-      const index = turns().findIndex((turn) => turn.key === origin.key);
+      const index = outlineTurnIndex(turns(), origin.key);
       if (index < 0) return showToast(tr('Source unavailable'));
       followLatest.set(!ctrl.loadingEarlier());
       list.scrollToIndex({ index, viewOffset: origin.viewOffset, animated: !reduceMotion() });
