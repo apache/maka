@@ -130,6 +130,7 @@ import {
   savedHosts,
   showToast,
 } from '../../state/hostPool';
+import { workbenchAvatar } from '../../../../workbench/app/bakaAvatarState';
 import { BakaTitle, chatsButton, pendingButton } from './BakaHome';
 import { hapticSelection } from '../../state/preferences';
 import { roomPlacement, roomVisitDestination } from '../../state/roomVisit';
@@ -1139,6 +1140,9 @@ export function ChatScreen(
     const snapshot = hostBakaWorkItems(rootId);
     return snapshot?.sessionId === sessionId ? snapshot.items : [];
   });
+  const avatarState = computed(() =>
+    workbenchAvatar(bakaWork(), session(), false, choices().length),
+  );
   const workGroups = computed(() => groupBakaWorkItems(bakaWork()));
   const workMatch = computed(() =>
     !pending && !isBaka() && !ctrl.isRoom()
@@ -4202,6 +4206,8 @@ export function ChatScreen(
       headerTitle={
         props.bakaHome && !dropHint() && !selection.active() ? (
           <BakaTitle
+            rightItems={nativeHeader().headerRightItems.length}
+            avatarState={avatarState()}
             rootId={rootId}
             choose={props.bakaHome.switchComputer}
             settings={props.bakaHome.settings}

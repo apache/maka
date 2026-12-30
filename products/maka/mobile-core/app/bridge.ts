@@ -576,7 +576,7 @@ export function watchHost<T>(
   onItem: (item: T) => void,
   onError: (cause: unknown) => void,
   onOpen?: () => void,
-  endpoint: 'agent' | 'computer' = 'agent',
+  endpoint: 'agent' | 'computer' | 'settings' = 'agent',
   onEnd?: () => void,
 ): HostWatch {
   let state: 'opening' | 'interrupted' | 'ended' | 'stopped' | SubscriptionHandle = 'opening';
