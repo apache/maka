@@ -22,6 +22,7 @@ import { Canvas, computed, effect, signal, Text, View } from 'nsh';
 import {
   composerToolbar,
   isDefaultComposerToolbarLayout,
+  type BakaWorkerPillsMode,
   type ComposerToolbarSlot,
   type ComposerToolbarWidget,
   type ContextUsageDisplay,
@@ -33,6 +34,7 @@ import {
   SettingsButton,
   SettingsSection,
   SettingsSegmented,
+  SettingsSelect,
   SettingsSwitch,
   settingsInset,
 } from './SettingsPage';
@@ -397,6 +399,19 @@ export function ComposerToolbarSettings(props: { scrollTick?: () => number } = {
             )}
             checked={composerToolbar.rolePicker()}
             onPress={() => composerToolbar.setRolePicker(!composerToolbar.rolePicker())}
+          />
+        </SettingsAnchor>
+        <SettingsAnchor id="baka-worker-pills">
+          <SettingsSelect
+            label={tr('Show tasks above composer')}
+            description={tr('Show active Baka tasks in a compact row above the composer.')}
+            value={composerToolbar.bakaWorkerPills()}
+            choices={[
+              { value: 'when_sidebar_closed', title: tr('When sidebar is hidden') },
+              { value: 'always', title: tr('Always') },
+              { value: 'off', title: tr('Off') },
+            ]}
+            change={(value) => composerToolbar.chooseBakaWorkerPills(value as BakaWorkerPillsMode)}
           />
         </SettingsAnchor>
       </SettingsSection>

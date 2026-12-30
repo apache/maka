@@ -5407,5 +5407,8 @@
   "runtimeSnapshot.tokensUsed": "{used} / {budget} токенов",
   "runtimeSnapshot.tokensConsumed": "{used} токенов",
   "runtimeSnapshot.omittedCount": "ещё {count}",
-  "Recently checked": "Недавно проверено"
+  "Recently checked": "Недавно проверено",
+  "When sidebar is hidden": "Когда боковая панель скрыта",
+  "Show tasks above composer": "Показывать задачи над полем ввода",
+  "Show active Baka tasks in a compact row above the composer.": "Показывать активные задачи Baka компактным рядом над полем ввода."
 }

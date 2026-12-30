@@ -311,6 +311,12 @@ import { createBakaWorkers } from '../../../../products/maka/workbench/app/bakaW
 import { activeWorkers } from '../../../../products/maka/workbench/app/bakaTranscriptCore';
 import { BakaComposerActions } from '../../../../products/maka/workbench/app/BakaComposerActions';
 import {
+  deriveBakaWorkerPills,
+  shouldShowBakaWorkerPillsForMode,
+  type BakaWorkerPillItem,
+} from '../../../../products/maka/workbench/app/bakaWorkerPillsCore';
+import { composerToolbar } from '../../../../products/maka/workbench/app/composerToolbar';
+import {
   bakaChoiceItemKey,
   createBakaChoiceDispatcher,
   type BakaOpenChoiceLike,
@@ -3559,6 +3565,44 @@ export function createConversationUi(
     overlay()?.kind === 'sessions' ||
     (sidebarExpanded() &&
       (platform.idiom !== 'terminal' || shell()?.sidebarDocked() || isCompactViewport()));
+  const bakaWorkerPillsVisible = computed(() => {
+    if (side || !isBakaSession() || !paneVisible()) return false;
+    const work = effectiveFleet()?.bakaWorkbench;
+    if (work && host.rootId !== work.managerRootId()) return false;
+    return shouldShowBakaWorkerPillsForMode(composerToolbar.bakaWorkerPills(), sidebarShown());
+  });
+  const bakaWorkerPillsDotVisible = () => paneVisible() && foreground();
+  const bakaWorkerPills = computed<readonly BakaWorkerPillItem[]>(() => {
+    if (!bakaWorkerPillsVisible()) return [];
+    const work = effectiveFleet()?.bakaWorkbench;
+    return deriveBakaWorkerPills({
+      workItems: work ? work.items() : undefined,
+      isOnline: work ? work.online : undefined,
+      resolveTarget: work ? work.openTarget : undefined,
+      managerEnabled: work ? work.enabled() : true,
+      localWorkers: allActiveBakaWorkers(),
+      localRootId: host.rootId,
+    });
+  });
+  const openBakaWorkerPill = (pill: BakaWorkerPillItem, modifiers: { alt: boolean }) => {
+    if (!pill.canOpen) return;
+    const work = effectiveFleet()?.bakaWorkbench;
+    if (work && pill.workItem) {
+      if (modifiers.alt) {
+        const beside = work.besideTarget(pill.workItem);
+        if (beside) work.openBeside(beside);
+        return;
+      }
+      work.openItem(pill.workItem);
+      return;
+    }
+    if (!pill.target) return;
+    if (modifiers.alt) {
+      shell()?.openBeside?.(pill.target.sessionId);
+      return;
+    }
+    void shell()?.openSession(pill.target.sessionId).catch(report);
+  };
   const toggleSidebar = (request: { sessionId: string | null; expanded: boolean }) => {
     if (
       !alive ||
@@ -5802,6 +5846,11 @@ export function createConversationUi(
                       canSendPinnedTemplate={canSendPinnedPrompt}
                       canInsertPinnedTemplate={canInsertPinnedPrompt}
                       pinnedSendBlockMessage={pinnedSendBlockMessage}
+                      workerPillsVisible={bakaWorkerPillsVisible}
+                      workerPillsDotVisible={bakaWorkerPillsDotVisible}
+                      workerPills={bakaWorkerPills}
+                      workerPillsScopeKey={() => host.rootId}
+                      onOpenWorkerPill={openBakaWorkerPill}
                       choiceStrip={{
                         openChoices: activeBakaOpenChoices,
                         visibility: () =>

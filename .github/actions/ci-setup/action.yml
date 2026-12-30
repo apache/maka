@@ -49,6 +49,12 @@ outputs:
   forge_writer:
     description: Whether this worker publishes the shared Forge store.
     value: ${{ steps.keys.outputs.forge_writer }}
+  nsh_key:
+    description: Nested NSH target cache key for publishing.
+    value: ${{ steps.keys.outputs.nsh_target }}
+  nsh_hit:
+    description: Whether the exact nested NSH target cache was restored.
+    value: ${{ steps.nsh.outputs.cache-hit }}
 runs:
   using: composite
   steps:
@@ -152,6 +158,19 @@ runs:
           ~/.forge/native-cache
         key: ${{ steps.keys.outputs.forge_store }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: ${{ steps.keys.outputs.forge_store_prefix }}
+    - name: Restore nested NSH build outputs
+      uses: actions/cache/restore@v6
+      id: nsh
+      if: inputs.compile == 'true' && inputs.workspace == 'root' && inputs.role != 'replay'
+      with:
+        path: |
+          third-party/nsh/target/wasm32-unknown-unknown
+          third-party/nsh/target/web
+        key: ${{ steps.keys.outputs.nsh_target }}
+    - name: Clean stale nested NSH outputs on cache miss
+      if: inputs.compile == 'true' && inputs.workspace == 'root' && inputs.role != 'replay' && steps.nsh.outputs.cache-hit != 'true'
+      shell: bash
+      run: node scripts/ci/setup.mjs clean-nsh-target
     - name: Stage prebuilt V8 archive
       if: inputs.workspace == 'root' && inputs.role != 'replay' && inputs.compile == 'true'
       shell: bash
@@ -170,3 +189,7 @@ runs:
       run: |
         npm install --global --no-audit --no-fund npm@latest
         node scripts/setup.mjs
+    - name: Stabilize third-party timestamps on exact nested NSH cache hit
+      if: inputs.compile == 'true' && inputs.workspace == 'root' && inputs.role != 'replay' && steps.nsh.outputs.cache-hit == 'true'
+      shell: bash
+      run: node scripts/ci/setup.mjs stamp-third-party

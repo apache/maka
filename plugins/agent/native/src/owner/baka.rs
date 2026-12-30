@@ -519,8 +519,9 @@ mod work;
 
 pub(in crate::owner) use choices::{
     BakaChoiceImSelection, combine_baka_message_text_and_choices,
-    format_baka_choice_im_already_resolved, format_baka_choice_im_invalid, format_open_choices,
-    parse_baka_choice_im_command, parse_baka_choice_im_selection,
+    format_baka_choice_im_already_resolved, format_baka_choice_im_invalid,
+    format_baka_choice_im_submit_failed, format_open_choices, parse_baka_choice_im_command,
+    parse_baka_choice_im_selection,
 };
 
 #[derive(Clone)]

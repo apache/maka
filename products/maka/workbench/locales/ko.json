@@ -5407,5 +5407,8 @@
   "runtimeSnapshot.tokensUsed": "{used} / {budget} 토큰",
   "runtimeSnapshot.tokensConsumed": "{used} 토큰",
   "runtimeSnapshot.omittedCount": "+{count}건 더 있음",
-  "Recently checked": "최근 확인됨"
+  "Recently checked": "최근 확인됨",
+  "When sidebar is hidden": "사이드바가 숨겨진 경우",
+  "Show tasks above composer": "입력창 위에 작업 표시",
+  "Show active Baka tasks in a compact row above the composer.": "입력창 위에 활성 Baka 작업을 간결한 한 줄로 표시합니다."
 }

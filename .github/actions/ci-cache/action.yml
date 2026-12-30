@@ -24,6 +24,12 @@ inputs:
   forge_hit:
     description: Whether the exact Forge store cache already exists.
     required: true
+  nsh_key:
+    description: Nested NSH target cache key from setup.
+    default: ""
+  nsh_hit:
+    description: Whether the exact nested NSH target cache already exists.
+    default: ""
 runs:
   using: composite
   steps:
@@ -39,3 +45,11 @@ runs:
           ~/.forge/store
           ~/.forge/native-cache
         key: ${{ inputs.forge_key }}
+    - name: Save nested NSH build outputs
+      if: inputs.nsh_key != '' && inputs.nsh_hit != 'true' && hashFiles('third-party/nsh/target/wasm32-unknown-unknown/**') != ''
+      uses: actions/cache/save@v6
+      with:
+        path: |
+          third-party/nsh/target/wasm32-unknown-unknown
+          third-party/nsh/target/web
+        key: ${{ inputs.nsh_key }}
