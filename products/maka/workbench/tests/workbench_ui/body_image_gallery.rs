@@ -254,6 +254,72 @@ fn stage_pages_by_occurrence_and_keeps_keyboard_focus_across_viewer_and_boundari
     app.wait_for("id:image-preview-footer >> text:2/5").unwrap();
     app.press_key("right").unwrap();
     app.wait_for("id:image-preview-footer >> text:3/5").unwrap();
+    app.press_key("right").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("id:image-preview-footer >> text:5/5").unwrap();
+    app.press_key("space").unwrap();
+    wait_for_viewer_meta(&mut app, "5 / 5");
+}
+
+#[test]
+fn stage_tracks_new_images_and_clamps_deleted_occurrences() {
+    let mut app = gallery_app();
+    app.send_host_event("set-agent-image-count", serde_json::json!(1))
+        .unwrap();
+    dispatch_attachment_load(&mut app, "Open attachment user-shot.png", 320, 200);
+    app.press("role:button[Open attachment user-shot.png]")
+        .unwrap();
+    app.wait_for("id:image-preview-footer").unwrap();
+    assert!(!app.shows("1/1"));
+    app.send_host_event("set-agent-image-count", serde_json::json!(2))
+        .unwrap();
+    app.wait_for("id:image-preview-footer >> text:1/2").unwrap();
+    app.press("role:button[Next image]").unwrap();
+    app.wait_for("id:image-preview-footer >> text:2/2").unwrap();
+    app.send_host_event("set-agent-image-count", serde_json::json!(3))
+        .unwrap();
+    app.wait_for("id:image-preview-footer >> text:2/3").unwrap();
+    app.press("role:button[Next image]").unwrap();
+    app.wait_for("id:image-preview-footer >> text:3/3").unwrap();
+    app.send_host_event("set-agent-image-count", serde_json::json!(2))
+        .unwrap();
+    app.wait_for("id:image-preview-footer >> text:2/2").unwrap();
+    app.press("role:button[Open image full screen]").unwrap();
+    wait_for_viewer_meta(&mut app, "2 / 2");
+    assert!(app.shows("First shot"));
+}
+
+#[test]
+fn stage_can_skip_a_broken_image_and_recover_on_same_tab_reuse() {
+    let mut app = gallery_app();
+    dispatch_attachment_load(&mut app, "Open attachment user-shot.png", 320, 200);
+    app.press("role:button[Open attachment user-shot.png]")
+        .unwrap();
+    for skip in [true, false] {
+        app.press("role:button[Next image]").unwrap();
+        app.wait_for("id:image-preview-footer >> text:2/5").unwrap();
+        let selector = "id:stage-image-content >> role:image[First shot]";
+        app.wait_for(selector).unwrap();
+        let id = app.screen().id(selector).unwrap();
+        app.engine().control().dispatch_event(
+            id,
+            EventKind::Error,
+            EventPayload::Error {
+                message: "Broken image".into(),
+            },
+        );
+        app.wait_for("text:Broken image").unwrap();
+        if skip {
+            app.press("role:button[Next image]").unwrap();
+            app.wait_for("id:image-preview-footer >> text:3/5").unwrap();
+        }
+        app.press("role:button[Open attachment user-shot.png]")
+            .unwrap();
+        app.wait_for("id:image-preview-footer >> text:1/5").unwrap();
+        app.wait_for("id:stage-image-content >> role:image[user-shot.png]")
+            .unwrap();
+        assert!(!app.shows("Broken image"));
+    }
 }
 
 #[test]
@@ -315,7 +381,13 @@ fn gallery_stays_idle_when_closed_works_with_hidden_conversation_clears_tab_reus
     app.press_key("escape").unwrap();
     wait_for_viewer_closed(&mut app, "2 / 5");
 
-    // Once closed, idle ticks must not trigger further gallery scans.
+    // The visible Stage preview still owns the gallery after Esc. Hide it before checking idle.
+    app.send_host_event("hide-stage", serde_json::json!(true))
+        .unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    app.send_host_event("sync-collect-count", serde_json::json!(null))
+        .unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
     let closed_collects = app
         .screen()
         .texts()
@@ -325,11 +397,15 @@ fn gallery_stays_idle_when_closed_works_with_hidden_conversation_clears_tab_reus
         .to_owned();
     app.send_host_event("bump-idle-tick", serde_json::json!(null))
         .unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
     app.send_host_event("sync-collect-count", serde_json::json!(null))
         .unwrap();
     app.run_for(Duration::from_millis(50)).unwrap();
     assert!(app.shows(&closed_collects));
 
+    app.send_host_event("hide-stage", serde_json::json!(false))
+        .unwrap();
+    app.wait_for("id:image-preview-footer >> text:2/5").unwrap();
     // Ctrl+` resumes firing once the modal viewer is dismissed.
     app.press_key("ctrl+`").unwrap();
     app.wait_for("text:term-toggles:1").unwrap();

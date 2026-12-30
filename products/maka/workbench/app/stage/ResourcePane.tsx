@@ -1314,6 +1314,7 @@ export function ResourcePane(props: {
             <View style={{ flex: 1, minHeight: 0, padding: 8 }}>
               <OriginalImage
                 image={current.image}
+                visible={visible}
                 focused={focused}
                 displayTitle={() => tabDisplayParts(current).full}
                 active={() =>
@@ -1360,20 +1361,26 @@ function OriginalImageCanvas(props: {
   focused(): boolean;
   displayTitle(): string;
   active(): boolean;
-  onError(message: string): void;
+  openExternal(): void;
   openImageViewer: OpenImageViewer;
 }) {
+  const error = signal('');
   const page = props.image.page;
   const index = () => page()?.index ?? 0;
-  const count = () => page()?.count ?? 1;
+  const count = () => page()?.images.length ?? 1;
   const image = () => page()?.item ?? { uri: props.image.uri, title: props.displayTitle() };
   let previousButton: ViewRef | undefined;
   let nextButton: ViewRef | undefined;
+  let focusedPager: -1 | 1 | undefined;
   const go = (step: -1 | 1) => {
-    if (index() + step < 0 || index() + step >= count()) return;
-    props.image.select(step);
-    if (index() === 0) nextButton?.focus();
-    if (index() === count() - 1) previousButton?.focus();
+    const target = index() + step;
+    const next = page()?.images[target];
+    if (!next) return;
+    // A pointer press can leave the pane unfocused. Never move focus away from another control.
+    const transfer = focusedPager === step || !props.focused();
+    props.image.selection.set(galleryImageKey(next));
+    if (transfer && target === 0) nextButton?.focus();
+    if (transfer && target === count() - 1) previousButton?.focus();
   };
   effect(() => {
     if (!props.active() || !props.focused() || count() < 2 || hasOpenModalSurface()) return;
@@ -1394,7 +1401,7 @@ function OriginalImageCanvas(props: {
       if (resolved && !page()) resolvedUri.set(resolved);
     },
     failed(message) {
-      if (mounted) props.onError(message);
+      if (mounted) error.set(message);
     },
   });
   effect(() => {
@@ -1415,6 +1422,7 @@ function OriginalImageCanvas(props: {
   const resourceKey = computed(() => galleryResourceKey(image()));
   effect(() => {
     resourceKey();
+    error.set('');
     untracked(canvas.resetFit);
   });
   const openFullscreen = () => {
@@ -1444,7 +1452,26 @@ function OriginalImageCanvas(props: {
   });
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 8 }}>
-      <canvas.Canvas />
+      <View testID="stage-image-content" style={{ flex: 1, minHeight: 0 }}>
+        <If
+          when={!error()}
+          else={
+            <RegionEmptyError
+              tone="danger"
+              icon="image"
+              title={error()}
+              retry={() => error.set('')}
+              secondaryAction={
+                props.image.externalUrl
+                  ? { label: tr('Open in browser'), onPress: props.openExternal }
+                  : undefined
+              }
+            />
+          }
+        >
+          <canvas.Canvas />
+        </If>
+      </View>
       <View
         testID="image-preview-footer"
         style={{
@@ -1456,7 +1483,7 @@ function OriginalImageCanvas(props: {
         }}
       >
         <If when={count() > 1}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0 }}>
             <Button
               pressScale="icon"
               ref={(node) => {
@@ -1465,12 +1492,18 @@ function OriginalImageCanvas(props: {
               accessibilityLabel={tr('Previous image')}
               tooltip={textTooltip(() => tr('Previous image · ←'))}
               disabled={index() === 0}
+              onFocusIn={() => {
+                focusedPager = -1;
+              }}
+              onFocusOut={() => {
+                focusedPager = undefined;
+              }}
               onPress={() => go(-1)}
               style={controlButtonStyle()}
             >
               <Icon name="back" size={14} color={C.secondary} />
             </Button>
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+            <Text style={{ ...captionTextStyle, fontFamily: 'monospace', color: C.secondary }}>
               {`${index() + 1}/${count()}`}
             </Text>
             <Button
@@ -1481,6 +1514,12 @@ function OriginalImageCanvas(props: {
               accessibilityLabel={tr('Next image')}
               tooltip={textTooltip(() => tr('Next image · →'))}
               disabled={index() === count() - 1}
+              onFocusIn={() => {
+                focusedPager = 1;
+              }}
+              onFocusOut={() => {
+                focusedPager = undefined;
+              }}
               onPress={() => go(1)}
               style={controlButtonStyle()}
             >
@@ -1587,6 +1626,7 @@ function OriginalImageCanvas(props: {
 }
 
 function OriginalImage(props: {
+  visible(): boolean;
   image: StageImage;
   focused(): boolean;
   displayTitle(): string;
@@ -1594,8 +1634,9 @@ function OriginalImage(props: {
   openImageViewer: OpenImageViewer;
 }) {
   const host = useHost();
-  const error = signal('');
-  const attempt = signal(0);
+  effect(() => {
+    if (props.visible()) props.image.mount();
+  });
   const showSourceHeader = () => Boolean(props.image.externalUrl || props.image.hostname);
   const openExternal = () => {
     const url = props.image.externalUrl;
@@ -1651,38 +1692,14 @@ function OriginalImage(props: {
           </If>
         </View>
       </If>
-      <If
-        when={!error()}
-        else={
-          <RegionEmptyError
-            tone="danger"
-            icon="image"
-            title={error()}
-            retry={() => {
-              error.set('');
-              attempt.set(attempt() + 1);
-            }}
-            secondaryAction={
-              props.image.externalUrl
-                ? { label: tr('Open in browser'), onPress: openExternal }
-                : undefined
-            }
-          />
-        }
-      >
-        <Each of={[attempt()]} key={(n) => n}>
-          {() => (
-            <OriginalImageCanvas
-              image={props.image}
-              focused={props.focused}
-              displayTitle={props.displayTitle}
-              active={props.active}
-              onError={(message) => error.set(message)}
-              openImageViewer={props.openImageViewer}
-            />
-          )}
-        </Each>
-      </If>
+      <OriginalImageCanvas
+        image={props.image}
+        focused={props.focused}
+        displayTitle={props.displayTitle}
+        active={props.active}
+        openExternal={openExternal}
+        openImageViewer={props.openImageViewer}
+      />
     </View>
   );
 }

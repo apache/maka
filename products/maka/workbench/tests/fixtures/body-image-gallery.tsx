@@ -264,6 +264,8 @@ function Harness() {
   const host = createFixtureHost();
   const mode = signal<'agent' | 'room' | 'details' | 'table' | 'streaming' | 'resource'>('agent');
   const conversationVisible = signal(true);
+  const stageHidden = signal(false);
+  const agentImageCount = signal(5);
   const idleTick = signal(0);
   let agentCollectCalls = 0;
   const collectReadout = signal(0);
@@ -357,7 +359,7 @@ function Harness() {
             },
           ],
         },
-      ]);
+      ]).slice(0, agentImageCount());
     },
   });
   effect(() => {
@@ -457,6 +459,8 @@ function Harness() {
   fixture.on('set-conversation-visible', (visible: boolean) => {
     conversationVisible.set(visible);
   });
+  fixture.on('set-agent-image-count', (count: number) => agentImageCount.set(count));
+  fixture.on('hide-stage', (hidden: boolean) => stageHidden.set(hidden));
   fixture.on('bump-idle-tick', () => {
     idleTick.set(idleTick() + 1);
   });
@@ -552,7 +556,7 @@ function Harness() {
                     borderLeftColor: C.lineSoft,
                   }}
                 >
-                  <ResourcePane resources={resources} compact docked />
+                  <ResourcePane resources={resources} compact docked hidden={stageHidden()} />
                 </View>
               </If>
             </View>
