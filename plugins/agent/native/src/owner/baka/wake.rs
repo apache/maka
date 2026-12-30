@@ -217,15 +217,30 @@ impl Baka {
         &self,
         worker: &str,
         invocation: RunId,
+        latest: bool,
+        review: Option<Terminal>,
     ) -> Result<(), StoreError> {
         let (revision, watch) = self.read::<Watch>(&watch_key(worker)).await?;
-        if let Some(watch) = watch
-            && watch.notified != Some(invocation)
-        {
-            self.mark_notified(worker, revision, watch, invocation)
-                .await?;
+        let Some(mut watch) = watch else {
+            return Ok(());
+        };
+        if watch.mode != WorkMode::Delegated || watch.reviewing.contains_key(&invocation) {
+            return Ok(());
         }
-        Ok(())
+        if let Some(status) = review {
+            watch.reviewing.insert(invocation, status);
+        } else if !latest || watch.notified == Some(invocation) {
+            return Ok(());
+        }
+        if latest {
+            self.mark_notified(worker, revision, watch, invocation)
+                .await
+        } else {
+            self.storage
+                .batch(vec![Self::mutation(watch_key(worker), revision, &watch)?])
+                .await?;
+            Ok(())
+        }
     }
 
     pub(in crate::owner) async fn watch_mode(
@@ -520,6 +535,22 @@ impl Owner {
         self.deliver_baka_wakes(candidates, effort_pass).await
     }
 
+    async fn persist_review_progress(
+        &self,
+        worker: &str,
+        revision: Option<u64>,
+        watch: &Watch,
+    ) -> Result<(), String> {
+        let mutation =
+            Baka::mutation(watch_key(worker), revision, watch).map_err(|e| e.to_string())?;
+        match self.baka.storage.batch(vec![mutation]).await {
+            Ok(_) => self.baka.changed.send_replace(()),
+            Err(StoreError::Conflict { .. }) => (),
+            Err(e) => return Err(e.to_string()),
+        }
+        Ok(())
+    }
+
     async fn baka_wake_candidates(self: &Arc<Self>) -> Result<Option<WakeCandidates>, String> {
         let Some(baka) = self.baka.session() else {
             return Ok(None);
@@ -625,13 +656,8 @@ impl Owner {
                     continue;
                 }
                 if reviewed {
-                    let mutation = Baka::mutation(watch_key(&worker), revision, &watch)
-                        .map_err(|e| e.to_string())?;
-                    match self.baka.storage.batch(vec![mutation]).await {
-                        Ok(_) => self.baka.changed.send_replace(()),
-                        Err(StoreError::Conflict { .. }) => (),
-                        Err(e) => return Err(e.to_string()),
-                    }
+                    self.persist_review_progress(&worker, revision, &watch)
+                        .await?;
                     continue;
                 }
                 let retry = watch
@@ -699,6 +725,31 @@ impl Owner {
             if watch.mode == WorkMode::Direct {
                 continue;
             }
+            if reviewed
+                && (!watch.reviewing.is_empty()
+                    || !watch.notified.is_some_and(|run| consumed.contains(&run)))
+            {
+                self.persist_review_progress(&worker, revision, &watch)
+                    .await?;
+                continue;
+            }
+            if let Some((&run, terminal)) = watch
+                .reviewing
+                .iter()
+                .find(|(run, _)| orphaned.contains(run))
+            {
+                terminal_candidates.push(TerminalWake {
+                    source: WakeSource {
+                        worker,
+                        revision: revision.expect("live watch revision"),
+                        run,
+                    },
+                    title: stored.configuration.title,
+                    terminal: terminal.clone(),
+                    watch,
+                });
+                continue;
+            }
             eligible.push((
                 worker,
                 revision.expect("live watch revision"),
@@ -741,7 +792,16 @@ impl Owner {
                 continue;
             };
             if watch.notified == Some(latest.run) {
-                if watch.report == Report::Pending && consumed.contains(&latest.run) {
+                if watch.report == Report::Pending
+                    && consumed.contains(&latest.run)
+                    && watch.reviewing.is_empty()
+                    && self
+                        .store
+                        .workers_with_message_completions(&self.prefix, vec![worker.clone()], &baka)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .is_empty()
+                {
                     let mark_read = (!watch.adopted
                         && latest.terminal.is_some()
                         && latest.terminal != Some(Terminal::Failed))
@@ -877,7 +937,7 @@ impl Owner {
                 .has_message(&baka, &delivery::delivery_id(worker, run))
                 .await?
             {
-                if !self.remember(&wake, watch).await? {
+                if !self.remember(&wake, watch, None).await? {
                     outcome.needs_poll_retry |= self.owns(worker);
                 }
                 continue;
@@ -893,7 +953,7 @@ impl Owner {
                 .await
                 .map_err(|e| e.to_string())?
             {
-                if !self.remember(&wake, watch).await? {
+                if !self.remember(&wake, watch, Some(terminal)).await? {
                     outcome.needs_poll_retry |= self.owns(worker);
                 }
                 continue;
@@ -986,7 +1046,7 @@ impl Owner {
                     &mut outcome,
                 )
                 .await?
-                && !self.remember(&wake, watch).await?
+                && !self.remember(&wake, watch, Some(terminal)).await?
             {
                 outcome.needs_poll_retry |= self.owns(worker);
             }
@@ -1216,7 +1276,12 @@ impl Owner {
         Ok(Some((source, route)))
     }
 
-    async fn remember(&self, wake: &WakeSource, watch: Watch) -> Result<bool, String> {
+    async fn remember(
+        &self,
+        wake: &WakeSource,
+        mut watch: Watch,
+        review: Option<Terminal>,
+    ) -> Result<bool, String> {
         let expected_report = if watch.mode == WorkMode::Delegated {
             Report::Pending
         } else {
@@ -1228,6 +1293,11 @@ impl Owner {
                 && watch.reviews.is_empty())
         {
             return Ok(true);
+        }
+        if watch.remote.is_none()
+            && let Some(status) = review
+        {
+            watch.reviewing.insert(wake.run, status);
         }
         match self
             .baka
@@ -3125,7 +3195,11 @@ mod tests {
             let recipient = fx
                 .admit_queued_message(&baka, &request, &format!("m_{request}"), at + 2)
                 .await;
-            fx.owner.baka.mark_completion(&worker, run).await.unwrap();
+            fx.owner
+                .baka
+                .mark_completion(&worker, run, true, Some(Terminal::Completed))
+                .await
+                .unwrap();
             fx.finish_run(recipient, terminal, at + 3).await;
             fx.owner.wake_baka_pass().await.unwrap();
             let tasks = fx.owner.baka_work_items().await.unwrap();
@@ -3140,6 +3214,71 @@ mod tests {
                 assert!(!item.members[0].archived);
             }
         }
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn local_delivery_waits_for_the_previous_review_even_when_completions_arrive_reversed() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("older_review");
+        fx.create_worker_from(&baka, &worker, "review", Some(&baka))
+            .await;
+        fx.watch_worker(&worker, None).await;
+        let review = fx.admit_run(&worker, 100).await;
+        fx.finish_run(review, Terminal::Failed, 101).await;
+        let latest = fx.admit_run(&worker, 102).await;
+        fx.finish_run(latest, Terminal::Completed, 103).await;
+        let id = crate::owner::completions::finished_run_identity(&worker, review);
+        let reader = fx
+            .admit_queued_message(&baka, &id, &format!("m_{id}"), 104)
+            .await;
+        let message_id = delivery::delivery_id(&worker, latest);
+        fx.owner
+            .baka
+            .storage
+            .batch(vec![
+                Baka::mutation(
+                    call_key(&baka, &message_id),
+                    None,
+                    &Call {
+                        message_id,
+                        first: 1,
+                        count: 1,
+                        fingerprint: "published".into(),
+                        proactive: false,
+                    },
+                )
+                .unwrap(),
+            ])
+            .await
+            .unwrap();
+        fx.owner
+            .baka
+            .mark_completion(&worker, latest, true, None)
+            .await
+            .unwrap();
+        fx.owner
+            .baka
+            .mark_completion(&worker, review, false, Some(Terminal::Failed))
+            .await
+            .unwrap();
+        fx.owner.wake_baka_pass().await.unwrap();
+        let bucket = async || {
+            fx.owner
+                .baka_work_items()
+                .await
+                .unwrap()
+                .items
+                .remove(0)
+                .bucket
+        };
+        assert_eq!(bucket().await, WorkBucket::InProgress);
+        fx.finish_run(reader, Terminal::Completed, 105).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(bucket().await, WorkBucket::Done);
         drop(gate);
         fx.close().await;
     }
@@ -4004,7 +4143,7 @@ mod tests {
                 .await;
             fx.owner
                 .baka
-                .mark_completion(&worker, worker_run)
+                .mark_completion(&worker, worker_run, true, Some(Terminal::Completed))
                 .await
                 .expect("mark completion");
 
@@ -4558,7 +4697,7 @@ mod tests {
         }
         fx.owner
             .baka
-            .mark_completion(&orphan_worker, orphan_run)
+            .mark_completion(&orphan_worker, orphan_run, true, Some(Terminal::Completed))
             .await
             .expect("mark orphan pending");
 
@@ -4604,7 +4743,12 @@ mod tests {
         }
         fx.owner
             .baka
-            .mark_completion(&claimed_worker, claimed_run)
+            .mark_completion(
+                &claimed_worker,
+                claimed_run,
+                true,
+                Some(Terminal::Completed),
+            )
             .await
             .expect("mark claimed pending");
 
@@ -4887,7 +5031,12 @@ mod tests {
         // Pending watch exercises OrphanedWorkerReports; unnotified watch exercises has_effective_entry.
         fx.owner
             .baka
-            .mark_completion(&pending_worker, pending_run)
+            .mark_completion(
+                &pending_worker,
+                pending_run,
+                true,
+                Some(Terminal::Completed),
+            )
             .await
             .expect("mark pending watch");
         assert!(

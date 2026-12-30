@@ -886,7 +886,6 @@ pub struct PendingAnswers {
     pub owner: RunOwner,
     pub session: String,
     pub binding_id: Uuid,
-    pub current: Option<RunId>,
     pub limit: usize,
 }
 
@@ -894,31 +893,18 @@ impl Query for PendingAnswers {
     type Output = Vec<(WorkerDispatch, crate::queue::MessageResolution)>;
 
     fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
-        // Only the first publication of a terminal snapshot needs priority.
-        // Subsequent drain pages can walk the binding's primary key with LIMIT.
-        let order = if self.current.is_some() {
-            "coalesce(q.accepted_run IN (
-                WITH RECURSIVE lineage(run) AS (
-                    SELECT ?4 UNION ALL SELECT x.source_run FROM lineage l
-                    JOIN agent_continuation_successors x ON x.run=l.run
-                ) SELECT run FROM lineage
-            ), 0) DESC, r.admission_sequence, w.message"
-        } else {
-            "w.message"
-        };
-        let mut query = db.prepare_cached(&format!(
+        let mut query = db.prepare_cached(
             "SELECT w.route_json, r.admission_sequence FROM agent_cross_root_watches w
              LEFT JOIN agent_queue_items q ON q.session=w.session AND q.message=json_extract(w.route_json,'$.message')
              LEFT JOIN agent_runs r ON r.run=q.accepted_run
              WHERE w.owner=?1 AND w.session=?2 AND w.message GLOB ?3
                AND q.state IS NOT 'pending' AND (q.state IS NOT 'delivered' OR r.terminal IS NOT NULL)
-             ORDER BY {order} LIMIT ?5"
-        ))?;
+             ORDER BY w.message LIMIT ?4"
+        )?;
         let mut rows = query.query(params![
             serde_json::to_string(&self.owner)?,
             self.session,
             format!("delivery/{}/*", self.binding_id),
-            self.current.map(|run| run.to_string()),
             self.limit,
         ])?;
         let mut entries = vec![];
@@ -927,8 +913,6 @@ impl Query for PendingAnswers {
             let sequence: Option<i64> = row.get(1)?;
             entries.push((sequence, dispatch));
         }
-        // Prioritise inclusion, not display order. Resolve checkpoint handoffs
-        // through the same queue projection used for individual lookups.
         entries.sort_by_key(|(sequence, _)| *sequence);
         entries
             .into_iter()

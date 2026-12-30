@@ -1664,15 +1664,29 @@ impl Owner {
                 .resolve_message(worker.into(), message.into())
                 .await
                 .map_err(|e| e.to_string())?
-            && self
+        {
+            let latest = self
                 .durable
                 .latest_run(worker.into())
                 .await
                 .map_err(|e| e.to_string())?
-                == Some(run)
-        {
+                == Some(run);
+            let review = if self
+                .baka
+                .has_message(recipient, &super::baka::delivery::delivery_id(worker, run))
+                .await?
+            {
+                None
+            } else {
+                self.durable
+                    .notification_states(self.run_owner(), BTreeSet::from([run]))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .remove(&run)
+                    .and_then(|state| state.terminal)
+            };
             self.baka
-                .mark_completion(worker, run)
+                .mark_completion(worker, run, latest, review)
                 .await
                 .map_err(|e| e.to_string())?;
         }

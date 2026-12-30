@@ -508,9 +508,6 @@ impl Owner {
                 owner: self.run_owner(),
                 session: session.to_owned(),
                 binding_id: route.binding_id,
-                current: snapshot
-                    .run
-                    .filter(|run| snapshot.terminal.is_some() && Some(*run) != route.finished),
                 limit: super::MAX_WORKER_ANSWERS,
             })
             .await
@@ -608,7 +605,6 @@ impl Owner {
                 None
             };
             let mut snapshot = self.worker_snapshot(progress, route.adopted).await?;
-            let digest = content_digest(&serde_json::to_vec(&snapshot).map_err(|e| e.to_string())?);
             let (settled, answers) = self
                 .worker_answers(writer, &session, &route, &snapshot)
                 .await?;
@@ -617,6 +613,13 @@ impl Owner {
             }
             route.queue_revision = queue_revision;
             let drain = settled.len() >= super::MAX_WORKER_ANSWERS;
+            if drain && snapshot.terminal.is_some() {
+                snapshot.run = None;
+                snapshot.terminal = None;
+                snapshot.member.working = true;
+                snapshot.member.failed = false;
+            }
+            let digest = content_digest(&serde_json::to_vec(&snapshot).map_err(|e| e.to_string())?);
             if digest != route.snapshot_digest || user_preview.is_some() || !settled.is_empty() {
                 if let (Some(run), Some(terminal)) = (snapshot.run, &snapshot.terminal)
                     && route.finished != Some(run)

@@ -1627,7 +1627,7 @@ async fn steering_interrupt_preserves_pending_completion_for_followup_admission(
 }
 
 #[tokio::test]
-async fn remote_answer_page_includes_current_run_but_publishes_in_admission_order() {
+async fn remote_answer_pages_drain_the_binding_index_without_prioritizing_latest() {
     use maka_agent_state::cross_root::{PendingAnswers, WorkRoute, WorkTarget};
     use maka_event_log::{
         StoreError,
@@ -1686,7 +1686,6 @@ async fn remote_answer_page_includes_current_run_but_publishes_in_admission_orde
         }))
         .await
         .unwrap();
-    let mut current = None;
     for i in 1..=7 {
         let message_id = format!("m_{i}");
         let (spec, input) = material(
@@ -1733,15 +1732,13 @@ async fn remote_answer_page_includes_current_run_but_publishes_in_admission_orde
             )
             .await
             .unwrap();
-        current = Some(run);
     }
-    let page = async |current, limit| {
+    let page = async |limit| {
         writer
             .query(PendingAnswers {
                 owner: owner.clone(),
                 session: session.into(),
                 binding_id,
-                current,
                 limit,
             })
             .await
@@ -1750,8 +1747,7 @@ async fn remote_answer_page_includes_current_run_but_publishes_in_admission_orde
             .map(|(d, _)| d.message)
             .collect::<Vec<_>>()
     };
-    assert_eq!(page(current, 4).await, ["m_1", "m_2", "m_3", "m_6"]);
-    assert_eq!(page(None, 4).await, ["m_1", "m_2", "m_3", "m_4"]);
-    assert_eq!(page(None, 10).await.len(), 6);
+    assert_eq!(page(4).await, ["m_1", "m_2", "m_3", "m_4"]);
+    assert_eq!(page(10).await.len(), 6);
     root.close().await.unwrap();
 }
