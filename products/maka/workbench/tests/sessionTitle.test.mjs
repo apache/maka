@@ -108,6 +108,13 @@ test('session title summaries recognize system wrappers and bound long titles', 
     'Fork · /clear',
   );
   assert.equal(
+    sessionTitleSummary('分支 · <environment_context> repo', {
+      ...labels,
+      forkPrefix: 'Abzweigung · ',
+    }),
+    '分支 · Context',
+  );
+  assert.equal(
     sessionTitleSummary(
       '<command-name>/clear</command-name> <command-message>clear</command-message>',
       labels,

@@ -230,11 +230,21 @@ function truncateSummary(text: string): string {
   return `${kept}…`;
 }
 
+const FORK_PREFIX = /^.{1,40} · /;
+const FORKED_PROMPT_START =
+  /^(?:<command-name\b|<(?:skills_instructions|environment_context|app-context|user_instructions)\b)/i;
+
+function forkPrefixOf(normalized: string, labels: SessionTitleLabels): string | null {
+  if (labels.forkPrefix && normalized.startsWith(labels.forkPrefix)) return labels.forkPrefix;
+  const match = FORK_PREFIX.exec(normalized);
+  return match && FORKED_PROMPT_START.test(normalized.slice(match[0].length)) ? match[0] : null;
+}
+
 function cleanSessionTitle(raw: string, labels: SessionTitleLabels): string {
   const normalized = normalizeRaw(raw);
   if (!normalized) return labels.untitled;
-  const forkPrefix = labels.forkPrefix;
-  if (forkPrefix && normalized.startsWith(forkPrefix)) {
+  const forkPrefix = forkPrefixOf(normalized, labels);
+  if (forkPrefix) {
     const rest = normalized.slice(forkPrefix.length);
     if (!rest.trim()) return labels.untitled;
     const cleaned = cleanSessionTitle(rest, labels);
