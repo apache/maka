@@ -586,6 +586,7 @@ fn find_request(query: &str) -> SourceFind {
         whole_word: false,
         include_internal: false,
         fields: None,
+        transcript_filter: Default::default(),
     }
 }
 

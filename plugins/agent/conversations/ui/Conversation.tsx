@@ -9826,7 +9826,7 @@ export function Conversation(props: ConversationProps) {
     return { entryKey: entry.key, rowId: id };
   };
 
-  const MAX_LARGE_ROW_HYDRATE_PAGES = 16;
+  const MAX_LARGE_ROW_HYDRATE_BYTES = 16 * 1024 * 1024;
 
   const find = createConversationFindController<DurableFindTarget>({
     isAlive: () => alive,
@@ -9953,57 +9953,75 @@ export function Conversation(props: ConversationProps) {
       }
     },
     revealRemote: async (target, _delta, isCurrent) => {
-      if (!isCurrent()) return null;
+      if (!isCurrent()) return { kind: 'unavailable' };
       if (target.kind === 'baka') {
-        await baka.ensureTurnLoaded(target.turnId, { isActive: isCurrent });
-        if (!isCurrent()) return null;
+        try {
+          await baka.ensureTurnLoaded(target.turnId, { isActive: isCurrent });
+        } catch {
+          return { kind: 'unavailable' };
+        }
+        if (!isCurrent() || baka.forTurn(target.turnId).length === 0) {
+          return { kind: 'unavailable' };
+        }
         const entryKey = bakaTurnRowKey(target.turnId);
         if (!displayKeys().includes(entryKey)) {
           const navItem = navigationItems().find((item) => item.turnKey === target.turnId);
           if (navItem) {
-            await resetHistory(
+            const opened = await resetHistory(
               navigationHistoryPosition(navItem),
               latestKnown,
               undefined,
               isCurrent,
               'conversation',
             );
+            if (!opened || !isCurrent()) return { kind: 'unavailable' };
           } else {
             const turnFallback = turnFallbackPositions.get(target.turnId);
             if (turnFallback) {
-              await resetHistory(
+              const opened = await resetHistory(
                 { kind: 'row', position: turnFallback.position, field: turnFallback.field },
                 turnFallback.through,
                 undefined,
                 isCurrent,
                 'conversation',
               );
+              if (!opened || !isCurrent()) return { kind: 'unavailable' };
             } else {
-              const maxPages = 16;
-              for (
-                let i = 0;
-                i < maxPages && isCurrent() && !displayKeys().includes(entryKey);
-                i += 1
-              ) {
-                if (!historyWindow()?.before) break;
-                const loaded = await loadOlder();
-                if (!loaded) break;
-              }
-              for (
-                let i = 0;
-                i < maxPages && isCurrent() && !displayKeys().includes(entryKey);
-                i += 1
-              ) {
-                if (!historyWindow()?.after) break;
-                const loaded = await loadNewer();
-                if (!loaded) break;
+              const walkHistory = async (direction: 'before' | 'after'): Promise<boolean> => {
+                while (isCurrent() && !displayKeys().includes(entryKey)) {
+                  const cursorBefore = historyWindow()?.[direction] ?? null;
+                  if (!cursorBefore) return true;
+                  const loaded = direction === 'before' ? await loadOlder() : await loadNewer();
+                  if (!loaded || !isCurrent()) return false;
+                  const cursorAfter = historyWindow()?.[direction] ?? null;
+                  if (cursorAfter === cursorBefore) return false;
+                }
+                return isCurrent();
+              };
+              const firstVisibleAt =
+                historyRows().ordered.find((r) => typeof r.timestamp === 'number')?.timestamp ??
+                null;
+              const directions: readonly ('before' | 'after')[] =
+                firstVisibleAt !== null && target.at >= firstVisibleAt
+                  ? ['after', 'before']
+                  : ['before', 'after'];
+              for (const direction of directions) {
+                if (displayKeys().includes(entryKey)) break;
+                const ok = await walkHistory(direction);
+                if (!ok) return { kind: 'unavailable' };
               }
             }
           }
         }
-        if (!isCurrent()) return null;
+        if (!isCurrent()) return { kind: 'unavailable' };
         const outerIndex = displayKeys().indexOf(entryKey);
-        if (outerIndex < 0) return null;
+        if (outerIndex < 0) {
+          const win = historyWindow();
+          if (win?.before !== null || win?.after !== null) {
+            return { kind: 'unavailable' };
+          }
+          return { kind: 'not_visible' };
+        }
         historyFollowPaused.set(true);
         list?.scrollToIndex({
           index: outerIndex,
@@ -10011,7 +10029,7 @@ export function Conversation(props: ConversationProps) {
           viewOffset: historyInset(),
           animated: false,
         });
-        return { entryKey };
+        return { kind: 'revealed', entryKey };
       }
 
       const targetField: 'body' | 'thinking' = target.field === 'thinking' ? 'thinking' : 'body';
@@ -10029,40 +10047,49 @@ export function Conversation(props: ConversationProps) {
           isCurrent,
           'conversation',
         );
-        if (!opened || !isCurrent()) return null;
+        if (!opened || !isCurrent()) return { kind: 'unavailable' };
         row = historyRows().byKey.get(targetKey);
       }
-      // Hydrate unloaded tail chunks for messages larger than the 32 KiB page prefix.
-      for (
-        let step = 0;
-        step < MAX_LARGE_ROW_HYDRATE_PAGES &&
-        isCurrent() &&
-        row &&
-        !row.work &&
-        !hasCompleteBody(row);
-        step += 1
-      ) {
+      // Hydrate unloaded tail chunks for messages larger than the 32 KiB page prefix,
+      // advancing monotonically up to the backend's 16 MiB document budget.
+      let previousOffset = -1;
+      while (isCurrent() && row && !row.work && !hasCompleteBody(row)) {
         const nextCursor = historyWindow()?.after;
-        if (!nextCursor || !sameHistoryRow(nextCursor.position, target.position)) break;
+        if (
+          !nextCursor ||
+          nextCursor.field !== targetField ||
+          !sameHistoryRow(nextCursor.position, target.position) ||
+          nextCursor.offset <= previousOffset ||
+          nextCursor.offset >= MAX_LARGE_ROW_HYDRATE_BYTES
+        ) {
+          break;
+        }
+        previousOffset = nextCursor.offset;
         const loadedMore = await loadNewer();
-        if (!loadedMore || !isCurrent()) break;
+        if (!loadedMore || !isCurrent()) return { kind: 'unavailable' };
         row = historyRows().byKey.get(targetKey);
       }
-      if (!row || row.work || !isCurrent()) return null;
+      if (!isCurrent()) return { kind: 'unavailable' };
+      if (!row || row.work) return { kind: 'not_visible' };
       if (!hasCompleteBody(row)) {
         const probe: SearchableSegment[] = [];
         collectRowFindSegments(
           stableRowId(row),
           row,
           find.query(),
-          'literal',
-          undefined,
+          find.mode(),
+          find.terms(),
           new BoundedPlainTextCache(8),
           probe,
         );
-        if (probe.length === 0) return null;
+        if (probe.length === 0) return { kind: 'unavailable' };
+        const revealed = revealHistoryRowInChat(row);
+        if (!revealed) return { kind: 'not_visible' };
+        return { kind: 'revealed', ...revealed, partial: true };
       }
-      return revealHistoryRowInChat(row);
+      const revealed = revealHistoryRowInChat(row);
+      if (!revealed) return { kind: 'not_visible' };
+      return { kind: 'revealed', ...revealed };
     },
     loadMoreRemote: async () => {
       const through = durableSearchThrough();

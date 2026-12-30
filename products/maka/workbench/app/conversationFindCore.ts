@@ -560,6 +560,47 @@ export function findLoadedTargetIndex<TTarget>(options: {
   return -1;
 }
 
+export type RemoteRevealResult =
+  | {
+      readonly kind: 'revealed';
+      readonly entryKey?: string;
+      readonly rowId?: string;
+      readonly partial?: boolean;
+    }
+  | { readonly kind: 'not_visible' }
+  | { readonly kind: 'unavailable' };
+
+export type RemoteRevealOutcome =
+  | { readonly kind: 'located'; readonly index: number }
+  | { readonly kind: 'reject' }
+  | { readonly kind: 'retryable' };
+
+/**
+ * Classifies the outcome of a remote reveal attempt so transient/incomplete loads remain
+ * retryable while confirmed non-visible targets or complete-load visible-text mismatches
+ * are excluded for the rest of the current query.
+ */
+export function resolveRemoteRevealOutcome<TTarget>(options: {
+  result: RemoteRevealResult;
+  items: readonly UnifiedFindItem<TTarget>[];
+  preferLastInPreferred?: boolean;
+}): RemoteRevealOutcome {
+  const { result, items, preferLastInPreferred } = options;
+  if (result.kind === 'unavailable') return { kind: 'retryable' };
+  if (result.kind === 'not_visible') return { kind: 'reject' };
+  const next = findLoadedTargetIndex({
+    items,
+    preferredEntryKey: result.entryKey,
+    preferredRowId: result.rowId,
+    preferLastInPreferred,
+  });
+  const item = next >= 0 ? (items[next] ?? null) : null;
+  if (item?.kind === 'loaded') {
+    return { kind: 'located', index: next };
+  }
+  return result.partial ? { kind: 'retryable' } : { kind: 'reject' };
+}
+
 /**
  * Matches NSH TextView's built-in amber highlight palette (`SEARCH_MATCH`) so
  * plain-text messages and Markdown TextViews share one visual language.

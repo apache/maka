@@ -23,11 +23,11 @@ import {
   buildConversationFindIndex,
   buildUnifiedFindItems,
   currentForPart,
-  findLoadedTargetIndex,
   findQueryRanges,
   highlightForPart,
   rangesForPart,
   resolveActiveFindIndex,
+  resolveRemoteRevealOutcome,
   resolveStepAfterLoadMore,
   searchPartKey,
   shouldLoadMoreOnStep,
@@ -39,6 +39,7 @@ import {
   type FindTextRange,
   type PreviewSearchHighlighter,
   type RemoteFindMatch,
+  type RemoteRevealResult,
   type SearchableSegment,
   type UnifiedFindItem,
 } from './conversationFindCore';
@@ -63,12 +64,12 @@ export interface ConversationFindControllerOptions<TRemote> {
   isTextViewSegment?(segmentKey: string): boolean;
   /** Scrolls the conversation/room to a loaded match and opens any collapsed wrapper. */
   revealLoaded(match: ConversationFindMatch): void;
-  /** Loads an unloaded durable match into view, returning the resolved loaded key/rowId if any. */
+  /** Loads an unloaded durable match into view, distinguishing confirmed non-visible targets from retryable load failures. */
   revealRemote?(
     target: TRemote,
     direction: -1 | 1,
     isCurrent: () => boolean,
-  ): Promise<{ entryKey?: string; rowId?: string } | null>;
+  ): Promise<RemoteRevealResult>;
   /** Loads another page of remote matches when stepping past the current range while remoteHasMore() is true. */
   loadMoreRemote?(direction: -1 | 1): Promise<boolean>;
   onOpen?(): void;
@@ -253,33 +254,30 @@ export function createConversationFindController<TRemote = never>(
       .then((resolved) => {
         if (!isCurrent()) return;
         preferredRemoteKey = null;
-        if (!resolved) {
-          preferredEntryKey = null;
-          preferredRowId = null;
-          preferLastInPreferred = false;
-          rejectRemoteKey(remote.key);
-          navigationFailed.set(true);
-          restoreFailedIndex(previousIndex);
-          return;
-        }
-        const items = unifiedItems();
-        const next = findLoadedTargetIndex({
-          items,
-          preferredEntryKey: resolved.entryKey,
-          preferredRowId: resolved.rowId,
-          preferLastInPreferred: delta < 0,
-        });
         preferredEntryKey = null;
         preferredRowId = null;
         preferLastInPreferred = false;
-        const item = next >= 0 ? (items[next] ?? null) : null;
-        if (item?.kind !== 'loaded') {
-          rejectRemoteKey(remote.key);
+        const items = unifiedItems();
+        const outcome = resolveRemoteRevealOutcome({
+          result: resolved,
+          items,
+          preferLastInPreferred: delta < 0,
+        });
+        if (outcome.kind !== 'located') {
+          if (outcome.kind === 'reject') {
+            rejectRemoteKey(remote.key);
+          }
           navigationFailed.set(true);
           restoreFailedIndex(previousIndex);
           return;
         }
-        findActiveIndex.set(next);
+        const item = items[outcome.index];
+        if (item?.kind !== 'loaded') {
+          navigationFailed.set(true);
+          restoreFailedIndex(previousIndex);
+          return;
+        }
+        findActiveIndex.set(outcome.index);
         previousMatch = item.match;
         revealLoadedMatch(item.match);
       })

@@ -2280,6 +2280,7 @@ fn source_find(term: &str, case_sensitive: bool, include_internal: bool) -> Sour
         whole_word: false,
         include_internal,
         fields: None,
+        transcript_filter: Default::default(),
     }
 }
 
@@ -2304,6 +2305,7 @@ async fn assert_corpus_navigation(
                     whole_word: false,
                     include_internal: internal,
                     fields: None,
+                    transcript_filter: Default::default(),
                 },
                 stop.clone(),
             )
@@ -3034,6 +3036,7 @@ async fn stage_backfill_repacks_internal_thinking_without_zombie_blocks() {
                         whole_word: false,
                         include_internal: true,
                         fields: None,
+                        transcript_filter: Default::default(),
                     },
                     stop.clone(),
                 )
@@ -3053,6 +3056,7 @@ async fn stage_backfill_repacks_internal_thinking_without_zombie_blocks() {
                         whole_word: false,
                         include_internal: false,
                         fields: None,
+                        transcript_filter: Default::default(),
                     },
                     stop.clone(),
                 )
@@ -3461,6 +3465,7 @@ async fn v108_repack_reclaims_zombie_blocks_from_legacy_v107_databases() {
                         whole_word: false,
                         include_internal: true,
                         fields: None,
+                        transcript_filter: Default::default(),
                     },
                     stop.clone(),
                 )
@@ -3732,6 +3737,7 @@ async fn source_find_fields_filter_skips_tool_fields_and_preserves_thinking() {
                     whole_word: false,
                     include_internal: true,
                     fields: Some(displayable.clone()),
+                    transcript_filter: Default::default(),
                 },
                 stop.clone(),
             )
@@ -3758,6 +3764,7 @@ async fn source_find_fields_filter_skips_tool_fields_and_preserves_thinking() {
                 whole_word: false,
                 include_internal: true,
                 fields: Some(displayable.clone()),
+                transcript_filter: Default::default(),
             },
             stop.clone(),
         )
@@ -3775,6 +3782,7 @@ async fn source_find_fields_filter_skips_tool_fields_and_preserves_thinking() {
                 whole_word: false,
                 include_internal: true,
                 fields: Some(displayable),
+                transcript_filter: Default::default(),
             },
             stop,
         )

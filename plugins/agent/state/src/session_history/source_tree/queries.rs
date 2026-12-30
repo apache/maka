@@ -77,6 +77,44 @@ fn room_only_sql(key: &str) -> String {
     )
 }
 
+pub(crate) const ROOM_ONLY_TURN_SQL: &str = concat!(
+    r#"SELECT NOT EXISTS(
+           SELECT 1 FROM agent_recall_messages INDEXED BY agent_recall_turn
+           WHERE namespace_id=?1 AND turn=?2 AND sequence<=?3
+             AND role='"user"'
+             AND (origin_json IS NULL OR json_extract(origin_json,'$.kind') NOT IN ("#,
+    room_origins_sql!(),
+    r#",'work_facts_delta'))
+       )
+       AND EXISTS(
+           SELECT 1 FROM agent_recall_messages INDEXED BY agent_recall_turn
+           WHERE namespace_id=?1 AND turn=?2 AND sequence<=?3
+             AND role='"user"'
+             AND json_extract(origin_json,'$.kind') IN ("#,
+    room_origins_sql!(),
+    r#")
+       )"#
+);
+
+pub(crate) const ROOM_ONLY_RUN_SQL: &str = concat!(
+    r#"SELECT NOT EXISTS(
+           SELECT 1 FROM agent_recall_messages INDEXED BY agent_recall_messages_run
+           WHERE run=?1 AND namespace_id=?2 AND sequence<=?3
+             AND role='"user"'
+             AND (origin_json IS NULL OR json_extract(origin_json,'$.kind') NOT IN ("#,
+    room_origins_sql!(),
+    r#",'work_facts_delta'))
+       )
+       AND EXISTS(
+           SELECT 1 FROM agent_recall_messages INDEXED BY agent_recall_messages_run
+           WHERE run=?1 AND namespace_id=?2 AND sequence<=?3
+             AND role='"user"'
+             AND json_extract(origin_json,'$.kind') IN ("#,
+    room_origins_sql!(),
+    r#")
+       )"#
+);
+
 pub(crate) fn unsealed_room_runs_sql() -> String {
     format!(
         "{} INTERSECT SELECT value FROM json_each(?3)",

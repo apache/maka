@@ -34,6 +34,7 @@ import {
   highlightForPart,
   rangesForPart,
   resolveActiveFindIndex,
+  resolveRemoteRevealOutcome,
   resolveStepAfterLoadMore,
   searchMatchBackground,
   shouldLoadMoreOnStep,
@@ -576,4 +577,78 @@ test('findLoadedTargetIndex resolves only the revealed target and rejects unrela
   // Entry-only targets (such as Room or Baka outbox entries) resolve by entryKey and reject misses.
   assert.equal(findLoadedTargetIndex({ items, preferredEntryKey: 'row_target' }), 2);
   assert.equal(findLoadedTargetIndex({ items, preferredEntryKey: 'baka/missing' }), -1);
+});
+
+test('resolveRemoteRevealOutcome keeps unavailable/partial loads retryable and rejects only confirmed misses', () => {
+  const index = buildConversationFindIndex([
+    {
+      entryKey: 'row_target',
+      ownerKey: 'row_target',
+      rowId: 'row_target',
+      segmentKey: 'plain',
+      ranges: [
+        { start: 0, end: 6 },
+        { start: 12, end: 18 },
+      ],
+    },
+  ]);
+  const remoteOnly = buildUnifiedFindItems(
+    [],
+    [{ key: 'remote:1', placement: 'before', target: 'r1' }],
+  );
+  const loadedItems = buildUnifiedFindItems(index.matches, []);
+
+  // Transient history load failure (e.g. resetHistory returning false) must stay retryable.
+  assert.deepEqual(
+    resolveRemoteRevealOutcome({
+      result: { kind: 'unavailable' },
+      items: remoteOnly,
+    }),
+    { kind: 'retryable' },
+  );
+
+  // Confirmed non-visible row (e.g. hidden in Chat/Baka or deleted in Room) is rejected.
+  assert.deepEqual(
+    resolveRemoteRevealOutcome({
+      result: { kind: 'not_visible' },
+      items: remoteOnly,
+    }),
+    { kind: 'reject' },
+  );
+
+  // Complete reveal with no visible local match on that row is a confirmed text mismatch -> reject.
+  assert.deepEqual(
+    resolveRemoteRevealOutcome({
+      result: { kind: 'revealed', entryKey: 'row_other', rowId: 'row_other' },
+      items: loadedItems,
+    }),
+    { kind: 'reject' },
+  );
+
+  // Partial (unhydrated large row) reveal without local match stays retryable rather than rejected.
+  assert.deepEqual(
+    resolveRemoteRevealOutcome({
+      result: { kind: 'revealed', entryKey: 'row_other', rowId: 'row_other', partial: true },
+      items: loadedItems,
+    }),
+    { kind: 'retryable' },
+  );
+
+  // Complete reveal matching the revealed row locates the exact match (respecting direction).
+  assert.deepEqual(
+    resolveRemoteRevealOutcome({
+      result: { kind: 'revealed', entryKey: 'row_target', rowId: 'row_target' },
+      items: loadedItems,
+      preferLastInPreferred: false,
+    }),
+    { kind: 'located', index: 0 },
+  );
+  assert.deepEqual(
+    resolveRemoteRevealOutcome({
+      result: { kind: 'revealed', entryKey: 'row_target', rowId: 'row_target' },
+      items: loadedItems,
+      preferLastInPreferred: true,
+    }),
+    { kind: 'located', index: 1 },
+  );
 });

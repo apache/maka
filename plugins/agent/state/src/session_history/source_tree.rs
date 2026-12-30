@@ -35,10 +35,13 @@ use maka_agent_facts::{
 #[cfg(test)]
 pub(crate) use queries::{
     BAKA_RUN_SLEPT_INDEXED_SQL, BAKA_RUN_SLEPT_LEGACY_SQL, BAKA_TURN_ASSISTANT_PHASE_SQL,
-    COMPLETED_WORK_AGGREGATE_SQL, FINAL_ATTEMPT_AT_SQL, ROOM_USER_SQL, TERMINATED_AT_SQL,
-    TRANSCRIPT_CELL_SQL, live_positions_sql, unsealed_room_runs_sql,
+    COMPLETED_WORK_AGGREGATE_SQL, FINAL_ATTEMPT_AT_SQL, TERMINATED_AT_SQL, live_positions_sql,
+    unsealed_room_runs_sql,
 };
 use queries::{HasRunToolUpdate, Latest, LivePositions, LiveToolPositions, RequestAt};
+pub(crate) use queries::{
+    ROOM_ONLY_RUN_SQL, ROOM_ONLY_TURN_SQL, ROOM_USER_SQL, TRANSCRIPT_CELL_SQL,
+};
 use rusqlite::{OptionalExtension, params};
 use snapshot::{Snapshot, SnapshotSources, Source};
 use std::sync::Arc;

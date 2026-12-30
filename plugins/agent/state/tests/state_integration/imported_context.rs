@@ -85,6 +85,7 @@ async fn assert_context(snapshot: &Snapshot, _root: &RootStore, _owner: &RunOwne
                 whole_word: false,
                 include_internal: false,
                 fields: None,
+                transcript_filter: Default::default(),
             },
             CancellationToken::new(),
         )

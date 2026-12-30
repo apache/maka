@@ -78,7 +78,6 @@ pub(super) struct Cache {
     step_groups: Vec<(Option<TurnKey>, StepGroupExtent)>,
     completed: std::collections::BTreeMap<RunId, Option<CompletedWork>>,
     folded_work: std::collections::BTreeMap<RunId, wire::FoldedWork>,
-    chat_visible_turns: BTreeMap<TurnKey, bool>,
     pub chat: bool,
     pub baka_history: bool,
     pub include_thinking: bool,
@@ -972,82 +971,23 @@ async fn selected_matches_visible_chat_query(
     ))
 }
 
-async fn turn_visible_in_chat(
-    tree: &SourceTree,
-    chunk: &wire::Chunk,
-    transcript_filter: Option<&maka_agent_state::session_history::source_tree::TranscriptFilter>,
-    cache: &mut Cache,
-) -> Result<bool, String> {
-    let Some(filter) = transcript_filter else {
-        return Ok(true);
-    };
-    let key = turn_key(chunk);
-    if let Some(ref key) = key
-        && let Some(&cached) = cache.chat_visible_turns.get(key)
-    {
-        return Ok(cached);
-    }
-    let probe = match &chunk.position {
-        wire::HistoryRowAddress::Live { sequence, fact, .. } => wire::HistoryRowAddress::Live {
-            sequence: *sequence,
-            fact: *fact,
-            item_index: 0,
-        },
-        wire::HistoryRowAddress::Snapshot {
-            path,
-            snapshot,
-            sequence,
-            fact,
-            ..
-        } => wire::HistoryRowAddress::Snapshot {
-            path: path.clone(),
-            snapshot: *snapshot,
-            sequence: *sequence,
-            fact: *fact,
-            item_index: 0,
-        },
-        wire::HistoryRowAddress::Imported { .. } => chunk.position.clone(),
-    };
-    let visible = tree
-        .transcript_positions(Some(probe.clone()), false, true, 1, None, filter.clone())
-        .await
-        .map_err(|error| error.to_string())?
-        .first()
-        .is_some_and(|first| first.address == probe);
-    if let Some(key) = key {
-        cache.chat_visible_turns.insert(key, visible);
-    }
-    Ok(visible)
-}
-
 async fn chat_mode_allows_selected(
-    tree: &SourceTree,
     selected: &Selected,
     mode: ui::HistorySearchChatMode,
-    transcript_filter: Option<&maka_agent_state::session_history::source_tree::TranscriptFilter>,
     query_filter: Option<SearchQueryFilter<'_>>,
-    cache: &mut Cache,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<bool, String> {
     if !chat_mode_allows_chunk_role(&selected.row.chunk, mode) {
         return Ok(false);
     }
-    if !selected_matches_visible_chat_query(selected, query_filter, stop).await? {
-        return Ok(false);
-    }
-    turn_visible_in_chat(tree, &selected.row.chunk, transcript_filter, cache).await
+    selected_matches_visible_chat_query(selected, query_filter, stop).await
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Search anchor resolution checks chat mode, transcript turn visibility, visible query text, and shared cache"
-)]
 pub(super) async fn search_anchor(
     tree: &SourceTree,
     address: &wire::HistoryRowAddress,
     order: wire::HistoryOrder,
     chat_mode: Option<ui::HistorySearchChatMode>,
-    transcript_filter: Option<&maka_agent_state::session_history::source_tree::TranscriptFilter>,
     query_filter: Option<SearchQueryFilter<'_>>,
     cache: &mut Cache,
     stop: &tokio_util::sync::CancellationToken,
@@ -1087,16 +1027,7 @@ pub(super) async fn search_anchor(
     let selected = project_item(tree, address, order, item, cache, false, stop).await?;
     if selected.row.visible {
         if let Some(mode) = chat_mode
-            && !chat_mode_allows_selected(
-                tree,
-                &selected,
-                mode,
-                transcript_filter,
-                query_filter,
-                cache,
-                stop,
-            )
-            .await?
+            && !chat_mode_allows_selected(&selected, mode, query_filter, stop).await?
         {
             return Ok(None);
         }
@@ -1108,16 +1039,7 @@ pub(super) async fn search_anchor(
     if let Some(position) = selected.row.continuation {
         let first = unpaired_without_media(tree, &position, None, cache, stop).await?;
         if let Some(mode) = chat_mode
-            && !chat_mode_allows_selected(
-                tree,
-                &first,
-                mode,
-                transcript_filter,
-                query_filter,
-                cache,
-                stop,
-            )
-            .await?
+            && !chat_mode_allows_selected(&first, mode, query_filter, stop).await?
         {
             return Ok(None);
         }

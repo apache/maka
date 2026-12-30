@@ -130,3 +130,44 @@ fn room_find_cross_screen_jump_preserves_auto_expanded_long_message_after_cell_r
     )
     .unwrap();
 }
+
+#[test]
+fn room_find_keeps_remote_hit_retryable_after_failed_history_read() {
+    let mut app = start_fixture();
+    app.wait_for("text:/Latest check: RECYCLE_TAIL_NEEDLE_ALPHA/")
+        .unwrap();
+
+    app.send_host_event("fixture-cmd", "open-find".into())
+        .unwrap();
+    app.wait_for("label:Find in conversation").unwrap();
+    app.type_text("label:Find in conversation", "REMOTE_RETRY_NEEDLE")
+        .unwrap();
+
+    // Remote-only hit starts unrevealed (0/1).
+    app.wait_for("text:0/1").unwrap();
+
+    // First Next triggers a transient history read failure; the remote hit must stay
+    // retryable (count remains 0/1! rather than dropping to 0).
+    app.press("role:button[Next match]").unwrap();
+    app.wait_for("text:0/1!").unwrap();
+
+    // Second Next retries the history read, loads rm_0, and focuses match 1/1.
+    app.press("role:button[Next match]").unwrap();
+    app.wait_for("text:1/1").unwrap();
+    app.wait_for("text:/Recovered remote needle: REMOTE_RETRY_NEEDLE/")
+        .unwrap();
+
+    // Confirmed missing remote hit (around_message succeeded without containing rm_missing)
+    // is excluded cleanly rather than looping forever.
+    let mut app2 = start_fixture();
+    app2.wait_for("text:/Latest check: RECYCLE_TAIL_NEEDLE_ALPHA/")
+        .unwrap();
+    app2.send_host_event("fixture-cmd", "open-find".into())
+        .unwrap();
+    app2.wait_for("label:Find in conversation").unwrap();
+    app2.type_text("label:Find in conversation", "REMOTE_MISSING_NEEDLE")
+        .unwrap();
+    app2.wait_for("text:0/1").unwrap();
+    app2.press("role:button[Next match]").unwrap();
+    app2.wait_for("text:Search failed").unwrap();
+}

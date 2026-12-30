@@ -3239,8 +3239,8 @@ export function RoomTimeline(props: {
     messageId: string,
     searchQuery?: string,
     isCurrent: () => boolean = () => true,
-  ): Promise<boolean> => {
-    if (!isCurrent()) return false;
+  ): Promise<'located' | 'missing' | 'unavailable'> => {
+    if (!isCurrent()) return 'unavailable';
     cancelRoomRestore();
     const revealAction = planRoomMessageReveal(roomLayout(), {
       pluginSpaceActive: pluginSpaceActive(),
@@ -3254,14 +3254,16 @@ export function RoomTimeline(props: {
       localEscapedToChat.set(true);
     }
     try {
-      let located = false;
+      const outcome: { status: 'located' | 'missing' | 'unavailable' } = {
+        status: 'unavailable',
+      };
       await runTimeline(async () => {
         if (!alive || !isCurrent()) return;
         if (!map().has(messageId)) {
           const page = await read({ kind: 'around_message', messageId });
           if (!alive || !isCurrent()) return;
           const hasTarget = page.items.some((item) => item.id === messageId);
-          located = hasTarget;
+          outcome.status = hasTarget ? 'located' : 'missing';
           if (hasTarget) {
             pendingScrollId = messageId;
             if (page.after !== null) atEnd.set(false);
@@ -3271,13 +3273,14 @@ export function RoomTimeline(props: {
           }
           publish(page, 'replace');
         } else {
-          located = true;
+          outcome.status = 'located';
           if (!scrollToMessage(messageId)) {
             pendingScrollId = messageId;
           }
         }
       });
-      if (located && alive && isCurrent()) {
+      if (!alive || !isCurrent()) return 'unavailable';
+      if (outcome.status === 'located') {
         flashHighlight(messageId);
         if (searchQuery?.trim()) {
           roomFind.openFind({
@@ -3288,11 +3291,11 @@ export function RoomTimeline(props: {
           });
         }
       }
-      return located && alive && isCurrent();
+      return outcome.status;
     } catch (reason) {
       if (pendingScrollId === messageId) pendingScrollId = null;
       if (alive && isCurrent()) error.set(reasonText(reason));
-      return false;
+      return 'unavailable';
     }
   };
 
@@ -3472,11 +3475,12 @@ export function RoomTimeline(props: {
       if (!scrollToMessage(match.entryKey)) pendingScrollId = match.entryKey;
     },
     revealRemote: async (messageId, _delta, isCurrent) => {
-      if (!isCurrent()) return null;
-      const located = await focusMessage(messageId, undefined, isCurrent);
-      if (!located || !isCurrent()) return null;
+      if (!isCurrent()) return { kind: 'unavailable' };
+      const status = await focusMessage(messageId, undefined, isCurrent);
+      if (!isCurrent() || status === 'unavailable') return { kind: 'unavailable' };
+      if (status === 'missing') return { kind: 'not_visible' };
       messageExpanded(messageId).set(true);
-      return { entryKey: messageId };
+      return { kind: 'revealed', entryKey: messageId };
     },
     loadMoreRemote: async () => {
       if (!alive || !roomRemoteQuery || roomRemoteCursor === null || roomRemoteSearching()) {
@@ -4816,10 +4820,10 @@ export function RoomTimeline(props: {
                         sameDayAsPrev() &&
                         isSameDayGroupContinuation(prev(), message(), seatId),
                     );
-                  const bindSearch = computed(() => roomFind.bindOwner(message().id));
-                  return (
-                    <View style={{ width: '100%', maxWidth: 912, alignSelf: 'center' }}>
-                      <RoomMessageRow
+                    const bindSearch = computed(() => roomFind.bindOwner(message().id));
+                    return (
+                      <View style={{ width: '100%', maxWidth: 912, alignSelf: 'center' }}>
+                        <RoomMessageRow
                           guest={guest}
                           sessionId={props.sessionId}
                           avatarId={avatarId}

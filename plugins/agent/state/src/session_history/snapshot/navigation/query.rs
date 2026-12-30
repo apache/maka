@@ -29,6 +29,7 @@ pub(in crate::session_history) struct FindInput {
     pub whole_word: bool,
     pub include_internal: bool,
     pub fields: Option<Vec<Field>>,
+    pub transcript_filter: crate::session_history::source_tree::TranscriptFilter,
     pub work: crate::recall::FindWork,
 }
 pub(in crate::session_history) struct LocalFound {

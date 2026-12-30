@@ -50,19 +50,11 @@ pub(crate) async fn search(
             })
             .collect::<Vec<_>>()
     });
-    let mut request = SourceFind {
-        after: input.after,
-        query: input.query,
-        case_sensitive: input.case_sensitive,
-        whole_word: input.whole_word,
-        include_internal: input.include_internal,
-        fields,
-    };
     let transcript_filter = match input.chat_mode {
         Some(ui::HistorySearchChatMode::Ordinary) => {
-            Some(maka_agent_state::session_history::source_tree::TranscriptFilter::Chat)
+            maka_agent_state::session_history::source_tree::TranscriptFilter::Chat
         }
-        Some(ui::HistorySearchChatMode::Baka) => Some(
+        Some(ui::HistorySearchChatMode::Baka) => {
             match owner
                 .baka_chat_send_user_turns(&input.session_id, &scope.cancellation)
                 .await?
@@ -73,9 +65,18 @@ pub(crate) async fn search(
                     }
                 }
                 None => maka_agent_state::session_history::source_tree::TranscriptFilter::Chat,
-            },
-        ),
-        None => None,
+            }
+        }
+        None => maka_agent_state::session_history::source_tree::TranscriptFilter::All,
+    };
+    let mut request = SourceFind {
+        after: input.after,
+        query: input.query,
+        case_sensitive: input.case_sensitive,
+        whole_word: input.whole_word,
+        include_internal: input.include_internal,
+        fields,
+        transcript_filter,
     };
     let mut cache = source::Cache::default();
     let page = loop {
@@ -95,7 +96,6 @@ pub(crate) async fn search(
                 &found.position,
                 found.order,
                 input.chat_mode,
-                transcript_filter.as_ref(),
                 Some(query_filter),
                 &mut cache,
                 &scope.cancellation,

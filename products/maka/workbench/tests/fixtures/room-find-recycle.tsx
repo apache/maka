@@ -124,9 +124,24 @@ function buildMessages(): AgentRoomMessage[] {
 }
 
 const MESSAGES = buildMessages();
+const REMOTE_RETRY_MESSAGE: AgentRoomMessage = {
+  id: 'rm_0',
+  sequence: 0,
+  at: 1_699_999_940_000,
+  author: { kind: 'human' },
+  content: {
+    text: 'Recovered remote needle: REMOTE_RETRY_NEEDLE',
+    attachments: [],
+  },
+  mentions: [],
+  reactions: [],
+  pinned: false,
+  deliveryStates: [],
+};
 
 function Fixture() {
   installWorkbenchLocaleCatalog();
+  let remoteRetryAttempts = 0;
 
   let openFindHandler: (() => boolean) | null = null;
   shell.on('fixture-cmd', (cmd: unknown) => {
@@ -146,7 +161,7 @@ function Fixture() {
   const host = {
     rootId: 'local-root',
     session: () => clientStub(),
-    query: async (_endpoint: string, method: string) => {
+    query: async (_endpoint: string, method: string, input?: Record<string, unknown>) => {
       if (method === 'roles') return { revision: 0, roles: [], writableLocations: [] };
       if (method === 'roomState') {
         return {
@@ -158,13 +173,54 @@ function Fixture() {
         };
       }
       if (method === 'history') {
+        const position = input?.position as { kind?: string; messageId?: string } | undefined;
+        if (position?.kind === 'around_message' && position.messageId === 'rm_0') {
+          remoteRetryAttempts += 1;
+          if (remoteRetryAttempts === 1) {
+            throw new Error('transient history failure');
+          }
+          return {
+            kind: 'room',
+            page: {
+              items: [REMOTE_RETRY_MESSAGE, ...MESSAGES.slice(0, 5)],
+              participants: MEMBERS,
+              through: MESSAGES.length,
+              before: null,
+              after: 'rm_5',
+            },
+          };
+        }
+        if (position?.kind === 'around_message' && position.messageId === 'rm_missing') {
+          return {
+            kind: 'room',
+            page: {
+              items: MESSAGES,
+              participants: MEMBERS,
+              through: MESSAGES.length,
+              before: 'rm_1',
+              after: null,
+            },
+          };
+        }
+        if (position?.kind === 'before_message') {
+          return {
+            kind: 'room',
+            page: {
+              items: [],
+              participants: MEMBERS,
+              through: MESSAGES.length,
+              before: null,
+              after: null,
+            },
+          };
+        }
         return {
           kind: 'room',
           page: {
             items: MESSAGES,
             participants: MEMBERS,
             through: MESSAGES.length,
-            before: null,
+            before: 'rm_1',
             after: null,
           },
         };
@@ -198,6 +254,36 @@ function Fixture() {
         };
       }
       if (method === 'roomSearch') {
+        const q = typeof input?.query === 'string' ? input.query : '';
+        if (q === 'REMOTE_RETRY_NEEDLE') {
+          return {
+            items: [
+              {
+                message: REMOTE_RETRY_MESSAGE,
+                snippet: 'Recovered remote needle: REMOTE_RETRY_NEEDLE',
+              },
+            ],
+            nextBeforeSequence: null,
+          };
+        }
+        if (q === 'REMOTE_MISSING_NEEDLE') {
+          return {
+            items: [
+              {
+                message: {
+                  ...REMOTE_RETRY_MESSAGE,
+                  id: 'rm_missing',
+                  content: {
+                    text: 'Deleted remote needle: REMOTE_MISSING_NEEDLE',
+                    attachments: [],
+                  },
+                },
+                snippet: 'Deleted remote needle: REMOTE_MISSING_NEEDLE',
+              },
+            ],
+            nextBeforeSequence: null,
+          };
+        }
         return { items: [], nextBeforeSequence: null };
       }
       if (method === 'scheduledTasks') {
