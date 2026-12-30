@@ -126,7 +126,6 @@ struct Builder {
     rows: Vec<TurnRow>,
     entries: Vec<Entry>,
     replies: Vec<Reply>,
-    broken_off: Option<usize>,
     steps: HashMap<String, StepReplies>,
     newest_calls: HashMap<String, CallPlace>,
 }
@@ -188,7 +187,6 @@ impl Builder {
             rows: Vec::new(),
             entries: Vec::new(),
             replies: Vec::new(),
-            broken_off: None,
             steps: HashMap::new(),
             newest_calls: HashMap::new(),
         }
@@ -232,13 +230,9 @@ impl Builder {
                 self.replies[reply].say(kind, text);
             }
             Event::BrokeOff(text) => {
-                self.drop_broken_off();
                 let text = format!("{text}\n\n[Response stream ended before completion]");
-                self.broken_off = Some(self.entries.len());
-                self.entries.push(Entry::Message(Box::new(Message {
-                    origin,
-                    body: Body::Assistant(vec![text_part(TextKind::Text, text)]),
-                })));
+                let reply = self.start_reply(None, origin);
+                self.replies[reply].say(TextKind::Text, text);
             }
             Event::Called {
                 step,
@@ -281,7 +275,6 @@ impl Builder {
     }
 
     fn start_reply(&mut self, step: Option<String>, origin: Origin) -> usize {
-        self.drop_broken_off();
         let place = self.replies.len();
         self.entries.push(Entry::Reply(place));
         self.replies.push(Reply {
@@ -300,13 +293,6 @@ impl Builder {
                 .last = place;
         }
         place
-    }
-
-    /// 0.2 showed an answer that broke off only until the model answered again.
-    fn drop_broken_off(&mut self) {
-        if let Some(place) = self.broken_off.take() {
-            self.entries.remove(place);
-        }
     }
 
     fn into_turn(self) -> Turn {
