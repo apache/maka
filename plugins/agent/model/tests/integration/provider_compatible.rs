@@ -21,6 +21,7 @@ mod discovery;
 
 use std::{sync::Arc, time::Duration};
 
+use maka_agent_facts::model::ModelEvent;
 use maka_agent_facts::model::ModelFinishReason;
 use maka_agent_facts::model::ModelPart;
 use maka_agent_facts::model::ModelStep;
@@ -522,7 +523,15 @@ async fn a_failure_reported_inside_a_responses_stream_keeps_its_cause_and_usage(
         ),
         (
             incomplete("reasoning_deadline_exceeded"),
-            "provider failed (Withheld): the model provider ended this response with an unrecognized finish reason (reasoning_deadline_exceeded)",
+            "provider failed (StreamTruncated): the model provider cut this response short (reasoning_deadline_exceeded)",
+        ),
+        (
+            incomplete("max_messages"),
+            "provider failed (StreamTruncated): the model provider cut this response short (max_messages)",
+        ),
+        (
+            incomplete("something_new"),
+            "provider failed (Withheld): the model provider ended this response with an unrecognized finish reason (something_new)",
         ),
         (
             failed("server_is_overloaded"),
@@ -562,6 +571,55 @@ async fn a_failure_reported_inside_a_responses_stream_keeps_its_cause_and_usage(
             "{expected}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finished_provider_search_is_kept_when_the_answer_is_withheld() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let executor = ModelExecutor::new(Duration::from_secs(10)).unwrap();
+    let search = |status| json!({"type":"web_search_call","id":"search","status":status});
+    let serve = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        body(&mut socket).await;
+        let stream = [
+            json!({"type":"response.output_item.added","item":search("in_progress")}),
+            json!({"type":"response.incomplete","response":{
+                "incomplete_details":{"reason":"content_filter"},"output":[search("completed")]
+            }}),
+        ]
+        .map(|event| format!("data: {event}\n\n"))
+        .concat();
+        response(&mut socket, 200, &stream).await;
+    };
+    let mut request = request(&url);
+    request.provider.kind = ProviderKind::OpenaiResponses;
+    let drain = async {
+        let mut stream = executor
+            .stream(request, CancellationToken::new())
+            .await
+            .unwrap();
+        let mut settled = false;
+        let error = loop {
+            match stream.next().await.expect("the response fails") {
+                Ok(event) => {
+                    settled |= matches!(
+                        event.event,
+                        ModelEvent::ProviderToolResult { id, is_error: false, .. } if id == "search"
+                    );
+                }
+                Err(error) => break error,
+            }
+        };
+        stream.cancel_and_wait().await.unwrap();
+        (settled, error.to_string())
+    };
+    let ((settled, error), ()) = tokio::join!(drain, serve);
+    assert!(settled, "the result of the search comes before the error");
+    assert_eq!(
+        error,
+        "provider failed (Withheld): the model provider refused to return this response (content_filter)"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

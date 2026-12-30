@@ -438,6 +438,7 @@ pub struct Decoder {
     pending_effects: HashSet<String>,
     pending_receipts: BTreeMap<String, HostedItem>,
     receipt_ids: HashSet<String>,
+    stopped: Option<Error>,
 }
 impl Decoder {
     pub fn new(reasoning: ReasoningMode, search_name: Option<String>) -> Self {
@@ -456,11 +457,17 @@ impl Decoder {
             pending_effects: HashSet::new(),
             pending_receipts: BTreeMap::new(),
             receipt_ids: HashSet::new(),
+            stopped: None,
             search_name,
         }
     }
     pub fn finished(&self) -> bool {
         self.finished
+    }
+    /// Why the provider ended the response early, if the last event said so. The events that
+    /// came with it are still valid and come first.
+    pub fn take_stopped(&mut self) -> Option<Error> {
+        self.stopped.take()
     }
     pub fn end(&self) -> Result<()> {
         if self.finished {
@@ -1249,10 +1256,10 @@ impl Decoder {
                     None => incomplete,
                     Some("max_output_tokens") => true,
                     Some(reason) => {
-                        return Err(Error::Withheld {
-                            reason: reason.to_owned(),
-                            replay_safe: self.replay_safe,
-                        });
+                        let reason = reason.to_owned();
+                        self.settle_provider_work(response.output, &mut out)?;
+                        self.stopped = Some(self.stopped_by(reason));
+                        return Ok(out);
                     }
                 };
                 // Terminal output may repeat already-finalized items or contain
@@ -1271,12 +1278,7 @@ impl Decoder {
                     let template = replay.remove(item.identity()?.0);
                     self.final_item(item, template, &mut out)?;
                 }
-                for (_, call) in std::mem::take(&mut self.pending_receipts) {
-                    // The provider confirmed completion even when it omitted a separate output.
-                    if let Some(is_error) = call.settlement() {
-                        self.settle_hosted(call, None, is_error, &mut out);
-                    }
-                }
+                self.settle_receipts(&mut out);
                 if self.items.len() != self.done.len() || !self.open.is_empty() {
                     return Err(Self::invalid("Responses completed with unfinished output"));
                 }
@@ -1298,6 +1300,56 @@ impl Decoder {
             Event::Other => {}
         }
         Ok(out)
+    }
+    /// Reports what the provider already ran in a response that it doesn't finish.
+    fn settle_provider_work(
+        &mut self,
+        output: Vec<Item>,
+        out: &mut Vec<OutputEvent>,
+    ) -> Result<()> {
+        for item in output {
+            if !matches!(item, Item::Search { .. } | Item::Hosted(_)) {
+                continue;
+            }
+            let Some(item) = self.take_call(item, true, out) else {
+                continue;
+            };
+            self.observe(&item, false, out)?;
+            if !self.done.contains(item.identity()?.0) {
+                self.final_item(item, None, out)?;
+            }
+        }
+        self.settle_receipts(out);
+        Ok(())
+    }
+    fn settle_receipts(&mut self, out: &mut Vec<OutputEvent>) {
+        for (_, call) in std::mem::take(&mut self.pending_receipts) {
+            // The provider confirmed completion even when it omitted a separate output.
+            if let Some(is_error) = call.settlement() {
+                self.settle_hosted(call, None, is_error, out);
+            }
+        }
+    }
+    fn stopped_by(&self, reason: String) -> Error {
+        // These cut the response short without refusing it.
+        let message = match reason.as_str() {
+            "max_messages" => "the model provider cut this response short (max_messages)",
+            "steered" => "the model provider cut this response short (steered)",
+            "reasoning_deadline_exceeded" => {
+                "the model provider cut this response short (reasoning_deadline_exceeded)"
+            }
+            _ => {
+                return Error::Withheld {
+                    reason,
+                    replay_safe: self.replay_safe,
+                };
+            }
+        };
+        Error::Truncated {
+            message,
+            replay_safe: self.replay_safe,
+            retained_output_safe: self.retained_output_safe(),
+        }
     }
     fn provider(
         &self,
@@ -1721,7 +1773,7 @@ mod tests {
         for usage in [json!({"output_tokens":12}), Value::Null] {
             let mut decoder = Decoder::new(ReasoningMode::Encrypted, None);
             let mut observed = None;
-            let error = decoder
+            let events = decoder
                 .push_with_terminal_usage(
                     json!({
                         "type":"response.incomplete","response":{
@@ -1730,8 +1782,11 @@ mod tests {
                     }),
                     |usage| observed = Some(usage.clone()),
                 )
-                .unwrap_err();
-            assert!(matches!(error, Error::Withheld { reason, .. } if reason == "content_filter"));
+                .unwrap();
+            assert!(events.is_empty());
+            assert!(
+                matches!(decoder.take_stopped(), Some(Error::Withheld { reason, .. }) if reason == "content_filter")
+            );
             assert_eq!(
                 observed.map(|u| (u.input, u.output)),
                 usage.is_object().then_some((None, Some(12)))
@@ -1962,6 +2017,49 @@ mod tests {
                     ..
                 })
             ));
+        }
+    }
+
+    #[test]
+    fn stopped_responses_report_what_the_provider_already_ran() {
+        for reason in ["content_filter", "reasoning_deadline_exceeded"] {
+            for (status, settled) in [
+                ("in_progress", None),
+                ("completed", Some(false)),
+                ("failed", Some(true)),
+            ] {
+                let mut decoder = Decoder::new(ReasoningMode::Encrypted, None);
+                decoder.push(json!({"type":"response.output_item.added","item":{"type":"web_search_call","id":"search","status":"in_progress"}})).unwrap();
+                let events = decoder
+                    .push(json!({"type":"response.incomplete","response":{
+                        "incomplete_details":{"reason":reason},
+                        "output":[{"type":"web_search_call","id":"search","status":status}]
+                    }}))
+                    .unwrap();
+                match (settled, &events[..]) {
+                    (None, []) => {}
+                    (Some(failed), [OutputEvent::ToolResult { id, is_error, .. }]) => {
+                        assert_eq!((id.as_str(), *is_error), ("search", failed));
+                    }
+                    _ => panic!("{reason} {status}: {events:?}"),
+                }
+                assert!(!decoder.finished());
+                match decoder.take_stopped().unwrap() {
+                    Error::Withheld { replay_safe, .. } => {
+                        assert_eq!((reason, replay_safe), ("content_filter", false));
+                    }
+                    Error::Truncated {
+                        replay_safe,
+                        retained_output_safe,
+                        ..
+                    } => {
+                        assert_eq!(reason, "reasoning_deadline_exceeded");
+                        assert!(!replay_safe);
+                        assert_eq!(retained_output_safe, settled.is_some());
+                    }
+                    error => panic!("{error:?}"),
+                }
+            }
         }
     }
 

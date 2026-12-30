@@ -137,7 +137,10 @@ async fn emit(
             result = sender.emit(event.into()) => result?,
         }
     }
-    Ok(())
+    match decoder.take_stopped() {
+        Some(error) => Err(failure(error, quota_scope)),
+        None => Ok(()),
+    }
 }
 #[allow(clippy::too_many_arguments)]
 async fn prepare_missing_file_retry(

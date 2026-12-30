@@ -153,7 +153,7 @@ pub enum Error {
         replay_safe: bool,
         retained_output_safe: bool,
     },
-    /// The provider ended the response for a reason other than its output limit.
+    /// The provider refused to go on, or gave a reason that nobody knows yet.
     Withheld {
         reason: String,
         replay_safe: bool,
