@@ -82,14 +82,7 @@ impl Handler for Service {
                 .map_err(|e| e.to_string())?;
             ticket.start();
             let result = owner.terminal_call(&name, input, &context).await;
-            let cleanup = match &result {
-                Err(ToolError::CleanupUnconfirmed(message)) => {
-                    owner.drain.cancel();
-                    Err(message.clone())
-                }
-                _ => Ok(()),
-            };
-            ticket.complete(cleanup);
+            ticket.complete(super::call_cleanup(&result));
             match result {
                 Ok(value) => Ok(value),
                 Err(ToolError::Failed(message) | ToolError::Io { message, .. }) => {

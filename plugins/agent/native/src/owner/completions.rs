@@ -155,18 +155,6 @@ enum Notice {
 
 pub(super) use maka_agent_facts::message::finished_run_identity;
 
-fn claim_retract_command_id(recipient: &str, worker_session: &str, run: RunId) -> FactId {
-    let mut hash = Sha256::new();
-    hash.update(b"session-read-claim");
-    hash.update(recipient.as_bytes());
-    hash.update([0]);
-    hash.update(worker_session.as_bytes());
-    hash.update([0]);
-    hash.update(run.as_uuid().as_bytes());
-    let bytes: [u8; 16] = hash.finalize()[..16].try_into().expect("SHA-256 prefix");
-    FactId::try_from(Uuid::from_bytes(bytes)).expect("non-nil claim command id")
-}
-
 pub(super) fn interaction_attention_identity(
     session_id: &str,
     run: RunId,
@@ -730,10 +718,6 @@ impl Owner {
         Ok(entries)
     }
 
-    /// Settle the completion notice for `(worker_session, run)` when `recipient` has already
-    /// read the finished tail via `SessionRead`. Uses the queue's sticky `RequestId` row as
-    /// the sole serialization point so a concurrent background sweep with an older watch
-    /// snapshot can never re-enqueue a retracted completion.
     pub(super) async fn claim_completion_on_session_read(
         self: &Arc<Self>,
         worker_session: &str,
@@ -744,9 +728,6 @@ impl Owner {
         if worker_session == recipient {
             return Ok(());
         }
-        // Check watches before queue.entry: background delivery always commits the queue row
-        // before deleting the watch, so observing no watch guarantees any delivered row is
-        // already visible to the subsequent queue lookup.
         if self
             .store
             .has_message_completions(&self.prefix, worker_session, recipient)
@@ -777,52 +758,32 @@ impl Owner {
             }
         }
         let request = RequestId(finished_run_identity(worker_session, run));
-        if self
-            .durable
-            .queue()
-            .entry(recipient.to_owned(), request.clone())
-            .await
-            .map_err(|error| error.to_string())?
-            .is_some()
-        {
-            self.retract_pending_completion(reader, worker_session, run, &request)
-                .await?;
-        }
-        Ok(())
-    }
-    async fn retract_pending_completion(
-        &self,
-        reader: &ExecutionIdentity,
-        worker_session: &str,
-        run: RunId,
-        request: &RequestId,
-    ) -> Result<(), String> {
-        let recipient = reader.session_id.as_str();
+        let wake = self.baka.is(recipient).then(|| {
+            RequestId(maka_agent_facts::message::worker_wake_identity(
+                worker_session,
+                run,
+            ))
+        });
         let queue = self.durable.queue();
-        let command_id = claim_retract_command_id(recipient, worker_session, run);
         let _ordered = self.runs.ordered(recipient).await;
         for _ in 0..4 {
-            let current = queue
-                .read(recipient.to_owned())
+            let Some((revision, claim)) = queue
+                .claimable_completion(recipient.to_owned(), request.clone(), wake.clone())
                 .await
-                .map_err(|error| error.to_string())?;
-            // Preserve user-Stop Held completions for the next Run; stop_queue bumps
-            // queue.revision when holding, so expected_revision CAS catches concurrent Stops.
-            if !current.entries.iter().any(|entry| {
-                entry.request.id == *request && !matches!(entry.placement, QueuePlacement::Held)
-            }) {
+                .map_err(|error| error.to_string())?
+            else {
                 return Ok(());
-            }
+            };
             match queue
                 .execute(
                     recipient.to_owned(),
                     QueueCommand {
-                        id: command_id,
+                        id: FactId::new(),
                         at: UnixMillis(now() as i64),
-                        expected_revision: current.revision,
+                        expected_revision: revision,
                         edit: QueueEdit::ClaimCompletion {
                             reader: reader.run_id,
-                            request: request.clone(),
+                            request: claim,
                         },
                     },
                     vec![],

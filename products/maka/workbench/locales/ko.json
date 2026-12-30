@@ -5415,5 +5415,8 @@
   "Remove as default Agent": "기본 Agent 해제",
   "Set as default Agent": "기본 Agent로 설정",
   "Mute notifications": "알림 음소거",
-  "Unmute notifications": "알림 음소거 해제"
+  "Unmute notifications": "알림 음소거 해제",
+  "Page not found: {title}": "페이지를 찾을 수 없음: {title}",
+  "Multiple pages match {target}": "{target}과(와) 일치하는 페이지가 여러 개 있습니다",
+  "{count} matches": "{count}개 일치"
 }

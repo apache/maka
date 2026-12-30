@@ -565,6 +565,8 @@ export function BakaChoiceCard(props: {
 
           <If when={Boolean(props.choices().allowOther) && !readOnly()}>
             <Input
+              multiline
+              submitBehavior="submit"
               value={draft().note}
               placeholder={tr('Add a note (optional)')}
               disabled={controlsDisabled()}
@@ -589,6 +591,7 @@ export function BakaChoiceCard(props: {
                 ...inputTextStyle,
                 alignSelf: 'stretch',
                 minHeight: isTerminal() ? 24 : 32,
+                maxHeight: 120,
                 paddingHorizontal: 10,
                 paddingVertical: isTerminal() ? 2 : 6,
                 borderRadius: inputBorderRadius(),

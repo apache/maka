@@ -5415,5 +5415,8 @@
   "Remove as default Agent": "Quitar como Agent predeterminado",
   "Set as default Agent": "Establecer como Agent predeterminado",
   "Mute notifications": "Silenciar notificaciones",
-  "Unmute notifications": "Activar notificaciones"
+  "Unmute notifications": "Activar notificaciones",
+  "Page not found: {title}": "Página no encontrada: {title}",
+  "Multiple pages match {target}": "Varias páginas coinciden con {target}",
+  "{count} matches": "{count} coincidencias"
 }

@@ -45,6 +45,7 @@ pub const GOAL_CONTROL_STOP: &str = "goal_control";
 pub const USER_STOP: &str = "user_requested_stop";
 pub const SESSION_STOP: &str = "session_requested_stop";
 pub const STEERING_INTERRUPT: &str = "steering_interrupt";
+pub const EXECUTOR_REPLACED: &str = "The external executor changed while the run was interrupted";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -365,6 +366,30 @@ impl QueueStore {
         request: RequestId,
     ) -> Result<Option<QueueEntry>, StoreError> {
         self.data.query(ReadEntry(session, request)).await
+    }
+    pub async fn claimable_completion(
+        &self,
+        session: String,
+        request: RequestId,
+        wake: Option<RequestId>,
+    ) -> Result<Option<(u64, RequestId)>, StoreError> {
+        self.data
+            .query(ClaimableCompletion {
+                session,
+                request,
+                wake,
+            })
+            .await
+    }
+    pub async fn worker_report_delivery(
+        &self,
+        session: String,
+        worker: String,
+        run: RunId,
+    ) -> Result<Option<RequestId>, StoreError> {
+        self.data
+            .query(WorkerReportDelivery(session, worker, run))
+            .await
     }
     pub async fn has_effective_entry(
         &self,
@@ -783,6 +808,26 @@ impl Query for ReadEntry {
     type Output = Option<QueueEntry>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         sql::entry(c, &self.0, &self.1)
+    }
+}
+struct ClaimableCompletion {
+    session: String,
+    request: RequestId,
+    wake: Option<RequestId>,
+}
+impl Query for ClaimableCompletion {
+    type Output = Option<(u64, RequestId)>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let revision = sql::revision(c, &self.session)?;
+        let request = sql::claimable_completion(c, &self.session, self.request, self.wake)?;
+        Ok(request.map(|request| (revision, request)))
+    }
+}
+struct WorkerReportDelivery(String, String, RunId);
+impl Query for WorkerReportDelivery {
+    type Output = Option<RequestId>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::worker_report_delivery(c, &self.0, &self.1, self.2)
     }
 }
 struct HasEffectiveEntry(String, RequestId);

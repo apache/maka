@@ -5415,5 +5415,8 @@
   "Remove as default Agent": "Снять Agent по умолчанию",
   "Set as default Agent": "Назначить Agent по умолчанию",
   "Mute notifications": "Отключить уведомления",
-  "Unmute notifications": "Включить уведомления"
+  "Unmute notifications": "Включить уведомления",
+  "Page not found: {title}": "Страница не найдена: {title}",
+  "Multiple pages match {target}": "Несколько страниц соответствуют {target}",
+  "{count} matches": "{count} совпадений"
 }
