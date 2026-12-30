@@ -56,6 +56,22 @@ pub enum ProfileAvatar {
     Amber,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "BakaWorkerPillsMode")]
+pub enum BakaWorkerPillsMode {
+    #[default]
+    Off,
+    WhenSidebarClosed,
+    Always,
+}
+
+impl BakaWorkerPillsMode {
+    pub fn is_off(&self) -> bool {
+        matches!(self, Self::Off)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BakaAppearance {
@@ -63,6 +79,8 @@ pub struct BakaAppearance {
     pub display_name: Option<String>,
     pub avatar: BakaAvatar,
     pub show_capsule_avatar: bool,
+    #[serde(default, skip_serializing_if = "BakaWorkerPillsMode::is_off")]
+    pub worker_pills_mode: BakaWorkerPillsMode,
 }
 
 impl Default for BakaAppearance {
@@ -71,6 +89,7 @@ impl Default for BakaAppearance {
             display_name: None,
             avatar: BakaAvatar::default(),
             show_capsule_avatar: true,
+            worker_pills_mode: BakaWorkerPillsMode::Off,
         }
     }
 }
@@ -683,5 +702,69 @@ impl BakaChoiceAutoExpire {
             Self::After3d => "3d",
             Self::After7d => "7d",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn baka_appearance_defaults_worker_pills_mode_to_off_and_omits_default_in_json() {
+        let appearance = BakaAppearance::default();
+        assert_eq!(appearance.worker_pills_mode, BakaWorkerPillsMode::Off);
+        assert_eq!(
+            serde_json::to_value(&appearance).unwrap(),
+            json!({
+                "avatar": { "kind": "preset", "shape": "classic", "color": "sky" },
+                "showCapsuleAvatar": true
+            })
+        );
+    }
+
+    #[test]
+    fn baka_appearance_deserializes_legacy_json_without_worker_pills_mode() {
+        let legacy = json!({
+            "displayName": "River",
+            "showCapsuleAvatar": false,
+            "avatar": { "kind": "preset", "shape": "sprout", "color": "sky" }
+        });
+        let decoded: BakaAppearance = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(decoded.worker_pills_mode, BakaWorkerPillsMode::Off);
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), legacy);
+    }
+
+    #[test]
+    fn baka_appearance_roundtrips_all_worker_pills_modes_and_rejects_invalid() {
+        for (wire, expected) in [
+            ("off", BakaWorkerPillsMode::Off),
+            (
+                "when_sidebar_closed",
+                BakaWorkerPillsMode::WhenSidebarClosed,
+            ),
+            ("always", BakaWorkerPillsMode::Always),
+        ] {
+            let input = json!({
+                "showCapsuleAvatar": true,
+                "workerPillsMode": wire,
+                "avatar": { "kind": "preset", "shape": "classic", "color": "sky" }
+            });
+            let decoded: BakaAppearance = serde_json::from_value(input).unwrap();
+            assert_eq!(decoded.worker_pills_mode, expected);
+            let encoded = serde_json::to_value(&decoded).unwrap();
+            if expected.is_off() {
+                assert!(encoded.get("workerPillsMode").is_none());
+            } else {
+                assert_eq!(encoded["workerPillsMode"], json!(wire));
+            }
+        }
+
+        let invalid = json!({
+            "showCapsuleAvatar": true,
+            "workerPillsMode": "sometimes",
+            "avatar": { "kind": "preset", "shape": "classic", "color": "sky" }
+        });
+        assert!(serde_json::from_value::<BakaAppearance>(invalid).is_err());
     }
 }

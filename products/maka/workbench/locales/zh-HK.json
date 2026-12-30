@@ -668,5 +668,7 @@
   "Room agents that will also be deleted ({count})": "亦會刪除 {count} 個房間專屬 Agent。",
   "Others collaborating in this room ({count})": "房間內仍有 {count} 人正在協作。",
   "Group tasks": "整合任務",
-  "Linked choices": "已連結的選擇卡"
+  "Linked choices": "已連結的選擇卡",
+  "Show a compact row of active Baka workers above the composer.": "喺輸入框上方顯示一排精簡嘅活躍 Baka Worker 膠囊。",
+  "When sidebar is hidden": "側欄隱藏時顯示"
 }

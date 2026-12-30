@@ -92459,6 +92459,9 @@ export const contracts: {
                   showCapsuleAvatar: {
                     type: 'boolean',
                   },
+                  workerPillsMode: {
+                    $ref: '#/$defs/BakaWorkerPillsMode',
+                  },
                 },
                 additionalProperties: false,
                 required: ['avatar', 'showCapsuleAvatar'],
@@ -92514,6 +92517,10 @@ export const contracts: {
               BakaAvatarColor: {
                 type: 'string',
                 enum: ['sky', 'coral', 'mint', 'amber', 'grape', 'teal', 'berry', 'slate'],
+              },
+              BakaWorkerPillsMode: {
+                type: 'string',
+                enum: ['off', 'when_sidebar_closed', 'always'],
               },
               MemoryPolicy: {
                 type: 'object',
@@ -101502,6 +101509,9 @@ export const contracts: {
                   showCapsuleAvatar: {
                     type: 'boolean',
                   },
+                  workerPillsMode: {
+                    $ref: '#/$defs/BakaWorkerPillsMode',
+                  },
                 },
                 additionalProperties: false,
                 required: ['avatar', 'showCapsuleAvatar'],
@@ -101557,6 +101567,10 @@ export const contracts: {
               BakaAvatarColor: {
                 type: 'string',
                 enum: ['sky', 'coral', 'mint', 'amber', 'grape', 'teal', 'berry', 'slate'],
+              },
+              BakaWorkerPillsMode: {
+                type: 'string',
+                enum: ['off', 'when_sidebar_closed', 'always'],
               },
               MemoryPolicy: {
                 type: 'object',
@@ -105346,6 +105360,9 @@ export const contracts: {
                   showCapsuleAvatar: {
                     type: 'boolean',
                   },
+                  workerPillsMode: {
+                    $ref: '#/$defs/BakaWorkerPillsMode',
+                  },
                 },
                 additionalProperties: false,
                 required: ['avatar', 'showCapsuleAvatar'],
@@ -105401,6 +105418,10 @@ export const contracts: {
               BakaAvatarColor: {
                 type: 'string',
                 enum: ['sky', 'coral', 'mint', 'amber', 'grape', 'teal', 'berry', 'slate'],
+              },
+              BakaWorkerPillsMode: {
+                type: 'string',
+                enum: ['off', 'when_sidebar_closed', 'always'],
               },
               MemoryPolicy: {
                 type: 'object',

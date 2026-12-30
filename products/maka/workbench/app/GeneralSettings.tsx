@@ -26,10 +26,12 @@ import { colorScheme, Image, inputAction, platform, signal, Text, View, windowSi
 import { Menu, MenuItem, Select } from 'nsh/base';
 import type {
   BakaChoiceAutoExpire,
+  BakaWorkerPillsMode,
   LanguagePreference,
   ProfileAvatar as Avatar,
   SettingsAssistantPreferences,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import { resolveBakaWorkerPillsMode } from './bakaAppearance';
 import { currentLocale, tr, type MessageKey } from './locale';
 import { assistantLanguages, type GeneralSettingsOwner } from './generalSettingsState.ts';
 import { ComposerToolbarSettings } from './ComposerToolbarSettings';
@@ -328,6 +330,25 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner }) {
                   owner.bakaChoiceAutoExpire({
                     request: owner.action(),
                     value: value as BakaChoiceAutoExpire,
+                  })
+                }
+              />
+            </SettingsAnchor>
+            <SettingsAnchor id="baka-worker-pills">
+              <SettingsSelect
+                label={tr('Worker pills above composer')}
+                description={tr('Show a compact row of active Baka workers above the composer.')}
+                value={resolveBakaWorkerPillsMode(facts()?.bakaAppearance)}
+                disabled={owner.disabled()}
+                choices={[
+                  { value: 'off', title: tr('Off') },
+                  { value: 'when_sidebar_closed', title: tr('When sidebar is hidden') },
+                  { value: 'always', title: tr('Always') },
+                ]}
+                change={(value) =>
+                  owner.bakaWorkerPillsMode({
+                    request: owner.action(),
+                    mode: value as BakaWorkerPillsMode,
                   })
                 }
               />

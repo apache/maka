@@ -21,10 +21,18 @@ import type { Output } from './host';
 
 export type BakaAppearance = Output<'settings', 'assistantPreferences'>['bakaAppearance'];
 export type BakaAvatar = BakaAppearance['avatar'];
+export type BakaWorkerPillsMode = NonNullable<BakaAppearance['workerPillsMode']>;
 export type BakaVisualState = 'idle' | 'working' | 'waiting' | 'error';
+
+export function resolveBakaWorkerPillsMode(
+  appearance?: Pick<BakaAppearance, 'workerPillsMode'> | null,
+): BakaWorkerPillsMode {
+  return appearance?.workerPillsMode ?? 'off';
+}
 
 export const defaultBakaAppearance: BakaAppearance = {
   displayName: null,
   showCapsuleAvatar: true,
+  workerPillsMode: 'off',
   avatar: { kind: 'preset', shape: 'classic', color: 'sky' },
 };

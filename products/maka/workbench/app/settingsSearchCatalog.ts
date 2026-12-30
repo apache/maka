@@ -61,6 +61,11 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
       'Auto-dismiss pending choices',
       'baka baka choice expire dismiss auto close 选择卡 过期 自动关闭',
     ],
+    [
+      'baka-worker-pills',
+      'Worker pills above composer',
+      'baka worker pills composer tasks sidebar hidden active 胶囊 输入框上方 侧栏 活跃 任务',
+    ],
     ['workspace-instructions', 'Workspace instructions', '工作区指令'],
     ['global-instructions', 'Global instructions', '全局指令'],
     [

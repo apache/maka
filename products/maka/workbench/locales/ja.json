@@ -5340,5 +5340,8 @@
   "On-device audio stays local. Transcripts and your custom dictionary are sent to local connection {connection}.": "オンデバイス音声はローカルに留まります。文字起こしとカスタム辞書はローカル接続 {connection} に送信されます。",
   "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.": "音声はこのデバイスに留まりますが、文字起こしとカスタム辞書は整形のため {connection} に送信されます。",
   "Remove fillers, resolve self-corrections, refine terms, and add punctuation. Falls back to raw text if unavailable.": "言い淀みを除去し、言い直しを整理し、専門用語や句読点を整えます。利用できない場合は元の文字起こしをそのまま保持します。",
-  "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).": "文字起こし後に適用する優先表記（1 行に 1 語、最大 {max} 件、各 {maxChars} 文字まで）。"
+  "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).": "文字起こし後に適用する優先表記（1 行に 1 語、最大 {max} 件、各 {maxChars} 文字まで）。",
+  "Worker pills above composer": "入力欄の上の Worker ピル",
+  "Show a compact row of active Baka workers above the composer.": "入力欄の上にアクティブな Baka Worker をコンパクトに表示します。",
+  "When sidebar is hidden": "サイドバー非表示時のみ"
 }

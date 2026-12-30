@@ -1742,3 +1742,45 @@ fn task_board_and_pending_badge_toggle_symmetry() {
     app.wait_for(close_board).unwrap();
     assert!(app.screen().selected(close_board).unwrap());
 }
+
+#[test]
+fn worker_pills_respect_off_when_sidebar_closed_and_always_modes() {
+    let mut app = workbench();
+    app.wait_for(WAITING).unwrap();
+
+    let reminder = "role:button[Needs you]";
+
+    // Default mode is off: never shown, even when the left sidebar collapses.
+    assert!(!app.screen().matches("id:baka-worker-pills").unwrap());
+    app.press("id:sidebar-toggle").unwrap();
+    app.wait_for(reminder).unwrap();
+    app.wait_for_gone(WAITING, Duration::from_secs(2)).unwrap();
+    assert!(!app.screen().matches("id:baka-worker-pills").unwrap());
+
+    // when_sidebar_closed: visible while sidebar is hidden (replacing plain reminder), hidden once sidebar reopens.
+    app.send_host_event(
+        "worker-pills-mode",
+        serde_json::json!("when_sidebar_closed"),
+    )
+    .unwrap();
+    app.wait_for("id:baka-worker-pills").unwrap();
+    app.wait_for("id:baka-worker-pills >> role:button[Deploy staging, Needs you]")
+        .unwrap();
+    app.wait_for("id:baka-worker-pills >> role:button[Release notes, Working]")
+        .unwrap();
+    assert!(!app.screen().matches(reminder).unwrap());
+
+    app.press("id:sidebar-toggle").unwrap();
+    app.wait_for(WAITING).unwrap();
+    app.wait_for_gone("id:baka-worker-pills", Duration::from_secs(2))
+        .unwrap();
+
+    // always: visible even when the left sidebar is open, and clicking jumps to the worker.
+    app.send_host_event("worker-pills-mode", serde_json::json!("always"))
+        .unwrap();
+    app.wait_for("id:baka-worker-pills").unwrap();
+    app.press("id:baka-worker-pills >> role:button[Release notes, Working]")
+        .unwrap();
+    app.wait_for("id:record >> text:Record for Release notes")
+        .unwrap();
+}

@@ -5340,5 +5340,8 @@
   "On-device audio stays local. Transcripts and your custom dictionary are sent to local connection {connection}.": "Локальное аудио остаётся на устройстве. Расшифровки и пользовательский словарь отправляются в локальное подключение {connection}.",
   "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.": "Аудио остаётся на этом устройстве, но расшифровки и пользовательский словарь отправляются в {connection} для постобработки.",
   "Remove fillers, resolve self-corrections, refine terms, and add punctuation. Falls back to raw text if unavailable.": "Удаляет слова-паразиты, исправляет оговорки, уточняет термины и расставляет пунктуацию. При недоступности сохраняет исходный текст.",
-  "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).": "Предпочтительные написания после распознавания (по одному термину в строке, до {max} терминов, до {maxChars} символов каждый)."
+  "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).": "Предпочтительные написания после распознавания (по одному термину в строке, до {max} терминов, до {maxChars} символов каждый).",
+  "Worker pills above composer": "Капсулы воркеров над полем ввода",
+  "Show a compact row of active Baka workers above the composer.": "Показывать компактный ряд активных воркеров Baka над полем ввода.",
+  "When sidebar is hidden": "Когда боковая панель скрыта"
 }

@@ -5340,5 +5340,8 @@
   "On-device audio stays local. Transcripts and your custom dictionary are sent to local connection {connection}.": "El audio en el dispositivo permanece local. Las transcripciones y tu diccionario personalizado se envían a la conexión local {connection}.",
   "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.": "El audio permanece en este dispositivo, pero las transcripciones y tu diccionario personalizado se envían a {connection} para su pulido.",
   "Remove fillers, resolve self-corrections, refine terms, and add punctuation. Falls back to raw text if unavailable.": "Elimina muletillas, corrige rectificaciones, ajusta términos y añade puntuación. Si no está disponible, conserva el texto sin procesar.",
-  "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).": "Grafías preferidas aplicadas tras la transcripción (un término por línea, hasta {max} términos, {maxChars} caracteres cada uno)."
+  "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).": "Grafías preferidas aplicadas tras la transcripción (un término por línea, hasta {max} términos, {maxChars} caracteres cada uno).",
+  "Worker pills above composer": "Cápsulas de workers sobre el cuadro de entrada",
+  "Show a compact row of active Baka workers above the composer.": "Muestra una fila compacta de workers activos de Baka sobre el cuadro de entrada.",
+  "When sidebar is hidden": "Cuando la barra lateral está oculta"
 }

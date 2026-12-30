@@ -5340,5 +5340,8 @@
   "On-device audio stays local. Transcripts and your custom dictionary are sent to local connection {connection}.": "On-device audio stays local. Transcripts and your custom dictionary are sent to local connection {connection}.",
   "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.": "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.",
   "Remove fillers, resolve self-corrections, refine terms, and add punctuation. Falls back to raw text if unavailable.": "Remove fillers, resolve self-corrections, refine terms, and add punctuation. Falls back to raw text if unavailable.",
-  "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).": "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each)."
+  "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).": "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).",
+  "Worker pills above composer": "Worker pills above composer",
+  "Show a compact row of active Baka workers above the composer.": "Show a compact row of active Baka workers above the composer.",
+  "When sidebar is hidden": "When sidebar is hidden"
 }

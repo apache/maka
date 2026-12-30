@@ -18,7 +18,13 @@
  */
 
 import { host as nshHost, type JSX, mount, signal, Text, View } from 'nsh';
-import { defaultBakaAppearance, type BakaAppearance } from '../../app/bakaAppearance';
+import {
+  defaultBakaAppearance,
+  resolveBakaWorkerPillsMode,
+  type BakaAppearance,
+  type BakaWorkerPillsMode,
+} from '../../app/bakaAppearance';
+import { deriveBakaWorkerPills } from '../../app/bakaWorkerPillsCore';
 import { visualState, workbenchAvatar } from '../../app/bakaAvatarState';
 import { BakaCapsule, bakaCapsuleLayout } from '../../app/BakaCapsule';
 import type { WorkspaceBrowserFleet } from '../../app/ComputerFilterPopover';
@@ -587,6 +593,15 @@ function Fixture() {
   };
   const showCapsule = signal(false);
   nshHost.on('baka-capsule', () => showCapsule.set(true));
+  nshHost.on('worker-pills-mode', (value: unknown) => {
+    const mode = (
+      value === 'when_sidebar_closed' || value === 'always' ? value : 'off'
+    ) as BakaWorkerPillsMode;
+    void work.saveAppearance('local', {
+      ...work.appearance('local'),
+      workerPillsMode: mode,
+    });
+  });
   const sidebarVisible = signal(true);
   nshHost.on('sidebar-visible', (value: unknown) => sidebarVisible.set(value === true));
   nshHost.on('status-dot-scenario', () => {
@@ -714,6 +729,7 @@ function Fixture() {
             canOpenBeside,
             needsYou: () =>
               !expanded() && inbox() && work.items().some((item) => item.bucket === 'needs_you'),
+            sidebarShown: expanded,
             showSidebar: () => expanded.set(true),
           }}
         >
@@ -770,7 +786,20 @@ function Fixture() {
                   }}
                 />
               </If>
-              <BakaComposerActions />
+              <BakaComposerActions
+                workerPills={() =>
+                  deriveBakaWorkerPills({
+                    workItems: work.items(),
+                    localRootId: 'local',
+                  })
+                }
+                workerPillsMode={() => resolveBakaWorkerPillsMode(work.appearance('local'))}
+                sidebarShown={expanded}
+                onOpenWorkerPill={(pill) => {
+                  if (pill.target) void work.openMember(pill.target);
+                  else work.openBoard();
+                }}
+              />
             </If>
             <Text>{action()}</Text>
           </View>

@@ -19,7 +19,10 @@
 
 import { computed, platform, Text, View } from 'nsh';
 import { Tooltip } from 'nsh/base';
+import type { BakaWorkerPillsMode } from './bakaAppearance';
 import { deriveBakaChoiceViewportStrip } from './bakaChoicesCore';
+import { BakaWorkerPills } from './BakaWorkerPills';
+import { shouldShowBakaWorkerPills, type BakaWorkerPillItem } from './bakaWorkerPillsCore';
 import { CollapsedBakaNeedsYou } from './CollapsedBakaNeedsYou';
 import { BakaChoiceViewportStrip, type BakaChoiceViewportStripProps } from './ComposerDetails';
 import { Icon } from './Icon';
@@ -59,9 +62,23 @@ export function BakaComposerActions(props: {
   canInsertPinnedTemplate?(): boolean;
   pinnedSendBlockMessage?(): string | null;
   choiceStrip?: BakaChoiceViewportStripProps;
+  workerPills?: () => readonly BakaWorkerPillItem[];
+  workerPillsMode?: () => BakaWorkerPillsMode;
+  sidebarShown?: () => boolean;
+  onOpenWorkerPill?(pill: BakaWorkerPillItem): void;
 }) {
   const pinned = () => props.pinnedTemplates?.() ?? [];
   const choice = props.choiceStrip;
+  const workerPills = () => props.workerPills?.() ?? [];
+  const workerPillsMode = () => props.workerPillsMode?.() ?? 'off';
+  const sidebarShown = () => props.sidebarShown?.() ?? false;
+  const showingWorkerPills = computed(() =>
+    shouldShowBakaWorkerPills({
+      mode: workerPillsMode(),
+      sidebarShown: sidebarShown(),
+      pillCount: workerPills().length,
+    }),
+  );
   const strip = computed(() => {
     if (!choice) return null;
     if (choice.strip) return choice.strip();
@@ -83,7 +100,9 @@ export function BakaComposerActions(props: {
 
   return (
     <>
-      <CollapsedBakaNeedsYou />
+      <If when={!showingWorkerPills()}>
+        <CollapsedBakaNeedsYou />
+      </If>
       <If when={pinned().length > 0 || strip()?.visible}>
         <View
           accessibilityLabel={barLabel()}
@@ -227,6 +246,14 @@ export function BakaComposerActions(props: {
           ) : null}
         </View>
       </If>
+      {props.onOpenWorkerPill ? (
+        <BakaWorkerPills
+          mode={workerPillsMode}
+          sidebarShown={sidebarShown}
+          pills={workerPills}
+          onOpen={props.onOpenWorkerPill}
+        />
+      ) : null}
     </>
   );
 }
