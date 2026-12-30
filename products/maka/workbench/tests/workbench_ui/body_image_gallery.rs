@@ -227,7 +227,134 @@ fn agent_and_baka_attachments_preserve_stage_preview_and_handoff_to_gallery_with
 }
 
 #[test]
-fn room_body_images_and_attachments_open_full_screen_gallery_and_restore_focus() {
+fn gallery_stays_idle_when_closed_works_with_hidden_conversation_clears_tab_reuse_and_blocks_stage_shortcuts()
+ {
+    let mut app = gallery_app();
+
+    dispatch_attachment_load(&mut app, "Open attachment user-shot.png", 320, 200);
+    dispatch_image_load(&mut app, "First shot", 360, 220);
+
+    // Mutating conversation dependencies while closed must not invoke collectEntries.
+    app.send_host_event("bump-idle-tick", serde_json::json!(null))
+        .unwrap();
+    app.send_host_event("bump-idle-tick", serde_json::json!(null))
+        .unwrap();
+    app.send_host_event("sync-collect-count", serde_json::json!(null))
+        .unwrap();
+    app.wait_for("text:collects:0").unwrap();
+
+    // Open Stage inline preview, then hide Conversation (simulating Stage fullscreen / narrow dialog).
+    app.press("role:button[Open attachment user-shot.png]")
+        .unwrap();
+    dispatch_image_load(&mut app, "user-shot.png", 320, 200);
+    app.wait_for("text:320 × 200").unwrap();
+
+    app.send_host_event("set-conversation-visible", serde_json::json!(false))
+        .unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+
+    // Stage's Open image full screen still opens the full 5-image gallery via resources.imageViewer().
+    app.press("role:button[Open image full screen]").unwrap();
+    wait_for_viewer_meta(&mut app, "1 / 5");
+    assert!(app.shows("user-shot.png"));
+
+    app.send_host_event("sync-collect-count", serde_json::json!(null))
+        .unwrap();
+    app.wait_until(
+        "collectEntries ran after opening",
+        Duration::from_secs(2),
+        |screen| {
+            screen
+                .texts()
+                .into_iter()
+                .any(|t| t.starts_with("collects:") && t != "collects:0")
+        },
+    )
+    .unwrap();
+
+    // Stage Ctrl+` shortcut must be blocked while ImageViewer is open.
+    app.press_key("ctrl+`").unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("term-toggles:0"));
+
+    // Stepping works in Stage-hosted gallery; closing restores focus and re-enables Stage shortcuts.
+    app.press_key("right").unwrap();
+    wait_for_viewer_meta(&mut app, "2 / 5");
+    assert!(app.shows("First shot"));
+
+    app.press_key("escape").unwrap();
+    wait_for_viewer_closed(&mut app, "2 / 5");
+
+    // Once closed, idle ticks must not trigger further gallery scans.
+    let closed_collects = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("collects:"))
+        .unwrap()
+        .to_owned();
+    app.send_host_event("bump-idle-tick", serde_json::json!(null))
+        .unwrap();
+    app.send_host_event("sync-collect-count", serde_json::json!(null))
+        .unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    assert!(app.shows(&closed_collects));
+
+    // Ctrl+` resumes firing once the modal viewer is dismissed.
+    app.press_key("ctrl+`").unwrap();
+    app.wait_for("text:term-toggles:1").unwrap();
+
+    // Reusing the same image URI tab from a non-gallery source clears stale gallery handoff.
+    app.send_host_event("open-non-gallery-same-uri", serde_json::json!(null))
+        .unwrap();
+    dispatch_image_load(&mut app, "user-shot.png", 320, 200);
+    app.wait_for("text:320 × 200").unwrap();
+    app.press("role:button[Open image full screen]").unwrap();
+    app.wait_for("role:button[Close full screen image]")
+        .unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    assert!(
+        !app.screen()
+            .texts()
+            .into_iter()
+            .any(|t| t.contains("1 / 5")),
+        "reused non-gallery tab must open single-image viewer without stale gallery session"
+    );
+    app.press_key("escape").unwrap();
+}
+
+#[test]
+fn collapsed_details_preceding_repeated_images_keeps_deterministic_document_order() {
+    let mut app = gallery_app();
+    app.send_host_event("set-mode", serde_json::json!("details"))
+        .unwrap();
+
+    dispatch_image_load(&mut app, "Visible same", 360, 220);
+    dispatch_image_load(&mut app, "Third same", 360, 220);
+
+    // Even with <details> collapsed, clicking Third same opens document index 3 / 3 (not mount order 2 / 3).
+    app.press("role:button[View full image: Third same]")
+        .unwrap();
+    wait_for_viewer_meta(&mut app, "3 / 3 · 360 × 220 · 100%");
+    assert!(app.shows("Third same"));
+
+    // Stepping left hits Visible same at 2 / 3 with its exact index-1 preloaded dimensions.
+    app.press_key("left").unwrap();
+    wait_for_viewer_meta(&mut app, "2 / 3 · 360 × 220 · 100%");
+    assert!(app.shows("Visible same"));
+
+    // Stepping left again reaches Hidden same inside the collapsed <details> at 1 / 3.
+    app.press_key("left").unwrap();
+    wait_for_viewer_meta(&mut app, "1 / 3");
+    assert!(app.shows("Hidden same"));
+
+    app.press_key("escape").unwrap();
+    wait_for_viewer_closed(&mut app, "1 / 3");
+}
+
+#[test]
+fn room_body_images_and_attachments_open_full_screen_gallery_restore_focus_and_handle_live_deletions()
+ {
     let mut app = gallery_app();
     app.send_host_event("set-mode", serde_json::json!("room"))
         .unwrap();
@@ -251,6 +378,63 @@ fn room_body_images_and_attachments_open_full_screen_gallery_and_restore_focus()
     wait_for_viewer_closed(&mut app, "1 / 2");
     app.press_key("space").unwrap();
     wait_for_viewer_meta(&mut app, "2 / 2");
-    app.press_key("escape").unwrap();
-    wait_for_viewer_closed(&mut app, "2 / 2");
+
+    // Zoom in on 2 / 2, then delete the 2nd message: viewer must clamp to 1 / 1 and reset zoom.
+    app.press_key("plus").unwrap();
+    app.wait_until("room viewer zoomed in", Duration::from_secs(2), |screen| {
+        screen
+            .texts()
+            .into_iter()
+            .any(|t| t.contains("2 / 2") && !t.contains("100%"))
+    })
+    .unwrap();
+
+    app.send_host_event("remove-last-room-message", serde_json::json!(null))
+        .unwrap();
+    wait_for_viewer_meta(&mut app, "320 × 200 · 100%");
+    assert!(app.shows("Room diagram"));
+
+    // Deleting the last remaining image auto-closes the viewer.
+    app.send_host_event("clear-room-messages", serde_json::json!(null))
+        .unwrap();
+    app.wait_until(
+        "viewer auto-closed on empty list",
+        Duration::from_secs(2),
+        |screen| {
+            !screen
+                .texts()
+                .into_iter()
+                .any(|t| t.contains("Room diagram"))
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn image_viewer_remounts_and_resets_when_same_id_resource_uri_or_version_changes() {
+    let mut app = gallery_app();
+    app.send_host_event("set-mode", serde_json::json!("resource"))
+        .unwrap();
+
+    dispatch_image_load(&mut app, "disk-img.png", 320, 200);
+    wait_for_viewer_meta(&mut app, "320 × 200 · 100%");
+
+    app.press_key("plus").unwrap();
+    app.wait_until(
+        "resource viewer zoomed in",
+        Duration::from_secs(2),
+        |screen| {
+            screen
+                .texts()
+                .into_iter()
+                .any(|t| t.contains("320 × 200") && !t.contains("100%"))
+        },
+    )
+    .unwrap();
+
+    app.send_host_event("bump-resource-version", serde_json::json!(null))
+        .unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    dispatch_image_load(&mut app, "disk-img.png", 280, 180);
+    wait_for_viewer_meta(&mut app, "280 × 180 · 100%");
 }

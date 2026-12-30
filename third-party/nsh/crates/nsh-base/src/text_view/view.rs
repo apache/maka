@@ -207,6 +207,8 @@ pub struct TextViewImageContext {
     pub flow: TextViewImageFlow,
     /// Height of its surrounding text line, in points.
     pub line_height: f32,
+    /// 0-based index of this unlinked image in document reading order (`None` inside links).
+    pub index: Option<u32>,
 }
 
 /// The link around an image of a [`TextView`] ([`TextViewImageContext`]).
@@ -1010,6 +1012,18 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     out
                 })
             });
+            let block_image_offsets = computed(move || {
+                document.with(|d| {
+                    let mut out = Vec::with_capacity(d.blocks.len() + 1);
+                    let mut acc = 0u32;
+                    out.push(0);
+                    for b in &d.blocks {
+                        acc = acc.saturating_add(previewable_images_in_block(b));
+                        out.push(acc);
+                    }
+                    out
+                })
+            });
             effect({
                 let stream = stream.clone();
                 move || {
@@ -1076,6 +1090,10 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                         cx.stream_block_start = Some(computed(move || {
                             block_offsets.with(|offsets| offsets.get(index).copied().unwrap_or(0))
                         }));
+                        cx.image_block_start = Some(computed(move || {
+                            block_image_offsets
+                                .with(|offsets| offsets.get(index).copied().unwrap_or(0))
+                        }));
                         let last = computed(move || visible.with(|v| v.last() == Some(&index)));
                         let before = computed(move || {
                             let prev = visible.with(|v| {
@@ -1106,6 +1124,9 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                             .into_element()
                     }
                     DocumentRow::Footnotes => {
+                        cx.image_block_start = Some(computed(move || {
+                            block_image_offsets.with(|offsets| offsets.last().copied().unwrap_or(0))
+                        }));
                         cx.footnotes(computed(move || document.with(|d| d.footnotes.clone())))
                     }
                 }
@@ -1732,6 +1753,8 @@ struct Cx {
     stream_block_start: Option<Memo<usize>>,
     stream_frame: Option<super::stream::RevealFrame>,
     stream_offset: std::cell::Cell<usize>,
+    image_block_start: Option<Memo<u32>>,
+    image_offset: std::cell::Cell<u32>,
 }
 
 impl Cx {
@@ -1780,6 +1803,8 @@ impl Cx {
             stream_block_start: None,
             stream_frame: None,
             stream_offset: std::cell::Cell::new(0),
+            image_block_start: None,
+            image_offset: std::cell::Cell::new(0),
         }
     }
 
@@ -1799,6 +1824,8 @@ impl Cx {
         next.stream_block_start = self.stream_block_start;
         next.stream_frame = self.stream_frame;
         next.stream_offset = std::cell::Cell::new(self.stream_offset.get());
+        next.image_block_start = self.image_block_start;
+        next.image_offset = std::cell::Cell::new(self.image_offset.get());
         next
     }
 
@@ -2177,6 +2204,8 @@ impl Cx {
                                     cur.stream_offset
                                         .set(summary_cx.stream_block_start.map_or(0, |s| s.get()));
                                 }
+                                cur.image_offset
+                                    .set(summary_cx.image_block_start.map_or(0, |s| s.get()));
                                 cur.paragraph(&summary, &summary_key, false).into_element()
                             }
                             _ => unreachable!(),
@@ -2194,6 +2223,17 @@ impl Cx {
                                         _ => 0,
                                     });
                                     parent_start.get() + summary_len
+                                }));
+                            }
+                            if let Some(parent_img) = cx.image_block_start {
+                                body_cx.image_block_start = Some(computed(move || {
+                                    let summary_imgs = block.with(|b| match b {
+                                        Block::Details { summary, .. } => {
+                                            previewable_images_in_inlines(summary)
+                                        }
+                                        _ => 0,
+                                    });
+                                    parent_img.get().saturating_add(summary_imgs)
                                 }));
                             }
                             body_cx.blocks(
@@ -2226,6 +2266,9 @@ impl Cx {
                     .stream_offset
                     .set(cx.stream_block_start.map_or(0, |s| s.get()));
             }
+            current
+                .image_offset
+                .set(cx.image_block_start.map_or(0, |s| s.get()));
             let el = current.leaf(&block.get(), &key, tail.get(), before.get());
             if tail.get() && current.caret.is_some() && !current.caret_placed.get() {
                 view()
@@ -2374,6 +2417,20 @@ impl Cx {
     }
 
     fn footnotes(&self, footnotes: Memo<Vec<super::Footnote>>) -> AnyElement {
+        let note_image_offsets = computed(move || {
+            footnotes.with(|list| {
+                let mut out = Vec::with_capacity(list.len() + 1);
+                let mut acc = 0u32;
+                out.push(0);
+                for note in list {
+                    for b in &note.children {
+                        acc = acc.saturating_add(previewable_images_in_block(b));
+                    }
+                    out.push(acc);
+                }
+                out
+            })
+        });
         let cx = self.clone();
         self.part(
             view()
@@ -2387,10 +2444,18 @@ impl Cx {
         .child(each(
             footnotes,
             |note: &super::Footnote| note.label.clone(),
-            move |note, _| {
+            move |note, note_index| {
                 let children = computed(move || note.get().children);
                 let key = format!("f{}", note.get_untracked().index);
                 let mut cx = cx.clone();
+                if let Some(parent_img) = cx.image_block_start {
+                    cx.image_block_start = Some(computed(move || {
+                        let idx = note_index.get();
+                        parent_img.get().saturating_add(
+                            note_image_offsets.with(|o| o.get(idx).copied().unwrap_or(0)),
+                        )
+                    }));
+                }
                 cx.choices = cx.choices.for_footnote(note.get_untracked().label);
                 cx.part(view().flex_row().gap(px(6.0)), Part::Footnote)
                     .child(cx.part(
@@ -2438,6 +2503,18 @@ impl Cx {
                 out
             })
         });
+        let child_image_offsets = computed(move || {
+            blocks.with(|list| {
+                let mut out = Vec::with_capacity(list.len() + 1);
+                let mut acc = 0u32;
+                out.push(0);
+                for b in list {
+                    acc = acc.saturating_add(previewable_images_in_block(b));
+                    out.push(acc);
+                }
+                out
+            })
+        });
         let cx = self.clone();
         let empty_caret_cx = self.clone();
         column
@@ -2458,6 +2535,14 @@ impl Cx {
                         child_cx.stream_block_start = Some(computed(move || {
                             parent_start.get()
                                 + child_offsets.with(|o| o.get(raw_index).copied().unwrap_or(0))
+                        }));
+                    }
+                    if let Some(parent_img) = cx.image_block_start {
+                        child_cx.image_block_start = Some(computed(move || {
+                            parent_img.get().saturating_add(
+                                child_image_offsets
+                                    .with(|o| o.get(raw_index).copied().unwrap_or(0)),
+                            )
                         }));
                     }
                     let el = child_cx.block(block, format!("{key}.{raw_index}"), last, before);
@@ -2884,6 +2969,20 @@ impl Cx {
             Block::List { items, .. } => items.into_iter().enumerate().collect::<Vec<_>>(),
             _ => unreachable!(),
         });
+        let item_image_offsets = computed(move || {
+            items.with(|list| {
+                let mut out = Vec::with_capacity(list.len() + 1);
+                let mut acc = 0u32;
+                out.push(0);
+                for (_, item) in list {
+                    for b in &item.children {
+                        acc = acc.saturating_add(previewable_images_in_block(b));
+                    }
+                    out.push(acc);
+                }
+                out
+            })
+        });
         let ordered = matches!(block.get_untracked(), Block::List { ordered: true, .. });
         let indent = computed(move || {
             block.with(|b| match b {
@@ -2916,7 +3015,16 @@ impl Cx {
                     let children = computed(move || item.get().1.children);
                     let last =
                         computed(move || tail.get() && index.get() + 1 == items.with(Vec::len));
+                    let raw_item_index = item.get_untracked().0;
                     let mut child_cx = cx.clone();
+                    if let Some(parent_img) = cx.image_block_start {
+                        child_cx.image_block_start = Some(computed(move || {
+                            parent_img.get().saturating_add(
+                                item_image_offsets
+                                    .with(|o| o.get(raw_item_index).copied().unwrap_or(0)),
+                            )
+                        }));
+                    }
                     child_cx.list_depth = std::cell::Cell::new(depth.saturating_add(1));
                     child_cx.in_done =
                         done.map_or(InheritedDone::Static(false), InheritedDone::Reactive);
@@ -4627,6 +4735,13 @@ impl Cx {
         let target = element_ref();
         let pressed = image.clone();
         let is_link = link.is_some();
+        let index = if is_link {
+            None
+        } else {
+            let current = self.image_offset.get();
+            self.image_offset.set(current.saturating_add(1));
+            Some(current)
+        };
         let context = TextViewImageContext {
             link: link
                 .clone()
@@ -4639,6 +4754,7 @@ impl Cx {
                 ImageFlow::Inline(line) => line,
                 ImageFlow::Block(_) => self.line.get(),
             },
+            index,
         };
         // Where the link goes, on the image that takes its press (below
         // it: the image's own title, a tooltip, shows above), as on a link
@@ -4832,6 +4948,71 @@ fn alt_text(alt: String) -> AnyElement {
 
 /// A container changes presentation kind as its opening syntax completes.
 /// Ordinary value updates (including a growing code body) retain the row.
+fn previewable_images_in_inlines(inlines: &[Inline]) -> u32 {
+    let mut total = 0u32;
+    for inline in inlines {
+        match inline {
+            Inline::Image(_) => total = total.saturating_add(1),
+            Inline::Link { .. } | Inline::Custom(_) => {}
+            Inline::Source { content, .. }
+            | Inline::Strong { content }
+            | Inline::Emphasis { content }
+            | Inline::Strikethrough { content }
+            | Inline::Underline { content }
+            | Inline::Highlight { content, .. }
+            | Inline::TextStyle { content, .. }
+            | Inline::Superscript { content }
+            | Inline::Small { content }
+            | Inline::Subscript { content }
+            | Inline::SearchMatch { content, .. }
+            | Inline::Mark { content, .. } => {
+                total = total.saturating_add(previewable_images_in_inlines(content));
+            }
+            Inline::Text { .. }
+            | Inline::Code { .. }
+            | Inline::Keyboard { .. }
+            | Inline::Math { .. }
+            | Inline::Break { .. }
+            | Inline::FootnoteReference { .. } => {}
+        }
+    }
+    total
+}
+
+fn previewable_images_in_block(block: &Block) -> u32 {
+    match block {
+        Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
+            previewable_images_in_inlines(content)
+        }
+        Block::Blockquote { children, .. } => children.iter().fold(0u32, |acc, child| {
+            acc.saturating_add(previewable_images_in_block(child))
+        }),
+        Block::Details {
+            summary, children, ..
+        } => children
+            .iter()
+            .fold(previewable_images_in_inlines(summary), |acc, child| {
+                acc.saturating_add(previewable_images_in_block(child))
+            }),
+        Block::List { items, .. } => items.iter().fold(0u32, |acc, item| {
+            item.children.iter().fold(acc, |inner, child| {
+                inner.saturating_add(previewable_images_in_block(child))
+            })
+        }),
+        Block::Table(table) => {
+            let head = table.head.iter().fold(0u32, |acc, cell| {
+                acc.saturating_add(previewable_images_in_inlines(&cell.content))
+            });
+            table.rows.iter().fold(head, |acc, row| {
+                row.iter().fold(acc, |inner, cell| {
+                    inner.saturating_add(previewable_images_in_inlines(&cell.content))
+                })
+            })
+        }
+        Block::CodeBlock(_) | Block::Math { .. } | Block::Rule | Block::Custom(_) => 0,
+    }
+}
+
 fn row_kind(block: &Block) -> String {
     match block {
         Block::Blockquote {

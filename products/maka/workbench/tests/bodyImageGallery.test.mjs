@@ -22,14 +22,14 @@ import test from 'node:test';
 import {
   attachmentImageId,
   buildBodyImageDescriptors,
+  createBoundedLoadedMap,
   createMarkdownImageSegmentCache,
-  createOccurrenceClaimer,
   extractMarkdownImagesFromDocument,
   isImageAttachment,
   markdownImageId,
 } from '../app/bodyImageGalleryCore.ts';
 
-test('extractMarkdownImagesFromDocument collects previewable images in reading order and skips mermaid, spec, code, and linked images', () => {
+test('extractMarkdownImagesFromDocument collects previewable images in reading order and skips custom, code, and linked images', () => {
   const doc = {
     blocks: [
       {
@@ -41,6 +41,11 @@ test('extractMarkdownImagesFromDocument collects previewable images in reading o
         content: [
           { type: 'text', text: 'Intro ' },
           { type: 'strong', content: [{ type: 'image', src: 'inline.png', alt: 'Inline' }] },
+          {
+            type: 'custom',
+            name: 'badge',
+            content: [{ type: 'image', src: 'custom-inline.png', alt: 'Custom inline' }],
+          },
           {
             type: 'link',
             url: 'https://example.com',
@@ -58,9 +63,9 @@ test('extractMarkdownImagesFromDocument collects previewable images in reading o
       },
       {
         type: 'custom',
-        name: 'spec',
+        name: 'room-invite',
         children: [
-          { type: 'paragraph', content: [{ type: 'image', src: 'spec.png', alt: 'Spec' }] },
+          { type: 'paragraph', content: [{ type: 'image', src: 'invite.png', alt: 'Invite' }] },
         ],
       },
       {
@@ -118,15 +123,29 @@ test('extractMarkdownImagesFromDocument collects previewable images in reading o
   );
 });
 
-test('createOccurrenceClaimer aligns repeated image sources and reuses released slots', () => {
-  const claimer = createOccurrenceClaimer();
-  assert.equal(claimer.claim('dup.png'), 0);
-  assert.equal(claimer.claim('other.png'), 0);
-  assert.equal(claimer.claim('dup.png'), 1);
+test('createBoundedLoadedMap enforces LRU capacity, dedupes identical values, and guards delete by owner token', () => {
+  const map = createBoundedLoadedMap(2, (a, b) => a.uri === b.uri && a.w === b.w);
+  const ownerA = {};
+  const ownerB = {};
 
-  claimer.release('dup.png', 0);
-  assert.equal(claimer.claim('dup.png'), 0);
-  assert.equal(claimer.claim('dup.png'), 2);
+  assert.equal(map.set('img-1', { uri: 'a.png', w: 10 }, ownerA), true);
+  assert.equal(map.set('img-1', { uri: 'a.png', w: 10 }, ownerA), false);
+  assert.equal(map.set('img-1', { uri: 'a.png', w: 10 }, ownerB), false);
+  assert.equal(map.delete('img-1', ownerA), false);
+  assert.deepEqual(map.get('img-1'), { uri: 'a.png', w: 10 });
+
+  assert.equal(map.set('img-2', { uri: 'b.png', w: 20 }, ownerA), true);
+  assert.deepEqual(map.get('img-1'), { uri: 'a.png', w: 10 });
+  assert.equal(map.set('img-3', { uri: 'c.png', w: 30 }, ownerA), true);
+  assert.equal(map.size(), 2);
+  assert.equal(map.get('img-2'), undefined);
+  assert.deepEqual(map.get('img-1'), { uri: 'a.png', w: 10 });
+  assert.deepEqual(map.get('img-3'), { uri: 'c.png', w: 30 });
+
+  assert.equal(map.delete('img-1', ownerB), true);
+  assert.equal(map.get('img-1'), undefined);
+  assert.equal(map.delete('img-3'), true);
+  assert.equal(map.size(), 0);
 });
 
 test('buildBodyImageDescriptors preserves visual order across user attachments, markdown, baka artifacts, and room messages', () => {
@@ -248,19 +267,19 @@ test('buildBodyImageDescriptors preserves visual order across user attachments, 
       },
       {
         kind: 'markdown',
-        id: markdownImageId('row:m1', 'markdown', 'same.png', 0),
+        id: markdownImageId('row:m1', 'markdown', 0, 'same.png'),
         title: 'First',
         sessionId: 'sess_1',
       },
       {
         kind: 'markdown',
-        id: markdownImageId('row:m1', 'markdown', 'same.png', 1),
+        id: markdownImageId('row:m1', 'markdown', 1, 'same.png'),
         title: 'same.png',
         sessionId: 'sess_1',
       },
       {
         kind: 'markdown',
-        id: markdownImageId('baka:t1:2', 'seg-0', 'worker.png', 0),
+        id: markdownImageId('baka:t1:2', 'seg-0', 0, 'worker.png'),
         title: 'Worker shot',
         sessionId: 'worker_1',
       },
@@ -272,7 +291,7 @@ test('buildBodyImageDescriptors preserves visual order across user attachments, 
       },
       {
         kind: 'markdown',
-        id: markdownImageId('room:r1', 'markdown', 'room-md.png', 0),
+        id: markdownImageId('room:r1', 'markdown', 0, 'room-md.png'),
         title: 'Room md',
         sessionId: 'room_1',
       },

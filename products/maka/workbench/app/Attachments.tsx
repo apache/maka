@@ -895,31 +895,49 @@ export function HistoryAttachments(props: {
                 offset: 0,
                 source: attachmentSource(),
               });
+              const ownerToken = {};
+              let reportedId: string | null = null;
+              cleanup(() => {
+                if (reportedId) gallery?.clearLoaded(reportedId, ownerToken);
+                reportedId = null;
+              });
               const previewAttachment = (previewed: ImagePreview) => {
                 const owner = resolveGalleryOwner();
                 const galleryId =
                   gallery && owner ? attachmentImageId(owner, attachment().index) : undefined;
                 if (gallery && galleryId) {
-                  gallery.reportLoaded(galleryId, {
-                    uri: previewed.uri,
-                    width: previewed.width,
-                    height: previewed.height,
-                  });
+                  if (reportedId && reportedId !== galleryId) {
+                    gallery.clearLoaded(reportedId, ownerToken);
+                  }
+                  reportedId = galleryId;
+                  gallery.reportLoaded(
+                    galleryId,
+                    {
+                      uri: previewed.uri,
+                      width: previewed.width,
+                      height: previewed.height,
+                    },
+                    ownerToken,
+                  );
                 }
-                const openFullscreen =
+                const resolveGallery =
                   gallery && galleryId
-                    ? (restoreFocus: () => boolean) => {
-                        gallery.reportLoaded(galleryId, {
-                          uri: previewed.uri,
-                          width: previewed.width,
-                          height: previewed.height,
-                        });
-                        if (gallery.open(galleryId, restoreFocus)) return true;
-                        gallery.clearLoaded(galleryId);
-                        return false;
+                    ? () => {
+                        gallery.reportLoaded(
+                          galleryId,
+                          {
+                            uri: previewed.uri,
+                            width: previewed.width,
+                            height: previewed.height,
+                          },
+                          ownerToken,
+                        );
+                        const acquired = gallery.acquire(galleryId);
+                        if (!acquired) gallery.clearLoaded(galleryId, ownerToken);
+                        return acquired;
                       }
                     : undefined;
-                props.preview(openFullscreen ? { ...previewed, openFullscreen } : previewed);
+                props.preview(resolveGallery ? { ...previewed, resolveGallery } : previewed);
               };
               return (
                 <ImageThumbnail
@@ -1013,35 +1031,55 @@ export function ArtifactAttachments(props: {
                 offset: 0,
                 source,
               };
+              const ownerToken = {};
+              let reportedId: string | null = null;
+              cleanup(() => {
+                if (reportedId) gallery?.clearLoaded(reportedId, ownerToken);
+                reportedId = null;
+              });
               const previewArtifact = (previewed: ImagePreview) => {
                 const owner = resolveGalleryOwner();
                 const galleryId =
                   gallery && owner ? attachmentImageId(owner, original.id) : undefined;
                 if (gallery && galleryId) {
-                  gallery.reportLoaded(galleryId, {
-                    uri: previewed.uri,
-                    width: previewed.width,
-                    height: previewed.height,
-                  });
+                  if (reportedId && reportedId !== galleryId) {
+                    gallery.clearLoaded(reportedId, ownerToken);
+                  }
+                  reportedId = galleryId;
+                  gallery.reportLoaded(
+                    galleryId,
+                    {
+                      uri: previewed.uri,
+                      width: previewed.width,
+                      height: previewed.height,
+                    },
+                    ownerToken,
+                  );
                 }
-                const openFullscreen =
+                const resolveGallery =
                   gallery && galleryId
-                    ? (restoreFocus: () => boolean) => {
-                        gallery.reportLoaded(galleryId, {
-                          uri: previewed.uri,
-                          width: previewed.width,
-                          height: previewed.height,
-                        });
-                        if (gallery.open(galleryId, restoreFocus)) return true;
-                        gallery.clearLoaded(galleryId);
-                        return false;
+                    ? () => {
+                        gallery.reportLoaded(
+                          galleryId,
+                          {
+                            uri: previewed.uri,
+                            width: previewed.width,
+                            height: previewed.height,
+                          },
+                          ownerToken,
+                        );
+                        const acquired = gallery.acquire(galleryId);
+                        if (!acquired) gallery.clearLoaded(galleryId, ownerToken);
+                        return acquired;
                       }
                     : undefined;
                 if (props.preview) {
-                  props.preview(openFullscreen ? { ...previewed, openFullscreen } : previewed);
+                  props.preview(resolveGallery ? { ...previewed, resolveGallery } : previewed);
                   return;
                 }
-                openFullscreen?.(previewed.restoreFocus ?? (() => false));
+                if (gallery && galleryId) {
+                  gallery.open(galleryId, previewed.restoreFocus);
+                }
               };
               return (
                 <ImageThumbnail

@@ -40,6 +40,7 @@ import type {
   AgentToolImageRead,
   AgentAttachmentImageRead,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import type { BodyImageGallerySession } from './bodyImageGallery';
 
 export type PreviewSource =
   | { kind: 'tool-image'; read: AgentToolImageRead }
@@ -51,7 +52,7 @@ export type ImagePreview = {
   height: number;
   title?: string;
   restoreFocus?(): boolean;
-  openFullscreen?(restoreFocus: () => boolean): boolean;
+  resolveGallery?(): BodyImageGallerySession | null;
 };
 
 /** The largest a hovered image is drawn; its bubble carries it whole. */

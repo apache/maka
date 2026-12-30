@@ -18,7 +18,7 @@
  */
 
 import { Buffer } from 'buffer';
-import { computed, host as fixture, mount, Scroll, signal, View } from 'nsh';
+import { effect, host as fixture, mount, Scroll, signal, Text, View } from 'nsh';
 import type { AgentRoomMessage } from '../../../../packages/plugin-sdk/src/index.js';
 import { appearance } from '../../app/appearance';
 import { HistoryAttachments } from '../../app/Attachments';
@@ -33,11 +33,11 @@ import { buildBodyImageDescriptors } from '../../app/bodyImageGalleryCore';
 import type { Row } from '../../app/history';
 import { HostProvider, type Host } from '../../app/host';
 import type { ImagePreview } from '../../app/ImageThumbnail';
-import { ImageViewer } from '../../app/ImageViewer';
+import { type GalleryImage, ImageViewer } from '../../app/ImageViewer';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { MarkdownBody } from '../../app/MarkdownBody';
 import { RoomMessageRow } from '../../app/RoomMessageRow';
-import { ResourcePane } from '../../app/stage/ResourcePane';
+import { bindStageShortcuts, ResourcePane } from '../../app/stage/ResourcePane';
 import { createResources } from '../../app/stage/resources';
 import { C, lineWidth } from '../../app/ui';
 
@@ -71,6 +71,20 @@ const ASSISTANT_MD = [
 
 const BAKA_MD = 'Baka synthesis chart:\n\n![Baka chart](attachment:baka-md)';
 const ROOM_MD = 'Shared room architecture:\n\n![Room diagram](attachment:room-md)';
+const DETAILS_MD = [
+  '<details>',
+  '<summary>Collapsed group</summary>',
+  '',
+  '![Hidden same](attachment:same)',
+  '',
+  '</details>',
+  '',
+  '![Visible same](attachment:same)',
+  '',
+  'Paragraph separating the two visible images.',
+  '',
+  '![Third same](attachment:same)',
+].join('\n');
 
 const assistantRow: Row = {
   key: 'a1',
@@ -78,6 +92,16 @@ const assistantRow: Row = {
   role: 'assistant',
   field: 'body',
   text: ASSISTANT_MD,
+  prefix: true,
+  closedAt: 1,
+};
+
+const detailsRow: Row = {
+  key: 'd1',
+  messageId: 'd1',
+  role: 'assistant',
+  field: 'body',
+  text: DETAILS_MD,
   prefix: true,
   closedAt: 1,
 };
@@ -191,7 +215,20 @@ function createFixtureHost(): Host {
 function Harness() {
   installWorkbenchLocaleCatalog();
   const host = createFixtureHost();
-  const mode = signal<'agent' | 'room'>('agent');
+  const mode = signal<'agent' | 'room' | 'details' | 'resource'>('agent');
+  const conversationVisible = signal(true);
+  const idleTick = signal(0);
+  let agentCollectCalls = 0;
+  const collectReadout = signal(0);
+  const roomMessagesState = signal<AgentRoomMessage[]>(roomMessages);
+  const resourceImage = signal<GalleryImage>({
+    id: 'disk-img',
+    uri: PNGS.userAtt,
+    title: 'disk-img.png',
+    version: 'v1',
+  });
+  const resourceViewerOpen = signal(true);
+  const terminalToggles = signal(0);
   const sessions = signal([SESSION_ID]);
   const blocked = signal(false);
 
@@ -201,143 +238,231 @@ function Harness() {
     directory: () => '/work/maka',
     report: () => {},
   });
+  bindStageShortcuts(
+    undefined,
+    {
+      openPluginStage: resources.openPluginStage,
+      toggleTerminal: (sessionId) => {
+        terminalToggles.set(terminalToggles() + 1);
+        resources.toggleTerminal(sessionId);
+      },
+    },
+    { sessionId: () => SESSION_ID },
+  );
 
-  const agentEntries = computed(() =>
-    buildBodyImageDescriptors([
-      {
-        ownerKey: 'row:u1',
-        sessionId: SESSION_ID,
-        attachmentsFirst: true,
-        attachments: [
-          {
-            key: 0,
-            name: 'user-shot.png',
-            mimeType: 'image/png',
-            kind: 'image',
-            read: {
-              sessionId: SESSION_ID,
-              offset: 0,
-              source: {
-                kind: 'history',
-                through: 1,
-                position: userPosition,
-                attachmentIndex: 0,
+  const agentGallery = createBodyImageGallery({
+    host,
+    canOpen: conversationVisible,
+    collectEntries: () => {
+      idleTick();
+      agentCollectCalls += 1;
+      return buildBodyImageDescriptors([
+        {
+          ownerKey: 'row:u1',
+          sessionId: SESSION_ID,
+          attachmentsFirst: true,
+          attachments: [
+            {
+              key: 0,
+              name: 'user-shot.png',
+              mimeType: 'image/png',
+              kind: 'image',
+              read: {
+                sessionId: SESSION_ID,
+                offset: 0,
+                source: {
+                  kind: 'history',
+                  through: 1,
+                  position: userPosition,
+                  attachmentIndex: 0,
+                },
               },
             },
-          },
-        ],
-      },
-      {
-        ownerKey: 'row:a1',
-        sessionId: SESSION_ID,
-        markdownSegments: extractBodyMarkdownSegmentImages(ASSISTANT_MD, {
-          streaming: false,
-          interactiveBlocks: true,
-        }),
-      },
-      {
-        ownerKey: 'baka:t1:1',
-        sessionId: SESSION_ID,
-        markdownSegments: extractBodyMarkdownSegmentImages(BAKA_MD, {
-          streaming: false,
-          interactiveBlocks: true,
-          roomInvites: false,
-        }),
-        attachments: [
-          {
-            key: 'art-1',
-            name: 'artifact-shot.png',
-            mimeType: 'image/png',
-            kind: 'image',
-            read: {
-              sessionId: SESSION_ID,
-              offset: 0,
-              source: { kind: 'artifact', id: 'art-1' },
+          ],
+        },
+        {
+          ownerKey: 'row:a1',
+          sessionId: SESSION_ID,
+          markdownSegments: extractBodyMarkdownSegmentImages(ASSISTANT_MD, {
+            streaming: false,
+            interactiveBlocks: true,
+          }),
+        },
+        {
+          ownerKey: 'baka:t1:1',
+          sessionId: SESSION_ID,
+          markdownSegments: extractBodyMarkdownSegmentImages(BAKA_MD, {
+            streaming: false,
+            interactiveBlocks: true,
+            roomInvites: false,
+          }),
+          attachments: [
+            {
+              key: 'art-1',
+              name: 'artifact-shot.png',
+              mimeType: 'image/png',
+              kind: 'image',
+              read: {
+                sessionId: SESSION_ID,
+                offset: 0,
+                source: { kind: 'artifact', id: 'art-1' },
+              },
             },
-          },
-        ],
-      },
-    ]),
-  );
+          ],
+        },
+      ]);
+    },
+  });
+  effect(() => {
+    if (!conversationVisible()) agentGallery.close();
+  });
 
-  const agentGallery = createBodyImageGallery({ host, entries: agentEntries });
+  const detailsGallery = createBodyImageGallery({
+    host,
+    collectEntries: () =>
+      buildBodyImageDescriptors([
+        {
+          ownerKey: 'row:d1',
+          sessionId: SESSION_ID,
+          markdownSegments: extractBodyMarkdownSegmentImages(DETAILS_MD, {
+            streaming: false,
+            interactiveBlocks: true,
+          }),
+        },
+      ]),
+  });
 
-  const roomEntries = computed(() =>
-    buildBodyImageDescriptors(
-      roomMessages.map((message) => ({
-        ownerKey: `room:${message.id}`,
-        sessionId: ROOM_ID,
-        markdownSegments: extractBodyMarkdownSegmentImages(message.content.text, {
-          streaming: false,
-          interactiveBlocks: true,
-        }),
-        attachments: message.content.attachments.map((attachment, index) => ({
-          key: index,
-          name: attachment.name,
-          mimeType: attachment.mimeType,
-          kind: attachment.kind,
-          read: {
-            sessionId: ROOM_ID,
-            offset: 0,
-            source: { kind: 'room' as const, messageId: message.id, attachmentIndex: index },
-          },
+  const roomGallery = createBodyImageGallery({
+    host,
+    collectEntries: () =>
+      buildBodyImageDescriptors(
+        roomMessagesState().map((message) => ({
+          ownerKey: `room:${message.id}`,
+          sessionId: ROOM_ID,
+          markdownSegments: extractBodyMarkdownSegmentImages(message.content.text, {
+            streaming: false,
+            interactiveBlocks: true,
+          }),
+          attachments: message.content.attachments.map((attachment, index) => ({
+            key: index,
+            name: attachment.name,
+            mimeType: attachment.mimeType,
+            kind: attachment.kind,
+            read: {
+              sessionId: ROOM_ID,
+              offset: 0,
+              source: { kind: 'room' as const, messageId: message.id, attachmentIndex: index },
+            },
+          })),
         })),
-      })),
-    ),
-  );
-
-  const roomGallery = createBodyImageGallery({ host, entries: roomEntries });
+      ),
+  });
   const roomFallbackViewer = signal<ImagePreview | null>(null);
   const previewRoomImage = (image: ImagePreview) => {
-    if (image.openFullscreen?.(image.restoreFocus ?? (() => false))) return;
+    const acquired = image.resolveGallery?.();
+    if (acquired) {
+      const start = acquired.start;
+      acquired.release();
+      if (roomGallery.open(start, image.restoreFocus ?? (() => false))) return;
+    }
     roomFallbackViewer.set(image);
   };
 
-  fixture.on('set-mode', (next: 'agent' | 'room') => {
+  fixture.on('set-mode', (next: 'agent' | 'room' | 'details' | 'resource') => {
     mode.set(next);
   });
   fixture.on('set-appearance', (payload: { theme: 'dark' | 'light' }) => {
     appearance.chooseTheme(payload.theme);
   });
+  fixture.on('set-conversation-visible', (visible: boolean) => {
+    conversationVisible.set(visible);
+  });
+  fixture.on('bump-idle-tick', () => {
+    idleTick.set(idleTick() + 1);
+  });
+  fixture.on('sync-collect-count', () => {
+    collectReadout.set(agentCollectCalls);
+  });
+  fixture.on('open-non-gallery-same-uri', () => {
+    resources.openImage({
+      uri: PNGS.userAtt,
+      title: 'user-shot.png',
+      source: {
+        kind: 'attachment',
+        read: {
+          sessionId: SESSION_ID,
+          offset: 0,
+          source: { kind: 'history', through: 1, position: userPosition, attachmentIndex: 0 },
+        },
+      },
+    });
+  });
+  fixture.on('remove-last-room-message', () => {
+    roomMessagesState.set(roomMessagesState().slice(0, -1));
+  });
+  fixture.on('clear-room-messages', () => {
+    roomMessagesState.set([]);
+  });
+  fixture.on('reset-room-messages', () => {
+    roomMessagesState.set(roomMessages);
+  });
+  fixture.on('bump-resource-version', () => {
+    resourceImage.set({
+      id: 'disk-img',
+      uri: PNGS.bakaArt,
+      title: 'disk-img.png',
+      version: 'v2',
+    });
+  });
 
   return (
     <HostProvider value={host}>
       <View style={{ flex: 1, width: '100%', height: '100%', backgroundColor: C.panel }}>
+        <View style={{ flexDirection: 'row', gap: 12, paddingHorizontal: 8, height: 18 }}>
+          <Text style={{ fontSize: 10, color: C.inkMuted }}>
+            {() => `collects:${collectReadout()}`}
+          </Text>
+          <Text style={{ fontSize: 10, color: C.inkMuted }}>
+            {() => `term-toggles:${terminalToggles()}`}
+          </Text>
+        </View>
         <If when={mode() === 'agent'}>
           <BodyImageGalleryProvider value={agentGallery}>
             <View style={{ flex: 1, flexDirection: 'row', minHeight: 0 }}>
-              <Scroll style={{ flex: 1, minWidth: 0 }}>
-                <View style={{ padding: 20, gap: 16 }}>
-                  <HistoryAttachments
-                    sessionId={SESSION_ID}
-                    through={1}
-                    position={userPosition}
-                    galleryOwner={() => 'row:u1'}
-                    attachments={userAttachments}
-                    preview={resources.openImage}
-                    userScroll={() => {}}
-                  />
-                  <View style={{ flexShrink: 0, minHeight: 620 }}>
-                    <MarkdownBody
+              <If when={conversationVisible()}>
+                <Scroll style={{ flex: 1, minWidth: 0 }}>
+                  <View style={{ padding: 20, gap: 16 }}>
+                    <HistoryAttachments
                       sessionId={SESSION_ID}
-                      row={() => assistantRow}
-                      sourceId="a1"
-                      galleryOwner={() => 'row:a1'}
-                      virtualized={false}
+                      through={1}
+                      position={userPosition}
+                      galleryOwner={() => 'row:u1'}
+                      attachments={userAttachments}
+                      preview={resources.openImage}
+                      userScroll={() => {}}
+                    />
+                    <View style={{ flexShrink: 0, minHeight: 620 }}>
+                      <MarkdownBody
+                        sessionId={SESSION_ID}
+                        row={() => assistantRow}
+                        sourceId="a1"
+                        galleryOwner={() => 'row:a1'}
+                        virtualized={false}
+                        openLink={async () => {}}
+                        userScroll={() => {}}
+                      />
+                    </View>
+                    <BakaReply
+                      sessionId={SESSION_ID}
+                      messages={() => bakaMessages}
+                      galleryOwner={(seq) => `baka:t1:${seq}`}
+                      previewImage={resources.openImage}
                       openLink={async () => {}}
                       userScroll={() => {}}
                     />
                   </View>
-                  <BakaReply
-                    sessionId={SESSION_ID}
-                    messages={() => bakaMessages}
-                    galleryOwner={(seq) => `baka:t1:${seq}`}
-                    previewImage={resources.openImage}
-                    openLink={async () => {}}
-                    userScroll={() => {}}
-                  />
-                </View>
-              </Scroll>
+                </Scroll>
+              </If>
               <If when={resources.shown()}>
                 <View
                   style={{
@@ -351,7 +476,7 @@ function Harness() {
                 </View>
               </If>
             </View>
-            <If when={agentGallery.viewing() !== null}>
+            <If when={conversationVisible() && agentGallery.viewing() !== null}>
               <ImageViewer
                 images={agentGallery.images}
                 start={agentGallery.viewing()!.id}
@@ -360,18 +485,56 @@ function Harness() {
             </If>
             <If when={resources.imageViewer() !== null}>
               <ImageViewer
-                images={[resources.imageViewer()!.image]}
+                images={
+                  resources.imageViewer()!.gallery
+                    ? resources.imageViewer()!.gallery!.images
+                    : [resources.imageViewer()!.image]
+                }
+                start={resources.imageViewer()!.gallery?.start}
                 close={resources.imageViewer()!.close}
               />
             </If>
           </BodyImageGalleryProvider>
         </If>
 
+        <If when={mode() === 'details'}>
+          <BodyImageGalleryProvider value={detailsGallery}>
+            <Scroll style={{ flex: 1, minHeight: 0 }}>
+              <View style={{ padding: 20 }}>
+                <MarkdownBody
+                  sessionId={SESSION_ID}
+                  row={() => detailsRow}
+                  sourceId="d1"
+                  galleryOwner={() => 'row:d1'}
+                  openLink={async () => {}}
+                  userScroll={() => {}}
+                />
+              </View>
+            </Scroll>
+            <If when={detailsGallery.viewing() !== null}>
+              <ImageViewer
+                images={detailsGallery.images}
+                start={detailsGallery.viewing()!.id}
+                close={detailsGallery.close}
+              />
+            </If>
+          </BodyImageGalleryProvider>
+        </If>
+
+        <If when={mode() === 'resource'}>
+          <If when={resourceViewerOpen()}>
+            <ImageViewer
+              images={() => [resourceImage()]}
+              close={() => resourceViewerOpen.set(false)}
+            />
+          </If>
+        </If>
+
         <If when={mode() === 'room'}>
           <BodyImageGalleryProvider value={roomGallery}>
             <Scroll style={{ flex: 1, minHeight: 0 }}>
               <View style={{ padding: 20, gap: 12 }}>
-                <Each of={roomMessages} key={(m) => m.id}>
+                <Each of={roomMessagesState()} key={(m) => m.id}>
                   {(msg, index) => (
                     <RoomMessageRow
                       sessionId={ROOM_ID}

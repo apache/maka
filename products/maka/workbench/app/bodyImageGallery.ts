@@ -17,13 +17,14 @@
  * under the License.
  */
 
-import { computed, context, platform, signal } from 'nsh';
+import { computed, context, platform, signal, untracked } from 'nsh';
 import { TextView } from 'nsh/base';
 import type { Host } from './host';
 import type { GalleryImage, ResolvedGalleryImage } from './ImageViewer';
 import {
   type BodyImageDescriptor,
   type BodyMarkdownSegmentImages,
+  createBoundedLoadedMap,
   createMarkdownImageSegmentCache,
   extractMarkdownImagesFromDocument,
 } from './bodyImageGalleryCore';
@@ -41,13 +42,20 @@ export type LoadedBodyImage = {
   readonly actions?: FileActions;
 };
 
+export type BodyImageGallerySession = {
+  readonly start: string;
+  readonly images: () => readonly GalleryImage[];
+  release(): void;
+};
+
 export type BodyImageGallery = {
   readonly images: () => readonly GalleryImage[];
   readonly viewing: () => { readonly id: string; readonly restoreFocus?: () => boolean } | null;
   open(id: string, restoreFocus?: () => boolean): boolean;
+  acquire(id: string): BodyImageGallerySession | null;
   close(): void;
-  reportLoaded(id: string, loaded: LoadedBodyImage): void;
-  clearLoaded(id: string): void;
+  reportLoaded(id: string, loaded: LoadedBodyImage, owner?: object): void;
+  clearLoaded(id: string, owner?: object): void;
 };
 
 // Shared across bundled plugin boundaries (e.g. Conversation plugin and workbench components).
@@ -97,6 +105,7 @@ export async function resolveMarkdownImageSource(
 }
 
 const PARSE_CACHE_LIMIT = 512;
+const LOADED_CACHE_LIMIT = 128;
 const parseCache =
   createMarkdownImageSegmentCache<readonly BodyMarkdownSegmentImages[]>(PARSE_CACHE_LIMIT);
 
@@ -138,19 +147,85 @@ export function extractBodyMarkdownSegmentImages(
   });
 }
 
+export type ActiveSegmentMemo = {
+  extract(
+    key: string,
+    markdown: string,
+    options: { streaming?: boolean; interactiveBlocks?: boolean; roomInvites?: boolean },
+  ): readonly BodyMarkdownSegmentImages[];
+  prune(seenKeys: ReadonlySet<string>): void;
+  clear(): void;
+};
+
+/**
+ * Per-collector memo active only while a gallery viewer is open, preventing
+ * >512-message sequential scans from thrashing the global LRU parse cache and
+ * releasing all references immediately when the viewer closes.
+ */
+export function createActiveSegmentMemo(): ActiveSegmentMemo {
+  const entries = new Map<
+    string,
+    { text: string; flags: string; segments: readonly BodyMarkdownSegmentImages[] }
+  >();
+  return {
+    extract(key, markdown, options) {
+      if (!markdown || !/!\[|<img\b/i.test(markdown)) {
+        entries.delete(key);
+        return [];
+      }
+      if (options.streaming) {
+        entries.delete(key);
+        return extractBodyMarkdownSegmentImages(markdown, options);
+      }
+      const flags = `${options.interactiveBlocks === false ? '0' : '1'}:${options.roomInvites === false ? '0' : '1'}`;
+      const prev = entries.get(key);
+      if (prev && prev.text === markdown && prev.flags === flags) return prev.segments;
+      const segments = extractBodyMarkdownSegmentImages(markdown, options);
+      entries.set(key, { text: markdown, flags, segments });
+      return segments;
+    },
+    prune(seenKeys) {
+      for (const key of entries.keys()) {
+        if (!seenKeys.has(key)) entries.delete(key);
+      }
+    },
+    clear() {
+      entries.clear();
+    },
+  };
+}
+
+function sameLoadedBodyImage(a: LoadedBodyImage, b: LoadedBodyImage): boolean {
+  return a.uri === b.uri && a.width === b.width && a.height === b.height && a.actions === b.actions;
+}
+
 export function createBodyImageGallery(options: {
   host: Host;
-  entries: () => readonly BodyImageDescriptor[];
+  collectEntries: () => readonly BodyImageDescriptor[];
+  canOpen?: () => boolean;
+  onIdle?: () => void;
 }): BodyImageGallery {
-  const loaded = new Map<string, LoadedBodyImage>();
+  const loaded = createBoundedLoadedMap<LoadedBodyImage>(LOADED_CACHE_LIMIT, sameLoadedBodyImage);
   const loadedVersion = signal(0);
+  const activeCount = signal(0);
   const viewing = signal<{ readonly id: string; readonly restoreFocus?: () => boolean } | null>(
     null,
   );
+  let ownViewingActive = false;
+
+  const retainActive = () => {
+    activeCount.set(untracked(activeCount) + 1);
+  };
+  const releaseActive = () => {
+    const next = Math.max(0, untracked(activeCount) - 1);
+    activeCount.set(next);
+    if (next === 0) options.onIdle?.();
+  };
+
   const images = computed<GalleryImage[]>(() => {
-    if (viewing() === null) return [];
+    if (activeCount() === 0) return [];
     loadedVersion();
-    return options.entries().map((descriptor): GalleryImage => {
+    return options.collectEntries().map((descriptor): GalleryImage => {
       const known = loaded.get(descriptor.id);
       if (descriptor.kind === 'attachment') {
         return {
@@ -185,35 +260,55 @@ export function createBodyImageGallery(options: {
     });
   });
 
+  const hasEntry = (id: string) => {
+    const found = untracked(() => options.collectEntries().some((entry) => entry.id === id));
+    if (!found && untracked(activeCount) === 0) options.onIdle?.();
+    return found;
+  };
+
   return {
     images,
     viewing,
     open(id, restoreFocus) {
-      if (!options.entries().some((entry) => entry.id === id)) return false;
+      if (options.canOpen && !untracked(options.canOpen)) return false;
+      if (!hasEntry(id)) return false;
+      if (!ownViewingActive) {
+        ownViewingActive = true;
+        retainActive();
+      }
       viewing.set({ id, restoreFocus });
       return true;
     },
+    acquire(id) {
+      if (!hasEntry(id)) return null;
+      retainActive();
+      let released = false;
+      return {
+        start: id,
+        images,
+        release() {
+          if (released) return;
+          released = true;
+          releaseActive();
+        },
+      };
+    },
     close() {
-      const current = viewing();
+      const current = untracked(viewing);
       viewing.set(null);
+      if (ownViewingActive) {
+        ownViewingActive = false;
+        releaseActive();
+      }
       current?.restoreFocus?.();
     },
-    reportLoaded(id, info) {
-      const prev = loaded.get(id);
-      if (
-        prev &&
-        prev.uri === info.uri &&
-        prev.width === info.width &&
-        prev.height === info.height &&
-        prev.actions === info.actions
-      )
-        return;
-      loaded.set(id, info);
-      if (viewing() !== null) loadedVersion.set(loadedVersion() + 1);
+    reportLoaded(id, info, owner) {
+      if (!loaded.set(id, info, owner)) return;
+      if (untracked(activeCount) > 0) loadedVersion.set(untracked(loadedVersion) + 1);
     },
-    clearLoaded(id) {
-      if (!loaded.delete(id)) return;
-      if (viewing() !== null) loadedVersion.set(loadedVersion() + 1);
+    clearLoaded(id, owner) {
+      if (!loaded.delete(id, owner)) return;
+      if (untracked(activeCount) > 0) loadedVersion.set(untracked(loadedVersion) + 1);
     },
   };
 }

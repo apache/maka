@@ -128,6 +128,16 @@ export function originLabel(origin: MessageOrigin | null | undefined): string | 
     : null;
 }
 
+/** True when a user body row renders its own body content rather than a note/activity divider. */
+export function isStandardBodyUserRow(row: Pick<Row, 'role' | 'field' | 'origin'>): boolean {
+  return (
+    row.role === 'user' &&
+    row.field === 'body' &&
+    originLabel(row.origin) === null &&
+    !activityMessage(row.origin)
+  );
+}
+
 function sessionTitle(sessionId: string, senders?: MessageSenders): string {
   const title = senders?.session(sessionId)?.title.trim();
   return title && title !== sessionId ? title : tr('Agent conversation');

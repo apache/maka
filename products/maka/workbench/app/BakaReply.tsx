@@ -36,7 +36,7 @@ import { CodeBlockAction, codeBlockActions } from './codeBlockLook';
 import { ArtifactAttachments, type AttachmentFilePreview } from './Attachments';
 import type { ImagePreview } from './ImageThumbnail';
 import { MarkdownImageView } from './MarkdownImage';
-import { createOccurrenceClaimer, markdownImageId } from './bodyImageGalleryCore';
+import { markdownImageId } from './bodyImageGalleryCore';
 import { MermaidView } from './MermaidView';
 import { SpecView, markdownExtensions } from './SpecView';
 import {
@@ -685,7 +685,6 @@ export function BakaReply(props: {
                       {(seg) => {
                         const initialSeg = seg();
                         const segKey = initialSeg.key;
-                        const claimer = createOccurrenceClaimer();
                         const matchKey = `${message().sequence}:${segKey}`;
                         cleanup(() => {
                           if (segmentMatches.delete(matchKey)) reportMatches();
@@ -792,15 +791,12 @@ export function BakaReply(props: {
                                         props.sessionId
                                           ? (image, context) => {
                                               const linked = context.link != null;
-                                              const occurrence = !linked
-                                                ? claimer.claim(image.src)
+                                              const imageIndex =
+                                                typeof context.index === 'number'
+                                                  ? context.index
                                                 : -1;
-                                              if (!linked) {
-                                                cleanup(() =>
-                                                  claimer.release(image.src, occurrence),
-                                                );
-                                              }
-                                              const galleryId = !linked
+                                              const galleryId =
+                                                !linked && imageIndex >= 0
                                                 ? () => {
                                                     const owner = props.galleryOwner?.(
                                                       message().sequence,
@@ -809,8 +805,8 @@ export function BakaReply(props: {
                                                       ? markdownImageId(
                                                           owner,
                                                           segKey,
+                                                            imageIndex,
                                                           image.src,
-                                                          occurrence,
                                                         )
                                                       : undefined;
                                                   }

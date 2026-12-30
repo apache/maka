@@ -26,7 +26,7 @@ import { hasTextPrefix, messageBytes, type Row } from './history';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { MermaidView } from './MermaidView';
 import { MarkdownImageView } from './MarkdownImage';
-import { createOccurrenceClaimer, markdownImageId } from './bodyImageGalleryCore';
+import { markdownImageId } from './bodyImageGalleryCore';
 import { SpecView, markdownExtensions } from './SpecView';
 import { RoomInviteCard, withRoomInvitations } from './RoomInviteCard';
 import { ThemeCard } from './ThemeCard';
@@ -414,7 +414,6 @@ export function MarkdownBody(props: {
           >
             {(seg) => {
               const segKey = seg().key;
-              const claimer = createOccurrenceClaimer();
               let streamingOwner = untracked(ownerIdentity);
               let sawStreaming = untracked(isStreaming);
               cleanup(() => {
@@ -576,21 +575,19 @@ export function MarkdownBody(props: {
                       }}
                       renderImage={(image, context) => {
                         const linked = context.link != null;
-                        const occurrence = !linked ? claimer.claim(image.src) : -1;
-                        if (!linked) {
-                          cleanup(() => claimer.release(image.src, occurrence));
-                        }
-                        const galleryId = !linked
-                          ? () => {
-                              const owner =
-                                typeof props.galleryOwner === 'function'
-                                  ? props.galleryOwner()
-                                  : props.galleryOwner;
-                              return owner
-                                ? markdownImageId(owner, segKey, image.src, occurrence)
-                                : undefined;
-                            }
-                          : undefined;
+                        const imageIndex = typeof context.index === 'number' ? context.index : -1;
+                        const galleryId =
+                          !linked && imageIndex >= 0
+                            ? () => {
+                                const owner =
+                                  typeof props.galleryOwner === 'function'
+                                    ? props.galleryOwner()
+                                    : props.galleryOwner;
+                                return owner
+                                  ? markdownImageId(owner, segKey, imageIndex, image.src)
+                                  : undefined;
+                              }
+                            : undefined;
                         return (
                           <MarkdownImageView
                             image={() => image}

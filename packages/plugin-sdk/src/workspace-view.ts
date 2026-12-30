@@ -31,6 +31,21 @@ export interface WorkspaceFocusTarget {
   focus(): void;
 }
 
+export interface WorkspaceGalleryImage {
+  readonly id?: string;
+  readonly uri?: string;
+  readonly version?: string;
+  readonly title: string;
+  readonly width?: number;
+  readonly height?: number;
+}
+
+export interface WorkspaceImageGallerySession {
+  readonly start: string;
+  readonly images: () => readonly WorkspaceGalleryImage[];
+  release(): void;
+}
+
 export interface WorkspaceImagePreview {
   readonly source:
     | { kind: 'tool-image'; read: AgentToolImageRead }
@@ -40,7 +55,7 @@ export interface WorkspaceImagePreview {
   readonly height: number;
   readonly title?: string;
   restoreFocus?(): boolean;
-  openFullscreen?(restoreFocus: () => boolean): boolean;
+  resolveGallery?(): WorkspaceImageGallerySession | null;
 }
 
 export interface WorkspaceAttachmentPreview {

@@ -28,8 +28,6 @@ const IMAGE_MIME_TYPES = new Set([
   'image/avif',
 ]);
 
-const SKIPPED_CUSTOM_BLOCKS = new Set(['mermaid', 'spec', 'maka-theme']);
-
 export function isImageAttachment(mime?: string, kind?: string): boolean {
   return (
     IMAGE_MIME_TYPES.has((mime ?? '').toLowerCase()) ||
@@ -44,10 +42,10 @@ export function attachmentImageId(ownerKey: string, attachmentKey: string | numb
 export function markdownImageId(
   ownerKey: string,
   segKey: string,
+  imageIndex: number,
   src: string,
-  occurrence: number,
 ): string {
-  return `md:${ownerKey}:${segKey}:${occurrence}:${src}`;
+  return `md:${ownerKey}:${segKey}:${imageIndex}:${src}`;
 }
 
 export type ExtractedMarkdownImage = {
@@ -110,12 +108,8 @@ function visitInlines(inlines: readonly AstInline[] | undefined, out: ExtractedM
         }
         break;
       case 'link':
-        // Linked images navigate to the link target rather than opening the image viewer.
-        break;
       case 'custom':
-        if (inline.name && SKIPPED_CUSTOM_BLOCKS.has(inline.name)) break;
-        visitInlines(inline.content, out);
-        visitBlocks(inline.children, out);
+        // Linked images navigate to the link target; custom nodes render via renderCustom, not renderImage.
         break;
       default:
         visitInlines(inline.content, out);
@@ -132,11 +126,7 @@ function visitBlocks(blocks: readonly AstBlock[] | undefined, out: ExtractedMark
       case 'codeBlock':
       case 'math':
       case 'rule':
-        break;
       case 'custom':
-        if (block.name && SKIPPED_CUSTOM_BLOCKS.has(block.name)) break;
-        visitBlocks(block.children, out);
-        visitInlines(block.content, out);
         break;
       case 'paragraph':
       case 'heading':
@@ -172,11 +162,10 @@ function visitBlocks(blocks: readonly AstBlock[] | undefined, out: ExtractedMark
   }
 }
 
-/** Extracts previewable images from a parsed TextView document in reading order. */
 export function extractMarkdownImagesFromDocument(
   document: MarkdownDocumentLike | null | undefined,
 ): ExtractedMarkdownImage[] {
-  if (!document) return [];
+  if (!document || typeof document !== 'object') return [];
   const out: ExtractedMarkdownImage[] = [];
   visitBlocks(document.blocks, out);
   if (document.footnotes) {
@@ -185,39 +174,6 @@ export function extractMarkdownImagesFromDocument(
     }
   }
   return out;
-}
-
-export type OccurrenceClaimer = {
-  claim(src: string): number;
-  release(src: string, occurrence: number): void;
-};
-
-/**
- * Assigns the lowest unused occurrence index per image `src` within a rendered
- * Markdown segment so mounted views stay aligned with AST extraction order across
- * streaming updates.
- */
-export function createOccurrenceClaimer(): OccurrenceClaimer {
-  const claimed = new Map<string, Set<number>>();
-  return {
-    claim(src: string): number {
-      let used = claimed.get(src);
-      if (!used) {
-        used = new Set<number>();
-        claimed.set(src, used);
-      }
-      let next = 0;
-      while (used.has(next)) next++;
-      used.add(next);
-      return next;
-    },
-    release(src: string, occurrence: number) {
-      const used = claimed.get(src);
-      if (!used) return;
-      used.delete(occurrence);
-      if (used.size === 0) claimed.delete(src);
-    },
-  };
 }
 
 export type BodyMarkdownSegmentImages = {
@@ -264,13 +220,11 @@ export function buildBodyImageDescriptors(
   const pushMarkdown = (message: BodyImageMessageInput) => {
     if (!message.markdownSegments) return;
     for (const segment of message.markdownSegments) {
-      const seen = new Map<string, number>();
-      for (const image of segment.images) {
-        const occurrence = seen.get(image.src) ?? 0;
-        seen.set(image.src, occurrence + 1);
+      for (let imageIndex = 0; imageIndex < segment.images.length; imageIndex++) {
+        const image = segment.images[imageIndex]!;
         descriptors.push({
           kind: 'markdown',
-          id: markdownImageId(message.ownerKey, segment.segKey, image.src, occurrence),
+          id: markdownImageId(message.ownerKey, segment.segKey, imageIndex, image.src),
           sessionId: message.imageSession?.(image.src) ?? message.sessionId,
           src: image.src,
           title: image.alt || image.src,
@@ -335,6 +289,59 @@ export function createMarkdownImageSegmentCache<T>(limit: number): MarkdownImage
     },
     size: () => entries.size,
     has: (key) => entries.has(key),
+    clear: () => entries.clear(),
+  };
+}
+
+export type BoundedLoadedMap<V> = {
+  get(id: string): V | undefined;
+  set(id: string, value: V, owner?: object): boolean;
+  delete(id: string, owner?: object): boolean;
+  size(): number;
+  clear(): void;
+};
+
+/**
+ * Bounded LRU store for loaded gallery image metadata, guarded by an optional
+ * mount-owner token so an unmounting stale instance cannot evict a newer owner.
+ */
+export function createBoundedLoadedMap<V>(
+  limit: number,
+  equals: (a: V, b: V) => boolean,
+): BoundedLoadedMap<V> {
+  const entries = new Map<string, { value: V; owner?: object }>();
+  return {
+    get(id) {
+      const hit = entries.get(id);
+      if (!hit) return undefined;
+      entries.delete(id);
+      entries.set(id, hit);
+      return hit.value;
+    },
+    set(id, value, owner) {
+      const prev = entries.get(id);
+      if (prev && equals(prev.value, value)) {
+        if (owner !== undefined) prev.owner = owner;
+        entries.delete(id);
+        entries.set(id, prev);
+        return false;
+      }
+      entries.delete(id);
+      entries.set(id, { value, owner });
+      while (entries.size > limit) {
+        const oldest = entries.keys().next().value;
+        if (oldest === undefined) break;
+        entries.delete(oldest);
+      }
+      return true;
+    },
+    delete(id, owner) {
+      const prev = entries.get(id);
+      if (!prev) return false;
+      if (owner !== undefined && prev.owner !== undefined && prev.owner !== owner) return false;
+      return entries.delete(id);
+    },
+    size: () => entries.size,
     clear: () => entries.clear(),
   };
 }

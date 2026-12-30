@@ -148,8 +148,8 @@ import { sessionIdFromLink } from './skillTokenText';
 import { ImageViewer } from './ImageViewer';
 import {
   BodyImageGalleryProvider,
+  createActiveSegmentMemo,
   createBodyImageGallery,
-  extractBodyMarkdownSegmentImages,
 } from './bodyImageGallery';
 import { buildBodyImageDescriptors, type BodyImageMessageInput } from './bodyImageGalleryCore';
 import type { AttachmentFilePreview } from './Attachments';
@@ -2212,11 +2212,15 @@ export function RoomTimeline(props: {
   const atEnd = signal(!opensAwayFromTail);
   const throughSignal = signal(0);
   const viewer = signal<ImagePreview | null>(null);
-  const bodyImageEntries = computed(() => {
+  const activeBodySegmentMemo = createActiveSegmentMemo();
+  const collectBodyImageEntries = () => {
     const items: BodyImageMessageInput[] = [];
+    const seenMemoKeys = new Set<string>();
     for (const message of messages()) {
       if (message.deletedAt) continue;
-      const markdownSegments = extractBodyMarkdownSegmentImages(message.content.text, {
+      const ownerKey = `room:${message.id}`;
+      seenMemoKeys.add(ownerKey);
+      const markdownSegments = activeBodySegmentMemo.extract(ownerKey, message.content.text, {
         streaming: false,
         interactiveBlocks: true,
       });
@@ -2240,20 +2244,33 @@ export function RoomTimeline(props: {
           : undefined;
       if (markdownSegments.length === 0 && (!attachments || attachments.length === 0)) continue;
       items.push({
-        ownerKey: `room:${message.id}`,
+        ownerKey,
         sessionId: props.sessionId,
         markdownSegments,
         attachments,
       });
     }
+    activeBodySegmentMemo.prune(seenMemoKeys);
     return buildBodyImageDescriptors(items);
-  });
+  };
   const bodyGallery = createBodyImageGallery({
     host: props.host,
-    entries: bodyImageEntries,
+    collectEntries: collectBodyImageEntries,
+    canOpen: props.visible,
+    onIdle: () => activeBodySegmentMemo.clear(),
+  });
+  effect(() => {
+    if (!props.visible() && untracked(bodyGallery.viewing) !== null) {
+      bodyGallery.close();
+    }
   });
   const previewRoomImage = (image: ImagePreview) => {
-    if (image.openFullscreen?.(image.restoreFocus ?? (() => false))) return;
+    const acquired = image.resolveGallery?.();
+    if (acquired) {
+      const opened = bodyGallery.open(acquired.start, image.restoreFocus);
+      acquired.release();
+      if (opened) return;
+    }
     viewer.set(image);
   };
   const membersOpen = signal(false);

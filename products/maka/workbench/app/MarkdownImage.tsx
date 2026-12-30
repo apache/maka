@@ -134,21 +134,34 @@ export function MarkdownImageView(props: {
   let button: ViewRef | undefined;
   let alive = true;
   const owns = () => alive && props.sessionId === sessionId && props.image().src === target;
+  const galleryOwnerToken = {};
+  let reportedGalleryId: string | null = null;
   const syncGalleryLoaded = (
     nextSource: { uri: string; actions?: FileActions } | null,
     nextDimensions: { width: number; height: number } | null,
   ) => {
     const galleryId = resolveGalleryId();
-    if (!gallery || !galleryId) return;
+    if (!gallery) return;
+    if (reportedGalleryId && reportedGalleryId !== galleryId) {
+      gallery.clearLoaded(reportedGalleryId, galleryOwnerToken);
+      reportedGalleryId = null;
+    }
+    if (!galleryId) return;
     if (nextSource) {
-      gallery.reportLoaded(galleryId, {
-        uri: nextSource.uri,
-        width: nextDimensions?.width,
-        height: nextDimensions?.height,
-        actions: nextSource.actions,
-      });
+      reportedGalleryId = galleryId;
+      gallery.reportLoaded(
+        galleryId,
+        {
+          uri: nextSource.uri,
+          width: nextDimensions?.width,
+          height: nextDimensions?.height,
+          actions: nextSource.actions,
+        },
+        galleryOwnerToken,
+      );
     } else {
-      gallery.clearLoaded(galleryId);
+      gallery.clearLoaded(galleryId, galleryOwnerToken);
+      if (reportedGalleryId === galleryId) reportedGalleryId = null;
     }
   };
   if (source()) syncGalleryLoaded(source(), dimensions());
@@ -263,6 +276,10 @@ export function MarkdownImageView(props: {
   };
   cleanup(() => {
     alive = false;
+    if (reportedGalleryId) {
+      gallery?.clearLoaded(reportedGalleryId, galleryOwnerToken);
+      reportedGalleryId = null;
+    }
     void close(reading).catch(() => {});
   });
   if (!cached) read();
@@ -284,12 +301,17 @@ export function MarkdownImageView(props: {
     if (!active || !size) return;
     const galleryId = resolveGalleryId();
     if (gallery && galleryId) {
-      gallery.reportLoaded(galleryId, {
-        uri: active.uri,
-        width: size.width,
-        height: size.height,
-        actions: active.actions,
-      });
+      reportedGalleryId = galleryId;
+      gallery.reportLoaded(
+        galleryId,
+        {
+          uri: active.uri,
+          width: size.width,
+          height: size.height,
+          actions: active.actions,
+        },
+        galleryOwnerToken,
+      );
       if (
         gallery.open(galleryId, () => {
           if (!owns() || !button) return false;
@@ -299,7 +321,8 @@ export function MarkdownImageView(props: {
       ) {
         return;
       }
-      gallery.clearLoaded(galleryId);
+      gallery.clearLoaded(galleryId, galleryOwnerToken);
+      if (reportedGalleryId === galleryId) reportedGalleryId = null;
     }
     viewing.set(true);
   };

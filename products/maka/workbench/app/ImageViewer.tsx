@@ -69,6 +69,7 @@ export type ResolvedGalleryImage = {
 export type GalleryImage = {
   id?: string;
   uri?: string;
+  version?: string;
   resolve?(): Promise<ResolvedGalleryImage>;
   title: string;
   width?: number;
@@ -79,6 +80,10 @@ export type ViewerImage = GalleryImage & { uri: string; width: number; height: n
 
 export function galleryImageKey(image: Pick<GalleryImage, 'id' | 'uri'>): string {
   return image.id ?? image.uri ?? '';
+}
+
+export function galleryResourceKey(image: Pick<GalleryImage, 'id' | 'uri' | 'version'>): string {
+  return `${galleryImageKey(image)}\0${image.uri ?? ''}\0${image.version ?? ''}`;
 }
 export type OpenImageViewer = (image: ViewerImage, restoreFocus: () => boolean) => void;
 type ImageControl = 'fit' | 'actual' | 'in' | 'out';
@@ -146,14 +151,14 @@ export function createImageCanvas(
     failed(message: string): void;
   },
 ) {
-  // A replaced list may drop a size the first list carried; the loaded one is kept.
-  const measured = signal<{ key: string; width: number; height: number } | null>(null);
+  // A replaced list may drop a size the first list carried; the loaded one is kept per resource version.
+  const measured = signal<{ resourceKey: string; width: number; height: number } | null>(null);
   const size = () => {
     const current = image();
     const { width, height } = current;
     if (width !== undefined && height !== undefined) return { width, height };
     const known = measured();
-    return known?.key === galleryImageKey(current)
+    return known?.resourceKey === galleryResourceKey(current)
       ? { width: known.width, height: known.height }
       : null;
   };
@@ -306,10 +311,10 @@ export function createImageCanvas(
         }}
       >
         <If when={viewport().width > 0 && viewport().height > 0}>
-          <Each of={[image()]} key={(item) => galleryImageKey(item)}>
+          <Each of={[image()]} key={(item) => galleryResourceKey(item)}>
             {(item) => {
               const snapshot = item();
-              const originalKey = galleryImageKey(snapshot);
+              const originalResourceKey = galleryResourceKey(snapshot);
               const originalUri = snapshot.uri ?? null;
               const isHostAsset =
                 originalUri !== null &&
@@ -335,12 +340,20 @@ export function createImageCanvas(
                 effect(() => {
                   void host.resolveImageUri!(originalUri)
                     .then((next) => {
-                      if (itemAlive && alive && galleryImageKey(image()) === originalKey) {
+                      if (
+                        itemAlive &&
+                        alive &&
+                        galleryResourceKey(image()) === originalResourceKey
+                      ) {
                         resolved.set(next);
                       }
                     })
                     .catch((reason) => {
-                      if (itemAlive && alive && galleryImageKey(image()) === originalKey) {
+                      if (
+                        itemAlive &&
+                        alive &&
+                        galleryResourceKey(image()) === originalResourceKey
+                      ) {
                         options.failed(reason instanceof Error ? reason.message : String(reason));
                       }
                     });
@@ -349,16 +362,24 @@ export function createImageCanvas(
                 effect(() => {
                   void snapshot.resolve!()
                     .then((next) => {
-                      if (!itemAlive || !alive || galleryImageKey(image()) !== originalKey) {
+                      if (
+                        !itemAlive ||
+                        !alive ||
+                        galleryResourceKey(image()) !== originalResourceKey
+                      ) {
                         next.dispose?.();
                         return;
                       }
                       disposeResolved = next.dispose;
-                      options.resolved?.(originalKey, next);
+                      options.resolved?.(originalResourceKey, next);
                       resolved.set(next.uri);
                     })
                     .catch((reason) => {
-                      if (itemAlive && alive && galleryImageKey(image()) === originalKey) {
+                      if (
+                        itemAlive &&
+                        alive &&
+                        galleryResourceKey(image()) === originalResourceKey
+                      ) {
                         options.failed(reason instanceof Error ? reason.message : String(reason));
                       }
                     });
@@ -387,14 +408,14 @@ export function createImageCanvas(
                       role="image"
                       accessibilityLabel={item().title}
                       onLoad={({ size: dimensions }) => {
-                        if (!alive || galleryImageKey(image()) !== originalKey) return;
+                        if (!alive || galleryResourceKey(image()) !== originalResourceKey) return;
                         const unknown = !size();
-                        measured.set({ key: originalKey, ...dimensions });
+                        measured.set({ resourceKey: originalResourceKey, ...dimensions });
                         if (unknown) reset(initialScale());
                         options.loaded?.(dimensions, resolved() ?? originalUri ?? undefined);
                       }}
                       onError={(reason) => {
-                        if (alive && galleryImageKey(image()) === originalKey) {
+                        if (alive && galleryResourceKey(image()) === originalResourceKey) {
                           options.failed(reason.message);
                         }
                       }}
@@ -465,29 +486,22 @@ export function ImageViewer(props: {
     return found >= 0 ? found : 0;
   };
   const image = () => images()[index()] ?? fallbackImage;
-  const resolvedActions = signal<{ key: string; actions?: FileActions } | null>(null);
+  const resolvedActions = signal<{ resourceKey: string; actions?: FileActions } | null>(null);
   const actions = () => {
     const item = image();
     if (item.actions) return item.actions;
     const resolved = resolvedActions();
-    return resolved?.key === galleryImageKey(item) ? resolved.actions : undefined;
+    return resolved?.resourceKey === galleryResourceKey(item) ? resolved.actions : undefined;
   };
   const error = createText();
   let alive = true;
   let closeButton: ViewRef | undefined;
   const { Canvas, control, move, size, zoomPercent, resetFit } = createImageCanvas(image, {
-    resolved(key, next) {
-      if (alive) resolvedActions.set({ key, actions: next.actions });
+    resolved(resourceKey, next) {
+      if (alive) resolvedActions.set({ resourceKey, actions: next.actions });
     },
     failed: error.set,
   });
-  const go = (step: -1 | 1) => {
-    const next = images()[index() + step];
-    if (!alive || !next) return;
-    error.set('');
-    current.set(galleryImageKey(next));
-    resetFit();
-  };
   const open = signal(true);
   const dismiss = () => {
     if (platform.idiom === 'terminal') {
@@ -495,6 +509,51 @@ export function ImageViewer(props: {
       return;
     }
     if (untracked(open)) open.set(false);
+  };
+  let lastValidIndex = untracked(index);
+  let lastResourceKey = untracked(() => galleryResourceKey(image()));
+  // Reconcile dynamic gallery mutations (e.g. deleted or edited messages): clamp removed
+  // selections to an adjacent image with reset view state, or dismiss when emptied.
+  effect(() => {
+    const list = images();
+    if (list.length === 0) {
+      untracked(dismiss);
+      return;
+    }
+    const target = current();
+    const found = list.findIndex((item) => galleryImageKey(item) === target);
+    if (found < 0) {
+      const fallbackIndex = Math.max(0, Math.min(lastValidIndex, list.length - 1));
+      const replacement = list[fallbackIndex]!;
+      const nextKey = galleryImageKey(replacement);
+      const nextResource = galleryResourceKey(replacement);
+      lastValidIndex = fallbackIndex;
+      lastResourceKey = nextResource;
+      untracked(() => {
+        error.set('');
+        current.set(nextKey);
+        resetFit();
+      });
+      return;
+    }
+    lastValidIndex = found;
+    const nextResource = galleryResourceKey(list[found]!);
+    if (nextResource !== lastResourceKey) {
+      lastResourceKey = nextResource;
+      untracked(() => {
+        error.set('');
+        resetFit();
+      });
+    }
+  });
+  const go = (step: -1 | 1) => {
+    const next = images()[index() + step];
+    if (!alive || !next) return;
+    error.set('');
+    const nextKey = galleryImageKey(next);
+    lastResourceKey = galleryResourceKey(next);
+    current.set(nextKey);
+    resetFit();
   };
   // Own the window's zoom/pan/dismiss keys while the full-screen modal is open, even after dragging the canvas.
   // Bind both modified and plain zoom keys because desktop menu bars may claim mod+plus/minus/0.

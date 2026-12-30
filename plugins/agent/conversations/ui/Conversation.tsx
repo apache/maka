@@ -422,6 +422,7 @@ import {
   visibleSideNotes,
 } from '../../../../products/maka/workbench/app/sideQuestionAnchors';
 import {
+  isStandardBodyUserRow,
   MessageRow,
   type MessageViewState,
 } from '../../../../products/maka/workbench/app/MessageRow';
@@ -501,8 +502,8 @@ import { ImageViewer } from '../../../../products/maka/workbench/app/ImageViewer
 import { userMessagePresentation } from '../../../../products/maka/workbench/app/SkillMessage';
 import {
   BodyImageGalleryProvider,
+  createActiveSegmentMemo,
   createBodyImageGallery,
-  extractBodyMarkdownSegmentImages,
 } from '../../../../products/maka/workbench/app/bodyImageGallery';
 import {
   buildBodyImageDescriptors,
@@ -2931,15 +2932,19 @@ export function Conversation(props: ConversationProps) {
     return list.length ? list.at(list.length - 1) : undefined;
   };
   const displayKeys = () => keySections().flat();
-  const bodyImageEntries = computed(() => {
+  const activeBodySegmentMemo = createActiveSegmentMemo();
+  const collectBodyImageEntries = () => {
     const items: BodyImageMessageInput[] = [];
+    const seenMemoKeys = new Set<string>();
     for (const section of displaySections()) {
       for (const entry of section) {
         if (entry.kind === 'baka') {
           const turnRows = historyRows().byTurn.get(entry.turnId) ?? [];
           for (const message of baka.forTurn(entry.turnId)) {
             if (!isVisibleBakaMessage(message, sessionId)) continue;
-            const markdownSegments = extractBodyMarkdownSegmentImages(message.text, {
+            const ownerKey = `baka:${entry.turnId}:${message.sequence}`;
+            seenMemoKeys.add(ownerKey);
+            const markdownSegments = activeBodySegmentMemo.extract(ownerKey, message.text, {
               streaming: false,
               interactiveBlocks: true,
               roomInvites: false,
@@ -2964,7 +2969,7 @@ export function Conversation(props: ConversationProps) {
             if (markdownSegments.length === 0 && (!attachments || attachments.length === 0))
               continue;
             items.push({
-              ownerKey: `baka:${entry.turnId}:${message.sequence}`,
+              ownerKey,
               sessionId,
               imageSession: (target) => reportedImageSession(turnRows, target) ?? sessionId,
               markdownSegments,
@@ -2986,26 +2991,29 @@ export function Conversation(props: ConversationProps) {
         )
           continue;
         const ownerKey = `row:${entry.rowId}`;
-        let markdownSegments: ReturnType<typeof extractBodyMarkdownSegmentImages> | undefined;
+        let markdownSegments: ReturnType<typeof activeBodySegmentMemo.extract> | undefined;
         let attachmentsFirst = false;
         if (row.role === 'assistant' && row.field === 'body' && hasTextPrefix(row)) {
-          markdownSegments = extractBodyMarkdownSegmentImages(row.text, {
+          seenMemoKeys.add(ownerKey);
+          markdownSegments = activeBodySegmentMemo.extract(ownerKey, row.text, {
             streaming: row.closedAt === null || Boolean(row.preview),
             interactiveBlocks: true,
           });
-        } else if (row.role === 'user' && row.field === 'body' && hasTextPrefix(row)) {
+        } else if (isStandardBodyUserRow(row) && hasTextPrefix(row)) {
           const isAgentSender =
             !(row.origin?.kind === 'room' && row.origin.rootId) &&
             senderSession(row.origin) !== null;
           if (isAgentSender) {
-            markdownSegments = extractBodyMarkdownSegmentImages(row.text, {
+            seenMemoKeys.add(ownerKey);
+            markdownSegments = activeBodySegmentMemo.extract(ownerKey, row.text, {
               streaming: false,
               interactiveBlocks: true,
             });
           } else {
             attachmentsFirst = true;
             if (userMessagePresentation(row).kind === 'markdown') {
-              markdownSegments = extractBodyMarkdownSegmentImages(row.text, {
+              seenMemoKeys.add(ownerKey);
+              markdownSegments = activeBodySegmentMemo.extract(ownerKey, row.text, {
                 streaming: false,
                 interactiveBlocks: false,
               });
@@ -3013,7 +3021,10 @@ export function Conversation(props: ConversationProps) {
           }
         }
         const attachments =
-          row.position && row.attachments && row.attachments.length > 0
+          row.position &&
+          row.attachments &&
+          row.attachments.length > 0 &&
+          (row.role !== 'user' || isStandardBodyUserRow(row))
             ? row.attachments.map((attachment, index) => ({
                 key: index,
                 name: attachment.name,
@@ -3045,11 +3056,19 @@ export function Conversation(props: ConversationProps) {
         });
       }
     }
+    activeBodySegmentMemo.prune(seenMemoKeys);
     return buildBodyImageDescriptors(items);
-  });
+  };
   const bodyGallery = createBodyImageGallery({
     host,
-    entries: bodyImageEntries,
+    collectEntries: collectBodyImageEntries,
+    canOpen: props.visible,
+    onIdle: () => activeBodySegmentMemo.clear(),
+  });
+  effect(() => {
+    if (!props.visible() && untracked(bodyGallery.viewing) !== null) {
+      bodyGallery.close();
+    }
   });
   const navigationItems = computed<TurnNavigationItem[]>(() => {
     const view = bakaView();
@@ -11627,98 +11646,107 @@ export function Conversation(props: ConversationProps) {
   };
   if (props.compact)
     return (
-      <View
-        onFocusIn={() => focused.set(true)}
-        onFocusOut={() => focused.set(false)}
-        onLayout={({ bounds: frame }) => {
-          readingSize.set(frame.size);
-          readingSizeMeasured.set(true);
-        }}
-        style={{
-          flexShrink: 1,
-          minHeight: 0,
-          borderTopWidth: historyList().length && !props.side ? 1 : 0,
-          borderTopColor: C.lineSoft,
-        }}
-      >
-        <List
-          ref={list}
-          each={historyList()}
-          alignment="bottom"
-          estimatedItemSize={96}
-          maintainVisibleContentPosition={
-            historyFollowPaused() ? {} : { autoscrollToBottomThreshold: 32 }
-          }
+      <BodyImageGalleryProvider value={bodyGallery}>
+        <View
+          onFocusIn={() => focused.set(true)}
+          onFocusOut={() => focused.set(false)}
+          onLayout={({ bounds: frame }) => {
+            readingSize.set(frame.size);
+            readingSizeMeasured.set(true);
+          }}
           style={{
-            height: transcriptSize!.height(historyList().length, historyList().at),
             flexShrink: 1,
             minHeight: 0,
-          }}
-          contentStyle={{ paddingVertical: historyList().length ? historyPadding : 0 }}
-          loadMoreAtStartThreshold={HISTORY_LOOKAHEAD_VIEWPORTS}
-          onLoadMoreAtStart={prefetchOlder}
-          onScrollDragStart={() => {
-            stopPlacing();
-            historyScrollInput = 'dragging';
-          }}
-          onScrollEnd={({ offset }) => {
-            const next = compactScrollEndState(
-              historyScrollInput,
-              offset.y,
-              historyEnd.offset,
-              placingInterrupted,
-            );
-            historyScrollInput = next.scrollInput;
-            placingInterrupted = next.interrupted;
-          }}
-          onScrollIntent={({ intent, delta }) => {
-            if (compactScrollIntentCancelsPlacing(intent, delta, historyScrollInput))
-              cancelPlacing();
-            else stopPlacing();
-            if (intent === 'end' && atHistoryTail()) resumeHistoryFollowing();
-            else if (intent === 'scroll') {
-              if (historyScrollInput !== 'dragging') historyScrollInput = 'pending';
-              if ((delta ?? 0) > 0) resumeHistoryAtEnd(historyEnd.offset);
-            }
-            if (intent === 'start' || (intent === 'scroll' && (delta ?? 0) <= 0)) {
-              deferOlderUntilScroll = false;
-              if (nearHistoryStart()) prefetchOlder();
-            }
-          }}
-          onScroll={(event) => {
-            const scrolled = historyScrollInput !== 'idle';
-            historyEnd.offset = event.offset.y;
-            historyEnd.maxOffset = Math.max(0, event.contentSize.height - event.size.height);
-            const movement = historyScrollMovement(
-              event.offset.y,
-              event.delta.y,
-              historyEnd.maxOffset,
-            );
-            if (event.delta.y !== 0 && historyScrollInput === 'pending')
-              historyScrollInput = 'idle';
-            // Until the visit has settled, scrolling up means the user has picked a place.
-            if (scrolled && movement < 0) {
-              pausedAtUnread = false;
-              if (
-                !props.side &&
-                (placingInterrupted || chatVisit().phase !== 'reading') &&
-                historyEnd.maxOffset - historyEnd.offset > historyEndTolerance
-              )
-                historyFollowPaused.set(true);
-            } else if (scrolled && movement > 0) resumeHistoryAtEnd(historyEnd.offset);
-            if (scrolled && movement !== 0) placingInterrupted = false;
-            selectionScrollTick.set(selectionScrollTick() + 1);
-            changedReadExposure();
-          }}
-          onViewableItemsChange={(event) => {
-            visibleRows.set(new Set(event.viewableItems.map((item) => item.item)));
-            changedReadExposure();
+            borderTopWidth: historyList().length && !props.side ? 1 : 0,
+            borderTopColor: C.lineSoft,
           }}
         >
-          {entryRow}
-        </List>
-        <MessageSelectionBar controller={batchExport} />
-      </View>
+          <List
+            ref={list}
+            each={historyList()}
+            alignment="bottom"
+            estimatedItemSize={96}
+            maintainVisibleContentPosition={
+              historyFollowPaused() ? {} : { autoscrollToBottomThreshold: 32 }
+            }
+            style={{
+              height: transcriptSize!.height(historyList().length, historyList().at),
+              flexShrink: 1,
+              minHeight: 0,
+            }}
+            contentStyle={{ paddingVertical: historyList().length ? historyPadding : 0 }}
+            loadMoreAtStartThreshold={HISTORY_LOOKAHEAD_VIEWPORTS}
+            onLoadMoreAtStart={prefetchOlder}
+            onScrollDragStart={() => {
+              stopPlacing();
+              historyScrollInput = 'dragging';
+            }}
+            onScrollEnd={({ offset }) => {
+              const next = compactScrollEndState(
+                historyScrollInput,
+                offset.y,
+                historyEnd.offset,
+                placingInterrupted,
+              );
+              historyScrollInput = next.scrollInput;
+              placingInterrupted = next.interrupted;
+            }}
+            onScrollIntent={({ intent, delta }) => {
+              if (compactScrollIntentCancelsPlacing(intent, delta, historyScrollInput))
+                cancelPlacing();
+              else stopPlacing();
+              if (intent === 'end' && atHistoryTail()) resumeHistoryFollowing();
+              else if (intent === 'scroll') {
+                if (historyScrollInput !== 'dragging') historyScrollInput = 'pending';
+                if ((delta ?? 0) > 0) resumeHistoryAtEnd(historyEnd.offset);
+              }
+              if (intent === 'start' || (intent === 'scroll' && (delta ?? 0) <= 0)) {
+                deferOlderUntilScroll = false;
+                if (nearHistoryStart()) prefetchOlder();
+              }
+            }}
+            onScroll={(event) => {
+              const scrolled = historyScrollInput !== 'idle';
+              historyEnd.offset = event.offset.y;
+              historyEnd.maxOffset = Math.max(0, event.contentSize.height - event.size.height);
+              const movement = historyScrollMovement(
+                event.offset.y,
+                event.delta.y,
+                historyEnd.maxOffset,
+              );
+              if (event.delta.y !== 0 && historyScrollInput === 'pending')
+                historyScrollInput = 'idle';
+              // Until the visit has settled, scrolling up means the user has picked a place.
+              if (scrolled && movement < 0) {
+                pausedAtUnread = false;
+                if (
+                  !props.side &&
+                  (placingInterrupted || chatVisit().phase !== 'reading') &&
+                  historyEnd.maxOffset - historyEnd.offset > historyEndTolerance
+                )
+                  historyFollowPaused.set(true);
+              } else if (scrolled && movement > 0) resumeHistoryAtEnd(historyEnd.offset);
+              if (scrolled && movement !== 0) placingInterrupted = false;
+              selectionScrollTick.set(selectionScrollTick() + 1);
+              changedReadExposure();
+            }}
+            onViewableItemsChange={(event) => {
+              visibleRows.set(new Set(event.viewableItems.map((item) => item.item)));
+              changedReadExposure();
+            }}
+          >
+            {entryRow}
+          </List>
+          <MessageSelectionBar controller={batchExport} />
+          <If when={props.visible() && bodyGallery.viewing() !== null}>
+            <ImageViewer
+              images={bodyGallery.images}
+              start={bodyGallery.viewing()!.id}
+              close={bodyGallery.close}
+            />
+          </If>
+        </View>
+      </BodyImageGalleryProvider>
     );
   const headerWorkspace = computed(() =>
     resolveConversationHeaderWorkspace({
