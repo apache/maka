@@ -1892,7 +1892,9 @@ export function createRoomWorkspace(options: {
               createInput = node;
             }}
             value={createTitle()}
+            disabled={createBusy() || createSaving()}
             onChange={({ value }) => {
+              if (createBusy() || createSaving()) return;
               createTitle.set(value);
               createDirty.set(true);
             }}
@@ -1912,7 +1914,9 @@ export function createRoomWorkspace(options: {
             accessibilityLabel={tr('Room topic')}
             placeholder={tr('Room topic (optional)')}
             value={createTopic()}
+            disabled={createBusy() || createSaving()}
             onChange={({ value }) => {
+              if (createBusy() || createSaving()) return;
               createTopic.set(value);
               createDirty.set(true);
             }}
@@ -1940,7 +1944,11 @@ export function createRoomWorkspace(options: {
             </Text>
             <Button
               accessibilityLabel={tr(createWorkspace() ? 'Change workspace' : 'Choose workspace')}
-              onPress={() => choosingWorkspace.set(true)}
+              disabled={createBusy() || createSaving()}
+              onPress={() => {
+                if (createBusy() || createSaving()) return;
+                choosingWorkspace.set(true);
+              }}
               style={{
                 width: '100%',
                 minHeight: 42,
@@ -1982,7 +1990,9 @@ export function createRoomWorkspace(options: {
               installed={installedRoomSpaces}
               selected={createSpace}
               includeChat={createIncludeChat}
+              disabled={createBusy() || createSaving()}
               onSelect={(option) => {
+                if (createBusy() || createSaving()) return;
                 createSpace.set(option);
                 createDirty.set(true);
                 if (option) {
@@ -1993,6 +2003,7 @@ export function createRoomWorkspace(options: {
                 }
               }}
               onIncludeChatChange={(next) => {
+                if (createBusy() || createSaving()) return;
                 createIncludeChat.set(next);
                 createDirty.set(true);
               }}

@@ -96,6 +96,7 @@ export function CreateRoomSpaceSelector(props: {
   installed: () => readonly InstalledRoomSpaceOption[];
   selected: () => InstalledRoomSpaceOption | null;
   includeChat: () => boolean;
+  disabled?: boolean;
   onSelect(option: InstalledRoomSpaceOption | null): void;
   onIncludeChatChange(next: boolean): void;
 }): JSX.Element {
@@ -121,6 +122,7 @@ export function CreateRoomSpaceSelector(props: {
         <Button
           testID="create-room-space-chat"
           accessibilityLabel={tr('Chat')}
+          disabled={props.disabled}
           onPress={() => props.onSelect(null)}
           style={{
             flexDirection: 'row',
@@ -158,6 +160,7 @@ export function CreateRoomSpaceSelector(props: {
               <Button
                 testID={`create-room-space-${item().spaceId}`}
                 accessibilityLabel={item().displayName}
+                disabled={props.disabled}
                 onPress={() => props.onSelect(item())}
                 style={{
                   flexDirection: 'row',
@@ -192,6 +195,7 @@ export function CreateRoomSpaceSelector(props: {
         <Button
           testID="create-room-include-chat"
           accessibilityLabel={tr('Include chat drawer')}
+          disabled={props.disabled}
           onPress={() => props.onIncludeChatChange(!props.includeChat())}
           style={{
             flexDirection: 'row',
@@ -203,6 +207,7 @@ export function CreateRoomSpaceSelector(props: {
         >
           <Checkbox
             checked={props.includeChat()}
+            disabled={props.disabled}
             onChange={(next) => props.onIncludeChatChange(Boolean(next))}
           />
           <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Include chat drawer')}</Text>
