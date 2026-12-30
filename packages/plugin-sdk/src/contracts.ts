@@ -97051,6 +97051,10 @@ export const contracts: {
                   isLoopback: {
                     type: 'boolean',
                   },
+                  isBuiltinLocal: {
+                    type: 'boolean',
+                    default: false,
+                  },
                   endpointHost: {
                     type: ['string', 'null'],
                   },
@@ -97062,6 +97066,7 @@ export const contracts: {
                   'providerName',
                   'modelId',
                   'isLoopback',
+                  'isBuiltinLocal',
                 ],
               },
             },
@@ -105680,6 +105685,19 @@ export const contracts: {
                   },
                 ],
               },
+              localLlmAcceleration: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/SettingsQwen3Acceleration',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              builtinLocalConnectionId: {
+                type: ['string', 'null'],
+              },
               assets: {
                 type: 'array',
                 items: {
@@ -105775,6 +105793,9 @@ export const contracts: {
                   },
                   kind: {
                     type: 'string',
+                  },
+                  modality: {
+                    type: ['string', 'null'],
                   },
                   displayName: {
                     type: 'string',

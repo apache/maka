@@ -285,6 +285,53 @@ impl VoiceAssetsCoordinator {
         }
     }
 
+    fn llm_asset_ids_in(&self, asset_ids: &[String]) -> Vec<String> {
+        asset_ids
+            .iter()
+            .filter(|id| {
+                self.catalog
+                    .get(id)
+                    .is_some_and(|spec| spec.kind == VoiceAssetKind::LlmModel)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Synchronously unload cached built-in local Candle LLM weights for any affected
+    /// LLM assets before removing or reinstalling GGUF files on disk.
+    pub async fn unload_local_llm_assets_and_wait(&self, asset_ids: &[String]) {
+        for id in self.llm_asset_ids_in(asset_ids) {
+            maka_model::local::unload_model_and_wait(&id).await;
+        }
+    }
+
+    /// Return the IDs of all currently installed built-in local LLM models in catalog order.
+    pub async fn installed_llm_model_ids(&self) -> Vec<String> {
+        let Ok(manager) = self.build_manager(maka_network::Policy::default()) else {
+            return Vec::new();
+        };
+        let catalog = self.catalog.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut ids = Vec::new();
+            for spec in catalog.by_kind(VoiceAssetKind::LlmModel) {
+                if matches!(
+                    manager.status(&spec.id, false),
+                    Ok(AssetInstallStatus::Installed { .. })
+                ) {
+                    ids.push(spec.id.clone());
+                }
+            }
+            ids
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Evict any idle built-in local LLM weights from the shared Candle runtime.
+    pub fn evict_idle_local_llms(&self) -> usize {
+        maka_model::local::evict_idle_models()
+    }
+
     fn touches_qwen3_assets(target_id: &str, asset_ids: &[String]) -> bool {
         let registry = LocalAsrRegistry::builtin();
         if registry
@@ -539,17 +586,14 @@ impl VoiceAssetsCoordinator {
 
             let mut assets = Vec::new();
             for spec in platform_specs {
-                let kind = match spec.kind {
-                    VoiceAssetKind::VadModel => "vad_model",
-                    VoiceAssetKind::OnnxRuntime => "onnx_runtime",
-                    VoiceAssetKind::AsrModel => "asr_model",
-                }
-                .to_owned();
+                let kind = spec.kind.as_str().to_owned();
+                let modality = spec.kind.modality().map(|m| m.as_str().to_owned());
 
                 if let Some(&(downloaded_bytes, total_bytes)) = active_snapshot.get(&spec.id) {
                     assets.push(VoiceAssetItemSummary {
                         id: spec.id.clone(),
                         kind,
+                        modality,
                         display_name: spec.display_name.clone(),
                         version: spec.version.clone(),
                         license: spec.license.clone(),
@@ -604,6 +648,7 @@ impl VoiceAssetsCoordinator {
                 assets.push(VoiceAssetItemSummary {
                     id: spec.id.clone(),
                     kind,
+                    modality,
                     display_name: spec.display_name.clone(),
                     version: spec.version.clone(),
                     license: spec.license.clone(),
@@ -620,6 +665,10 @@ impl VoiceAssetsCoordinator {
                 Qwen3DeviceMode::Metal => Qwen3AccelerationKind::Metal,
                 Qwen3DeviceMode::Cpu => Qwen3AccelerationKind::Cpu,
             });
+            let local_llm_acceleration = Some(match maka_model::local::detect_acceleration_mode() {
+                maka_model::local::LocalAccelerationMode::MetalGpu => Qwen3AccelerationKind::Metal,
+                maka_model::local::LocalAccelerationMode::Cpu => Qwen3AccelerationKind::Cpu,
+            });
 
             Ok(VoiceAssetsStatus {
                 assets_dir: assets_dir_display,
@@ -629,6 +678,8 @@ impl VoiceAssetsCoordinator {
                 ort_runtime,
                 local_asr,
                 qwen3_acceleration,
+                local_llm_acceleration,
+                builtin_local_connection_id: None,
                 assets,
             })
         })
@@ -719,6 +770,21 @@ impl VoiceAssetsCoordinator {
                     });
                 }
                 _ = self.unload_qwen3_engine_and_wait() => {}
+            }
+        }
+        if !self.llm_asset_ids_in(&asset_ids).is_empty() {
+            tokio::select! {
+                biased;
+                _ = download_cancel.cancelled() => {
+                    drop(cleanup);
+                    return Ok(VoiceAssetActionResult {
+                        asset_id: target_id.trim().to_owned(),
+                        status: "cancelled".into(),
+                        freed_bytes: 0,
+                        message: Some("Download cancelled".into()),
+                    });
+                }
+                _ = self.unload_local_llm_assets_and_wait(&asset_ids) => {}
             }
         }
 
@@ -981,6 +1047,9 @@ impl VoiceAssetsCoordinator {
         // close open GGUF file handles BEFORE unlinking files on disk (critical on Windows).
         if remove_qwen3_gguf || Self::touches_qwen3_assets(target_id, &ids_for_task) {
             self.unload_qwen3_engine_and_wait().await;
+        }
+        if !self.llm_asset_ids_in(&ids_for_task).is_empty() {
+            self.unload_local_llm_assets_and_wait(&ids_for_task).await;
         }
         if !remove_qwen3_gguf {
             self.unload_whisper_engine();
@@ -3011,5 +3080,113 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, VoiceError::Backend(msg) if msg.contains("shut down")));
         assert_eq!(loads.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn builtin_local_llm_install_syncs_connection_and_dictation_polish_loopback_target() {
+        use crate::dictation::assets::{
+            QWEN3_0_6B_Q4KM_ASSET_ID, QWEN3_0_6B_Q4KM_RELATIVE_PATH,
+        };
+        use sha2::{Digest, Sha256};
+        use tempfile::TempDir;
+
+        let root = TempDir::new().unwrap();
+        let mirror = TempDir::new().unwrap();
+        let payload = b"synthetic-local-gguf-payload-for-sync-test";
+        let sha = hex::encode(Sha256::digest(payload));
+
+        let llm_spec = VoiceAssetSpec {
+            id: QWEN3_0_6B_Q4KM_ASSET_ID.into(),
+            kind: VoiceAssetKind::LlmModel,
+            display_name: "Qwen3 0.6B (Fast)".into(),
+            version: "test".into(),
+            license: "Apache-2.0".into(),
+            relative_path: QWEN3_0_6B_Q4KM_RELATIVE_PATH.into(),
+            download_url: "https://example.invalid/qwen3-0.6b.gguf".into(),
+            sha256: sha,
+            expected_bytes: payload.len() as u64,
+            platform: None,
+            archive_extract: None,
+        };
+        let mirror_file = mirror.path().join(&llm_spec.relative_path);
+        std::fs::create_dir_all(mirror_file.parent().unwrap()).unwrap();
+        std::fs::write(&mirror_file, payload).unwrap();
+
+        let catalog = VoiceAssetCatalog::from_specs([llm_spec]).unwrap();
+        let coordinator = VoiceAssetsCoordinator::with_root_and_source(
+            root.path().to_path_buf(),
+            catalog,
+            Arc::new(LocalFileAssetSource::new(mirror.path().to_path_buf())),
+        );
+
+        let store_tmp = TempDir::new().unwrap();
+        let namespaces = maka_event_log::root::RootNamespaces {
+            ownership: store_tmp.path().join("owners"),
+            control: store_tmp.path().join("control"),
+        };
+        let owner = Arc::new(
+            maka_event_log::root::RootOwner::create(&store_tmp.path().join("root"), &namespaces)
+                .unwrap(),
+        );
+        let store = maka_config::ConfigurationStore::for_root(owner)
+            .await
+            .unwrap();
+
+        // Install LLM asset and sync Built-in Local connection
+        let res = coordinator
+            .install(
+                QWEN3_0_6B_Q4KM_ASSET_ID,
+                maka_network::Policy::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status, "installed");
+
+        let conn_id = crate::connections::sync_builtin_local_connection(&store, &coordinator)
+            .await
+            .expect("sync should create Built-in Local connection");
+
+        let catalog_snap = store.catalog().await.unwrap();
+        let conn = catalog_snap
+            .connections
+            .iter()
+            .find(|c| c.connection_id == conn_id)
+            .expect("Built-in Local connection present");
+        assert!(conn.enabled);
+        assert_eq!(conn.enabled_model_ids, vec![QWEN3_0_6B_Q4KM_ASSET_ID]);
+        assert_eq!(conn.provider.package_id, maka_providers::builtin_local::ID);
+
+        // Point dictation polish at Built-in Local and confirm pure-offline loopback summary
+        let rp = store.runtime_policy().await.unwrap();
+        let mut policy = rp.policy;
+        policy.dictation.polish.enabled = true;
+        policy.dictation.polish.connection_id = Some(conn_id.clone());
+        policy.dictation.polish.model_id = Some(QWEN3_0_6B_Q4KM_ASSET_ID.into());
+        store
+            .replace_runtime_policy(rp.revision, policy)
+            .await
+            .unwrap();
+
+        let d_status = crate::dictation::dictation_status_with_assets(&store, Some(&coordinator))
+            .await
+            .unwrap();
+        let polish_target = d_status.polish_target.expect("polish target resolved");
+        assert_eq!(polish_target.connection_id, conn_id);
+        assert_eq!(polish_target.model_id, QWEN3_0_6B_Q4KM_ASSET_ID);
+        assert!(polish_target.is_loopback);
+        assert!(polish_target.is_builtin_local);
+
+        // Removing the LLM asset disables Built-in Local connection cleanly
+        coordinator.remove(QWEN3_0_6B_Q4KM_ASSET_ID).await.unwrap();
+        let _ = crate::connections::sync_builtin_local_connection(&store, &coordinator).await;
+        let after = store.catalog().await.unwrap();
+        let conn_after = after
+            .connections
+            .iter()
+            .find(|c| c.connection_id == conn_id)
+            .unwrap();
+        assert!(!conn_after.enabled);
+        assert!(conn_after.enabled_model_ids.is_empty());
     }
 }

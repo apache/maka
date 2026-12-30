@@ -32,6 +32,8 @@ pub enum ProviderKind {
     OpenResponses(PlaintextResponses),
     OpenaiCompatible { name: String },
     Anthropic,
+    /// In-process built-in open-weight local inference backed by Pure-Rust Candle.
+    BuiltinLocal,
 }
 
 /// Resolved credentials for one admitted adapter call; never canonical history.

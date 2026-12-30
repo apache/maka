@@ -8310,6 +8310,8 @@ version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "candle-core",
+ "candle-nn",
  "flate2",
  "futures-util",
  "h2",

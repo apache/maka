@@ -138,9 +138,11 @@ pub(crate) async fn voice_assets_status(
         }) => model_id,
         _ => None,
     };
-    let status = voice_assets
+    let mut status = voice_assets
         .status_for_model(active_model_id, read.verify)
         .await?;
+    status.builtin_local_connection_id =
+        sync_builtin_local_connection(store, voice_assets).await;
     encode(status)
 }
 
@@ -168,17 +170,106 @@ pub(crate) async fn voice_asset_install(
     let result = voice_assets
         .install(&req.asset_id, network_policy, cancellation)
         .await?;
+    let _ = sync_builtin_local_connection(store, voice_assets).await;
     encode(result)
 }
 
 pub(crate) async fn voice_asset_remove(
+    store: &ConfigurationStore,
     voice_assets: &crate::dictation::voice_assets_service::VoiceAssetsCoordinator,
     input: Value,
 ) -> Result<Value, String> {
     let req: VoiceAssetActionInput =
         serde_json::from_value(input).map_err(|_| "settings_input_invalid")?;
     let result = voice_assets.remove(&req.asset_id).await?;
+    let _ = sync_builtin_local_connection(store, voice_assets).await;
     encode(result)
+}
+
+/// Synchronize the managed `Built-in Local` connection in `ConfigurationStore` with
+/// the set of downloaded local LLM GGUF weights on disk.
+///
+/// Installed built-in local models immediately become selectable in regular model
+/// pickers, `agent.sample`, and Dictation Polish without any API keys or separate
+/// execution pipelines.
+pub(crate) async fn sync_builtin_local_connection(
+    store: &ConfigurationStore,
+    voice_assets: &crate::dictation::voice_assets_service::VoiceAssetsCoordinator,
+) -> Option<String> {
+    let installed_ids = voice_assets.installed_llm_model_ids().await;
+    let Ok(catalog) = store.catalog().await else {
+        return None;
+    };
+    let existing = catalog.connections.iter().find(|row| {
+        row.provider.package_id == maka_providers::builtin_local::ID
+            && row.provider.name == maka_providers::builtin_local::NAME
+    });
+
+    match existing {
+        Some(row) => {
+            let want_enabled = !installed_ids.is_empty();
+            if row.enabled != want_enabled || row.enabled_model_ids != installed_ids {
+                let _ = store
+                    .update_connection(UpdateCatalogConnectionInput {
+                        expected: ConnectionVersionBasis {
+                            connection_id: row.connection_id.clone(),
+                            revision: row.revision,
+                        },
+                        changes: ConnectionCatalogEntryUpdate {
+                            enabled: Some(want_enabled),
+                            enabled_model_ids: Some(installed_ids),
+                            ..Default::default()
+                        },
+                    })
+                    .await;
+            }
+            Some(row.connection_id.clone())
+        }
+        None => {
+            if installed_ids.is_empty() {
+                return None;
+            }
+            let draft = ConnectionCatalogEntryDraft {
+                slug: maka_providers::builtin_local::CONNECTION_SLUG.to_owned(),
+                name: maka_providers::builtin_local::CONNECTION_NAME.to_owned(),
+                provider: Identity {
+                    scope: Scope::Profile,
+                    package_id: maka_providers::builtin_local::ID.to_owned(),
+                    entry_id: maka_providers::builtin_local::ID.to_owned(),
+                    name: maka_providers::builtin_local::NAME.to_owned(),
+                },
+                configuration: serde_json::json!({
+                    "baseUrl": maka_providers::builtin_local::BASE_URL,
+                }),
+                enabled: true,
+                enabled_model_ids: installed_ids,
+                model_overrides: None,
+                request_body_overlay: None,
+            };
+            match store
+                .create_connection(CreateCatalogConnectionInput {
+                    expected_catalog_revision: catalog.revision,
+                    connection: draft,
+                })
+                .await
+            {
+                Ok(CatalogMutationResult::Committed {
+                    connection: Some(basis),
+                    ..
+                }) => Some(basis.connection_id),
+                _ => store.catalog().await.ok().and_then(|fresh| {
+                    fresh
+                        .connections
+                        .into_iter()
+                        .find(|row| {
+                            row.provider.package_id == maka_providers::builtin_local::ID
+                                && row.provider.name == maka_providers::builtin_local::NAME
+                        })
+                        .map(|row| row.connection_id)
+                }),
+            }
+        }
+    }
 }
 
 pub(crate) async fn usage_limits(

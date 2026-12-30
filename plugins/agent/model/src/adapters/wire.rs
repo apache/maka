@@ -115,7 +115,9 @@ impl WireEncoding {
     ) -> Result<Self, ModelError> {
         let options = effective_options(provider, options)?;
         let (codec, options) = match &provider.kind {
-            ProviderKind::OpenaiChatCompletions | ProviderKind::OpenaiCompatible { .. } => {
+            ProviderKind::OpenaiChatCompletions
+            | ProviderKind::OpenaiCompatible { .. }
+            | ProviderKind::BuiltinLocal => {
                 let options = chat_options(&provider.kind, &options)?;
                 (chat_codec(language, &options), WireOptions::Chat(options))
             }

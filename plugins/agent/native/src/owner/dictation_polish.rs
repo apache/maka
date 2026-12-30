@@ -48,8 +48,10 @@ use maka_plugin_core::operation::RecoveryRef;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-/// Hard upper bound for a single dictation polish request before failing open.
+/// Hard upper bound for a single remote dictation polish request before failing open.
 pub const DEFAULT_POLISH_TIMEOUT: Duration = Duration::from_millis(4_000);
+/// Upper bound for an on-device built-in local model dictation polish request (covers cold weight load on CPU).
+pub const BUILTIN_LOCAL_POLISH_TIMEOUT: Duration = Duration::from_millis(12_000);
 /// Maximum transcript character length eligible for LLM polishing.
 pub const MAX_POLISH_INPUT_CHARS: usize = 16_000;
 /// Exact 2.5x character expansion ceiling (numerator / denominator) to reject
@@ -312,6 +314,21 @@ impl Owner {
             return fallback(&raw_text);
         };
 
+        let is_builtin_local = self
+            .configuration
+            .observe_selected_model(selection.clone())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|material| {
+                material.connection.provider.package_id == maka_providers::builtin_local::ID
+            });
+        let polish_timeout = if is_builtin_local {
+            BUILTIN_LOCAL_POLISH_TIMEOUT
+        } else {
+            DEFAULT_POLISH_TIMEOUT
+        };
+
         let sample_input = SampleInput {
             system: Some(build_polish_system_prompt(&polish.dictionary_terms)),
             messages: vec![SampleMessage {
@@ -337,7 +354,7 @@ impl Owner {
             polish_sample_options(polish_cancel.clone()),
         );
         tokio::pin!(generation);
-        let deadline = tokio::time::sleep(DEFAULT_POLISH_TIMEOUT);
+        let deadline = tokio::time::sleep(polish_timeout);
         tokio::pin!(deadline);
 
         let mut stream_chars: usize = 0;

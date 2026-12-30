@@ -19,6 +19,7 @@
 
 //! Compiled model providers with explicit definitions for native service owners.
 pub mod api;
+pub mod builtin_local;
 pub mod catalog;
 pub mod codex;
 pub mod compression;
@@ -65,6 +66,9 @@ pub fn definition(
         codex::ID if identity.name == "chatgpt" => codex::Codex::new(snapshot)
             .definition()
             .map_err(|e| e.to_string()),
+        builtin_local::ID if identity.name == builtin_local::NAME => {
+            builtin_local::BuiltinLocal::definition().map_err(|e| e.to_string())
+        }
         _ => Err("provider is unavailable".into()),
     }
 }

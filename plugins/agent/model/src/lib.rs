@@ -35,6 +35,7 @@ pub use maka_agent_facts::model::request::ToolChoiceMode;
 pub mod adapters;
 mod conversation;
 pub mod image_generation;
+pub mod local;
 mod network;
 pub mod reasoning;
 pub use conversation::Conversation;
@@ -484,6 +485,25 @@ impl ModelExecutor {
     /// Install a cross-Root dispatcher for requests targeting peer Host model connections.
     pub fn with_remote_dispatcher(mut self, dispatcher: Arc<dyn RemoteModelDispatcher>) -> Self {
         self.remote_dispatcher = Some(dispatcher);
+        self
+    }
+
+    /// Override the built-in local Candle model runtime (useful for isolated tests).
+    pub fn with_local_runtime(mut self, runtime: Arc<local::LocalModelRuntime>) -> Self {
+        let source = maka_agent_facts::composition::SourceRevision {
+            kind: maka_agent_facts::composition::SourceKind::ModelAdapter,
+            name: maka_providers::builtin_local::ADAPTER.into(),
+            package_id: "maka-model".into(),
+            entry_id: "maka-model".into(),
+            activation: uuid::Uuid::new_v4().to_string(),
+            revision: env!("CARGO_PKG_VERSION").into(),
+        };
+        let binding = maka_agent_ports::model::Binding::new(
+            Arc::new(local::adapter::Adapter::with_runtime(runtime)),
+            source,
+        );
+        self.adapters
+            .insert(maka_providers::builtin_local::ADAPTER.into(), binding);
         self
     }
 

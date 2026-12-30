@@ -5426,5 +5426,21 @@
   "Balanced high-quality cross-platform CPU offline recognition via ONNX Runtime, better for Chinese and English mixed speech.": "基于 ONNX Runtime 的跨平台均衡高质 CPU 离线识别，中英混说效果更佳。",
   "Whisper Small (INT8 · MIT)": "Whisper Small (INT8 · MIT)",
   "Balanced high-quality multilingual on-device recognition (~358 MB).": "多语种离线识别（约 358 MB）。",
-  "Balanced high-quality multilingual on-device recognition": "多语种离线识别"
+  "Balanced high-quality multilingual on-device recognition": "多语种离线识别",
+  "Built-in Local Models": "内置本地开源模型",
+  "Metal GPU": "Metal GPU",
+  "CPU": "CPU",
+  "Open-weight Apache-2.0 models run privately on this device with Metal GPU acceleration. Downloaded models work for offline dictation polishing and regular chats.": "开源 Apache-2.0 模型在本机通过 Metal GPU 加速私密运行。下载后可直接用于离线听写润色与常规对话。",
+  "Open-weight Apache-2.0 models run privately on this device on CPU (slower than Metal GPU). Downloaded models work for offline dictation polishing and regular chats.": "开源 Apache-2.0 模型在本机 CPU 上私密运行（速度较 Metal GPU 更慢）。下载后可直接用于离线听写润色与常规对话。",
+  "Fast offline dictation polish and lightweight tasks": "极速离线听写润色与轻量任务",
+  "Higher-quality offline polishing and general local chat": "更高质量离线润色与日常本地对话",
+  "{note} · Downloading {percent}% ({downloaded} / {total})": "{note} · 下载中 {percent}%（{downloaded} / {total}）",
+  "{note} · {meta} · Installed": "{note} · {meta} · 已安装",
+  "{note} · {meta} · Verification failed": "{note} · {meta} · 校验失败",
+  "Dictation polish": "听写润色",
+  "Use for dictation polish": "设为离线听写润色模型",
+  "Built-in local model connection is not ready yet. Try again.": "内置本地模型连接尚未就绪，请重试。",
+  "Could not set built-in local model for dictation polishing.": "无法将该内置本地模型设为听写润色模型。",
+  "Audio and transcript polishing both run locally on this device. Nothing leaves your machine.": "语音识别与文本润色均完全在本机离线运行，不会向外部发送任何数据。",
+  "Download": "下载"
 }

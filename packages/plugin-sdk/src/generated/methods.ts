@@ -9475,6 +9475,8 @@ export interface ServiceMethods {
         ortRuntime: SettingsVoiceAssetsStatusOutput_SettingsVoiceRuntimeStatus;
         localAsr: SettingsVoiceAssetsStatusOutput_SettingsDictationLocalNativeStatus;
         qwen3Acceleration?: SettingsVoiceAssetsStatusOutput_SettingsQwen3Acceleration | null;
+        localLlmAcceleration?: SettingsVoiceAssetsStatusOutput_SettingsQwen3Acceleration | null;
+        builtinLocalConnectionId?: string | null;
         assets: SettingsVoiceAssetsStatusOutput_SettingsVoiceAssetItemSummary[];
       };
     };
@@ -14187,6 +14189,7 @@ export interface SettingsDictationStatusOutput_SettingsDictationPolishTargetSumm
   providerName: string;
   modelId: string;
   isLoopback: boolean;
+  isBuiltinLocal: boolean;
   endpointHost?: string | null;
 }
 export interface SettingsListModelSharesOutput_ModelShareSummary {
@@ -14702,6 +14705,7 @@ export interface SettingsVoiceAssetsStatusOutput_SettingsDictationLocalNativeSta
 export interface SettingsVoiceAssetsStatusOutput_SettingsVoiceAssetItemSummary {
   id: string;
   kind: string;
+  modality?: string | null;
   displayName: string;
   version: string;
   license: string;

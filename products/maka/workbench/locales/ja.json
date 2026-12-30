@@ -5426,5 +5426,21 @@
   "Balanced high-quality cross-platform CPU offline recognition via ONNX Runtime, better for Chinese and English mixed speech.": "ONNX Runtime によるクロスプラットフォームのバランス高品質 CPU オフライン音声認識。中国語・英語混在音声に優れています。",
   "Whisper Small (INT8 · MIT)": "Whisper Small (INT8 · MIT)",
   "Balanced high-quality multilingual on-device recognition (~358 MB).": "バランス高品質な多言語オンデバイス音声認識（約 358 MB）。",
-  "Balanced high-quality multilingual on-device recognition": "バランス高品質な多言語オンデバイス音声認識"
+  "Balanced high-quality multilingual on-device recognition": "バランス高品質な多言語オンデバイス音声認識",
+  "Built-in Local Models": "内蔵ローカルオープンモデル",
+  "Metal GPU": "Metal GPU",
+  "CPU": "CPU",
+  "Open-weight Apache-2.0 models run privately on this device with Metal GPU acceleration. Downloaded models work for offline dictation polishing and regular chats.": "オープンウェイトの Apache-2.0 モデルがこのデバイス上で Metal GPU 高速化によりプライベートに動作します。ダウンロード後はオフライン音声入力の整形や通常チャットに使えます。",
+  "Open-weight Apache-2.0 models run privately on this device on CPU (slower than Metal GPU). Downloaded models work for offline dictation polishing and regular chats.": "オープンウェイトの Apache-2.0 モデルがこのデバイス上の CPU でプライベートに動作します（Metal GPU より低速）。ダウンロード後はオフライン音声入力の整形や通常チャットに使えます。",
+  "Fast offline dictation polish and lightweight tasks": "高速なオフライン音声入力整形・軽量タスク向け",
+  "Higher-quality offline polishing and general local chat": "高品質なオフライン整形・一般的なローカルチャット向け",
+  "{note} · Downloading {percent}% ({downloaded} / {total})": "{note} · ダウンロード中 {percent}%（{downloaded} / {total}）",
+  "{note} · {meta} · Installed": "{note} · {meta} · インストール済み",
+  "{note} · {meta} · Verification failed": "{note} · {meta} · 検証に失敗",
+  "Dictation polish": "音声入力の整形",
+  "Use for dictation polish": "オフライン音声整形に使用",
+  "Built-in local model connection is not ready yet. Try again.": "内蔵ローカルモデルの接続準備がまだ整っていません。もう一度お試しください。",
+  "Could not set built-in local model for dictation polishing.": "内蔵ローカルモデルを音声入力の整形に設定できませんでした。",
+  "Audio and transcript polishing both run locally on this device. Nothing leaves your machine.": "音声認識とテキスト整形の両方がこのデバイス上でローカルに完結します。外部へデータは送信されません。",
+  "Download": "ダウンロード"
 }

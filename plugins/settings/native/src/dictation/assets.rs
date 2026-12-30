@@ -247,6 +247,26 @@ pub const ORT_WINDOWS_ARM64_LIB_BYTES: u64 = 12_679_728;
 pub const ORT_WINDOWS_ARM64_LIB_SHA256: &str =
     "79281671a386ed1baab9dbdbb09fe55f99577011472e9526cf9d0b468bb6bcc7";
 
+pub const QWEN3_0_6B_Q4KM_ASSET_ID: &str = "qwen3-0.6b-q4km";
+pub const QWEN3_0_6B_Q4KM_RELATIVE_PATH: &str = "llm/qwen3-0.6b-q4km/Qwen3-0.6B-Q4_K_M.gguf";
+pub const QWEN3_0_6B_Q4KM_VERSION: &str = "qwen3-0.6b-q4km-50968a44";
+pub const QWEN3_0_6B_Q4KM_LICENSE: &str = "Apache-2.0";
+/// Pinned Apache-2.0 Qwen3-0.6B Q4_K_M GGUF weights (verified via HuggingFace API + HEAD).
+pub const QWEN3_0_6B_Q4KM_URL: &str = "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q4_K_M.gguf";
+pub const QWEN3_0_6B_Q4KM_SHA256: &str =
+    "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a";
+pub const QWEN3_0_6B_Q4KM_BYTES: u64 = 396_705_472;
+
+pub const QWEN3_1_7B_Q4KM_ASSET_ID: &str = "qwen3-1.7b-q4km";
+pub const QWEN3_1_7B_Q4KM_RELATIVE_PATH: &str = "llm/qwen3-1.7b-q4km/Qwen3-1.7B-Q4_K_M.gguf";
+pub const QWEN3_1_7B_Q4KM_VERSION: &str = "qwen3-1.7b-q4km-d7f544ee";
+pub const QWEN3_1_7B_Q4KM_LICENSE: &str = "Apache-2.0";
+/// Pinned Apache-2.0 Qwen3-1.7B Q4_K_M GGUF weights (verified via HuggingFace API + HEAD).
+pub const QWEN3_1_7B_Q4KM_URL: &str = "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/d7f544eead698dbd1f15126ef60b45a1e1933222/Qwen3-1.7B-Q4_K_M.gguf";
+pub const QWEN3_1_7B_Q4KM_SHA256: &str =
+    "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897";
+pub const QWEN3_1_7B_Q4KM_BYTES: u64 = 1_107_409_472;
+
 pub const STAGING_DIR_NAME: &str = ".staging";
 pub const MAX_ASSET_ID_CHARS: usize = 64;
 pub const MAX_RELATIVE_PATH_CHARS: usize = 256;
@@ -275,7 +295,29 @@ const WINDOWS_RESERVED_DEVICE_NAMES: &[&str] = &[
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-/// Category of an on-demand local voice asset.
+/// High-level modality for unified local model asset management.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalModelModality {
+    /// Automatic speech recognition models (Whisper, Qwen3-ASR).
+    Asr,
+    /// General-purpose & post-processing local language models (Qwen3 GGUF).
+    Llm,
+    /// Reserved extension point for on-device text-to-speech models.
+    Tts,
+}
+
+impl LocalModelModality {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Asr => "asr",
+            Self::Llm => "llm",
+            Self::Tts => "tts",
+        }
+    }
+}
+
+/// Category of an on-demand local runtime or model asset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VoiceAssetKind {
@@ -283,8 +325,34 @@ pub enum VoiceAssetKind {
     VadModel,
     /// Dynamically loaded ONNX Runtime shared library for the current platform.
     OnnxRuntime,
-    /// Local speech recognition model weights (reserved for PR 3 backends).
+    /// Local speech recognition model weights (Whisper, Qwen3-ASR).
     AsrModel,
+    /// Built-in local causal language model weights (Pure-Rust Candle GGUF).
+    LlmModel,
+    /// Reserved category for future on-device text-to-speech model weights.
+    TtsModel,
+}
+
+impl VoiceAssetKind {
+    /// Returns the high-level model modality for model weight assets, or `None` for shared runtimes/VAD.
+    pub const fn modality(self) -> Option<LocalModelModality> {
+        match self {
+            Self::AsrModel => Some(LocalModelModality::Asr),
+            Self::LlmModel => Some(LocalModelModality::Llm),
+            Self::TtsModel => Some(LocalModelModality::Tts),
+            Self::VadModel | Self::OnnxRuntime => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::VadModel => "vad_model",
+            Self::OnnxRuntime => "onnx_runtime",
+            Self::AsrModel => "asr_model",
+            Self::LlmModel => "llm_model",
+            Self::TtsModel => "tts_model",
+        }
+    }
 }
 
 /// Target platform tag for platform-specific runtimes or native weights.
@@ -821,6 +889,40 @@ impl VoiceAssetSpec {
     }
 
     /// Built-in official MIT ONNX Runtime descriptor for the current build target, if supported.
+    /// Curated built-in Apache-2.0 Qwen3-0.6B Q4_K_M GGUF model (Fast tier).
+    pub fn qwen3_0_6b_q4km() -> Self {
+        Self {
+            id: QWEN3_0_6B_Q4KM_ASSET_ID.into(),
+            kind: VoiceAssetKind::LlmModel,
+            display_name: "Qwen3 0.6B (Fast)".into(),
+            version: QWEN3_0_6B_Q4KM_VERSION.into(),
+            license: QWEN3_0_6B_Q4KM_LICENSE.into(),
+            relative_path: QWEN3_0_6B_Q4KM_RELATIVE_PATH.into(),
+            download_url: QWEN3_0_6B_Q4KM_URL.into(),
+            sha256: QWEN3_0_6B_Q4KM_SHA256.into(),
+            expected_bytes: QWEN3_0_6B_Q4KM_BYTES,
+            platform: None,
+            archive_extract: None,
+        }
+    }
+
+    /// Curated built-in Apache-2.0 Qwen3-1.7B Q4_K_M GGUF model (Balanced tier).
+    pub fn qwen3_1_7b_q4km() -> Self {
+        Self {
+            id: QWEN3_1_7B_Q4KM_ASSET_ID.into(),
+            kind: VoiceAssetKind::LlmModel,
+            display_name: "Qwen3 1.7B (Balanced)".into(),
+            version: QWEN3_1_7B_Q4KM_VERSION.into(),
+            license: QWEN3_1_7B_Q4KM_LICENSE.into(),
+            relative_path: QWEN3_1_7B_Q4KM_RELATIVE_PATH.into(),
+            download_url: QWEN3_1_7B_Q4KM_URL.into(),
+            sha256: QWEN3_1_7B_Q4KM_SHA256.into(),
+            expected_bytes: QWEN3_1_7B_Q4KM_BYTES,
+            platform: None,
+            archive_extract: None,
+        }
+    }
+
     pub fn onnx_runtime_current_platform() -> Option<Self> {
         AssetPlatform::current().map(Self::onnx_runtime)
     }
@@ -953,6 +1055,8 @@ impl VoiceAssetCatalog {
             VoiceAssetSpec::qwen3_asr_0_6b_vocab(),
             VoiceAssetSpec::qwen3_asr_0_6b_merges(),
             VoiceAssetSpec::qwen3_asr_0_6b_weights(),
+            VoiceAssetSpec::qwen3_0_6b_q4km(),
+            VoiceAssetSpec::qwen3_1_7b_q4km(),
         ] {
             catalog
                 .register(spec)
@@ -1012,6 +1116,13 @@ impl VoiceAssetCatalog {
         self.specs
             .values()
             .filter(|spec| spec.kind == kind)
+            .collect()
+    }
+
+    pub fn by_modality(&self, modality: LocalModelModality) -> Vec<&VoiceAssetSpec> {
+        self.specs
+            .values()
+            .filter(|spec| spec.kind.modality() == Some(modality))
             .collect()
     }
 
@@ -1109,6 +1220,8 @@ pub struct VoiceAssetsDiskUsage {
     pub total_bytes: u64,
     pub installed_bytes: u64,
     pub staging_bytes: u64,
+    #[serde(default)]
+    pub modality_bytes: BTreeMap<LocalModelModality, u64>,
     pub assets: Vec<InstalledAssetUsage>,
 }
 
@@ -2225,10 +2338,15 @@ impl VoiceAssetManager {
     pub fn disk_usage(&self) -> Result<VoiceAssetsDiskUsage, AssetError> {
         let mut assets = Vec::new();
         let mut installed_bytes = 0u64;
+        let mut modality_bytes: BTreeMap<LocalModelModality, u64> = BTreeMap::new();
         for spec in self.catalog.list() {
             if let Some(path) = self.installed_path(&spec.id)? {
                 let size_bytes = fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0);
                 installed_bytes = installed_bytes.saturating_add(size_bytes);
+                if let Some(modality) = spec.kind.modality() {
+                    let entry = modality_bytes.entry(modality).or_insert(0);
+                    *entry = entry.saturating_add(size_bytes);
+                }
                 assets.push(InstalledAssetUsage {
                     asset_id: spec.id.clone(),
                     kind: spec.kind,
@@ -2261,6 +2379,8 @@ impl VoiceAssetManager {
                 && meta.is_file()
             {
                 installed_bytes = installed_bytes.saturating_add(meta.len());
+                let entry = modality_bytes.entry(LocalModelModality::Asr).or_insert(0);
+                *entry = entry.saturating_add(meta.len());
             }
             if let Ok(sha_path) = ensure_descendant_without_symlinks(
                 &canonical_root,
@@ -2298,6 +2418,7 @@ impl VoiceAssetManager {
             total_bytes: installed_bytes.saturating_add(staging_bytes),
             installed_bytes,
             staging_bytes,
+            modality_bytes,
             assets,
         })
     }
@@ -4432,5 +4553,48 @@ mod tests {
         assert_eq!(reclaimed, 576);
         assert!(!stale_tmp.exists());
         assert!(!stale_sha_tmp.exists());
+    }
+
+    #[test]
+    fn multimodal_catalog_registers_verified_apache2_qwen3_llm_models_and_tracks_modality_usage() {
+        let catalog = VoiceAssetCatalog::builtin();
+        let llm_specs = catalog.by_modality(LocalModelModality::Llm);
+        assert_eq!(llm_specs.len(), 2);
+        let ids: Vec<&str> = llm_specs.iter().map(|s| s.id.as_str()).collect();
+        assert!(ids.contains(&QWEN3_0_6B_Q4KM_ASSET_ID));
+        assert!(ids.contains(&QWEN3_1_7B_Q4KM_ASSET_ID));
+
+        for spec in &llm_specs {
+            spec.validate().expect("curated LLM spec must pass validation");
+            assert_eq!(spec.license, "Apache-2.0");
+            assert_eq!(spec.kind, VoiceAssetKind::LlmModel);
+            assert_eq!(spec.kind.modality(), Some(LocalModelModality::Llm));
+            assert!(spec.download_url.starts_with("https://huggingface.co/"));
+        }
+
+        // TTS extension point is cleanly represented with zero regressions to ASR
+        assert_eq!(VoiceAssetKind::TtsModel.modality(), Some(LocalModelModality::Tts));
+        assert_eq!(VoiceAssetKind::AsrModel.modality(), Some(LocalModelModality::Asr));
+        assert_eq!(VoiceAssetKind::VadModel.modality(), None);
+        assert!(!catalog.by_modality(LocalModelModality::Asr).is_empty());
+
+        // Verify per-modality disk usage breakdown
+        let root = TempDir::new().unwrap();
+        let llm_path = root.path().join(QWEN3_0_6B_Q4KM_RELATIVE_PATH);
+        fs::create_dir_all(llm_path.parent().unwrap()).unwrap();
+        fs::write(&llm_path, vec![7u8; 2048]).unwrap();
+
+        let asr_path = root.path().join(WHISPER_BASE_INT8_TOKENS_RELATIVE_PATH);
+        fs::create_dir_all(asr_path.parent().unwrap()).unwrap();
+        fs::write(&asr_path, vec![3u8; 512]).unwrap();
+
+        let manager = VoiceAssetManager::with_http(
+            root.path().to_path_buf(),
+            maka_network::Policy::default(),
+        );
+        let usage = manager.disk_usage().unwrap();
+        assert_eq!(usage.modality_bytes.get(&LocalModelModality::Llm), Some(&2048));
+        assert_eq!(usage.modality_bytes.get(&LocalModelModality::Asr), Some(&512));
+        assert_eq!(usage.installed_bytes, 2560);
     }
 }

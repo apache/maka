@@ -81,7 +81,9 @@ pub async fn model_metadata(
     snapshot: Arc<crate::catalog::Snapshot>,
 ) -> Result<crate::api::ModelMetadata, String> {
     let request = model_request(row, model, overrides);
-    if row.provider.package_id == crate::codex::ID {
+    if row.provider.package_id == crate::codex::ID
+        || row.provider.package_id == crate::builtin_local::ID
+    {
         let overrides = &request.overrides;
         let default_thinking_level = overrides.as_ref().and_then(|o| o.default_thinking_level);
         let resolved = crate::definition(&row.provider, snapshot.clone())?

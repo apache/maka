@@ -5426,5 +5426,21 @@
   "Balanced high-quality cross-platform CPU offline recognition via ONNX Runtime, better for Chinese and English mixed speech.": "Reconnaissance hors ligne CPU multiplateforme de haute qualité équilibrée via ONNX Runtime, meilleure pour le discours mixte chinois-anglais.",
   "Whisper Small (INT8 · MIT)": "Whisper Small (INT8 · MIT)",
   "Balanced high-quality multilingual on-device recognition (~358 MB).": "Reconnaissance multilingue locale de haute qualité équilibrée (~358 Mo).",
-  "Balanced high-quality multilingual on-device recognition": "Reconnaissance multilingue locale de haute qualité équilibrée"
+  "Balanced high-quality multilingual on-device recognition": "Reconnaissance multilingue locale de haute qualité équilibrée",
+  "Built-in Local Models": "Modèles locaux intégrés",
+  "Metal GPU": "Metal GPU",
+  "CPU": "CPU",
+  "Open-weight Apache-2.0 models run privately on this device with Metal GPU acceleration. Downloaded models work for offline dictation polishing and regular chats.": "Les modèles ouverts Apache-2.0 s'exécutent en privé sur cet appareil avec accélération Metal GPU. Les modèles téléchargés fonctionnent pour la retouche de dictée hors ligne et les discussions courantes.",
+  "Open-weight Apache-2.0 models run privately on this device on CPU (slower than Metal GPU). Downloaded models work for offline dictation polishing and regular chats.": "Les modèles ouverts Apache-2.0 s'exécutent en privé sur le CPU de cet appareil (plus lent que Metal GPU). Les modèles téléchargés fonctionnent pour la retouche de dictée hors ligne et les discussions courantes.",
+  "Fast offline dictation polish and lightweight tasks": "Retouche rapide de dictée hors ligne et tâches légères",
+  "Higher-quality offline polishing and general local chat": "Retouche hors ligne de meilleure qualité et chat local général",
+  "{note} · Downloading {percent}% ({downloaded} / {total})": "{note} · Téléchargement {percent}% ({downloaded} / {total})",
+  "{note} · {meta} · Installed": "{note} · {meta} · Installé",
+  "{note} · {meta} · Verification failed": "{note} · {meta} · Échec de vérification",
+  "Dictation polish": "Retouche de dictée",
+  "Use for dictation polish": "Utiliser pour la retouche de dictée",
+  "Built-in local model connection is not ready yet. Try again.": "La connexion des modèles locaux intégrés n'est pas encore prête. Réessayez.",
+  "Could not set built-in local model for dictation polishing.": "Impossible de définir le modèle local intégré pour la retouche de dictée.",
+  "Audio and transcript polishing both run locally on this device. Nothing leaves your machine.": "L'audio et la retouche de transcription s'exécutent tous deux localement sur cet appareil. Rien ne quitte votre machine.",
+  "Download": "Télécharger"
 }
