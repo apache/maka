@@ -6881,6 +6881,15 @@ mod prompt_tests {
 
     #[tokio::test]
     async fn work_items_direct_suppresses_in_flight_notify_caller() {
+        check_in_flight_notify_caller(true).await;
+    }
+
+    #[tokio::test]
+    async fn worker_delivery_progress_does_not_retire_a_concurrent_review() {
+        check_in_flight_notify_caller(false).await;
+    }
+
+    async fn check_in_flight_notify_caller(takeover: bool) {
         use super::settings_test_support::Script;
         use crate::owner::completions::{BEFORE_COMPLETION_ENQUEUE, finished_run_identity};
         use maka_agent_state::queue::RequestId;
@@ -6928,22 +6937,42 @@ mod prompt_tests {
                 .await
                 .unwrap()
                 .unwrap();
-            fx.mutate(
-                "changeBakaWorkItem",
-                json!({"kind":"set_mode","id":worker,"mode":"direct"}),
-            )
-            .await;
+            if takeover {
+                fx.mutate(
+                    "changeBakaWorkItem",
+                    json!({"kind":"set_mode","id":worker,"mode":"direct"}),
+                )
+                .await;
+            } else {
+                // Another run published directly while the review was being prepared.
+                fx.owner
+                    .baka
+                    .mark_completion(&worker, maka_agent_facts::durable::RunId::new(), true, None)
+                    .await
+                    .unwrap();
+            }
             release.send(()).unwrap();
         };
         let (delivered, ()) = tokio::join!(delivery, switch);
         delivered.unwrap();
         assert_eq!(queue.revision(baka.clone()).await.unwrap(), before);
-        assert!(
+        if !takeover {
+            assert!(
+                fx.owner
+                    .store
+                    .has_message_completions(&fx.owner.prefix, &worker, &baka)
+                    .await
+                    .unwrap()
+            );
+            fx.owner.deliver_completions_at(now()).await.unwrap();
+        }
+        assert_eq!(
             queue
                 .entry(baka.clone(), RequestId(finished_run_identity(&worker, run)))
                 .await
                 .unwrap()
-                .is_none()
+                .is_none(),
+            takeover
         );
         assert!(
             !fx.owner

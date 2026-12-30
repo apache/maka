@@ -594,6 +594,7 @@ impl Owner {
                 if let Some(run) = next.run
                     && watch.mode == WorkMode::Delegated
                     && (published
+                        || watch.reviewing.contains_key(&run)
                         || (finished
                             && self
                                 .baka

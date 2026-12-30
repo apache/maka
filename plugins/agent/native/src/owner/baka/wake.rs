@@ -78,6 +78,7 @@ struct WatchedSessionMeta {
 }
 
 struct WakeCandidates {
+    awaiting_completions: bool,
     baka: SessionRecord<ResolvedConfiguration>,
     terminal: Vec<TerminalWake>,
     interactions: Vec<(WakeSource, String)>,
@@ -246,12 +247,14 @@ impl Baka {
     pub(in crate::owner) async fn watch_mode(
         &self,
         worker: &str,
-    ) -> Result<Option<(u64, WorkMode)>, String> {
+    ) -> Result<Option<(u64, WorkMode, Option<uuid::Uuid>)>, String> {
         let (revision, watch) = self
             .read::<Watch>(&watch_key(worker))
             .await
             .map_err(|e| e.to_string())?;
-        Ok(revision.zip(watch.map(|w| w.mode)))
+        Ok(revision
+            .zip(watch)
+            .map(|(rev, w)| (rev, w.mode, w.delivery_epoch)))
     }
 
     async fn mark_notified(
@@ -790,6 +793,7 @@ impl Owner {
             .await
             .map_err(|e| e.to_string())?;
         let mut active_candidates = Vec::new();
+        let mut awaiting_completions = false;
         for (worker, revision, watch, title) in eligible {
             let Some(latest) = latest_runs.get(&worker) else {
                 continue;
@@ -798,13 +802,17 @@ impl Owner {
                 if watch.report == Report::Pending
                     && consumed.contains(&latest.run)
                     && watch.reviewing.is_empty()
-                    && self
+                {
+                    if !self
                         .store
                         .workers_with_message_completions(&self.prefix, vec![worker.clone()], &baka)
                         .await
                         .map_err(|e| e.to_string())?
                         .is_empty()
-                {
+                    {
+                        awaiting_completions = true;
+                        continue;
+                    }
                     let mark_read = (!watch.adopted
                         && latest.terminal.is_some()
                         && latest.terminal != Some(Terminal::Failed))
@@ -854,10 +862,14 @@ impl Owner {
                 interaction_candidates.push((source.clone(), request.clone()));
             }
         }
-        if terminal_candidates.is_empty() && interaction_candidates.is_empty() {
+        if !awaiting_completions
+            && terminal_candidates.is_empty()
+            && interaction_candidates.is_empty()
+        {
             return Ok(None);
         }
         Ok(Some(WakeCandidates {
+            awaiting_completions,
             baka: baka_session,
             terminal: terminal_candidates,
             interactions: interaction_candidates,
@@ -870,6 +882,7 @@ impl Owner {
         mut effort_pass: crate::owner::decisions::EffortPass<'_>,
     ) -> Result<WakePassOutcome, String> {
         let WakeCandidates {
+            awaiting_completions,
             baka: baka_session,
             terminal: terminal_candidates,
             interactions: interaction_candidates,
@@ -914,7 +927,10 @@ impl Owner {
             };
             (workers_with_completions, busy_workers)
         };
-        let mut outcome = WakePassOutcome::default();
+        let mut outcome = WakePassOutcome {
+            awaiting_completions,
+            ..Default::default()
+        };
         let mut unreadable = Vec::new();
         for TerminalWake {
             source: wake,

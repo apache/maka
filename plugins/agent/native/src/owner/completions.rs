@@ -292,7 +292,7 @@ impl Notice {
 
 struct CompletionPass<'a> {
     effort: decisions::EffortPass<'a>,
-    delegated_revisions: BTreeMap<String, u64>,
+    delegated_epochs: BTreeMap<String, Option<uuid::Uuid>>,
 }
 
 #[derive(Clone)]
@@ -660,12 +660,12 @@ impl Owner {
             };
             let mut pass = CompletionPass {
                 effort: collect_pass,
-                delegated_revisions: BTreeMap::new(),
+                delegated_epochs: BTreeMap::new(),
             };
             let pass1 = self
                 .deliver_completion_batch_inner(batch, clock(), &mut pass)
                 .await;
-            let delegated_revisions = pass.delegated_revisions;
+            let delegated_epochs = pass.delegated_epochs;
             drop(producer);
             if !effort_requests.is_empty() {
                 let deferred_pairs: BTreeSet<(String, String)> = effort_requests
@@ -696,7 +696,7 @@ impl Owner {
                         clock(),
                         &mut CompletionPass {
                             effort: decisions::EffortPass::Apply(&efforts),
-                            delegated_revisions,
+                            delegated_epochs,
                         },
                     )
                     .await
@@ -933,7 +933,7 @@ impl Owner {
             now,
             &mut CompletionPass {
                 effort: decisions::EffortPass::None,
-                delegated_revisions: BTreeMap::new(),
+                delegated_epochs: BTreeMap::new(),
             },
         )
         .await
@@ -1307,20 +1307,28 @@ impl Owner {
             .message_id
             .clone();
         let identity = notice.identity(worker_session, &display_message_id);
-        let guard = if self.baka.is(recipient) {
-            let watch = match pass.delegated_revisions.get(&identity) {
-                Some(&revision) => Some((revision, WorkMode::Delegated)),
-                None => self.baka.watch_mode(worker_session).await?,
-            };
-            match watch {
-                Some((revision, WorkMode::Delegated)) => BackgroundGuard::Watch {
-                    worker: worker_session,
-                    revision,
-                },
-                None if watches.iter().any(|watch| !watch.request.managed_at_send) => {
-                    BackgroundGuard::Target(None)
+        // Classification may span several progress writes for this same worker.
+        // Pin the delegation epoch, but acquire a fresh revision for the queue CAS.
+        let (guard, epoch) = if self.baka.is(recipient) {
+            let classified = pass.delegated_epochs.get(&identity);
+            match self.baka.watch_mode(worker_session).await? {
+                Some((revision, WorkMode::Delegated, epoch))
+                    if classified.is_none_or(|old| *old == epoch) =>
+                {
+                    (
+                        BackgroundGuard::Watch {
+                            worker: worker_session,
+                            revision,
+                        },
+                        epoch,
+                    )
                 }
-                Some((_, WorkMode::Direct)) | None => {
+                None if classified.is_none()
+                    && watches.iter().any(|watch| !watch.request.managed_at_send) =>
+                {
+                    (BackgroundGuard::Target(None), None)
+                }
+                _ => {
                     for watch in watches {
                         self.retire_completion(&watch.entry).await?;
                     }
@@ -1328,7 +1336,7 @@ impl Owner {
                 }
             }
         } else {
-            BackgroundGuard::Target(None)
+            (BackgroundGuard::Target(None), None)
         };
         if let Notice::Finished {
             run: Some(run),
@@ -1408,8 +1416,8 @@ impl Owner {
                             let message: MessageInput = notice
                                 .message(worker_session, &display_message_id, &result, language)
                                 .into();
-                            if let BackgroundGuard::Watch { revision, .. } = guard {
-                                pass.delegated_revisions.insert(identity.clone(), revision);
+                            if let BackgroundGuard::Watch { .. } = guard {
+                                pass.delegated_epochs.insert(identity.clone(), epoch);
                             }
                             requests.push(decisions::NotificationEffortRequest {
                                 recipient: recipient.to_owned(),
@@ -1444,6 +1452,15 @@ impl Owner {
                     NotificationAdmission::Queued(request) => *request,
                     NotificationAdmission::Deferred => return Ok(()),
                     NotificationAdmission::Superseded => {
+                        // A progress update raced the CAS. Leave the subscription live
+                        // for the next pass, unless ownership actually changed.
+                        if let BackgroundGuard::Watch { .. } = guard
+                            && let Some((_, WorkMode::Delegated, current)) =
+                                self.baka.watch_mode(worker_session).await?
+                            && current == epoch
+                        {
+                            return Ok(());
+                        }
                         for watch in watches {
                             self.retire_completion(&watch.entry).await?;
                         }
