@@ -524,6 +524,7 @@ export function BakaWorkSheet(props: {
   groups: () => BakaWorkGroups;
   onOpenMember: (item: AgentWorkItem, member: AgentWorkMember) => void;
   onReference?: (member: AgentWorkMember, title: string) => void;
+  onNewTask?: (mode: 'delegate' | 'direct') => void;
   onClose: () => void;
 }) {
   const open = signal(true);
@@ -578,6 +579,7 @@ export function BakaWorkSheet(props: {
         groups={props.groups}
         doneExpanded={doneExpanded}
         collapsed={collapsed}
+        onNewTask={props.onNewTask ? (mode) => finish(() => props.onNewTask!(mode)) : undefined}
         onOpen={(item, member) => finish(() => props.onOpenMember(item, member))}
         onReference={
           props.onReference
@@ -598,6 +600,7 @@ export function BakaWorkContent(props: {
   collapsed?: Signal<ReadonlySet<AgentWorkBucket>>;
   onOpen: (item: AgentWorkItem, member: AgentWorkMember) => void;
   onReference?: (member: AgentWorkMember, title: string) => void;
+  onNewTask?: (mode: 'delegate' | 'direct') => void;
   onClose: () => void;
 }) {
   const layout = sheetInsets();
@@ -635,6 +638,31 @@ export function BakaWorkContent(props: {
         >
           {tr('Tasks')}
         </Text>
+        <If when={platform.os === 'ios' && !!props.onNewTask}>
+          <MenuButton
+            testID="baka-work-new-task"
+            accessibilityLabel={tr('New Task')}
+            title={tr('New Task')}
+            disabled={!hasAgentEndpoint(activeHostInfo(props.rootId))}
+            items={[
+              { id: 'delegate', label: tr('Hand to Baka'), icon: 'arrow.turn.up.right' },
+              { id: 'direct', label: tr("I'll handle it"), icon: 'hand.raised' },
+            ]}
+            onSelect={({ id }) => {
+              if (!hasAgentEndpoint(activeHostInfo(props.rootId))) return;
+              if (id === 'delegate' || id === 'direct') props.onNewTask?.(id);
+            }}
+            style={{
+              width: 44,
+              height: 44,
+              ...glassSurfaceStyle(22, { interactive: true }),
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Icon name="plus" size={20} color={token('foreground')} />
+          </MenuButton>
+        </If>
         <Button
           bare
           accessibilityLabel={tr('Close')}

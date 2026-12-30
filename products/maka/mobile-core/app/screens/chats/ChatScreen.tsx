@@ -314,6 +314,7 @@ import {
   bakaWorkActionMenuItems,
   performBakaWorkAction,
 } from './BakaWorkSheet';
+import { NewChatSheet } from './NewChatSheet';
 import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
 import { createMessageSelection, unchanged, type SelectionTurn } from './messageSelection';
@@ -1096,6 +1097,7 @@ export function ChatScreen(
   );
   const familyOpen = signal(false);
   const workSheetOpen = signal(false);
+  const newDirectTaskOpen = signal(false);
   const resolvedTitle = () => {
     const title = session().title;
     return isBaka() && !title ? 'Baka' : title;
@@ -1431,6 +1433,7 @@ export function ChatScreen(
   const composerAvailable = () =>
     props.active() &&
     !pendingSheet() &&
+    !newDirectTaskOpen() &&
     !selection.active() &&
     picker() === null &&
     !attachments?.picking() &&
@@ -6498,7 +6501,28 @@ export function ChatScreen(
             onReference={(member, title) =>
               referenceTask({ id: member.sessionId, rootId: member.rootId, title })
             }
+            onNewTask={
+              platform.os === 'ios'
+                ? (mode) => {
+                    if (!props.active() || !isBaka() || !hostOnline()) return;
+                    if (mode === 'delegate') {
+                      if (composerAvailable() && !dictation.active() && !composing())
+                        inputRef?.focus();
+                    } else newDirectTaskOpen.set(true);
+                  }
+                : undefined
+            }
             onClose={() => workSheetOpen.set(false)}
+          />
+        </If>
+        <If when={newDirectTaskOpen() && isBaka() && props.active()}>
+          <NewChatSheet
+            open={newDirectTaskOpen()}
+            directTask={{ rootId, sessionId }}
+            onClose={() => newDirectTaskOpen.set(false)}
+            onCreated={(item) =>
+              props.onFamily?.({ kind: 'member', rootId: item.rootId, id: item.session.id })
+            }
           />
         </If>
         <If when={familyOpen() && familyEnabled()}>
