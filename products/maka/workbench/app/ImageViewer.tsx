@@ -26,6 +26,7 @@ import {
   keymap,
   platform,
   signal,
+  type Signal,
   Text,
   untracked,
   View,
@@ -85,7 +86,7 @@ export function galleryImageKey(image: Pick<GalleryImage, 'id' | 'uri'>): string
 export function galleryResourceKey(image: Pick<GalleryImage, 'id' | 'uri' | 'version'>): string {
   return `${galleryImageKey(image)}\0${image.uri ?? ''}\0${image.version ?? ''}`;
 }
-export type OpenImageViewer = (image: ViewerImage, restoreFocus: () => boolean) => void;
+export type OpenImageViewer = (image: GalleryImage, restoreFocus: () => boolean) => void;
 type ImageControl = 'fit' | 'actual' | 'in' | 'out';
 
 const ZOOM_STEP = 1.25;
@@ -472,13 +473,15 @@ export function ImageViewer(props: {
   images: readonly GalleryImage[] | (() => readonly GalleryImage[]);
   /** The gallery key (`id` or `uri`) shown first; the first image when absent. */
   start?: string;
+  selection?: Signal<string>;
   close(): void;
 }) {
   const given = props.images;
   const images = typeof given === 'function' ? given : () => given;
   const fallbackImage: GalleryImage = { id: '', uri: '', title: '' };
   const initialFirst = images()[0];
-  const current = signal(props.start ?? (initialFirst ? galleryImageKey(initialFirst) : ''));
+  const current =
+    props.selection ?? signal(props.start ?? (initialFirst ? galleryImageKey(initialFirst) : ''));
   const index = () => {
     const list = images();
     if (list.length === 0) return 0;

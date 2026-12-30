@@ -373,7 +373,7 @@ export function RoomView(props: {
           return (
             <ImageViewer
               images={current.gallery ? current.gallery.images : [current.image]}
-              start={current.gallery?.start}
+              selection={current.selection}
               close={current.close}
             />
           );
