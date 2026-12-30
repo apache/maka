@@ -590,12 +590,11 @@ impl Client {
             .clone())
     }
 
-    pub async fn has_method(&self, endpoint: &str, method: &str) -> Result<bool> {
+    pub async fn has_method(&self, endpoint: &str, method: &str) -> bool {
         let host = self.0.host.lock().await;
-        let description = host.catalogue().describe(endpoint)?;
-        Ok(
-            matches!(&description.contract.interface, Interface::Service { methods } if methods.contains_key(method)),
-        )
+        host.catalogue().describe(endpoint).is_ok_and(|description| {
+            matches!(&description.contract.interface, Interface::Service { methods } if methods.contains_key(method))
+        })
     }
 
     pub async fn is_local_owner(&self) -> bool {
@@ -3195,8 +3194,9 @@ mod tests {
             .unwrap();
         let client = Client::new(host_client, journal, "receipts".into()).unwrap();
 
-        assert!(client.has_method("events", "watch").await.unwrap());
-        assert!(!client.has_method("events", "other").await.unwrap());
+        assert!(client.has_method("events", "watch").await);
+        assert!(!client.has_method("events", "other").await);
+        assert!(!client.has_method("missing", "watch").await);
         assert!(client.query("events", "ping", json!({})).await.is_err());
         assert_eq!(
             client.pending_requests().await,

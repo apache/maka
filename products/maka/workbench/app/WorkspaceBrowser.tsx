@@ -3593,7 +3593,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             if (!row || row.session.kind !== 'agent' || row.session.archived)
                               return undefined;
                             const { sessionId, rootId } = row.ref;
-                            if (!work?.enabled() || !work.online(rootId) || row.mirrored)
+                            if (!work?.canManageTasks() || !work.online(rootId) || row.mirrored)
                               return undefined;
                             if (managed()) {
                               const item = work.itemFor(row.ref);

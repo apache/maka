@@ -115,6 +115,7 @@ export type BakaWorkbench = {
   openBaka(): void;
   newTask(): void;
   draftRootId(): string | null;
+  canManageTasks(): boolean;
   canNewTask(): boolean;
   openMember(ref: ScopedSessionRef): Promise<boolean>;
   itemFor(ref: ScopedSessionRef): WorkItem | undefined;
@@ -207,7 +208,7 @@ export function createBakaWorkCatalog(options: {
       return next;
     });
   };
-  const capabilities = signal(new Map<string, boolean>());
+  const capabilities = signal(new Map<string, 'disabled' | 'chat' | 'work'>());
   const report = (error: unknown) =>
     toast.show({
       tone: 'danger',
@@ -220,12 +221,13 @@ export function createBakaWorkCatalog(options: {
       async () => {
         const host = await options.resolveHost(root);
         if (closed) return null;
-        const supported = await host.hasMethod('agent', 'watchBakaWorkItems');
+        const { enabled } = await host.query('agent', 'bakaOutbox', { limit: 0 });
         if (closed) return null;
-        const enabled =
-          supported && (await host.query('agent', 'bakaOutbox', { limit: 0 })).enabled;
+        const supported = enabled && (await host.hasMethod('agent', 'watchBakaWorkItems'));
         if (closed) return null;
-        capabilities.update((old) => new Map(old).set(root, enabled));
+        capabilities.update((old) =>
+          new Map(old).set(root, supported ? 'work' : enabled ? 'chat' : 'disabled'),
+        );
         if (!enabled) return null;
         if (!stopAppearance) {
           stopAppearance = observeBakaStream(
@@ -239,12 +241,13 @@ export function createBakaWorkCatalog(options: {
             report,
           );
         }
-        return host.subscribe('agent', 'watchBakaWorkItems', {});
+        return supported ? host.subscribe('agent', 'watchBakaWorkItems', {}) : null;
       },
       (snapshot) => publish(root, snapshot),
       (error) => {
         if (closed) return;
-        if (!capabilities().has(root)) capabilities.update((old) => new Map(old).set(root, false));
+        if (!capabilities().has(root))
+          capabilities.update((old) => new Map(old).set(root, 'disabled'));
         report(error);
       },
     );
@@ -303,6 +306,7 @@ export function createBakaWorkCatalog(options: {
     computers().get(id)?.name ??
     (id === options.localRootId ? tr('This computer') : tr('Unknown computer'));
   const change = async (root: string, input: Change) => {
+    if (capabilities().get(root) !== 'work') throw new UiError('The computer is unavailable.');
     const host = await options.resolveHost(root);
     if (input.kind === 'adopt' && !snapshots().get(root)?.sessionId) {
       const current = await host.query('agent', 'bakaWorkItems', {});
@@ -406,7 +410,7 @@ export function createBakaWorkCatalog(options: {
     computers: () =>
       options
         .roots()
-        .filter((root) => capabilities().get(root.rootId) !== false)
+        .filter((root) => capabilities().get(root.rootId) !== 'disabled')
         .map(({ rootId }) => ({ rootId, name: computerName(rootId), online: online(rootId) })),
     itemsFor: (root: string) => snapshots().get(root)?.items ?? [],
     pendingCount: (root = options.managerRootId()) =>
@@ -417,7 +421,11 @@ export function createBakaWorkCatalog(options: {
     online,
     computerName,
     attentionCount: computed(() => items().filter((item) => item.bucket === 'needs_you').length),
-    available: (root = options.managerRootId()) => capabilities().get(root),
+    available(root = options.managerRootId()) {
+      const capability = capabilities().get(root);
+      return capability === undefined ? undefined : capability !== 'disabled';
+    },
+    canManageTasks: () => capabilities().get(options.managerRootId()) === 'work',
     managed: (ref: ScopedSessionRef) =>
       ref.kind === 'agent' && (snapshot()?.managed.has(sessionKey(ref)) ?? false),
     nativeWorkers: (root: string) => workForRoot(root)?.native,

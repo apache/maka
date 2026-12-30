@@ -2004,11 +2004,8 @@ impl ApplicationHost {
         let (owner, source) = this.with(|host| (host.owner.clone(), host.client.clone()));
         drop(this);
         execute(owner.clone(), async move {
-            source
-                .resolve(&owner)
-                .await?
-                .has_method(&endpoint, &method)
-                .await
+            let client = source.resolve(&owner).await?;
+            Ok(client.has_method(&endpoint, &method).await)
         })
         .await
     }
