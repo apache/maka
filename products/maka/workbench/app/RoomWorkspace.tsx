@@ -489,8 +489,10 @@ export function createRoomWorkspace(options: {
     try {
       const spaces = await loadInstalledRoomSpaces(host);
       if (alive) installedRoomSpaces.set(spaces);
+      return spaces;
     } catch (reason) {
       if (alive && creating()) error.set(reasonText(reason));
+      return [];
     }
   };
   const renaming = signal<AgentSession | null>(null);
@@ -733,15 +735,21 @@ export function createRoomWorkspace(options: {
   });
 
   let joinedRevision = 0;
+  const joinedLoading = signal(false);
   const refreshJoined = async () => {
     const revision = ++joinedRevision;
-    const { rooms } = await host.query('agent', 'joinedRooms', {});
-    if (!alive || revision !== joinedRevision) return;
-    const next = new Map(rooms.map((room) => [room.sessionId, room]));
-    const id = currentRoomId();
-    if (id && qualifiedRoomSession(id) && !next.has(id)) options.selectRoom(null);
-    joined.set(next);
-    joinedError.set('');
+    joinedLoading.set(true);
+    try {
+      const { rooms } = await host.query('agent', 'joinedRooms', {});
+      if (!alive || revision !== joinedRevision) return;
+      const next = new Map(rooms.map((room) => [room.sessionId, room]));
+      const id = currentRoomId();
+      if (id && qualifiedRoomSession(id) && !next.has(id)) options.selectRoom(null);
+      joined.set(next);
+      joinedError.set('');
+    } finally {
+      if (alive && revision === joinedRevision) joinedLoading.set(false);
+    }
   };
   const loadJoined = () => {
     void refreshJoined().catch((reason) => {
@@ -865,16 +873,23 @@ export function createRoomWorkspace(options: {
     if (!alive) return;
     options.closeNavigation();
     error.set('');
-    void refreshInstalledSpaces();
+    const spaces = await refreshInstalledSpaces();
+    if (!alive) return;
     createDirty.set(false);
     createWorkspaceChanged.set(false);
     const draft = createDraft();
     if (draft) {
+      const restored = draft.space;
+      const restoredSpace = restored
+        ? (spaces.find(
+            (space) => space.packageId === restored.packageId && space.spaceId === restored.spaceId,
+          ) ?? null)
+        : null;
       createTitle.set(draft.title);
       createTopic.set(draft.topic);
       createWorkspace.set(draft.workspace);
       createWorkspaceLabel.set(draft.workspaceLabel);
-      createSpace.set(draft.space);
+      createSpace.set(restoredSpace);
       createIncludeChat.set(draft.includeChat);
       choosingWorkspace.set(false);
       creating.set(true);
@@ -1727,42 +1742,75 @@ export function createRoomWorkspace(options: {
     });
   });
   const hasRooms = () => browser.sessions().length > 0 || joined().size > 0;
+  const roomListLoading = () => browser.loading() || joinedLoading();
+  const roomListError = () => browser.error() || joinedError();
 
   const content = () => (
     <HostProvider value={host}>
       <View style={{ flex: 1, minHeight: 0 }}>
         <If when={selected() === null}>
           <Header title={title()} browser={options.browser()} commands={() => {}} />
-          <EmptyStateCard
-            icon="rooms"
-            title={tr(hasRooms() ? 'Select a room' : 'No rooms yet')}
-            detail={
-              hasRooms()
-                ? undefined
-                : tr(
-                    'Create a room to collaborate with people and agents, or join an existing room.',
-                  )
+          <If
+            when={roomListLoading() || Boolean(roomListError())}
+            else={
+              <EmptyStateCard
+                icon="rooms"
+                title={tr(hasRooms() ? 'Select a room' : 'No rooms yet')}
+                detail={
+                  hasRooms()
+                    ? undefined
+                    : tr(
+                        'Create a room to collaborate with people and agents, or join an existing room.',
+                      )
+                }
+              >
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flexWrap: 'wrap',
+                    gap: 8,
+                  }}
+                >
+                  <ActionButton
+                    label={tr('New room')}
+                    icon="plus"
+                    tone="primary"
+                    onPress={newRoom}
+                  />
+                  <ActionButton
+                    label={tr('Join room')}
+                    onPress={() => {
+                      options.closeNavigation();
+                      openRoomJoin();
+                    }}
+                  />
+                </View>
+              </EmptyStateCard>
             }
           >
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'center',
-                flexWrap: 'wrap',
-                gap: 8,
-              }}
+            <If
+              when={Boolean(roomListError())}
+              else={
+                <View style={{ padding: 24, alignItems: 'center' }}>
+                  <LoadingIndicator label={tr('Loading…')} color={C.muted} />
+                </View>
+              }
             >
-              <ActionButton label={tr('New room')} icon="plus" tone="primary" onPress={newRoom} />
-              <ActionButton
-                label={tr('Join room')}
-                onPress={() => {
-                  options.closeNavigation();
-                  openRoomJoin();
+              <RegionEmptyError
+                tone="danger"
+                icon="rooms"
+                title={roomListError()}
+                retry={() => {
+                  void browser.refresh();
+                  loadJoined();
                 }}
+                retryLabel={tr('Retry')}
+                style={{ paddingVertical: 48 }}
               />
-            </View>
-          </EmptyStateCard>
+            </If>
+          </If>
         </If>
         <View
           style={{

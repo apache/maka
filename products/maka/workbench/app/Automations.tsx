@@ -1000,6 +1000,7 @@ export function AutomationEditor(props: {
   });
   const draft = props.draft;
   const patch = (partial: Partial<EditorDraft>) => {
+    if (props.pending()) return;
     const next = { ...draft(), ...partial };
     props.onDraftChange(next);
     if (submitted()) fieldErrors.set(validateDraft(next).errors);
@@ -1209,6 +1210,7 @@ export function AutomationEditor(props: {
   const tzUnsupported = () => !isValidTimeZone(draft().timezone);
   const localTimeReadOnly = () => props.pending() || tzUnsupported();
   const handleTimeZoneChange = (timezone: string) => {
+    if (props.pending()) return;
     props.onDraftChange(
       applyDraftTimeZoneChange(
         draft(),
@@ -1328,6 +1330,7 @@ export function AutomationEditor(props: {
             error={errText('intentBody')}
           >
             <Input
+              disabled={props.pending()}
               accessibilityLabel={tr(
                 props.room ? 'Message to post in this Room' : 'Automation message',
               )}
@@ -1397,6 +1400,7 @@ export function AutomationEditor(props: {
             }
           >
             <Input
+              disabled={props.pending()}
               accessibilityLabel={tr(props.room ? 'Scheduled message name' : 'Automation name')}
               value={draft().title}
               placeholder={tr(
@@ -1506,6 +1510,7 @@ export function AutomationEditor(props: {
                 <View style={{ flex: 1, minWidth: 160 }}>
                   <FieldLabel label={tr('Date')} error={errText('onceDate')}>
                     <Input
+                      disabled={props.pending()}
                       accessibilityLabel={tr('Date')}
                       value={draft().onceDate}
                       placeholder="2026-12-04"
@@ -1523,6 +1528,7 @@ export function AutomationEditor(props: {
                 <View style={{ width: 120 }}>
                   <FieldLabel label={tr('Time')} error={errText('onceTime')}>
                     <Input
+                      disabled={props.pending()}
                       accessibilityLabel={tr('Time')}
                       value={draft().onceTime}
                       placeholder="09:00"
@@ -1604,6 +1610,7 @@ export function AutomationEditor(props: {
                     style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}
                   >
                     <Input
+                      disabled={props.pending()}
                       value={draft().repeatDayOfMonth > 0 ? String(draft().repeatDayOfMonth) : ''}
                       placeholder="1"
                       readonly={localTimeReadOnly()}
@@ -1648,6 +1655,7 @@ export function AutomationEditor(props: {
                     style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}
                   >
                     <Input
+                      disabled={props.pending()}
                       accessibilityLabel={tr('Time')}
                       value={draft().repeatTime}
                       placeholder="09:00"
@@ -1697,6 +1705,7 @@ export function AutomationEditor(props: {
                       }}
                     >
                       <Input
+                        disabled={props.pending()}
                         value={draft().intervalAmount}
                         placeholder="30"
                         onChange={({ value }) => patch({ intervalAmount: value })}
@@ -1722,14 +1731,17 @@ export function AutomationEditor(props: {
                     </View>
                     <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
                       <QuickChip
+                        disabled={props.pending()}
                         label={formatIntervalText(15 * 60)}
                         onPress={() => patch({ intervalAmount: '15', intervalUnit: 'minutes' })}
                       />
                       <QuickChip
+                        disabled={props.pending()}
                         label={formatIntervalText(3600)}
                         onPress={() => patch({ intervalAmount: '1', intervalUnit: 'hours' })}
                       />
                       <QuickChip
+                        disabled={props.pending()}
                         label={formatIntervalText(6 * 3600)}
                         onPress={() => patch({ intervalAmount: '6', intervalUnit: 'hours' })}
                       />
@@ -1744,6 +1756,7 @@ export function AutomationEditor(props: {
             <FieldLabel label={tr('Cron expression')} error={errText('cronExpression')}>
               <View style={{ gap: 8 }}>
                 <Input
+                  disabled={props.pending()}
                   accessibilityLabel={tr('Cron expression')}
                   value={draft().cronExpression}
                   placeholder="0 9 * * 1-5"
@@ -1760,6 +1773,7 @@ export function AutomationEditor(props: {
                   <Each of={CRON_PRESETS} key={(preset) => preset[0]}>
                     {(preset) => (
                       <QuickChip
+                        disabled={props.pending()}
                         label={tr(preset()[1])}
                         active={draft().cronExpression.trim() === preset()[0]}
                         onPress={() => patch({ cronExpression: preset()[0] })}
@@ -1810,6 +1824,7 @@ export function AutomationEditor(props: {
                 error={errText('scriptSource')}
               >
                 <Input
+                  disabled={props.pending()}
                   accessibilityLabel={tr('Script condition')}
                   multiline
                   submitBehavior="newline"
@@ -1834,6 +1849,7 @@ export function AutomationEditor(props: {
                   style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}
                 >
                   <Input
+                    disabled={props.pending()}
                     value={draft().scriptIntervalAmount}
                     placeholder="1"
                     onChange={({ value }) => patch({ scriptIntervalAmount: value })}
@@ -1953,6 +1969,7 @@ export function AutomationEditor(props: {
                 <View style={{ width: 150 }}>
                   <FieldLabel label={tr('Maximum runs')} error={errText('maxFires')}>
                     <Input
+                      disabled={props.pending()}
                       value={draft().maxFires}
                       placeholder={tr('Unlimited')}
                       onChange={({ value }) => patch({ maxFires: value })}
@@ -1967,6 +1984,7 @@ export function AutomationEditor(props: {
                   <FieldLabel label={tr('Expires on')} error={errText('expiresDate')}>
                     <View style={{ flexDirection: 'row', gap: 8 }}>
                       <Input
+                        disabled={props.pending()}
                         value={draft().expiresDate}
                         placeholder="YYYY-MM-DD"
                         readonly={localTimeReadOnly()}
@@ -1983,6 +2001,7 @@ export function AutomationEditor(props: {
                       />
                       <If when={draft().expiresDate.trim()}>
                         <Input
+                          disabled={props.pending()}
                           value={draft().expiresTime}
                           placeholder="23:59"
                           readonly={localTimeReadOnly()}
