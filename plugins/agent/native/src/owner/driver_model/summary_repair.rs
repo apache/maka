@@ -284,8 +284,8 @@ impl DriverModel {
                         instruction,
                     )
                     .await?;
-                // The provider rejected this history as too long, so the configured window did
-                // not hold; the size that overflowed is the only bound known to be too large.
+                // The provider rejected a request that contains this history, so the configured
+                // window did not hold and the real limit is unknown; stay below this history's size.
                 let budget = (!native_compaction).then(|| {
                     maka_agent_engine::context_input::summary_budget(model.context.as_ref())
                         .min(prompt.breakdown().estimated_tokens() / 4 * 3)
