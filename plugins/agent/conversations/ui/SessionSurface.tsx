@@ -3363,7 +3363,6 @@ export function createConversationUi(
     if (ownTitleBar) {
       // Track only active or unread sessions app-wide instead of paginating every idle root.
       const activeOrUnread = createScopedCatalog(host, () => ({ kind: 'all' }), {
-        kind: 'agent',
         filter: 'active_or_unread',
         rootsOnly: false,
       });

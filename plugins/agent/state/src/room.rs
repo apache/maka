@@ -637,6 +637,12 @@ impl Statement for PostStatement {
             "INSERT INTO agent_catalog_sessions(owner,session,last_sequence) VALUES(?,?,?) ON CONFLICT(owner,session) DO UPDATE SET last_sequence=excluded.last_sequence",
             params![owner, session, integer(message.sequence)?],
         )?;
+        if !matches!(&message.author, RoomAuthor::Human) {
+            c.execute(
+                "UPDATE agent_catalog_sessions SET unread_count=unread_count+1 WHERE owner=? AND session=?",
+                params![owner, session],
+            )?;
+        }
         crate::session_catalog::refresh_activity_at(c, &owner, &session)?;
         // Auto-enroll active participants (agent author + accepted mention targets) into the Roster.
         let mut auto_members: Vec<&str> = Vec::new();
@@ -945,7 +951,6 @@ impl Statement for SetMutedStatement {
     fn execute(&self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
         ensure_room_writable(c, &owner, &self.session)?;
-        core::require_chat(c, &owner, &self.session)?;
         let changed = c.execute(
             "UPDATE agent_rooms SET muted=?1 WHERE owner=?2 AND session=?3 AND muted<>?1",
             params![self.muted, owner, &self.session],
@@ -1465,6 +1470,14 @@ impl Statement for DeleteMessageStatement {
                 self.message_id,
             ],
         )?;
+        if !matches!(&existing.author, RoomAuthor::Human) {
+            c.execute(
+                "UPDATE agent_catalog_sessions SET unread_count=MAX(unread_count-1,0)
+                 WHERE owner=?1 AND session=?2
+                   AND ?3 > COALESCE((SELECT read_through FROM agent_catalog_controls WHERE owner=?1 AND session=?2),0)",
+                params![owner, self.session, integer(existing.sequence)?],
+            )?;
+        }
         c.execute(
             "DELETE FROM agent_room_pins WHERE owner=? AND session=? AND message=?",
             params![owner, self.session, self.message_id],

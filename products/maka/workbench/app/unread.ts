@@ -72,7 +72,9 @@ export function isBakaFamilySession(
 /**
  * Filter app-wide active/unread rows to notification-eligible conversations:
  * root or pinned conversations plus waiting non-Baka children. Baka itself alerts
- * exclusively through its outbox, and Baka workers report back to Baka.
+ * exclusively through its outbox, and Baka workers report back to Baka. Muted rows
+ * stay in the result so notification watchers keep their seen baseline; delivery
+ * gates on `muted` separately.
  */
 export function filterNotificationSessions<
   T extends SessionLineageLike & {
@@ -86,7 +88,7 @@ export function filterNotificationSessions<
     ? new Map(sessions.map((session) => [session.id, session.parentSessionId ?? null]))
     : undefined;
   return sessions.filter((session) => {
-    if (session.archived || session.muted) return false;
+    if (session.archived) return false;
     if (isBakaFamilySession(session, bakaSessionId, parents)) return false;
     return (
       session.parentSessionId == null || session.pinned === true || session.activity === 'waiting'

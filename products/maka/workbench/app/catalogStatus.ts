@@ -34,6 +34,8 @@ type CatalogRowFields = Partial<
     | 'activity'
     | 'hasActiveChildren'
     | 'hasUnread'
+    | 'unreadCount'
+    | 'muted'
     | 'tailMessageId'
     | 'lastReadMessageId'
     | 'lastRunTerminal'
@@ -54,6 +56,8 @@ function rowChanged<T extends CatalogRowFields>(prev: T, next: T): boolean {
     prev.activity !== next.activity ||
     prev.hasActiveChildren !== next.hasActiveChildren ||
     prev.hasUnread !== next.hasUnread ||
+    prev.unreadCount !== next.unreadCount ||
+    prev.muted !== next.muted ||
     prev.tailMessageId !== next.tailMessageId ||
     prev.lastReadMessageId !== next.lastReadMessageId ||
     prev.lastRunTerminal !== next.lastRunTerminal

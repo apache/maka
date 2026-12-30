@@ -3502,7 +3502,6 @@ function App(
             const page: import('./host').Output<'agent', 'list'> = await rootClient(
               targetRootId,
             ).query('agent', 'list', {
-              kind: 'agent' as const,
               filter: 'active_or_unread' as const,
               rootsOnly: false,
               includeArchived: false,

@@ -235,7 +235,7 @@ export function watchNotifications(props: {
       if (props.viewing(id)) return;
       const current = seen?.get(id);
       if (current) {
-        if (current.archived || current.activity !== notice.kind) return;
+        if (current.archived || current.muted || current.activity !== notice.kind) return;
         const formatted = formatNotice(notice, sessionTitle(current, seen), detail);
         if (formatted) show(id, formatted.title, formatted.body);
         return;
@@ -253,7 +253,7 @@ export function watchNotifications(props: {
     try {
       if ((await Notifications.permission()) !== 'granted') return;
       for (const [id, notice] of pending) {
-        if (props.viewing(id)) continue;
+        if (props.viewing(id) || seen?.get(id)?.muted) continue;
         if (notice.kind === 'ready') show(id, notice.title, notice.body);
         else resolveAndShow(id, notice, notice.kind === 'idle' ? notice.fallback : undefined);
       }
@@ -285,7 +285,7 @@ export function watchNotifications(props: {
     if (!sessions) cancelInFlight();
     for (const session of sessions ?? []) {
       const { id, activity, hasUnread, tailMessageId } = session;
-      if (id === head.sessionId || session.archived) continue;
+      if (id === head.sessionId || session.archived || session.muted) continue;
       const priorRow = previous?.get(id);
       const before = priorRow && !priorRow.archived ? priorRow : undefined;
       if (props.viewing(id)) continue;
@@ -315,6 +315,7 @@ export function watchNotifications(props: {
         if (
           before.activity !== 'working' ||
           before.archived ||
+          before.muted ||
           seen.has(id) ||
           id === head.sessionId ||
           props.viewing(id)
@@ -333,6 +334,7 @@ export function watchNotifications(props: {
         if (
           !current ||
           current.archived ||
+          current.muted ||
           id === head.sessionId ||
           props.viewing(id) ||
           pending.has(id) ||

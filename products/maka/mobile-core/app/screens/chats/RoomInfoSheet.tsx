@@ -193,16 +193,11 @@ export function RoomInfoSheet(props: {
     )
       await ctrl.changeRoom({ kind: 'set_topic', topic: value.trim() });
   };
-  const muted = () => state()?.muted ?? session().muted ?? false;
   const toggleMuted = async (checked: boolean) => {
     if (disabled()) return;
     issue.set('');
     try {
-      const result = await ctrl.changeRoom({ kind: 'set_muted', muted: checked });
-      if (result && result.kind === 'muted_updated') {
-        const current = state();
-        if (current) state.set({ ...current, muted: result.muted });
-      }
+      await ctrl.changeRoom({ kind: 'set_muted', muted: checked });
     } catch (cause) {
       report(cause);
     }

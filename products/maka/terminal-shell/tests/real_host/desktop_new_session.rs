@@ -5810,6 +5810,287 @@ async fn desktop_new_conversation_leaves_the_direct_draft() {
     fixture.finish().await;
 }
 
+async fn desktop_room_notifications_reach_badge_and_honor_mute() {
+    use nsh_core::{
+        ApproxTextEngine, Command, EventKind, EventPayload, MountBatch, MountItem, PayloadValue,
+        ROOT_ID,
+        notifications::{NotificationCommand, NotificationEvent},
+    };
+    use nsh_engine::{Engine, MountSink};
+    use std::sync::mpsc::Receiver;
+
+    struct Sink(Mutex<std::sync::mpsc::Sender<MountBatch>>);
+    impl MountSink for Sink {
+        fn submit(&self, batch: MountBatch) {
+            let _ = self.0.lock().unwrap().send(batch);
+        }
+    }
+
+    #[derive(Default)]
+    struct Observed {
+        badges: Vec<u32>,
+        shown: Vec<(String, String)>,
+    }
+
+    fn drain(rx: &Receiver<MountBatch>, engine: &Engine, observed: &mut Observed) {
+        while let Ok(batch) = rx.try_recv() {
+            for item in &batch.items {
+                let MountItem::Command {
+                    id: ROOT_ID,
+                    command: Command::Notification(command),
+                } = item
+                else {
+                    continue;
+                };
+                match command {
+                    NotificationCommand::Permission { id, .. } => {
+                        engine.control().dispatch_event(
+                            ROOT_ID,
+                            EventKind::Notification,
+                            EventPayload::Map(vec![
+                                (NotificationEvent::ID, PayloadValue::Number(*id as f64)),
+                                (
+                                    NotificationEvent::PERMISSION,
+                                    PayloadValue::Str("granted".into()),
+                                ),
+                            ]),
+                        );
+                    }
+                    NotificationCommand::SetBadge(count) => observed.badges.push(*count),
+                    NotificationCommand::Show { notification, .. } => observed
+                        .shown
+                        .push((notification.title.clone(), notification.body.clone())),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    async fn wait_for(
+        rx: &Receiver<MountBatch>,
+        engine: &Engine,
+        observed: &mut Observed,
+        label: &str,
+        mut ready: impl FnMut(&Observed) -> bool,
+    ) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            drain(rx, engine, observed);
+            if ready(observed) {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for {label}: badges={:?} shown={:?}",
+                    observed.badges, observed.shown
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn agent_room_message(
+        fixture: &mut Fixture,
+        client: &Client,
+        room_id: &str,
+        member: &str,
+        text: &str,
+        payload: &str,
+    ) {
+        let sent = mutate(
+            client,
+            "send",
+            json!({"sessionId": room_id, "message": text, "mentions": [member]}),
+        )
+        .await;
+        assert_eq!(sent["kind"], "posted", "{sent}");
+        let request = fixture.next_request().await;
+        request
+            .tool_call(
+                "SessionSend",
+                json!({"sessionId": room_id, "message": payload}),
+            )
+            .await;
+        let finish = fixture.next_request().await;
+        finish.finish().await;
+        fixture.idle(client, member).await;
+    }
+
+    async fn room_unread_count(client: &Client, room_id: &str) -> u64 {
+        let page = client
+            .query(
+                "agent",
+                "list",
+                json!({"filter": "all", "position": {"kind": "start"}}),
+            )
+            .await
+            .unwrap();
+        page["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == room_id)
+            .and_then(|row| row["unreadCount"].as_u64())
+            .unwrap()
+    }
+
+    let mut fixture = Fixture::open_with_configuration(
+        Options {
+            session_tools: true,
+            ..Options::default()
+        },
+        |config, _| config["agent"]["toolDiscovery"] = json!(false),
+    )
+    .await;
+    let client = fixture.client().await;
+    let room = mutate(
+        &client,
+        "create",
+        json!({
+            "kind": "room",
+            "title": "Probe room",
+            "labels": [],
+            "workspace": {"kind": "session", "sessionId": fixture.session},
+        }),
+    )
+    .await;
+    assert_eq!(room["kind"], "created", "{room}");
+    let room_id = room["session"]["id"].as_str().unwrap().to_owned();
+    let created = mutate(
+        &client,
+        "create",
+        json!({
+            "title": "Probe responder",
+            "labels": [],
+            "workspace": {"kind": "session", "sessionId": fixture.session},
+            "backend": {
+                "kind": "model",
+                "connectionId": fixture.selection["connectionId"],
+                "modelId": fixture.selection["modelId"],
+            },
+        }),
+    )
+    .await;
+    let member = created["session"]["id"].as_str().unwrap().to_owned();
+    let added = mutate(
+        &client,
+        "roomManage",
+        json!({
+            "sessionId": room_id,
+            "action": {"kind": "add_members", "memberSessionIds": [member]},
+        }),
+    )
+    .await;
+    assert_eq!(added["kind"], "members_added", "{added}");
+
+    let workbench_client = fixture.client_at(&fixture.address).await;
+    let bindings = Bindings::new(workbench_client.clone(), tokio::runtime::Handle::current());
+    let mut config = maka_workbench::configuration(
+        bindings.registry(Some(fixture.session.clone())),
+        tokio::runtime::Handle::current(),
+    );
+    config.assets = Some(bindings.assets());
+    config.chunk_loader = Some(bindings.chunk_loader());
+    config.environment.os = nsh_core::platform::Os::MacOs;
+    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    config.environment.lifecycle = nsh_core::platform::Lifecycle::Active;
+    config.environment.notifications = true;
+    config.viewport = size(px(960.), px(640.));
+    let (_foreground, receiver) = watch::channel(true);
+    config.context = config
+        .context
+        .with(bindings.reload())
+        .with(maka_workbench::Foreground(receiver));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let engine = Engine::start(config, || ApproxTextEngine, Sink(Mutex::new(tx))).unwrap();
+    let mut observed = Observed::default();
+    wait_for(&rx, &engine, &mut observed, "initial badge", |o| {
+        o.badges.last() == Some(&0)
+    })
+    .await;
+
+    agent_room_message(
+        &mut fixture,
+        &client,
+        &room_id,
+        &member,
+        "Probe ping",
+        "Agent probe reply",
+    )
+    .await;
+    assert_eq!(room_unread_count(&client, &room_id).await, 1);
+    wait_for(&rx, &engine, &mut observed, "room notification", |o| {
+        o.shown.iter().any(|(title, _)| title == "Probe room")
+            && o.badges.last().is_some_and(|count| *count >= 1)
+    })
+    .await;
+
+    drain(&rx, &engine, &mut observed);
+    let badge_before_mute = *observed.badges.last().unwrap();
+    assert!(badge_before_mute >= 1, "badges={:?}", observed.badges);
+    let room_shows = |o: &Observed| {
+        o.shown
+            .iter()
+            .filter(|(title, _)| title == "Probe room")
+            .count()
+    };
+    let room_shows_before_muted = room_shows(&observed);
+    let muted = mutate(
+        &client,
+        "roomManage",
+        json!({"sessionId": room_id, "action": {"kind": "set_muted", "muted": true}}),
+    )
+    .await;
+    assert_eq!(muted["kind"], "muted_updated", "{muted}");
+    wait_for(&rx, &engine, &mut observed, "badge drops on mute", |o| {
+        o.badges.last() == Some(&(badge_before_mute - 1))
+    })
+    .await;
+    agent_room_message(
+        &mut fixture,
+        &client,
+        &room_id,
+        &member,
+        "Probe ping while muted",
+        "Agent muted reply",
+    )
+    .await;
+    assert_eq!(room_unread_count(&client, &room_id).await, 2);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    drain(&rx, &engine, &mut observed);
+    assert_eq!(room_shows(&observed), room_shows_before_muted);
+    assert_eq!(observed.badges.last(), Some(&(badge_before_mute - 1)));
+
+    let unmuted = mutate(
+        &client,
+        "roomManage",
+        json!({"sessionId": room_id, "action": {"kind": "set_muted", "muted": false}}),
+    )
+    .await;
+    assert_eq!(unmuted["kind"], "muted_updated", "{unmuted}");
+    wait_for(
+        &rx,
+        &engine,
+        &mut observed,
+        "badge returns on unmute",
+        |o| o.badges.last() == Some(&badge_before_mute),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    drain(&rx, &engine, &mut observed);
+    assert_eq!(
+        room_shows(&observed),
+        room_shows_before_muted,
+        "unmuting must not replay old unread notifications"
+    );
+
+    drop(engine);
+    bindings.close().await.unwrap();
+    workbench_client.close().await.unwrap();
+    client.close().await.unwrap();
+    fixture.finish().await;
+}
+
 pub(crate) const CASES: &[&str] = &[
     "desktop_baka_panel_guards_unsaved_discovery_navigation",
     "desktop_baka_panel_defers_read_until_the_message_is_revealed",
@@ -5818,6 +6099,7 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_external_agent_satisfies_new_session_connection_prompt",
     "desktop_room_mention_keys_preserve_editor_focus",
     "desktop_room_reply_wakes_an_agent_without_mixing_drafts",
+    "desktop_room_notifications_reach_badge_and_honor_mute",
     "desktop_room_scheduled_messages_panel_and_editor",
     "desktop_room_default_responder_switches_routes_and_renders",
     "desktop_settings_page_shell_preserves_state_and_overlays",
@@ -5886,6 +6168,9 @@ pub(crate) fn run(name: &str) {
         }
         "desktop_room_reply_wakes_an_agent_without_mixing_drafts" => {
             runtime.block_on(rooms::desktop_room_reply_wakes_an_agent_without_mixing_drafts())
+        }
+        "desktop_room_notifications_reach_badge_and_honor_mute" => {
+            runtime.block_on(desktop_room_notifications_reach_badge_and_honor_mute())
         }
         "desktop_room_scheduled_messages_panel_and_editor" => {
             runtime.block_on(rooms::desktop_room_scheduled_messages_panel_and_editor())

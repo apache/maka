@@ -2129,6 +2129,29 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     "Baka Memory v2 tables missing after v114 upgrade in {rel}"
                 );
             }
+            if has_runs > 0 && versions.contains(&125) {
+                let inconsistent: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM agent_catalog_sessions s
+                         WHERE EXISTS(SELECT 1 FROM agent_rooms r WHERE r.owner=s.owner AND r.session=s.session)
+                           AND s.unread_count <> (
+                               SELECT COUNT(*) FROM agent_room_messages m
+                               LEFT JOIN agent_catalog_controls k
+                                 ON k.owner=m.owner AND k.session=m.session
+                               WHERE m.owner=s.owner AND m.session=s.session
+                                 AND m.sequence > COALESCE(k.read_through,0)
+                                 AND m.deleted_at IS NULL
+                                 AND COALESCE(json_extract(m.body_json,'$.author.kind'),'')<>'human'
+                           )",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    inconsistent, 0,
+                    "v125 Room unread projection mismatch in {rel}"
+                );
+            }
             if has_runs > 0 && versions.contains(&72) {
                 // v72 installs an empty preparation journal on old Roots, without
                 // treating any existing Session or inspection archive as activated.
@@ -7365,6 +7388,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&103));
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&112));
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&113));
+        assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&125));
         let versions = &manifest.migrations["runtime-rust.sqlite"];
         continue_room_invite(
             &dirs.root,

@@ -758,6 +758,11 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         "room notification mute",
         include_str!("../migrations/0124_room_muted.sql"),
     ),
+    maka_event_log::migration::Migration::sql(
+        125,
+        "room unread count projection",
+        include_str!("../migrations/0125_room_unread_count.sql"),
+    ),
 ];
 
 fn migrate_worker_reports(c: &rusqlite::Connection) -> Result<(), maka_event_log::StoreError> {

@@ -703,7 +703,29 @@ fn append_read_through(
             serde_json::to_string(&event)?
         ],
     )?;
-    fold_event(c, owner, session, next, &event)
+    fold_event(c, owner, session, next, &event)?;
+    refresh_room_unread_count(c, owner, session)
+}
+
+pub(super) fn refresh_room_unread_count(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<(), StoreError> {
+    c.execute(
+        "UPDATE agent_catalog_sessions
+         SET unread_count = (
+             SELECT COUNT(*) FROM agent_room_messages m
+             WHERE m.owner=?1 AND m.session=?2
+               AND m.sequence > COALESCE((SELECT read_through FROM agent_catalog_controls WHERE owner=?1 AND session=?2),0)
+               AND m.deleted_at IS NULL
+               AND COALESCE(json_extract(m.body_json,'$.author.kind'),'')<>'human'
+         )
+         WHERE owner=?1 AND session=?2
+           AND EXISTS(SELECT 1 FROM agent_rooms room WHERE room.owner=?1 AND room.session=?2)",
+        params![owner, session],
+    )?;
+    Ok(())
 }
 
 pub(super) fn rebuild(
@@ -793,6 +815,7 @@ pub(super) fn rebuild(
             revision = rev;
         }
     }
+    refresh_room_unread_count(c, &owner, session)?;
     c.execute(
         "UPDATE agent_catalog_revision SET revision=revision+1 WHERE singleton=1",
         [],

@@ -738,10 +738,15 @@ function SessionRow(props: {
   const muted = () => s().kind === 'room' && s().muted === true;
   const roomUnreadCount = () => (s().kind === 'room' ? (s().unreadCount ?? 0) : 0);
   const numericUnread = () =>
-    s().kind === 'room' && unread(props.item) && !muted() && roomUnreadCount() > 0;
+    s().kind === 'room' &&
+    s().activity !== 'waiting' &&
+    unread(props.item) &&
+    !muted() &&
+    roomUnreadCount() > 0;
   const statusKind = () => {
     if (s().activity === 'waiting') return 'waiting' as const;
-    if (unread(props.item) && !numericUnread()) return 'unread' as const;
+    if (unread(props.item) && !numericUnread())
+      return s().kind === 'room' ? ('roomUnread' as const) : ('unread' as const);
     return null;
   };
 
@@ -931,7 +936,7 @@ function SessionRow(props: {
                 height: 18,
                 paddingHorizontal: 5,
                 borderRadius: 9,
-                backgroundColor: token('destructive'),
+                backgroundColor: token('glass-destructive'),
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
@@ -942,7 +947,7 @@ function SessionRow(props: {
                   fontSize: 11,
                   lineHeight: 14,
                   fontWeight: '600',
-                  color: token('primary-foreground'),
+                  color: token('glass-primary-fg'),
                   fontVariant: ['tabular-nums'],
                 }}
               >

@@ -104,7 +104,7 @@ test('collectUnread aligns badge count with non-archived sessions and Baka outbo
   assert.equal(bakaRead.baka, null);
 });
 
-test('muted Rooms keep unread visibility but do not notify or add to the badge count', () => {
+test('muted Rooms keep unread visibility and the notification baseline without adding to the badge count', () => {
   const sessions = [
     makeSession('s-room-muted', {
       hasUnread: true,
@@ -120,10 +120,12 @@ test('muted Rooms keep unread visibility but do not notify or add to the badge c
     }),
   ];
 
+  const candidates = filterNotificationSessions(sessions, null);
   assert.deepEqual(
-    filterNotificationSessions(sessions, null).map((s) => s.id),
-    ['s-chat'],
+    candidates.map((s) => s.id),
+    ['s-room-muted', 's-chat'],
   );
+  assert.equal(candidates[0].muted, true);
   const summary = collectUnread(sessions, null);
   assert.equal(summary.count, 1);
   assert.deepEqual(
