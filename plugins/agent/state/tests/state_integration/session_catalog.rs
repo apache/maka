@@ -897,6 +897,7 @@ async fn room_home_hides_only_bound_unpinned_agents_and_surfaces_pending_questio
     assert_only_needs_you(&catalog, needs, "s_created").await;
     let room = catalog.record("s_room").await.unwrap().unwrap();
     assert_eq!(room.room_activity, RoomParticipantActivity::Waiting);
+    assert_eq!(room.room_agents, Some(3));
     root.set_session_archived::<serde_json::Value>("s_room", true, 300)
         .await
         .unwrap();

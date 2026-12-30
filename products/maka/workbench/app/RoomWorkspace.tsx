@@ -166,8 +166,13 @@ import {
   SidebarStackEdge,
   SidebarStackedRows,
 } from './SidebarFoldRow';
-import { SidebarRoomIcon } from './SidebarRoomIcon';
-import { SidebarStatusMark } from './SidebarStatusMark';
+import {
+  assignIdentityColors,
+  identityColor,
+  type IdentityColors,
+  SidebarRoomTile,
+  SidebarStatusMark,
+} from './SidebarStatusMark';
 import { RoomMessageRow } from './RoomMessageRow';
 import { RoomRemovalDialog, type RoomRemoval } from './RoomRemovalDialog';
 import { exportMessageFromRoomMessage } from './messageExport';
@@ -1232,7 +1237,15 @@ export function createRoomWorkspace(options: {
             }}
             focusStyle={quietFocusStyle()}
           >
-            <SidebarRoomIcon title={() => room().title} unread={unread} kind={kind} />
+            <SidebarRoomTile
+              agents={() => {
+                const item = room();
+                return 'membershipId' in item ? null : (item.roomAgents ?? 0);
+              }}
+              color={() => identityColor(roomColors(), roomId(room()))}
+              unread={unread}
+              kind={kind}
+            />
             <Text
               onTextLayout={({ lines }) =>
                 clipped.set(lines.length > 1 || lines[0]?.text.trimEnd() !== room().title.trimEnd())
@@ -1276,6 +1289,9 @@ export function createRoomWorkspace(options: {
   const headerHovered = signal(false);
   /** Rooms shared by others sit in the same list; a globe at the end of the row tells them. */
   const roomRows = computed<RoomRow[]>(() => [...browser.sessions(), ...sharedRooms()]);
+  const roomColors = computed((known?: IdentityColors) =>
+    assignIdentityColors(roomRows().map(roomId), known),
+  );
   /** What stays out of the fold keeps its place in the order, below the edge the others lie under. */
   const foldedRooms = computed(() => {
     const list = roomRows();
