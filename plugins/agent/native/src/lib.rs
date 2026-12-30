@@ -30,6 +30,7 @@ mod mcp;
 mod model;
 mod model_time;
 mod owner;
+pub use owner::realtime;
 mod remote_inference;
 pub mod room_space;
 pub mod seat;
@@ -82,6 +83,7 @@ pub fn provide_with_pricing(
 /// imported Session state or model arguments.
 #[derive(Clone, Default)]
 pub struct Resources {
+    pub realtime: Option<Arc<dyn Fn(realtime::Host) + Send + Sync>>,
     pub rooms: Option<Arc<dyn RoomNetwork>>,
     pub model_share_router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
     pub configuration_root: Option<Arc<maka_event_log::root::RootOwner>>,

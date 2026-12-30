@@ -770,6 +770,11 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         "room unread count projection",
         include_str!("../migrations/0126_room_unread_count.sql"),
     ),
+    maka_event_log::migration::Migration::sql(
+        127,
+        "realtime calls",
+        include_str!("../migrations/0127_realtime_calls.sql"),
+    ),
 ];
 
 fn migrate_worker_reports(c: &rusqlite::Connection) -> Result<(), maka_event_log::StoreError> {

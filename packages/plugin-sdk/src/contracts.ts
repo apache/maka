@@ -2770,6 +2770,17 @@ export const contracts: {
             title: 'AgentBakaOutboxRead',
             type: 'object',
             properties: {
+              callId: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/RunId',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+                default: null,
+              },
               after: {
                 description:
                   'Return messages with a sequence greater than this cursor, oldest first.',
@@ -2809,12 +2820,36 @@ export const contracts: {
               },
             },
             additionalProperties: false,
+            $defs: {
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+            },
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
             title: 'AgentBakaOutbox',
             type: 'object',
             properties: {
+              calls: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/CallSummary',
+                },
+              },
+              callRevision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                default: 0,
+              },
+              utterances: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/CallUtterance',
+                },
+              },
               enabled: {
                 type: 'boolean',
               },
@@ -2919,6 +2954,69 @@ export const contracts: {
             additionalProperties: false,
             required: ['enabled', 'isBaka', 'through', 'messages', 'readThrough', 'preview'],
             $defs: {
+              CallSummary: {
+                type: 'object',
+                properties: {
+                  callId: {
+                    $ref: '#/$defs/RunId',
+                  },
+                  startedAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  endedAt: {
+                    type: ['integer', 'null'],
+                    format: 'int64',
+                  },
+                  count: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                required: ['callId', 'startedAt', 'count'],
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              CallUtterance: {
+                type: 'object',
+                properties: {
+                  callId: {
+                    $ref: '#/$defs/RunId',
+                  },
+                  sequence: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  occurredAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  speaker: {
+                    $ref: '#/$defs/CallSpeaker',
+                  },
+                  text: {
+                    type: 'string',
+                  },
+                  interrupted: {
+                    type: 'boolean',
+                  },
+                  outboxRef: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['callId', 'sequence', 'occurredAt', 'speaker', 'text', 'interrupted'],
+              },
+              CallSpeaker: {
+                type: 'string',
+                enum: ['user', 'baka'],
+              },
               AgentBakaDiscoveryLink: {
                 description:
                   'Most recent discovery association added after a Baka message was published.',
@@ -2991,6 +3089,16 @@ export const contracts: {
                   'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
+                  utteranceId: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/FactId',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   selectedOptionIds: {
                     type: 'array',
                     items: {
@@ -3035,6 +3143,10 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
               },
               AgentBakaChoiceDismissActor: {
                 description: 'Who dismissed an open Baka choice card without submitting a choice.',
@@ -3251,10 +3363,6 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['rootId', 'sessionId', 'runId', 'title', 'dispatchId', 'row', 'through'],
               },
-              RunId: {
-                type: 'string',
-                format: 'uuid',
-              },
               HistoryRowAddress: {
                 description:
                   'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
@@ -3349,10 +3457,6 @@ export const contracts: {
                     required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
                   },
                 ],
-              },
-              FactId: {
-                type: 'string',
-                format: 'uuid',
               },
               AgentBakaAttachment: {
                 description:
@@ -3644,6 +3748,16 @@ export const contracts: {
                   'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
+                  utteranceId: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/FactId',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   selectedOptionIds: {
                     type: 'array',
                     items: {
@@ -3688,6 +3802,10 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
               },
               AgentBakaChoiceDismissActor: {
                 description: 'Who dismissed an open Baka choice card without submitting a choice.',
@@ -14750,6 +14868,16 @@ export const contracts: {
                   'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
+                  utteranceId: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/FactId',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   selectedOptionIds: {
                     type: 'array',
                     items: {
@@ -14794,6 +14922,10 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
               },
               AgentBakaChoiceDismissActor: {
                 description: 'Who dismissed an open Baka choice card without submitting a choice.',
@@ -39020,6 +39152,24 @@ export const contracts: {
             title: 'AgentBakaOutbox',
             type: 'object',
             properties: {
+              calls: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/CallSummary',
+                },
+              },
+              callRevision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                default: 0,
+              },
+              utterances: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/CallUtterance',
+                },
+              },
               enabled: {
                 type: 'boolean',
               },
@@ -39124,6 +39274,69 @@ export const contracts: {
             additionalProperties: false,
             required: ['enabled', 'isBaka', 'through', 'messages', 'readThrough', 'preview'],
             $defs: {
+              CallSummary: {
+                type: 'object',
+                properties: {
+                  callId: {
+                    $ref: '#/$defs/RunId',
+                  },
+                  startedAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  endedAt: {
+                    type: ['integer', 'null'],
+                    format: 'int64',
+                  },
+                  count: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                required: ['callId', 'startedAt', 'count'],
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              CallUtterance: {
+                type: 'object',
+                properties: {
+                  callId: {
+                    $ref: '#/$defs/RunId',
+                  },
+                  sequence: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  occurredAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  speaker: {
+                    $ref: '#/$defs/CallSpeaker',
+                  },
+                  text: {
+                    type: 'string',
+                  },
+                  interrupted: {
+                    type: 'boolean',
+                  },
+                  outboxRef: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['callId', 'sequence', 'occurredAt', 'speaker', 'text', 'interrupted'],
+              },
+              CallSpeaker: {
+                type: 'string',
+                enum: ['user', 'baka'],
+              },
               AgentBakaDiscoveryLink: {
                 description:
                   'Most recent discovery association added after a Baka message was published.',
@@ -39196,6 +39409,16 @@ export const contracts: {
                   'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
+                  utteranceId: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/FactId',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   selectedOptionIds: {
                     type: 'array',
                     items: {
@@ -39240,6 +39463,10 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
               },
               AgentBakaChoiceDismissActor: {
                 description: 'Who dismissed an open Baka choice card without submitting a choice.',
@@ -39456,10 +39683,6 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['rootId', 'sessionId', 'runId', 'title', 'dispatchId', 'row', 'through'],
               },
-              RunId: {
-                type: 'string',
-                format: 'uuid',
-              },
               HistoryRowAddress: {
                 description:
                   'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
@@ -39554,10 +39777,6 @@ export const contracts: {
                     required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
                   },
                 ],
-              },
-              FactId: {
-                type: 'string',
-                format: 'uuid',
               },
               AgentBakaAttachment: {
                 description:
@@ -51795,6 +52014,17 @@ export const contracts: {
             description: "Submit the user's decision for a Baka inline choice card.",
             type: 'object',
             properties: {
+              utteranceId: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/FactId',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+                default: null,
+              },
               sessionId: {
                 type: 'string',
                 minLength: 1,
@@ -51823,6 +52053,12 @@ export const contracts: {
             },
             additionalProperties: false,
             required: ['sessionId', 'sequence', 'choiceId'],
+            $defs: {
+              FactId: {
+                type: 'string',
+                format: 'uuid',
+              },
+            },
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
@@ -51920,6 +52156,16 @@ export const contracts: {
                   'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
+                  utteranceId: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/FactId',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   selectedOptionIds: {
                     type: 'array',
                     items: {
@@ -51964,6 +52210,10 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
               },
               AgentBakaChoiceDismissActor: {
                 description: 'Who dismissed an open Baka choice card without submitting a choice.',
@@ -78112,6 +78362,17 @@ export const contracts: {
             title: 'AgentBakaOutboxRead',
             type: 'object',
             properties: {
+              callId: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/RunId',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+                default: null,
+              },
               after: {
                 description:
                   'Return messages with a sequence greater than this cursor, oldest first.',
@@ -78151,12 +78412,36 @@ export const contracts: {
               },
             },
             additionalProperties: false,
+            $defs: {
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+            },
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
             title: 'AgentBakaOutbox',
             type: 'object',
             properties: {
+              calls: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/CallSummary',
+                },
+              },
+              callRevision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                default: 0,
+              },
+              utterances: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/CallUtterance',
+                },
+              },
               enabled: {
                 type: 'boolean',
               },
@@ -78261,6 +78546,69 @@ export const contracts: {
             additionalProperties: false,
             required: ['enabled', 'isBaka', 'through', 'messages', 'readThrough', 'preview'],
             $defs: {
+              CallSummary: {
+                type: 'object',
+                properties: {
+                  callId: {
+                    $ref: '#/$defs/RunId',
+                  },
+                  startedAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  endedAt: {
+                    type: ['integer', 'null'],
+                    format: 'int64',
+                  },
+                  count: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                required: ['callId', 'startedAt', 'count'],
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              CallUtterance: {
+                type: 'object',
+                properties: {
+                  callId: {
+                    $ref: '#/$defs/RunId',
+                  },
+                  sequence: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  occurredAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  speaker: {
+                    $ref: '#/$defs/CallSpeaker',
+                  },
+                  text: {
+                    type: 'string',
+                  },
+                  interrupted: {
+                    type: 'boolean',
+                  },
+                  outboxRef: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['callId', 'sequence', 'occurredAt', 'speaker', 'text', 'interrupted'],
+              },
+              CallSpeaker: {
+                type: 'string',
+                enum: ['user', 'baka'],
+              },
               AgentBakaDiscoveryLink: {
                 description:
                   'Most recent discovery association added after a Baka message was published.',
@@ -78333,6 +78681,16 @@ export const contracts: {
                   'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
+                  utteranceId: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/FactId',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   selectedOptionIds: {
                     type: 'array',
                     items: {
@@ -78377,6 +78735,10 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
               },
               AgentBakaChoiceDismissActor: {
                 description: 'Who dismissed an open Baka choice card without submitting a choice.',
@@ -78593,10 +78955,6 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['rootId', 'sessionId', 'runId', 'title', 'dispatchId', 'row', 'through'],
               },
-              RunId: {
-                type: 'string',
-                format: 'uuid',
-              },
               HistoryRowAddress: {
                 description:
                   'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
@@ -78691,10 +79049,6 @@ export const contracts: {
                     required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
                   },
                 ],
-              },
-              FactId: {
-                type: 'string',
-                format: 'uuid',
               },
               AgentBakaAttachment: {
                 description:
@@ -78986,6 +79340,16 @@ export const contracts: {
                   'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
+                  utteranceId: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/FactId',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   selectedOptionIds: {
                     type: 'array',
                     items: {
@@ -79030,6 +79394,10 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
               },
               AgentBakaChoiceDismissActor: {
                 description: 'Who dismissed an open Baka choice card without submitting a choice.',

@@ -4868,6 +4868,7 @@
   "Local · {host}": "本机 · {host}",
   "Cloud · {host}": "云端 · {host}",
   "Custom prompt": "自定义提示词",
+  "Voice call": "语音通话",
   "Transcription": "语音转写",
   "Add a connection": "添加连接",
   "Add a supported speech-to-text connection in Models.": "请在“模型”中添加支持语音转写的连接。",
