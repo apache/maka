@@ -46,6 +46,7 @@ export type AutomationScope = {
   rootId: string;
   sessionId?: string;
   sessionTitle?: string;
+  executor?: boolean;
   room?: { id: string; title: string; members: readonly { id: string; name: string }[] };
 };
 type Editor = {
@@ -102,19 +103,38 @@ const outcome = (value: Outcome) =>
     : value === 'blocked'
       ? tr('Run blocked')
       : tr('Run succeeded');
+function failed(row: AgentScheduledSummary) {
+  return !!row.lastError || row.lastOutcome === 'failed' || row.lastOutcome === 'blocked';
+}
 function subtitle(row: AgentScheduledSummary) {
   const status = row.pendingFire
     ? tr('Automation is delivering a message')
-    : row.lastOutcome
-      ? outcome(row.lastOutcome)
+    : row.lastOutcome === 'blocked'
+      ? outcome('blocked')
       : row.lastError
         ? tr('Run failed')
-        : null;
+        : row.lastOutcome
+          ? outcome(row.lastOutcome)
+          : null;
   const next =
     row.nextFireAt != null && row.status === 'active'
       ? tr('Automation next run: {time}', { time: time(row.nextFireAt, row.timezone) })
       : caption(row);
   return [[row.sessionTitle || row.sessionId, status].filter(Boolean).join(' · '), next].join('\n');
+}
+
+function roomSubtitle(row: AgentScheduledSummary) {
+  const status =
+    row.status === 'active'
+      ? tr('Schedule active')
+      : row.status === 'paused'
+        ? tr('Schedule paused')
+        : row.status === 'expired'
+          ? tr('Schedule expired')
+          : failed(row)
+            ? null
+            : tr('Completed');
+  return [subtitle(row), status, row.lastError].filter(Boolean).join(' · ');
 }
 
 function AutomationDetails(props: {
@@ -160,7 +180,6 @@ function AutomationDetails(props: {
         const effect = item.task.effect;
         if (
           item.revision !== rev ||
-          effect.kind === 'discovery' ||
           (effect.kind === 'room_message' ? effect.roomId !== room?.id : !!room)
         )
           return failure.set(tr('Automation changed. Reopen it to edit the latest version.'));
@@ -220,6 +239,7 @@ function AutomationDetails(props: {
     }
   }
   const task = () => detail()?.task;
+  const editable = () => task()?.effect.kind !== 'discovery';
   const pending = () => busy() || !!detail()?.pendingFire;
   return (
     <>
@@ -262,19 +282,23 @@ function AutomationDetails(props: {
               onPress={() => void change('trigger_now')}
             />
           </If>
+          <If when={editable()}>
+            <GroupRow
+              title={tr('Edit')}
+              tone="primary"
+              disabled={pending()}
+              onPress={() => edit(false)}
+            />
+          </If>
+        </If>
+        <If when={editable()}>
           <GroupRow
-            title={tr('Edit')}
+            title={tr('New from this')}
             tone="primary"
-            disabled={pending()}
-            onPress={() => edit(false)}
+            disabled={busy()}
+            onPress={() => edit(true)}
           />
         </If>
-        <GroupRow
-          title={tr('New from this')}
-          tone="primary"
-          disabled={busy()}
-          onPress={() => edit(true)}
-        />
         <GroupRow
           title={tr('Delete')}
           tone="destructive"
@@ -317,6 +341,7 @@ export function AutomationsScreen(props: {
   scope: AutomationScope;
   active: () => boolean;
   onBack: () => void;
+  onOpenRoom: (sessionId: string) => void;
 }) {
   const { rootId, room, sessionId } = props.scope;
   const generation = computed(() =>
@@ -407,19 +432,15 @@ export function AutomationsScreen(props: {
                 <Each of={group().items} key={(r) => r.id}>
                   {(row, index) => {
                     const expanded = () => selected() === row().id;
-                    const failed = () =>
-                      !!row().lastError ||
-                      row().lastOutcome === 'failed' ||
-                      row().lastOutcome === 'blocked';
                     return (
                       <>
                         <GroupRow
                           leading={
                             <Icon
-                              name={failed() ? 'xCircle' : 'clock'}
+                              name={failed(row()) ? 'xCircle' : 'clock'}
                               size={22}
                               color={token(
-                                failed()
+                                failed(row())
                                   ? 'destructive'
                                   : row().status === 'active'
                                     ? 'primary'
@@ -463,19 +484,10 @@ export function AutomationsScreen(props: {
                     <GroupRow
                       title={row().title}
                       multiline
-                      subtitle={
-                        subtitle(row()) +
-                        ' · ' +
-                        tr(
-                          row().status === 'active'
-                            ? 'Schedule active'
-                            : row().status === 'paused'
-                              ? 'Schedule paused'
-                              : row().status === 'expired'
-                                ? 'Schedule expired'
-                                : 'Completed',
-                        )
-                      }
+                      tone={failed(row()) ? 'destructive' : undefined}
+                      chevron
+                      onPress={() => props.onOpenRoom(row().sessionId)}
+                      subtitle={roomSubtitle(row())}
                       divider={index() < (rooms.page()?.tasks.length ?? 0) - 1}
                     />
                   )}

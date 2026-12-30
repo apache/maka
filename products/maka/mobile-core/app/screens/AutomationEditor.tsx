@@ -47,7 +47,13 @@ import { activeHostInfo } from '../state/hostPool';
 import { hostMutate, hostQuery } from '../bridge';
 import { currentLocale, tr } from '../locale';
 import { AutomationUnconfirmed, saveAutomation } from '../state/automations';
-import { catalogInput } from '../state/sessionCatalogCore';
+import {
+  catalogHead,
+  catalogInput,
+  catalogPages,
+  catalogRetry,
+  type CatalogWindow,
+} from '../state/sessionCatalogCore';
 import { spacing, type } from '../theme/tokens';
 import { ActionButton, BannerNotice, Icon, GroupRow, InsetGroup } from '../ui';
 import { confirmDiscard } from '../ui/SheetHeader';
@@ -114,7 +120,13 @@ export function AutomationEditor(props: {
     Date.now(),
     mode,
   );
-  const draft = signal(initial);
+  const draft = signal({
+    ...initial,
+    executor: props.detail
+      ? props.detail.task.effect.kind === 'executor_session'
+      : !!props.scope.executor,
+    targetTitle: props.targetTitle,
+  });
 
   const connection = computed(() => activeHostInfo(props.scope.rootId)?.generation);
   const inline = computed(() =>
@@ -132,9 +144,8 @@ export function AutomationEditor(props: {
   const preview = signal('');
   const testing = signal(false);
   const test = signal('');
-  const sessions = signal<AgentSessionPage['sessions']>([]);
-  const cursor = signal<string | null>(null);
-  const revision = signal('');
+  const catalog = signal<CatalogWindow>();
+  let listSeq = 0;
   const loading = signal(false);
   const expandedSessions = signal(false);
   let alive = true;
@@ -145,7 +156,7 @@ export function AutomationEditor(props: {
     previewSeq++;
     scriptSeq++;
   });
-  const patch = (part: Partial<EditorDraft>) => {
+  const patch = (part: Partial<ReturnType<typeof draft>>) => {
     if (busy() || unconfirmed()) return;
     draft.update((d) => ({ ...d, ...part }));
     error.set('');
@@ -154,31 +165,43 @@ export function AutomationEditor(props: {
   const close = async () => {
     if (!busy() && (!dirty() || unconfirmed() || (await confirmDiscard()))) props.onClose();
   };
-  const list = async (more = false) => {
+  const list = async () => {
     const generation = connection();
-    if (generation === undefined) return;
-    if (loading()) return;
-    loading.set(true);
-    try {
-      const position =
-        more && cursor()
-          ? { kind: 'after' as const, revision: revision(), cursor: cursor()! }
-          : { kind: 'start' as const };
-      const page = await hostQuery<AgentSessionPage>(
+    if (generation === undefined || loading()) return;
+    const seq = ++listSeq;
+    const current = () => alive && seq === listSeq && connection() === generation;
+    const read = (position?: Parameters<typeof catalogInput>[1]) =>
+      hostQuery<AgentSessionPage>(
         'agent',
         'list',
         { ...catalogInput('all', position), rootsOnly: false },
         props.scope.rootId,
         generation,
       );
-      if (!alive || connection() !== generation) return;
-      sessions.set(more ? [...sessions(), ...page.sessions] : page.sessions);
-      cursor.set(page.after);
-      revision.set(page.revision);
+    loading.set(true);
+    error.set('');
+    try {
+      const head = catalog();
+      if (head?.after) {
+        const pages = catalogPages(head, 'extend', head.seen);
+        try {
+          const page = await read({ kind: 'after', revision: head.revision, cursor: head.after });
+          if (!current()) return;
+          pages.next(page);
+          catalog.set(pages.result());
+          return;
+        } catch (cause) {
+          if (!current()) return;
+          if (catalogRetry(cause, 0, 'extend') !== 'refresh') throw cause;
+          catalog.set(undefined);
+        }
+      }
+      const page = await read();
+      if (current()) catalog.set(catalogHead(page));
     } catch (cause) {
-      if (alive) error.set(String(cause));
+      if (current()) error.set(String(cause));
     } finally {
-      if (alive) loading.set(false);
+      if (current()) loading.set(false);
     }
   };
   const save = async () => {
@@ -323,8 +346,9 @@ export function AutomationEditor(props: {
   };
   effect(() => {
     connection();
-    sessions.set([]);
-    cursor.set(null);
+    ++listSeq;
+    catalog.set(undefined);
+    loading.set(false);
     expandedSessions.set(false);
   });
   const field = (label: string, key: keyof EditorDraft, multiline = false) => (
@@ -427,20 +451,18 @@ export function AutomationEditor(props: {
                   title={
                     draft().sessionId ? tr('Conversation') : tr('Choose a target conversation')
                   }
-                  value={
-                    sessions().find((s) => s.id === draft().sessionId)?.title ??
-                    (draft().sessionId === initial.sessionId ? props.targetTitle : undefined) ??
-                    draft().sessionId ??
-                    ''
-                  }
+                  value={draft().targetTitle ?? draft().sessionId ?? ''}
                   chevron
                   onPress={() => {
                     expandedSessions.set(!expandedSessions());
-                    if (!sessions().length) void list();
+                    if (!catalog()) void list();
                   }}
                 />
                 <If when={expandedSessions()}>
-                  <Each of={sessions().filter(isAutomationTargetSession)} key={(s) => s.id}>
+                  <Each
+                    of={catalog()?.sessions.filter(isAutomationTargetSession) ?? []}
+                    key={(s) => s.id}
+                  >
                     {(s) => (
                       <GroupRow
                         title={s().title || s().id}
@@ -451,29 +473,35 @@ export function AutomationEditor(props: {
                           </If>
                         }
                         onPress={() => {
-                          patch({ sessionId: s().id });
+                          patch({
+                            sessionId: s().id,
+                            executor: s().backend?.kind === 'executor',
+                            targetTitle: s().title,
+                          });
                           expandedSessions.set(false);
                         }}
                       />
                     )}
                   </Each>
-                  <If when={cursor()}>
+                  <If when={catalog()?.after}>
                     <GroupRow
                       title={tr('Load more')}
                       disabled={loading()}
-                      onPress={() => void list(true)}
+                      onPress={() => void list()}
                     />
                   </If>
                 </If>
-                {choose(tr('Delivery'), 'deliveryMode', [
-                  { id: 'same_session', label: tr('Same conversation') },
-                  { id: 'new_session', label: tr('New conversation') },
-                ])}
-                <If when={draft().deliveryMode === 'same_session'}>
-                  {choose(tr('When busy'), 'busyBehavior', [
-                    { id: 'steering', label: tr('Steer') },
-                    { id: 'followup', label: tr('Follow up') },
+                <If when={!draft().executor}>
+                  {choose(tr('Delivery'), 'deliveryMode', [
+                    { id: 'same_session', label: tr('Same conversation') },
+                    { id: 'new_session', label: tr('New conversation') },
                   ])}
+                  <If when={draft().deliveryMode === 'same_session'}>
+                    {choose(tr('When busy'), 'busyBehavior', [
+                      { id: 'steering', label: tr('Steer') },
+                      { id: 'followup', label: tr('Follow up') },
+                    ])}
+                  </If>
                 </If>
               </>
             }
@@ -589,7 +617,7 @@ export function AutomationEditor(props: {
             label={tr('Time zone')}
             value={draft().timezone}
             onSelect={(timezone) =>
-              draft.set(applyDraftTimeZoneChange(draft(), timezone, props.detail, mode, Date.now()))
+              patch(applyDraftTimeZoneChange(draft(), timezone, props.detail, mode, Date.now()))
             }
           />
           <If when={preview()}>

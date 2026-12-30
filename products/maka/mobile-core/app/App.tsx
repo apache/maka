@@ -927,19 +927,41 @@ function MainTabShell() {
   const conversationPage = (route: ChatsRoute, nav: typeof chatsNav, tab: number) => {
     const home = nav === homeNav;
     if (route.name === 'pending' || route.name === 'review') return inboxPage(route);
-    if (route.name === 'automations')
+    if (route.name === 'automations') {
+      const active = () =>
+        activeTab() === tab &&
+        nav.routes().at(-1) === route &&
+        !chatsCovered() &&
+        !currentDeepLink();
+      const openRoom = async (sessionId: string) => {
+        const { rootId } = route.scope;
+        const generation = activeHostInfo(rootId)?.generation;
+        if (!active() || generation === undefined) return;
+        const request = ++openRequest;
+        const current = () =>
+          request === openRequest && active() && activeHostInfo(rootId)?.generation === generation;
+        try {
+          const item = await observeSession(
+            rootId,
+            sessionId,
+            hostById(rootId)?.hostName ?? rootId,
+          );
+          if (!current()) return;
+          if (item.session.kind !== 'room') return showToast(tr('Unavailable'));
+          nav.push({ name: 'chat', item });
+        } catch (cause) {
+          if (current()) showToast(cause instanceof Error ? cause.message : String(cause));
+        }
+      };
       return (
         <AutomationsScreen
           scope={route.scope}
-          active={() =>
-            activeTab() === tab &&
-            nav.routes().at(-1) === route &&
-            !chatsCovered() &&
-            !currentDeepLink()
-          }
+          active={active}
+          onOpenRoom={openRoom}
           onBack={() => nav.pop()}
         />
       );
+    }
     if (route.name === 'baka')
       return (
         <BakaHome
@@ -1059,7 +1081,15 @@ function MainTabShell() {
       return (
         <ChatScreen
           covered={chatsCovered()}
-          onOpenAutomations={(scope) => nav.push({ name: 'automations', scope })}
+          onOpenAutomations={(scope) =>
+            nav.push({
+              name: 'automations',
+              scope:
+                scope.sessionId && !scope.room
+                  ? { ...scope, executor: route.item.session.backend?.kind === 'executor' }
+                  : scope,
+            })
+          }
           onNewChat={compose}
           onShowChats={() => openRootLink('chats')}
           bakaHome={
@@ -1283,13 +1313,19 @@ function MainTabShell() {
         />
       );
 
+    const active = () =>
+      !isPairingModalOpen() && activeTab() === 2 && settingsNav.routes().at(-1) === route;
     if (route.name === 'automations')
       return (
         <AutomationsScreen
           scope={route.scope}
-          active={() =>
-            !isPairingModalOpen() && activeTab() === 2 && settingsNav.routes().at(-1) === route
-          }
+          active={active}
+          onOpenRoom={(sessionId) => {
+            const { rootId } = route.scope;
+            openConversation(rootId, sessionId, hostById(rootId)?.hostName ?? rootId, undefined, {
+              stillSelected: active,
+            });
+          }}
           onBack={() => settingsNav.pop()}
         />
       );
@@ -1321,8 +1357,6 @@ function MainTabShell() {
         />
       );
     }
-    const active = () =>
-      !isPairingModalOpen() && activeTab() === 2 && settingsNav.routes().at(-1) === route;
     const back = () => settingsNav.pop();
     if (route.name === 'providers') {
       return (
