@@ -97,7 +97,20 @@ export function createBakaFeedback(root: () => string | undefined) {
     const state = computed(
       () => hostConnectionProgress(id) ?? (isHostConnected(id) ? 'online' : 'offline'),
     );
-    effect(() => update(state()));
+    effect(() => {
+      const next = state();
+      if (next !== 'online' || !connecting(untracked(feedback))) return update(next);
+      // Rebuilding UIKit's connected menus also remounts the title. Give it a
+      // frame at the previous opacity before starting the confirmation.
+      let stop: (() => void) | undefined;
+      const frame = requestAnimationFrame(() => {
+        stop = update(next);
+      });
+      return () => {
+        cancelAnimationFrame(frame);
+        stop?.();
+      };
+    });
   });
   return feedback;
 }
@@ -167,8 +180,6 @@ export function BakaTitle(props: {
     color: token('glass-muted'),
     numberOfLines: 1,
     textOverflow: 'ellipsis-middle' as const,
-    position: 'absolute' as const,
-    width: '100%' as const,
     textAlign: 'center' as const,
   });
   const unreadElsewhere = computed(() => {
@@ -374,7 +385,10 @@ export function BakaTitle(props: {
                 />
               </If>
             </View>
-            <View style={{ width: Math.min(100, titleWidth() - 20), height: 14 }}>
+            <View
+              accessibilityElementsHidden
+              style={{ minWidth: 64, maxWidth: titleWidth() - 20, height: 14 }}
+            >
               {(['online', 'connecting', 'reconnecting', 'offline'] as const).map((phase) => (
                 <Text
                   class={`transition-opacity duration-${motion.swapText}`}
@@ -382,6 +396,9 @@ export function BakaTitle(props: {
                   minimumFontScale={0.78}
                   style={{
                     ...subtitle(),
+                    position: phase === 'online' ? 'relative' : 'absolute',
+                    left: 0,
+                    right: 0,
                     opacity:
                       (props.feedback === 'confirmed' ? 'online' : props.feedback) === phase
                         ? 1

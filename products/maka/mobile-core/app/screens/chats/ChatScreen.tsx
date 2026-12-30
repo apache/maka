@@ -5251,6 +5251,8 @@ export function ChatScreen(
       ];
     };
     const quietPrimary = () => glyph() === 'mic' || (!!props.bakaHome && glyph() === 'refresh');
+    const dimPrimary = () =>
+      disabled() && (hostOnline() || props.bakaHome?.feedback() !== 'online');
     const primaryButton = () => (
       <Button
         testID="chat-primary-action"
@@ -5286,22 +5288,21 @@ export function ChatScreen(
           alignItems: 'center',
           justifyContent: 'center',
           flexShrink: 0,
-          backgroundColor:
-            quietPrimary()
-              ? 'transparent'
-              : token(
-                  disabled()
-                    ? 'surface-muted'
-                    : glyph() === 'stop'
-                      ? 'surface-elevated'
-                      : 'glass-accent',
-                ),
+          backgroundColor: quietPrimary()
+            ? 'transparent'
+            : token(
+                dimPrimary()
+                  ? 'surface-muted'
+                  : glyph() === 'stop'
+                    ? 'surface-elevated'
+                    : 'glass-accent',
+              ),
         }}
       >
         <Icon
           name={glyph()}
           color={token(
-            disabled()
+            dimPrimary()
               ? 'glass-muted'
               : quietPrimary()
                 ? 'glass-foreground'
