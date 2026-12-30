@@ -59,7 +59,7 @@ https://github.com/user-attachments/assets/0a63945d-d5e0-4342-ac10-f143a66797bf
 
 ### 多方协作 Rooms 与并行分身
 
-- **协作房间（Rooms）**：人类与多个 Agent 在同一房间内通过 `@提及`、线程引用、置顶与同步未读游标协同推进复杂任务。
+- **协作群组（Rooms）**：人类与多个 Agent 在同一群组内通过 `@提及`、线程引用、置顶与同步未读游标协同推进复杂任务。
 - **并行 Worktree 与可复用角色**：一键并行派发隔离的 **Git Worktree** Worker，并通过 Markdown **Agent Roles** 沉淀模型、权限与技能预设。
 
 ### 全模型、全编码 Agent 与真实执行
