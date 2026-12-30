@@ -1012,6 +1012,27 @@ fn handing_a_chat_to_baka_keeps_the_chat_and_opens_the_same_conversation() {
 }
 
 #[test]
+fn outbox_only_computer_keeps_its_baka_and_appearance_without_a_work_watch() {
+    let mut app = workbench();
+    app.wait_for(INBOX).unwrap();
+    app.send_host_event("remote-task", serde_json::json!(true))
+        .unwrap();
+    app.send_host_event("baka-capsule", serde_json::json!(true))
+        .unwrap();
+    app.wait_for("id:baka-capsule").unwrap();
+    app.press("id:baka-capsule").unwrap();
+    let studio = "role:button[Studio · Online]";
+    app.wait_for(studio).unwrap();
+    app.press(studio).unwrap();
+    app.wait_for("id:baka-capsule >> text:Nova").unwrap();
+    assert!(
+        !app.screen()
+            .matches("text:/^Could not load Baka tasks/")
+            .unwrap()
+    );
+}
+
+#[test]
 fn remote_task_keeps_its_computer_and_does_not_select_or_archive_the_local_twin() {
     let mut app = workbench();
     app.wait_for(NOTES).unwrap();

@@ -50,7 +50,12 @@ import {
   workingRowActive,
 } from './sendReceipt';
 import { resolveConversationHeaderWorkspace } from './bakaWorkspaceUi';
-import { createHistoryEnd, historyEndTolerance, historyScrollMovement } from './historyEnd';
+import {
+  createHistoryEnd,
+  createHistoryPagingJump,
+  historyEndTolerance,
+  historyScrollMovement,
+} from './historyEnd';
 import { createHistoryPrefetch, HISTORY_LOOKAHEAD_VIEWPORTS } from './historyPrefetch';
 import { quietWaits, retrying, waitActivity } from './runWaits';
 import { ConversationSkeleton } from '../../../../products/maka/workbench/app/Loading';
@@ -3055,13 +3060,31 @@ export function Conversation(props: ConversationProps) {
     if (index >= 0)
       list?.scrollToIndex({ index, viewPosition: 0, viewOffset: historyInset(), animated: false });
   };
-  const showAnchor = (key: string, highlight: boolean) => {
+  const recordJumpDirection = (targetIndex: number) => {
+    const keys = displayKeys();
+    const visible = visibleRows();
+    const currentIndex = keys.findIndex((entryKey) => visible.has(entryKey));
+    if (currentIndex < 0 || targetIndex === currentIndex) return;
+    if (targetIndex < currentIndex) {
+      historyDirection = 'before';
+      deferOlderUntilScroll = false;
+    } else {
+      historyDirection = 'after';
+    }
+  };
+  const showAnchor = (
+    key: string,
+    highlight: boolean,
+    options?: { preserveDirection?: boolean },
+  ) => {
     const scrollKey = resolveMergedScrollTargetKey(key, mergedSummaryHeaders(), (turnId) => {
       const turn = projectedTurn(turnId);
       return turn !== undefined && turnExpanded(turn);
     });
     const index = displayKeys().indexOf(scrollKey);
     if (index < 0 || !list) return false;
+    if (options?.preserveDirection) pendingJump.clear();
+    else recordJumpDirection(index);
     historyScrollInput = 'idle';
     batch(() => {
       historyFollowPaused.set(true);
@@ -3492,7 +3515,7 @@ export function Conversation(props: ConversationProps) {
         break;
       }
       if (step.kind === 'jump') {
-        if (!anchor || !showAnchor(anchor, false)) {
+        if (!anchor || !showAnchor(anchor, false, { preserveDirection: true })) {
           resumeFollowing = false;
           break;
         }
@@ -3537,6 +3560,7 @@ export function Conversation(props: ConversationProps) {
     cancelPendingRestore();
     cancelScrollSave();
     cancelPlacing();
+    pendingJump.clear();
     if (!props.compact) clearSessionReadingPosition(sessionId);
     historyFollowPaused.set(false);
     innerReader.set(null);
@@ -3582,6 +3606,8 @@ export function Conversation(props: ConversationProps) {
   let followAgain = false;
   let historyIdentity: object = {};
   let historyDirection: 'before' | 'after' | null = null;
+  const pendingJump = createHistoryPagingJump();
+  let pendingJumpToken = 0;
   let deferOlderUntilScroll = false;
   let windowTask: Promise<boolean> | null = null;
   let windowTaskView: HistoryListView | null = null;
@@ -3809,6 +3835,7 @@ export function Conversation(props: ConversationProps) {
     };
     historyIdentity = identity;
     historyDirection = null;
+    pendingJump.clear();
     for (const state of groupStates.values()) {
       if (state.revealRow !== undefined) {
         state.revealRow = undefined;
@@ -10140,6 +10167,7 @@ export function Conversation(props: ConversationProps) {
     scrollToRow: (rowKey) => {
       const index = displayKeys().indexOf(rowKey);
       if (index < 0 || !list) return false;
+      recordJumpDirection(index);
       list.scrollToIndex({ index, viewPosition: 0, viewOffset: historyInset(), animated: false });
       return true;
     },
@@ -10147,11 +10175,39 @@ export function Conversation(props: ConversationProps) {
       cancelPendingRestore();
       cancelNavigation();
       cancelPlacing();
+      pendingJumpToken = pendingJump.begin(historyEnd.offset);
       historyScrollInput = 'idle';
       batch(() => {
         historyFollowPaused.set(true);
         innerReader.set(null);
       });
+    },
+    onAfterJump: (settled) => {
+      if (!settled) {
+        pendingJump.clear();
+        return;
+      }
+      const token = pendingJumpToken;
+      if (!pendingJump.active()) return;
+      const direction = pendingJump.resolve(historyEnd.offset);
+      if (direction !== null) {
+        historyDirection = direction;
+        if (direction === 'before') {
+          deferOlderUntilScroll = false;
+          if (nearHistoryStart()) prefetchOlder();
+        } else if (nearHistoryEnd()) {
+          prefetchNewer();
+        }
+        return;
+      }
+      // Non-animated scrollToBlock updates core offset before the native Scroll ACK arrives.
+      // Keep the origin across one frame so a delta.y === 0 ACK still records direction,
+      // then clear it if no offset change occurred.
+      requestAnimationFrame(() =>
+        setTimeout(() => {
+          pendingJump.clear(token);
+        }, 0),
+      );
     },
   });
   const sections = {
@@ -11770,6 +11826,7 @@ export function Conversation(props: ConversationProps) {
                 cancelPendingChoiceJump();
                 cancelPendingRestore();
                 stopPlacing();
+                pendingJump.clear();
                 turnToc.cancelPendingJump();
                 cancelNavigation();
                 historyScrollInput = 'dragging';
@@ -11785,6 +11842,7 @@ export function Conversation(props: ConversationProps) {
                 cancelPendingChoiceJump();
                 cancelPendingRestore();
                 stopPlacing();
+                pendingJump.clear();
                 turnToc.cancelPendingJump();
                 if (event.intent === 'start') void navigateStart().catch(report);
                 else {
@@ -11855,6 +11913,7 @@ export function Conversation(props: ConversationProps) {
                 // change whether the reader is following the live tail.
                 const scrolled = historyScrollInput !== 'idle';
                 if (event.size.height > 0) historyLayoutMeasured = true;
+                const previousOffset = historyEnd.offset;
                 const distance = historyEnd.onScroll(event);
                 const movement = historyScrollMovement(offset, event.delta.y, historyEnd.maxOffset);
                 historyAbove.set(offset > 1);
@@ -11863,16 +11922,37 @@ export function Conversation(props: ConversationProps) {
                 }
                 if (event.delta.y !== 0 && historyScrollInput === 'pending')
                   historyScrollInput = 'idle';
-                if (scrolled && movement !== 0)
+                let jumpDirection: 'before' | 'after' | null = null;
+                if (scrolled) {
+                  pendingJump.clear();
+                } else {
+                  jumpDirection = pendingJump.resolve(offset);
+                }
+                if (scrolled && movement !== 0) {
                   historyDirection = movement > 0 ? 'after' : 'before';
+                  if (movement < 0) deferOlderUntilScroll = false;
+                } else if (jumpDirection !== null) {
+                  historyDirection = jumpDirection;
+                  if (jumpDirection === 'before') deferOlderUntilScroll = false;
+                }
                 if (scrolled && movement < 0) {
                   pausedAtUnread = false;
-                  deferOlderUntilScroll = false;
                   if (distance > historyEndTolerance) historyFollowPaused.set(true);
                 } else if (scrolled && movement > 0) resumeHistoryAtEnd(offset);
+                const effectiveDelta = scrolled ? movement : offset - previousOffset;
                 if (historyDirection === null) fillReadingViewport();
-                else if (scrolled && movement < 0 && nearHistoryStart()) prefetchOlder();
-                else if (scrolled && movement > 0 && nearHistoryEnd()) prefetchNewer();
+                else if (
+                  (scrolled || historyDirection === 'before') &&
+                  effectiveDelta < 0 &&
+                  nearHistoryStart()
+                )
+                  prefetchOlder();
+                else if (
+                  (scrolled || historyDirection === 'after') &&
+                  effectiveDelta > 0 &&
+                  nearHistoryEnd()
+                )
+                  prefetchNewer();
                 const reader = innerReader();
                 const row = reader === null ? undefined : currentRow(reader);
                 const toolReader =

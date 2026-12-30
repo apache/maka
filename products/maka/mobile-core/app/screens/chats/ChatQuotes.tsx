@@ -43,6 +43,8 @@ import {
   MenuButton,
   type MenuButtonItem,
   TextView,
+  type TextViewBlock,
+  type TextViewCustomNode,
   type TextViewHeading,
   type TextViewProps,
   type TextViewRef,
@@ -50,6 +52,9 @@ import {
   type TextViewImageContext,
 } from 'nsh/base';
 import { ChatMarkdown } from '../../CodeBlockModal';
+import { SpecSession, splitSpecMarkdown } from '../../../../workbench/app/spec/session';
+import { type createSpecSessions, SpecView, specExtensions } from '../../spec/SpecView';
+import { historyBodyKey, type LivePreviewSnapshot } from '../../streaming';
 import type { AgentHistoryChunk } from '../../bridge';
 import type { ReplyArtifact } from '../../state/replyAttachment';
 import {
@@ -422,6 +427,26 @@ function GalleryThumbnail(props: {
   );
 }
 
+// Use the opening fence's absolute UTF-8 position, not a page-relative slot.
+// Advance incrementally: encoding each prefix would be quadratic on long replies.
+function replySegments(key: string, text: string, offset: number) {
+  let previous = 0;
+  return splitSpecMarkdown(text).map((segment) => {
+    offset += Buffer.byteLength(text.slice(previous, segment.start));
+    previous = segment.start;
+    return { ...segment, key: key + '/' + segment.kind + ':' + offset };
+  });
+}
+
+function collectSpecNodes(blocks: TextViewBlock[], nodes: TextViewCustomNode[]) {
+  for (const block of blocks) {
+    if (block.type === 'custom' && block.name === 'spec') nodes.push(block);
+    else if (block.type === 'list')
+      for (const item of block.items) collectSpecNodes(item.children, nodes);
+    else if ('children' in block && block.children) collectSpecNodes(block.children, nodes);
+  }
+}
+
 function CitationLabel(props: { citation: CitationLink }) {
   return (
     <Text
@@ -478,9 +503,16 @@ function CitationChip(props: {
   );
 }
 
+export function replyExtensions(extensions: TextViewProps['extensions']) {
+  if (!specExtensions) return extensions;
+  return extensions?.length ? [...specExtensions, ...extensions] : specExtensions;
+}
+
 export function ReplyMarkdown(
   props: TextViewProps & {
     body: string;
+    sessions: ReturnType<typeof createSpecSessions>;
+    part: string | LivePreviewSnapshot['bodyParts'];
     media?: ReplyMedia;
     onLink: (url: string) => void;
     onShareFile?: (path: string) => void;
@@ -488,35 +520,81 @@ export function ReplyMarkdown(
   },
 ) {
   const extensions = computed(() =>
-    props.citations?.length
-      ? [
-          ...(props.extensions ?? []),
-          ...(props.citations ?? []).map((citation, index) => ({
-            name: `source-${index}`,
-            afterByte: citation.afterByte,
-          })),
-        ]
-      : props.extensions,
+    replyExtensions(
+      props.citations?.length
+        ? [
+            ...(props.extensions ?? []),
+            ...(props.citations ?? []).map((citation, index) => ({
+              name: `source-${index}`,
+              afterByte: citation.afterByte,
+            })),
+          ]
+        : props.extensions,
+    ),
   );
   const resolve = (url: string): ReplyImageSource | undefined => {
-    const artifact = props.media?.artifact(url);
+    if (!props.media) return;
+    const artifact = props.media.artifact(url);
     if (artifact) return artifact;
     const target = chatLinkTarget(url);
     if (typeof target === 'object' && /\.(?:png|jpe?g|gif|webp|avif)$/i.test(target.path))
       return { kind: 'workspace', path: target.path };
   };
-  const candidate = () =>
-    !!props.media &&
-    /(?:attachment:|\/attachments\/|\.(?:png|jpe?g|gif|webp|avif)\b|%2e)/i.test(props.body);
-  const gallery = computed(() =>
-    candidate() && !props.options?.streaming
-      ? collectReplyImages(
-          TextView.parse(props.body, props.options, extensions()),
-          resolve,
-          platform.os === 'ios',
-        )
-      : undefined,
+  const candidate = computed(
+    () =>
+      !!props.media &&
+      /(?:attachment:|\/attachments\/|\.(?:png|jpe?g|gif|webp|avif)\b|%2e)/i.test(props.body),
   );
+  const parsed = computed(() => {
+    const part = props.part;
+    const historySpec =
+      specExtensions && typeof part === 'string' && /[\x60~]{3,}[ \t]*spec\b/i.test(props.body);
+    const images = candidate() && !props.options?.streaming;
+    if (!images && !historySpec) return;
+    const document = TextView.parse(props.body, props.options, extensions());
+    if (historySpec) {
+      const offset = props.sourceOffset ?? 0;
+      const cards = replySegments(part, props.body, offset).filter((s) => s.kind === 'spec');
+      const nodes: TextViewCustomNode[] = [];
+      collectSpecNodes(document.blocks, nodes);
+      for (const note of document.footnotes ?? []) collectSpecNodes(note.children, nodes);
+      if (
+        nodes.length === cards.length &&
+        cards.every((card, i) => card.source === nodes[i]!.text)
+      ) {
+        for (const [i, node] of nodes.entries()) node.data = cards[i]!.key;
+      } else {
+        // Only NSH understands all container fences. Ask it which opening markers
+        // became cards, without changing the displayed Markdown or its byte ranges.
+        let byte = offset;
+        let last = 0;
+        const indexed = props.body.replace(
+          /(?:\x60{3,}|~{3,})[ \t]*spec(?=\s|$)/gi,
+          (marker, start) => {
+            byte += Buffer.byteLength(props.body.slice(last, start));
+            last = start;
+            return marker + ' ' + byte;
+          },
+        );
+        const positions = TextView.parse(indexed, props.options, specExtensions);
+        const tagged: TextViewCustomNode[] = [];
+        collectSpecNodes(positions.blocks, tagged);
+        for (const note of positions.footnotes ?? []) collectSpecNodes(note.children, tagged);
+        for (const [i, node] of nodes.entries()) {
+          const start = tagged[i]?.attributes?.meta?.split(' ', 1)[0];
+          node.data =
+            start && tagged[i]?.text === node.text
+              ? part + '/spec:' + start
+              : part + '/native:' + offset + ':' + i;
+        }
+      }
+    }
+    const gallery = images
+      ? collectReplyImages(document, resolve, platform.os === 'ios')
+      : undefined;
+    return { document, gallery };
+  });
+  const gallery = () => parsed()?.gallery;
   const open = (source: ReplyImageSource, zoomSource?: string) =>
     props.media!.onPreviewImage({ ...replyGallery(gallery()?.sources ?? [], source), zoomSource });
   const link = (url: string) => {
@@ -524,125 +602,177 @@ export function ReplyMarkdown(
     if (source) open(source);
     else props.onLink(url);
   };
-  const markdownInput = () => replyMarkdownInput(props.body, gallery());
-  return (
-    <ChatMarkdown
-      {...props}
-      markdown={markdownInput().markdown}
-      document={markdownInput().document}
-      extensions={extensions()}
-      onLinkPress={({ url }) => link(url)}
-      renderImage={
-        candidate()
-          ? (image, context) =>
-              renderReplyImage(image, context, () => resolve(image.src), {
-                ...props.media!,
-                onPreviewImage: (request) => {
-                  const source = resolve(image.src);
-                  if (source) open(source, request.zoomSource);
-                },
-              })
-          : undefined
-      }
-      renderCustom={(node) => {
-        if (node.name.startsWith('source-')) {
-          const index = Number(node.name.slice(7));
+  const renderImage: NonNullable<TextViewProps['renderImage']> = (image, context) =>
+    props.media
+      ? renderReplyImage(image, context, () => resolve(image.src), {
+          ...props.media,
+          onPreviewImage: (request) => {
+            const source = resolve(image.src);
+            if (source) open(source, request.zoomSource);
+          },
+        })
+      : null;
+  const markdown = (body: () => string, wholeReply: () => boolean) => {
+    const markdownInput = computed(() =>
+      replyMarkdownInput(body(), wholeReply() ? parsed() : undefined),
+    );
+    return (
+      <ChatMarkdown
+        {...props}
+        extensions={extensions()}
+        markdown={markdownInput().markdown}
+        document={markdownInput().document}
+        onLinkPress={({ url }) => link(url)}
+        renderImage={candidate() ? renderImage : undefined}
+        renderCustom={(node) => {
+          if (node.name.startsWith('source-')) {
+            const index = Number(node.name.slice(7));
+            return (
+              <If when={props.citations?.[index]}>
+                {(citation) => <CitationChip citation={citation()} onLink={props.onLink} />}
+              </If>
+            );
+          }
+          if (node.name === 'spec')
+            return (
+              <SpecView
+                session={
+                  typeof node.data === 'string' ? props.sessions(node.data) : new SpecSession()
+                }
+                source={node.text ?? ''}
+                streaming={!!props.options?.streaming}
+                onLink={link}
+                renderImage={props.media ? renderImage : undefined}
+              />
+            );
+          const group = gallery()?.groups[Number(node.attributes?.group)];
+          if (!group || (node.name !== 'reply-gallery' && node.name !== 'reply-photos'))
+            return null;
+          if (node.name === 'reply-photos' && group.length <= 4) {
+            return (
+              <View
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns:
+                    group.length === 1
+                      ? 'repeat(1, minmax(0, 1fr))'
+                      : group.length === 3
+                        ? 'repeat(3, minmax(0, 1fr))'
+                        : 'repeat(2, minmax(0, 1fr))',
+                  gap: 4,
+                  width: '100%',
+                  maxWidth: 392,
+                }}
+              >
+                <Each of={group} key={(tile) => replyImageKey(tile.source)}>
+                  {(tile) => (
+                    <ReplyImage
+                      source={tile().source}
+                      name={tile().label || tr('Original image')}
+                      initialWidth={
+                        Math.min(windowSize().width, 392) /
+                        (group.length === 1 ? 1 : group.length === 3 ? 3 : 2)
+                      }
+                      inlineImage={props.media!.inlineImage}
+                      imageActions={props.media!.imageActions}
+                      onPreviewImage={(request) => open(tile().source, request.zoomSource)}
+                    />
+                  )}
+                </Each>
+              </View>
+            );
+          }
+          const visible = signal(new Set<number>());
           return (
-            <If when={props.citations?.[index]}>
-              {(citation) => <CitationChip citation={citation()} onLink={props.onLink} />}
-            </If>
-          );
-        }
-        const group = gallery()?.groups[Number(node.attributes?.group)];
-        if (!group || (node.name !== 'reply-gallery' && node.name !== 'reply-photos')) return null;
-        if (node.name === 'reply-photos' && group.length <= 4) {
-          return (
-            <View
+            <List
+              each={group}
+              keyExtractor={
+                node.name === 'reply-photos' ? (tile) => replyImageKey(tile.source) : undefined
+              }
+              horizontal
+              estimatedItemSize={104}
+              scrollbar={false}
+              keyboardShouldPersistTaps="handled"
               style={{
-                display: 'grid',
-                gridTemplateColumns:
-                  group.length === 1
-                    ? 'repeat(1, minmax(0, 1fr))'
-                    : group.length === 3
-                      ? 'repeat(3, minmax(0, 1fr))'
-                      : 'repeat(2, minmax(0, 1fr))',
-                gap: 4,
-                width: '100%',
-                maxWidth: 392,
+                flexGrow: 0,
+                height:
+                  node.name === 'reply-photos'
+                    ? 136
+                    : 128 + 5 + Math.ceil(type.caption.lineHeight * fontScale()) + 8,
               }}
+              contentStyle={{ gap: 8, paddingVertical: 4 }}
+              onViewableItemsChange={({ viewableItems }) =>
+                visible.set(new Set(viewableItems.map(({ index }) => index)))
+              }
             >
-              <Each of={group} key={(tile) => replyImageKey(tile.source)}>
-                {(tile) => (
-                  <ReplyImage
-                    source={tile().source}
-                    name={tile().label || tr('Original image')}
-                    initialWidth={
-                      Math.min(windowSize().width, 392) /
-                      (group.length === 1 ? 1 : group.length === 3 ? 3 : 2)
-                    }
-                    inlineImage={props.media!.inlineImage}
-                    imageActions={props.media!.imageActions}
-                    onPreviewImage={(request) => open(tile().source, request.zoomSource)}
+              {(tile, index) =>
+                node.name === 'reply-photos' ? (
+                  <View style={{ width: 104 }}>
+                    <Each of={[tile()]} key={(item) => replyImageKey(item.source)}>
+                      {(item) => (
+                        <ReplyImage
+                          source={item().source}
+                          name={item().label || tr('Original image')}
+                          visible={visible().has(index())}
+                          strip
+                          inlineImage={props.media!.inlineImage}
+                          imageActions={props.media!.imageActions}
+                          onPreviewImage={(request) => open(item().source, request.zoomSource)}
+                        />
+                      )}
+                    </Each>
+                  </View>
+                ) : (
+                  <GalleryThumbnail
+                    tile={tile()}
+                    visible={visible().has(index())}
+                    media={props.media!}
+                    open={() => open(tile().source)}
+                    onShareFile={props.onShareFile}
                   />
-                )}
-              </Each>
-            </View>
+                )
+              }
+            </List>
           );
-        }
-        const visible = signal(new Set<number>());
-        return (
-          <List
-            each={group}
-            keyExtractor={
-              node.name === 'reply-photos' ? (tile) => replyImageKey(tile.source) : undefined
-            }
-            horizontal
-            estimatedItemSize={104}
-            scrollbar={false}
-            keyboardShouldPersistTaps="handled"
-            style={{
-              flexGrow: 0,
-              height:
-                node.name === 'reply-photos'
-                  ? 136
-                  : 128 + 5 + Math.ceil(type.caption.lineHeight * fontScale()) + 8,
-            }}
-            contentStyle={{ gap: 8, paddingVertical: 4 }}
-            onViewableItemsChange={({ viewableItems }) =>
-              visible.set(new Set(viewableItems.map(({ index }) => index)))
-            }
-          >
-            {(tile, index) =>
-              node.name === 'reply-photos' ? (
-                <View style={{ width: 104 }}>
-                  <Each of={[tile()]} key={(item) => replyImageKey(item.source)}>
-                    {(item) => (
-                      <ReplyImage
-                        source={item().source}
-                        name={item().label || tr('Original image')}
-                        visible={visible().has(index())}
-                        strip
-                        inlineImage={props.media!.inlineImage}
-                        imageActions={props.media!.imageActions}
-                        onPreviewImage={(request) => open(item().source, request.zoomSource)}
-                      />
-                    )}
-                  </Each>
-                </View>
-              ) : (
-                <GalleryThumbnail
-                  tile={tile()}
-                  visible={visible().has(index())}
-                  media={props.media!}
-                  open={() => open(tile().source)}
-                  onShareFile={props.onShareFile}
-                />
-              )
-            }
-          </List>
-        );
-      }}
-    />
+        }}
+      />
+    );
+  };
+  if (typeof props.part === 'string' || !specExtensions)
+    return markdown(
+      () => props.body,
+      () => true,
+    );
+
+  const parts = computed(() => {
+    const live = props.part;
+    if (typeof live === 'string') return [];
+    return live.flatMap(({ key, text, offset }) => replySegments(key, text, offset));
+  });
+  return (
+    <View style={{ gap: 12 }}>
+      <Each of={parts()} key={(part) => part.key}>
+        {(part) => {
+          const current = part();
+          if (current.kind === 'markdown') {
+            return markdown(
+              () => (part() as typeof current).text,
+              () => parts().length === 1,
+            );
+          }
+          const card = () => part() as typeof current;
+          return (
+            <SpecView
+              session={props.sessions(current.key)}
+              source={card().source}
+              streaming={!!props.options?.streaming && !card().closed}
+              onLink={link}
+              renderImage={props.media ? renderImage : undefined}
+            />
+          );
+        }}
+      </Each>
+    </View>
   );
 }
 
@@ -654,6 +784,7 @@ export type ReplyOutline = {
 export type MessageDetailsAction = { label: string; onSelect: () => void };
 
 export function MessageBody(props: {
+  sessions: ReturnType<typeof createSpecSessions>;
   publishOutline?: (outline: ReplyOutline) => () => void;
   onShareFile?: (path: string) => void;
   onLink: (url: string) => void;
@@ -813,6 +944,8 @@ export function MessageBody(props: {
               when={source()}
               else={
                 <ReplyMarkdown
+                  sessions={props.sessions}
+                  part={historyBodyKey(props.row.first)}
                   codeBlockActions={props.selecting ? [] : undefined}
                   ref={(view) => document.set(view)}
                   onHeadingsChange={({ headings }) =>

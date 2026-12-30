@@ -606,6 +606,7 @@ impl Owner {
                 cursor,
                 expected_revision,
                 session_id,
+                room,
             } => {
                 let revision = catalog.revision.unwrap_or(0);
                 if expected_revision.is_some_and(|expected| expected != revision) {
@@ -614,17 +615,24 @@ impl Owner {
                 if cursor.is_some() && expected_revision.is_none() {
                     return Err("scheduler_cursor_invalid".into());
                 }
+                let room_only = room.unwrap_or(false);
                 let entries: Vec<&Saved> = catalog
                     .plans
                     .values()
                     .filter(|saved| {
-                        !matches!(saved.plan.task.effect, ScheduledEffect::Discovery { .. })
-                            && match &session_id {
-                                Some(target) => {
-                                    saved.plan.task.effect.session_id() == Some(target.as_str())
-                                }
-                                None => !saved.plan.task.effect.is_room_message(),
+                        if matches!(saved.plan.task.effect, ScheduledEffect::Discovery { .. }) {
+                            return false;
+                        }
+                        let effect = &saved.plan.task.effect;
+                        match (&session_id, room_only) {
+                            (Some(target), true) => {
+                                effect.is_room_message()
+                                    && effect.session_id() == Some(target.as_str())
                             }
+                            (Some(target), false) => effect.session_id() == Some(target.as_str()),
+                            (None, true) => effect.is_room_message(),
+                            (None, false) => !effect.is_room_message(),
+                        }
                     })
                     .collect();
                 let mut counts = ScheduleCounts::default();

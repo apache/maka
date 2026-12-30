@@ -687,6 +687,7 @@ export declare class ApplicationHost {
   refresh(): Promise<void>;
   /** Whether this Host published the service in its captured catalogue. */
   hasService(endpoint: string): Promise<boolean>;
+  hasMethod(endpoint: string, method: string): Promise<boolean>;
   /** Bind declared UI services locally; the first service call captures its child Host session from the latest observed deployment source. */
   bindUi(source: unknown, instance: unknown, definitionBasis: string): UiScope;
   /** Confirm one generic service operation, retaining its original receipt. */

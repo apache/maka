@@ -2454,8 +2454,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   const currentGroupKey = () =>
                     key().startsWith('group:') ? key().slice('group:'.length) : '';
                   const currentGroup = () => groupsById().get(currentGroupKey());
-                  const renderRegularGroup = (pinned: boolean) => {
-                    const initialGroup = currentGroup();
+                  const RegularGroupRow = (rowProps: { pinned: boolean }) => {
+                    const pinned = rowProps.pinned;
+                    const initialGroup = untracked(currentGroup);
                     if (!initialGroup) return <View />;
                     const group = () => currentGroup() ?? initialGroup;
                     const open = () => !collapsed().has(group().key);
@@ -3169,292 +3170,293 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         })()}
                       </If>
                       <If when={rowKind() === 'group-time'}>
-                        {(() => {
-                          const initialGroup = currentGroup();
-                          if (!initialGroup) return <View />;
-                          const group = () => currentGroup() ?? initialGroup;
-                          const unpinHovered = () => isDropTargetHovered(`drop:${group().key}`);
-                          return (
-                            <View
-                              ref={bindDropTarget(() => ({
-                                id: `drop:${group().key}`,
-                                data: { kind: 'unpin' },
-                                meta: { label: tr('Unpin'), priority: 10, clip: 'list' },
-                              }))}
-                              style={{
-                                height: navigationRowHeight(),
-                                justifyContent: 'center',
-                                paddingHorizontal: 8,
-                                marginTop: key() === rowIds()[0] ? 0 : 8,
-                                borderRadius: radius(CONTROL_RADIUS),
-                                ...groupDropStyle(unpinHovered()),
-                              }}
-                            >
-                              <Text
-                                role="header"
-                                style={[sectionHeaderTextStyle(), { numberOfLines: 1 }]}
-                              >
-                                {group().name}
-                              </Text>
-                            </View>
-                          );
-                        })()}
-                      </If>
-                      <If when={rowKind() === 'group-ungrouped'}>
-                        {(() => {
-                          const initialGroup = currentGroup();
-                          if (!initialGroup) return <View />;
-                          const group = () => currentGroup() ?? initialGroup;
-                          const ungroupedDropHovered = () => hoveredUngrouped();
-                          const open = () => !collapsed().has(group().key);
-                          const groupHasUnread = () =>
-                            group().sessions.some((id) => unreadIds().has(id));
-                          return (
-                            <View
-                              ref={sessionDrop.registerTarget(
-                                'drop:ungrouped',
-                                { kind: 'ungroup' },
-                                { label: tr('Ungrouped'), priority: 20, clip: 'list' },
-                              )}
-                              onLayout={() => sessionDrop.invalidate()}
-                              style={{
-                                flexDirection: 'row',
-                                alignItems: 'center',
-                                height: navigationRowHeight(),
-                                marginTop: key() === rowIds()[0] ? 0 : 8,
-                                borderRadius: radius(CONTROL_RADIUS),
-                                ...groupDropStyle(ungroupedDropHovered()),
-                              }}
-                            >
-                              <Button
-                                accessibilityLabel={tr(
-                                  open() ? 'Collapse {name}' : 'Expand {name}',
-                                  {
-                                    name: group().name,
-                                  },
-                                )}
-                                expanded={open()}
-                                onPress={inputAction(toggleGroup, group().key)}
+                        <If when={currentGroup()} else={<View />}>
+                          {(group) => {
+                            const unpinHovered = () => isDropTargetHovered(`drop:${group().key}`);
+                            return (
+                              <View
+                                ref={bindDropTarget(() => ({
+                                  id: `drop:${group().key}`,
+                                  data: { kind: 'unpin' },
+                                  meta: { label: tr('Unpin'), priority: 10, clip: 'list' },
+                                }))}
                                 style={{
-                                  flex: 1,
-                                  minWidth: 0,
                                   height: navigationRowHeight(),
-                                  flexDirection: 'row',
-                                  alignItems: 'center',
-                                  gap: 6,
+                                  justifyContent: 'center',
                                   paddingHorizontal: 8,
+                                  marginTop: key() === rowIds()[0] ? 0 : 8,
                                   borderRadius: radius(CONTROL_RADIUS),
+                                  ...groupDropStyle(unpinHovered()),
                                 }}
-                                surface="subtle"
-                                focusStyle={quietFocusStyle()}
                               >
-                                <DisclosureChevron open={open()} size={12} color={C.muted} />
                                 <Text
                                   role="header"
-                                  style={[
-                                    sectionHeaderTextStyle(),
-                                    { flex: 1, minWidth: 0 },
-                                    { numberOfLines: 1 },
-                                  ]}
+                                  style={[sectionHeaderTextStyle(), { numberOfLines: 1 }]}
                                 >
                                   {group().name}
                                 </Text>
-                                <If when={!open() && groupHasUnread()}>
-                                  <Icon name="unread" color={C.accentText} />
-                                </If>
-                              </Button>
-                            </View>
-                          );
-                        })()}
-                      </If>
-                      <If when={rowKind() === 'group-custom'}>
-                        {(() => {
-                          const initialGroup = currentGroup();
-                          if (!initialGroup) return <View />;
-                          const group = () => currentGroup() ?? initialGroup;
-                          const customGroupKey = () => group().key;
-                          const open = () => !collapsed().has(group().key);
-                          const afterGroupsSection = () =>
-                            rowIds()[rowIds().indexOf(key()) - 1] === 'section:groups';
-                          const logicalUnreadTargets = () => {
-                            const logical = group().logicalGroup;
-                            const localCandidates = [
-                              ...unreadSummary().sessions,
-                              ...sessionsById().values(),
-                            ];
-                            if (!logical) {
-                              return {
-                                localSessions: hasLocalSurface()
-                                  ? projectUnreadSessions(group(), localCandidates)
-                                  : [],
-                                remoteTargets: remoteUnreadInGroup(group()),
-                              };
-                            }
-                            const fleet = props.fleet;
-                            if (!fleet) {
-                              return collectLogicalGroupUnreadTargets({
-                                logicalGroup: logical,
-                                localRootId: '',
-                                localCandidates,
-                                remoteCandidates: [],
-                                isRootConnected: () => false,
-                              });
-                            }
-                            const activeRootId = fleet.activeRootId();
-                            const webActiveRows =
-                              fleet.localRootId === null && activeRootId
-                                ? localCandidates.map((session) => ({
-                                    ref: {
-                                      rootId: activeRootId,
-                                      sessionId: session.id,
-                                      kind: 'agent' as const,
-                                    },
-                                    session,
-                                  }))
-                                : [];
-                            return collectLogicalGroupUnreadTargets({
-                              logicalGroup: logical,
-                              localRootId: fleet.localRootId,
-                              localCandidates,
-                              remoteCandidates: [
-                                ...fleet.catalog.unreadSessions(),
-                                ...fleet.catalog.merged().rows,
-                                ...fleet.catalog.groupedRows(),
-                                ...webActiveRows,
-                              ],
-                              isRootConnected: isFleetRootConnected,
-                            });
-                          };
-                          const groupUnread = () => logicalUnreadTargets().localSessions;
-                          const groupRemoteUnread = (): FleetMarkReadTarget[] =>
-                            logicalUnreadTargets().remoteTargets;
-                          const groupHasUnread = () =>
-                            group().sessions.some((id) => unreadIds().has(id));
-                          const canMarkRead = () =>
-                            (Boolean(props.markSessionsRead) && groupUnread().length > 0) ||
-                            (Boolean(props.fleet?.markReadTargets) &&
-                              groupRemoteUnread().length > 0);
-                          const customDropHovered = () =>
-                            hoveredCustomGroupKey() === customGroupKey();
-                          const currentLogicalGroup = (): LogicalSessionGroup | null =>
-                            group().logicalGroup ?? null;
-                          const hasOnlineBacking = () => {
-                            const logical = currentLogicalGroup();
-                            if (!logical) return false;
-                            return logical.backing.some((entry) =>
-                              isGroupTargetRootOnline(entry.rootId),
+                              </View>
                             );
-                          };
-                          const row = (
-                            <View
-                              ref={bindDropTarget(() => ({
-                                id: `drop:custom:${customGroupKey()}`,
-                                data: { kind: 'group', groupKey: customGroupKey() },
-                                meta: { label: group().name, priority: 20, clip: 'list' },
-                              }))}
-                              style={{
-                                flexDirection: 'row',
-                                alignItems: 'center',
-                                height: navigationRowHeight(),
-                                marginTop: key() === rowIds()[0] || afterGroupsSection() ? 0 : 8,
-                                borderRadius: radius(CONTROL_RADIUS),
-                                ...groupDropStyle(customDropHovered()),
-                              }}
-                            >
-                              <Button
-                                accessibilityLabel={tr(
-                                  open() ? 'Collapse {name}' : 'Expand {name}',
-                                  {
-                                    name: group().name,
-                                  },
+                          }}
+                        </If>
+                      </If>
+                      <If when={rowKind() === 'group-ungrouped'}>
+                        <If when={currentGroup()} else={<View />}>
+                          {(group) => {
+                            const ungroupedDropHovered = () => hoveredUngrouped();
+                            const open = () => !collapsed().has(group().key);
+                            const groupHasUnread = () =>
+                              group().sessions.some((id) => unreadIds().has(id));
+                            return (
+                              <View
+                                ref={sessionDrop.registerTarget(
+                                  'drop:ungrouped',
+                                  { kind: 'ungroup' },
+                                  { label: tr('Ungrouped'), priority: 20, clip: 'list' },
                                 )}
-                                expanded={open()}
-                                onPress={inputAction(toggleGroup, group().key)}
+                                onLayout={() => sessionDrop.invalidate()}
                                 style={{
-                                  flex: 1,
-                                  minWidth: 0,
-                                  height: navigationRowHeight(),
                                   flexDirection: 'row',
                                   alignItems: 'center',
-                                  gap: 8,
-                                  paddingHorizontal: 8,
+                                  height: navigationRowHeight(),
+                                  marginTop: key() === rowIds()[0] ? 0 : 8,
                                   borderRadius: radius(CONTROL_RADIUS),
+                                  ...groupDropStyle(ungroupedDropHovered()),
                                 }}
-                                surface="subtle"
-                                focusStyle={quietFocusStyle()}
                               >
-                                <DisclosureChevron open={open()} size={12} color={C.muted} />
-                                <Icon
-                                  name={open() ? 'folderOpen' : 'folder'}
-                                  size={sidebarIconSize()}
-                                  color={C.secondary}
-                                />
-                                <Text
-                                  style={[
+                                <Button
+                                  accessibilityLabel={tr(
+                                    open() ? 'Collapse {name}' : 'Expand {name}',
                                     {
-                                      ...sidebarLabelStyle,
-                                      fontWeight: fontWeights.medium,
-                                      color: C.text,
-                                      flex: 1,
-                                      minWidth: 0,
+                                      name: group().name,
                                     },
-                                    { numberOfLines: 1 },
-                                  ]}
+                                  )}
+                                  expanded={open()}
+                                  onPress={inputAction(toggleGroup, group().key)}
+                                  style={{
+                                    flex: 1,
+                                    minWidth: 0,
+                                    height: navigationRowHeight(),
+                                    flexDirection: 'row',
+                                    alignItems: 'center',
+                                    gap: 6,
+                                    paddingHorizontal: 8,
+                                    borderRadius: radius(CONTROL_RADIUS),
+                                  }}
+                                  surface="subtle"
+                                  focusStyle={quietFocusStyle()}
                                 >
-                                  {group().name}
-                                </Text>
-                                <If when={!open() && groupHasUnread()}>
-                                  <Icon name="unread" color={C.accentText} />
-                                </If>
-                              </Button>
-                            </View>
-                          );
-                          return (
-                            <ContextMenu
-                              disabled={
-                                props.switching() ||
-                                groupBusy() ||
-                                (!hasOnlineBacking() && !canMarkRead())
-                              }
-                              offset={4}
-                              margin={8}
-                              popupStyle={floatingStyle()}
-                              trigger={row}
-                            >
-                              <SessionGroupMenuItems
-                                name={group().name}
-                                canMarkRead={canMarkRead()}
-                                markReadDisabled={
-                                  isMarkingRead() ||
-                                  (groupUnread().length > 0 && props.connectionLost())
-                                }
-                                renameDisabled={!hasOnlineBacking()}
-                                deleteDisabled={!hasOnlineBacking()}
-                                onMarkRead={() => {
-                                  const localTargets = groupUnread();
-                                  const remoteTargets = groupRemoteUnread();
-                                  if (localTargets.length > 0)
-                                    props.markSessionsRead?.(localTargets);
-                                  if (remoteTargets.length > 0) {
-                                    void props.fleet?.markReadTargets?.(remoteTargets);
-                                  }
-                                }}
-                                onRename={() => {
-                                  const target = currentLogicalGroup();
-                                  if (target) groupDialog.set({ kind: 'rename', group: target });
-                                }}
-                                onDelete={() => {
-                                  const target = currentLogicalGroup();
-                                  if (!target) return;
-                                  groupDialog.set({ kind: 'delete', group: target });
-                                }}
-                              />
-                            </ContextMenu>
-                          );
-                        })()}
+                                  <DisclosureChevron open={open()} size={12} color={C.muted} />
+                                  <Text
+                                    role="header"
+                                    style={[
+                                      sectionHeaderTextStyle(),
+                                      { flex: 1, minWidth: 0 },
+                                      { numberOfLines: 1 },
+                                    ]}
+                                  >
+                                    {group().name}
+                                  </Text>
+                                  <If when={!open() && groupHasUnread()}>
+                                    <Icon name="unread" color={C.accentText} />
+                                  </If>
+                                </Button>
+                              </View>
+                            );
+                          }}
+                        </If>
                       </If>
-                      <If when={rowKind() === 'group-pinned'}>{renderRegularGroup(true)}</If>
-                      <If when={rowKind() === 'group-project'}>{renderRegularGroup(false)}</If>
+                      <If when={rowKind() === 'group-custom'}>
+                        <If when={currentGroup()} else={<View />}>
+                          {(group) => {
+                            const customGroupKey = () => group().key;
+                            const open = () => !collapsed().has(group().key);
+                            const afterGroupsSection = () =>
+                              rowIds()[rowIds().indexOf(key()) - 1] === 'section:groups';
+                            const logicalUnreadTargets = () => {
+                              const logical = group().logicalGroup;
+                              const localCandidates = [
+                                ...unreadSummary().sessions,
+                                ...sessionsById().values(),
+                              ];
+                              if (!logical) {
+                                return {
+                                  localSessions: hasLocalSurface()
+                                    ? projectUnreadSessions(group(), localCandidates)
+                                    : [],
+                                  remoteTargets: remoteUnreadInGroup(group()),
+                                };
+                              }
+                              const fleet = props.fleet;
+                              if (!fleet) {
+                                return collectLogicalGroupUnreadTargets({
+                                  logicalGroup: logical,
+                                  localRootId: '',
+                                  localCandidates,
+                                  remoteCandidates: [],
+                                  isRootConnected: () => false,
+                                });
+                              }
+                              const activeRootId = fleet.activeRootId();
+                              const webActiveRows =
+                                fleet.localRootId === null && activeRootId
+                                  ? localCandidates.map((session) => ({
+                                      ref: {
+                                        rootId: activeRootId,
+                                        sessionId: session.id,
+                                        kind: 'agent' as const,
+                                      },
+                                      session,
+                                    }))
+                                  : [];
+                              return collectLogicalGroupUnreadTargets({
+                                logicalGroup: logical,
+                                localRootId: fleet.localRootId,
+                                localCandidates,
+                                remoteCandidates: [
+                                  ...fleet.catalog.unreadSessions(),
+                                  ...fleet.catalog.merged().rows,
+                                  ...fleet.catalog.groupedRows(),
+                                  ...webActiveRows,
+                                ],
+                                isRootConnected: isFleetRootConnected,
+                              });
+                            };
+                            const groupUnread = () => logicalUnreadTargets().localSessions;
+                            const groupRemoteUnread = (): FleetMarkReadTarget[] =>
+                              logicalUnreadTargets().remoteTargets;
+                            const groupHasUnread = () =>
+                              group().sessions.some((id) => unreadIds().has(id));
+                            const canMarkRead = () =>
+                              (Boolean(props.markSessionsRead) && groupUnread().length > 0) ||
+                              (Boolean(props.fleet?.markReadTargets) &&
+                                groupRemoteUnread().length > 0);
+                            const customDropHovered = () =>
+                              hoveredCustomGroupKey() === customGroupKey();
+                            const currentLogicalGroup = (): LogicalSessionGroup | null =>
+                              group().logicalGroup ?? null;
+                            const hasOnlineBacking = () => {
+                              const logical = currentLogicalGroup();
+                              if (!logical) return false;
+                              return logical.backing.some((entry) =>
+                                isGroupTargetRootOnline(entry.rootId),
+                              );
+                            };
+                            const row = (
+                              <View
+                                ref={bindDropTarget(() => ({
+                                  id: `drop:custom:${customGroupKey()}`,
+                                  data: { kind: 'group', groupKey: customGroupKey() },
+                                  meta: { label: group().name, priority: 20, clip: 'list' },
+                                }))}
+                                style={{
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  height: navigationRowHeight(),
+                                  marginTop: key() === rowIds()[0] || afterGroupsSection() ? 0 : 8,
+                                  borderRadius: radius(CONTROL_RADIUS),
+                                  ...groupDropStyle(customDropHovered()),
+                                }}
+                              >
+                                <Button
+                                  accessibilityLabel={tr(
+                                    open() ? 'Collapse {name}' : 'Expand {name}',
+                                    {
+                                      name: group().name,
+                                    },
+                                  )}
+                                  expanded={open()}
+                                  onPress={inputAction(toggleGroup, group().key)}
+                                  style={{
+                                    flex: 1,
+                                    minWidth: 0,
+                                    height: navigationRowHeight(),
+                                    flexDirection: 'row',
+                                    alignItems: 'center',
+                                    gap: 8,
+                                    paddingHorizontal: 8,
+                                    borderRadius: radius(CONTROL_RADIUS),
+                                  }}
+                                  surface="subtle"
+                                  focusStyle={quietFocusStyle()}
+                                >
+                                  <DisclosureChevron open={open()} size={12} color={C.muted} />
+                                  <Icon
+                                    name={open() ? 'folderOpen' : 'folder'}
+                                    size={sidebarIconSize()}
+                                    color={C.secondary}
+                                  />
+                                  <Text
+                                    style={[
+                                      {
+                                        ...sidebarLabelStyle,
+                                        fontWeight: fontWeights.medium,
+                                        color: C.text,
+                                        flex: 1,
+                                        minWidth: 0,
+                                      },
+                                      { numberOfLines: 1 },
+                                    ]}
+                                  >
+                                    {group().name}
+                                  </Text>
+                                  <If when={!open() && groupHasUnread()}>
+                                    <Icon name="unread" color={C.accentText} />
+                                  </If>
+                                </Button>
+                              </View>
+                            );
+                            return (
+                              <ContextMenu
+                                disabled={
+                                  props.switching() ||
+                                  groupBusy() ||
+                                  (!hasOnlineBacking() && !canMarkRead())
+                                }
+                                offset={4}
+                                margin={8}
+                                popupStyle={floatingStyle()}
+                                trigger={row}
+                              >
+                                <SessionGroupMenuItems
+                                  name={group().name}
+                                  canMarkRead={canMarkRead()}
+                                  markReadDisabled={
+                                    isMarkingRead() ||
+                                    (groupUnread().length > 0 && props.connectionLost())
+                                  }
+                                  renameDisabled={!hasOnlineBacking()}
+                                  deleteDisabled={!hasOnlineBacking()}
+                                  onMarkRead={() => {
+                                    const localTargets = groupUnread();
+                                    const remoteTargets = groupRemoteUnread();
+                                    if (localTargets.length > 0)
+                                      props.markSessionsRead?.(localTargets);
+                                    if (remoteTargets.length > 0) {
+                                      void props.fleet?.markReadTargets?.(remoteTargets);
+                                    }
+                                  }}
+                                  onRename={() => {
+                                    const target = currentLogicalGroup();
+                                    if (target) groupDialog.set({ kind: 'rename', group: target });
+                                  }}
+                                  onDelete={() => {
+                                    const target = currentLogicalGroup();
+                                    if (!target) return;
+                                    groupDialog.set({ kind: 'delete', group: target });
+                                  }}
+                                />
+                              </ContextMenu>
+                            );
+                          }}
+                        </If>
+                      </If>
+                      <If when={rowKind() === 'group-pinned'}>
+                        <RegularGroupRow pinned={true} />
+                      </If>
+                      <If when={rowKind() === 'group-project'}>
+                        <RegularGroupRow pinned={false} />
+                      </If>
                       <If when={rowKind() === 'session'}>
                         {(() => {
                           const entry = () => entriesByKey().get(key());
@@ -3593,7 +3595,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             if (!row || row.session.kind !== 'agent' || row.session.archived)
                               return undefined;
                             const { sessionId, rootId } = row.ref;
-                            if (!work?.enabled() || !work.online(rootId) || row.mirrored)
+                            if (!work?.canManageTasks() || !work.online(rootId) || row.mirrored)
                               return undefined;
                             if (managed()) {
                               const item = work.itemFor(row.ref);

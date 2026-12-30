@@ -32,6 +32,40 @@ export function historyScrollMovement(offset: number, delta: number, maxOffset: 
   return delta;
 }
 
+export function historyJumpDirection(
+  beforeOffset: number,
+  afterOffset: number,
+): 'before' | 'after' | null {
+  const delta = afterOffset - beforeOffset;
+  if (Math.abs(delta) <= reboundTolerance) return null;
+  return delta > 0 ? 'after' : 'before';
+}
+
+export function createHistoryPagingJump() {
+  let originOffset: number | null = null;
+  let token = 0;
+  return {
+    begin(offset: number): number {
+      token += 1;
+      originOffset = offset;
+      return token;
+    },
+    clear(expectedToken?: number) {
+      if (expectedToken !== undefined && expectedToken !== token) return;
+      originOffset = null;
+    },
+    resolve(offset: number): 'before' | 'after' | null {
+      if (originOffset === null) return null;
+      const direction = historyJumpDirection(originOffset, offset);
+      if (direction !== null) originOffset = null;
+      return direction;
+    },
+    active() {
+      return originOffset !== null;
+    },
+  };
+}
+
 export function createHistoryEnd({
   signal,
   untracked,

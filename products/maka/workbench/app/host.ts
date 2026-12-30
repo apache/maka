@@ -457,6 +457,7 @@ export function createHost(application: UiHost) {
     setRecentModel: (model: RecentModel) =>
       nativeHost.setRecentModel(model) as Promise<RecentModel>,
     hasService: (endpoint: string) => nativeHost.hasService(endpoint),
+    hasMethod: (endpoint: string, method: string) => nativeHost.hasMethod(endpoint, method),
     refresh: () => nativeHost.refresh(),
     subscribe,
     readFile,

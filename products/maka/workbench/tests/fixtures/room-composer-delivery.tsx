@@ -295,6 +295,7 @@ function Fixture() {
         <If when={mode() === 'archived-member' || mode() === 'restored-member'}>
           <RoomInspectorPane
             sessionId="planning"
+            host={host}
             members={() => MEMBERS[mode()]}
             pinned={() => []}
             inspecting={() => null}

@@ -594,3 +594,285 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
     desktop.close().await;
     fixture.finish().await;
 }
+
+pub(super) async fn desktop_room_scheduled_messages_panel_and_editor() {
+    let fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    let helper = mutate(
+        &client,
+        "create",
+        json!({
+            "title": "Release helper", "labels": [],
+            "workspace": {"kind": "session", "sessionId": fixture.session},
+            "backend": {
+                "kind": "model",
+                "connectionId": fixture.selection["connectionId"],
+                "modelId": fixture.selection["modelId"],
+            },
+        }),
+    )
+    .await;
+    assert_eq!(helper["kind"], "created", "{helper}");
+    let helper_id = helper["session"]["id"].as_str().unwrap().to_owned();
+    let room = mutate(
+        &client,
+        "create",
+        json!({
+            "kind": "room", "title": "Release planning group", "labels": [],
+            "workspace": {"kind": "session", "sessionId": fixture.session},
+        }),
+    )
+    .await;
+    assert_eq!(room["kind"], "created", "{room}");
+    let room_id = room["session"]["id"].as_str().unwrap().to_owned();
+    let added = mutate(
+        &client,
+        "roomManage",
+        json!({
+            "sessionId": room_id,
+            "action": {"kind": "add_members", "memberSessionIds": [helper_id]},
+        }),
+    )
+    .await;
+    assert!(added.is_object(), "{added}");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let blocked_room = mutate(
+        &client,
+        "create",
+        json!({
+            "kind": "room", "title": "Blocked planning group", "labels": [],
+            "workspace": {"kind": "session", "sessionId": fixture.session},
+            "layout": {
+                "primary": "watch",
+                "spaces": [
+                    {"id": "watch", "package": "maka.notes", "entry": "main", "config": {}, "authority": "home"}
+                ],
+                "bindings": [],
+            },
+        }),
+    )
+    .await;
+    assert_eq!(blocked_room["kind"], "created", "{blocked_room}");
+    let blocked_room_id = blocked_room["session"]["id"].as_str().unwrap().to_owned();
+    let blocked = mutate(
+        &client,
+        "schedule",
+        json!({
+            "kind": "create",
+            "input": {
+                "timezone": "UTC",
+                "misfire": "skip",
+                "task": {
+                    "title": "Blocked release reminder",
+                    "intentBody": "This Room has no Chat mounted.",
+                    "schedule": {"kind": "once", "runAt": now + 3_600_000},
+                    "effect": {"kind": "room_message", "roomId": blocked_room_id},
+                },
+            },
+        }),
+    )
+    .await;
+    assert_eq!(blocked["kind"], "committed", "{blocked}");
+    let blocked_task = blocked["taskId"].as_str().unwrap().to_owned();
+    let revision = blocked["revision"].as_u64().unwrap();
+    let triggered = mutate(
+        &client,
+        "schedule",
+        json!({"kind": "trigger_now", "taskId": blocked_task, "revision": revision}),
+    )
+    .await;
+    assert_eq!(triggered["kind"], "committed", "{triggered}");
+    for _ in 0..200 {
+        let detail = client
+            .query(
+                "agent",
+                "schedules",
+                json!({"kind": "get", "taskId": blocked_task}),
+            )
+            .await
+            .unwrap();
+        if detail["detail"]["task"]["runs"][0]["outcome"] == "blocked" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    client.close().await.unwrap();
+
+    let desktop = Desktop::open_at(
+        &fixture,
+        &fixture.address,
+        size(
+            nsh_terminal::DevicePixels(1280),
+            nsh_terminal::DevicePixels(900),
+        ),
+        nsh_core::platform::Appearance::Dark,
+    )
+    .await;
+    desktop
+        .press_until("Release planning group", "Mention a session")
+        .await;
+    desktop.press("Scheduled").await;
+    desktop.control("New").await;
+    let previous = desktop.platform.text_input_target();
+    desktop.press("New").await;
+    desktop.control("Save").await;
+    desktop.target_after(previous).await;
+    desktop
+        .type_text("Please review the release checklist before standup.")
+        .await;
+    desktop.control("@Release helper").await;
+    desktop.press("@Release helper").await;
+    let settle = std::time::Instant::now();
+    desktop
+        .until("scheduled message editor settle", || {
+            (settle.elapsed() >= Duration::from_millis(350)).then_some(())
+        })
+        .await;
+    desktop.artifact("room-schedule-editor");
+    desktop.press("Save").await;
+    desktop
+        .until(
+            "created scheduled message did not appear in the Room panel",
+            || {
+                (desktop.controls("Save").is_empty() && !desktop.controls("Pause").is_empty())
+                    .then_some(())
+            },
+        )
+        .await;
+    let settle = std::time::Instant::now();
+    desktop
+        .until("Room scheduled tab indicator settle", || {
+            (settle.elapsed() >= Duration::from_millis(350)).then_some(())
+        })
+        .await;
+    desktop.artifact("room-scheduled-panel");
+
+    desktop.press("Pause").await;
+    desktop
+        .until(
+            "pausing the scheduled message did not update the Room panel",
+            || (!desktop.controls("Resume").is_empty()).then_some(()),
+        )
+        .await;
+    desktop.press("Resume").await;
+    desktop
+        .until(
+            "resuming the scheduled message did not update the Room panel",
+            || {
+                (desktop.controls("Resume").is_empty() && !desktop.controls("Pause").is_empty())
+                    .then_some(())
+            },
+        )
+        .await;
+
+    let previous = desktop.platform.text_input_target();
+    desktop.press("Edit").await;
+    desktop.control("Save").await;
+    desktop.target_after(previous).await;
+    desktop
+        .type_text("Updated release checklist after standup.")
+        .await;
+    desktop.press("Save").await;
+    desktop
+        .until(
+            "saving the scheduled message edit did not close the editor",
+            || {
+                (desktop.controls("Save").is_empty() && !desktop.controls("Pause").is_empty())
+                    .then_some(())
+            },
+        )
+        .await;
+    let previous = desktop.platform.text_input_target();
+    desktop.press("Edit").await;
+    desktop.control("Save").await;
+    desktop.target_after(previous).await;
+    desktop
+        .expect_text("Updated release checklist after standup.")
+        .await;
+    desktop.press("Cancel").await;
+    desktop
+        .until(
+            "scheduled message editor did not close after cancel",
+            || desktop.controls("Save").is_empty().then_some(()),
+        )
+        .await;
+
+    desktop.press("Delete").await;
+    desktop.control("Cancel").await;
+    desktop.press("Delete").await;
+    desktop
+        .until("deleting the scheduled message did not remove it", || {
+            (desktop.controls("Delete").is_empty()
+                && desktop.controls("Edit").is_empty()
+                && desktop.controls("Pause").is_empty())
+            .then_some(())
+        })
+        .await;
+
+    let previous = desktop.platform.text_input_target();
+    desktop.press("New").await;
+    desktop.control("Save").await;
+    desktop.target_after(previous).await;
+    desktop
+        .type_text("Weekly release reminder for the group.")
+        .await;
+    desktop.press("Save").await;
+    desktop
+        .until(
+            "second scheduled message did not appear in the Room panel",
+            || {
+                (desktop.controls("Save").is_empty() && !desktop.controls("Pause").is_empty())
+                    .then_some(())
+            },
+        )
+        .await;
+
+    desktop.press("Automations").await;
+    desktop.control("New automation").await;
+    desktop.control("Active").await;
+    let settle = std::time::Instant::now();
+    desktop
+        .until("Automations overview settle", || {
+            (settle.elapsed() >= Duration::from_millis(800)).then_some(())
+        })
+        .await;
+    desktop.artifact("automations-room-scheduled-overview");
+    desktop.press("Finished").await;
+    desktop.control("Blocked release reminder").await;
+    let settle = std::time::Instant::now();
+    desktop
+        .until("Automations blocked row settle", || {
+            (settle.elapsed() >= Duration::from_millis(350)).then_some(())
+        })
+        .await;
+    desktop.artifact("automations-room-scheduled-blocked");
+    desktop.close().await;
+
+    let light = Desktop::open_at(
+        &fixture,
+        &fixture.address,
+        size(
+            nsh_terminal::DevicePixels(1280),
+            nsh_terminal::DevicePixels(900),
+        ),
+        nsh_core::platform::Appearance::Light,
+    )
+    .await;
+    light
+        .press_until("Release planning group", "Mention a session")
+        .await;
+    light.press("Scheduled (1)").await;
+    light.control("Pause").await;
+    let settle = std::time::Instant::now();
+    light
+        .until("light Room scheduled tab settle", || {
+            (settle.elapsed() >= Duration::from_millis(350)).then_some(())
+        })
+        .await;
+    light.artifact("room-scheduled-panel-light");
+    light.close().await;
+    fixture.finish().await;
+}
