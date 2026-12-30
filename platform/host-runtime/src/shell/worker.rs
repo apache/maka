@@ -37,7 +37,10 @@ use maka_process::pty::{self, PtyChild, PtyCommand, PtyIo};
 use std::{
     num::NonZeroI64,
     process::ExitStatus,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{mpsc, watch};
@@ -50,7 +53,7 @@ pub(super) struct Worker {
     pub updates: watch::Sender<Update>,
     pub cancellation: CancellationToken,
     pub stop: Arc<Mutex<StopState>>,
-    pub host_drain: CancellationToken,
+    pub cleanup_unconfirmed: Arc<AtomicBool>,
     pub persistence_failed: bool,
     pub output: Output,
 }
@@ -84,7 +87,7 @@ impl Worker {
                     maka_event_log::StoreError::CommitUnknown(_)
                         | maka_event_log::StoreError::OperationUnknown
                 ) {
-                    self.host_drain.cancel();
+                    self.cleanup_unconfirmed.store(true, Ordering::Relaxed);
                 }
                 return Err(error.into());
             }
@@ -101,7 +104,6 @@ impl Worker {
         let (mut child, io) = match spawned {
             Ok(handles) => handles,
             Err(error @ maka_agent_facts::tools::ToolError::CleanupUnconfirmed(_)) => {
-                self.host_drain.cancel();
                 return Err(error.into());
             }
             Err(error) => {
@@ -136,7 +138,6 @@ impl Worker {
                 Err(error) => {
                     self.stop.lock().unwrap().signal_applied = None;
                     outcome = failed(&error);
-                    self.host_drain.cancel();
                     cleanup_failure = Some(error);
                 }
             }
@@ -153,7 +154,6 @@ impl Worker {
         let draining = super::terminal::drain(terminal, &io, &exited);
         let (closed, drained) = tokio::join!(closing, draining);
         if let Err(error) = closed {
-            self.host_drain.cancel();
             cleanup_failure.get_or_insert(error);
         }
         if let Err(error) = drained {
@@ -172,7 +172,6 @@ impl Worker {
         cleanup_failure: Option<std::io::Error>,
     ) -> Result<()> {
         if let Some(error) = cleanup_failure {
-            self.host_drain.cancel();
             // Neither a terminal process state nor released Rust handles prove
             // native cleanup. Keep T1 recoverable and propagate the exact class
             // through the original worker update and request resource ticket.
@@ -286,7 +285,7 @@ impl Worker {
             }
             Err(error) => {
                 self.persistence_failed = true;
-                self.host_drain.cancel();
+                self.cleanup_unconfirmed.store(true, Ordering::Relaxed);
                 Err(error.into())
             }
         }

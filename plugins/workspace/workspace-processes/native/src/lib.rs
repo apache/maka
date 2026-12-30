@@ -259,14 +259,7 @@ impl Handler for Service {
                     )
                     .await
             };
-            let cleanup = match &result {
-                Err(ToolError::CleanupUnconfirmed(message)) => {
-                    owner.drain.cancel();
-                    Err(message.clone())
-                }
-                _ => Ok(()),
-            };
-            ticket.complete(cleanup);
+            ticket.complete(call_cleanup(&result));
             let result = match result {
                 Ok(value) => ProcessResult::Completed { value },
                 Err(ToolError::Failed(message) | ToolError::Io { message, .. }) => {
@@ -308,7 +301,7 @@ impl NativeOwner for Service {
         Box::pin(async move {
             owner.resources.shutdown().await;
             let configuration = owner.configuration.shutdown().await;
-            if owner.drain.is_cancelled() {
+            if owner.resources.cleanup_unconfirmed() {
                 return Err("workspace_process_cleanup_unconfirmed".into());
             }
             configuration.map_err(|_| "workspace_process_configuration_cleanup_unconfirmed".into())
@@ -388,6 +381,12 @@ impl Processes {
         } else {
             self.control(name, input, access, floor, cancellation).await
         }
+    }
+}
+fn call_cleanup(result: &Result<Value, ToolError>) -> Result<(), String> {
+    match result {
+        Err(ToolError::CleanupUnconfirmed(message)) => Err(message.clone()),
+        _ => Ok(()),
     }
 }
 fn cancelled(cancellation: &CancellationToken) -> Result<(), ToolError> {
