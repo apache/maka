@@ -5416,7 +5416,14 @@ export type NotesApplyPatchOutput_NotesApplyPatchChange =
       fromId: string;
       note: NotesApplyPatchOutput_NoteDocument;
     };
+export type NotesBacklinksOutput_NoteLinkSyntax = 'auto' | 'note_uri' | 'wikilink';
+export type NotesBacklinksOutput_NoteLinkMatchKind = 'exact_id' | 'title' | 'unique_leaf_id';
+export type NotesListOutput_NoteLinkSyntax = 'auto' | 'note_uri' | 'wikilink';
 export type NotesReadInput_NotesReadMode = 'full' | 'outline';
+export type NotesResolveLinkInput_NoteLinkSyntax = 'auto' | 'note_uri' | 'wikilink';
+export type NotesResolveLinkOutput_NoteLinkSyntax = 'auto' | 'note_uri' | 'wikilink';
+export type NotesResolveLinkOutput_NoteLinkMatchKind = 'exact_id' | 'title' | 'unique_leaf_id';
+export type NotesSearchOutput_NoteLinkSyntax = 'auto' | 'note_uri' | 'wikilink';
 export type NotesWriteInput_NotesWriteAction = 'write' | 'patch' | 'move';
 
 export interface ServiceMethods {
@@ -9999,6 +10006,16 @@ export interface ServiceMethods {
             id: string;
           };
     };
+    backlinks: {
+      mode: 'query';
+      input: {
+        id: string;
+      };
+      output: {
+        targetId: string;
+        backlinks: NotesBacklinksOutput_NoteBacklink[];
+      };
+    };
     beginAssetUpload: {
       mode: 'mutation';
       input: {
@@ -10224,6 +10241,29 @@ export interface ServiceMethods {
       output: {
         asset?: NotesResolveAssetOutput_NotesResolvedAsset | null;
       };
+    };
+    resolveLink: {
+      mode: 'query';
+      input: {
+        target: string;
+        syntax?: NotesResolveLinkInput_NoteLinkSyntax;
+      };
+      output:
+        | {
+            kind: 'resolved';
+            note: NotesResolveLinkOutput_NoteSummary;
+            matchedBy: NotesResolveLinkOutput_NoteLinkMatchKind;
+          }
+        | {
+            kind: 'ambiguous';
+            normalizedTarget: string;
+            candidates: NotesResolveLinkOutput_NoteSummary[];
+            matchedBy: NotesResolveLinkOutput_NoteLinkMatchKind;
+          }
+        | {
+            kind: 'missing';
+            normalizedTarget: string;
+          };
     };
     search: {
       mode: 'query';
@@ -14843,6 +14883,27 @@ export interface NotesApplyPatchOutput_NoteDocument {
   revision: string;
   updatedAt: number;
 }
+export interface NotesBacklinksOutput_NoteBacklink {
+  note: NotesBacklinksOutput_NoteSummary;
+  matchedTargets: string[];
+  matchKind: NotesBacklinksOutput_NoteLinkMatchKind;
+}
+export interface NotesBacklinksOutput_NoteSummary {
+  id: string;
+  title: string;
+  uri: string;
+  status: string;
+  tags: string[];
+  priority?: string | null;
+  links: string[];
+  linkRefs?: NotesBacklinksOutput_NoteLinkRef[];
+  revision: string;
+  updatedAt: number;
+}
+export interface NotesBacklinksOutput_NoteLinkRef {
+  syntax: NotesBacklinksOutput_NoteLinkSyntax;
+  target: string;
+}
 export interface NotesCreateOutput_NoteDocument {
   id: string;
   title: string;
@@ -14867,8 +14928,13 @@ export interface NotesListOutput_NoteSummary {
   tags: string[];
   priority?: string | null;
   links: string[];
+  linkRefs?: NotesListOutput_NoteLinkRef[];
   revision: string;
   updatedAt: number;
+}
+export interface NotesListOutput_NoteLinkRef {
+  syntax: NotesListOutput_NoteLinkSyntax;
+  target: string;
 }
 export interface NotesListAssetsOutput_NotesAssetInfo {
   id: string;
@@ -14931,6 +14997,22 @@ export interface NotesResolveAssetOutput_NotesResolvedAsset {
   byteLength: number;
   playbackUrl: string;
 }
+export interface NotesResolveLinkOutput_NoteSummary {
+  id: string;
+  title: string;
+  uri: string;
+  status: string;
+  tags: string[];
+  priority?: string | null;
+  links: string[];
+  linkRefs?: NotesResolveLinkOutput_NoteLinkRef[];
+  revision: string;
+  updatedAt: number;
+}
+export interface NotesResolveLinkOutput_NoteLinkRef {
+  syntax: NotesResolveLinkOutput_NoteLinkSyntax;
+  target: string;
+}
 export interface NotesSearchOutput_NoteSearchHit {
   id: string;
   title: string;
@@ -14939,9 +15021,14 @@ export interface NotesSearchOutput_NoteSearchHit {
   tags: string[];
   priority?: string | null;
   links: string[];
+  linkRefs?: NotesSearchOutput_NoteLinkRef[];
   revision: string;
   updatedAt: number;
   matches?: NotesSearchOutput_NoteSearchMatch[];
+}
+export interface NotesSearchOutput_NoteLinkRef {
+  syntax: NotesSearchOutput_NoteLinkSyntax;
+  target: string;
 }
 export interface NotesSearchOutput_NoteSearchMatch {
   line: number;

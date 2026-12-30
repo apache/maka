@@ -238,6 +238,15 @@ pub const ORT_WINDOWS_X64_LIB_BYTES: u64 = 12_418_080;
 pub const ORT_WINDOWS_X64_LIB_SHA256: &str =
     "579b636403983254346a5c1d80bd28f1519cd1e284cd204f8d4ff41f8d711559";
 
+pub const ORT_WINDOWS_ARM64_URL: &str = "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-win-arm64-1.22.0.zip";
+pub const ORT_WINDOWS_ARM64_ARCHIVE_BYTES: u64 = 73_055_483;
+pub const ORT_WINDOWS_ARM64_ARCHIVE_SHA256: &str =
+    "7008f7ff82f8e7de563a22f2b590e08e706a1289eba606b93de2b56edfb1e04b";
+pub const ORT_WINDOWS_ARM64_ENTRY: &str = "onnxruntime-win-arm64-1.22.0/lib/onnxruntime.dll";
+pub const ORT_WINDOWS_ARM64_LIB_BYTES: u64 = 12_679_728;
+pub const ORT_WINDOWS_ARM64_LIB_SHA256: &str =
+    "79281671a386ed1baab9dbdbb09fe55f99577011472e9526cf9d0b468bb6bcc7";
+
 pub const STAGING_DIR_NAME: &str = ".staging";
 pub const MAX_ASSET_ID_CHARS: usize = 64;
 pub const MAX_RELATIVE_PATH_CHARS: usize = 256;
@@ -287,6 +296,7 @@ pub enum AssetPlatform {
     LinuxX64,
     LinuxArm64,
     WindowsX64,
+    WindowsArm64,
 }
 
 impl AssetPlatform {
@@ -312,15 +322,33 @@ impl AssetPlatform {
         {
             Some(Self::WindowsX64)
         }
+        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+        {
+            Some(Self::WindowsArm64)
+        }
         #[cfg(not(any(
             all(target_os = "macos", target_arch = "aarch64"),
             all(target_os = "macos", target_arch = "x86_64"),
             all(target_os = "linux", target_arch = "x86_64"),
             all(target_os = "linux", target_arch = "aarch64"),
             all(target_os = "windows", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "aarch64"),
         )))]
         {
             None
+        }
+    }
+
+    /// Resolve a supported platform from target OS and architecture identifiers.
+    pub fn from_os_arch(os: &str, arch: &str) -> Option<Self> {
+        match (os, arch) {
+            ("macos", "aarch64") => Some(Self::MacosArm64),
+            ("macos", "x86_64") => Some(Self::MacosX64),
+            ("linux", "x86_64") => Some(Self::LinuxX64),
+            ("linux", "aarch64") => Some(Self::LinuxArm64),
+            ("windows", "x86_64") => Some(Self::WindowsX64),
+            ("windows", "aarch64") => Some(Self::WindowsArm64),
+            _ => None,
         }
     }
 
@@ -332,6 +360,7 @@ impl AssetPlatform {
             Self::LinuxX64 => "Linux x64",
             Self::LinuxArm64 => "Linux arm64",
             Self::WindowsX64 => "Windows x64",
+            Self::WindowsArm64 => "Windows arm64",
         }
     }
 
@@ -340,7 +369,7 @@ impl AssetPlatform {
         match self {
             Self::MacosArm64 | Self::MacosX64 => "libonnxruntime.dylib",
             Self::LinuxX64 | Self::LinuxArm64 => "libonnxruntime.so",
-            Self::WindowsX64 => "onnxruntime.dll",
+            Self::WindowsX64 | Self::WindowsArm64 => "onnxruntime.dll",
         }
     }
 }
@@ -690,6 +719,16 @@ impl VoiceAssetSpec {
                     ORT_WINDOWS_X64_ARCHIVE_SHA256,
                     ORT_WINDOWS_X64_LIB_BYTES,
                     ORT_WINDOWS_X64_LIB_SHA256,
+                    "runtime/onnxruntime-1.22.0/onnxruntime.dll",
+                ),
+                AssetPlatform::WindowsArm64 => (
+                    ORT_WINDOWS_ARM64_URL,
+                    ArchiveFormat::Zip,
+                    ORT_WINDOWS_ARM64_ENTRY,
+                    ORT_WINDOWS_ARM64_ARCHIVE_BYTES,
+                    ORT_WINDOWS_ARM64_ARCHIVE_SHA256,
+                    ORT_WINDOWS_ARM64_LIB_BYTES,
+                    ORT_WINDOWS_ARM64_LIB_SHA256,
                     "runtime/onnxruntime-1.22.0/onnxruntime.dll",
                 ),
             };
@@ -3556,13 +3595,14 @@ mod tests {
 
     #[tokio::test]
     async fn archive_extraction_supports_tgz_and_zip_and_rejects_mismatched_digests() {
-        // Confirm all 5 platform ONNX Runtime v1.22.0 specs validate cleanly under ASF Category A.
+        // Confirm all 6 platform ONNX Runtime v1.22.0 specs validate cleanly under ASF Category A.
         for platform in [
             AssetPlatform::MacosArm64,
             AssetPlatform::MacosX64,
             AssetPlatform::LinuxX64,
             AssetPlatform::LinuxArm64,
             AssetPlatform::WindowsX64,
+            AssetPlatform::WindowsArm64,
         ] {
             let spec = VoiceAssetSpec::onnx_runtime(platform);
             assert_eq!(spec.id, ONNX_RUNTIME_ASSET_ID);
@@ -3717,6 +3757,215 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, AssetError::ChecksumMismatch { .. }));
         assert_eq!(manager.disk_usage().unwrap().staging_bytes, 0);
+    }
+
+    #[test]
+    fn windows_arm64_platform_recognition_and_ort_spec_are_valid() {
+        assert_eq!(
+            AssetPlatform::from_os_arch("windows", "aarch64"),
+            Some(AssetPlatform::WindowsArm64)
+        );
+        assert_eq!(
+            AssetPlatform::from_os_arch("windows", "x86_64"),
+            Some(AssetPlatform::WindowsX64)
+        );
+        assert_eq!(
+            AssetPlatform::from_os_arch("macos", "aarch64"),
+            Some(AssetPlatform::MacosArm64)
+        );
+        assert_eq!(
+            AssetPlatform::from_os_arch("macos", "x86_64"),
+            Some(AssetPlatform::MacosX64)
+        );
+        assert_eq!(
+            AssetPlatform::from_os_arch("linux", "x86_64"),
+            Some(AssetPlatform::LinuxX64)
+        );
+        assert_eq!(
+            AssetPlatform::from_os_arch("linux", "aarch64"),
+            Some(AssetPlatform::LinuxArm64)
+        );
+        assert_eq!(AssetPlatform::from_os_arch("windows", "x86"), None);
+        assert_eq!(AssetPlatform::from_os_arch("freebsd", "aarch64"), None);
+        assert_eq!(
+            AssetPlatform::current(),
+            AssetPlatform::from_os_arch(std::env::consts::OS, std::env::consts::ARCH)
+        );
+
+        assert_eq!(AssetPlatform::WindowsArm64.label(), "Windows arm64");
+        assert_eq!(
+            AssetPlatform::WindowsArm64.onnxruntime_dylib_filename(),
+            "onnxruntime.dll"
+        );
+
+        let serialized = serde_json::to_string(&AssetPlatform::WindowsArm64).unwrap();
+        assert_eq!(serialized, r#""windows_arm64""#);
+        let deserialized: AssetPlatform = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(deserialized, AssetPlatform::WindowsArm64);
+
+        let spec = VoiceAssetSpec::onnx_runtime(AssetPlatform::WindowsArm64);
+        spec.validate()
+            .expect("Windows ARM64 ONNX Runtime v1.22.0 spec must be valid");
+        assert_eq!(spec.id, ONNX_RUNTIME_ASSET_ID);
+        assert_eq!(spec.kind, VoiceAssetKind::OnnxRuntime);
+        assert_eq!(spec.version, ONNX_RUNTIME_VERSION);
+        assert_eq!(spec.license, ONNX_RUNTIME_LICENSE);
+        assert_eq!(spec.platform, Some(AssetPlatform::WindowsArm64));
+        assert_eq!(
+            spec.relative_path,
+            "runtime/onnxruntime-1.22.0/onnxruntime.dll"
+        );
+        assert_eq!(spec.download_url, ORT_WINDOWS_ARM64_URL);
+        assert_eq!(spec.sha256, ORT_WINDOWS_ARM64_LIB_SHA256);
+        assert_eq!(spec.expected_bytes, ORT_WINDOWS_ARM64_LIB_BYTES);
+
+        let extract = spec
+            .archive_extract
+            .as_ref()
+            .expect("Windows ARM64 ONNX Runtime must use ZIP extraction");
+        assert_eq!(extract.format, ArchiveFormat::Zip);
+        assert_eq!(extract.entry_path, ORT_WINDOWS_ARM64_ENTRY);
+        assert_eq!(extract.archive_sha256, ORT_WINDOWS_ARM64_ARCHIVE_SHA256);
+        assert_eq!(
+            extract.archive_expected_bytes,
+            ORT_WINDOWS_ARM64_ARCHIVE_BYTES
+        );
+
+        assert_ne!(
+            ORT_WINDOWS_ARM64_ARCHIVE_SHA256,
+            ORT_WINDOWS_X64_ARCHIVE_SHA256
+        );
+        assert_ne!(ORT_WINDOWS_ARM64_LIB_SHA256, ORT_WINDOWS_X64_LIB_SHA256);
+    }
+
+    #[tokio::test]
+    async fn windows_arm64_ort_zip_extraction_verification_and_platform_gate() {
+        let root = TempDir::new().unwrap();
+        let mirror = TempDir::new().unwrap();
+
+        let dll_bytes = b"synthetic-windows-arm64-onnxruntime-dll-payload".repeat(16);
+        let dll_sha = sha256_hex(&dll_bytes);
+
+        let mut zip_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip_writer = zip::ZipWriter::new(&mut zip_buf);
+            zip_writer
+                .start_file(
+                    ORT_WINDOWS_ARM64_ENTRY,
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            zip_writer.write_all(&dll_bytes).unwrap();
+            zip_writer.finish().unwrap();
+        }
+        let zip_bytes = zip_buf.into_inner();
+        let zip_sha = sha256_hex(&zip_bytes);
+
+        let builtin = VoiceAssetSpec::onnx_runtime(AssetPlatform::WindowsArm64);
+        let mirror_path = mirror.path().join(&builtin.relative_path);
+        fs::create_dir_all(mirror_path.parent().unwrap()).unwrap();
+        fs::write(&mirror_path, &zip_bytes).unwrap();
+
+        let extract_spec = VoiceAssetSpec {
+            id: "test-ort-win-arm64".into(),
+            relative_path: builtin.relative_path.clone(),
+            sha256: dll_sha.clone(),
+            expected_bytes: dll_bytes.len() as u64,
+            platform: None,
+            archive_extract: Some(ArchiveExtractSpec {
+                format: ArchiveFormat::Zip,
+                entry_path: ORT_WINDOWS_ARM64_ENTRY.into(),
+                archive_sha256: zip_sha.clone(),
+                archive_expected_bytes: zip_bytes.len() as u64,
+            }),
+            ..builtin.clone()
+        };
+        let bad_archive_sha_spec = VoiceAssetSpec {
+            id: "test-ort-win-arm64-bad-archive-sha".into(),
+            archive_extract: Some(ArchiveExtractSpec {
+                format: ArchiveFormat::Zip,
+                entry_path: ORT_WINDOWS_ARM64_ENTRY.into(),
+                archive_sha256: "f".repeat(64),
+                archive_expected_bytes: zip_bytes.len() as u64,
+            }),
+            ..extract_spec.clone()
+        };
+        let bad_dll_sha_spec = VoiceAssetSpec {
+            id: "test-ort-win-arm64-bad-dll-sha".into(),
+            sha256: "0".repeat(64),
+            ..extract_spec.clone()
+        };
+
+        let catalog = VoiceAssetCatalog::from_specs([
+            builtin.clone(),
+            extract_spec,
+            bad_archive_sha_spec,
+            bad_dll_sha_spec,
+        ])
+        .unwrap();
+        let manager = VoiceAssetManager::new(
+            root.path(),
+            catalog,
+            Arc::new(LocalFileAssetSource::new(mirror.path())),
+        );
+
+        let installed = manager
+            .install("test-ort-win-arm64", CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(installed.size_bytes, dll_bytes.len() as u64);
+        assert_eq!(installed.sha256, dll_sha);
+        assert_eq!(
+            installed.path,
+            manager.resolve_asset_path("test-ort-win-arm64").unwrap()
+        );
+        assert!(
+            installed
+                .path
+                .ends_with("runtime/onnxruntime-1.22.0/onnxruntime.dll")
+        );
+        assert_eq!(fs::read(&installed.path).unwrap(), dll_bytes);
+        assert!(manager.verify("test-ort-win-arm64").unwrap().valid);
+
+        let bad_archive_err = manager
+            .install(
+                "test-ort-win-arm64-bad-archive-sha",
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            bad_archive_err,
+            AssetError::ChecksumMismatch { .. }
+        ));
+
+        let bad_dll_err = manager
+            .install(
+                "test-ort-win-arm64-bad-dll-sha",
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(bad_dll_err, AssetError::ChecksumMismatch { .. }));
+        assert_eq!(manager.disk_usage().unwrap().staging_bytes, 0);
+
+        #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
+        {
+            let platform_err = manager
+                .install(ONNX_RUNTIME_ASSET_ID, CancellationToken::new(), None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                platform_err,
+                AssetError::UnsupportedPlatform {
+                    asset_id: ONNX_RUNTIME_ASSET_ID.into(),
+                    required: AssetPlatform::WindowsArm64,
+                }
+            );
+            assert!(platform_err.to_string().contains("Windows arm64"));
+        }
     }
 
     #[tokio::test]
