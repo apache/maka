@@ -410,7 +410,6 @@ import {
   type SearchableSegment,
 } from '../../../../products/maka/workbench/app/conversationFindCore';
 import { withRoomInvitations } from '../../../../products/maka/workbench/app/RoomInviteCard';
-import { userMessagePresentation } from '../../../../products/maka/workbench/app/skillMessageCore';
 import { markdownExtensions } from '../../../../products/maka/workbench/app/SpecView';
 import { splitSpecMarkdown } from '../../../../products/maka/workbench/app/spec/session.ts';
 import type {

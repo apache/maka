@@ -5170,6 +5170,7 @@ fn previewable_images_in_inlines(inlines: &[Inline]) -> u32 {
             }
             Inline::Text { .. }
             | Inline::Code { .. }
+            | Inline::CodeMarked { .. }
             | Inline::Keyboard { .. }
             | Inline::Math { .. }
             | Inline::Break { .. }

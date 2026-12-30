@@ -530,10 +530,6 @@ export function resolveActiveFindIndex<TTarget>(options: {
 }
 
 /**
- * Matches NSH TextView's built-in amber highlight palette (`SEARCH_MATCH`) so
- * plain-text messages and Markdown TextViews share one visual language.
- */
-/**
  * Finds a loaded match belonging specifically to the resolved remote target
  * (`preferredRowId` when present, otherwise `preferredEntryKey`), returning -1
  * instead of falling back to an unrelated message.
