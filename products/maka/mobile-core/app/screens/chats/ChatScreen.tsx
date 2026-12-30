@@ -5583,24 +5583,50 @@ export function ChatScreen(
                                 <>
                                   <If when={publication().workerTitle}>
                                     {(title) => (
-                                      <Button
-                                        disabled={!publication().replyToMessageId}
-                                        style={{ alignSelf: 'flex-start', marginBottom: 4 }}
-                                        onPress={() => {
-                                          const requestId = publication().replyToMessageId;
-                                          if (requestId) void locateQuote({ requestId });
-                                        }}
+                                      <If
+                                        when={publication().replyToMessageId}
+                                        else={
+                                          <Text
+                                            style={{
+                                              ...type.footnote,
+                                              color: token('muted-foreground'),
+                                              marginBottom: 4,
+                                            }}
+                                          >
+                                            {tr('Agent')} · {title()}
+                                          </Text>
+                                        }
                                       >
-                                        <Text
-                                          style={{
-                                            ...type.footnote,
-                                            color: token('muted-foreground'),
-                                          }}
-                                        >
-                                          {tr('Agent')} · {title()}
-                                          {publication().replyToMessageId ? ' ↩' : ''}
-                                        </Text>
-                                      </Button>
+                                        {(requestId) => (
+                                          <Button
+                                            style={{
+                                              alignSelf: 'flex-start',
+                                              flexDirection: 'row',
+                                              alignItems: 'center',
+                                              gap: 4,
+                                              marginBottom: 4,
+                                            }}
+                                            onPress={() =>
+                                              void locateQuote({ requestId: requestId() })
+                                            }
+                                          >
+                                            <Text
+                                              style={{
+                                                ...type.footnote,
+                                                color: token('muted-foreground'),
+                                                flexShrink: 1,
+                                              }}
+                                            >
+                                              {tr('Agent')} · {title()}
+                                            </Text>
+                                            <Icon
+                                              name="reply"
+                                              size={14}
+                                              color={token('muted-foreground')}
+                                            />
+                                          </Button>
+                                        )}
+                                      </If>
                                     )}
                                   </If>
                                   <ReplyMarkdown
