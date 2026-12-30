@@ -154,12 +154,26 @@ fn message_text_view_skips_duplicate_parse_and_list_cells_recycle_cleanly() {
     // Selecting text in MessageRow must NOT self-clear via the row-reset effect, and streaming
     // text updates on the same row key must preserve both selection and the existing TOC binding
     // (binds stays 1 and await scrollToBlock() returns true).
-    app.wait_for("text:selection:none").unwrap();
+    app.wait_for("text:selection:none:floating=closed").unwrap();
+    app.wait_for("text:tvMounts:1:tick=0").unwrap();
     app.press("id:btn-select-text").unwrap();
-    app.wait_for("text:selection:Selected passage").unwrap();
+    app.wait_for("text:selection:Selected passage:floating=open")
+        .unwrap();
     app.press("id:btn-stream-same-key").unwrap();
     app.wait_for("text:First assistant reply streamed").unwrap();
-    app.wait_for("text:selection:Selected passage").unwrap();
+    app.wait_for("text:selection:Selected passage:floating=open")
+        .unwrap();
+    app.wait_for("text:toc:m-1:binds=1:Shared Heading").unwrap();
+
+    // Incrementing scrollTick repeatedly must only dismiss the floating selection bar without
+    // tearing down MessageRow or remounting its MarkdownBody TextView.
+    app.press("id:btn-scroll-tick").unwrap();
+    app.press("id:btn-scroll-tick").unwrap();
+    app.press("id:btn-scroll-tick").unwrap();
+    app.wait_for("text:tvMounts:1:tick=3").unwrap();
+    app.wait_for("text:selection:Selected passage:floating=closed")
+        .unwrap();
+    app.wait_for("text:First assistant reply streamed").unwrap();
     app.wait_for("text:toc:m-1:binds=1:Shared Heading").unwrap();
     app.press("id:btn-toc-jump").unwrap();
     app.wait_for("text:tocJump:ok=true:m-1:Shared Heading")
@@ -171,7 +185,7 @@ fn message_text_view_skips_duplicate_parse_and_list_cells_recycle_cleanly() {
     app.press("id:btn-swap-same-heading").unwrap();
     app.wait_for("text:Model request timed out").unwrap();
     app.wait_for("text:Recycled same heading reply").unwrap();
-    app.wait_for("text:selection:none").unwrap();
+    app.wait_for("text:selection:none:floating=closed").unwrap();
     app.wait_for("text:beta-notes.txt").unwrap();
     app.wait_for_gone("text:alpha-spec.pdf", Duration::from_secs(2))
         .unwrap();
