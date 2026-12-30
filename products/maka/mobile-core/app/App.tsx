@@ -88,6 +88,7 @@ import { ConfirmDeviceScreen } from './screens/onboarding/ConfirmDeviceScreen';
 import { ScanScreen } from './screens/onboarding/ScanScreen';
 import { WelcomeScreen } from './screens/onboarding/WelcomeScreen';
 import { ChannelsSettingsScreen } from './screens/settings/ChannelsSettingsScreen';
+import { AutomationsScreen } from './screens/settings/AutomationsScreen';
 import { ComputerSettingsScreen } from './screens/settings/ComputerSettingsScreen';
 import {
   MemoryEditor,
@@ -221,6 +222,7 @@ type SettingsRoute =
   | { name: 'server'; invitation?: ServerInvite }
   | { name: 'scan'; purpose: 'server' }
   | { name: 'memory'; rootId: string; target: MemoryTarget }
+  | { name: 'automations'; rootId: string }
   | { name: 'promptTemplates'; rootId: string; target: PromptTemplatesTarget }
   | { name: 'promptTemplate'; rootId: string; target: PromptTemplateTarget }
   | { name: 'role'; rootId: string; target: RoleTarget }
@@ -1278,6 +1280,7 @@ function MainTabShell() {
         <ComputerSettingsScreen
           rootId={route.rootId}
           onOpenNotes={openNotes}
+          onOpenAutomations={(rootId) => settingsNav.push({ name: 'automations', rootId })}
           onBack={() => settingsNav.remove(route)}
           onOpen={(domain, rootId) =>
             settingsNav.push({
@@ -1293,6 +1296,24 @@ function MainTabShell() {
     const active = () =>
       !isPairingModalOpen() && activeTab() === 2 && settingsNav.routes().at(-1) === route;
     const back = () => settingsNav.pop();
+    if (route.name === 'automations')
+      return (
+        <AutomationsScreen
+          rootId={route.rootId}
+          active={active}
+          onBack={back}
+          onOpenRoom={(sessionId) => {
+            const host = hostById(route.rootId);
+            openConversation(
+              route.rootId,
+              sessionId,
+              host?.hostName ?? route.rootId,
+              findScopedSession(route.rootId, sessionId),
+            );
+            settingsNav.popToRoot();
+          }}
+        />
+      );
     if (route.name === 'providers') {
       return (
         <ProviderPicker

@@ -60,6 +60,7 @@ export function DeviceDetailScreen(props: {
   rootId: string;
   onBack: () => void;
   onOpenNotes: (rootId: string) => void;
+  onOpenAutomations: (rootId: string) => void;
   settings?: JSX.Element;
 }) {
   const insets = safeAreaInsets();
@@ -325,6 +326,18 @@ export function DeviceDetailScreen(props: {
                   onPress={() => {
                     const current = conn();
                     if (current) props.onOpenNotes(current.rootId);
+                  }}
+                />
+              </InsetGroup>
+            </If>
+            <If when={conn()?.endpoints.includes('agent')}>
+              <InsetGroup>
+                <GroupRow
+                  title={tr('Automations')}
+                  chevron
+                  onPress={() => {
+                    const current = conn();
+                    if (current) props.onOpenAutomations(current.rootId);
                   }}
                 />
               </InsetGroup>
