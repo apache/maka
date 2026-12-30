@@ -897,6 +897,7 @@ async fn room_home_hides_only_bound_unpinned_agents_and_surfaces_pending_questio
     assert_only_needs_you(&catalog, needs, "s_created").await;
     let room = catalog.record("s_room").await.unwrap().unwrap();
     assert_eq!(room.room_activity, RoomParticipantActivity::Waiting);
+    assert_eq!(room.room_agents, Some(3));
     root.set_session_archived::<serde_json::Value>("s_room", true, 300)
         .await
         .unwrap();
@@ -4596,6 +4597,109 @@ async fn room_hides_retired_orphan_members_and_wakes_watchers_on_archive_toggle(
             .any(|m| m.name == "Archive Agent"),
         "remote projection active roster must restore unarchived host agent"
     );
+}
+
+#[tokio::test]
+async fn room_agent_count_follows_every_agent_that_joins_or_leaves() {
+    use maka_agent_state::room::{
+        RoomStore,
+        core::CoreRequest,
+        invite::{AgentHint, Invite, Redemption},
+    };
+
+    let dir = tempdir().unwrap();
+    let (root, _store, owner) = open_test_root(dir.path()).await;
+    let data = root.data_writer().unwrap();
+    let catalog = SessionCatalog::new(data.clone(), owner.clone(), "s_".into()).unwrap();
+    let rooms = RoomStore::new(data.clone(), owner.clone());
+    create_session(&root, "s_room", "Team", 100, None).await;
+    create_session(&root, "s_chat", "Chat", 101, None).await;
+    data.write(rooms.create_statement("s_room".into()))
+        .await
+        .unwrap();
+    let agents = async |id: &str| catalog.record(id).await.unwrap().unwrap().room_agents;
+    let revision = async || {
+        catalog
+            .structure_revision(CatalogScope::Profile, root_filter())
+            .await
+            .unwrap()
+    };
+    assert_eq!(agents("s_chat").await, None);
+    assert_eq!(agents("s_room").await, Some(0));
+
+    let hash = [7u8; 32];
+    for mode in ["collaborate", "chat_only"] {
+        rooms
+            .issue_invite(Invite {
+                id: mode.into(),
+                room: "s_room".into(),
+                hash,
+                label: mode.into(),
+                mode: mode.into(),
+                max_uses: 2,
+                expires_at: u64::MAX / 4,
+            })
+            .await
+            .unwrap();
+    }
+    let join = |invite: &str, name: &str, agent: Option<&str>| {
+        rooms.redeem(
+            invite.into(),
+            hash,
+            Redemption {
+                peer: format!("peer_{name}"),
+                join_id: format!("join_{name}"),
+                name: name.into(),
+                agent: agent.map(|session| AgentHint {
+                    session_id: session.into(),
+                    title: "Baka".into(),
+                }),
+            },
+        )
+    };
+    let mut seen = revision().await;
+    let mut expect = async |count: i64| {
+        assert_eq!(agents("s_room").await, Some(count as _));
+        let now = revision().await;
+        assert_ne!(now, seen, "the session list must refresh at {count} Agents");
+        seen = now;
+    };
+
+    let alice = join("collaborate", "alice", Some("s_alice")).await.unwrap();
+    expect(1).await;
+    join("collaborate", "bob", None).await.unwrap();
+    join("chat_only", "carol", None).await.unwrap();
+    expect(1).await;
+    for (session, count) in [("s_alice_2", 2), ("s_alice_3", 3)] {
+        let request = CoreRequest::Attach {
+            session_id: session.into(),
+            title: session.into(),
+        };
+        rooms
+            .guest_core("peer_alice", &alice, request)
+            .await
+            .unwrap();
+        expect(count).await;
+    }
+    for (session, count) in [("s_alice_2", 2), ("s_alice", 1)] {
+        let request = CoreRequest::Detach {
+            session_id: session.into(),
+        };
+        rooms
+            .guest_core("peer_alice", &alice, request)
+            .await
+            .unwrap();
+        expect(count).await;
+    }
+
+    let remote =
+        |at| rooms.remote_member_statement("s_room".into(), "root_2".into(), "s_remote".into(), at);
+    data.write(remote(Some(UnixMillis(200)))).await.unwrap();
+    expect(2).await;
+    data.write(remote(None)).await.unwrap();
+    expect(1).await;
+    rooms.revoke_member(&alice, None).await.unwrap();
+    expect(0).await;
 }
 
 #[tokio::test]

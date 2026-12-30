@@ -166,8 +166,13 @@ import {
   SidebarStackEdge,
   SidebarStackedRows,
 } from './SidebarFoldRow';
-import { SidebarRoomIcon } from './SidebarRoomIcon';
-import { SidebarStatusMark } from './SidebarStatusMark';
+import {
+  assignIdentityColors,
+  identityColor,
+  type IdentityColors,
+  SidebarRoomTile,
+  SidebarStatusMark,
+} from './SidebarStatusMark';
 import { RoomMessageRow } from './RoomMessageRow';
 import { RoomRemovalDialog, type RoomRemoval } from './RoomRemovalDialog';
 import { exportMessageFromRoomMessage } from './messageExport';
@@ -1156,7 +1161,7 @@ export function createRoomWorkspace(options: {
     );
   };
 
-  const roomRow = (room: () => RoomRow) => {
+  const roomRow = (room: () => RoomRow, shown: () => boolean) => {
     const clipped = signal(false);
     const active = () => currentRoomId() === roomId(room());
     const waiting = () => room().activity === 'waiting';
@@ -1179,9 +1184,9 @@ export function createRoomWorkspace(options: {
       const activity = room().activity;
       return waiting() ? 'blocked' : activity === 'working' ? 'working' : null;
     };
-    const aside = (): 'globe' | 'pin' | null => {
+    const pinned = () => {
       const item = room();
-      return 'membershipId' in item ? 'globe' : item.pinned ? 'pin' : null;
+      return 'pinned' in item && item.pinned;
     };
     return (
       <ContextMenu
@@ -1232,7 +1237,17 @@ export function createRoomWorkspace(options: {
             }}
             focusStyle={quietFocusStyle()}
           >
-            <SidebarRoomIcon title={() => room().title} unread={unread} kind={kind} />
+            <SidebarRoomTile
+              agents={() => {
+                const item = room();
+                return 'membershipId' in item ? null : (item.roomAgents ?? 0);
+              }}
+              color={() => identityColor(roomColors(), roomId(room()), active())}
+              unread={unread}
+              selected={active}
+              kind={kind}
+              visible={shown}
+            />
             <Text
               onTextLayout={({ lines }) =>
                 clipped.set(lines.length > 1 || lines[0]?.text.trimEnd() !== room().title.trimEnd())
@@ -1253,7 +1268,9 @@ export function createRoomWorkspace(options: {
             >
               {room().title}
             </Text>
-            <If when={aside()}>{(name) => <Icon name={name()} size={12} color={C.muted} />}</If>
+            <If when={pinned()}>
+              <Icon name="pin" size={12} color={C.muted} />
+            </If>
           </View>
         }
       >
@@ -1274,8 +1291,11 @@ export function createRoomWorkspace(options: {
 
   const allRooms = signal(false);
   const headerHovered = signal(false);
-  /** Rooms shared by others sit in the same list; a globe at the end of the row tells them. */
+  /** Rooms shared by others sit in the same list; a globe in the tile tells them. */
   const roomRows = computed<RoomRow[]>(() => [...browser.sessions(), ...sharedRooms()]);
+  const roomColors = computed((known?: IdentityColors) =>
+    assignIdentityColors(roomRows().map(roomId), known),
+  );
   /** What stays out of the fold keeps its place in the order, below the edge the others lie under. */
   const foldedRooms = computed(() => {
     const list = roomRows();
@@ -1306,10 +1326,10 @@ export function createRoomWorkspace(options: {
     animateDisclosure();
     allRooms.set(!allRooms());
   };
-  const roomsAbove = () => (
+  const roomsAbove = (shown: () => boolean) => (
     <>
       <Each of={foldedRooms().above} key={roomId}>
-        {(room) => roomRow(room)}
+        {(room) => roomRow(room, shown)}
       </Each>
       <If when={foldable()}>
         <If
@@ -1321,7 +1341,7 @@ export function createRoomWorkspace(options: {
       </If>
     </>
   );
-  const roomsBelow = () => (
+  const roomsBelow = (shown: () => boolean) => (
     <>
       <Each of={foldedRooms().runs} key={(run) => run.key}>
         {(run) => (
@@ -1330,7 +1350,7 @@ export function createRoomWorkspace(options: {
             height={run().rooms.length * sidebarRowHeight()}
           >
             <Each of={run().rooms} key={roomId}>
-              {(room) => roomRow(room)}
+              {(room) => roomRow(room, () => shown() && (run().stays || allRooms()))}
             </Each>
           </SidebarStackedRows>
         )}
@@ -1374,11 +1394,13 @@ export function createRoomWorkspace(options: {
       : 0;
 
   const navigationView = (layout?: {
+    visible?: () => boolean;
     contentHeight?: () => number | undefined;
     contentStyle?: () => Record<string, unknown> | undefined;
     scrollbarInset?: () => { left?: number; right?: number } | undefined;
     listMarginEnd?: number;
   }) => {
+    const shown = () => layout?.visible?.() ?? true;
     const above = () => (
       <>
         <If when={!appUpdater.isInstalling() && Boolean(browser.error())}>
@@ -1415,7 +1437,7 @@ export function createRoomWorkspace(options: {
             />
           </View>
         </If>
-        {roomsAbove()}
+        {roomsAbove(shown)}
       </>
     );
     const edge = () => (
@@ -1445,7 +1467,7 @@ export function createRoomWorkspace(options: {
     const whole = () => (
       <View>
         {above()}
-        {roomsBelow()}
+        {roomsBelow(shown)}
         {edge()}
       </View>
     );
@@ -1596,7 +1618,7 @@ export function createRoomWorkspace(options: {
                     {...scrollStyle()}
                     fadingEdgeLength={24}
                   >
-                    {roomsBelow()}
+                    {roomsBelow(shown)}
                   </Scroll>
                   {edge()}
                 </View>

@@ -711,6 +711,12 @@ export const contracts: {
                     type: 'boolean',
                     default: false,
                   },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
+                  },
                   tailMessageId: {
                     description:
                       'Exact durable visible tail accepted by markRead; independent of preview clocks.',
@@ -4104,6 +4110,12 @@ export const contracts: {
                     type: 'boolean',
                     default: false,
                   },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
+                  },
                   tailMessageId: {
                     description:
                       'Exact durable visible tail accepted by markRead; independent of preview clocks.',
@@ -5704,6 +5716,12 @@ export const contracts: {
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -11239,6 +11257,12 @@ export const contracts: {
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -17226,6 +17250,12 @@ export const contracts: {
                     type: 'boolean',
                     default: false,
                   },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
+                  },
                   tailMessageId: {
                     description:
                       'Exact durable visible tail accepted by markRead; independent of preview clocks.',
@@ -18179,6 +18209,12 @@ export const contracts: {
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -28311,6 +28347,12 @@ export const contracts: {
                     type: 'boolean',
                     default: false,
                   },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
+                  },
                   tailMessageId: {
                     description:
                       'Exact durable visible tail accepted by markRead; independent of preview clocks.',
@@ -29739,6 +29781,12 @@ export const contracts: {
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -32246,6 +32294,12 @@ export const contracts: {
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -39660,6 +39714,12 @@ export const contracts: {
                     type: 'boolean',
                     default: false,
                   },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
+                  },
                   tailMessageId: {
                     description:
                       'Exact durable visible tail accepted by markRead; independent of preview clocks.',
@@ -41014,6 +41074,12 @@ export const contracts: {
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -42579,6 +42645,12 @@ export const contracts: {
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -48942,6 +49014,12 @@ export const contracts: {
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -61575,6 +61653,12 @@ export const contracts: {
                     type: 'boolean',
                     default: false,
                   },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
+                  },
                   tailMessageId: {
                     description:
                       'Exact durable visible tail accepted by markRead; independent of preview clocks.',
@@ -64493,6 +64577,12 @@ export const contracts: {
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -72223,6 +72313,12 @@ export const contracts: {
                     type: 'boolean',
                     default: false,
                   },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
+                  },
                   tailMessageId: {
                     description:
                       'Exact durable visible tail accepted by markRead; independent of preview clocks.',
@@ -73223,6 +73319,12 @@ export const contracts: {
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:

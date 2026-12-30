@@ -8849,6 +8849,10 @@ export interface AgentSession {
    */
   hasActiveChildren?: boolean;
   /**
+   * How many Agents are in this Room; absent for a conversation.
+   */
+  roomAgents?: number | null;
+  /**
    * Exact durable visible tail accepted by markRead; independent of preview clocks.
    */
   tailMessageId: string | null;

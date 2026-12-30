@@ -174,6 +174,7 @@ pub struct Record {
     pub is_room: bool,
     pub home_room: Option<HomeRoom>,
     pub room_activity: RoomParticipantActivity,
+    pub room_agents: Option<u32>,
     pub room_revision: Option<u64>,
     pub has_active_children: bool,
     pub ancestor_ids: Vec<String>,
