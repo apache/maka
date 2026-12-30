@@ -194,7 +194,11 @@ export function SettingsPattern(props: SettingsPatternProps): JSX.Element {
           <Callout
             tone="danger"
             surface={toFeedbackSurface(surface())}
-            title={props.rolledBack ? 'Previous setting restored' : 'Could not save setting'}
+            title={
+              props.rolledBack
+                ? (props.rolledBackTitle ?? 'Previous setting restored')
+                : (props.errorTitle ?? 'Could not save setting')
+            }
             message={props.error!}
             detail={props.rolledBack ? props.rolledBackMessage : undefined}
             action={
@@ -338,7 +342,11 @@ export function SettingsPattern(props: SettingsPatternProps): JSX.Element {
                 testID={props.leaveDialogTestID ? `${props.leaveDialogTestID}-error` : undefined}
                 tone="danger"
                 surface="panel"
-                title={props.rolledBack ? 'Previous setting restored' : 'Could not save setting'}
+                title={
+                  props.rolledBack
+                    ? (props.rolledBackTitle ?? 'Previous setting restored')
+                    : (props.errorTitle ?? 'Could not save setting')
+                }
                 message={props.error!}
                 detail={props.rolledBack ? props.rolledBackMessage : undefined}
                 onDismiss={props.onDismissError}
