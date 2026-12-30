@@ -98,6 +98,42 @@ pub const WHISPER_BASE_INT8_ASSET_IDS: &[&str] = &[
     WHISPER_BASE_INT8_TOKENS_ASSET_ID,
 ];
 
+pub const WHISPER_SMALL_INT8_MODEL_ID: &str = "whisper-small-int8";
+pub const WHISPER_SMALL_INT8_VERSION: &str = "openai-whisper-small-int8-8f3c18b3";
+pub const WHISPER_SMALL_INT8_LICENSE: &str = "MIT";
+
+pub const WHISPER_SMALL_INT8_ENCODER_ASSET_ID: &str = "whisper-small-int8-encoder";
+pub const WHISPER_SMALL_INT8_ENCODER_RELATIVE_PATH: &str =
+    "asr/whisper-small-int8/small-encoder.int8.onnx";
+/// Pinned OpenAI Whisper Small INT8 encoder ONNX export (MIT weights, Apache-2.0 export).
+pub const WHISPER_SMALL_INT8_ENCODER_URL: &str = "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small/resolve/8f3c18b358db4d1f2fc1eae49d75cd20989e4309/small-encoder.int8.onnx";
+pub const WHISPER_SMALL_INT8_ENCODER_SHA256: &str =
+    "4cbe7b22fa9026b843b60a68640c747de05bafb1a11b57edc0e66c232d9f33a9";
+pub const WHISPER_SMALL_INT8_ENCODER_BYTES: u64 = 112_442_483;
+
+pub const WHISPER_SMALL_INT8_DECODER_ASSET_ID: &str = "whisper-small-int8-decoder";
+pub const WHISPER_SMALL_INT8_DECODER_RELATIVE_PATH: &str =
+    "asr/whisper-small-int8/small-decoder.int8.onnx";
+/// Pinned OpenAI Whisper Small INT8 decoder ONNX export (MIT weights, Apache-2.0 export).
+pub const WHISPER_SMALL_INT8_DECODER_URL: &str = "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small/resolve/8f3c18b358db4d1f2fc1eae49d75cd20989e4309/small-decoder.int8.onnx";
+pub const WHISPER_SMALL_INT8_DECODER_SHA256: &str =
+    "acad50b5c782696e91b55914cc5ab4f756f1532f76e22aa6fc615f39fb69a8ee";
+pub const WHISPER_SMALL_INT8_DECODER_BYTES: u64 = 262_226_114;
+
+pub const WHISPER_SMALL_INT8_TOKENS_ASSET_ID: &str = "whisper-small-int8-tokens";
+pub const WHISPER_SMALL_INT8_TOKENS_RELATIVE_PATH: &str = "asr/whisper-small-int8/small-tokens.txt";
+/// Pinned OpenAI Whisper Small token vocabulary (MIT weights, Apache-2.0 export).
+pub const WHISPER_SMALL_INT8_TOKENS_URL: &str = "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small/resolve/8f3c18b358db4d1f2fc1eae49d75cd20989e4309/small-tokens.txt";
+pub const WHISPER_SMALL_INT8_TOKENS_SHA256: &str =
+    "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126";
+pub const WHISPER_SMALL_INT8_TOKENS_BYTES: u64 = 816_730;
+
+pub const WHISPER_SMALL_INT8_ASSET_IDS: &[&str] = &[
+    WHISPER_SMALL_INT8_ENCODER_ASSET_ID,
+    WHISPER_SMALL_INT8_DECODER_ASSET_ID,
+    WHISPER_SMALL_INT8_TOKENS_ASSET_ID,
+];
+
 pub const QWEN3_ASR_0_6B_Q8_MODEL_ID: &str = "qwen3-asr-0.6b-q8";
 pub const QWEN3_ASR_0_6B_VERSION: &str = "qwen3-asr-0.6b-5eb14417";
 pub const QWEN3_ASR_0_6B_LICENSE: &str = "Apache-2.0";
@@ -551,6 +587,57 @@ impl VoiceAssetSpec {
         }
     }
 
+    /// Built-in pinned MIT OpenAI Whisper Small INT8 encoder descriptor.
+    pub fn whisper_small_int8_encoder() -> Self {
+        Self {
+            id: WHISPER_SMALL_INT8_ENCODER_ASSET_ID.into(),
+            kind: VoiceAssetKind::AsrModel,
+            display_name: "Whisper Small INT8 Encoder".into(),
+            version: WHISPER_SMALL_INT8_VERSION.into(),
+            license: WHISPER_SMALL_INT8_LICENSE.into(),
+            relative_path: WHISPER_SMALL_INT8_ENCODER_RELATIVE_PATH.into(),
+            download_url: WHISPER_SMALL_INT8_ENCODER_URL.into(),
+            sha256: WHISPER_SMALL_INT8_ENCODER_SHA256.into(),
+            expected_bytes: WHISPER_SMALL_INT8_ENCODER_BYTES,
+            platform: None,
+            archive_extract: None,
+        }
+    }
+
+    /// Built-in pinned MIT OpenAI Whisper Small INT8 decoder descriptor.
+    pub fn whisper_small_int8_decoder() -> Self {
+        Self {
+            id: WHISPER_SMALL_INT8_DECODER_ASSET_ID.into(),
+            kind: VoiceAssetKind::AsrModel,
+            display_name: "Whisper Small INT8 Decoder".into(),
+            version: WHISPER_SMALL_INT8_VERSION.into(),
+            license: WHISPER_SMALL_INT8_LICENSE.into(),
+            relative_path: WHISPER_SMALL_INT8_DECODER_RELATIVE_PATH.into(),
+            download_url: WHISPER_SMALL_INT8_DECODER_URL.into(),
+            sha256: WHISPER_SMALL_INT8_DECODER_SHA256.into(),
+            expected_bytes: WHISPER_SMALL_INT8_DECODER_BYTES,
+            platform: None,
+            archive_extract: None,
+        }
+    }
+
+    /// Built-in pinned MIT OpenAI Whisper Small token vocabulary descriptor.
+    pub fn whisper_small_int8_tokens() -> Self {
+        Self {
+            id: WHISPER_SMALL_INT8_TOKENS_ASSET_ID.into(),
+            kind: VoiceAssetKind::AsrModel,
+            display_name: "Whisper Small Tokens".into(),
+            version: WHISPER_SMALL_INT8_VERSION.into(),
+            license: WHISPER_SMALL_INT8_LICENSE.into(),
+            relative_path: WHISPER_SMALL_INT8_TOKENS_RELATIVE_PATH.into(),
+            download_url: WHISPER_SMALL_INT8_TOKENS_URL.into(),
+            sha256: WHISPER_SMALL_INT8_TOKENS_SHA256.into(),
+            expected_bytes: WHISPER_SMALL_INT8_TOKENS_BYTES,
+            platform: None,
+            archive_extract: None,
+        }
+    }
+
     /// Built-in pinned official MIT Microsoft ONNX Runtime v1.22.0 descriptor for `platform`.
     pub fn onnx_runtime(platform: AssetPlatform) -> Self {
         let (url, format, entry, archive_bytes, archive_sha, lib_bytes, lib_sha, rel_name) =
@@ -811,7 +898,8 @@ impl VoiceAssetCatalog {
     }
 
     /// Construct the default built-in catalog containing pinned MIT Silero VAD v5,
-    /// MIT OpenAI Whisper Base INT8 ONNX weights, and the platform MIT ONNX Runtime library.
+    /// MIT OpenAI Whisper Base & Small INT8 ONNX weights, Apache-2.0 Qwen3-ASR 0.6B weights
+    /// (Apple Silicon Metal), and the platform MIT ONNX Runtime library.
     pub fn builtin() -> Self {
         let mut catalog = Self::new();
         for spec in [
@@ -819,6 +907,9 @@ impl VoiceAssetCatalog {
             VoiceAssetSpec::whisper_base_int8_encoder(),
             VoiceAssetSpec::whisper_base_int8_decoder(),
             VoiceAssetSpec::whisper_base_int8_tokens(),
+            VoiceAssetSpec::whisper_small_int8_encoder(),
+            VoiceAssetSpec::whisper_small_int8_decoder(),
+            VoiceAssetSpec::whisper_small_int8_tokens(),
             VoiceAssetSpec::qwen3_asr_0_6b_config(),
             VoiceAssetSpec::qwen3_asr_0_6b_vocab(),
             VoiceAssetSpec::qwen3_asr_0_6b_merges(),
@@ -3907,9 +3998,25 @@ mod tests {
                 WHISPER_BASE_INT8_TOKENS_BYTES,
                 WHISPER_BASE_INT8_TOKENS_SHA256,
             ),
+            (
+                WHISPER_SMALL_INT8_ENCODER_ASSET_ID,
+                WHISPER_SMALL_INT8_ENCODER_BYTES,
+                WHISPER_SMALL_INT8_ENCODER_SHA256,
+            ),
+            (
+                WHISPER_SMALL_INT8_DECODER_ASSET_ID,
+                WHISPER_SMALL_INT8_DECODER_BYTES,
+                WHISPER_SMALL_INT8_DECODER_SHA256,
+            ),
+            (
+                WHISPER_SMALL_INT8_TOKENS_ASSET_ID,
+                WHISPER_SMALL_INT8_TOKENS_BYTES,
+                WHISPER_SMALL_INT8_TOKENS_SHA256,
+            ),
         ] {
             let spec = catalog.get(id).expect("whisper asset registered");
             assert_eq!(spec.license, "MIT");
+            assert_eq!(spec.platform, None);
             assert_eq!(spec.expected_bytes, expected_bytes);
             assert_eq!(spec.sha256, expected_sha);
             assert_eq!(spec.sha256.len(), 64);

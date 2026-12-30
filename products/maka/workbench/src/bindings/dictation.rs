@@ -27,7 +27,10 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 #[cfg(any(target_os = "macos", windows, test))]
 use maka_settings_native::dictation::{
     assets::{VoiceAssetManager, WHISPER_BASE_INT8_MODEL_ID, default_voice_assets_dir},
-    local_asr::{LocalWhisperEngine, inspect_local_asr_readiness, resolve_whisper_asset_paths},
+    local_asr::{
+        LocalWhisperEngine, inspect_local_asr_readiness, is_onnx_whisper_model_id,
+        resolve_whisper_asset_paths_for_model, whisper_model_display_label,
+    },
     pipeline::StreamingPipelineConfig,
     silero_vad::VadSelectionPolicy,
     streaming::{AudioChunk, AudioFormat, VOICE_SAMPLE_RATE_HZ, VoiceSessionConfig},
@@ -244,7 +247,7 @@ fn parse_local_native_request(
 async fn resolve_cached_local_engine(
     model_id: String,
 ) -> Result<(VoiceAssetManager, LocalWhisperEngine), String> {
-    if model_id != WHISPER_BASE_INT8_MODEL_ID {
+    if !is_onnx_whisper_model_id(&model_id) {
         return Err(format!("Unsupported local voice model '{model_id}'"));
     }
     tokio::task::spawn_blocking(move || {
@@ -253,15 +256,14 @@ async fn resolve_cached_local_engine(
         let manager = VoiceAssetManager::for_local_reads(root_dir);
         let readiness = inspect_local_asr_readiness(Some(&manager), Some(&model_id), false);
         if !readiness.ready {
+            let model_label = whisper_model_display_label(&model_id);
             let message = match readiness.blocked_reason.as_deref() {
-                Some("local_assets_not_installed") => {
-                    "Local voice model is not installed. Download Whisper Base in Dictation settings."
-                        .to_owned()
-                }
-                Some("local_assets_corrupted") => {
-                    "Local voice model failed integrity verification. Reinstall Whisper Base in Dictation settings."
-                        .to_owned()
-                }
+                Some("local_assets_not_installed") => format!(
+                    "Local voice model is not installed. Download {model_label} in Dictation settings."
+                ),
+                Some("local_assets_corrupted") => format!(
+                    "Local voice model failed integrity verification. Reinstall {model_label} in Dictation settings."
+                ),
                 Some("local_runtime_missing") => {
                     "ONNX Runtime library is not installed. Install ONNX Runtime or set ORT_DYLIB_PATH to use on-device dictation."
                         .to_owned()
@@ -273,7 +275,7 @@ async fn resolve_cached_local_engine(
             return Err(message);
         }
 
-        let paths = resolve_whisper_asset_paths(&manager)
+        let paths = resolve_whisper_asset_paths_for_model(&manager, &model_id)
             .map_err(|err| err.to_string())?;
         let fingerprint = LocalEngineFingerprint {
             model_id: model_id.clone(),
@@ -292,7 +294,10 @@ async fn resolve_cached_local_engine(
             return Ok((manager, cached.engine.clone()));
         }
 
-        let engine = LocalWhisperEngine::from_asset_manager(manager.clone());
+        let engine = LocalWhisperEngine::from_asset_manager_for_model(
+            manager.clone(),
+            model_id.clone(),
+        );
         *cache = Some(CachedLocalEngine {
             fingerprint,
             engine: engine.clone(),
@@ -1349,6 +1354,17 @@ mod tests {
             }))),
             Some(LocalNativeRequest {
                 model_id: "whisper-base-int8".into(),
+                language: Some("zh".into()),
+            })
+        );
+        assert_eq!(
+            parse_local_native_request(Some(&serde_json::json!({
+                "localNative": true,
+                "modelId": "whisper-small-int8",
+                "language": "zh"
+            }))),
+            Some(LocalNativeRequest {
+                model_id: "whisper-small-int8".into(),
                 language: Some("zh".into()),
             })
         );

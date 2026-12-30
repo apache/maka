@@ -5409,5 +5409,10 @@
   "Recently checked": "Недавно проверено",
   "When sidebar is hidden": "Когда боковая панель скрыта",
   "Show tasks above composer": "Показывать задачи над полем ввода",
-  "Show active Baka tasks in a compact row above the composer.": "Показывать активные задачи Baka компактным рядом над полем ввода."
+  "Show active Baka tasks in a compact row above the composer.": "Показывать активные задачи Baka компактным рядом над полем ввода.",
+  "Whisper Small (CPU · Balanced quality)": "Whisper Small (CPU · Сбалансированное качество)",
+  "Balanced high-quality cross-platform CPU offline recognition via ONNX Runtime, better for Chinese and English mixed speech.": "Кроссплатформенное офлайн-распознавание сбалансированного высокого качества на CPU через ONNX Runtime, лучше для смешанной китайско-английской речи.",
+  "Whisper Small (INT8 · MIT)": "Whisper Small (INT8 · MIT)",
+  "Balanced high-quality multilingual on-device recognition (~358 MB).": "Многоязычное локальное распознавание сбалансированного высокого качества (~358 МБ).",
+  "Balanced high-quality multilingual on-device recognition": "Многоязычное локальное распознавание сбалансированного высокого качества"
 }

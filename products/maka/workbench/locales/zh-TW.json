@@ -5409,5 +5409,10 @@
   "Recently checked": "最近已檢查",
   "When sidebar is hidden": "側邊欄隱藏時顯示",
   "Show tasks above composer": "輸入框上方顯示任務",
-  "Show active Baka tasks in a compact row above the composer.": "在輸入框上方精簡顯示進行中的 Baka 任務。"
+  "Show active Baka tasks in a compact row above the composer.": "在輸入框上方精簡顯示進行中的 Baka 任務。",
+  "Whisper Small (CPU · Balanced quality)": "Whisper Small（CPU · 均衡高質）",
+  "Balanced high-quality cross-platform CPU offline recognition via ONNX Runtime, better for Chinese and English mixed speech.": "透過 ONNX Runtime 進行跨平台均衡高質 CPU 離線辨識，中英混說效果更佳。",
+  "Whisper Small (INT8 · MIT)": "Whisper Small (INT8 · MIT)",
+  "Balanced high-quality multilingual on-device recognition (~358 MB).": "均衡高質多語種裝置端語音辨識（約 358 MB）。",
+  "Balanced high-quality multilingual on-device recognition": "均衡高質多語種裝置端語音辨識"
 }

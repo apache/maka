@@ -5409,5 +5409,10 @@
   "Recently checked": "Recently checked",
   "When sidebar is hidden": "When sidebar is hidden",
   "Show tasks above composer": "Show tasks above composer",
-  "Show active Baka tasks in a compact row above the composer.": "Show active Baka tasks in a compact row above the composer."
+  "Show active Baka tasks in a compact row above the composer.": "Show active Baka tasks in a compact row above the composer.",
+  "Whisper Small (CPU · Balanced quality)": "Whisper Small (CPU · Balanced quality)",
+  "Balanced high-quality cross-platform CPU offline recognition via ONNX Runtime, better for Chinese and English mixed speech.": "Balanced high-quality cross-platform CPU offline recognition via ONNX Runtime, better for Chinese and English mixed speech.",
+  "Whisper Small (INT8 · MIT)": "Whisper Small (INT8 · MIT)",
+  "Balanced high-quality multilingual on-device recognition (~358 MB).": "Balanced high-quality multilingual on-device recognition (~358 MB).",
+  "Balanced high-quality multilingual on-device recognition": "Balanced high-quality multilingual on-device recognition"
 }

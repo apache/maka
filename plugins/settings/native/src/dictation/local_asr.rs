@@ -34,7 +34,10 @@ use super::assets::{
     QWEN3_ASR_0_6B_Q8_MODEL_ID, QWEN3_ASR_0_6B_VERSION, VoiceAssetManager,
     WHISPER_BASE_INT8_ASSET_IDS, WHISPER_BASE_INT8_DECODER_ASSET_ID,
     WHISPER_BASE_INT8_ENCODER_ASSET_ID, WHISPER_BASE_INT8_LICENSE, WHISPER_BASE_INT8_MODEL_ID,
-    WHISPER_BASE_INT8_TOKENS_ASSET_ID, WHISPER_BASE_INT8_VERSION,
+    WHISPER_BASE_INT8_TOKENS_ASSET_ID, WHISPER_BASE_INT8_VERSION, WHISPER_SMALL_INT8_ASSET_IDS,
+    WHISPER_SMALL_INT8_DECODER_ASSET_ID, WHISPER_SMALL_INT8_ENCODER_ASSET_ID,
+    WHISPER_SMALL_INT8_LICENSE, WHISPER_SMALL_INT8_MODEL_ID, WHISPER_SMALL_INT8_TOKENS_ASSET_ID,
+    WHISPER_SMALL_INT8_VERSION,
 };
 use super::qwen3_asr::probe_qwen3_metal_support;
 use super::silero_vad::{
@@ -131,9 +134,26 @@ impl Default for LocalAsrRegistry {
     }
 }
 
+/// Returns `true` when `model_id` is a built-in cross-platform ONNX Whisper INT8 model.
+pub fn is_onnx_whisper_model_id(model_id: &str) -> bool {
+    matches!(
+        model_id,
+        WHISPER_BASE_INT8_MODEL_ID | WHISPER_SMALL_INT8_MODEL_ID
+    )
+}
+
+/// Short user-facing name for a built-in ONNX Whisper model tier.
+pub fn whisper_model_display_label(model_id: &str) -> &'static str {
+    match model_id {
+        WHISPER_SMALL_INT8_MODEL_ID => "Whisper Small",
+        _ => "Whisper Base",
+    }
+}
+
 impl LocalAsrRegistry {
-    /// Construct the built-in registry containing MIT Whisper Base INT8 (CPU fast tier)
-    /// and Apache-2.0 Qwen3-ASR 0.6B Q8_0 (Apple Silicon Metal GPU quality tier).
+    /// Construct the built-in registry containing MIT Whisper Base INT8 (CPU fast tier),
+    /// MIT Whisper Small INT8 (CPU balanced quality tier), and Apache-2.0 Qwen3-ASR 0.6B Q8_0
+    /// (Apple Silicon Metal GPU flagship tier).
     pub fn builtin() -> Self {
         Self {
             models: vec![
@@ -144,6 +164,18 @@ impl LocalAsrRegistry {
                     license: WHISPER_BASE_INT8_LICENSE.into(),
                     backend: LocalAsrBackendKind::OnnxWhisper,
                     required_asset_ids: WHISPER_BASE_INT8_ASSET_IDS
+                        .iter()
+                        .map(|id| (*id).to_owned())
+                        .collect(),
+                    supports_language_hint: true,
+                },
+                LocalAsrModelDescriptor {
+                    id: WHISPER_SMALL_INT8_MODEL_ID.into(),
+                    display_name: "Whisper Small (INT8)".into(),
+                    version: WHISPER_SMALL_INT8_VERSION.into(),
+                    license: WHISPER_SMALL_INT8_LICENSE.into(),
+                    backend: LocalAsrBackendKind::OnnxWhisper,
+                    required_asset_ids: WHISPER_SMALL_INT8_ASSET_IDS
                         .iter()
                         .map(|id| (*id).to_owned())
                         .collect(),
@@ -341,6 +373,35 @@ pub(crate) fn inspect_local_asr_readiness_from_statuses(
 pub fn resolve_whisper_asset_paths(
     assets: &VoiceAssetManager,
 ) -> Result<WhisperAssetPaths, VoiceError> {
+    resolve_whisper_asset_paths_for_model(assets, WHISPER_BASE_INT8_MODEL_ID)
+}
+
+/// Resolve SHA-256-verified local paths for the selected ONNX Whisper model tier
+/// (`whisper-base-int8` or `whisper-small-int8`) and the ONNX Runtime dylib.
+pub fn resolve_whisper_asset_paths_for_model(
+    assets: &VoiceAssetManager,
+    model_id: &str,
+) -> Result<WhisperAssetPaths, VoiceError> {
+    let (encoder_id, decoder_id, tokens_id, model_label) = match model_id {
+        WHISPER_BASE_INT8_MODEL_ID => (
+            WHISPER_BASE_INT8_ENCODER_ASSET_ID,
+            WHISPER_BASE_INT8_DECODER_ASSET_ID,
+            WHISPER_BASE_INT8_TOKENS_ASSET_ID,
+            "Whisper Base",
+        ),
+        WHISPER_SMALL_INT8_MODEL_ID => (
+            WHISPER_SMALL_INT8_ENCODER_ASSET_ID,
+            WHISPER_SMALL_INT8_DECODER_ASSET_ID,
+            WHISPER_SMALL_INT8_TOKENS_ASSET_ID,
+            "Whisper Small",
+        ),
+        other => {
+            return Err(VoiceError::InvalidConfig(format!(
+                "Unsupported local Whisper model '{other}'"
+            )));
+        }
+    };
+
     let resolve_verified = |asset_id: &str| -> Result<PathBuf, VoiceError> {
         match assets.status(asset_id, true) {
             Ok(AssetInstallStatus::Installed {
@@ -349,7 +410,7 @@ pub fn resolve_whisper_asset_paths(
                 ..
             }) => Ok(path),
             Ok(AssetInstallStatus::NotInstalled) => Err(VoiceError::Backend(format!(
-                "Local voice asset '{asset_id}' is not installed. Download Whisper Base in Dictation settings."
+                "Local voice asset '{asset_id}' is not installed. Download {model_label} in Dictation settings."
             ))),
             Ok(AssetInstallStatus::Corrupted { reason, .. }) => Err(VoiceError::Backend(format!(
                 "Local voice asset '{asset_id}' failed SHA-256 verification: {reason}"
@@ -365,9 +426,9 @@ pub fn resolve_whisper_asset_paths(
         }
     };
 
-    let encoder_path = resolve_verified(WHISPER_BASE_INT8_ENCODER_ASSET_ID)?;
-    let decoder_path = resolve_verified(WHISPER_BASE_INT8_DECODER_ASSET_ID)?;
-    let tokens_path = resolve_verified(WHISPER_BASE_INT8_TOKENS_ASSET_ID)?;
+    let encoder_path = resolve_verified(encoder_id)?;
+    let decoder_path = resolve_verified(decoder_id)?;
+    let tokens_path = resolve_verified(tokens_id)?;
     let ort_dylib_path = resolve_ort_dylib_path(assets).map_err(VoiceError::Backend)?;
 
     Ok(WhisperAssetPaths {
@@ -1750,10 +1811,19 @@ pub struct LocalAsrWorker {
 }
 
 impl LocalAsrWorker {
-    /// Spawn a worker backed by a lazy `VoiceAssetManager` loader (loads sessions on first call).
+    /// Spawn a worker backed by a lazy `VoiceAssetManager` loader for Whisper Base INT8.
     pub fn from_asset_manager(assets: VoiceAssetManager) -> Self {
+        Self::from_asset_manager_for_model(assets, WHISPER_BASE_INT8_MODEL_ID)
+    }
+
+    /// Spawn a worker backed by a lazy `VoiceAssetManager` loader for the requested ONNX Whisper model.
+    pub fn from_asset_manager_for_model(
+        assets: VoiceAssetManager,
+        model_id: impl Into<String>,
+    ) -> Self {
+        let model_id = model_id.into();
         Self::spawn_with_loader(move || {
-            let paths = resolve_whisper_asset_paths(&assets)?;
+            let paths = resolve_whisper_asset_paths_for_model(&assets, &model_id)?;
             WhisperTranscriber::from_paths(&paths)
         })
     }
@@ -2021,9 +2091,18 @@ pub struct LocalWhisperEngine {
 
 impl LocalWhisperEngine {
     pub fn from_asset_manager(assets: VoiceAssetManager) -> Self {
+        Self::from_asset_manager_for_model(assets, WHISPER_BASE_INT8_MODEL_ID)
+    }
+
+    pub fn from_asset_manager_for_model(
+        assets: VoiceAssetManager,
+        model_id: impl Into<String>,
+    ) -> Self {
+        let model_id = model_id.into();
+        let worker = LocalAsrWorker::from_asset_manager_for_model(assets, model_id.clone());
         Self {
-            model_id: WHISPER_BASE_INT8_MODEL_ID.into(),
-            worker: LocalAsrWorker::from_asset_manager(assets),
+            model_id,
+            worker,
             partial_min_samples: DEFAULT_STREAMING_PARTIAL_MIN_SAMPLES,
             partial_step_samples: DEFAULT_STREAMING_PARTIAL_STEP_SAMPLES,
             async_partials: true,
@@ -4008,6 +4087,57 @@ mod tests {
                 refined: false,
             }
         );
+    }
+
+    #[test]
+    fn builtin_registry_and_whisper_small_asset_paths_work_independently() {
+        let registry = LocalAsrRegistry::builtin();
+        let small = registry
+            .get(WHISPER_SMALL_INT8_MODEL_ID)
+            .expect("whisper-small-int8 registered");
+        assert_eq!(small.backend, LocalAsrBackendKind::OnnxWhisper);
+        assert_eq!(small.license, WHISPER_SMALL_INT8_LICENSE);
+        assert_eq!(small.required_asset_ids.len(), 3);
+        assert!(is_onnx_whisper_model_id(WHISPER_BASE_INT8_MODEL_ID));
+        assert!(is_onnx_whisper_model_id(WHISPER_SMALL_INT8_MODEL_ID));
+        assert!(!is_onnx_whisper_model_id(QWEN3_ASR_0_6B_Q8_MODEL_ID));
+        assert_eq!(
+            whisper_model_display_label(WHISPER_SMALL_INT8_MODEL_ID),
+            "Whisper Small"
+        );
+        assert_eq!(
+            whisper_model_display_label(WHISPER_BASE_INT8_MODEL_ID),
+            "Whisper Base"
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let manager = VoiceAssetManager::for_local_reads(root.path().to_path_buf());
+        let missing_err =
+            resolve_whisper_asset_paths_for_model(&manager, WHISPER_SMALL_INT8_MODEL_ID)
+                .unwrap_err();
+        assert!(
+            missing_err.to_string().contains("Download Whisper Small"),
+            "expected Whisper Small missing message, got: {missing_err}"
+        );
+        let unknown_err =
+            resolve_whisper_asset_paths_for_model(&manager, "unknown-whisper-model").unwrap_err();
+        assert!(matches!(unknown_err, VoiceError::InvalidConfig(_)));
+
+        // Whisper Small 12-layer / 768-dim self-attention cache allocates cleanly.
+        let small_cfg = WhisperModelConfig {
+            n_mels: WHISPER_N_MELS,
+            n_text_layer: 12,
+            n_text_ctx: 448,
+            n_text_state: 768,
+            n_vocab: 51_865,
+            ..WhisperModelConfig::default()
+        };
+        let cache = WhisperSelfCache::zeros(&small_cfg).expect("whisper-small self cache");
+        assert_eq!(cache.layers, 12);
+        assert_eq!(cache.text_ctx, 448);
+        assert_eq!(cache.state_dim, 768);
+        assert_eq!(cache.k.len(), 12 * 448 * 768);
+        assert_eq!(cache.v.len(), 12 * 448 * 768);
     }
 
     #[test]
