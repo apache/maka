@@ -371,7 +371,15 @@ impl Handler for Settings {
                 }
                 "updateAssistantPreferences" => {
                     context.operation().ok_or("settings_mutation_required")?;
-                    super::preferences::update(&store, input).await
+                    let res = super::preferences::update(&store, input).await;
+                    if res.is_ok()
+                        && let Ok(rp) = store.runtime_policy().await
+                    {
+                        voice_assets.reconcile_cached_engines_for_target(
+                            rp.policy.dictation.target.as_ref(),
+                        );
+                    }
+                    res
                 }
                 "connections" => {
                     let snapshot = public_catalog
@@ -880,7 +888,9 @@ async fn dispatch_voice_asset_rpc(
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<Value, String> {
     match method {
-        "voiceAssetsStatus" => super::connections::voice_assets_status(voice_assets, input).await,
+        "voiceAssetsStatus" => {
+            super::connections::voice_assets_status(store, voice_assets, input).await
+        }
         "voiceAssetInstall" => {
             if !has_operation {
                 return Err("settings_mutation_required".into());

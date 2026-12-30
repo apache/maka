@@ -1225,6 +1225,112 @@ fn custom_openai_endpoints_advertise_a_versioned_example_base() {
     }
 }
 
+#[test]
+fn opencode_go_credentials_carry_the_session_without_overriding_configuration() {
+    use maka_agent_facts::model::request::{Credentials, ProviderKind};
+    use maka_providers::api::{OPENCODE_SESSION_HEADER, with_session_credentials};
+    use std::collections::BTreeMap;
+
+    let key = || Credentials::ApiKey("sk-test".into());
+    let configured = BTreeMap::new();
+    for (kind, auth, value) in [
+        (ProviderKind::Anthropic, "x-api-key", "sk-test"),
+        (
+            ProviderKind::OpenaiResponses,
+            "authorization",
+            "Bearer sk-test",
+        ),
+    ] {
+        let Credentials::RequestHeaders(headers) =
+            with_session_credentials("opencode-go", &kind, " session-a ", &configured, key())
+        else {
+            panic!("session was not added")
+        };
+        assert_eq!(
+            headers,
+            BTreeMap::from([
+                (auth.into(), value.into()),
+                (OPENCODE_SESSION_HEADER.into(), "session-a".into()),
+            ])
+        );
+    }
+    let explicit = BTreeMap::from([("X-OpenCode-Session".into(), "operator".into())]);
+    for (provider, session, configured) in [
+        ("opencode", "session-a", &configured),
+        ("openai", "session-a", &configured),
+        ("opencode-go", "  ", &configured),
+        ("opencode-go", "session-a", &explicit),
+    ] {
+        assert!(matches!(
+            with_session_credentials(
+                provider,
+                &ProviderKind::OpenaiResponses,
+                session,
+                configured,
+                key(),
+            ),
+            Credentials::ApiKey(_)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn opencode_go_probe_identifies_its_session() {
+    use super::DiscoveryTransport;
+    use maka_agent_ports::provider::authentication::Credential;
+    use maka_agent_ports::provider::{Context, Verification};
+    use maka_providers::api::OPENCODE_SESSION_HEADER;
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    for (provider, expected) in [("opencode-go", true), ("opencode", false)] {
+        let binding = binding(provider);
+        let transport = Arc::new(DiscoveryTransport {
+            requests: Mutex::new(vec![]),
+            response: json!({}),
+        });
+        binding
+            .verify(
+                Verification {
+                    connection: Connection {
+                        id: "conn".into(),
+                        revision: 1,
+                        configuration: binding.configure(json!({})).unwrap(),
+                    },
+                    credential: Some(Credential {
+                        secret: "sk-test".into(),
+                        refresh_at: None,
+                    }),
+                    request_headers: Default::default(),
+                    model: ModelInfo::new("glm-5"),
+                    overrides: None,
+                    request_body_overlay: None,
+                },
+                Context {
+                    transport: transport.clone(),
+                    cancellation: CancellationToken::new(),
+                    interaction: None,
+                },
+            )
+            .await
+            .unwrap();
+        let requests = transport.requests.lock().unwrap();
+        let session = requests[0]
+            .headers
+            .iter()
+            .find(|(name, _)| name == OPENCODE_SESSION_HEADER)
+            .map(|(_, value)| value.clone());
+        assert_eq!(session.is_some(), expected, "{provider}");
+        if let Some(session) = session {
+            assert!(uuid_like(&session), "{session}");
+        }
+    }
+}
+
+fn uuid_like(value: &str) -> bool {
+    value.len() == 36 && value.chars().filter(|c| *c == '-').count() == 4
+}
+
 #[tokio::test]
 async fn ephemeral_effort_requires_canonical_official_endpoints() {
     let canonical_request = |binding: &Definition, id: &str, overrides: Option<ModelOverride>| {

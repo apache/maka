@@ -168,6 +168,9 @@ impl Owner {
                 model,
                 thinking_level,
             } => (target, model, thinking_level),
+            ScheduledEffect::RoomMessage { .. } => {
+                unreachable!("Room schedules are approved before execution approval")
+            }
             ScheduledEffect::ExecutorSession { target, selection } => {
                 let approval = ExecutorApproval {
                     allow_baka_memory,
@@ -445,7 +448,10 @@ impl Owner {
         });
     }
     fn script_error_notice(&self, plan: &Plan) -> Option<(ScheduledEffect, String)> {
-        let session = &plan.task.effect.target().session_id;
+        if plan.task.effect.is_room_message() {
+            return None;
+        }
+        let session = plan.task.effect.session_id()?;
         let is_baka = self.settings.baka && self.baka.is(session);
         if !tools::agent_can_access_plan(is_baka, session, plan) {
             return None;
@@ -513,6 +519,33 @@ impl Owner {
             if self.stop.is_cancelled() {
                 break;
             }
+            let room_state = match &catalog.plans[&id].plan.task.effect {
+                ScheduledEffect::RoomMessage { room_id, .. } => Some((
+                    room_id.clone(),
+                    catalog.plans[&id].plan.pending.is_none(),
+                    catalog.plans[&id].plan.task.status,
+                )),
+                _ => None,
+            };
+            if let Some((room_id, no_pending, status)) = room_state {
+                let exists =
+                    self.owns(&room_id) && self.rooms()?.exists(&room_id).await.map_err(reason)?;
+                if !exists {
+                    self.scheduler.commit(&mut catalog, &id, None, None).await?;
+                    retries.remove(&id);
+                    continue;
+                }
+                if self.session(&room_id).await.map_err(reason)?.archived && no_pending {
+                    if status == Status::Active {
+                        let mut paused = catalog.plans[&id].plan.pause(now() as i64);
+                        paused.pause_source = Some(PauseSource::Archived);
+                        self.scheduler
+                            .commit(&mut catalog, &id, Some(paused), None)
+                            .await?;
+                    }
+                    continue;
+                }
+            }
             let saved = &catalog.plans[&id];
             let plan = &saved.plan;
             if !self.settings.scheduled_tasks
@@ -552,6 +585,16 @@ impl Owner {
                     }) if discovery_granted => Some((approval.clone(), tools.clone())),
                     _ => None,
                 };
+                let room = match (&plan.authorization, &plan.task.effect) {
+                    (
+                        Some(approval @ Approval::RoomMessage { target, .. }),
+                        ScheduledEffect::RoomMessage {
+                            room_id: effect_room_id,
+                            ..
+                        },
+                    ) if target.session_id == *effect_room_id => Some(approval.clone()),
+                    _ => None,
+                };
                 let discovery_stale = match &discovery {
                     Some((approval, _)) if !self.baka.is(&approval.target.session_id) => true,
                     Some((approval, _)) => match self.session(&approval.target.session_id).await {
@@ -564,7 +607,9 @@ impl Owner {
                     },
                     None => false,
                 };
-                if !discovery_stale && (execution.is_some() || discovery.is_some()) {
+                if !discovery_stale
+                    && (execution.is_some() || discovery.is_some() || room.is_some())
+                {
                     scripts.start(&id, saved.revision, || {
                         let owner = self.clone();
                         let source = source.clone();
@@ -579,6 +624,14 @@ impl Owner {
                                     .check_discovery_script(
                                         &approval,
                                         &tools,
+                                        source,
+                                        state.as_deref(),
+                                    )
+                                    .await
+                            } else if let Some(approval) = room {
+                                owner
+                                    .check_room_scheduled_script(
+                                        &approval,
                                         source,
                                         state.as_deref(),
                                     )
@@ -687,6 +740,137 @@ impl Owner {
             dispatch_error,
         ))
     }
+    async fn dispatch_room_message(
+        self: &Arc<Self>,
+        fire: &maka_scheduler::plan::Fire<ScheduledEffect, Approval>,
+        active: bool,
+        expired: bool,
+        retries_exhausted: bool,
+    ) -> Result<Option<Run>, String> {
+        let (room_id, mentions) = match &fire.effect {
+            ScheduledEffect::RoomMessage { room_id, mentions } => {
+                (room_id.clone(), mentions.clone())
+            }
+            _ => unreachable!("called only for Room message effects"),
+        };
+        let blocked =
+            |reason: &str| settlement(fire, Outcome::Blocked, reason, Some(room_id.clone()), None);
+        let message_id = format!("m_{}", hex::encode(Sha256::digest(fire.id.as_bytes())));
+        if self
+            .rooms()?
+            .has_message(&room_id, &message_id)
+            .await
+            .map_err(reason)?
+        {
+            return Ok(Some(settlement(
+                fire,
+                Outcome::Ok,
+                "Message already posted",
+                Some(room_id),
+                None,
+            )));
+        }
+        if expired {
+            return Ok(Some(blocked("Automation expired before delivery")));
+        }
+        if !active {
+            return Ok(Some(blocked("Automation stopped")));
+        }
+        let Some(Approval::RoomMessage { target, .. }) = &fire.authorization else {
+            return Ok(Some(blocked(
+                "Automation execution configuration is unavailable",
+            )));
+        };
+        if target.session_id != room_id {
+            return Ok(Some(blocked("scheduler_authorization_changed")));
+        }
+        if !self.owns(&room_id) || !self.rooms()?.exists(&room_id).await.map_err(reason)? {
+            return Ok(Some(blocked("Room is unavailable")));
+        }
+        let current = self.session(&room_id).await.map_err(reason)?;
+        if current.archived {
+            return Ok(Some(blocked("Room is archived")));
+        }
+        if current.configuration.binding != target.binding
+            || current.configuration.boundary_revision != target.boundary_revision
+            || current.configuration.workspace != target.workspace
+            || current.configuration.permissions != target.permissions
+        {
+            return Ok(Some(blocked("scheduler_authorization_changed")));
+        }
+        if fire.intent.body().trim().is_empty() {
+            return Ok(Some(blocked("agent_message_invalid")));
+        }
+        for mention in &mentions {
+            if super::validate_room_schedule_mention(&room_id, mention).is_err() {
+                return Ok(Some(blocked("scheduler_room_mention_invalid")));
+            }
+        }
+        let send = Send {
+            session_id: room_id.clone(),
+            message: fire.intent.body().to_owned(),
+            attachments: Vec::new(),
+            quotes: Vec::new(),
+            stage_context: None,
+            backend: None,
+            delivery: None,
+            expected_run_id: None,
+            on_complete: None,
+            mentions,
+            reply_to: None,
+        };
+        let operation = scheduled_room_operation(&self.data_source.state_domain, &fire.id);
+        let native = self
+            .services
+            .request(
+                maka_capabilities::call::Identity::Native,
+                self.stop.child_token(),
+            )
+            .map_err(reason)?;
+        let sent = self
+            .send_scheduled_room_message(send, &operation, native.scope(), message_id)
+            .await;
+        native.finish().await.map_err(reason)?;
+        let sent = match sent {
+            Ok(sent) => sent,
+            Err(error)
+                if (retries_exhausted && error != "agent_closed" && !self.stop.is_cancelled())
+                    || permanent_room_post_error(&error) =>
+            {
+                return Ok(Some(blocked(&error)));
+            }
+            Err(error) => return Err(error),
+        };
+        let run = match sent {
+            SendResult::Posted { .. } => {
+                settlement(fire, Outcome::Ok, "Message posted", Some(room_id), None)
+            }
+            SendResult::Rejected { reason, .. } => settlement(
+                fire,
+                Outcome::Blocked,
+                match reason {
+                    SendRejection::ModelUnavailable => "agent_model_unavailable",
+                    SendRejection::WorkspaceUnavailable => "agent_workspace_unavailable",
+                    SendRejection::SkillsUnavailable => "agent_skills_unavailable",
+                    SendRejection::TurnStopped => "agent_turn_stopped",
+                    SendRejection::OriginalOperationUnsettled => {
+                        "agent_original_operation_unsettled"
+                    }
+                },
+                Some(room_id),
+                None,
+            ),
+            SendResult::Started { .. } | SendResult::Queued { .. } => settlement(
+                fire,
+                Outcome::Blocked,
+                "Room delivery did not post a message",
+                Some(room_id),
+                None,
+            ),
+        };
+        Ok(Some(run))
+    }
+
     async fn dispatch_scheduled(
         self: &Arc<Self>,
         fire: &maka_scheduler::plan::Fire<ScheduledEffect, Approval>,
@@ -705,6 +889,11 @@ impl Owner {
                 )
                 .await;
         }
+        if matches!(fire.effect, ScheduledEffect::RoomMessage { .. }) {
+            return self
+                .dispatch_room_message(fire, active, expired, retries_exhausted)
+                .await;
+        }
         let Some(Approval::Execution { approval }) = &fire.authorization else {
             return Ok(Some(settlement(
                 fire,
@@ -714,7 +903,11 @@ impl Owner {
                 None,
             )));
         };
-        let source_session = &fire.effect.target().session_id;
+        let source_session = fire
+            .effect
+            .target()
+            .map(|target| &target.session_id)
+            .expect("Room effects dispatch separately");
         let new_session = matches!(fire.effect, ScheduledEffect::AgentRun { .. });
         let steer = matches!(
             fire.effect,
@@ -963,10 +1156,85 @@ pub(super) fn fire_delivery_target(
     let session_id = if matches!(fire.effect, ScheduledEffect::AgentRun { .. }) {
         format!("{prefix}{}", &identity[..32])
     } else {
-        fire.effect.target().session_id.clone()
+        fire.effect
+            .session_id()
+            .expect("scheduled fire has a session or room id")
+            .to_owned()
     };
     let message_id = format!("m_{identity}");
     (session_id, identity, message_id)
+}
+
+fn scheduled_room_operation(
+    state_domain: &str,
+    fire_id: &str,
+) -> maka_plugin_core::operation::RecoveryRef {
+    use maka_plugin_core::{
+        composition::InstanceId,
+        contract::Transport,
+        deployment::DeploymentRef,
+        operation::{RecoveryContract, RecoveryProtocol, RecoveryRef},
+    };
+    fn identifier(domain: &str, value: &str) -> Uuid {
+        let digest = Sha256::digest([domain.as_bytes(), b":", value.as_bytes()].concat());
+        let mut bytes = [0_u8; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        Uuid::from_bytes(bytes)
+    }
+    let digest = hex::encode(Sha256::digest(
+        [b"maka.agent.scheduled-room:".as_slice(), fire_id.as_bytes()].concat(),
+    ));
+    let deployment_domain = if state_domain.len() == 64
+        && state_domain
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        state_domain.to_owned()
+    } else {
+        hex::encode(Sha256::digest(state_domain.as_bytes()))
+    };
+    RecoveryRef {
+        source: DeploymentRef {
+            state_domain: deployment_domain,
+            deployment: identifier("maka.agent.scheduled-room.deployment", fire_id),
+            revision: 1,
+        },
+        namespace: InstanceId(vec![identifier(
+            "maka.agent.scheduled-room.namespace",
+            fire_id,
+        )]),
+        export: "scheduler".into(),
+        method: "roomMessage".into(),
+        operation: identifier("maka.agent.scheduled-room.operation", fire_id),
+        fingerprint: format!("sha256-{digest}"),
+        contract: RecoveryContract {
+            name: "maka.agent.scheduler".into(),
+            version: 1,
+            transport: Transport::Local,
+            digest: format!(
+                "sha256-{}",
+                hex::encode(Sha256::digest(b"maka.agent.scheduler.roomMessage"))
+            ),
+        },
+        recovery: RecoveryProtocol::JournalV1,
+    }
+}
+
+fn permanent_room_post_error(error: &str) -> bool {
+    matches!(
+        error,
+        "agent_session_unavailable"
+            | "agent_room_quotes_unsupported"
+            | "agent_room_has_no_backend"
+            | "agent_room_expected_run_unsupported"
+            | "agent_message_invalid"
+            | "agent_room_delivery_invalid"
+            | "agent_room_scheduled_commit_missing"
+            | "agent_room_chat_not_mounted"
+            | "scheduler_room_unavailable"
+            | "scheduler_room_mention_invalid"
+            | "scheduler_authorization_changed"
+    )
 }
 
 fn settlement(

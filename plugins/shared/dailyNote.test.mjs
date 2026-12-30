@@ -133,6 +133,23 @@ test('appendTaskToMarkdown preserves CRLF/LF, handles missing trailing newline, 
   assert.equal(appendTaskToMarkdown('# 2026-12-15\n', '   \n  '), '# 2026-12-15\n');
 });
 
+test('appending a task separates it from trailing HTML without indexing examples inside', () => {
+  for (const [body, eol] of [
+    ['<details>\n<summary>Agenda</summary>\n- [ ] Example\n</details>\n', '\n'],
+    ['---\r\ntitle: Today\r\n---\r\n<div>Agenda</div>', '\r\n'],
+    ['<img src="photo.png">\n', '\n'],
+  ]) {
+    const updated = appendTaskToMarkdown(body, 'Buy tea');
+    assert.deepEqual(
+      parseMarkdownTasks(updated).map((task) => task.text),
+      ['Buy tea'],
+    );
+    const prefix = body.endsWith(eol) ? body : body + eol;
+    assert.equal(updated, prefix + eol + '- [ ] Buy tea' + eol);
+    assert.equal(appendTaskToMarkdown(prefix + eol, 'Buy tea'), updated);
+  }
+});
+
 test('appending a task after an open fence leaves examples as code and indexes only the new task', () => {
   for (const [prefix, closer, eol] of [
     ['# Today\n\n~~~js\n- [ ] Example\n', '~~~', '\n'],

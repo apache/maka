@@ -49,7 +49,7 @@ import { supportsLauncherCommand, watchLauncherCommand } from './launcherCommand
 import { registerQuickToolsShortcutReconciler } from './quickToolsSettingsBus';
 import { createShortcutCoordinator, type ShortcutBindingTarget } from './quickToolsSettingsCore';
 import { inputEditor } from './ComposerEditor';
-import { attachDictation } from './InlineDictation';
+import { attachDictation, DictationLivePreview } from './InlineDictation';
 import { holdDictation, HoldDictationOverlay, holdDictationWindowContext } from './holdDictation';
 import { dictationPreferences, supportsDictation } from './dictationPreferences';
 import { InlineCallout, Toaster } from './Feedback';
@@ -1397,6 +1397,11 @@ export function Launcher(props: {
               </Each>
             </If>
           </View>
+          <If when={voice.hasLivePreview()}>
+            <View style={{ paddingHorizontal: 14, paddingBottom: 8 }}>
+              <DictationLivePreview state={voice} compact />
+            </View>
+          </If>
           <View
             testID="quick-launcher-split"
             style={{

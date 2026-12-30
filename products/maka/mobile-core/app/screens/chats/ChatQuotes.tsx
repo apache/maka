@@ -24,6 +24,8 @@ import {
   createAnimatedValue,
   effect,
   fontScale,
+  platform,
+  windowSize,
   reduceMotion,
   Image,
   List,
@@ -56,7 +58,12 @@ import {
   type AttachmentPreview,
   type ReplyImageSource,
 } from '../../state/attachmentPreview';
-import { collectReplyImages, replyMarkdownInput, type GalleryTile } from './replyGallery';
+import {
+  collectReplyImages,
+  fitReplyImage,
+  replyMarkdownInput,
+  type GalleryTile,
+} from './replyGallery';
 import { standaloneCitation, type CitationLink, type InlineCitation } from './inlineCitations';
 import { formatCount, tr } from '../../locale';
 import {
@@ -81,6 +88,7 @@ import {
 import { AttachmentMenu } from './AttachmentStrip';
 import { canLocateSentQuote, type SentQuote } from './quoteSelection';
 import { chatDrag } from './chatDrag';
+import { replyImageKey } from '../../state/replyImages';
 import { messageActions } from './messageActions';
 import { isFinalBody, type ReplyShare } from './replyShare';
 
@@ -100,40 +108,70 @@ type ReplyImages = {
 let nextReplyImage = 0;
 
 function ReplyImage(
-  props: ReplyImages & { source: ReplyImageSource; name: string; context: TextViewImageContext },
+  props: ReplyImages & {
+    source: ReplyImageSource;
+    name: string;
+    context?: TextViewImageContext;
+    visible?: boolean;
+    initialWidth?: number;
+    strip?: boolean;
+  },
 ) {
-  const loaded = props.inlineImage(() => props.source);
+  const address = props.strip
+    ? computed(() => (props.visible === false ? undefined : props.source))
+    : () => props.source;
+  const loaded = props.inlineImage(address);
   const instance = ++nextReplyImage;
   const size = () => loaded()?.size;
-  const linked = () => props.context.link != null;
+  const linked = () => props.context?.link != null;
   // Inline attachments are measured without a paragraph width constraint.
   const thumbnail = () =>
-    props.context.flow === 'inline'
+    props.context?.flow === 'inline'
       ? Math.max(props.context.lineHeight, spacing.rowMinHeight)
       : undefined;
-  const frame = () => ({
-    width: thumbnail() ?? size()?.width,
-    height: thumbnail(),
-    maxWidth: '100%' as const,
+  const block = platform.os === 'ios' && props.context?.flow !== 'inline';
+  const available = signal(props.strip ? 104 : (props.initialWidth ?? windowSize().width));
+  const failed = signal<string | undefined>(undefined);
+  const imageUrl = () => (loaded()?.url !== failed() ? loaded()?.url : undefined);
+  const frame = computed(() => {
+    const image = size();
+    if (block && imageUrl() && image) {
+      const fitted = fitReplyImage(
+        image,
+        available(),
+        props.strip ? 128 : windowSize().height * 0.45,
+      );
+      if (fitted) return { ...fitted, maxWidth: '100%' as const };
+    }
+    return {
+      width: thumbnail() ?? (!block ? image?.width : undefined),
+      height: thumbnail(),
+      maxWidth: '100%' as const,
+    };
   });
   const displayed = signal<string>();
   const imageDrag = chatDrag(() => {
     const url = displayed();
     if (url && url === loaded()?.url && !linked()) return { image: url };
   });
-  const failed = signal<string | undefined>(undefined);
-  const zoomSource = () =>
-    loaded()?.url && loaded()?.url !== failed() && !linked()
-      ? 'reply-image-' + instance
-      : undefined;
+  const border = () =>
+    block && !props.strip && imageUrl()
+      ? {
+          borderWidth: spacing.hairline,
+          borderColor: token('border'),
+          borderRadius: 12,
+          overflow: 'hidden' as const,
+        }
+      : {};
+  const zoomSource = () => (imageUrl() && !linked() ? 'reply-image-' + instance : undefined);
   const open = () =>
     props.onPreviewImage({
       zoomSource: zoomSource(),
       location: { kind: 'remote', source: props.source },
     });
   const file = () => {
-    const url = loaded()?.url;
-    if (!url || failed() === url) return;
+    const url = imageUrl();
+    if (!url) return;
     const source = props.source;
     if (source.kind === 'workspace') return { url, name: source.path.split('/').at(-1)! };
     const actions = props.imageActions?.(source.id, url);
@@ -141,17 +179,40 @@ function ReplyImage(
   };
   const content = () => (
     <If
-      when={loaded()?.url !== failed() ? loaded()?.url : undefined}
+      when={imageUrl()}
       else={
-        <Text
-          style={{
-            ...type.body,
-            color: token('primary'),
-            numberOfLines: thumbnail() ? 1 : undefined,
-          }}
+        <If
+          when={props.strip}
+          else={
+            <Text
+              style={{
+                ...type.body,
+                color: token('primary'),
+                numberOfLines: thumbnail() ? 1 : undefined,
+              }}
+            >
+              {props.name}
+            </Text>
+          }
         >
-          {props.name}
-        </Text>
+          <If
+            when={failed() && failed() === loaded()?.url}
+            else={<Icon name="photo" size={22} color={token('muted-foreground')} />}
+          >
+            <Text
+              style={{
+                ...type.caption,
+                color: token('muted-foreground'),
+                textAlign: 'center',
+                numberOfLines: 2,
+                textOverflow: 'ellipsis',
+                maxWidth: 96,
+              }}
+            >
+              {props.name}
+            </Text>
+          </If>
+        </If>
       }
     >
       {(url) => (
@@ -166,10 +227,13 @@ function ReplyImage(
             failed.set(url());
           }}
           style={{
-            width: '100%',
+            width: block ? frame().width : '100%',
             maxWidth: '100%',
-            height: thumbnail(),
-            aspectRatio: !thumbnail() && size() ? size()!.width / size()!.height : undefined,
+            height: frame().height,
+            aspectRatio:
+              !block && !thumbnail() && size() ? size()!.width / size()!.height : undefined,
+            borderRadius: block && !props.strip ? 12 : 0,
+            ...border(),
             objectFit: 'contain',
             pointerEvents: 'none',
           }}
@@ -180,17 +244,71 @@ function ReplyImage(
   return (
     <View
       ref={imageDrag}
+      onLayout={
+        block
+          ? ({ bounds }) => {
+              if (bounds.size.width > 0) available.set(bounds.size.width);
+            }
+          : undefined
+      }
       style={{
+        width: props.strip ? 104 : block ? '100%' : undefined,
+        height: props.strip ? 128 : undefined,
         maxWidth: '100%',
-        alignItems: 'flex-start',
+        alignItems: props.strip ? 'center' : 'flex-start',
+        justifyContent: props.strip ? 'center' : undefined,
+        backgroundColor: props.strip ? token('inline-card') : undefined,
+        borderWidth: props.strip ? spacing.hairline : undefined,
+        borderColor: props.strip ? token('border') : undefined,
+        borderRadius: props.strip ? 12 : undefined,
+        overflow: props.strip ? 'hidden' : undefined,
         pointerEvents: linked() ? 'none' : undefined,
       }}
     >
-      <If when={!linked()} else={<View style={frame()}>{content()}</View>}>
+      <If
+        when={!linked()}
+        else={
+          <View style={frame()}>
+            {content()}
+            <If
+              when={
+                block &&
+                imageUrl() &&
+                (frame().width ?? 0) >= spacing.rowMinHeight &&
+                (frame().height ?? 0) >= spacing.rowMinHeight
+              }
+            >
+              <View
+                style={{
+                  position: 'absolute',
+                  bottom: 6,
+                  right: 6,
+                  backgroundColor: token('image-viewer-glass'),
+                  width: 26,
+                  height: 26,
+                  borderRadius: 13,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Icon name="link" color={token('image-viewer-foreground')} size={14} />
+              </View>
+            </If>
+          </View>
+        }
+      >
         <AttachmentMenu name={props.name} image={file()?.url} file={file()} open={open}>
           <Button
             accessibilityLabel={tr('Preview {name}', { name: props.name })}
-            style={{ ...frame(), minHeight: spacing.rowMinHeight, alignItems: 'flex-start' }}
+            style={{
+              ...frame(),
+              width: props.strip ? '100%' : frame().width,
+              height: props.strip ? '100%' : frame().height,
+              minHeight: spacing.rowMinHeight,
+              minWidth: block ? Math.min(available(), spacing.rowMinHeight) : undefined,
+              alignItems: props.strip ? 'center' : 'flex-start',
+              justifyContent: props.strip ? 'center' : undefined,
+            }}
             onPress={open}
           >
             {content()}
@@ -392,7 +510,11 @@ export function ReplyMarkdown(
     /(?:attachment:|\/attachments\/|\.(?:png|jpe?g|gif|webp|avif)\b|%2e)/i.test(props.body);
   const gallery = computed(() =>
     candidate() && !props.options?.streaming
-      ? collectReplyImages(TextView.parse(props.body, props.options, extensions()), resolve)
+      ? collectReplyImages(
+          TextView.parse(props.body, props.options, extensions()),
+          resolve,
+          platform.os === 'ios',
+        )
       : undefined,
   );
   const open = (source: ReplyImageSource, zoomSource?: string) =>
@@ -432,33 +554,91 @@ export function ReplyMarkdown(
           );
         }
         const group = gallery()?.groups[Number(node.attributes?.group)];
-        if (node.name !== 'reply-gallery' || !group) return null;
+        if (!group || (node.name !== 'reply-gallery' && node.name !== 'reply-photos')) return null;
+        if (node.name === 'reply-photos' && group.length <= 4) {
+          return (
+            <View
+              style={{
+                display: 'grid',
+                gridTemplateColumns:
+                  group.length === 1
+                    ? 'repeat(1, minmax(0, 1fr))'
+                    : group.length === 3
+                      ? 'repeat(3, minmax(0, 1fr))'
+                      : 'repeat(2, minmax(0, 1fr))',
+                gap: 4,
+                width: '100%',
+                maxWidth: 392,
+              }}
+            >
+              <Each of={group} key={(tile) => replyImageKey(tile.source)}>
+                {(tile) => (
+                  <ReplyImage
+                    source={tile().source}
+                    name={tile().label || tr('Original image')}
+                    initialWidth={
+                      Math.min(windowSize().width, 392) /
+                      (group.length === 1 ? 1 : group.length === 3 ? 3 : 2)
+                    }
+                    inlineImage={props.media!.inlineImage}
+                    imageActions={props.media!.imageActions}
+                    onPreviewImage={(request) => open(tile().source, request.zoomSource)}
+                  />
+                )}
+              </Each>
+            </View>
+          );
+        }
         const visible = signal(new Set<number>());
         return (
           <List
             each={group}
+            keyExtractor={
+              node.name === 'reply-photos' ? (tile) => replyImageKey(tile.source) : undefined
+            }
             horizontal
             estimatedItemSize={104}
             scrollbar={false}
             keyboardShouldPersistTaps="handled"
             style={{
               flexGrow: 0,
-              height: 128 + 5 + Math.ceil(type.caption.lineHeight * fontScale()) + 8,
+              height:
+                node.name === 'reply-photos'
+                  ? 136
+                  : 128 + 5 + Math.ceil(type.caption.lineHeight * fontScale()) + 8,
             }}
             contentStyle={{ gap: 8, paddingVertical: 4 }}
             onViewableItemsChange={({ viewableItems }) =>
               visible.set(new Set(viewableItems.map(({ index }) => index)))
             }
           >
-            {(tile, index) => (
-              <GalleryThumbnail
-                tile={tile()}
-                visible={visible().has(index())}
-                media={props.media!}
-                open={() => open(tile().source)}
-                onShareFile={props.onShareFile}
-              />
-            )}
+            {(tile, index) =>
+              node.name === 'reply-photos' ? (
+                <View style={{ width: 104 }}>
+                  <Each of={[tile()]} key={(item) => replyImageKey(item.source)}>
+                    {(item) => (
+                      <ReplyImage
+                        source={item().source}
+                        name={item().label || tr('Original image')}
+                        visible={visible().has(index())}
+                        strip
+                        inlineImage={props.media!.inlineImage}
+                        imageActions={props.media!.imageActions}
+                        onPreviewImage={(request) => open(item().source, request.zoomSource)}
+                      />
+                    )}
+                  </Each>
+                </View>
+              ) : (
+                <GalleryThumbnail
+                  tile={tile()}
+                  visible={visible().has(index())}
+                  media={props.media!}
+                  open={() => open(tile().source)}
+                  onShareFile={props.onShareFile}
+                />
+              )
+            }
           </List>
         );
       }}
@@ -714,6 +894,12 @@ export function createReplyActions(
     sources().length > 0 &&
     !limitReached() &&
     (turn().folded !== undefined ? canLoad() : sources().every(isCompleteHistoryRow));
+  const canCopy = () => {
+    const { bodies, folded } = turn();
+    return (
+      bodies.length > 0 && (folded !== undefined ? canLoad() : bodies.every(isCompleteHistoryRow))
+    );
+  };
   const withReply = async (action: (bodies: readonly HistoryRow[]) => void | Promise<void>) => {
     try {
       const { bodies, folded } = turn();
@@ -735,7 +921,7 @@ export function createReplyActions(
         );
     });
   };
-  return { sources, canQuote, withReply, quoteReply };
+  return { sources, canQuote, canCopy, withReply, quoteReply };
 }
 
 export function ReplyActions(props: {
@@ -743,6 +929,8 @@ export function ReplyActions(props: {
   enabled: boolean;
   menuEnabled?: boolean;
   senderInset?: number;
+  bottomMenu?: boolean;
+  preserveMenuSpace?: boolean;
   children?: JSX.Element;
   drag: (view: ViewRef) => void;
   details: MessageDetailsAction;
@@ -754,7 +942,7 @@ export function ReplyActions(props: {
   onAskSide?: () => void;
   fork?: { disabled: boolean; onPress: () => void };
 }) {
-  const { sources, canQuote, withReply, quoteReply } = props.actions;
+  const { sources, canQuote, canCopy, withReply, quoteReply } = props.actions;
   const copy = createTextCopy();
   const copyReply = () =>
     void withReply((bodies) => copy(bodies.map((row) => row.text).join('\n\n'), tr('Copied')));
@@ -767,7 +955,7 @@ export function ReplyActions(props: {
         icon: 'quote.bubble',
         disabled: !canQuote(),
       });
-    menu.push({ id: 'copy', label: tr('Copy reply'), icon: 'doc.on.doc' });
+    menu.push({ id: 'copy', label: tr('Copy reply'), icon: 'doc.on.doc', disabled: !canCopy() });
     menu.push({ id: 'details', label: props.details.label, icon: 'info.circle' });
     if (props.share)
       menu.push({
@@ -799,102 +987,108 @@ export function ReplyActions(props: {
     else if (id === 'select-multiple') props.onSelectMessages?.();
   };
   const voiceOver = messageActions(items, select);
-  return (
-    <>
-      <If
-        when={props.menuEnabled ?? props.enabled}
-        else={
-          <View
-            style={{
-              minHeight: spacing.rowMinHeight,
-              paddingLeft: props.senderInset,
-              justifyContent: 'center',
-            }}
-          >
+  const menuEnabled = () => props.menuEnabled ?? props.enabled;
+  const sender = () => (
+    <View
+      accessible
+      accessibilityActions={menuEnabled() ? voiceOver.actions() : undefined}
+      onAccessibilityAction={menuEnabled() ? voiceOver.perform : undefined}
+      style={{
+        minHeight: spacing.rowMinHeight,
+        paddingLeft: props.senderInset,
+        justifyContent: 'center',
+      }}
+    >
+      <Text style={{ ...type.caption, color: token('muted-foreground') }}>{props.sender}</Text>
+    </View>
+  );
+  const toolbar = () => (
+    <View style={{ flexDirection: 'row', alignItems: 'center', alignSelf: 'flex-start' }}>
+      <If when={props.enabled}>
+        <Button
+          accessibilityLabel={tr('Copy reply')}
+          style={replyActionStyle}
+          onPress={copyReply}
+          disabled={!canCopy()}
+          accessibilityActions={props.bottomMenu ? voiceOver.actions() : undefined}
+          onAccessibilityAction={props.bottomMenu ? voiceOver.perform : undefined}
+        >
+          <Icon name="copy" color={token('muted-foreground')} size={18} />
+        </Button>
+        <If when={props.share}>
+          {(share) => (
+            <Button
+              accessibilityLabel={tr('Share or export full reply…')}
+              style={replyActionStyle}
+              onPress={() => void share().onSelect()}
+            >
+              <Icon name="share" color={token('muted-foreground')} size={18} />
+            </Button>
+          )}
+        </If>
+      </If>
+      <MenuButton
+        accessibilityLabel={tr('More')}
+        style={replyActionStyle}
+        activeStyle={{ backgroundColor: token('row-pressed') }}
+        items={props.enabled ? more() : items()}
+        onSelect={select}
+      >
+        <Icon name="more" color={token('muted-foreground')} size={20} />
+      </MenuButton>
+    </View>
+  );
+  // Keep UIKit's long press and drag off selectable text. Limit the hit area to the controls.
+  const menu = (trigger: JSX.Element) => (
+    <View ref={props.drag} style={{ alignSelf: props.bottomMenu ? 'flex-start' : 'stretch' }}>
+      <ContextMenu
+        trigger={trigger}
+        preview={
+          <View style={{ width: 276, padding: 16, gap: 6, backgroundColor: token('surface') }}>
             <Text style={{ ...type.caption, color: token('muted-foreground') }}>
               {props.sender}
             </Text>
+            <Text
+              style={{
+                ...type.body,
+                color: token('foreground'),
+                numberOfLines: 4,
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {(sources().at(-1) ?? props.bodies.at(-1))?.text.slice(0, 256)}
+            </Text>
           </View>
         }
-      >
-        {/* Keep UIKit's context recognizer off the selectable text. */}
-        <View ref={props.drag}>
-          <ContextMenu
-            trigger={
-              <View
-                accessible
-                accessibilityActions={voiceOver.actions()}
-                onAccessibilityAction={voiceOver.perform}
-                style={{
-                  minHeight: spacing.rowMinHeight,
-                  justifyContent: 'center',
-                }}
-              >
-                <Text style={{ ...type.caption, color: token('muted-foreground') }}>
-                  {props.sender}
-                </Text>
-              </View>
-            }
-            preview={
-              <View
-                style={{
-                  width: 276,
-                  padding: 16,
-                  gap: 6,
-                  backgroundColor: token('surface'),
-                }}
-              >
-                <Text style={{ ...type.caption, color: token('muted-foreground') }}>
-                  {props.sender}
-                </Text>
-                <Text
-                  style={{
-                    ...type.body,
-                    color: token('foreground'),
-                    numberOfLines: 4,
-                    textOverflow: 'ellipsis',
-                  }}
-                >
-                  {props.bodies.at(-1)?.text.slice(0, 256)}
-                </Text>
-              </View>
-            }
-            items={items()}
-            onSelect={select}
-          />
-        </View>
+        items={items()}
+        onSelect={select}
+      />
+    </View>
+  );
+  return (
+    <>
+      <If when={!props.bottomMenu}>
+        <If when={menuEnabled()} else={sender()}>
+          {menu(sender())}
+        </If>
       </If>
       {props.children}
-      <If when={props.enabled}>
-        <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-          <Button
-            accessibilityLabel={tr('Copy reply')}
-            style={replyActionStyle}
-            onPress={copyReply}
+      <If
+        when={props.bottomMenu && menuEnabled() && props.enabled}
+        else={
+          <If
+            when={props.enabled || (props.bottomMenu && menuEnabled())}
+            else={
+              <If when={props.bottomMenu && props.preserveMenuSpace}>
+                <View style={{ height: spacing.rowMinHeight }} />
+              </If>
+            }
           >
-            <Icon name="copy" color={token('muted-foreground')} size={18} />
-          </Button>
-          <If when={props.share}>
-            {(share) => (
-              <Button
-                accessibilityLabel={tr('Share or export full reply…')}
-                style={replyActionStyle}
-                onPress={() => void share().onSelect()}
-              >
-                <Icon name="share" color={token('muted-foreground')} size={18} />
-              </Button>
-            )}
+            {toolbar()}
           </If>
-          <MenuButton
-            accessibilityLabel={tr('More')}
-            style={replyActionStyle}
-            activeStyle={{ backgroundColor: token('row-pressed') }}
-            items={more()}
-            onSelect={select}
-          >
-            <Icon name="more" color={token('muted-foreground')} size={20} />
-          </MenuButton>
-        </View>
+        }
+      >
+        {menu(toolbar())}
       </If>
     </>
   );

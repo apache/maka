@@ -19,10 +19,13 @@
 
 import { mount, Text, View } from 'nsh';
 import type { UiHost } from '../../../../../packages/plugin-sdk/src/workbench';
+import { ChangesStudio } from '../../app/ChangesStudio';
 import { createHost, HostProvider } from '../../app/host';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { currentLocale } from '../../app/locale';
 import { SessionInspector } from '../../app/SessionInspector';
+import { createResources } from '../../app/stage/resources';
+import { Button } from '../../app/ui';
 
 function Fixture() {
   installWorkbenchLocaleCatalog();
@@ -34,7 +37,16 @@ function Fixture() {
   // +/- line, which is where the inspector falls back to the file count.
   const host = createHost({
     rootId: 'local',
-    async query(endpoint: string, method: string) {
+    pathLabel: (path: { bytesBase64: string }) =>
+      path.bytesBase64 === 'Zi50eHQ=' ? 'f.txt' : 'g.bin',
+    session: () => ({ pendingTerminals: async () => [] }),
+    async query(endpoint: string, method: string, input: { worktreePath?: string }) {
+      if (method === 'gitDiff' || (method === 'gitWorkspaceDiff' && input.worktreePath)) {
+        const after = input.worktreePath ? 'linked' : 'main';
+        const patch = `diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-base\n+${after}\n`;
+        if (method === 'gitWorkspaceDiff') return { patch, truncated: false, skippedFiles: 0 };
+        return { kind: 'text', before: 'base', after, patch, digest: after };
+      }
       if (endpoint === 'agent' && method === 'gitStatus') {
         return {
           head: 'sha-head',
@@ -89,21 +101,73 @@ function Fixture() {
     },
   } as unknown as UiHost);
 
+  const sessionId = 'fixture-session';
+  const resources = createResources(host, {
+    sessions: () => [sessionId],
+    directory: () => '/repo',
+    blocked: () => false,
+    report: (reason) => {
+      throw reason;
+    },
+  });
+  const store = resources.reviewStore;
+  const review = () => resources.activeWorktree(sessionId) !== null;
+  const path = { bytesBase64: 'Zi50eHQ=' };
+  const note = (excerpt: string, worktreePath?: string) =>
+    store.upsertNote({
+      sessionId,
+      path,
+      pathLabel: 'f.txt',
+      area: 'worktree',
+      side: 'new',
+      startLine: 0,
+      endLine: 0,
+      excerpt,
+      comment: excerpt + ' annotation',
+      diffTarget: { sessionId, path, title: 'f.txt', area: 'worktree', worktreePath },
+    });
+  const main = note('main');
+  const linked = note('linked', '/linked');
+  const displayed = () => {
+    const tab = resources.activeTab();
+    if (tab?.kind !== 'diff') return '';
+    const state = tab.model.state();
+    if (state.kind !== 'text') return '';
+    const source = resources.diffReview(tab.model.target).openFileAt ? 'yes' : 'no';
+    return `${state.after}, tabs: ${resources.tabs().length}, source: ${source}`;
+  };
+
   return (
     <HostProvider value={host}>
-      <View style={{ flex: 1, minHeight: 0 }}>
-        <SessionInspector
-          sessionId="fixture-session"
-          workspacePath="/repo"
-          floating={false}
-          answerSources={() => []}
-          links={() => []}
-          openLink={async () => {}}
-          openSessionLink={async () => {}}
-          openChanges={() => {}}
+      <If when={review()}>
+        <ChangesStudio
+          sessionId={sessionId}
+          reviewStore={store}
+          canPrompt={() => false}
+          deliverPrompt={() => false}
+          openFile={() => {}}
         />
-      </View>
-      <Text>{'fixture-mounted'}</Text>
+        <Button onPress={() => resources.jumpToNote(main)}>Review main</Button>
+        <Button onPress={() => resources.jumpToNote(linked)}>Review linked</Button>
+        <Button onPress={resources.goBack}>Back</Button>
+        <Button onPress={resources.goForward}>Forward</Button>
+        <Text>{displayed()}</Text>
+      </If>
+      <If when={!review()}>
+        <View style={{ flex: 1, minHeight: 0 }}>
+          <SessionInspector
+            sessionId={sessionId}
+            workspacePath="/repo"
+            floating={false}
+            answerSources={() => []}
+            links={() => []}
+            openLink={async () => {}}
+            openSessionLink={async () => {}}
+            openChanges={() => resources.openChanges({ sessionId, worktreePath: '/linked' })}
+          />
+        </View>
+        <Text>{'fixture-mounted'}</Text>
+      </If>
     </HostProvider>
   );
 }

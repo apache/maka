@@ -887,6 +887,7 @@ impl Bridge {
                     "platform": host.platform(),
                     "peerId": host.host_peer_id(),
                     "pairingId": host.pairing_id(),
+                    "paired": true,
                     "endpoints": host.direct_endpoints(),
                     "relays": host.relays().iter().map(|relay| json!({
                         "url": relay.url, "quicPort": relay.quic_port,
@@ -913,6 +914,8 @@ impl Bridge {
                     "serverBinding": binding,
                     "rootId": root, "hostName": host.display_name, "peerId": host.peer_id,
                     "endpoints": [], "mirrored": true, "status": status["status"],
+                    "paired": state.profiles.get(root)
+                        .is_some_and(|profile| profile.host_peer_id() == host.peer_id.as_str()),
                 }));
             }
         }
@@ -940,7 +943,7 @@ impl Bridge {
                         "hostName": connections[root]["connection"]["hostName"],
                         "peerId": "",
                         "endpoints": [],
-                        "ephemeral": true,
+                        "ephemeral": true, "paired": false,
                         "status": "connected",
                     })
                 }),

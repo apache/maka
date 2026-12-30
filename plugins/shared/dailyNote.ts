@@ -180,10 +180,13 @@ export function appendTaskToMarkdown(markdown: string, rawTaskText: string): str
   const prefix = !markdown || markdown.endsWith('\n') ? markdown : markdown + eol;
   const task = `- [ ] ${clean}${eol}`;
   const appended = prefix + task;
-  if (!markdown.includes('```') && !markdown.includes('~~~')) return appended;
+  if (!markdown.includes('```') && !markdown.includes('~~~') && !markdown.includes('<')) {
+    return appended;
+  }
 
   const { body } = splitFrontmatter(appended);
   const last = parseTaskMarkdown(body).children.at(-1);
+  if (last?.type === 'html') return prefix + eol + task;
   const start = last?.position?.start.offset;
   if (last?.type !== 'code' || start === undefined) return appended;
 

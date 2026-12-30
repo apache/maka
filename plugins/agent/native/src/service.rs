@@ -1101,6 +1101,18 @@ impl Handler for Agent {
                     }
                 }
             }),
+            "polishDictation" => json_rpc(&mut args, |owner, input, context| async move {
+                let operation = context.operation().ok_or("agent_mutation_required")?;
+                let dispatch = context
+                    .operation_scope()
+                    .ok_or("agent_mutation_required")?
+                    .clone();
+                encode(
+                    owner
+                        .polish_dictation(decode(input)?, context.scope(), operation, dispatch)
+                        .await,
+                )
+            }),
             "predictNextMessage" => json_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 encode(

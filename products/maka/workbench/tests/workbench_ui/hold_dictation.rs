@@ -18,6 +18,7 @@
  */
 
 use std::{
+    collections::VecDeque,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -43,6 +44,7 @@ struct HoldDictationHostState {
     cancels: AtomicUsize,
     quick_launcher_calls: Mutex<Vec<Option<bool>>>,
     finish_gate: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    stream_events: Mutex<VecDeque<Value>>,
     defer_finish: bool,
 }
 
@@ -77,6 +79,11 @@ impl FakeMessageDictation {
     pub async fn level(this: Instance<Self>) -> Result<f64, String> {
         let _ = this;
         Ok(0.5)
+    }
+
+    pub async fn next_event(this: Instance<Self>) -> Result<Option<Value>, String> {
+        let next = this.with(|d| d.state.stream_events.lock().unwrap().pop_front());
+        Ok(next)
     }
 
     pub fn cancel(&self) {
@@ -227,6 +234,7 @@ fn test_state(prefix: &str, transcript: &str, defer_finish: bool) -> Arc<HoldDic
         cancels: AtomicUsize::new(0),
         quick_launcher_calls: Mutex::new(Vec::new()),
         finish_gate: Mutex::new(None),
+        stream_events: Mutex::new(VecDeque::new()),
         defer_finish,
     })
 }
@@ -463,4 +471,180 @@ fn rich_input_blur_during_transcription_aborts_and_warns_without_inserting() {
     app.wait_for("text:Draft changed. Dictation: Maka ")
         .unwrap();
     assert!(app.shows("rich-draft:Hello world"));
+}
+
+#[test]
+fn hold_dictation_streams_live_preview_commits_final_and_rolls_back_on_escape() {
+    let state = test_state("rich-stream:", "今天天气不错，我们出发吧。", false);
+    {
+        let mut events = state.stream_events.lock().unwrap();
+        events.push_back(json!({
+            "seq": 1,
+            "type": "session_started",
+            "engineId": "whisper-base-int8",
+            "tier": "fast_cpu",
+            "vadBackend": "silero_v5",
+            "vadFallbackReason": null
+        }));
+        events.push_back(json!({
+            "seq": 2,
+            "type": "endpoint",
+            "utteranceId": 1,
+            "text": "今天天气不错，",
+            "refined": false,
+            "startMs": 100,
+            "endMs": 1600
+        }));
+        events.push_back(json!({
+            "seq": 3,
+            "type": "partial",
+            "stablePrefix": "我们",
+            "unstableTail": "出发吧",
+            "partialSeq": 1
+        }));
+    }
+
+    let mut app = start_hold_dictation_app(Arc::clone(&state));
+    app.wait_for("text:fixture-ready").unwrap();
+    app.wait_for("text:rich-focused:true").unwrap();
+
+    // 1. Live streaming preview shows stable prefix + unstable tail, then commits final on release.
+    app.drag_and_hold(
+        "id:rich-target",
+        point(px(0.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait(Duration::from_millis(500)).unwrap();
+    app.wait_for("text:hold-phase:recording").unwrap();
+    app.wait_for("text:hold-preview:今天天气不错，我们|出发吧")
+        .unwrap();
+    app.drop_held().unwrap();
+
+    app.wait_for("text:hold-phase:idle").unwrap();
+    app.wait_for("text:hold-preview:|").unwrap();
+    app.wait_for("text:rich-draft:Hello world今天天气不错，我们出发吧。")
+        .unwrap();
+
+    // 2. Escape mid-stream rolls back preview cleanly without polluting the draft.
+    {
+        let mut events = state.stream_events.lock().unwrap();
+        events.push_back(json!({
+            "seq": 1,
+            "type": "partial",
+            "stablePrefix": "草稿",
+            "unstableTail": "待取消",
+            "partialSeq": 1
+        }));
+    }
+    app.drag_and_hold(
+        "id:rich-target",
+        point(px(0.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait(Duration::from_millis(500)).unwrap();
+    app.wait_for("text:hold-phase:recording").unwrap();
+    app.wait_for("text:hold-preview:草稿|待取消").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for("text:hold-phase:idle").unwrap();
+    app.drop_held().unwrap();
+
+    app.wait_for("text:hold-preview:|").unwrap();
+    assert!(app.shows("rich-draft:Hello world今天天气不错，我们出发吧。"));
+    assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn hold_dictation_capsule_wraps_long_locales_without_horizontal_overflow() {
+    let state = test_state("rich-locale-wrap:", "Final text", false);
+    {
+        let mut events = state.stream_events.lock().unwrap();
+        events.push_back(json!({
+            "seq": 1,
+            "type": "partial",
+            "stablePrefix": "Longer live transcript preview to activate the fixed 420px capsule",
+            "unstableTail": " and verify bottom bar wrapping",
+            "partialSeq": 1
+        }));
+    }
+
+    let mut app = start_hold_dictation_app(Arc::clone(&state));
+    app.wait_for("text:fixture-ready").unwrap();
+    app.wait_for("text:rich-focused:true").unwrap();
+
+    app.drag_and_hold(
+        "id:rich-target",
+        point(px(0.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait(Duration::from_millis(500)).unwrap();
+    app.wait_for("text:hold-phase:recording").unwrap();
+    app.wait_for("id:hold-dictation-live-preview").unwrap();
+
+    // Check en, then cycle fr -> de -> it -> zh-CN via f8.
+    let locales = ["en", "fr", "de", "it", "zh-CN"];
+    for (idx, locale) in locales.iter().enumerate() {
+        if idx > 0 {
+            app.press_key("f8").unwrap();
+        }
+        app.wait_for(&format!("text:hold-locale:{locale}")).unwrap();
+        app.wait(Duration::from_millis(40)).unwrap();
+
+        let screen = app.screen();
+        let capsule = screen
+            .layout("id:hold-dictation-capsule")
+            .unwrap()
+            .expect("capsule layout")
+            .bounds;
+        let status_bar = screen
+            .layout("id:hold-dictation-status-bar")
+            .unwrap()
+            .expect("status bar layout")
+            .bounds;
+        let waveform = screen
+            .layout("id:hold-dictation-waveform")
+            .unwrap()
+            .expect("waveform layout")
+            .bounds;
+        let hint = screen
+            .layout("id:hold-dictation-hint")
+            .unwrap()
+            .expect("hint layout")
+            .bounds;
+
+        let capsule_right = capsule.origin.x.0 + capsule.size.width.0;
+        let capsule_bottom = capsule.origin.y.0 + capsule.size.height.0;
+        let bar_right = status_bar.origin.x.0 + status_bar.size.width.0;
+        let wave_right = waveform.origin.x.0 + waveform.size.width.0;
+        let hint_right = hint.origin.x.0 + hint.size.width.0;
+        let hint_bottom = hint.origin.y.0 + hint.size.height.0;
+
+        assert!(
+            (capsule.size.width.0 - 420.0).abs() <= 0.5,
+            "[{locale}] expected fixed 420px capsule width, got {}",
+            capsule.size.width.0
+        );
+        assert!(
+            bar_right <= capsule_right - 11.5,
+            "[{locale}] status bar overflowed capsule inner width: bar_right={bar_right}, capsule_right={capsule_right}"
+        );
+        assert!(
+            wave_right <= capsule_right - 11.5,
+            "[{locale}] 16-bar waveform overflowed capsule: wave_right={wave_right}, capsule_right={capsule_right}"
+        );
+        assert!(
+            hint_right <= capsule_right - 11.5,
+            "[{locale}] action hint overflowed 396px inner width: hint_right={hint_right}, capsule_right={capsule_right}"
+        );
+        assert!(
+            hint_bottom <= capsule_bottom - 7.5,
+            "[{locale}] action hint clipped vertically: hint_bottom={hint_bottom}, capsule_bottom={capsule_bottom}"
+        );
+    }
+
+    app.press_key("escape").unwrap();
+    app.wait_for("text:hold-phase:idle").unwrap();
+    app.drop_held().unwrap();
 }

@@ -300,6 +300,13 @@ impl Owner {
     }
 
     pub(crate) async fn baka_work_items(&self) -> Result<BakaWorkItems, String> {
+        self.baka_work_items_with_open_choices(None).await
+    }
+
+    pub(in crate::owner) async fn baka_work_items_with_open_choices(
+        &self,
+        preloaded_open_choices: Option<&[BakaOpenChoice]>,
+    ) -> Result<BakaWorkItems, String> {
         self.baka.load().await.map_err(|e| e.to_string())?;
         let session_id = self
             .active_baka_session(self.baka.session().as_deref())
@@ -406,12 +413,19 @@ impl Owner {
             }
         }
         if !linked.is_empty() {
-            for card in self
-                .baka
-                .read_open_choices(baka)
-                .await
-                .map_err(|e| e.to_string())?
-            {
+            let loaded;
+            let cards: &[BakaOpenChoice] = match preloaded_open_choices {
+                Some(cards) => cards,
+                None => {
+                    loaded = self
+                        .baka
+                        .read_open_choices(baka)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    &loaded
+                }
+            };
+            for card in cards {
                 let Some(targets) = linked.get(&(card.sequence, card.choices.id.as_str())) else {
                     continue;
                 };
