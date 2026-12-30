@@ -785,7 +785,13 @@ async fn stop_delivered_room_run_appends_stop_without_retracting_unrelated() {
     );
     // The Room is the recorded requester, so this is not a user Stop and the
     // Session does not enter holding.
-    assert!(!fx.store.queue().stopped_by_user(run).await.unwrap());
+    assert!(
+        !fx.store
+            .queue()
+            .preserves_completions_after_stop(run)
+            .await
+            .unwrap()
+    );
     assert!(!fx.store.queue().is_holding("s_agent".into()).await.unwrap());
     assert_eq!(
         fx.delivery_states("s_room", "m-stop-3").await,
@@ -1366,7 +1372,13 @@ async fn checkpoint_handoff_successor_run_is_stopped_by_the_origin_message() {
         .await
         .unwrap();
     assert_eq!(stopped.stopped, ["s_agent"]);
-    assert!(!fx.store.queue().stopped_by_user(run_b).await.unwrap());
+    assert!(
+        !fx.store
+            .queue()
+            .preserves_completions_after_stop(run_b)
+            .await
+            .unwrap()
+    );
     assert_eq!(
         fx.delivery_states("s_room", "m-handoff").await,
         [RoomDeliveryState::Working {
