@@ -17,17 +17,8 @@
  * under the License.
  */
 
-import { type JSX, Text, View } from 'nsh';
-import {
-  Button,
-  FONT_WEIGHTS,
-  MakaUiProvider,
-  proportionalLineHeight,
-  resolveListRowDangerRecipe,
-  Surface,
-  UiIcon,
-  useResolvedTheme,
-} from '@maka-agent/ui';
+import type { JSX } from 'nsh';
+import { AgentActivityPattern, MakaUiProvider } from '@maka-agent/ui';
 import type {
   UiContext,
   UiHost,
@@ -65,69 +56,39 @@ function BrowserToolCardBody(props: {
   readonly openInBrowser: (url: string, title: string | undefined, sessionId: string) => void;
 }) {
   const { payload, t, openInBrowser } = props;
-  const theme = () => useResolvedTheme();
-  const titleSize = () => theme().typography.fontSizes.secondary;
-  const detailSize = () => theme().typography.fontSizes.small;
 
   return (
-    <Surface
-      level="sheet"
-      radius={10}
-      style={{
-        flexDirection: 'row',
-        alignItems: 'center',
-        paddingHorizontal: 10,
-        paddingVertical: 8,
-        gap: 10,
-      }}
-    >
-      <UiIcon
-        name="globe"
-        size={14}
-        color={() => (payload.ok ? theme().colors.accentText : theme().colors.warning)}
-      />
-      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-        <Text
-          style={{
-            fontSize: titleSize(),
-            lineHeight: proportionalLineHeight(titleSize(), theme().terminal),
-            color: payload.ok
-              ? theme().colors.text
-              : resolveListRowDangerRecipe(theme()).foregroundColor,
-            fontWeight: FONT_WEIGHTS.medium,
-            numberOfLines: 1,
-          }}
-        >
-          {payload.ok
-            ? (payload.title ?? (payload.url ? formatHostLabel(payload.url) : t('toolCardTitle')))
-            : t('toolCardFailed')}
-        </Text>
-        <Text
-          style={{
-            fontSize: detailSize(),
-            lineHeight: proportionalLineHeight(detailSize(), theme().terminal),
-            color: theme().colors.muted,
-            numberOfLines: 1,
-          }}
-        >
-          {payload.ok ? (payload.url ?? '') : (payload.error ?? t('invalidUrlGeneric'))}
-        </Text>
-      </View>
-      <If when={payload.ok && payload.url !== null}>
-        <Button
-          emphasis="default"
-          tone="neutral"
-          size="sm"
-          label={t('toolCardOpenButton')}
-          accessibilityLabel={t('toolCardOpenButton')}
-          fill={theme().surfaces.panel.background}
-          onPress={() => {
-            if (!payload.url) return;
-            openInBrowser(payload.url, payload.title ?? undefined, props.sessionId);
-          }}
-        />
-      </If>
-    </Surface>
+    <AgentActivityPattern
+      compact
+      surface="sheet"
+      status={payload.ok ? 'completed' : 'failed'}
+      showStatusLabel={false}
+      icon="globe"
+      title={
+        payload.ok
+          ? (payload.title ?? (payload.url ? formatHostLabel(payload.url) : t('toolCardTitle')))
+          : t('toolCardFailed')
+      }
+      detail={payload.ok ? (payload.url ?? '') : (payload.error ?? t('invalidUrlGeneric'))}
+      actions={
+        payload.ok && payload.url !== null
+          ? [
+              {
+                id: 'open',
+                label: t('toolCardOpenButton'),
+                accessibilityLabel: t('toolCardOpenButton'),
+                emphasis: 'default',
+                tone: 'neutral',
+                size: 'sm',
+                onPress: () => {
+                  if (!payload.url) return;
+                  openInBrowser(payload.url, payload.title ?? undefined, props.sessionId);
+                },
+              },
+            ]
+          : undefined
+      }
+    />
   );
 }
 
