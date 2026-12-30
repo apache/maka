@@ -59,6 +59,7 @@ export function createMemorySettings(
 
   let generation = 0;
   let requestToken = 0;
+  let loadedCriteria: { filter: MemoryFilter; query: string | null } | null = null;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
 
   const isDirty = () => {
@@ -79,14 +80,38 @@ export function createMemorySettings(
   const enabled = () =>
     Boolean(preferences()?.memory.enabled && preferences()?.memory.agentReadEnabled);
 
-  const loadList = async (nextOffset = offset()) => {
+  const searchQuery = () => query().trim() || null;
+  const matchesPage = () =>
+    loadedCriteria?.filter === filter() && loadedCriteria.query === searchQuery();
+
+  const clearPage = () => {
+    loadedCriteria = null;
+    selected.set(null);
+    page.set(null);
+    offset.set(0);
+  };
+
+  const clearSearchTimer = () => {
+    if (searchTimer !== null) clearTimeout(searchTimer);
+    searchTimer = null;
+  };
+
+  const cancelSearch = () => {
+    clearSearchTimer();
+    fetching.set(false);
+    return ++requestToken;
+  };
+
+  const loadList = async (requestedOffset = offset()) => {
+    clearSearchTimer();
+    const nextOffset = matchesPage() ? requestedOffset : 0;
     const token = ++requestToken;
     fetching.set(true);
     problem.set('');
     try {
       const request = {
         filter: filter(),
-        query: query().trim() || null,
+        query: searchQuery(),
         includeExpired: true,
         offset: nextOffset,
         limit: pageSize,
@@ -99,6 +124,7 @@ export function createMemorySettings(
         result = await host.query('agent', 'memories', { ...request, offset: pageOffset });
         if (token !== requestToken) return;
       }
+      loadedCriteria = request;
       page.set(result);
       offset.set(result.total === 0 ? 0 : pageOffset);
       const current = selected();
@@ -108,6 +134,7 @@ export function createMemorySettings(
       }
     } catch (error) {
       if (token !== requestToken) return;
+      if (!matchesPage()) clearPage();
       problem.set(errorText(error, 'Could not load memories.'));
     } finally {
       if (token === requestToken) fetching.set(false);
@@ -117,15 +144,17 @@ export function createMemorySettings(
   const refresh = async () => {
     if (!active()) return;
     const current = ++generation;
+    const token = cancelSearch();
     loading.set(true);
     problem.set('');
     try {
       const prefs = await host.query('settings', 'assistantPreferences', {});
       if (current !== generation) return;
       preferences.set({ revision: prefs.revision, memory: prefs.memory });
-      await loadList(offset());
+      if (token === requestToken) await loadList();
     } catch (error) {
-      if (current === generation) {
+      if (token === requestToken) {
+        if (!matchesPage()) clearPage();
         problem.set(errorText(error, 'Could not load memory settings.'));
       }
     } finally {
@@ -164,7 +193,6 @@ export function createMemorySettings(
   const setFilter = (next: string) => {
     requestFilterChange(filter(), next, discard.leave, (resolved) => {
       filter.set(resolved);
-      selected.set(null);
       draft.set(null);
       void loadList(0);
     });
@@ -172,24 +200,13 @@ export function createMemorySettings(
 
   const setQuery = (next: string) => {
     query.set(next);
-    if (searchTimer) clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => {
-      searchTimer = null;
-      selected.set(null);
-      void loadList(0);
-    }, 150);
-  };
-
-  const submitSearch = () => {
-    if (searchTimer) {
-      clearTimeout(searchTimer);
-      searchTimer = null;
-    }
-    selected.set(null);
-    void loadList(0);
+    cancelSearch();
+    problem.set('');
+    searchTimer = setTimeout(() => void loadList(0), 150);
   };
 
   const stepPage = (forward: boolean) => {
+    if (searchTimer !== null) return;
     const currentOffset = offset();
     const nextOffset = forward
       ? (page()?.nextOffset ?? currentOffset)
@@ -369,14 +386,10 @@ export function createMemorySettings(
     refresh,
     deactivate: () => {
       generation++;
-      requestToken++;
-      if (searchTimer) {
-        clearTimeout(searchTimer);
-        searchTimer = null;
-      }
+      cancelSearch();
+      loading.set(false);
       preferences.set(null);
-      page.set(null);
-      selected.set(null);
+      clearPage();
       draft.set(null);
       deleting.set(null);
       discard.clear();
@@ -385,7 +398,7 @@ export function createMemorySettings(
     toggle,
     setFilter,
     setQuery,
-    submitSearch,
+    submitSearch: () => void loadList(0),
     stepPage,
     startAdd,
     startEdit,

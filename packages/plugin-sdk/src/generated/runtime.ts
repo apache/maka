@@ -3080,6 +3080,14 @@ export type AgentScheduledEffect =
       selectedTools?: {
         [k: string]: DiscoveryToolGroup | undefined;
       } | null;
+    }
+  | {
+      kind: 'room_message';
+      roomId: string;
+      /**
+       * Explicit local, remote, or guest member targets. Text mentions remain in the intent body.
+       */
+      mentions?: string[];
     };
 export type AutomationDelivery = 'steering' | 'followup';
 export type DiscoveryWorkerTools = 'read_only' | 'session';
@@ -5134,6 +5142,9 @@ export type AgentRoomAuthor =
       membershipId: string;
       displayName: string;
       ownerName?: string | null;
+    }
+  | {
+      kind: 'scheduled';
     };
 export type AgentDeliveryPage =
   | {
@@ -5382,17 +5393,22 @@ export type AgentRoomDeliveryState =
       kind: 'queued';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
     }
   | {
       kind: 'working';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'waiting';
       sessionId: string;
       messageId: string;
       pendingCount: number;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'replied';
@@ -7786,6 +7802,13 @@ export interface DictationPolicy {
   allowLoopback?: boolean;
   language?: string | null;
   prompt?: string | null;
+  polish?: DictationPolishPolicy;
+}
+export interface DictationPolishPolicy {
+  enabled?: boolean;
+  connectionId?: string | null;
+  modelId?: string | null;
+  dictionaryTerms?: string[];
 }
 export interface SettingsNetworkSnapshot {
   revision: number;
@@ -8637,6 +8660,7 @@ export interface AgentScheduledSummary {
   revision: number;
   title: string;
   sessionId: string;
+  room?: boolean;
   sessionTitle?: string | null;
   homeRoomTitle?: string | null;
   homeRoomSessionId?: string | null;

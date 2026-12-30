@@ -993,6 +993,10 @@
   "Posted to Room. Not delivered to {name}: {reason}": "Сообщение опубликовано в комнате, но не доставлено адресату {name}: {reason}",
   "Delivery failed": "Ошибка запуска",
   "Delivery waiting": "Требует внимания",
+  "Stop": "Остановить",
+  "Stop task": "Остановить задачу",
+  "Stopping…": "Остановка…",
+  "Stopped": "Остановлено",
   "Reason hop limit": "Достигнут лимит цикла автоупоминаний — требуется вмешательство человека",
   "Reason model unavailable": "Модель недоступна",
   "Reason reply tool unavailable": "Целевая сессия не может отвечать в комнату (SessionSend отключён)",
@@ -1240,5 +1244,6 @@
   "Back to {name}": "Назад к {name}",
   "Archived “{title}”": "«{title}» в архиве",
   "Search chats": "Поиск диалогов",
-  "Group tasks": "Объединить задачи"
+  "Group tasks": "Объединить задачи",
+  "Scheduled": "Запланировано"
 }

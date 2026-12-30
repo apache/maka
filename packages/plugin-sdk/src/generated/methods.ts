@@ -925,6 +925,9 @@ export type AgentDeliverRootOperationInput_AgentRoomAuthor =
       membershipId: string;
       displayName: string;
       ownerName?: string | null;
+    }
+  | {
+      kind: 'scheduled';
     };
 export type AgentDeliverRootOperationInput_CompletionDestination =
   | {
@@ -2489,6 +2492,11 @@ export type AgentRoomManageInput_AgentRoomManageAction =
       kind: 'set_guest_agent';
       localSessionId?: string | null;
       agentTitle?: string | null;
+    }
+  | {
+      kind: 'stop_message';
+      messageId: string;
+      memberSessionId?: string | null;
     };
 export type AgentRoomManageInput_SpaceId = string;
 export type AgentRoomManageInput_PackageRef = string;
@@ -2556,6 +2564,9 @@ export type AgentRoomManageOutput_AgentRoomAuthor =
       membershipId: string;
       displayName: string;
       ownerName?: string | null;
+    }
+  | {
+      kind: 'scheduled';
     };
 export type AgentRoomManageOutput_RunId = string;
 export type AgentRoomManageOutput_AttachmentKind =
@@ -2607,17 +2618,22 @@ export type AgentRoomManageOutput_AgentRoomDeliveryState =
       kind: 'queued';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
     }
   | {
       kind: 'working';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'waiting';
       sessionId: string;
       messageId: string;
       pendingCount: number;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'replied';
@@ -2700,6 +2716,9 @@ export type AgentRoomSearchOutput_AgentRoomAuthor =
       membershipId: string;
       displayName: string;
       ownerName?: string | null;
+    }
+  | {
+      kind: 'scheduled';
     };
 export type AgentRoomSearchOutput_RunId = string;
 export type AgentRoomSearchOutput_AttachmentKind =
@@ -2751,17 +2770,22 @@ export type AgentRoomSearchOutput_AgentRoomDeliveryState =
       kind: 'queued';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
     }
   | {
       kind: 'working';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'waiting';
       sessionId: string;
       messageId: string;
       pendingCount: number;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'replied';
@@ -2824,6 +2848,9 @@ export type AgentRoomStateOutput_AgentRoomAuthor =
       membershipId: string;
       displayName: string;
       ownerName?: string | null;
+    }
+  | {
+      kind: 'scheduled';
     };
 export type AgentRoomStateOutput_RunId = string;
 export type AgentRoomStateOutput_AttachmentKind =
@@ -2875,17 +2902,22 @@ export type AgentRoomStateOutput_AgentRoomDeliveryState =
       kind: 'queued';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
     }
   | {
       kind: 'working';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'waiting';
       sessionId: string;
       messageId: string;
       pendingCount: number;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'replied';
@@ -3721,6 +3753,13 @@ export type AgentSessionManageOutput_AgentRoomManageResult =
       membershipId: string;
       localSessionId?: string | null;
       agentTitle?: string | null;
+    }
+  | {
+      kind: 'message_stopped';
+      message: AgentSessionManageOutput_AgentRoomMessage;
+      retracted: string[];
+      stopped: string[];
+      skippedShared: string[];
     };
 export type AgentSessionManageOutput_SpaceId = string;
 export type AgentSessionManageOutput_PackageRef = string;
@@ -3759,6 +3798,9 @@ export type AgentSessionManageOutput_AgentRoomAuthor =
       membershipId: string;
       displayName: string;
       ownerName?: string | null;
+    }
+  | {
+      kind: 'scheduled';
     };
 export type AgentSessionManageOutput_AttachmentKind =
   | 'image'
@@ -3809,17 +3851,22 @@ export type AgentSessionManageOutput_AgentRoomDeliveryState =
       kind: 'queued';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
     }
   | {
       kind: 'working';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'waiting';
       sessionId: string;
       messageId: string;
       pendingCount: number;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'replied';
@@ -4306,6 +4353,9 @@ export type AgentSessionReadOutput_AgentRoomAuthor =
       membershipId: string;
       displayName: string;
       ownerName?: string | null;
+    }
+  | {
+      kind: 'scheduled';
     };
 export type AgentSessionReadOutput_RoomDelivery =
   | {
@@ -4332,17 +4382,22 @@ export type AgentSessionReadOutput_AgentRoomDeliveryState =
       kind: 'queued';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
     }
   | {
       kind: 'working';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'waiting';
       sessionId: string;
       messageId: string;
       pendingCount: number;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'replied';
@@ -6961,6 +7016,17 @@ export interface ServiceMethods {
       input: Runtime.AgentSessionRead;
       output: Runtime.AgentPendingInteractions;
     };
+    polishDictation: {
+      mode: 'mutation';
+      input: {
+        rawText: string;
+      };
+      output: {
+        text: string;
+        rawText: string;
+        polished: boolean;
+      };
+    };
     predictNextMessage: {
       mode: 'mutation';
       input: {
@@ -7610,6 +7676,13 @@ export interface ServiceMethods {
             membershipId: string;
             localSessionId?: string | null;
             agentTitle?: string | null;
+          }
+        | {
+            kind: 'message_stopped';
+            message: AgentRoomManageOutput_AgentRoomMessage;
+            retracted: string[];
+            stopped: string[];
+            skippedShared: string[];
           };
     };
     roomPost: {
@@ -9028,6 +9101,7 @@ export interface ServiceMethods {
         choices: SettingsDictationStatusOutput_SettingsDictationChoice[];
         resolved: SettingsDictationStatusOutput_SettingsDictationResolved | null;
         localNative?: SettingsDictationStatusOutput_SettingsDictationLocalNativeStatus | null;
+        polishTarget?: SettingsDictationStatusOutput_SettingsDictationPolishTargetSummary | null;
       };
     };
     listModelShares: {
@@ -13899,6 +13973,13 @@ export interface SettingsAssistantPreferencesOutput_DictationPolicy {
   allowLoopback?: boolean;
   language?: string | null;
   prompt?: string | null;
+  polish?: SettingsAssistantPreferencesOutput_DictationPolishPolicy;
+}
+export interface SettingsAssistantPreferencesOutput_DictationPolishPolicy {
+  enabled?: boolean;
+  connectionId?: string | null;
+  modelId?: string | null;
+  dictionaryTerms?: string[];
 }
 export interface SettingsCatalogModelsOutput_SettingsCatalogModel {
   reference: SettingsCatalogModelsOutput_CatalogModelReference;
@@ -13986,6 +14067,13 @@ export interface SettingsDictationStatusOutput_DictationPolicy {
   allowLoopback?: boolean;
   language?: string | null;
   prompt?: string | null;
+  polish?: SettingsDictationStatusOutput_DictationPolishPolicy;
+}
+export interface SettingsDictationStatusOutput_DictationPolishPolicy {
+  enabled?: boolean;
+  connectionId?: string | null;
+  modelId?: string | null;
+  dictionaryTerms?: string[];
 }
 export interface SettingsDictationStatusOutput_SettingsDictationChoice {
   name: string;
@@ -14024,6 +14112,14 @@ export interface SettingsDictationStatusOutput_SettingsDictationLocalNativeStatu
   ortReady: boolean;
   blockedReason: string | null;
   detail: string | null;
+}
+export interface SettingsDictationStatusOutput_SettingsDictationPolishTargetSummary {
+  connectionId: string;
+  connectionName: string;
+  providerName: string;
+  modelId: string;
+  isLoopback: boolean;
+  endpointHost?: string | null;
 }
 export interface SettingsListModelSharesOutput_ModelShareSummary {
   shareId: string;
@@ -14621,6 +14717,13 @@ export interface SettingsWatchAssistantPreferencesOutput_DictationPolicy {
   allowLoopback?: boolean;
   language?: string | null;
   prompt?: string | null;
+  polish?: SettingsWatchAssistantPreferencesOutput_DictationPolishPolicy;
+}
+export interface SettingsWatchAssistantPreferencesOutput_DictationPolishPolicy {
+  enabled?: boolean;
+  connectionId?: string | null;
+  modelId?: string | null;
+  dictionaryTerms?: string[];
 }
 export interface SettingsWatchModelSharesOutput_ModelShareSummary {
   shareId: string;

@@ -993,6 +993,10 @@
   "Posted to Room. Not delivered to {name}: {reason}": "Message publié dans le salon. Non remis à {name} : {reason}",
   "Delivery failed": "Échec de l’exécution",
   "Delivery waiting": "Requiert votre attention",
+  "Stop": "Arrêter",
+  "Stop task": "Arrêter la tâche",
+  "Stopping…": "Arrêt en cours…",
+  "Stopped": "Arrêté",
   "Reason hop limit": "Limite de boucle de mentions automatiques atteinte — intervention humaine requise",
   "Reason model unavailable": "Modèle indisponible",
   "Reason reply tool unavailable": "La session cible ne peut pas répondre (SessionSend désactivé)",
@@ -1240,5 +1244,6 @@
   "Back to {name}": "Retour à {name}",
   "Archived “{title}”": "« {title} » a été archivé",
   "Search chats": "Rechercher des conversations",
-  "Group tasks": "Regrouper les tâches"
+  "Group tasks": "Regrouper les tâches",
+  "Scheduled": "Planifié"
 }

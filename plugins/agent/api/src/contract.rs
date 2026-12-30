@@ -2256,6 +2256,12 @@ pub enum RoomManageAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_title: Option<String>,
     },
+    StopMessage {
+        #[schemars(length(min = 1))]
+        message_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        member_session_id: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2364,6 +2370,12 @@ pub enum RoomManageResult {
         local_session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_title: Option<String>,
+    },
+    MessageStopped {
+        message: Box<RoomMessage>,
+        retracted: Vec<String>,
+        stopped: Vec<String>,
+        skipped_shared: Vec<String>,
     },
 }
 
@@ -2760,6 +2772,10 @@ pub fn contract() -> Contract {
                         progress: Some(schemars::schema_for!(SampleDelta).into()),
                         ..method::<SampleInput, SampleOutput>(MethodMode::Mutation)
                     },
+                ),
+                (
+                    "polishDictation".into(),
+                    method::<DictationPolishInput, DictationPolishResult>(MethodMode::Mutation),
                 ),
                 (
                     "watchWorkerProgress".into(),

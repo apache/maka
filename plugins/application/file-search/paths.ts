@@ -39,11 +39,7 @@ export function pathLabel(path: string, os: string) {
   const parent = slash < 0 ? '' : path.slice(0, slash);
   return {
     title: path.slice(slash + 1),
-    detail: windows
-      ? /^[A-Za-z]:$/.test(parent)
-        ? path.slice(0, slash + 1)
-        : parent
-      : parent.replace(/^\/Users\/[^/]+/, '~'),
+    detail: windows && /^[A-Za-z]:$/.test(parent) ? path.slice(0, slash + 1) : parent,
   };
 }
 

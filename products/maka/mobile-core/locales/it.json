@@ -993,6 +993,10 @@
   "Posted to Room. Not delivered to {name}: {reason}": "Messaggio pubblicato nella stanza. Non recapitato a {name}: {reason}",
   "Delivery failed": "Esecuzione non riuscita",
   "Delivery waiting": "Richiede attenzione",
+  "Stop": "Interrompi",
+  "Stop task": "Interrompi attività",
+  "Stopping…": "Arresto in corso…",
+  "Stopped": "Interrotto",
   "Reason hop limit": "Limite del ciclo di menzioni automatiche raggiunto — necessario intervento umano",
   "Reason model unavailable": "Modello non disponibile",
   "Reason reply tool unavailable": "La sessione di destinazione non può rispondere (SessionSend disattivato)",
@@ -1240,5 +1244,6 @@
   "Back to {name}": "Torna a {name}",
   "Archived “{title}”": "«{title}» è stata archiviata",
   "Search chats": "Cerca conversazioni",
-  "Group tasks": "Raggruppa attività"
+  "Group tasks": "Raggruppa attività",
+  "Scheduled": "Pianificato"
 }

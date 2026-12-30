@@ -40,8 +40,15 @@ pub(super) const GROUP_WORK: &str = "GroupWork";
 pub(super) const DISMISS_CHOICE: &str = "DismissChoice";
 /// Ends the Turn and waits for events; it has no duration.
 pub(super) const SLEEP: &str = "sleep";
+pub(super) const GET_RUNTIME_SNAPSHOT: &str = super::runtime_snapshot::NAME;
 const SLEEP_RECEIPT: &str = "Turn ended. You will be woken by a user message, a background task result or a scheduled event.";
-pub(super) const TOOLS: [&str; 4] = [SEND_USER, DISMISS_CHOICE, GROUP_WORK, SLEEP];
+pub(super) const TOOLS: [&str; 5] = [
+    SEND_USER,
+    DISMISS_CHOICE,
+    GROUP_WORK,
+    SLEEP,
+    GET_RUNTIME_SNAPSHOT,
+];
 pub(super) const COORDINATION_TOOLS: &[&str] = &[
     "ScheduledTask",
     "DiscoveryMemory",
@@ -479,7 +486,7 @@ fn read_key(session: &str) -> String {
 fn head_key(session: &str) -> String {
     format!("outbox/{session}/head")
 }
-pub(super) fn open_choices_key(session: &str) -> String {
+pub(in crate::owner) fn open_choices_key(session: &str) -> String {
     format!("outbox/{session}/open_choices")
 }
 
@@ -522,6 +529,7 @@ fn message_key(session: &str, sequence: u64) -> String {
 }
 
 mod choices;
+pub(super) use choices::is_baka_choice_expired;
 pub(super) mod delivery;
 mod publication;
 mod wake;
@@ -762,6 +770,12 @@ impl Baka {
                 semantics: ToolSemantics::FinishTurn,
                 handler: ToolHandler::Prepared(self.clone()),
             },
+            ToolRegistration {
+                definition: super::runtime_snapshot::tool_definition(),
+                nesting: ToolNesting::Nestable,
+                semantics: ToolSemantics::Parallel,
+                handler: ToolHandler::Prepared(self.clone()),
+            },
         ]
     }
     async fn read<T: serde::de::DeserializeOwned>(
@@ -856,6 +870,11 @@ impl Baka {
             }
             Err(error) => Err(error),
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::owner) fn storage(&self) -> &Arc<maka_host_runtime::storage::Storage> {
+        &self.storage
     }
 
     pub(super) async fn read_open_choices(
@@ -1547,6 +1566,37 @@ impl ToolPreparer for Baka {
                 return Err(ToolRejection::Unavailable);
             }
             let owner = owner.ok_or(ToolRejection::Unavailable)?;
+            if name == GET_RUNTIME_SNAPSHOT {
+                let _: super::runtime_snapshot::RuntimeSnapshotInput =
+                    serde_json::from_value(input).map_err(invalid)?;
+                owner
+                    .check_baka_invocation(&context)
+                    .await
+                    .map_err(|message| ToolRejection::PreparationFailed { message })?;
+                return Ok(PreparedEffect::new(move |cancellation| {
+                    Box::pin(async move {
+                        if cancellation.is_cancelled() {
+                            return Err(ToolError::Failed(
+                                "GetRuntimeSnapshot call cancelled".into(),
+                            ));
+                        }
+                        owner
+                            .check_baka_invocation(&context)
+                            .await
+                            .map_err(ToolError::Failed)?;
+                        let snapshot = owner
+                            .collect_runtime_snapshot_verified(
+                                &context.execution.session_id,
+                                &cancellation,
+                            )
+                            .await
+                            .map_err(ToolError::Failed)?;
+                        let payload = serde_json::to_value(&snapshot)
+                            .map_err(|error| ToolError::Failed(error.to_string()))?;
+                        Ok(ToolOutput::Json(payload).into())
+                    })
+                }));
+            }
             if name == GROUP_WORK {
                 let group: WorkGroup = serde_json::from_value(input).map_err(invalid)?;
                 let title = group.display_title();
@@ -3356,6 +3406,14 @@ pub(super) fn baka_prompt(
         text.push_str(if notes { "\n" } else { "\n\n" });
         text.push_str(baka_i18n::prompt_scheduled_task(language));
     }
+    if has(GET_RUNTIME_SNAPSHOT) {
+        text.push_str(if notes || has("ScheduledTask") {
+            "\n"
+        } else {
+            "\n\n"
+        });
+        text.push_str(baka_i18n::prompt_runtime_snapshot(language));
+    }
     text
 }
 
@@ -5078,6 +5136,12 @@ mod prompt_tests {
                 .unwrap_or_else(|| panic!("{name} registered"));
             assert!(!tool.definition.description.trim().is_empty(), "{name}");
         }
+        let snapshot = defs
+            .iter()
+            .find(|t| t.definition.name == GET_RUNTIME_SNAPSHOT)
+            .expect("GetRuntimeSnapshot registered");
+        assert_eq!(snapshot.nesting, ToolNesting::Nestable);
+        assert_eq!(snapshot.semantics, ToolSemantics::Parallel);
         let sleep = defs
             .iter()
             .find(|t| t.definition.name == SLEEP)

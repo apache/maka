@@ -486,11 +486,17 @@ impl Owner {
         };
         let automatic_memory_epoch = None;
         let core = if is_baka {
-            baka::baka_prompt(
-                language,
-                allowed_tools.as_deref().unwrap_or_default(),
-                input_modalities,
-            )
+            let exposed: Vec<String> = self
+                .select_catalog_tools(
+                    &selected_catalog.tools,
+                    Some(id),
+                    allowed_tools.as_deref(),
+                    None,
+                )
+                .definitions()
+                .map(|definition| definition.name.clone())
+                .collect();
+            baka::baka_prompt(language, &exposed, input_modalities)
         } else {
             baka::ordinary_prompt(
                 language,

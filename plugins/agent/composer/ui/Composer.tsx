@@ -115,6 +115,7 @@ import {
 import {
   attachDictation,
   DictationBar,
+  DictationLivePreview,
   dictationRetryStatus,
   microphonePermissionKey,
 } from '../../../../products/maka/workbench/app/InlineDictation';
@@ -1408,6 +1409,11 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
               );
             }}
           </Each>
+          <If when={listening() && dictation()?.hasLivePreview()}>
+            <View style={{ paddingBottom: 6 }}>
+              <DictationLivePreview state={dictation()!} />
+            </View>
+          </If>
           <ToolbarCompactProvider value={narrowToolbar}>
             <View
               onLayout={

@@ -993,6 +993,10 @@
   "Posted to Room. Not delivered to {name}: {reason}": "ルームに投稿しました。{name} には届きませんでした：{reason}",
   "Delivery failed": "実行失敗",
   "Delivery waiting": "対応が必要",
+  "Stop": "停止",
+  "Stop task": "タスクを停止",
+  "Stopping…": "停止中…",
+  "Stopped": "停止済み",
   "Reason hop limit": "自動メンションの連鎖上限に達しました — 人間の入力が必要です",
   "Reason model unavailable": "モデルを使用できません",
   "Reason reply tool unavailable": "対象セッションは返信できません（SessionSend が無効）",
@@ -1240,5 +1244,6 @@
   "Back to {name}": "{name} に戻る",
   "Archived “{title}”": "「{title}」をアーカイブしました",
   "Search chats": "会話を検索",
-  "Group tasks": "タスクをまとめる"
+  "Group tasks": "タスクをまとめる",
+  "Scheduled": "予約済み"
 }

@@ -1194,6 +1194,26 @@ async fn continue_room_invite(
             .await
             .unwrap();
         assert!(avatar_att.attachment.is_some());
+        data.write(rooms.post_statement(Post {
+            session: room.into(),
+            id: "compat-room-scheduled".into(),
+            at: UnixMillis(1002),
+            author: RoomAuthor::Scheduled,
+            content: "Compat scheduled message".into(),
+            reply_to: None,
+            mentions: vec![],
+            deliveries: vec![],
+            published_evidence: vec![],
+        }))
+        .await
+        .unwrap();
+        let scheduled = rooms
+            .get(room, "compat-room-scheduled")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(scheduled.author, RoomAuthor::Scheduled);
+        assert_eq!(scheduled.content.text, "Compat scheduled message");
         rooms.revoke_member(&member, None).await.unwrap();
         assert_eq!(
             membership.pending(&data).await.unwrap().unwrap().1,

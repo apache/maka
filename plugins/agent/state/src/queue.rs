@@ -256,6 +256,40 @@ pub fn retract_pending_in_transaction(
     Ok(changed)
 }
 
+/// Retract one pending queue request under a caller-chosen command identity.
+/// Already-cancelled or never-pending requests are idempotent no-ops.
+pub(crate) fn retract_pending_request(
+    c: &Connection,
+    session: &str,
+    request: RequestId,
+    command_id: FactId,
+    at: UnixMillis,
+) -> Result<bool, StoreError> {
+    let is_pending: bool = c
+        .prepare_cached(
+            "SELECT EXISTS(
+                 SELECT 1 FROM agent_queue_items
+                 WHERE session=?1 AND request=?2 AND state='pending'
+             )",
+        )?
+        .query_row(rusqlite::params![session, &request.0], |r| r.get(0))?;
+    if !is_pending {
+        return Ok(false);
+    }
+    let command = QueueCommand {
+        id: command_id,
+        at,
+        expected_revision: sql::revision(c, session)?,
+        edit: QueueEdit::Retract { request },
+    };
+    let (_, changed) = sql::write(c, session, command, Vec::new(), None)?;
+    Ok(changed)
+}
+
+pub(crate) fn derived_fact_id(domain: &[u8], parts: &[&[u8]]) -> FactId {
+    sql::derived_id(domain, parts)
+}
+
 impl QueueStore {
     pub fn new(data: DataWriter) -> Self {
         Self { data }
