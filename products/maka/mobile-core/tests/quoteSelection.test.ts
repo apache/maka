@@ -29,6 +29,8 @@ import {
   lastAnchoredRow,
   replyQuoteRows,
   sentQuoteSource,
+  rowAnchor,
+  sideDraftAnchor,
 } from '../app/screens/chats/quoteSelection.ts';
 import { groupHistoryTurns } from '../app/state/historyTurns.ts';
 import { bakaRows } from '../app/screens/chats/bakaTranscript.ts';
@@ -255,38 +257,52 @@ test('side marks come from the first live question, never a follow-up on a parti
     role: 'user' as const,
     quotes: [{ text: 'same', sourceMessageId: 'body/' + sequence, truncated: false }],
   });
-  const cursor = { position: question(1).position, offset: 0 };
   const page = {
     kind: 'ready' as const,
-    chunks: [question(2)],
-    before: cursor,
-    through: 5,
-    after: null,
+    chunks: [question(65), question(66)],
+    before: null,
+    through: 100,
+    after: { position: question(66).position, offset: 4 },
   };
-  assert.deepEqual(
-    await firstSideQuotes(
+  for (const prefix of [0, 64]) {
+    let seen = 0;
+    const quotes = await firstSideQuotes(
       async (position, through) => {
-        if (position.kind === 'tail') return page;
-        assert.deepEqual(position, { kind: 'before', cursor });
-        assert.equal(through, 5);
-        return { ...page, before: null, chunks: [question(1)] };
+        assert.equal(through, seen ? 100 : null);
+        assert.deepEqual(
+          position,
+          seen
+            ? { kind: 'after', cursor: { position: question(seen).position, offset: 4 } }
+            : { kind: 'after_event', sequence: 0 },
+        );
+        if (seen === prefix) return page;
+        const chunks = Array.from({ length: 8 }, (_, i) => answer('intro', seen + i + 1).first);
+        seen += chunks.length;
+        return { ...page, chunks, after: { position: chunks.at(-1)!.position, offset: 4 } };
       },
       () => true,
-    ),
-    question(1).quotes,
-  );
+    );
+    assert.deepEqual(quotes, question(65).quotes);
+  }
   assert.equal(
     await firstSideQuotes(
       async () => page,
-      () => true,
-    ),
-    undefined,
-  );
-  assert.equal(
-    await firstSideQuotes(
-      async () => ({ ...page, before: null }),
       () => false,
     ),
     undefined,
   );
+});
+
+test('a side question on turn 10 keeps turn 20 until its quote is removed', () => {
+  const quote = (id: number) => ({
+    id,
+    sourceKey: String(id),
+    reference: { text: 'same' },
+    anchor: rowAnchor(answer(String(id), id))!,
+  });
+  const later = quote(20);
+  const selected = quote(10);
+  const source = { kind: 'row' as const, anchor: selected.anchor, preview: 'same' };
+  assert.deepEqual(sideDraftAnchor(source, [later, selected]), later.anchor);
+  assert.deepEqual(sideDraftAnchor(source, []), selected.anchor);
 });

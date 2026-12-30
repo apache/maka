@@ -20,8 +20,12 @@
 import { trimHostWhitespace } from '../../hostText.ts';
 import type { AgentHistoryChunk, AgentHistoryPage, HistoryPosition } from '../../bridge';
 import type { DisplayTurn } from '../../state/historyTurns';
-import type { HistoryRow, SideAnchor } from '../../state/chat';
-import { isCompleteHistoryRow } from '../../state/earlierPages.ts';
+import type { DraftQuote, HistoryRow, SideAnchor } from '../../state/chat';
+import {
+  assertHistoryAdvance,
+  compareHistoryRows,
+  isCompleteHistoryRow,
+} from '../../state/earlierPages.ts';
 
 export type SentQuote = NonNullable<AgentHistoryChunk['quotes']>[number];
 
@@ -100,21 +104,29 @@ export async function firstSideQuotes(
   read: (position: HistoryPosition, through: number | null) => Promise<AgentHistoryPage>,
   current: () => boolean,
 ) {
-  let position: HistoryPosition = { kind: 'tail' };
-  let through: number | null = null;
-  let first: AgentHistoryChunk | undefined;
-  for (let pages = 0; pages < 8; pages++) {
-    const page = await read(position, through);
-    if (!current() || page.kind !== 'ready') return;
+  let page = await read({ kind: 'after_event', sequence: 0 }, null);
+  while (current() && page.kind === 'ready') {
     const user = page.chunks.find(
       (row) => row.position.kind === 'live' && row.role === 'user' && row.offset === 0 && !row.work,
     );
-    if (user) first = user;
-    if (!page.before || page.chunks[0]?.position.kind !== 'live')
-      return first && (first.quotes ?? []);
-    through = page.through;
-    position = { kind: 'before', cursor: page.before };
+    if (user) return user.quotes ?? [];
+    const cursor = page.after;
+    if (!cursor) return;
+    page = await read({ kind: 'after', cursor }, page.through);
+    if (page.kind === 'ready') assertHistoryAdvance(cursor, page.after, page.chunks.length);
   }
+}
+
+export type SideDraftSource =
+  { kind: 'row'; anchor: SideAnchor; preview: string } | { kind: 'tray' };
+
+export function sideDraftAnchor(source: SideDraftSource, quotes: readonly DraftQuote[]) {
+  let latest = source.kind === 'row' ? source.anchor : undefined;
+  for (const { anchor } of quotes) {
+    if (!anchor) return;
+    if (!latest || compareHistoryRows(anchor, latest) > 0) latest = anchor;
+  }
+  return latest;
 }
 
 export const replySource = (row: HistoryRow) =>

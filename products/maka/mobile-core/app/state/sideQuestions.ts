@@ -29,10 +29,15 @@ import {
   type AgentSession,
 } from '../bridge';
 import { tr } from '../locale';
-import { compareHistoryRows, type DraftQuote, type SideAnchor } from './chat';
+import type { DraftQuote } from './chat';
 import { activeHostInfo } from './hostPool';
 import type { ScopedSession, watchSideQuestions } from './sessions';
-import { firstSideQuotes, type SentQuote } from '../screens/chats/quoteSelection';
+import {
+  firstSideQuotes,
+  sideDraftAnchor,
+  type SentQuote,
+  type SideDraftSource,
+} from '../screens/chats/quoteSelection';
 
 export function watchSideQuotes(
   rootId: string,
@@ -93,10 +98,6 @@ export function watchSideQuotes(
   return passages;
 }
 
-export type SideDraftSource =
-  | { kind: 'row'; anchor: SideAnchor; preview: string }
-  | { kind: 'tray' };
-
 export interface SideDraftRequest {
   main: ScopedSession;
   generation: number;
@@ -104,16 +105,6 @@ export interface SideDraftRequest {
   quotes: readonly DraftQuote[];
   catalog: ReturnType<typeof watchSideQuestions>;
   pendingModel: () => Promise<boolean> | undefined;
-}
-
-export function sideDraftAnchor(source: SideDraftSource, quotes: readonly DraftQuote[]) {
-  if (source.kind === 'row') return source.anchor;
-  let latest: SideAnchor | undefined;
-  for (const { anchor } of quotes) {
-    if (!anchor) return;
-    if (!latest || compareHistoryRows(anchor, latest) > 0) latest = anchor;
-  }
-  return latest;
 }
 
 export function createSideDraft(

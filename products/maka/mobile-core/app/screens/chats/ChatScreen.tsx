@@ -157,13 +157,7 @@ import {
   workMemberMenuId,
   workMemberStatusKey,
 } from '../../state/bakaWorkItems';
-import {
-  createSideDraft,
-  watchSideQuotes,
-  sideDraftAnchor,
-  type SideDraftSource,
-  type SideDraftRequest,
-} from '../../state/sideQuestions';
+import { createSideDraft, watchSideQuotes, type SideDraftRequest } from '../../state/sideQuestions';
 import { increaseContrast, largePhoneText, motion, spacing, type } from '../../theme/tokens';
 import {
   Button,
@@ -264,6 +258,8 @@ import {
   replyQuoteRows,
   rowAnchor,
   sentQuoteSource,
+  sideDraftAnchor,
+  type SideDraftSource,
   type SentQuote,
 } from './quoteSelection';
 import { createSpecSessions } from '../../spec/SpecView';
