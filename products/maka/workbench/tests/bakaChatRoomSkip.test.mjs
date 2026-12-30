@@ -46,6 +46,7 @@ import {
 } from '../../../../plugins/shared/userMessagePreview.ts';
 import {
   HistoryRows,
+  activityMessage,
   senderSession,
   canRegenerateFromText,
   historyFollowPosition,
@@ -55,7 +56,7 @@ import {
   chatTurnVisibility,
   userAuthored,
 } from '../app/history.ts';
-import { projectProcessGroups, turnOutcome } from '../app/processGroups.ts';
+import { groupHasAgentMessages, projectProcessGroups, turnOutcome } from '../app/processGroups.ts';
 import { buildTurnNavigationItems } from '../app/turnNavigationCore.ts';
 
 const SESSION = 'baka-session';
@@ -244,6 +245,67 @@ test('discovery openings project as process activity, stay non-regenerable, and 
     ['message', 'process'],
   );
   assert.equal(projected.rowsById.get(projected.entries[1].rowIds[0]), opening);
+});
+
+test('cross_root messages project as process activity without leaking remote senderSession', () => {
+  const human = row('m1', 'Check remote node', 1, {
+    role: 'user',
+    turnId: 't1',
+    attachments: [],
+    hasReferences: false,
+  });
+  const withSession = row('m2', '**Build passed** on remote host', 2, {
+    role: 'user',
+    turnId: 't2',
+    origin: {
+      kind: 'cross_root',
+      rootId: 'root-remote-alpha',
+      sessionId: 'remote-session-42',
+      hopCount: 1,
+    },
+    attachments: [],
+    hasReferences: false,
+  });
+  const rootOnly = row('m3', 'Status ping', 3, {
+    role: 'user',
+    turnId: 't3',
+    origin: {
+      kind: 'cross_root',
+      rootId: 'root-remote-beta',
+      sessionId: null,
+      hopCount: 1,
+    },
+    attachments: [],
+    hasReferences: false,
+  });
+
+  assert.equal(activityMessage(withSession.origin), true);
+  assert.equal(activityMessage(rootOnly.origin), true);
+  assert.equal(senderSession(withSession.origin), null);
+  assert.equal(senderSession(rootOnly.origin), null);
+
+  const history = new HistoryRows();
+  history.put([human, withSession, rootOnly]);
+  assert.deepEqual([...history.senderIds], []);
+  assert.equal(historyFollowTail(history.ordered, 'chat'), human);
+  assert.equal(historyFollowTail([human, withSession], 'conversation'), withSession);
+  assert.equal(canRegenerateFromText(withSession), false);
+  assert.equal(canRegenerateFromText(rootOnly), false);
+
+  const projected = projectProcessGroups({
+    rows: [human, withSession],
+    toolActivity: [],
+    activeTurnId: 't2',
+  });
+  assert.deepEqual(
+    projected.entries.map((entry) => entry.kind),
+    ['message', 'process'],
+  );
+  assert.equal(projected.rowsById.get(projected.entries[1].rowIds[0]), withSession);
+  assert.equal(
+    groupHasAgentMessages(projected.entries[1], (id) => projected.rowsById.get(id)),
+    true,
+  );
 });
 
 test('roomOnlyTurns identifies turns initiated solely by a Room while preserving direct and mixed turns', () => {
