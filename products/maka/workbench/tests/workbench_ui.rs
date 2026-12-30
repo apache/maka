@@ -96,6 +96,8 @@ mod room_plugin_surface;
 mod room_space_escape;
 #[path = "workbench_ui/room_switch_perf.rs"]
 mod room_switch_perf;
+#[path = "workbench_ui/runtime_snapshot_tool_cards.rs"]
+mod runtime_snapshot_tool_cards;
 #[path = "workbench_ui/session_inspector_changes.rs"]
 mod session_inspector_changes;
 #[path = "workbench_ui/settings_scroll_persistence.rs"]

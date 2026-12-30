@@ -1262,5 +1262,6 @@
   "Hide spec source": "隐藏界面源码",
   "Could not display this interface.": "界面暂时无法显示。",
   "Rendering interface…": "正在生成界面…",
-  "Scheduled": "定时消息"
+  "Scheduled": "定时消息",
+  "Check runtime snapshot": "查看运行态快照"
 }
