@@ -25,6 +25,7 @@ import {
   reduceMotion,
   Scroll,
   signal,
+  type Signal,
   Text,
   token,
   View,
@@ -42,6 +43,8 @@ import {
   enabledAccessibilityActions,
   pickPrimaryWorkMember,
   showManualBadge,
+  sortWorkMembers,
+  workMemberMenuId,
   workItemActions,
   workMemberStatusKey,
   type BakaWorkAction,
@@ -257,6 +260,33 @@ function BakaWorkRow(props: {
   );
   const displayMember = computed(() => openTarget() ?? pickPrimaryWorkMember(props.item));
   const unavailable = () => props.item.members.length > 0 && !openTarget();
+  const memberItems = computed(() =>
+    sortWorkMembers(props.item.members).map((member) => {
+      const host = hostById(member.rootId);
+      const status = workMemberStatusKey(member);
+      const connection = activeHostInfo(member.rootId);
+      const hostLabel = host
+        ? [
+            host.hostName,
+            !connection
+              ? tr('Offline')
+              : !hasAgentEndpoint(connection)
+                ? tr('Unavailable')
+                : undefined,
+          ]
+            .filter(Boolean)
+            .join(' · ')
+        : member.rootId === props.rootId
+          ? undefined
+          : tr('Unavailable');
+      return {
+        id: workMemberMenuId(member.rootId, member.sessionId),
+        label: [member.title, hostLabel, status && tr(status)].filter(Boolean).join(' · '),
+        disabled: !isHostReachable(member.rootId),
+        member,
+      };
+    }),
+  );
   const manual = () => showManualBadge(props.item);
   const busy = signal(false);
   const menu = computed(() =>
@@ -401,16 +431,37 @@ function BakaWorkRow(props: {
         }
       >
         {(member) => (
-          <Button
-            testID={'baka-work-row:' + props.item.id}
-            accessibilityLabel={rowLabel()}
-            accessibilityActions={accessibilityActions()}
-            onAccessibilityAction={({ actionName }) => selectMenu(actionName)}
-            onPress={() => props.onOpen(props.item, member())}
-            style={mainStyle}
+          <If
+            when={platform.os === 'ios' && props.item.members.length > 1}
+            else={
+              <Button
+                testID={'baka-work-row:' + props.item.id}
+                accessibilityLabel={rowLabel()}
+                accessibilityActions={accessibilityActions()}
+                onAccessibilityAction={({ actionName }) => selectMenu(actionName)}
+                onPress={() => props.onOpen(props.item, member())}
+                style={mainStyle}
+              >
+                {renderMainBody()}
+              </Button>
+            }
           >
-            {renderMainBody()}
-          </Button>
+            <MenuButton
+              testID={'baka-work-row:' + props.item.id}
+              accessibilityLabel={rowLabel()}
+              accessibilityActions={accessibilityActions()}
+              onAccessibilityAction={({ actionName }) => selectMenu(actionName)}
+              items={memberItems().map(({ id, label, disabled }) => ({ id, label, disabled }))}
+              onSelect={({ id }) => {
+                const target = memberItems().find((entry) => entry.id === id);
+                if (target && !target.disabled && isHostReachable(target.member.rootId))
+                  props.onOpen(props.item, target.member);
+              }}
+              style={mainStyle}
+            >
+              {renderMainBody()}
+            </MenuButton>
+          </If>
         )}
       </If>
       <If when={props.onReference && displayMember()}>
@@ -477,6 +528,7 @@ export function BakaWorkSheet(props: {
 }) {
   const open = signal(true);
   const doneExpanded = signal(false);
+  const collapsed = signal<ReadonlySet<AgentWorkBucket>>(new Set(['done']));
   let action: (() => void) | undefined;
   const finish = (next?: () => void) => {
     if (!open()) return;
@@ -486,6 +538,11 @@ export function BakaWorkSheet(props: {
   const generation = computed(() => activeHostInfo(props.rootId)?.generation);
   const visibleRows = () => {
     const groups = props.groups();
+    if (platform.os === 'ios')
+      return groups.buckets.reduce(
+        (count, group) => count + 1 + (collapsed().has(group.bucket) ? 0 : group.items.length),
+        0,
+      );
     return groups.activeCount + (groups.done ? (doneExpanded() ? groups.done : 1) : 0);
   };
   const detent = () =>
@@ -520,6 +577,7 @@ export function BakaWorkSheet(props: {
         generation={generation}
         groups={props.groups}
         doneExpanded={doneExpanded}
+        collapsed={collapsed}
         onOpen={(item, member) => finish(() => props.onOpenMember(item, member))}
         onReference={
           props.onReference
@@ -537,6 +595,7 @@ export function BakaWorkContent(props: {
   generation: () => number | undefined;
   groups: () => BakaWorkGroups;
   doneExpanded: ReturnType<typeof signal<boolean>>;
+  collapsed?: Signal<ReadonlySet<AgentWorkBucket>>;
   onOpen: (item: AgentWorkItem, member: AgentWorkMember) => void;
   onReference?: (member: AgentWorkMember, title: string) => void;
   onClose: () => void;
@@ -633,7 +692,20 @@ export function BakaWorkContent(props: {
           <Each of={props.groups().buckets} key={(group) => group.bucket}>
             {(group) => {
               const isDone = () => group().bucket === 'done';
-              const expanded = () => !isDone() || props.doneExpanded();
+              const expanded = () =>
+                platform.os === 'ios' && props.collapsed
+                  ? !props.collapsed().has(group().bucket)
+                  : !isDone() || props.doneExpanded();
+              const toggle = () => {
+                if (platform.os === 'ios' && props.collapsed) {
+                  props.collapsed.update((previous) => {
+                    const next = new Set(previous);
+                    if (next.has(group().bucket)) next.delete(group().bucket);
+                    else next.add(group().bucket);
+                    return next;
+                  });
+                } else props.doneExpanded.update((value) => !value);
+              };
               const headerLabel = () =>
                 bakaWorkBucketLabel(group().bucket) +
                 ' (' +
@@ -642,7 +714,7 @@ export function BakaWorkContent(props: {
               return (
                 <View>
                   <If
-                    when={isDone()}
+                    when={isDone() || (platform.os === 'ios' && !!props.collapsed)}
                     else={
                       <Text
                         role="header"
@@ -660,10 +732,10 @@ export function BakaWorkContent(props: {
                     }
                   >
                     <Button
-                      testID="baka-work-done-toggle"
+                      testID={'baka-work-' + group().bucket.replace('_', '-') + '-toggle'}
                       accessibilityLabel={headerLabel()}
                       accessibilityState={{ expanded: expanded() }}
-                      onPress={() => props.doneExpanded.update((value) => !value)}
+                      onPress={toggle}
                       style={{
                         flexDirection: 'row',
                         alignItems: 'center',
@@ -682,7 +754,9 @@ export function BakaWorkContent(props: {
                         role="header"
                         style={{
                           ...type.subheadlineMedium,
-                          color: token('muted-foreground'),
+                          color: token(
+                            group().bucket === 'needs_you' ? 'warning-ink' : 'muted-foreground',
+                          ),
                         }}
                       >
                         {headerLabel()}

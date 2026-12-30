@@ -36,7 +36,7 @@ import { increaseContrast, motion, spacing, type } from '../../theme/tokens';
 import { Button, Icon, StatusDot } from '../../ui';
 
 export type ContextPin = {
-  id: 'goal' | 'family' | 'sides' | `child:${string}`;
+  id: 'goal' | 'baka-work' | 'family' | 'sides' | `child:${string}`;
   title: string;
   detail: string;
   zoomSource?: string;
@@ -187,9 +187,11 @@ export function ChatContext(props: {
                           minWidth: 0,
                         }}
                       >
-                        {props.folded && pin().id.startsWith('child:')
-                          ? pin().detail
-                          : (props.status ?? (props.folded ? pin().detail : props.subtitle))}
+                        {props.folded && pin().id === 'baka-work'
+                          ? ''
+                          : props.folded && pin().id.startsWith('child:')
+                            ? pin().detail
+                            : (props.status ?? (props.folded ? pin().detail : props.subtitle))}
                       </Text>
                     </View>
                     <If when={!props.folded}>

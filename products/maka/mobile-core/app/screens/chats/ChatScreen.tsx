@@ -3488,7 +3488,8 @@ export function ChatScreen(
         ...(canSelect()
           ? [{ id: 'select-messages', label: tr('Select messages'), icon: 'checkmark.circle' }]
           : []),
-        ...(isBaka() && (workGroups().total > 0 || !!hostBakaWorkError(rootId))
+        ...(isBaka() &&
+        (platform.os === 'ios' || workGroups().total > 0 || !!hostBakaWorkError(rootId))
           ? [
               {
                 id: 'baka-work',
@@ -3640,7 +3641,10 @@ export function ChatScreen(
     if (id === 'select-messages') return startSelecting();
     if (id.startsWith('restart-baka:')) return void restartBaka(id);
     if (id === 'baka-work') {
-      if (isBaka() && (workGroups().total > 0 || !!hostBakaWorkError(rootId)))
+      if (
+        isBaka() &&
+        (platform.os === 'ios' || workGroups().total > 0 || !!hostBakaWorkError(rootId))
+      )
         workSheetOpen.set(true);
       return;
     }
@@ -4026,10 +4030,26 @@ export function ChatScreen(
       const items: ContextPin[] = [];
       let working = 0;
       if (pending || ctrl.forking()) return { items, working };
+      const groups = workGroups();
+      const workPin: ContextPin | undefined =
+        platform.os === 'ios' && isBaka() && groups.activeCount && groups.leadItem
+          ? {
+              id: 'baka-work',
+              title:
+                tr('Tasks') +
+                ' · ' +
+                (groups.needsYou
+                  ? tr('{count} needs you', { count: formatCount(groups.needsYou) })
+                  : tr('{count} in progress', { count: formatCount(groups.inProgress) })),
+              detail: groups.leadItem.title,
+            }
+          : undefined;
+      if (workPin && groups.needsYou) items.push(workPin);
       const goal = ctrl.goal.current();
       if (goal && !goal.dismissed) {
         items.push({ id: 'goal', title: goalStatus(goal.status), detail: goal.objective });
       }
+      if (workPin && !groups.needsYou) items.push(workPin);
       // Keep the source card mounted beneath a pushed chat while its catalog watch is paused.
       const children =
         !props.bakaHome &&
@@ -4078,8 +4098,10 @@ export function ChatScreen(
     });
     const resolvedPin = computed(() => {
       const id = selectedPin();
-      if (!id?.startsWith('child:')) return id;
+      if (!id) return undefined;
       const { items } = contextPins();
+      if (!id.startsWith('child:'))
+        return id === 'baka-work' && !items.some((pin) => pin.id === id) ? undefined : id;
       if (items.some((pin) => pin.id === id)) return id;
       return items.some((pin) => pin.id === 'family') ? 'family' : undefined;
     });
@@ -4971,7 +4993,7 @@ export function ChatScreen(
       canUsePinnedPrompts(ctrl.settledObservation()) &&
       !hasInteractions() &&
       !showLatest() &&
-      !workGroups().activeCount &&
+      (platform.os === 'ios' || !workGroups().activeCount) &&
       !hasContent() &&
       !predictionVisible();
     const pendingCount = () => choices().length + inlineInteractions().length;
@@ -4992,7 +5014,11 @@ export function ChatScreen(
       if (top + spacing.rowMinHeight > pageHeight() - transcriptBottom()) return 'down';
     });
     const showPending = () => !!pendingDirection();
-    const showTasks = () => canShowBakaTasksBar() && !showPending() && workGroups().activeCount > 0;
+    const showTasks = () =>
+      platform.os !== 'ios' &&
+      canShowBakaTasksBar() &&
+      !showPending() &&
+      workGroups().activeCount > 0;
     const pendingLabel = () =>
       tr('This chat: {count} awaiting your reply', { count: formatCount(pendingCount()) });
     const jumpToPending = () => {
@@ -5711,12 +5737,19 @@ export function ChatScreen(
                   working={contextPins().working}
                   active={props.active() && lifecycle() === 'active'}
                   folded={folded()}
-                  subtitle={subtitleLine()}
+                  subtitle={
+                    contextPins().items[contextPage()]?.id === 'baka-work'
+                      ? hostName()
+                      : subtitleLine()
+                  }
                   status={foldedStatus()}
                   rootId={rootId}
                   page={contextPage()}
                   onSelect={(id) => selectedPin.set(id)}
-                  onOpen={(id) => selectNavigationAction(id, contextSource(id))}
+                  onOpen={(id) => {
+                    selectedPin.set(id);
+                    selectNavigationAction(id, contextSource(id));
+                  }}
                 />
               </If>
             </View>
