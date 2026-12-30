@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { compositeOver, contrast, withAlpha } from './color.ts';
+import { contrast, layeredColor, resolveFilledAccentText } from './color.ts';
 import type { Look } from './look.ts';
 import { SURFACE_LEVELS, type SurfaceLevel } from './recipes.ts';
 import {
@@ -75,8 +75,9 @@ export type ContrastAuditReport = {
 };
 
 /**
- * Evaluates foreground tokens against every actual semantic surface and state overlay in a
- * `ResolvedTheme`, plus action/accent fills and translucent glass capsule overlays.
+ * Evaluates foreground tokens against every semantic surface using each surface's own foreground
+ * polarity (so mixed-polarity custom chrome never poisons panel checks), plus production-matching
+ * OKLab filled-button hover/press states (including light-mode `C.raised`) and `actionPress`.
  */
 export function auditThemeContrast(
   theme: ResolvedTheme,
@@ -90,9 +91,9 @@ export function auditThemeContrast(
 
   const entries: ContrastAuditEntry[] = [];
   for (const foregroundRole of foregrounds) {
-    const foreground = theme.colors[foregroundRole];
     for (const surfaceLevel of surfaces) {
       const recipe = theme.surfaces[surfaceLevel];
+      const foreground = recipe.foregrounds[foregroundRole];
       for (const state of states) {
         const effectiveSurface = recipe.states[state];
         const ratio = contrast(foreground, effectiveSurface);
@@ -112,59 +113,57 @@ export function auditThemeContrast(
   }
 
   const actionMin = 4.5;
-  const capsuleMin = minimum;
-  const { colors, geometry } = theme;
+  const { colors, dark, highContrast } = theme;
+  const checkAux = (
+    label: string,
+    foreground: string,
+    background: string,
+    min: number,
+  ): ContrastAuxiliaryEntry => {
+    const ratio = contrast(foreground, background);
+    return {
+      label,
+      foreground,
+      background,
+      ratio,
+      minimum: min,
+      pass: ratio + tolerance >= min,
+    };
+  };
+
   const auxiliary: ContrastAuxiliaryEntry[] = [
-    {
-      label: 'onAccent/accent',
-      foreground: colors.onAccent,
-      background: colors.accent,
-      ratio: contrast(colors.onAccent, colors.accent),
-      minimum: actionMin,
-      pass: contrast(colors.onAccent, colors.accent) + tolerance >= actionMin,
-    },
-    {
-      label: 'onAction/action',
-      foreground: colors.onAction,
-      background: colors.action,
-      ratio: contrast(colors.onAction, colors.action),
-      minimum: actionMin,
-      pass: contrast(colors.onAction, colors.action) + tolerance >= actionMin,
-    },
-    {
-      label: 'onAction/actionHover',
-      foreground: colors.onAction,
-      background: colors.actionHover,
-      ratio: contrast(colors.onAction, colors.actionHover),
-      minimum: actionMin,
-      pass: contrast(colors.onAction, colors.actionHover) + tolerance >= actionMin,
-    },
+    checkAux('onAccent/accent', colors.onAccent, colors.accent, actionMin),
+    checkAux('onAction/action', colors.onAction, colors.action, actionMin),
+    checkAux('onAction/actionHover', colors.onAction, colors.actionHover, actionMin),
+    checkAux('onAction/actionPress', colors.onAction, colors.actionPress, actionMin),
   ];
 
-  const capsuleBackdrops: readonly [string, string][] = [
-    ['panel', colors.background],
-    ['group', colors.surface],
-    ['blurredInk', compositeOver(withAlpha(colors.text, 0.5), colors.background)],
-    ['ink', colors.text],
-    ['extreme', theme.dark ? '#ffffff' : '#000000'],
-  ];
-  const capsuleStates: readonly [string, string][] = [
-    ['rest', geometry.capsule.tint],
-    ['hover', geometry.capsule.hoverTint],
-    ['active', geometry.capsule.activeTint],
-  ];
-  for (const [stateName, tint] of capsuleStates) {
-    for (const [backdropName, backdrop] of capsuleBackdrops) {
-      const glass = compositeOver(tint, backdrop);
-      const ratio = contrast(geometry.capsule.text, glass);
-      auxiliary.push({
-        label: `capsule(${stateName})/${backdropName}`,
-        foreground: geometry.capsule.text,
-        background: glass,
-        ratio,
-        minimum: capsuleMin,
-        pass: ratio + tolerance >= capsuleMin,
-      });
+  // Audit static muted/text/secondary on raised in both light and dark modes (light inline uses surface).
+  for (const role of ['text', 'secondary', 'muted'] as const) {
+    auxiliary.push(checkAux(`${role}/raised(rest)`, colors[role], colors.raised, minimum));
+  }
+
+  // Audit production OKLab filled-button hover/press (Feedback.tsx / ui.tsx filledHoverStyle & filledActiveStyle)
+  // across both surface (C.card light) and raised (C.raised / C.card dark).
+  for (const [fillName, fillHex] of [
+    ['surface', colors.surface],
+    ['raised', colors.raised],
+  ] as const) {
+    const filledAccent = resolveFilledAccentText(
+      colors.accentText,
+      fillHex,
+      colors.text,
+      dark,
+      highContrast,
+      minimum,
+    );
+    for (const state of ['rest', 'hover', 'press'] as const) {
+      const bg = layeredColor(fillHex, colors.text, state, dark, highContrast);
+      auxiliary.push(checkAux(`filledText/${fillName}.${state}`, colors.text, bg, minimum));
+      auxiliary.push(
+        checkAux(`filledSecondary/${fillName}.${state}`, colors.secondary, bg, minimum),
+      );
+      auxiliary.push(checkAux(`filledAccent/${fillName}.${state}`, filledAccent, bg, minimum));
     }
   }
 

@@ -35,9 +35,9 @@ import { ColorArea, ColorField, ColorPicker, ColorSlider, Popover, Slider } from
 import { tr } from './locale';
 import { appearance, colorThemes } from './appearance';
 import {
-  contrast,
   darkBackground,
   derivedColors,
+  fixPickedColor,
   fontChoice,
   fontChoices,
   fontFamilies,
@@ -49,9 +49,9 @@ import {
   lookTokens,
   minimumContrast,
   mix,
+  pickedColorContrast,
   pickedColors,
   presetLooks,
-  readable,
   readThemeBlock,
   sameLook,
   hardShadow,
@@ -520,7 +520,7 @@ function ColorRow(props: { color: LookColor; picking: Picking }) {
   const value = computed(() => effective(look(), key));
   const automatic = computed(() => derived && !look().cssVars[mode()][key]);
   const minimum = minimumContrast[key];
-  const ratio = () => contrast(value(), look().cssVars[mode()].background);
+  const ratio = () => pickedColorContrast(look(), mode(), key).ratio;
   // Derived colors are made readable; only a picked one can be too faint.
   const low = computed(() => minimum !== undefined && !automatic() && ratio() < minimum);
   const change = (color: string, save: boolean) => {
@@ -556,10 +556,7 @@ function ColorRow(props: { color: LookColor; picking: Picking }) {
               label={tr('Fix')}
               onPress={() =>
                 appearance.changeLook(
-                  withColor(
-                    key,
-                    readable(value(), appearance.shown().cssVars[mode()].background, minimum!),
-                  ),
+                  withColor(key, fixPickedColor(appearance.shown(), mode(), key, minimum!)),
                   true,
                 )
               }

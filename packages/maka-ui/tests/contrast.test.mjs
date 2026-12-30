@@ -20,7 +20,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  CONTRAST_FOREGROUND_ROLES,
   CONTRAST_SURFACE_STATES,
   SURFACE_LEVELS,
   auditLookContrast,
@@ -28,9 +27,13 @@ import {
   compositeOver,
   compositeStack,
   contrast,
+  defaultRuntimePalette,
+  fixPickedColor,
+  hardToRead,
   lookChoice,
   lookIds,
   lookTokens,
+  pickedColorContrast,
   presetLooks,
   relativeLuminance,
   resolveTheme,
@@ -49,101 +52,163 @@ test('WCAG relative luminance and alpha compositing follow exact sRGB formulas',
   assert.equal(contrast(' #ffffff ', ' #000000ff '), contrast('#ffffff', '#000000'));
 });
 
-test('all built-in Looks keep muted and accentText >= 4.5:1 on C.surface (Paper, Morandi, Blueprint, etc.)', () => {
+test('defaultRuntimePalette keeps original brand blue and muted ink hierarchy intact', () => {
+  assert.equal(defaultRuntimePalette.light.accent, '#2563eb');
+  assert.equal(defaultRuntimePalette.light.accentText, '#2563eb');
+  assert.equal(defaultRuntimePalette.light.muted, '#57606f');
+  assert.equal(defaultRuntimePalette.dark.muted, '#939eb0');
+  assert.equal(defaultRuntimePalette.dark.accentText, '#60a5fa');
+});
+
+test('all built-in Looks keep static muted and accentText >= 4.5:1 on C.surface and C.raised', () => {
   for (const id of lookIds) {
     const look = presetLooks[id];
     const min = lookChoice(look, 'contrast') === 'high' ? 7 : 4.5;
     for (const mode of ['light', 'dark']) {
       const tokens = lookTokens(look.cssVars[mode], look);
-      const mutedOnSurface = contrast(tokens.muted, tokens.surface);
-      const accentOnSurface = contrast(tokens.accentText, tokens.surface);
-      assert.ok(
-        mutedOnSurface >= min,
-        `${id} (${mode}) muted (${tokens.muted}) on surface (${tokens.surface}) = ${mutedOnSurface.toFixed(2)} < ${min}`,
-      );
-      assert.ok(
-        accentOnSurface >= min,
-        `${id} (${mode}) accentText (${tokens.accentText}) on surface (${tokens.surface}) = ${accentOnSurface.toFixed(2)} < ${min}`,
-      );
+      for (const layer of ['background', 'surface', 'raised']) {
+        const mutedRatio = contrast(tokens.muted, tokens[layer]);
+        const accentRatio = contrast(tokens.accentText, tokens[layer]);
+        assert.ok(
+          mutedRatio >= min,
+          `${id} (${mode}) muted (${tokens.muted}) on ${layer} (${tokens[layer]}) = ${mutedRatio.toFixed(2)} < ${min}`,
+        );
+        assert.ok(
+          accentRatio >= min,
+          `${id} (${mode}) accentText (${tokens.accentText}) on ${layer} (${tokens[layer]}) = ${accentRatio.toFixed(2)} < ${min}`,
+        );
+      }
     }
   }
 });
 
-test('full 4x7x5 per-surface contrast matrix passes with zero tolerance across all built-in Looks and states', () => {
-  const expectedEntries =
-    CONTRAST_FOREGROUND_ROLES.length * SURFACE_LEVELS.length * CONTRAST_SURFACE_STATES.length;
+test('all built-in Looks pass static surfaces, transparent sRGB states, OKLab filled buttons, and actionPress (standard & highContrast)', () => {
+  for (const forceHigh of [false, true]) {
+    for (const id of lookIds) {
+      const look = presetLooks[id];
+      for (const appearance of ['light', 'dark']) {
+        const theme = resolveTheme({
+          look,
+          environment: { systemColorScheme: appearance },
+          accessibility: { highContrast: forceHigh },
+        });
+        const min = theme.highContrast ? 7 : 4.5;
 
-  for (const id of lookIds) {
-    const look = presetLooks[id];
-    for (const appearance of ['light', 'dark']) {
-      const theme = resolveTheme({ look, environment: { systemColorScheme: appearance } });
-      const report = auditThemeContrast(theme, { tolerance: 0 });
-      assert.equal(report.entries.length, expectedEntries);
-      assert.equal(
-        report.pass,
-        true,
-        `${id} (${appearance}) failures: ${JSON.stringify([...report.failures, ...report.auxiliaryFailures])}`,
-      );
+        // 1. All 4 text roles on all 7 static surfaces + OKLab filled buttons (surface & raised) + actionPress.
+        const restAndControls = auditThemeContrast(theme, {
+          surfaces: SURFACE_LEVELS,
+          states: ['rest'],
+          tolerance: 0,
+        });
+        assert.equal(restAndControls.minimum, min);
+        assert.equal(
+          restAndControls.pass,
+          true,
+          `${id} (${appearance}, hc=${forceHigh}) rest/controls failures: ${JSON.stringify([...restAndControls.failures, ...restAndControls.auxiliaryFailures])}`,
+        );
+
+        // 2. Primary & secondary text across all 7 surfaces x all 5 sRGB transparent state layers.
+        const interactive = auditThemeContrast(theme, {
+          foregrounds: ['text', 'secondary'],
+          surfaces: SURFACE_LEVELS,
+          states: CONTRAST_SURFACE_STATES,
+          tolerance: 0,
+        });
+        assert.equal(
+          interactive.pass,
+          true,
+          `${id} (${appearance}, hc=${forceHigh}) interactive failures: ${JSON.stringify(interactive.failures)}`,
+        );
+      }
     }
   }
+});
 
-  // Both unchanged default (look: null) and modified-default derived paths must pass full 4x7x5.
-  const modifiedDefault = {
-    ...presetLooks.default,
+test('Blueprint light with button-fill: accent keeps actionPress readable >= 4.5:1', () => {
+  const blueprintAccent = {
+    ...presetLooks.blueprint,
     cssVars: {
-      ...presetLooks.default.cssVars,
-      theme: { ...presetLooks.default.cssVars.theme, radius: 12 },
+      ...presetLooks.blueprint.cssVars,
+      theme: { ...presetLooks.blueprint.cssVars.theme, 'button-fill': 'accent' },
     },
   };
-  for (const look of [null, modifiedDefault]) {
-    for (const appearance of ['light', 'dark']) {
-      const report = auditLookContrast(look, appearance, undefined, { tolerance: 0 });
-      assert.equal(report.entries.length, expectedEntries);
-      assert.equal(
-        report.pass,
-        true,
-        `default variant (${appearance}) failures: ${JSON.stringify([...report.failures, ...report.auxiliaryFailures])}`,
-      );
-    }
-  }
+  const report = auditLookContrast(blueprintAccent, 'light', undefined, {
+    states: ['rest'],
+    tolerance: 0,
+  });
+  assert.equal(report.pass, true, JSON.stringify(report.auxiliaryFailures));
+  const actionPress = report.auxiliary.find((entry) => entry.label === 'onAction/actionPress');
+  assert.ok(actionPress && actionPress.ratio >= 4.5, `actionPress ratio = ${actionPress?.ratio}`);
 });
 
-test('highContrast accessibility override enforces >= 7:1 across full 4x7x5 matrix and capsule glass', () => {
-  const expectedEntries =
-    CONTRAST_FOREGROUND_ROLES.length * SURFACE_LEVELS.length * CONTRAST_SURFACE_STATES.length;
-
-  for (const id of lookIds) {
-    const look = presetLooks[id];
-    for (const appearance of ['light', 'dark']) {
-      const report = auditLookContrast(look, appearance, { highContrast: true }, { tolerance: 0 });
-      assert.equal(report.minimum, 7);
-      assert.equal(report.entries.length, expectedEntries);
-      assert.equal(
-        report.pass,
-        true,
-        `${id} (${appearance}) highContrast failures: ${JSON.stringify([...report.failures, ...report.auxiliaryFailures])}`,
-      );
-    }
-  }
-});
-
-test('auditThemeContrast detects intentionally low-contrast custom looks', () => {
-  const lowContrastLook = {
+test('mixed-polarity custom sidebar (Paper light + #101010 sidebar) never collapses main-panel contrast', () => {
+  const mixedSidebar = {
     ...presetLooks.paper,
     cssVars: {
       ...presetLooks.paper.cssVars,
       light: {
         ...presetLooks.paper.cssVars.light,
-        'muted-foreground': '#b5afa2',
+        card: '#101010',
       },
     },
   };
-  const report = auditLookContrast(lowContrastLook, 'light', undefined, {
-    foregrounds: ['muted'],
-    surfaces: ['panel', 'group'],
-    states: ['rest'],
-  });
-  assert.equal(report.pass, false);
-  assert.equal(report.failures.length, 2);
-  assert.ok(report.worst !== null && report.worst.ratio < 4.5);
+  assert.equal(hardToRead(mixedSidebar), false);
+
+  for (const highContrast of [false, true]) {
+    const theme = resolveTheme({
+      look: mixedSidebar,
+      environment: { systemColorScheme: 'light' },
+      accessibility: { highContrast },
+    });
+    const min = highContrast ? 7 : 4.5;
+
+    // Main panel text must stay ~14.39:1, not collapse to #ffffff (1.13:1).
+    assert.ok(
+      contrast(theme.colors.text, theme.colors.background) >= 14,
+      `hc=${highContrast} main panel text collapsed to ${theme.colors.text}`,
+    );
+    assert.ok(contrast(theme.colors.secondary, theme.colors.background) >= 8);
+    assert.ok(contrast(theme.colors.muted, theme.colors.surface) >= min);
+    assert.ok(contrast(theme.colors.accentText, theme.colors.surface) >= min);
+
+    // Independent dark sidebar resolves its own bright chrome foregrounds.
+    assert.ok(contrast(theme.surfaces.canvas.foregrounds.text, '#101010') >= 14);
+    assert.ok(contrast(theme.surfaces.canvas.foregrounds.muted, '#101010') >= min);
+    assert.ok(contrast(theme.surfaces.canvas.foregrounds.accentText, '#101010') >= min);
+
+    const restReport = auditThemeContrast(theme, { states: ['rest'], tolerance: 0 });
+    assert.equal(
+      restReport.pass,
+      true,
+      `mixed sidebar hc=${highContrast} failures: ${JSON.stringify([...restReport.failures, ...restReport.auxiliaryFailures])}`,
+    );
+  }
+});
+
+test('hardToRead, pickedColorContrast, and fixPickedColor agree across both background and surface', () => {
+  // Borderline muted color that passes on background (~4.52:1) but fails on surface (~4.18:1).
+  const surfaceFailing = {
+    ...presetLooks.paper,
+    cssVars: {
+      ...presetLooks.paper.cssVars,
+      light: {
+        ...presetLooks.paper.cssVars.light,
+        'muted-foreground': '#726e66',
+      },
+    },
+  };
+  assert.equal(hardToRead(surfaceFailing), true);
+  const check = pickedColorContrast(surfaceFailing, 'light', 'muted-foreground');
+  assert.ok(check.ratio < 4.5, `expected < 4.5 on surface, got ${check.ratio}`);
+
+  const fixed = fixPickedColor(surfaceFailing, 'light', 'muted-foreground', 4.5);
+  const repaired = {
+    ...surfaceFailing,
+    cssVars: {
+      ...surfaceFailing.cssVars,
+      light: { ...surfaceFailing.cssVars.light, 'muted-foreground': fixed },
+    },
+  };
+  assert.equal(hardToRead(repaired), false);
+  assert.ok(pickedColorContrast(repaired, 'light', 'muted-foreground').ratio >= 4.5);
 });

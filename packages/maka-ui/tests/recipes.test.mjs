@@ -20,23 +20,21 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  MODAL_RADIUS,
+  MODAL_TERMINAL_RADIUS,
   PILL,
   STATUS_DOT_RADIUS,
   STATUS_DOT_SIZE,
   SURFACE_LEVELS,
-  TOPBAR_CONTROL_SIZE,
-  TOPBAR_SLOT_HEIGHT,
-  TOPBAR_SLOT_INSET,
   capsuleRadius,
   concentricRadius,
-  lookIds,
   outerConcentricRadius,
   presetLooks,
   resolveCornerRadius,
   resolveTheme,
 } from '@maka-agent/ui/tokens';
 
-test('7-level surface hierarchy defines fills, borders, elevations, and state layers cleanly', () => {
+test('7-level surface hierarchy defines fills, borders, elevations, foregrounds, and state layers cleanly', () => {
   const light = resolveTheme({ look: null, environment: { systemColorScheme: 'light' } });
   const dark = resolveTheme({ look: null, environment: { systemColorScheme: 'dark' } });
   assert.deepEqual(Object.keys(light.surfaces), [...SURFACE_LEVELS]);
@@ -61,6 +59,10 @@ test('7-level surface hierarchy defines fills, borders, elevations, and state la
   assert.equal(light.surfaces.inline.background, light.colors.surface);
   assert.equal(dark.surfaces.inline.background, dark.colors.raised);
 
+  // Filled button states use OKLab blending distinct from rest background.
+  assert.notEqual(light.surfaces.group.filledStates.press, light.surfaces.group.background);
+  assert.notEqual(dark.surfaces.inline.filledStates.press, dark.surfaces.inline.background);
+
   // Flat looks omit top highlights while retaining floating drop shadows.
   const paper = resolveTheme({
     look: presetLooks.paper,
@@ -70,7 +72,7 @@ test('7-level surface hierarchy defines fills, borders, elevations, and state la
   assert.ok(paper.surfaces.floating.boxShadow !== null);
 });
 
-test('geometry-aware concentric radius derivation supports Morandi floating, progress bars, and arbitrary insets', () => {
+test('geometry-aware concentric radius derivation supports Morandi floating, modal, progress bars, and arbitrary insets', () => {
   // Morandi floating outer radius = 18, row radius = 12; with 4pt padding concentric inner radius = 14.
   const morandiFloating = resolveCornerRadius(presetLooks.morandi, { kind: 'floating' });
   const morandiRow = resolveCornerRadius(presetLooks.morandi, { kind: 'row' });
@@ -84,6 +86,12 @@ test('geometry-aware concentric radius derivation supports Morandi floating, pro
     }),
     14,
   );
+
+  // Modal dialog radius aligns with ModalDialog.tsx (24 desktop, 12 terminal).
+  assert.equal(MODAL_RADIUS, 24);
+  assert.equal(MODAL_TERMINAL_RADIUS, 12);
+  assert.equal(resolveCornerRadius(presetLooks.default, { kind: 'modal' }), 24);
+  assert.equal(resolveCornerRadius(presetLooks.default, { kind: 'modal', terminal: true }), 12);
 
   // 12pt progress bar naturally resolves to 6pt radius; 6pt status dot to 3pt radius.
   assert.equal(capsuleRadius(12), 6);
@@ -101,28 +109,6 @@ test('geometry-aware concentric radius derivation supports Morandi floating, pro
   assert.equal(outerConcentricRadius(PILL, 4), PILL);
 });
 
-test('topbar geometry locks 36pt slot, 28x28pt controls, and concentric slot radius across looks', () => {
-  assert.equal(TOPBAR_SLOT_HEIGHT, 36);
-  assert.equal(TOPBAR_CONTROL_SIZE, 28);
-  assert.equal(TOPBAR_SLOT_INSET, 4);
-
-  const defaultTheme = resolveTheme({ look: presetLooks.default });
-  assert.equal(defaultTheme.geometry.topbar.slotHeight, 36);
-  assert.equal(defaultTheme.geometry.topbar.controlSize, 28);
-  assert.equal(defaultTheme.geometry.topbar.controlHeight, 28);
-  assert.equal(defaultTheme.geometry.topbar.verticalInset, 4);
-  assert.equal(defaultTheme.geometry.topbar.controlRadius, 8);
-  assert.equal(defaultTheme.geometry.topbar.slotRadius, 12);
-
-  const morandiTheme = resolveTheme({ look: presetLooks.morandi });
-  assert.equal(morandiTheme.geometry.topbar.controlRadius, PILL);
-  assert.equal(morandiTheme.geometry.topbar.slotRadius, PILL);
-
-  const bauhausTheme = resolveTheme({ look: presetLooks.bauhaus });
-  assert.equal(bauhausTheme.geometry.topbar.controlRadius, 0);
-  assert.equal(bauhausTheme.geometry.topbar.slotRadius, 0);
-});
-
 test('status dot recipe enforces 6pt size and 3pt radius across all semantic tones', () => {
   const theme = resolveTheme({
     look: presetLooks.blueprint,
@@ -133,35 +119,5 @@ test('status dot recipe enforces 6pt size and 3pt radius across all semantic ton
     assert.equal(dot.size, 6);
     assert.equal(dot.radius, 3);
     assert.equal(dot.color, theme.colors[tone]);
-  }
-});
-
-test('Look-derived translucent capsule tint tracks active Look tone while staying translucent', () => {
-  const blueprintDark = resolveTheme({
-    look: presetLooks.blueprint,
-    environment: { systemColorScheme: 'dark' },
-  });
-  const paperDark = resolveTheme({
-    look: presetLooks.paper,
-    environment: { systemColorScheme: 'dark' },
-  });
-  assert.notEqual(blueprintDark.geometry.capsule.tint, paperDark.geometry.capsule.tint);
-
-  for (const id of lookIds) {
-    for (const appearance of ['light', 'dark']) {
-      const theme = resolveTheme({
-        look: presetLooks[id],
-        environment: { systemColorScheme: appearance },
-      });
-      const { tint, hoverTint, activeTint } = theme.geometry.capsule;
-      for (const hex of [tint, hoverTint, activeTint]) {
-        assert.match(hex, /^#[0-9a-f]{8}$/, `${id} (${appearance}) translucent hex ${hex}`);
-        assert.notEqual(
-          hex.slice(7, 9),
-          'ff',
-          `${id} (${appearance}) capsule tint must be translucent`,
-        );
-      }
-    }
   }
 });

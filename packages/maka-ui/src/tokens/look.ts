@@ -18,10 +18,12 @@
  */
 
 import {
+  actionPressColorOf,
   compositeOver,
   compositeSurfaceState,
   contrast,
   darkBackground,
+  layeredColor,
   lighten,
   mix,
   paletteTokens,
@@ -213,7 +215,7 @@ export const defaultRuntimePalette = {
     secondary: '#3b4250',
     muted: '#57606f',
     accent: '#2563eb',
-    accentText: '#1f55cd',
+    accentText: '#2563eb',
   },
   dark: {
     background: '#141922',
@@ -222,9 +224,9 @@ export const defaultRuntimePalette = {
     sidebar: '#0b0e14',
     text: '#eceff5',
     secondary: '#c0c8d4',
-    muted: '#a3adbc',
+    muted: '#939eb0',
     accent: '#60a5fa',
-    accentText: '#72affb',
+    accentText: '#60a5fa',
   },
 };
 
@@ -391,6 +393,12 @@ export const sameAppearance = (a: Look, b: Look): boolean =>
   lookChoice(a, 'contrast') === lookChoice(b, 'contrast') &&
   lookChoice(a, 'button-fill') === lookChoice(b, 'button-fill');
 
+export const sameLookColors = (a: Look, b: Look): boolean =>
+  sameColors(a.cssVars.light, b.cssVars.light) &&
+  sameColors(a.cssVars.dark, b.cssVars.dark) &&
+  lookChoice(a, 'contrast') === lookChoice(b, 'contrast') &&
+  lookChoice(a, 'button-fill') === lookChoice(b, 'button-fill');
+
 export const sameLook = (a: Look | null, b: Look | null): boolean =>
   a === b || (!!a && !!b && a.base === b.base && sameAppearance(a, b));
 
@@ -549,18 +557,44 @@ export const minimumContrast: Partial<Record<LookColor, number>> = {
   'muted-foreground': 4.5,
 };
 
+/** Worst contrast of a picked text color across `background` and `surface` (shared by `hardToRead` and `ThemeEditor`). */
+export function pickedColorContrast(
+  look: Look,
+  mode: 'light' | 'dark',
+  key: LookColor,
+): { ratio: number; surfaces: readonly [string, string] } {
+  const colors = look.cssVars[mode];
+  const tokens = lookTokens(colors, look);
+  const surfaces: readonly [string, string] = [tokens.background, tokens.surface];
+  const color = colors[key];
+  if (color === undefined) return { ratio: Number.POSITIVE_INFINITY, surfaces };
+  return {
+    ratio: Math.min(contrast(color, surfaces[0]), contrast(color, surfaces[1])),
+    surfaces,
+  };
+}
+
+/** Shifts a picked text color minimally to meet `minimum` on both `background` and `surface`. */
+export function fixPickedColor(
+  look: Look,
+  mode: 'light' | 'dark',
+  key: LookColor,
+  minimum: number,
+): string {
+  const colors = look.cssVars[mode];
+  const { surfaces } = pickedColorContrast(look, mode, key);
+  const color = colors[key] ?? colors.foreground;
+  return readableAcross(color, surfaces, minimum);
+}
+
 export const hardToRead = (look: Look): boolean =>
-  (['light', 'dark'] as const).some((mode) => {
-    const colors = look.cssVars[mode];
-    const tokens = lookTokens(colors, look);
-    return Object.entries(minimumContrast).some(([key, minimum]) => {
-      const color = colors[key as LookColor];
+  (['light', 'dark'] as const).some((mode) =>
+    Object.entries(minimumContrast).some(([key, minimum]) => {
+      const color = look.cssVars[mode][key as LookColor];
       if (color === undefined) return false;
-      return (
-        contrast(color, tokens.background) < minimum! || contrast(color, tokens.surface) < minimum!
-      );
-    });
-  });
+      return pickedColorContrast(look, mode, key as LookColor).ratio < minimum!;
+    }),
+  );
 
 export const scaledRadius = (n: number, r: number): number =>
   Math.min(Math.round((n * r) / defaultShape.radius), Math.max(n, 24));
@@ -613,12 +647,17 @@ export type LookTokens = {
   text: string;
   secondary: string;
   muted: string;
+  sidebarText: string;
+  sidebarSecondary: string;
+  sidebarMuted: string;
+  sidebarAccentText: string;
   accent: string;
   accentHover: string;
   accentText: string;
   onAccent: string;
   action: string;
   actionHover: string;
+  actionPress: string;
   onAction: string;
   brand: string;
   highlight: string;
@@ -665,8 +704,9 @@ function ensureHighContrastHeadroom(content: string, ink: string, dark: boolean)
   const bgPole = dark ? '#000000' : '#ffffff';
   const hasHeadroom = (bg: string): boolean => {
     const raised = dark ? whiteOverlayOn(bg, 0.045) : mix(bg, ink, 0.06);
-    const worst = compositeSurfaceState(raised, pole, 'press', dark, true);
-    return contrast(pole, worst) >= 7.45;
+    const worstSrgb = compositeSurfaceState(raised, pole, 'press', dark, true);
+    const worstOklab = layeredColor(raised, pole, 'press', dark, true);
+    return contrast(pole, worstSrgb) >= 7.45 && contrast(pole, worstOklab) >= 7.45;
   };
   if (hasHeadroom(content)) return content;
   let [low, high] = [0, 1];
@@ -697,32 +737,95 @@ function deriveTokens(colors: LookColors, high: boolean, fill: ButtonFill): Look
     ? whiteOverlayOn(content, high ? 0.08 : 0.12)
     : mix(content, pickedText, high ? 0.1 : 0.14);
 
-  const restSurfaces = [content, sidebar, surface, raised];
-  const expandStates = (ink: string): string[] =>
-    restSurfaces.flatMap((bg) =>
+  // Mixed-polarity custom sidebars (e.g. dark sidebar on Paper light) resolve their own chrome
+  // foregrounds instead of poisoning panel-wide text contrast.
+  const sidebarDark = darkBackground(sidebar);
+  const samePolaritySidebar = sidebarDark === dark && contrast(pickedText, sidebar) >= minimum;
+  const panelStaticSurfaces = [
+    content,
+    ...(content !== pickedContent ? [pickedContent] : []),
+    surface,
+    raised,
+    ...(samePolaritySidebar ? [sidebar] : []),
+  ];
+
+  const expandPanelInteractive = (ink: string): string[] => [
+    ...panelStaticSurfaces.flatMap((bg) =>
       ALL_SURFACE_STATES.map((state) => compositeSurfaceState(bg, ink, state, dark, high)),
-    );
+    ),
+    ...[surface, raised].flatMap((bg) => [
+      layeredColor(bg, ink, 'hover', dark, high),
+      layeredColor(bg, ink, 'press', dark, high),
+    ]),
+  ];
 
   // Iterate until fixed point when high-contrast lifts `text`, since state overlays blend `text`.
   let text = pickedText;
   if (high) {
     for (let pass = 0; pass < 4; pass++) {
-      const next = readableAcross(text, expandStates(text), minimum);
+      const next = readableAcross(text, expandPanelInteractive(text), minimum);
       if (next === text) break;
       text = next;
     }
   }
 
-  const allSurfaceStates = expandStates(text);
+  const panelInteractive = expandPanelInteractive(text);
   const pickedMuted = colors['muted-foreground'];
+  // Static muted ink must read >= minimum on static surfaces; hover/active raises muted labels to secondary/text.
   const muted =
     pickedMuted && !high
       ? pickedMuted
       : readableAcross(
           pickedMuted ?? mix(text, content, dark ? 0.38 : 0.42),
-          allSurfaceStates,
+          panelStaticSurfaces,
           minimum,
         );
+  const secondary = readableAcross(mix(text, muted, 0.5), panelInteractive, minimum);
+  const accentText = readableAcross(accent, panelStaticSurfaces, minimum);
+
+  let sidebarText: string;
+  let sidebarSecondary: string;
+  let sidebarMuted: string;
+  let sidebarAccentText: string;
+  if (
+    samePolaritySidebar &&
+    contrast(text, sidebar) >= minimum &&
+    contrast(muted, sidebar) >= minimum &&
+    contrast(accentText, sidebar) >= minimum
+  ) {
+    sidebarText = text;
+    sidebarSecondary = secondary;
+    sidebarMuted = muted;
+    sidebarAccentText = accentText;
+  } else {
+    const baseSidebarInk = sidebarDark ? '#f2f2f2' : '#141414';
+    const sidebarStates = (ink: string) =>
+      ALL_SURFACE_STATES.map((state) =>
+        compositeSurfaceState(sidebar, ink, state, sidebarDark, high),
+      );
+    let resolvedSidebarText = baseSidebarInk;
+    for (let pass = 0; pass < 4; pass++) {
+      const next = readableAcross(
+        resolvedSidebarText,
+        sidebarStates(resolvedSidebarText),
+        Math.max(minimum, 7),
+      );
+      if (next === resolvedSidebarText) break;
+      resolvedSidebarText = next;
+    }
+    sidebarText = resolvedSidebarText;
+    sidebarMuted = readableAcross(
+      mix(sidebarText, sidebar, sidebarDark ? 0.38 : 0.42),
+      [sidebar],
+      minimum,
+    );
+    sidebarSecondary = readableAcross(
+      mix(sidebarText, sidebarMuted, 0.5),
+      sidebarStates(sidebarText),
+      minimum,
+    );
+    sidebarAccentText = readableAcross(accent, [sidebar], minimum);
+  }
 
   const border =
     colors.border && high
@@ -747,19 +850,23 @@ function deriveTokens(colors: LookColors, high: boolean, fill: ButtonFill): Look
       : `${text}${high ? '4d' : dark ? '12' : '0f'}`,
     pressed,
     text,
-    secondary: mix(text, muted, 0.5),
+    secondary,
     muted,
+    sidebarText,
+    sidebarSecondary,
+    sidebarMuted,
+    sidebarAccentText,
     accent,
     accentHover: lighten(accent, dark ? 0.08 : -0.07),
-    accentText: readableAcross(accent, allSurfaceStates, minimum),
+    accentText,
     onAccent: contrast('#ffffff', accent) >= contrast('#111111', accent) ? '#ffffff' : '#111111',
-    ...actionTokens(fill === 'accent' ? accent : text, content),
+    ...actionTokens(fill === 'accent' ? accent : text, content, dark),
     brand: accent,
     highlight: dark ? '#ffffff11' : mix(content, '#ffffff', 0.6),
   };
 }
 
-function actionTokens(fill: string, content: string) {
+function actionTokens(fill: string, content: string, dark: boolean) {
   const onAction = [content, '#ffffff', '#111111'].reduce((best, color) =>
     contrast(color, fill) > contrast(best, fill) ? color : best,
   );
@@ -769,7 +876,8 @@ function actionTokens(fill: string, content: string) {
       contrast(onAction, '#000000') >= contrast(onAction, '#ffffff') ? '#000000' : '#ffffff';
     actionHover = readable(mix(fill, away, 0.16), onAction, 4.5);
   }
-  return { action: fill, actionHover, onAction };
+  const actionPress = actionPressColorOf(actionHover, onAction, dark, 4.5);
+  return { action: fill, actionHover, actionPress, onAction };
 }
 
 export type SideMarkPalette = {

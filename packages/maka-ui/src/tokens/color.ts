@@ -291,3 +291,45 @@ export const compositeSurfaceState = (
   state === 'rest'
     ? surfaceHex
     : compositeOver(stateOverlayColor(inkColor, state, dark, highContrast), surfaceHex);
+
+/** OKLab state-layer blend for controls that own a solid fill (`ui.tsx` `layered()`). */
+export const layeredColor = (
+  fill: string,
+  inkColor: string,
+  state: StateOverlay | 'rest',
+  dark: boolean,
+  highContrast: boolean,
+): string =>
+  state === 'rest' ? fill : mix(fill, inkColor, stateOverlayAlpha(state, dark, highContrast));
+
+/** Pressed fill for an action button: steps from `actionHover` while holding `minContrast` against `onAction`. */
+export function actionPressColorOf(
+  actionHover: string,
+  onAction: string,
+  dark: boolean,
+  minContrast = 4.5,
+): string {
+  const step = dark ? 0.14 : 0.12;
+  const candidate = mix(actionHover, onAction, step);
+  if (contrast(onAction, candidate) >= minContrast) return candidate;
+  const away =
+    contrast(onAction, '#000000') >= contrast(onAction, '#ffffff') ? '#000000' : '#ffffff';
+  return readable(mix(actionHover, away, step), onAction, minContrast);
+}
+
+/** Accent label color guaranteed readable across a filled button's rest, hover, and OKLab pressed fills. */
+export function resolveFilledAccentText(
+  accentText: string,
+  fill: string,
+  inkColor: string,
+  dark: boolean,
+  highContrast: boolean,
+  minContrast = highContrast ? 7 : 4.5,
+): string {
+  const states = [
+    fill,
+    layeredColor(fill, inkColor, 'hover', dark, highContrast),
+    layeredColor(fill, inkColor, 'press', dark, highContrast),
+  ];
+  return readableAcross(accentText, states, minContrast);
+}

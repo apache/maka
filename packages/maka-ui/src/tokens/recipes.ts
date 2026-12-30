@@ -19,11 +19,9 @@
 
 import {
   alphaHex,
-  compositeOver,
   compositeSurfaceState,
   darkBackground,
-  mix,
-  readableAcross,
+  layeredColor,
   stateOverlayColor,
   withAlpha,
   type StateOverlay,
@@ -55,6 +53,13 @@ export type SurfaceLevel = (typeof SURFACE_LEVELS)[number];
 
 export type ElevationLevel = 0 | 1 | 2 | 3;
 
+export type SurfaceForegrounds = {
+  text: string;
+  secondary: string;
+  muted: string;
+  accentText: string;
+};
+
 export type SurfaceStateColors = {
   rest: string;
   quiet: string;
@@ -71,7 +76,13 @@ export type SurfaceRecipe = {
   elevation: ElevationLevel;
   boxShadow: string | null;
   topHighlight: string | null;
+  foregrounds: SurfaceForegrounds;
   states: SurfaceStateColors;
+  filledStates: {
+    rest: string;
+    hover: string;
+    press: string;
+  };
 };
 
 export type SurfaceHierarchy = Record<SurfaceLevel, SurfaceRecipe>;
@@ -86,6 +97,13 @@ export type SurfaceColorSource = Pick<
   | 'line'
   | 'lineSoft'
   | 'text'
+  | 'secondary'
+  | 'muted'
+  | 'accentText'
+  | 'sidebarText'
+  | 'sidebarSecondary'
+  | 'sidebarMuted'
+  | 'sidebarAccentText'
   | 'highlight'
 >;
 
@@ -106,6 +124,9 @@ export const SURFACE_ELEVATION_LEVEL: Record<SurfaceLevel, ElevationLevel> = {
   floating: 2,
   modal: 3,
 };
+
+export const MODAL_RADIUS = 24;
+export const MODAL_TERMINAL_RADIUS = 12;
 
 function liftedShadow(
   level: 1 | 2 | 3,
@@ -194,15 +215,36 @@ export function resolveSurfaceRecipe(
   const lit = !terminal && lookElevation(options.look) === 'lifted';
   const topHighlight = lit && elevation >= 1 ? `inset 0 1px 0 ${tokens.highlight}` : null;
 
+  const isCanvas = level === 'canvas';
+  const foregrounds: SurfaceForegrounds = isCanvas
+    ? {
+        text: tokens.sidebarText,
+        secondary: tokens.sidebarSecondary,
+        muted: tokens.sidebarMuted,
+        accentText: tokens.sidebarAccentText,
+      }
+    : {
+        text: tokens.text,
+        secondary: tokens.secondary,
+        muted: tokens.muted,
+        accentText: tokens.accentText,
+      };
+  const surfaceDark = isCanvas ? darkBackground(background) : options.dark;
+
   const stateColor = (state: StateOverlay): string => {
     if (terminal) return state === 'press' ? tokens.pressed : tokens.raised;
     return compositeSurfaceState(
       background,
-      tokens.text,
+      foregrounds.text,
       state,
-      options.dark,
+      surfaceDark,
       options.highContrast,
     );
+  };
+
+  const filledColor = (state: 'hover' | 'press'): string => {
+    if (terminal) return state === 'press' ? tokens.pressed : tokens.raised;
+    return layeredColor(background, foregrounds.text, state, surfaceDark, options.highContrast);
   };
 
   return {
@@ -213,12 +255,18 @@ export function resolveSurfaceRecipe(
     elevation,
     boxShadow,
     topHighlight,
+    foregrounds,
     states: {
       rest: background,
       quiet: stateColor('quiet'),
       hover: stateColor('hover'),
       selected: stateColor('selected'),
       press: stateColor('press'),
+    },
+    filledStates: {
+      rest: background,
+      hover: filledColor('hover'),
+      press: filledColor('press'),
     },
   };
 }
@@ -265,7 +313,7 @@ export type CornerRadiusRole =
   | { kind: 'group' }
   | { kind: 'sheet' }
   | { kind: 'floating' }
-  | { kind: 'modal' }
+  | { kind: 'modal'; terminal?: boolean }
   | { kind: 'composer' }
   | { kind: 'concentric'; outer: number; inset: number; minRadius?: number }
   | { kind: 'outerConcentric'; inner: number; inset: number }
@@ -286,7 +334,7 @@ export function resolveCornerRadius(look: Look, role: CornerRadiusRole): number 
     case 'floating':
       return lookRadius(look, 12);
     case 'modal':
-      return lookRadius(look, 14);
+      return lookRadius(look, role.terminal ? MODAL_TERMINAL_RADIUS : MODAL_RADIUS);
     case 'composer':
       return lookRadius(look, 18);
     case 'concentric':
@@ -296,34 +344,6 @@ export function resolveCornerRadius(look: Look, role: CornerRadiusRole): number 
     case 'capsule':
       return capsuleRadius(role.height);
   }
-}
-
-export const TOPBAR_SLOT_HEIGHT = 36;
-export const TOPBAR_CONTROL_SIZE = 28;
-export const TOPBAR_SLOT_INSET = (TOPBAR_SLOT_HEIGHT - TOPBAR_CONTROL_SIZE) / 2;
-export const TOPBAR_CONTROL_PADDING_X = 8;
-
-export type TopbarGeometry = {
-  slotHeight: number;
-  controlSize: number;
-  controlHeight: number;
-  verticalInset: number;
-  controlPaddingX: number;
-  controlRadius: number;
-  slotRadius: number;
-};
-
-export function resolveTopbarGeometry(look: Look, terminal = false): TopbarGeometry {
-  const controlRadius = terminal ? 8 : lookRadius(look, PILL);
-  return {
-    slotHeight: TOPBAR_SLOT_HEIGHT,
-    controlSize: TOPBAR_CONTROL_SIZE,
-    controlHeight: TOPBAR_CONTROL_SIZE,
-    verticalInset: TOPBAR_SLOT_INSET,
-    controlPaddingX: terminal ? 12 : TOPBAR_CONTROL_PADDING_X,
-    controlRadius,
-    slotRadius: terminal ? 8 : outerConcentricRadius(controlRadius, TOPBAR_SLOT_INSET),
-  };
 }
 
 export const STATUS_DOT_SIZE = 6;
@@ -352,70 +372,6 @@ export function resolveStatusDot(tone: StatusDotTone, palette: StatusTonePalette
     radius: STATUS_DOT_RADIUS,
     tone,
     color: palette[tone],
-  };
-}
-
-export type CapsuleTintRecipe = {
-  tint: string;
-  hoverTint: string;
-  activeTint: string;
-  border: string;
-  hoverBorder: string;
-  activeBorder: string;
-  highlight: string;
-  text: string;
-};
-
-/**
- * Derives a Look-harmonious translucent glass capsule palette guaranteed to meet WCAG contrast
- * (>= 4.5:1 standard, >= 7:1 high contrast) over the look's canvas, surfaces, blurred ink, and
- * extreme light/dark backdrops.
- */
-export function resolveCapsuleTint(input: {
-  background: string;
-  surface: string;
-  text: string;
-  dark: boolean;
-  highContrast?: boolean;
-}): CapsuleTintRecipe {
-  const { background, surface, text, dark } = input;
-  const high = Boolean(input.highContrast);
-  const pole = dark ? '#0a0b0e' : '#ffffff';
-  const restBase = mix(dark ? background : surface, pole, dark ? 0.55 : 0.72);
-  const hoverBase = mix(surface, pole, dark ? 0.35 : 0.55);
-  const activeBase = mix(dark ? surface : mix(surface, text, 0.06), pole, dark ? 0.22 : 0.42);
-
-  const alphaRest = high ? (dark ? 0.78 : 0.74) : dark ? 0.62 : 0.56;
-  const alphaHover = high ? (dark ? 0.84 : 0.8) : dark ? 0.68 : 0.64;
-  const alphaActive = high ? (dark ? 0.88 : 0.84) : dark ? 0.72 : 0.7;
-
-  const tint = withAlpha(restBase, alphaRest);
-  const hoverTint = withAlpha(hoverBase, alphaHover);
-  const activeTint = withAlpha(activeBase, alphaActive);
-
-  const minRatio = high ? 7 : 4.5;
-  const backdrops = [
-    background,
-    surface,
-    compositeOver(withAlpha(text, 0.5), background),
-    text,
-    dark ? '#ffffff' : '#000000',
-  ];
-  const compositedGlass = [tint, hoverTint, activeTint].flatMap((layer) =>
-    backdrops.map((backdrop) => compositeOver(layer, backdrop)),
-  );
-  const capsuleText = readableAcross(text, compositedGlass, minRatio);
-
-  const edgePole = dark ? '#ffffff' : '#000000';
-  return {
-    tint,
-    hoverTint,
-    activeTint,
-    border: withAlpha(edgePole, high ? (dark ? 0.32 : 0.24) : dark ? 0.1 : 0.06),
-    hoverBorder: withAlpha(edgePole, high ? (dark ? 0.45 : 0.36) : dark ? 0.18 : 0.12),
-    activeBorder: withAlpha(edgePole, high ? (dark ? 0.55 : 0.44) : dark ? 0.23 : 0.16),
-    highlight: withAlpha('#ffffff', dark ? 0.14 : 0.55),
-    text: capsuleText,
   };
 }
 

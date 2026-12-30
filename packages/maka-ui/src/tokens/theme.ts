@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { contrast, darkBackground } from './color.ts';
+import { actionPressColorOf, contrast, darkBackground } from './color.ts';
 import {
   PILL,
   defaultRuntimePalette,
@@ -27,6 +27,7 @@ import {
   lookTokens,
   presetLooks,
   resolveSansFont,
+  sameLookColors,
   shapeValue,
   unchanged,
   type Elevation,
@@ -35,16 +36,13 @@ import {
   type LookTokens,
 } from './look.ts';
 import {
-  resolveCapsuleTint,
+  resolveCornerRadius,
   resolveStateLayers,
   resolveStatusDot,
   resolveSurfaceHierarchy,
-  resolveTopbarGeometry,
-  type CapsuleTintRecipe,
   type StatusDotRecipe,
   type StatusDotTone,
   type SurfaceHierarchy,
-  type TopbarGeometry,
 } from './recipes.ts';
 
 export type ThemeAppearance = 'light' | 'dark';
@@ -84,13 +82,104 @@ export const FONT_WEIGHTS = {
 } as const;
 
 export const MOTION_TOKENS = {
-  overlayEnter: 150,
-  overlayExit: 100,
-  surface: 180,
+  hoverIn: 120,
+  hoverOut: 200,
+  press: 80,
+  release: 150,
+  pressScale: 0.97,
+  pressScaleIcon: 0.95,
+
+  overlayEnter: 250,
+  overlayExit: 150,
+  panelEnter: 300,
+  panelExit: 200,
+  sheetEnter: 400,
+  sheetExit: 250,
+  toastEnter: 350,
+  toastExit: 250,
+  tooltipDelay: 80,
+  tooltipEnter: 150,
+
+  swapText: 150,
+  swapIcon: 250,
+  slide: 250,
+  collapse: 250,
+
+  listEnter: 250,
+  listExit: 150,
+  listCollapse: 200,
+  stagger: 40,
+
+  indicatorIn: 150,
+  indicatorOut: 100,
+  feedbackDelay: 300,
+  feedbackMin: 500,
+  shake: 280,
+  spin: 800,
+  pulse: 2000,
+
+  ease: 'cubic-bezier(0.22, 1, 0.36, 1)',
+  easeCurve: [0.22, 1, 0.36, 1] as readonly [number, number, number, number],
+  easeExit: 'cubic-bezier(0.22, 1, 0.36, 1)',
+  easePop: 'cubic-bezier(0.34, 1.36, 0.64, 1)',
+  easePopCurve: [0.34, 1.36, 0.64, 1] as readonly [number, number, number, number],
+  easeOut: 'ease-out',
+  easeSwap: 'ease-in-out',
+  easeDrawer: 'cubic-bezier(0.32, 0.72, 0, 1)',
+
   distanceEnter: 4,
-  scaleDropdownIn: 0.96,
-  scaleDropdownOut: 0.98,
+  scaleModal: 0.96,
+  scaleDropdownIn: 0.97,
+  scaleDropdownOut: 0.99,
+  scaleTooltip: 0.98,
 } as const;
+
+export type MotionTokens = {
+  hoverIn: number;
+  hoverOut: number;
+  press: number;
+  release: number;
+  pressScale: number;
+  pressScaleIcon: number;
+  overlayEnter: number;
+  overlayExit: number;
+  panelEnter: number;
+  panelExit: number;
+  sheetEnter: number;
+  sheetExit: number;
+  toastEnter: number;
+  toastExit: number;
+  tooltipDelay: number;
+  tooltipEnter: number;
+  swapText: number;
+  swapIcon: number;
+  slide: number;
+  collapse: number;
+  listEnter: number;
+  listExit: number;
+  listCollapse: number;
+  stagger: number;
+  indicatorIn: number;
+  indicatorOut: number;
+  feedbackDelay: number;
+  feedbackMin: number;
+  shake: number;
+  spin: number;
+  pulse: number;
+  ease: string;
+  easeCurve: readonly [number, number, number, number];
+  easeExit: string;
+  easePop: string;
+  easePopCurve: readonly [number, number, number, number];
+  easeOut: string;
+  easeSwap: string;
+  easeDrawer: string;
+  distanceEnter: number;
+  scaleModal: number;
+  scaleDropdownIn: number;
+  scaleDropdownOut: number;
+  scaleTooltip: number;
+};
 
 export type SemanticPalette = LookTokens & {
   success: string;
@@ -124,10 +213,15 @@ const DEFAULT_STATUS_LIGHT = {
 
 export const DEFAULT_PALETTE_DARK: SemanticPalette = {
   ...defaultRuntimePalette.dark,
+  sidebarText: defaultRuntimePalette.dark.text,
+  sidebarSecondary: defaultRuntimePalette.dark.secondary,
+  sidebarMuted: defaultRuntimePalette.dark.muted,
+  sidebarAccentText: defaultRuntimePalette.dark.accentText,
   accentHover: '#93c5fd',
   onAccent: '#0d1016',
   action: '#eceff5',
   actionHover: '#d5dce7',
+  actionPress: actionPressColorOf('#d5dce7', '#11151d', true),
   onAction: '#11151d',
   brand: '#60a5fa',
   line: '#eceff51c',
@@ -139,10 +233,15 @@ export const DEFAULT_PALETTE_DARK: SemanticPalette = {
 
 export const DEFAULT_PALETTE_LIGHT: SemanticPalette = {
   ...defaultRuntimePalette.light,
+  sidebarText: defaultRuntimePalette.light.text,
+  sidebarSecondary: defaultRuntimePalette.light.secondary,
+  sidebarMuted: defaultRuntimePalette.light.muted,
+  sidebarAccentText: defaultRuntimePalette.light.accentText,
   accentHover: '#1d4ed8',
   onAccent: '#ffffff',
   action: '#141820',
   actionHover: '#2a3140',
+  actionPress: actionPressColorOf('#2a3140', '#ffffff', false),
   onAction: '#ffffff',
   brand: '#2563eb',
   line: '#1418201a',
@@ -223,14 +322,7 @@ export type ResolvedTheme = {
     press: string;
     focusRing: string;
   };
-  motion: {
-    overlayEnter: number;
-    overlayExit: number;
-    surface: number;
-    distanceEnter: number;
-    scaleDropdownIn: number;
-    scaleDropdownOut: number;
-  };
+  motion: MotionTokens;
   typography: {
     fontSizes: Record<keyof typeof FONT_SIZES, number>;
     baseFontWeight: number;
@@ -239,10 +331,9 @@ export type ResolvedTheme = {
   geometry: {
     elevation: Elevation;
     controlRadius: number;
+    modalRadius: number;
     lineWidth: number;
-    topbar: TopbarGeometry;
     statusDots: Record<StatusDotTone, StatusDotRecipe>;
-    capsule: CapsuleTintRecipe;
   };
   nshTheme: NshThemePayload | null;
 };
@@ -350,16 +441,21 @@ export function resolveTheme(input: ResolveThemeInput = {}): ResolvedTheme {
   const fontWeight = clampFontWeight(input.accessibility?.fontWeight);
   const fontFamily = resolveSansFont(normalizedLook, env.os ?? 'macos', env.idiom ?? 'desktop');
 
+  // Preserve hand-tuned defaultPaletteColors when only geometry/font changed on default preset so
+  // editing radius/border-width/shadow never causes a color jump.
+  const usesDefaultPalette =
+    !highContrast &&
+    (terminal ||
+      !normalizedLook ||
+      (normalizedLook.base === 'default' && sameLookColors(normalizedLook, presetLooks.default)));
+
   const statusTokens = dark ? DEFAULT_STATUS_DARK : DEFAULT_STATUS_LIGHT;
-  // Unchanged default in standard mode uses hand-tuned defaultPaletteColors; any custom look or
-  // high-contrast override derives tokens through lookTokens so surface/state contracts hold.
-  const colors: SemanticPalette =
-    !isCustomLook && !highContrast
-      ? defaultPaletteColors(dark)
-      : {
-          ...lookTokens(picked, effectiveLook, { highContrast }),
-          ...statusTokens,
-        };
+  const colors: SemanticPalette = usesDefaultPalette
+    ? defaultPaletteColors(dark)
+    : {
+        ...lookTokens(picked, effectiveLook, { highContrast }),
+        ...statusTokens,
+      };
 
   const surfaces = resolveSurfaceHierarchy(colors, {
     look: normalizedLook,
@@ -370,14 +466,43 @@ export function resolveTheme(input: ResolveThemeInput = {}): ResolvedTheme {
 
   const states = resolveStateLayers(colors, dark, highContrast, terminal);
 
-  const motion = reducedMotion
+  const motion: MotionTokens = reducedMotion
     ? {
+        ...MOTION_TOKENS,
+        hoverIn: 0,
+        hoverOut: 0,
+        press: 0,
+        release: 0,
+        pressScale: 1,
+        pressScaleIcon: 1,
         overlayEnter: 0,
         overlayExit: 0,
-        surface: 0,
+        panelEnter: 0,
+        panelExit: 0,
+        sheetEnter: 0,
+        sheetExit: 0,
+        toastEnter: 0,
+        toastExit: 0,
+        tooltipDelay: 0,
+        tooltipEnter: 0,
+        swapText: 0,
+        swapIcon: 0,
+        slide: 0,
+        collapse: 0,
+        listEnter: 0,
+        listExit: 0,
+        listCollapse: 0,
+        stagger: 0,
+        indicatorIn: 0,
+        indicatorOut: 0,
+        feedbackDelay: 0,
+        feedbackMin: 0,
+        shake: 0,
         distanceEnter: 0,
+        scaleModal: 1,
         scaleDropdownIn: 1,
         scaleDropdownOut: 1,
+        scaleTooltip: 1,
       }
     : { ...MOTION_TOKENS };
 
@@ -392,14 +517,6 @@ export function resolveTheme(input: ResolveThemeInput = {}): ResolvedTheme {
     danger: resolveStatusDot('danger', colors),
     muted: resolveStatusDot('muted', colors),
   };
-
-  const capsule = resolveCapsuleTint({
-    background: colors.background,
-    surface: colors.surface,
-    text: colors.text,
-    dark,
-    highContrast,
-  });
 
   return {
     look: effectiveLook,
@@ -424,10 +541,9 @@ export function resolveTheme(input: ResolveThemeInput = {}): ResolvedTheme {
     geometry: {
       elevation: terminal ? 'flat' : lookElevation(normalizedLook),
       controlRadius: terminal ? 8 : lookRadius(effectiveLook, PILL),
+      modalRadius: resolveCornerRadius(effectiveLook, { kind: 'modal', terminal }),
       lineWidth: terminal ? 1 : shapeValue(effectiveLook, 'border-width'),
-      topbar: resolveTopbarGeometry(effectiveLook, terminal),
       statusDots,
-      capsule,
     },
     nshTheme: terminal
       ? null

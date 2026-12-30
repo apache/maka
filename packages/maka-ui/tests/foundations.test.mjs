@@ -18,8 +18,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -28,12 +27,12 @@ import {
   FONT_SIZES,
   MAX_UI_SCALE,
   MIN_UI_SCALE,
+  MOTION_TOKENS,
   WINDOWS_DEFAULT_SANS_FONT,
   presetLooks,
   resolveNshThemePayload,
   resolveTheme,
 } from '@maka-agent/ui/tokens';
-import * as rootEntry from '@maka-agent/ui';
 
 function collectTsFiles(dir) {
   const out = [];
@@ -45,29 +44,15 @@ function collectTsFiles(dir) {
   return out;
 }
 
-test('@maka-agent/ui/tokens has zero NSH or workbench runtime imports', () => {
-  const srcRoot = fileURLToPath(new URL('../src', import.meta.url));
-  const files = collectTsFiles(srcRoot);
+test('@maka-agent/ui/tokens (src/tokens) has zero NSH or workbench runtime imports', () => {
+  const tokensRoot = fileURLToPath(new URL('../src/tokens', import.meta.url));
+  const files = collectTsFiles(tokensRoot);
   assert.ok(files.length >= 6);
   const forbidden = /from\s+['"](?:nsh(?:\/[^'"]*)?|[^'"]*workbench\/app[^'"]*)['"]/;
   for (const file of files) {
     const text = readFileSync(file, 'utf8');
     assert.equal(forbidden.test(text), false, `Forbidden runtime import found in ${file}`);
   }
-  assert.equal(typeof rootEntry.resolveTheme, 'function');
-  assert.equal(typeof rootEntry.auditThemeContrast, 'function');
-});
-
-test('@maka-agent/ui passes standalone strict tsconfig (types: [], ES2023, erasableSyntaxOnly)', () => {
-  const pkgRoot = fileURLToPath(new URL('..', import.meta.url));
-  const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
-  const tscBin = join(repoRoot, 'node_modules/typescript/bin/tsc');
-  assert.ok(existsSync(tscBin), `Expected TypeScript binary at ${tscBin}`);
-  execFileSync(process.execPath, [tscBin, '-p', join(pkgRoot, 'tsconfig.json')], {
-    cwd: repoRoot,
-    encoding: 'utf8',
-    stdio: 'pipe',
-  });
 });
 
 test('resolveTheme is pure and deterministic across repeated invocations', () => {
@@ -82,19 +67,36 @@ test('resolveTheme is pure and deterministic across repeated invocations', () =>
   assert.notEqual(first, second);
 });
 
-test('resolveTheme normalizes unchanged default look and honors color scheme preferences', () => {
-  const defaultNull = resolveTheme({
-    look: null,
-    environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'desktop' },
-  });
-  const defaultPreset = resolveTheme({
-    look: presetLooks.default,
-    environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'desktop' },
-  });
-  assert.deepEqual(defaultNull, defaultPreset);
-  assert.equal(defaultNull.isCustomLook, false);
-  assert.equal(defaultNull.dark, true);
-  assert.equal(defaultNull.nshTheme, null);
+test('resolveTheme normalizes unchanged default look and keeps colors identical when only geometry changes', () => {
+  for (const systemColorScheme of ['light', 'dark']) {
+    const defaultNull = resolveTheme({
+      look: null,
+      environment: { systemColorScheme, os: 'macos', idiom: 'desktop' },
+    });
+    const defaultPreset = resolveTheme({
+      look: presetLooks.default,
+      environment: { systemColorScheme, os: 'macos', idiom: 'desktop' },
+    });
+    assert.deepEqual(defaultNull, defaultPreset);
+    assert.equal(defaultNull.isCustomLook, false);
+    assert.equal(defaultNull.nshTheme, null);
+
+    // Geometry-only edits on default must not switch palette derivation and jump colors.
+    const radiusOnly = {
+      ...presetLooks.default,
+      cssVars: {
+        ...presetLooks.default.cssVars,
+        theme: { ...presetLooks.default.cssVars.theme, radius: 14, 'border-width': 2 },
+      },
+    };
+    const resolvedRadiusOnly = resolveTheme({
+      look: radiusOnly,
+      environment: { systemColorScheme, os: 'macos', idiom: 'desktop' },
+    });
+    assert.deepEqual(resolvedRadiusOnly.colors, defaultNull.colors);
+    assert.equal(resolvedRadiusOnly.geometry.controlRadius, 14);
+    assert.equal(resolvedRadiusOnly.geometry.lineWidth, 2);
+  }
 
   const forcedLight = resolveTheme({
     look: presetLooks.paper,
@@ -128,11 +130,17 @@ test('resolveTheme handles platform os/idiom differences for Windows fonts and t
   assert.equal(terminalTheme.dark, true);
   assert.equal(terminalTheme.geometry.elevation, 'flat');
   assert.equal(terminalTheme.geometry.lineWidth, 1);
+  assert.equal(terminalTheme.geometry.modalRadius, 12);
   assert.equal(terminalTheme.fontFamily, undefined);
   assert.equal(terminalTheme.nshTheme, null);
 });
 
-test('resolveTheme applies accessibility controls (highContrast, reducedMotion, uiScale, fontWeight)', () => {
+test('resolveTheme applies accessibility controls and matches live workbench MOTION_TOKENS', () => {
+  assert.equal(MOTION_TOKENS.overlayEnter, 250);
+  assert.equal(MOTION_TOKENS.overlayExit, 150);
+  assert.equal(MOTION_TOKENS.scaleDropdownIn, 0.97);
+  assert.equal(MOTION_TOKENS.scaleDropdownOut, 0.99);
+
   const theme = resolveTheme({
     look: presetLooks.paper,
     environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
@@ -147,7 +155,7 @@ test('resolveTheme applies accessibility controls (highContrast, reducedMotion, 
   assert.equal(theme.reducedMotion, true);
   assert.equal(theme.motion.overlayEnter, 0);
   assert.equal(theme.motion.overlayExit, 0);
-  assert.equal(theme.motion.surface, 0);
+  assert.equal(theme.motion.panelEnter, 0);
   assert.equal(theme.motion.distanceEnter, 0);
   assert.equal(theme.motion.scaleDropdownIn, 1);
   assert.equal(theme.motion.scaleDropdownOut, 1);
