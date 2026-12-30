@@ -18,6 +18,7 @@
  */
 
 use super::*;
+use maka_agent_api::contract::cross_root::{WorkerAnswer, WorkerOutcome};
 
 pub(super) const CREATIONS: &str = "work_create/";
 pub(super) const ADOPTIONS: &str = "work_adopt/";
@@ -29,6 +30,30 @@ pub(super) struct BindingIntent {
     manager: String,
     root: String,
     mode: WorkMode,
+}
+
+// An update can contain several finished runs. Stop suppresses publication,
+// but each verified answer still owes a separate, holdable review.
+fn direct_candidate<'a>(
+    answer: &'a WorkerAnswer,
+    current: Option<RunId>,
+    status: Option<&Terminal>,
+    holding: bool,
+    reviews: &mut Vec<(RunId, Terminal)>,
+) -> Option<&'a WorkerOutcome> {
+    let run = answer.run_id;
+    let terminal = match &answer.outcome {
+        WorkerOutcome::Review { terminal } => terminal.clone(),
+        WorkerOutcome::Deliver { .. } => Terminal::Completed,
+    };
+    if current == Some(run) && status != Some(&terminal) {
+        return None;
+    }
+    if !holding && matches!(answer.outcome, WorkerOutcome::Deliver { .. }) {
+        return Some(&answer.outcome);
+    }
+    reviews.push((run, terminal));
+    None
 }
 
 fn intent_key(binding: Uuid, member: Option<&WorkMemberRef>) -> String {
@@ -371,7 +396,7 @@ impl Owner {
         answers: &mut Vec<AppendBakaOutbox>,
         reviews: &mut Vec<(RunId, Terminal)>,
     ) -> Result<bool, String> {
-        use maka_agent_api::contract::cross_root::{Action, DeliveryRequest, WorkerOutcome};
+        use maka_agent_api::contract::cross_root::{Action, DeliveryRequest};
         use maka_agent_state::cross_root::OriginalDirectDispatch;
         let manager = &update.manager_session_id;
         let id = worker.qualified_id();
@@ -445,22 +470,15 @@ impl Owner {
                 reported |= current;
                 continue;
             }
-            let (text, row, through) = match &result.outcome {
-                WorkerOutcome::Review { terminal } => {
-                    if !current || update.snapshot.terminal.as_ref() == Some(terminal) {
-                        reviews.push((run, terminal.clone()));
-                    }
-                    continue;
-                }
-                WorkerOutcome::Deliver { text, row, through } => (text, row, through),
+            let Some(WorkerOutcome::Deliver { text, row, through }) = direct_candidate(
+                result,
+                update.snapshot.run,
+                update.snapshot.terminal.as_ref(),
+                holding,
+                reviews,
+            ) else {
+                continue;
             };
-            if current && update.snapshot.terminal != Some(Terminal::Completed) {
-                continue;
-            }
-            if holding {
-                reviews.push((run, Terminal::Completed));
-                continue;
-            }
             let target = self.current_delivery_target(&caller, &id).await?;
             let Some(target) = target else {
                 reviews.push((run, Terminal::Completed));
@@ -635,4 +653,60 @@ impl Owner {
             }),
         })
     }
+}
+
+#[test]
+fn holding_preserves_each_remote_worker_delivery_for_review() {
+    let missed = WorkerAnswer {
+        original_op_id: Uuid::new_v4(),
+        run_id: RunId::new(),
+        outcome: WorkerOutcome::Review {
+            terminal: Terminal::Failed,
+        },
+    };
+    let latest = WorkerAnswer {
+        original_op_id: Uuid::new_v4(),
+        run_id: RunId::new(),
+        outcome: WorkerOutcome::Deliver {
+            text: "done".into(),
+            through: 1,
+            row: maka_agent_facts::history::HistoryRowAddress::Live {
+                sequence: 1,
+                fact: FactId::new(),
+                item_index: 0,
+            },
+        },
+    };
+    let mut reviews = vec![];
+    for answer in [&missed, &latest] {
+        assert!(
+            direct_candidate(
+                answer,
+                Some(latest.run_id),
+                Some(&Terminal::Completed),
+                true,
+                &mut reviews
+            )
+            .is_none()
+        );
+    }
+    assert_eq!(
+        reviews,
+        [
+            (missed.run_id, Terminal::Failed),
+            (latest.run_id, Terminal::Completed)
+        ]
+    );
+    reviews.clear();
+    assert!(
+        direct_candidate(
+            &latest,
+            Some(latest.run_id),
+            Some(&Terminal::Completed),
+            false,
+            &mut reviews
+        )
+        .is_some()
+    );
+    assert!(reviews.is_empty());
 }

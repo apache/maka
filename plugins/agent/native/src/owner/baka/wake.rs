@@ -271,8 +271,12 @@ impl Baka {
         }
         self.storage
             .batch(vec![Self::mutation(watch_key(worker), revision, &watch)?])
-            .await
-            .map(drop)
+            .await?;
+        // A held notice will not finish a Run to trigger the next wake pass.
+        if !watch.reviews.is_empty() {
+            self.changed.send_replace(());
+        }
+        Ok(())
     }
 }
 
@@ -571,9 +575,6 @@ impl Owner {
                     continue;
                 }
             };
-            let previous = watch.reviewing.len();
-            watch.reviewing.retain(|run| !consumed.contains(run));
-            let reviewed = previous != watch.reviewing.len();
             // A published answer has a durable receipt but no Baka run to consume a notice.
             if let Some(run) = watch.notified
                 && watch.report == Report::Pending
@@ -585,6 +586,9 @@ impl Owner {
             {
                 consumed.insert(run);
             }
+            let previous = watch.reviewing.len();
+            watch.reviewing.retain(|run| !consumed.contains(run));
+            let reviewed = previous != watch.reviewing.len();
             if let Some(remote) = &watch.remote {
                 if remote.manager_session_id != baka {
                     continue;
@@ -615,7 +619,8 @@ impl Owner {
                     let mutation = Baka::mutation(watch_key(&worker), revision, &watch)
                         .map_err(|e| e.to_string())?;
                     match self.baka.storage.batch(vec![mutation]).await {
-                        Ok(_) | Err(StoreError::Conflict { .. }) => (),
+                        Ok(_) => self.baka.changed.send_replace(()),
+                        Err(StoreError::Conflict { .. }) => (),
                         Err(e) => return Err(e.to_string()),
                     }
                     continue;
