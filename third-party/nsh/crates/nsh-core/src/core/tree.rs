@@ -332,6 +332,7 @@ impl<M: TextEngine> Core<M> {
             .replace_child_at_index(parent_layout, layout_pos, old_layout, new_layout);
         self.needs_layout = true;
 
+        self.window_class_readers.remove(&old_key);
         let _ = self.nodes.remove(old_key as usize);
         self.slots.remove(old_id as usize);
         self.layout.remove(old_layout);
@@ -1251,6 +1252,7 @@ impl<M: TextEngine> Core<M> {
         if node.rare().follow.is_some() {
             self.release_follower(key);
         }
+        self.window_class_readers.remove(&key);
         if node.positional.has(Positional::CHILDREN) {
             self.positional_parents.remove(&key);
         }

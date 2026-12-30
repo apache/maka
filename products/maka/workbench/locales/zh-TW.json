@@ -5416,5 +5416,10 @@
   "Set as default Agent": "設為預設 Agent",
   "Page not found: {title}": "找不到頁面：{title}",
   "Multiple pages match {target}": "多個頁面符合 {target}",
-  "{count} matches": "{count} 個符合"
+  "{count} matches": "{count} 個符合",
+  "Whisper Small (CPU · Balanced quality)": "Whisper Small（CPU · 均衡高質）",
+  "Balanced high-quality cross-platform CPU offline recognition via ONNX Runtime, better for Chinese and English mixed speech.": "透過 ONNX Runtime 進行跨平台均衡高質 CPU 離線辨識，中英混說效果更佳。",
+  "Whisper Small (INT8 · MIT)": "Whisper Small (INT8 · MIT)",
+  "Balanced high-quality multilingual on-device recognition (~358 MB).": "多語種離線辨識（約 358 MB）。",
+  "Balanced high-quality multilingual on-device recognition": "多語種離線辨識"
 }

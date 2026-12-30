@@ -60,6 +60,7 @@ import {
   type MenuButtonItem,
 } from 'nsh/base';
 import { InputAccessoryView } from 'nsh/mobile';
+import { trimHostWhitespace } from '../../hostText';
 import { codeBlockOpen } from '../../CodeBlockModal';
 import { citationRowKind, groupCitationItems, mountedCitations } from './inlineCitations';
 import { pendingRequests } from '../../approvalDeck';
@@ -156,12 +157,7 @@ import {
   workMemberMenuId,
   workMemberStatusKey,
 } from '../../state/bakaWorkItems';
-import {
-  createSideDraft,
-  sideDraftAnchor,
-  type SideDraftSource,
-  type SideDraftRequest,
-} from '../../state/sideQuestions';
+import { createSideDraft, watchSideQuotes, type SideDraftRequest } from '../../state/sideQuestions';
 import { increaseContrast, largePhoneText, motion, spacing, type } from '../../theme/tokens';
 import {
   Button,
@@ -198,11 +194,13 @@ import {
 import { DropHighlight, DropSheet } from './ChatDrop';
 import {
   formatInlineMention,
+  isHumanRoomMember,
   roomMemberId,
   roomMentionAt,
   formatGuestAgentName,
   resolveGuestAgentOwner,
 } from '../../../../workbench/app/roomMessage';
+import type { AutomationScope } from '../AutomationsScreen';
 import { roomReply, type RoomReply } from '../../state/roomDraft';
 import type { RoomMember } from '../../state/sessions';
 import { RoomInfoSheet } from './RoomInfoSheet';
@@ -253,6 +251,8 @@ import {
 } from '../../state/sessionMentions';
 import { createSuggestions, SuggestionList } from './ComposerSuggestions';
 import {
+  quoteTurnIndex,
+  passageSources,
   exceedsQuoteLimit,
   foldedReplySegment,
   lastAnchoredRow,
@@ -260,6 +260,8 @@ import {
   replyQuoteRows,
   rowAnchor,
   sentQuoteSource,
+  sideDraftAnchor,
+  type SideDraftSource,
   type SentQuote,
 } from './quoteSelection';
 import { createSpecSessions } from '../../spec/SpecView';
@@ -269,6 +271,9 @@ import {
   draftQuoteHeight,
   HistoryQuotes,
   QuoteReturnButton,
+  QuoteSelectionArea,
+  type Passage,
+  type PassageFocus,
   MessageBody,
   ReplyMarkdown,
   replyExtensions,
@@ -293,6 +298,7 @@ import {
   visibleBakaRead,
   watchBakaTail,
   type BakaOutbox,
+  type BakaPublication,
   type BakaWindow,
 } from './bakaTranscript';
 import { chatDrag } from './chatDrag';
@@ -966,6 +972,7 @@ export function ChatScreen(
     active: Accessor<boolean>;
     covered?: boolean;
     onBack: () => void;
+    onOpenAutomations?: (scope: AutomationScope) => void;
   } & (
     | {
         mainChat?: ScopedSession;
@@ -1328,6 +1335,7 @@ export function ChatScreen(
     const failed = bakaFailure();
     return failed && failed.generation === bakaConnection() && failed.before === bakaCursor();
   };
+  let bakaLoad: Promise<void> | undefined;
   const loadingEarlier = () =>
     ctrl.loadingEarlier() || (bakaCursor() != null && !bakaEarlierFailed());
   effect(() => {
@@ -1337,8 +1345,9 @@ export function ChatScreen(
     let current = true;
     cleanup(() => {
       current = false;
+      bakaLoad = undefined;
     });
-    void untracked(() =>
+    bakaLoad = untracked(() =>
       hostQuery<BakaOutbox>('agent', 'bakaOutbox', { sessionId, before }, rootId, connection),
     )
       .then((older) => {
@@ -1907,6 +1916,12 @@ export function ChatScreen(
       (session) => props.onFamily?.({ kind: 'session', session }),
     );
   };
+  const quoteOrigin = () => ({
+    sessionId,
+    sessionName: resolvedTitle() || assistantName(),
+    capturedAt: Date.now(),
+    truncated: false,
+  });
   const messageQuote = (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) => {
     const reference = historyQuote(row, text, assistantName());
     const anchor = combined
@@ -1914,14 +1929,15 @@ export function ChatScreen(
         ? replyAnchor(combined)
         : undefined
       : rowAnchor(row);
+    if (platform.os === 'ios') reference.source = quoteOrigin();
     if (combined) reference.sourceMessageId = undefined;
     return { sourceKey: row.key, reference, anchor };
   };
-  const appendQuote = (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) =>
-    !ctrl.isRoom() && appendDraftQuotes(rootId, sessionId, [messageQuote(row, text, combined)]);
-  const commentMessage = (row: HistoryRow, text: string) => {
+  const appendQuote = (...args: Parameters<typeof messageQuote>) =>
+    addQuote(messageQuote(...args), false);
+  const commentMessage = (row: HistoryRow, text: string) => commentQuote(messageQuote(row, text));
+  const commentQuote = (quote: Omit<DraftQuote, 'id'>) => {
     if (!canComment()) return;
-    const quote = messageQuote(row, text);
     const existing = findDraftQuote(quotes(), quote);
     if (!existing && quoteLimitReached()) {
       showToast(tr('Quote limit reached ({count})', { count: quoteLimit }));
@@ -1930,9 +1946,11 @@ export function ChatScreen(
     inputRef?.blur();
     quoteNote.set(existing ? { kind: 'edit', quote: existing } : { kind: 'new', quote });
   };
-  const quoteMessage = (...args: Parameters<typeof appendQuote>) => {
-    if (!appendQuote(...args)) return false;
-    hapticSelection();
+  const quoteMessage = (...args: Parameters<typeof messageQuote>) =>
+    addQuote(messageQuote(...args));
+  const addQuote = (quote: Omit<DraftQuote, 'id'>, feedback = true) => {
+    if (ctrl.isRoom() || !appendDraftQuotes(rootId, sessionId, [quote])) return false;
+    if (feedback) hapticSelection();
     return true;
   };
   const sideCatalog =
@@ -1978,9 +1996,7 @@ export function ChatScreen(
           anchor,
           preview: (selection ?? row.text).match(/\S.{0,79}/su)?.[0].replace(/\s+/g, ' ') ?? '',
         },
-        selection
-          ? draftQuote(row.key, historyQuote(row, selection, assistantName()), anchor)
-          : undefined,
+        selection ? draftQuote(row.key, messageQuote(row, selection).reference, anchor) : undefined,
       )
     );
   };
@@ -2021,6 +2037,16 @@ export function ChatScreen(
       list?.kind === 'anchor' ? sideSource(list.key) : zoomSource,
     );
   };
+  const activeSide = signal<string>();
+  effect(() => {
+    if (props.active()) activeSide.set(undefined);
+  });
+  const focusPassage = signal<PassageFocus>();
+  const sideQuotes =
+    platform.os === 'ios' && !pending
+      ? watchSideQuotes(rootId, sideCatalog.sessions, () => canBranch() && props.active())
+      : undefined;
+  const resolvePassage = computed(() => passageSources(turns(), hasMoreBefore()));
   let checkingMain = false;
   const bringBack = async () => {
     const main = props.mainChat;
@@ -2403,7 +2429,7 @@ export function ChatScreen(
 
   type SentTarget = { quote: SentQuote; from: AgentHistoryChunk };
   type QuoteJump =
-    | { kind: 'seeking'; anchor?: SideAnchor; generation: number | undefined }
+    | { kind: 'seeking'; draftId?: number; generation: number | undefined }
     | { kind: 'position'; key: string; offset: number; fromEnd: boolean };
   const quoteJump = signal<QuoteJump | null>(null);
   const cancelJump = () => quoteJump.set(null);
@@ -2942,6 +2968,7 @@ export function ChatScreen(
         onShareFile={shareWorkspaceFile}
         row={props.row}
         citations={props.citations?.markers.get(props.row.key)}
+        passages={passages().get(props.row.key)}
         media={imagesFor(props.row.first)}
         details={
           props.hasReplyMenu && detailsKey(props.turn, props.row) === props.turn.key
@@ -3068,6 +3095,131 @@ export function ChatScreen(
     });
     if (starting && selection.active()) return selection.cancel;
   };
+  const passages = computed(() => {
+    const result = new Map<string, Passage[]>();
+    if (platform.os !== 'ios' || editingLayout()) return result;
+    const add = (key: string, mark: Passage) => {
+      const items = result.get(key);
+      if (items) items.push(mark);
+      else result.set(key, [mark]);
+    };
+    const focus = focusPassage();
+    if (focus?.kind === 'history') {
+      add(focus.sourceKey, {
+        id: 'history',
+        title: tr('Quote'),
+        text: focus.text,
+        active: true,
+        reveal: focus,
+      });
+    }
+    const editing = quoteNote();
+    for (const quote of quotes()) {
+      const { id, sourceKey, reference } = quote;
+      if (
+        reference.isReply ||
+        reference.source?.truncated ||
+        (reference.source && reference.source.sessionId !== sessionId)
+      )
+        continue;
+      const reveal = focus?.kind === 'draft' && focus.id === id ? focus : undefined;
+      add(sourceKey, {
+        id: 'draft/' + id,
+        text: reference.text,
+        title: reference.note ? tr('Edit comment') : tr('Add comment'),
+        active:
+          !!reference.note ||
+          !!reveal ||
+          !!sideDraft ||
+          (editing?.kind === 'edit' && editing.quote.id === id),
+        reveal,
+        press: () => {
+          if (!props.active() || sideDraft?.busy() || ctrl.sending()) return;
+          inputRef?.blur();
+          quoteNote.set({ kind: 'edit', quote });
+        },
+      });
+    }
+    if (canBranch() && sideQuotes) {
+      const loaded = sideQuotes();
+      for (const item of sideCatalog.sessions() ?? []) {
+        for (const [i, quote] of (loaded.get(item.id) ?? []).entries()) {
+          const key = resolvePassage()(quote, sessionId);
+          if (key)
+            add(key, {
+              id: 'side/' + item.id + '/' + i,
+              title: item.title || tr('Side Question'),
+              text: quote.text,
+              active: activeSide() === item.id,
+              press: () => {
+                activeSide.set(item.id);
+                openSide(item);
+              },
+            });
+        }
+      }
+    }
+    return result;
+  });
+  const PublicationBody = (props: { turn: DisplayTurn; publication: BakaPublication }) => {
+    const content = () => (
+      <ReplyMarkdown
+        sessions={specSessions}
+        part={props.publication.part}
+        body={props.publication.text}
+        selectable={platform.os === 'ios' ? undefined : true}
+        passages={passages().get(props.publication.part)}
+        options={{ preserveLineBreaks: true }}
+        styles={{
+          paragraph: { ...type.body, color: token('foreground') },
+        }}
+        onShareFile={shareWorkspaceFile}
+        media={imagesFor(props.turn.first)}
+        onLink={onLink}
+      />
+    );
+    if (platform.os !== 'ios') return content();
+    const anchor = () => {
+      const { position, order, turnId } = props.turn.first;
+      if (ctrl.observation()?.run?.turnId !== turnId) return { position, order };
+    };
+    const quote = (text: string) => ({
+      sourceKey: props.publication.part,
+      anchor: anchor(),
+      reference: {
+        text: trimHostWhitespace(text),
+        label: assistantName(),
+        sourceMessageId: props.publication.part,
+        sourceTurnId: props.turn.first.turnId,
+        source: quoteOrigin(),
+      },
+    });
+    return (
+      <QuoteSelectionArea
+        row={props.publication}
+        quotable
+        selecting={editingLayout()}
+        canQuote={canQuote()}
+        onQuote={(text) => addQuote(quote(text))}
+        onComment={canComment() ? (text) => commentQuote(quote(text)) : undefined}
+        onAskSide={
+          canBranch() && anchor()
+            ? (text) => {
+                const selected = quote(text);
+                if (!selected.anchor) return false;
+                return askSide(
+                  { kind: 'row', anchor: selected.anchor, preview: text.slice(0, 80) },
+                  draftQuote(selected.sourceKey, selected.reference, selected.anchor),
+                );
+              }
+            : undefined
+        }
+      >
+        {content()}
+      </QuoteSelectionArea>
+    );
+  };
+
   const AgentTranscriptItem = (props: {
     turn: DisplayTurn;
     onLocate: (target: SentTarget) => void;
@@ -3526,6 +3678,19 @@ export function ChatScreen(
           ? [{ id: 'files', label: tr('Files & Changes'), icon: 'folder' }]
           : []),
         ...(previewAction ? [previewAction] : []),
+        ...(!pending &&
+        platform.os === 'ios' &&
+        props.onOpenAutomations &&
+        hasAgentEndpoint(activeHostInfo(rootId)) &&
+        (!ctrl.isRoom() || ctrl.roomState())
+          ? [
+              {
+                id: 'automations',
+                label: ctrl.isRoom() ? tr('Scheduled messages') : tr('Automations'),
+                icon: 'clock',
+              },
+            ]
+          : []),
         ...(canSelect()
           ? [{ id: 'select-messages', label: tr('Select messages'), icon: 'checkmark.circle' }]
           : []),
@@ -3676,6 +3841,38 @@ export function ChatScreen(
       void update.then((changed) => {
         if (changed && props.active()) void ctrl.refreshAll();
       });
+      return;
+    }
+    if (id === 'automations') {
+      if (!props.active() || platform.os !== 'ios' || !hasAgentEndpoint(activeHostInfo(rootId)))
+        return;
+      const state = ctrl.roomState();
+      if (ctrl.isRoom()) {
+        if (!state) return;
+        props.onOpenAutomations?.({
+          rootId,
+          sessionId,
+          room: {
+            id: sessionId,
+            title: session().title,
+            members: state.members
+              .filter(
+                (member) =>
+                  !member.unavailable &&
+                  !member.archived &&
+                  !isHumanRoomMember(member) &&
+                  roomMemberId(member) !== sessionId,
+              )
+              .map((member) => ({
+                id: roomMemberId(member),
+                name: memberName(member, members(), { includeGuestFallback: true }),
+              })),
+          },
+        });
+      } else
+        props.onOpenAutomations?.(
+          isBaka() ? { rootId } : { rootId, sessionId, sessionTitle: sessionTitle() },
+        );
       return;
     }
     if (id === 'select-messages') return startSelecting();
@@ -3997,6 +4194,7 @@ export function ChatScreen(
             rootId={rootId}
             choose={props.bakaHome.switchComputer}
             settings={props.bakaHome.settings}
+            onOpenAutomations={(id) => props.onOpenAutomations?.({ rootId: id })}
             status={fitsTitleStatus() ? titleStatus() : null}
           />
         ) : !dropHint() && fitsTitleStatus() && titleStatus() ? (
@@ -4375,6 +4573,7 @@ export function ChatScreen(
     const clearHighlight = () => {
       clearTimeout(highlightTimer);
       highlighted.set(undefined);
+      focusPassage.set(undefined);
     };
     cleanup(() => {
       cancelJump();
@@ -4387,13 +4586,13 @@ export function ChatScreen(
         !props.active() ||
         (jump.kind === 'seeking' &&
           (generation() !== jump.generation ||
-            (jump.anchor && !quotes().some(({ anchor }) => anchor === jump.anchor))))
+            (jump.draftId != null && !quotes().some(({ id }) => id === jump.draftId))))
       )
         cancelJump();
     });
     const locateQuote = async (
       target:
-        | SideAnchor
+        | DraftQuote
         | SentTarget
         | { turnId: string; workerKey: string }
         | { requestId: string },
@@ -4401,27 +4600,59 @@ export function ChatScreen(
       const list = transcriptRef();
       if (!props.active() || !list || quoteJump()?.kind === 'seeking') return;
       const unavailable = () => showToast(tr('Source unavailable'));
-      const anchor = 'position' in target ? target : undefined;
+      const draft = 'reference' in target ? target : undefined;
+      const anchor = draft?.anchor;
       let matches: (row: AgentHistoryChunk) => boolean;
+      let findSource: () => number;
+      let publication: string | undefined;
       if ('workerKey' in target) {
         matches = (row) => row.position.kind === 'live' && row.turnId === target.turnId;
+        findSource = () => turns().findLastIndex((turn) => turn.key === target.workerKey);
       } else if ('requestId' in target) {
         matches = (row) =>
           row.position.kind === 'live' && row.role === 'user' && row.messageId === target.requestId;
-      } else if ('quote' in target) {
-        const source = sentQuoteSource(target.quote, sessionId);
-        if (!source) return unavailable();
-        matches = (row) => source(row) && compareHistoryRows(row, target.from) < 0;
+        findSource = () =>
+          turns().findLastIndex((turn) => turn.role === 'user' && matches(turn.first));
       } else {
-        const address = historyAddressKey(target.position);
-        matches = (row) =>
-          row.offset === 0 &&
-          compareHistoryRows(row, target) === 0 &&
-          historyAddressKey(row.position) === address;
+        const quote: SentQuote =
+          'quote' in target
+            ? target.quote
+            : {
+                text: target.reference.text,
+                sourceMessageId: target.reference.sourceMessageId,
+                sourceTurnId: target.reference.sourceTurnId,
+                sourceSessionId: target.reference.source?.sessionId,
+                truncated: !!target.reference.source?.truncated,
+              };
+        publication =
+          platform.os === 'ios' && quote.sourceMessageId?.startsWith('baka/')
+            ? quote.sourceMessageId
+            : undefined;
+        if (quote.sourceSessionId != null && quote.sourceSessionId !== sessionId)
+          return unavailable();
+        const before = (row: AgentHistoryChunk) =>
+          !('from' in target) || compareHistoryRows(row, target.from) < 0;
+        if (publication) {
+          matches = (row) =>
+            row.position.kind === 'live' &&
+            (!quote.sourceTurnId || row.turnId === quote.sourceTurnId) &&
+            before(row);
+        } else if (anchor) {
+          const address = historyAddressKey(anchor.position);
+          matches = (row) =>
+            row.offset === 0 &&
+            compareHistoryRows(row, anchor) === 0 &&
+            historyAddressKey(row.position) === address;
+        } else {
+          const source = sentQuoteSource(quote, sessionId);
+          if (!source) return unavailable();
+          matches = (row) => source(row) && before(row);
+        }
+        findSource = () => quoteTurnIndex(turns(), matches, publication);
       }
       closeSearch();
       clearHighlight();
-      const pending = { kind: 'seeking', anchor, generation: generation() } as const;
+      const pending = { kind: 'seeking', draftId: draft?.id, generation: generation() } as const;
       const current = () =>
         quoteJump() === pending &&
         generation() === pending.generation &&
@@ -4451,16 +4682,9 @@ export function ChatScreen(
           return order < 0 || (order === 0 && row.offset === 0);
         };
         const head = ctrl.chunks()[0];
-        const findSource = () =>
-          turns().findLastIndex((turn) =>
-            'workerKey' in target
-              ? turn.key === target.workerKey
-              : 'requestId' in target
-                ? turn.role === 'user' && matches(turn.first)
-                : turn.bodies.some(({ first }) => matches(first)),
-          );
         let index = findSource();
-        if (index < 0 && head && hasMoreBefore() && !reached(head)) {
+        const turnLoaded = index < 0 && publication && turns().some(({ first }) => matches(first));
+        if (index < 0 && !turnLoaded && head && hasMoreBefore() && !reached(head)) {
           if (ctrl.loadingEarlier() || ctrl.loading()) return unavailable();
           const loaded = await ctrl.loadEarlier(ctrl.earlierFailed(), {
             seek: { reached, current },
@@ -4471,9 +4695,27 @@ export function ChatScreen(
           if (!ready) return unavailable();
           index = findSource();
         }
+        while (index < 0 && publication && bakaLoad && !bakaEarlierFailed()) {
+          const page = bakaLoad;
+          await page;
+          if (!current()) return;
+          const ready = await list.measureScrollPosition();
+          if (!current()) return;
+          if (!ready) return unavailable();
+          index = findSource();
+          if (page === bakaLoad) break;
+        }
         if (index < 0) return unavailable();
         list.scrollToIndex({ index, viewOffset: transcriptTop(), animated: !reduceMotion() });
         highlighted.set(turns()[index].key);
+        if (platform.os === 'ios') {
+          if (draft) focusPassage.set({ kind: 'draft', id: draft.id });
+          else if ('quote' in target) {
+            const { quote } = target;
+            const sourceKey = resolvePassage()(quote, sessionId);
+            if (sourceKey) focusPassage.set({ kind: 'history', sourceKey, text: quote.text });
+          }
+        }
         highlightTimer = setTimeout(clearHighlight, 1800);
         // Let onScroll detach when the jump actually moves away from the tail.
         if (!origin || !position) return;
@@ -5629,19 +5871,7 @@ export function ChatScreen(
                                       </If>
                                     )}
                                   </If>
-                                  <ReplyMarkdown
-                                    sessions={specSessions}
-                                    part={publication().part}
-                                    body={publication().text}
-                                    selectable
-                                    options={{ preserveLineBreaks: true }}
-                                    styles={{
-                                      paragraph: { ...type.body, color: token('foreground') },
-                                    }}
-                                    onShareFile={shareWorkspaceFile}
-                                    media={imagesFor(turn().first)}
-                                    onLink={onLink}
-                                  />
+                                  <PublicationBody turn={turn()} publication={publication()} />
                                 </>
                               )}
                             </If>

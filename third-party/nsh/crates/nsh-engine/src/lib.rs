@@ -3370,17 +3370,15 @@ fn drive<M: TextEngine + 'static>(driver: &mut Driver<M>, rx: &Receiver<Message>
             let started = driver.state.perf.is_some().then(Instant::now);
             if let Some(message) = message {
                 let until = Instant::now() + COALESCE_LONGEST;
-                if !driver.handle(message, rx) {
-                    return false;
-                }
-                // Coalesce what is already queued into this turn, for a frame
-                // at most: what is still queued then comes after the turn.
-                while Instant::now() < until
-                    && let Ok(message) = rx.try_recv()
-                {
-                    if !driver.handle(message, rx) {
-                        return false;
+                let queued = std::iter::from_fn(|| {
+                    if Instant::now() < until {
+                        rx.try_recv().ok()
+                    } else {
+                        None
                     }
+                });
+                if !driver.handle_queued(std::iter::once(message).chain(queued), rx) {
+                    return false;
                 }
             }
             driver.turn();
@@ -3633,9 +3631,8 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
             with_autorelease_pool(|| {
                 let started = self.driver.state.perf.is_some().then(Instant::now);
                 let queued = self.rx.len();
-                for message in self.rx.try_iter().take(queued) {
-                    self.driver.handle(message, &self.rx);
-                }
+                self.driver
+                    .handle_queued(self.rx.try_iter().take(queued), &self.rx);
                 self.driver.turn();
                 self.driver.state.record_perf(started);
             });
@@ -4673,6 +4670,57 @@ impl<M: TextEngine + 'static> Driver<M> {
             let _ = tx.send(Message::ExtensionUninstallDone(request_id, id, result));
             notify.wake();
         }));
+    }
+
+    fn handle_queued(
+        &mut self,
+        messages: impl Iterator<Item = Message>,
+        rx: &Receiver<Message>,
+    ) -> bool {
+        let mut messages = messages.peekable();
+        let mut pending: Option<(Message, Option<Box<Environment>>)> = None;
+        while let Some(message) = messages.next() {
+            let size = match &message {
+                Message::Resize(size) | Message::RootSize(_, size, _) => Some(*size),
+                _ => None,
+            };
+            let env = size.and_then(|size| {
+                match messages.next_if(|next| {
+                    matches!(next, Message::Environment(e) if e.window == size
+                        && **e == Environment { window: size, ..self.state.environment })
+                }) {
+                    Some(Message::Environment(e)) => Some(e),
+                    _ => None,
+                }
+            });
+            if let Some((prev, old_env)) = pending.take() {
+                let same_root = match (&prev, &message) {
+                    (Message::Resize(_), Message::Resize(_)) => true,
+                    (Message::RootSize(a, _, x), Message::RootSize(b, _, y)) => a == b && x == y,
+                    _ => false,
+                };
+                if same_root && old_env.is_some() == env.is_some() {
+                    note_resize_burst(&mut self.state, nsh_core::time::now());
+                } else {
+                    self.handle(prev, rx);
+                    if let Some(e) = old_env {
+                        self.handle(Message::Environment(e), rx);
+                    }
+                }
+            }
+            if size.is_some() {
+                pending = Some((message, env));
+            } else if !self.handle(message, rx) {
+                return false;
+            }
+        }
+        if let Some((size, env)) = pending {
+            self.handle(size, rx);
+            if let Some(e) = env {
+                self.handle(Message::Environment(e), rx);
+            }
+        }
+        true
     }
 
     /// Handles one message; false on shutdown.
@@ -9788,6 +9836,51 @@ mod paced_bind_frame_tests {
         engine.control().frame();
         engine.pump();
         true
+    }
+
+    #[test]
+    fn resize_bursts_publish_the_latest_size_before_each_press() {
+        let app = r#"
+import { effect, mount, signal, Text, View, windowSize } from "nsh";
+mount(() => {
+  const history = [];
+  const result = signal("ready");
+  effect(() => history.push(windowSize().width));
+  return <View onPress={() => {
+    history.push("press:" + windowSize().width);
+    result.set(history.join(","));
+  }}><Text>{result()}</Text></View>;
+});
+"#;
+        let code = nsh_bundler::compile_module("resize.tsx", app, &[]).unwrap();
+        let mut config = EngineConfig::new(Bundle::source(code));
+        let size = |width| Size::new(Points(width), Points(480.0));
+        config.viewport = size(320.0);
+        config.environment.window = config.viewport;
+        let mut env = config.environment;
+        let seen = Arc::new(Seen::default());
+        let mut engine =
+            LocalEngine::start(config, ApproxTextEngine, FrameSink(seen.clone())).unwrap();
+        let mut texts = FxHashMap::default();
+        let mut button = None;
+        engine.pump();
+        receive(&seen, &mut texts, &mut button);
+        let control = engine.control();
+        for widths in [[400.0, 500.0], [600.0, 700.0], [800.0, 900.0]] {
+            for width in widths {
+                env.window = size(width);
+                env.reduce_motion = width >= 800.0;
+                control.resize(env.window);
+                control.set_environment(env);
+            }
+            control.dispatch_event(button.unwrap(), EventKind::Press, EventPayload::None);
+        }
+        engine.pump();
+        receive(&seen, &mut texts, &mut button);
+        assert_eq!(
+            texts.values().next().unwrap(),
+            "320,500,press:500,700,press:700,800,900,press:900"
+        );
     }
 
     /// Rows pushed while the app is idle, in a turn between two display
