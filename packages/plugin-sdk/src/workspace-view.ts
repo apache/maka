@@ -38,7 +38,9 @@ export interface WorkspaceImagePreview {
   readonly uri: string;
   readonly width: number;
   readonly height: number;
+  readonly title?: string;
   restoreFocus?(): boolean;
+  openFullscreen?(restoreFocus: () => boolean): boolean;
 }
 
 export interface WorkspaceAttachmentPreview {

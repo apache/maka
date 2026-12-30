@@ -312,6 +312,7 @@ export function MessageRow(props: {
   multiSelectId?: () => string;
   /** True only when a message genuinely arrives live after session hydration. */
   isLive?: () => boolean;
+  galleryOwner?: string | (() => string | undefined);
   testID?: string;
 }) {
   const host = useHost();
@@ -529,6 +530,7 @@ export function MessageRow(props: {
         sessionId={props.sessionId}
         row={row}
         sourceId={sourceId()}
+        galleryOwner={props.galleryOwner}
         compact
         fullColor
         text={text}
@@ -638,6 +640,7 @@ export function MessageRow(props: {
                 sessionId={props.sessionId}
                 through={row().metadataThrough ?? through()}
                 position={row().position}
+                galleryOwner={props.galleryOwner}
                 attachments={row().attachments!}
                 preview={previewImage}
                 openAttachment={openAttachment}
@@ -934,6 +937,7 @@ export function MessageRow(props: {
                           sessionId={props.sessionId}
                           row={row}
                           sourceId={sourceId()}
+                          galleryOwner={props.galleryOwner}
                           fillingPrefix={fillingPrefix}
                           openLink={openLink}
                           userScroll={userScroll}
@@ -1296,6 +1300,7 @@ export function MessageRow(props: {
                         sessionId={props.sessionId}
                         through={row().metadataThrough ?? through()}
                         position={row().position}
+                        galleryOwner={props.galleryOwner}
                         attachments={row().attachments!}
                         preview={previewImage}
                         openAttachment={openAttachment}
@@ -1395,6 +1400,7 @@ export function MessageRow(props: {
                           presentation={userPresentation}
                           sourceId={sourceId()}
                           sessionId={props.sessionId}
+                          galleryOwner={props.galleryOwner}
                           virtualized={userMarkdownVirtualized() ? undefined : false}
                           openSession={props.openSession}
                           openLink={openLink}

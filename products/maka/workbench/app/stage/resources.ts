@@ -126,6 +126,7 @@ export type ResourceTab = {
         title?: string;
         externalUrl?: string;
         hostname?: string;
+        openFullscreen?: (restoreFocus: () => boolean) => boolean;
       };
     }
   | { kind: 'media'; sessionId: string; media: MediaPreview }
@@ -801,11 +802,16 @@ export function createResources(
     sessionId: string,
     uri: string,
     restoreFocus?: () => boolean,
-    meta?: { title?: string; externalUrl?: string; hostname?: string },
+    meta?: {
+      title?: string;
+      externalUrl?: string;
+      hostname?: string;
+      openFullscreen?: (restoreFocus: () => boolean) => boolean;
+    },
   ) => {
     if (!admits(sessionId)) return;
     if (deferSelectionLeave(() => showImage(sessionId, uri, restoreFocus, meta))) return;
-    open(sessionId, uri, (instance) => ({
+    const tab = open(sessionId, uri, (instance) => ({
       kind: 'image',
       instance,
       identity: uri,
@@ -815,17 +821,22 @@ export function createResources(
       },
       image: { uri, ...(meta ?? {}) },
     }));
+    if (tab?.kind === 'image' && meta?.openFullscreen) {
+      tab.image.openFullscreen = meta.openFullscreen;
+    }
     const fallback = headerOpener(sessionId);
     opener = () => restoreFocus?.() || fallback();
   };
   const openImage = (image: ImagePreview) => {
     const title = image.title?.trim();
-    showImage(
-      image.source.read.sessionId,
-      image.uri,
-      image.restoreFocus,
-      title ? { title } : undefined,
-    );
+    const meta =
+      title || image.openFullscreen
+        ? {
+            ...(title ? { title } : {}),
+            ...(image.openFullscreen ? { openFullscreen: image.openFullscreen } : {}),
+          }
+        : undefined;
+    showImage(image.source.read.sessionId, image.uri, image.restoreFocus, meta);
   };
   const openAttachment = (attachment: WorkspaceAttachmentPreview) => {
     if (!admits(attachment.sessionId)) return;
@@ -1540,6 +1551,7 @@ export function createResources(
       (tab) => tab.instance === target.instance && tab.sessionId === target.sessionId,
     );
     if (!tab || (tab.kind !== 'image' && tab.kind !== 'file')) return;
+    if (tab.kind === 'image' && tab.image.openFullscreen?.(restoreFocus)) return;
     if (tab.kind === 'image' && tab.image.uri !== target.image.uri) return;
     const state: ImageViewerState = {
       tab,

@@ -36,6 +36,7 @@ import { CodeBlockAction, codeBlockActions } from './codeBlockLook';
 import { ArtifactAttachments, type AttachmentFilePreview } from './Attachments';
 import type { ImagePreview } from './ImageThumbnail';
 import { MarkdownImageView } from './MarkdownImage';
+import { createOccurrenceClaimer, markdownImageId } from './bodyImageGalleryCore';
 import { MermaidView } from './MermaidView';
 import { SpecView, markdownExtensions } from './SpecView';
 import {
@@ -404,6 +405,7 @@ export function BakaReply(props: {
   highlighted?: () => boolean;
   previewImage?(image: ImagePreview): void;
   openAttachment?(attachment: AttachmentFilePreview): void;
+  galleryOwner?: (sequence: number) => string | undefined;
   onSubmitChoice?: BakaChoiceSubmitHandler;
   onDismissChoice?: BakaChoiceDismissHandler;
   openChoices?: () => readonly BakaOpenChoiceLike[];
@@ -683,6 +685,7 @@ export function BakaReply(props: {
                       {(seg) => {
                         const initialSeg = seg();
                         const segKey = initialSeg.key;
+                        const claimer = createOccurrenceClaimer();
                         const matchKey = `${message().sequence}:${segKey}`;
                         cleanup(() => {
                           if (segmentMatches.delete(matchKey)) reportMatches();
@@ -787,7 +790,32 @@ export function BakaReply(props: {
                                       }}
                                       renderImage={
                                         props.sessionId
-                                          ? (image, context) => (
+                                          ? (image, context) => {
+                                              const linked = context.link != null;
+                                              const occurrence = !linked
+                                                ? claimer.claim(image.src)
+                                                : -1;
+                                              if (!linked) {
+                                                cleanup(() =>
+                                                  claimer.release(image.src, occurrence),
+                                                );
+                                              }
+                                              const galleryId = !linked
+                                                ? () => {
+                                                    const owner = props.galleryOwner?.(
+                                                      message().sequence,
+                                                    );
+                                                    return owner
+                                                      ? markdownImageId(
+                                                          owner,
+                                                          segKey,
+                                                          image.src,
+                                                          occurrence,
+                                                        )
+                                                      : undefined;
+                                                  }
+                                                : undefined;
+                                              return (
                                               <Each
                                                 of={[
                                                   props.imageSession?.(image.src) ??
@@ -799,13 +827,15 @@ export function BakaReply(props: {
                                                   <MarkdownImageView
                                                     image={() => image}
                                                     sessionId={id()}
-                                                    linked={context.link != null}
+                                                      linked={linked}
                                                     flow={context.flow}
                                                     lineHeight={context.lineHeight}
+                                                      galleryId={galleryId}
                                                   />
                                                 )}
                                               </Each>
-                                            )
+                                              );
+                                            }
                                           : undefined
                                       }
                                       codeBlockActions={codeBlockActions()}
@@ -1014,6 +1044,7 @@ export function BakaReply(props: {
                   <If when={!!props.sessionId && (message().attachments?.length ?? 0) > 0}>
                     <ArtifactAttachments
                       sessionId={props.sessionId!}
+                      galleryOwner={() => props.galleryOwner?.(message().sequence)}
                       attachments={message().attachments!}
                       preview={props.previewImage}
                       openAttachment={props.openAttachment}

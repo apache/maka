@@ -146,6 +146,12 @@ import { delayed } from './delayed';
 import { LOADING_DELAY_MS, LoadingIndicator } from './Loading';
 import { sessionIdFromLink } from './skillTokenText';
 import { ImageViewer } from './ImageViewer';
+import {
+  BodyImageGalleryProvider,
+  createBodyImageGallery,
+  extractBodyMarkdownSegmentImages,
+} from './bodyImageGallery';
+import { buildBodyImageDescriptors, type BodyImageMessageInput } from './bodyImageGalleryCore';
 import type { AttachmentFilePreview } from './Attachments';
 import type { ImagePreview } from './ImageThumbnail';
 import {
@@ -2206,6 +2212,50 @@ export function RoomTimeline(props: {
   const atEnd = signal(!opensAwayFromTail);
   const throughSignal = signal(0);
   const viewer = signal<ImagePreview | null>(null);
+  const bodyImageEntries = computed(() => {
+    const items: BodyImageMessageInput[] = [];
+    for (const message of messages()) {
+      if (message.deletedAt) continue;
+      const markdownSegments = extractBodyMarkdownSegmentImages(message.content.text, {
+        streaming: false,
+        interactiveBlocks: true,
+      });
+      const attachments =
+        !guest && message.content.attachments.length > 0
+          ? message.content.attachments.map((attachment, index) => ({
+              key: index,
+              name: attachment.name,
+              mimeType: attachment.mimeType,
+              kind: attachment.kind,
+              read: {
+                sessionId: props.sessionId,
+                offset: 0,
+                source: {
+                  kind: 'room' as const,
+                  messageId: message.id,
+                  attachmentIndex: index,
+                },
+              },
+            }))
+          : undefined;
+      if (markdownSegments.length === 0 && (!attachments || attachments.length === 0)) continue;
+      items.push({
+        ownerKey: `room:${message.id}`,
+        sessionId: props.sessionId,
+        markdownSegments,
+        attachments,
+      });
+    }
+    return buildBodyImageDescriptors(items);
+  });
+  const bodyGallery = createBodyImageGallery({
+    host: props.host,
+    entries: bodyImageEntries,
+  });
+  const previewRoomImage = (image: ImagePreview) => {
+    if (image.openFullscreen?.(image.restoreFocus ?? (() => false))) return;
+    viewer.set(image);
+  };
   const membersOpen = signal(false);
   const inspectorOpen = signal(platform.idiom !== 'terminal' && windowSize().width >= 1100);
   const inspectorTab = signal<RoomInspectorTab>('members');
@@ -3772,6 +3822,7 @@ export function RoomTimeline(props: {
   });
 
   return (
+    <BodyImageGalleryProvider value={bodyGallery}>
     <View
       onFocusIn={() => focused.set(true)}
       onFocusOut={() => focused.set(false)}
@@ -3889,7 +3940,13 @@ export function RoomTimeline(props: {
               }}
             >
               <View
-                style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1, minWidth: 0 }}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 8,
+                    flex: 1,
+                    minWidth: 0,
+                  }}
               >
                 <View
                   style={{
@@ -4157,7 +4214,7 @@ export function RoomTimeline(props: {
                           onDelete={() => {}}
                           onOpenAgent={openAgent}
                           onOpenLink={openLink}
-                          onPreviewImage={(image) => viewer.set(image)}
+                            onPreviewImage={previewRoomImage}
                           onOpenAttachment={props.openAttachment}
                           onUserScroll={() => {}}
                         />
@@ -4252,8 +4309,9 @@ export function RoomTimeline(props: {
                       onDelete={deleteMessage}
                       onOpenAgent={openAgent}
                       onOpenLink={openLink}
-                      onPreviewImage={(image) => viewer.set(image)}
+                        onPreviewImage={previewRoomImage}
                       onOpenAttachment={props.openAttachment}
+                        galleryOwner={() => `room:${message().id}`}
                       onUserScroll={() => {}}
                       onStop={!guest ? stopMessage : undefined}
                       isStopping={() => stoppingMessageIds().has(message().id)}
@@ -4582,10 +4640,22 @@ export function RoomTimeline(props: {
           focusStyle={{ borderColor: C.accent }}
         />
         <DialogFooter>
-          <ActionButton label={tr('Cancel')} tone="quiet" onPress={() => editingTopic.set(false)} />
+            <ActionButton
+              label={tr('Cancel')}
+              tone="quiet"
+              onPress={() => editingTopic.set(false)}
+            />
           <ActionButton label={tr('Save')} tone="primary" onPress={() => void saveTopic()} />
         </DialogFooter>
       </ModalDialog>
+
+        <If when={props.visible() && bodyGallery.viewing() !== null}>
+          <ImageViewer
+            images={bodyGallery.images}
+            start={bodyGallery.viewing()!.id}
+            close={bodyGallery.close}
+          />
+        </If>
 
       <If when={props.visible() && viewer()}>
         <ImageViewer
@@ -4598,6 +4668,7 @@ export function RoomTimeline(props: {
         />
       </If>
     </View>
+    </BodyImageGalleryProvider>
   );
 }
 

@@ -51,6 +51,7 @@ export type ImagePreview = {
   height: number;
   title?: string;
   restoreFocus?(): boolean;
+  openFullscreen?(restoreFocus: () => boolean): boolean;
 };
 
 /** The largest a hovered image is drawn; its bubble carries it whole. */
