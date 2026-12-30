@@ -3882,7 +3882,9 @@ async fn responses_ephemeral_effort_tail_preserves_prompt_prefix_wire_handoff_an
     let dir = tempfile::tempdir().unwrap();
     let (prep_root, prep_lease, io) = test_preparation_io(dir.path()).await;
     let mut provider = test_chat_provider_config();
-    provider.kind = maka_model::ProviderKind::OpenaiResponses;
+    provider.kind = maka_model::ProviderKind::OpenaiResponses {
+        freeform_tools: true,
+    };
     provider.model = "gpt-6.1-sol".into();
     let options = json!({ "openai": { "store": false, "reasoningEffort": "high" } });
     let settings = maka_agent_engine::preparation::PromptSettings {
@@ -4086,7 +4088,12 @@ fn select_step_effort_skips_attempt_and_signal_scans_when_inactive() {
         select_step_effort(
             None,
             true,
-            (&ProviderKind::OpenaiResponses, &openai_high),
+            (
+                &ProviderKind::OpenaiResponses {
+                    freeform_tools: true
+                },
+                &openai_high
+            ),
             Some(ThinkingLevel::High),
             &full,
             || panic!("attempt steering scan must not run when requested is None"),
@@ -4100,7 +4107,12 @@ fn select_step_effort_skips_attempt_and_signal_scans_when_inactive() {
         select_step_effort(
             Some(ThinkingLevel::Low),
             false,
-            (&ProviderKind::OpenaiResponses, &openai_high),
+            (
+                &ProviderKind::OpenaiResponses {
+                    freeform_tools: true
+                },
+                &openai_high
+            ),
             Some(ThinkingLevel::High),
             &full,
             || panic!("attempt steering scan must not run when ephemeral_effort is false"),
@@ -4115,7 +4127,9 @@ fn select_step_effort_skips_attempt_and_signal_scans_when_inactive() {
             Some(ThinkingLevel::Low),
             true,
             (
-                &ProviderKind::OpenaiResponses,
+                &ProviderKind::OpenaiResponses {
+                    freeform_tools: true
+                },
                 &json!({ "openai": { "reasoningEffort": "none" } }),
             ),
             Some(ThinkingLevel::Off),
@@ -4131,7 +4145,12 @@ fn select_step_effort_skips_attempt_and_signal_scans_when_inactive() {
         select_step_effort(
             Some(ThinkingLevel::Low),
             true,
-            (&ProviderKind::OpenaiResponses, &openai_high),
+            (
+                &ProviderKind::OpenaiResponses {
+                    freeform_tools: true
+                },
+                &openai_high
+            ),
             None,
             &[],
             || panic!("attempt steering scan must not run when model declares no thinking levels"),
@@ -4145,7 +4164,12 @@ fn select_step_effort_skips_attempt_and_signal_scans_when_inactive() {
         select_step_effort(
             Some(ThinkingLevel::Low),
             true,
-            (&ProviderKind::OpenaiResponses, &openai_high),
+            (
+                &ProviderKind::OpenaiResponses {
+                    freeform_tools: true
+                },
+                &openai_high
+            ),
             Some(ThinkingLevel::High),
             &full,
             || false,
@@ -4158,7 +4182,12 @@ fn select_step_effort_skips_attempt_and_signal_scans_when_inactive() {
     let (level, _) = select_step_effort(
         Some(ThinkingLevel::Low),
         true,
-        (&ProviderKind::OpenaiResponses, &openai_high),
+        (
+            &ProviderKind::OpenaiResponses {
+                freeform_tools: true,
+            },
+            &openai_high,
+        ),
         Some(ThinkingLevel::High),
         &full,
         || true,

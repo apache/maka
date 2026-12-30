@@ -403,7 +403,7 @@ impl ApiProvider {
         let is_canonical_endpoint =
             canonical_endpoint.as_deref() == Some(configuration.base_url.as_str());
         let media_transport = match route.kind {
-            maka_agent_ports::model::ProviderKind::OpenaiResponses
+            maka_agent_ports::model::ProviderKind::OpenaiResponses { .. }
                 if self.id == "openai" && is_canonical_endpoint =>
             {
                 maka_agent_facts::configuration::MediaTransportCapabilities {
@@ -412,7 +412,9 @@ impl ApiProvider {
                     inline_video_file: false,
                 }
             }
-            maka_agent_ports::model::ProviderKind::OpenaiResponses if self.id == "magpie" => {
+            maka_agent_ports::model::ProviderKind::OpenaiResponses { .. }
+                if self.id == "magpie" =>
+            {
                 maka_agent_facts::configuration::MediaTransportCapabilities {
                     files_api: false,
                     server_video_read: false,
@@ -427,7 +429,7 @@ impl ApiProvider {
                 (self.id, &route.kind),
                 (
                     "openai",
-                    maka_agent_ports::model::ProviderKind::OpenaiResponses
+                    maka_agent_ports::model::ProviderKind::OpenaiResponses { .. }
                 ) | (
                     "anthropic",
                     maka_agent_ports::model::ProviderKind::Anthropic
@@ -435,7 +437,7 @@ impl ApiProvider {
             );
         if matches!(
             route.kind,
-            maka_agent_ports::model::ProviderKind::OpenaiResponses
+            maka_agent_ports::model::ProviderKind::OpenaiResponses { .. }
                 | maka_agent_ports::model::ProviderKind::OpenResponses(_)
         ) && !media_transport.files_api
             && !media_transport.inline_video_file

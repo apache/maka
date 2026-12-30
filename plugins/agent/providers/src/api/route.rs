@@ -36,7 +36,8 @@ fn check_execution(adapter: &RuntimeAdapter) -> Result<(), Error> {
         | RuntimeAdapter::OpenaiCodex { responses } => !matches!(
             responses,
             ResponsesContract::Openai {
-                reasoning_replay: OpenaiReasoningReplay::None
+                reasoning_replay: OpenaiReasoningReplay::None,
+                ..
             }
         ),
         RuntimeAdapter::Anthropic {
@@ -134,7 +135,9 @@ pub(crate) fn resolve<'a>(
         },
         RuntimeAdapter::OpenaiResponses { responses }
         | RuntimeAdapter::OpenaiCodex { responses } => match responses {
-            ResponsesContract::Openai { .. } => ProviderKind::OpenaiResponses,
+            ResponsesContract::Openai { freeform_tools, .. } => ProviderKind::OpenaiResponses {
+                freeform_tools: *freeform_tools,
+            },
             ResponsesContract::OpenResponses { contract } => ProviderKind::OpenResponses(*contract),
         },
         RuntimeAdapter::Anthropic { .. } => ProviderKind::Anthropic,

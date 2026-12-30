@@ -641,7 +641,9 @@ fn responses_encoding(options: serde_json::Value) -> WireEncoding {
         adapter: None,
         connection_id: None,
         capabilities: Default::default(),
-        kind: ProviderKind::OpenaiResponses,
+        kind: ProviderKind::OpenaiResponses {
+            freeform_tools: true,
+        },
         model: "gpt-6.1-sol".into(),
         base_url: "http://127.0.0.1:1".into(),
         auth: ProviderAuth::ApiKey("test".into()),
@@ -770,7 +772,9 @@ async fn responses_ephemeral_configuration_update_reuses_committed_prefix() {
     let res = resources();
 
     let effort_low = maka_model::reasoning::ephemeral_effort_directive(
-        &ProviderKind::OpenaiResponses,
+        &ProviderKind::OpenaiResponses {
+            freeform_tools: true,
+        },
         &options,
         maka_agent_facts::execution::ThinkingLevel::Low,
     )
@@ -816,7 +820,9 @@ async fn responses_ephemeral_configuration_update_reuses_committed_prefix() {
 
     // Step 2: continuation switches effort to medium without invalidating the 2 committed messages.
     let effort_med = maka_model::reasoning::ephemeral_effort_directive(
-        &ProviderKind::OpenaiResponses,
+        &ProviderKind::OpenaiResponses {
+            freeform_tools: true,
+        },
         &options,
         maka_agent_facts::execution::ThinkingLevel::Medium,
     )
@@ -869,7 +875,9 @@ async fn responses_ephemeral_configuration_update_reuses_committed_prefix() {
     // Step 3: returns to top-level high anchor (0 ephemeral messages) and reuses all 3 committed messages.
     assert!(
         maka_model::reasoning::ephemeral_effort_directive(
-            &ProviderKind::OpenaiResponses,
+            &ProviderKind::OpenaiResponses {
+                freeform_tools: true
+            },
             &options,
             maka_agent_facts::execution::ThinkingLevel::High,
         )

@@ -208,7 +208,9 @@ fn responses_request(
             adapter: None,
             connection_id: Some("conn-1".into()),
             capabilities: Default::default(),
-            kind: ProviderKind::OpenaiResponses,
+            kind: ProviderKind::OpenaiResponses {
+                freeform_tools: true,
+            },
             model: "gpt-6.3-astra".into(),
             base_url: base_url.into(),
             auth: maka_model::ProviderAuth::ApiKey("sk-test".into()),

@@ -219,7 +219,7 @@ impl Lane {
         let state = std::mem::take(&mut *self.semantic.lock().unwrap());
         if !matches!(
             request.provider.kind,
-            ProviderKind::OpenaiResponses | ProviderKind::OpenResponses(_)
+            ProviderKind::OpenaiResponses { .. } | ProviderKind::OpenResponses(_)
         ) || !request.provider.headers.is_empty()
             || request
                 .provider

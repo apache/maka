@@ -552,7 +552,9 @@ mod tests {
                 operation: ModelOperation::Inference,
                 language: Language::EN,
                 provider: Provider {
-                    kind: ProviderKind::OpenaiResponses,
+                    kind: ProviderKind::OpenaiResponses {
+                        freeform_tools: true,
+                    },
                     model: "gpt-5.4".into(),
                     base_url: "http://127.0.0.1:3425/v1".into(),
                     auth: Credentials::ApiKey("sk-test".into()),

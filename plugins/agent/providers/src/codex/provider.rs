@@ -204,7 +204,9 @@ impl Provider for Codex {
                     .as_ref()
                     .and_then(|o| o.adapter.clone())
                     .unwrap_or_else(|| ADAPTER.into()),
-                protocol: ProviderKind::OpenaiResponses,
+                protocol: ProviderKind::OpenaiResponses {
+                    freeform_tools: true,
+                },
                 base_url: configuration.base_url,
                 info,
                 thinking_levels,

@@ -1010,7 +1010,9 @@ async fn http_request_compression_zstd_none_and_415_without_fallback() {
 
         // 4. Responses HTTP 415 returns non-retryable RequestEncodingRejected
         let mut rejected_responses = request(&url);
-        rejected_responses.provider.kind = ProviderKind::OpenaiResponses;
+        rejected_responses.provider.kind = ProviderKind::OpenaiResponses {
+            freeform_tools: true,
+        };
         rejected_responses.provider.request_compression = maka_model::RequestCompression::Zstd;
         let mut stream = executor
             .stream(rejected_responses, CancellationToken::new())

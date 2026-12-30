@@ -452,7 +452,9 @@ mod tests {
         let msg: MessageInput = "check status".to_owned().into();
         let eval = build_effort_evaluation(&EffortRoutingInput {
             surface: EffortSurface::Chat,
-            protocol: &ProviderKind::OpenaiResponses,
+            protocol: &ProviderKind::OpenaiResponses {
+                freeform_tools: true,
+            },
             ephemeral_effort: true,
             anchor: Some(ThinkingLevel::High),
             supported_levels: &[
@@ -472,7 +474,9 @@ mod tests {
         assert!(
             build_effort_evaluation(&EffortRoutingInput {
                 surface: EffortSurface::Chat,
-                protocol: &ProviderKind::OpenaiResponses,
+                protocol: &ProviderKind::OpenaiResponses {
+                    freeform_tools: true
+                },
                 ephemeral_effort: false,
                 anchor: Some(ThinkingLevel::High),
                 supported_levels: &[ThinkingLevel::Low, ThinkingLevel::High],
@@ -500,7 +504,9 @@ mod tests {
         assert!(
             build_effort_evaluation(&EffortRoutingInput {
                 surface: EffortSurface::Baka,
-                protocol: &ProviderKind::OpenaiResponses,
+                protocol: &ProviderKind::OpenaiResponses {
+                    freeform_tools: true
+                },
                 ephemeral_effort: true,
                 anchor: Some(ThinkingLevel::Off),
                 supported_levels: &[ThinkingLevel::Off, ThinkingLevel::Low, ThinkingLevel::High],
@@ -514,7 +520,9 @@ mod tests {
         assert!(
             build_effort_evaluation(&EffortRoutingInput {
                 surface: EffortSurface::Chat,
-                protocol: &ProviderKind::OpenaiResponses,
+                protocol: &ProviderKind::OpenaiResponses {
+                    freeform_tools: true
+                },
                 ephemeral_effort: true,
                 anchor: None,
                 supported_levels: &[],
@@ -563,7 +571,9 @@ mod tests {
         assert!(
             build_effort_evaluation(&EffortRoutingInput {
                 surface: EffortSurface::Chat,
-                protocol: &ProviderKind::OpenaiResponses,
+                protocol: &ProviderKind::OpenaiResponses {
+                    freeform_tools: true
+                },
                 ephemeral_effort: true,
                 anchor: Some(ThinkingLevel::High),
                 supported_levels: &[ThinkingLevel::Low, ThinkingLevel::High],

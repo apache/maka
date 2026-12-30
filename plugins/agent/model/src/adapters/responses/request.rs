@@ -48,6 +48,7 @@ pub struct Request<'a> {
     pub options: &'a Value,
     pub max_output_tokens: Option<u64>,
     pub plaintext: Option<PlaintextResponses>,
+    pub freeform_tools: bool,
 }
 
 pub(super) fn reasoning_mode(plaintext: Option<PlaintextResponses>) -> ReasoningMode {
@@ -282,6 +283,7 @@ fn project(
     message_index: usize,
     language: Language,
     plaintext: Option<PlaintextResponses>,
+    freeform_tools: bool,
     options: &Value,
     media_transport: MediaTransportCapabilities,
     staged: Option<&StagedFiles>,
@@ -292,6 +294,7 @@ fn project(
         0,
         language,
         plaintext,
+        freeform_tools,
         options,
         media_transport,
         staged,
@@ -305,6 +308,7 @@ fn project_at(
     user_sub_index: usize,
     language: Language,
     plaintext: Option<PlaintextResponses>,
+    freeform_tools: bool,
     options: &Value,
     media_transport: MediaTransportCapabilities,
     staged: Option<&StagedFiles>,
@@ -390,19 +394,18 @@ fn project_at(
                         provider_executed,
                         provider_options,
                     } => {
-                        let custom = matches!(arguments, ToolInput::Json(Value::String(_)))
+                        let is_custom = matches!(arguments, ToolInput::Json(Value::String(_)))
                             && (field(provider_options, "openai", "toolKind").as_deref()
                                 == Some("custom")
                                 || field(provider_options, "openResponses", "toolKind").as_deref()
                                     == Some("custom"));
+                        let custom = is_custom && freeform_tools && plaintext.is_none();
                         let arguments = match arguments {
-                            ToolInput::Json(Value::String(source))
-                                if custom && plaintext.is_none() =>
-                            {
+                            ToolInput::Json(Value::String(source)) if custom => {
                                 wire::ToolInput::Custom(source.clone())
                             }
                             ToolInput::Json(Value::String(source))
-                                if custom && tool_name == "exec" =>
+                                if is_custom && tool_name == "exec" =>
                             {
                                 wire::ToolInput::Function(json!({"code":source}).to_string())
                             }
@@ -424,7 +427,7 @@ fn project_at(
                                         encrypted_content: None,
                                     }
                                 })
-                            } else if plaintext.is_none() {
+                            } else if plaintext.is_none() && (!is_custom || freeform_tools) {
                                 item_metadata(provider_options, namespace)?
                             } else {
                                 None
@@ -471,7 +474,7 @@ fn project_at(
             let message_breakpoint = cache_breakpoint(message_options, namespace)?;
             let total = content.len();
             for (sub_index, result) in content.iter().enumerate() {
-                let custom = result.is_custom();
+                let custom = result.is_custom() && freeform_tools && plaintext.is_none();
                 let is_last = sub_index + 1 == total;
                 if result.is_notification() {
                     for message in crate::prompt::notification_fallback(
@@ -487,6 +490,7 @@ fn project_at(
                             sub_index,
                             language,
                             plaintext,
+                            freeform_tools,
                             options,
                             media_transport,
                             staged,
@@ -522,7 +526,7 @@ pub(super) fn search_kind(id: &str) -> Option<SearchKind> {
     }
 }
 
-fn tool(tool: &ToolDefinition, plaintext: bool) -> Result<Tool> {
+fn tool(tool: &ToolDefinition, plaintext: bool, freeform_tools: bool) -> Result<Tool> {
     if let Some(provider) = &tool.provider {
         let kind = search_kind(&provider.id).ok_or_else(|| {
             Error::Invalid(format!(
@@ -534,7 +538,10 @@ fn tool(tool: &ToolDefinition, plaintext: bool) -> Result<Tool> {
             kind,
             args: provider.args.clone(),
         })
-    } else if !plaintext && let Some(format) = &tool.freeform {
+    } else if !plaintext
+        && freeform_tools
+        && let Some(format) = &tool.freeform
+    {
         let format =
             serde_json::to_value(format).map_err(|error| Error::Invalid(error.to_string()))?;
         Ok(Tool::Custom {
@@ -562,6 +569,7 @@ impl Request<'_> {
                     index,
                     self.language,
                     self.plaintext,
+                    self.freeform_tools,
                     self.options,
                     MediaTransportCapabilities::default(),
                     None,
@@ -574,7 +582,7 @@ impl Request<'_> {
         let tools = self
             .tools
             .iter()
-            .map(|definition| tool(definition, self.plaintext.is_some()))
+            .map(|definition| tool(definition, self.plaintext.is_some(), self.freeform_tools))
             .collect::<Result<Vec<_>>>()?;
         let mut body = wire::request::Request {
             model: self.model,
@@ -607,6 +615,7 @@ pub fn encode_message(
     message_index: usize,
     language: Language,
     plaintext: Option<PlaintextResponses>,
+    freeform_tools: bool,
     options: &Value,
     media_transport: MediaTransportCapabilities,
     staged: Option<&StagedFiles>,
@@ -617,6 +626,7 @@ pub fn encode_message(
             message_index,
             language,
             plaintext,
+            freeform_tools,
             options,
             media_transport,
             staged,
@@ -631,6 +641,7 @@ pub fn encode_message(
 pub fn wire_codec(
     language: Language,
     plaintext: Option<PlaintextResponses>,
+    freeform_tools: bool,
     options: &Value,
     media_transport: MediaTransportCapabilities,
 ) -> String {
@@ -638,6 +649,7 @@ pub fn wire_codec(
         "responses": 1,
         "language": language,
         "plaintext": plaintext,
+        "freeformTools": freeform_tools,
         "store": options[namespace(plaintext)]["store"] != false,
     });
     if media_transport != MediaTransportCapabilities::default() {
@@ -654,6 +666,71 @@ mod tests {
         WireEncoding,
     };
     use maka_agent_facts::model::prompt_source::source::generated::GeneratedMessages;
+
+    #[tokio::test]
+    async fn function_only_routes_fall_back_for_code_mode_and_its_history() {
+        let definition = Arc::new(ToolDefinition {
+            provider: None,
+            name: "exec".into(),
+            description: "Execute code".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "code": { "type": "string" } },
+                "required": ["code"]
+            }),
+            freeform: Some(maka_agent_facts::tools::FreeformGrammar::Lark {
+                definition: "start: /[\\s\\S]*/".into(),
+            }),
+            output_schema: None,
+        });
+        let mut result = Message::tool("call-1", "exec", ToolOutput::Text("done".into()));
+        if let Message::Tool { content, .. } = &mut result {
+            content[0].provider_options = Some(json!({ "openai": { "toolKind": "custom" } }));
+        }
+        let messages = [
+            Message::Assistant {
+                content: vec![AssistantPart::ToolCall {
+                    tool_call_id: "call-1".into(),
+                    tool_name: "exec".into(),
+                    input: ToolInput::Json(Value::String("text('ok')".into())),
+                    provider_executed: None,
+                    provider_options: Some(json!({ "openai": { "toolKind": "custom" } })),
+                }],
+                provider_options: None,
+            },
+            result,
+        ];
+        let options = json!({});
+        let body = Request {
+            language: Language::EN,
+            model: "grok-4.5",
+            prompt: &messages,
+            tools: std::slice::from_ref(&definition),
+            tool_choice: ToolChoiceMode::Auto,
+            options: &options,
+            max_output_tokens: None,
+            plaintext: None,
+            freeform_tools: false,
+        }
+        .encode()
+        .unwrap();
+
+        assert_eq!(body["tools"][0]["type"], "function");
+        assert_eq!(body["input"][0]["type"], "function_call");
+        assert_eq!(body["input"][0]["arguments"], "{\"code\":\"text('ok')\"}");
+        assert_eq!(body["input"][1]["type"], "function_call_output");
+
+        let streamed = encode_streamed(
+            ProviderKind::OpenaiResponses {
+                freeform_tools: false,
+            },
+            &options,
+            &messages,
+        )
+        .await
+        .unwrap();
+        assert_eq!(body["input"], Value::Array(streamed));
+    }
 
     #[tokio::test]
     async fn static_and_streaming_responses_encoders_match_for_config_update_and_breakpoints() {
@@ -712,6 +789,7 @@ mod tests {
             options: &options,
             max_output_tokens: None,
             plaintext: None,
+            freeform_tools: true,
         }
         .encode()
         .expect("static responses encode");
@@ -722,7 +800,9 @@ mod tests {
             adapter: None,
             connection_id: None,
             capabilities: Default::default(),
-            kind: ProviderKind::OpenaiResponses,
+            kind: ProviderKind::OpenaiResponses {
+                freeform_tools: true,
+            },
             model: "gpt-6.1-sol".into(),
             base_url: "http://127.0.0.1:1".into(),
             auth: ProviderAuth::ApiKey("test".into()),
@@ -934,13 +1014,20 @@ mod tests {
             options: &options,
             max_output_tokens: None,
             plaintext: None,
+            freeform_tools: true,
         }
         .encode()
         .expect("static responses encode");
 
-        let streamed = encode_streamed(ProviderKind::OpenaiResponses, &options, &messages)
-            .await
-            .expect("streaming responses encode");
+        let streamed = encode_streamed(
+            ProviderKind::OpenaiResponses {
+                freeform_tools: true,
+            },
+            &options,
+            &messages,
+        )
+        .await
+        .expect("streaming responses encode");
         assert_eq!(static_body["input"], Value::Array(streamed.clone()));
 
         assert_eq!(
@@ -1004,6 +1091,7 @@ mod tests {
             options: &open_options,
             max_output_tokens: None,
             plaintext: Some(plaintext),
+            freeform_tools: true,
         }
         .encode()
         .expect("static openResponses encode");

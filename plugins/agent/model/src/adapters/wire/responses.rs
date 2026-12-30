@@ -526,6 +526,7 @@ async fn encode_message(
     inherit_message_breakpoint: bool,
     language: Language,
     plaintext: Option<PlaintextResponses>,
+    freeform_tools: bool,
     options: &serde_json::Value,
     media_transport: MediaTransportCapabilities,
     staged: Option<&StagedFiles>,
@@ -779,7 +780,7 @@ async fn encode_message(
                                 }
                                 _ => false,
                             };
-                        let custom = custom_source && plaintext.is_none();
+                        let custom = custom_source && plaintext.is_none() && freeform_tools;
                         let kind = if custom {
                             "custom_tool_call"
                         } else {
@@ -806,7 +807,7 @@ async fn encode_message(
                             ),
                             ToolInputRecipe::Json(value)
                                 if custom_source
-                                    && plaintext.is_some()
+                                    && !custom
                                     && source::escaped_equals(
                                         &tool_name,
                                         b"exec",
@@ -835,7 +836,7 @@ async fn encode_message(
                             ("name", text(tool_name)),
                             (if custom { "input" } else { "arguments" }, payload),
                         ];
-                        let replay = if plaintext.is_none() {
+                        let replay = if plaintext.is_none() && (!custom_source || freeform_tools) {
                             field(&provider_options, &["openai", "responsesReplay"], &budget)
                                 .await?
                         } else {
@@ -960,7 +961,9 @@ async fn encode_message(
                 tokio::task::coop::consume_budget().await;
                 let part_staged = staged.and_then(|s| s.for_content_array(message_index, sub_idx));
                 sub_idx += 1;
-                let custom = result.call_kind == ToolCallKind::Custom && plaintext.is_none();
+                let custom = result.call_kind == ToolCallKind::Custom
+                    && plaintext.is_none()
+                    && freeform_tools;
                 if result.kind == ToolResultKind::Notification {
                     let mut owned = 0;
                     let parts = super::chat_source::notification_content(
@@ -1058,6 +1061,7 @@ pub(super) struct MessageCursor<'cfg> {
     tool_sub_index: usize,
     language: Language,
     plaintext: Option<PlaintextResponses>,
+    freeform_tools: bool,
     options: &'cfg serde_json::Value,
     media_transport: MediaTransportCapabilities,
     staged: Option<Arc<StagedFiles>>,
@@ -1068,6 +1072,7 @@ pub(super) fn open(
     message: MessageRecipe,
     language: Language,
     plaintext: Option<PlaintextResponses>,
+    freeform_tools: bool,
     options: &serde_json::Value,
     media_transport: MediaTransportCapabilities,
     budget: Arc<dyn SourceBudget>,
@@ -1077,6 +1082,7 @@ pub(super) fn open(
         0,
         language,
         plaintext,
+        freeform_tools,
         options,
         media_transport,
         None,
@@ -1089,6 +1095,7 @@ fn open_with_staged(
     message_index: usize,
     language: Language,
     plaintext: Option<PlaintextResponses>,
+    freeform_tools: bool,
     options: &serde_json::Value,
     media_transport: MediaTransportCapabilities,
     staged: Option<Arc<StagedFiles>>,
@@ -1119,6 +1126,7 @@ fn open_with_staged(
         tool_sub_index: 0,
         language,
         plaintext,
+        freeform_tools,
         options,
         media_transport,
         staged,
@@ -1190,6 +1198,7 @@ impl MessageCursor<'_> {
                     inherit_message_breakpoint,
                     self.language,
                     self.plaintext,
+                    self.freeform_tools,
                     self.options,
                     self.media_transport,
                     self.staged.as_deref(),
@@ -1208,6 +1217,7 @@ pub(in crate::adapters) fn open_staged_cursor(
     skip: usize,
     language: Language,
     plaintext: Option<PlaintextResponses>,
+    freeform_tools: bool,
     options: serde_json::Value,
     media_transport: MediaTransportCapabilities,
     staged: Arc<StagedFiles>,
@@ -1218,6 +1228,7 @@ pub(in crate::adapters) fn open_staged_cursor(
         active_message_index: usize,
         language: Language,
         plaintext: Option<PlaintextResponses>,
+        freeform_tools: bool,
         options: serde_json::Value,
         media_transport: MediaTransportCapabilities,
         staged: Arc<StagedFiles>,
@@ -1322,6 +1333,7 @@ pub(in crate::adapters) fn open_staged_cursor(
                         idx,
                         self.language,
                         self.plaintext,
+                        self.freeform_tools,
                         &self.options,
                         self.media_transport,
                         Some(self.staged.clone()),
@@ -1340,6 +1352,7 @@ pub(in crate::adapters) fn open_staged_cursor(
         active_message_index: skip,
         language,
         plaintext,
+        freeform_tools,
         options,
         media_transport,
         staged,
@@ -1538,6 +1551,7 @@ mod tests {
             recipe,
             Language::EN,
             None,
+            true,
             &options,
             Default::default(),
             Arc::new(files::FixedBudget),

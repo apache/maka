@@ -66,7 +66,7 @@ pub(crate) async fn encoded_request_bytes(
     let mut websocket = None;
     let body = if matches!(
         input.provider.kind,
-        ProviderKind::OpenaiResponses | ProviderKind::OpenResponses(_)
+        ProviderKind::OpenaiResponses { .. } | ProviderKind::OpenResponses(_)
     ) {
         let body = super::responses::body::RequestBody::new(
             &input,

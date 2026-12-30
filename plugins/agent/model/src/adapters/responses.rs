@@ -99,8 +99,10 @@ fn recovery_contract(
     kind: &maka_agent_ports::model::ProviderKind,
     tools: &[std::sync::Arc<maka_agent_facts::tools::ToolDefinition>],
 ) -> Option<maka_agent_ports::model::RecoveryContract> {
-    if !matches!(kind, maka_agent_ports::model::ProviderKind::OpenaiResponses)
-        || tools.iter().any(|tool| tool.provider.is_some())
+    if !matches!(
+        kind,
+        maka_agent_ports::model::ProviderKind::OpenaiResponses { .. }
+    ) || tools.iter().any(|tool| tool.provider.is_some())
     {
         return None;
     }

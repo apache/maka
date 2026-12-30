@@ -461,9 +461,8 @@ pub fn prepare_request(
         | maka_model::ProviderKind::OpenaiCompatible { .. } => {
             maka_model::prompt::WireFormat::ChatCompletions
         }
-        maka_model::ProviderKind::OpenaiResponses | maka_model::ProviderKind::OpenResponses(_) => {
-            maka_model::prompt::WireFormat::Responses
-        }
+        maka_model::ProviderKind::OpenaiResponses { .. }
+        | maka_model::ProviderKind::OpenResponses(_) => maka_model::prompt::WireFormat::Responses,
         maka_model::ProviderKind::Anthropic => maka_model::prompt::WireFormat::Anthropic,
     };
     let wire = prompt

@@ -220,7 +220,20 @@ async fn resolved_openai_routes_preserve_explicit_effort_and_parallel_policy() {
         let model = binding.prepare(input).await.unwrap();
         match wire {
             ApiProtocol::OpenaiResponses => {
-                assert!(matches!(model.protocol, ProviderKind::OpenaiResponses));
+                assert!(matches!(
+                    &model.protocol,
+                    ProviderKind::OpenaiResponses { .. }
+                ));
+                assert_eq!(
+                    matches!(
+                        &model.protocol,
+                        ProviderKind::OpenaiResponses {
+                            freeform_tools: false
+                        }
+                    ),
+                    provider == "xai",
+                    "{provider}/{id}"
+                );
                 assert_eq!(model.adapter, "responses");
             }
             ApiProtocol::OpenaiChatCompletions => {
@@ -306,7 +319,12 @@ async fn declared_protocols_govern_defaults_precedence_and_closed_rejection() {
     });
     let overridden = opencode.prepare(discovered).await.unwrap();
     assert_eq!(overridden.adapter, "responses");
-    assert!(matches!(overridden.protocol, ProviderKind::OpenaiResponses));
+    assert!(matches!(
+        overridden.protocol,
+        ProviderKind::OpenaiResponses {
+            freeform_tools: true
+        }
+    ));
 
     let catalog_overridden = opencode
         .prepare(request(
