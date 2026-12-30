@@ -44,6 +44,9 @@ test('a second publication in a visible turn needs its own visibility event', ()
 
 test('reconnect, replacement and the read receipt invalidate old visibility', () => {
   const visible = bakaRows(7, messages).get('turn')!;
+  const reconnected = bakaRows(8, messages).get('turn')!;
+  assert.notEqual(visible[0]!.part, visible[1]!.part);
+  assert.equal(reconnected[0]!.part, visible[0]!.part);
   assert.equal(visibleBakaRead(8, 'baka', head, visible), undefined);
   assert.equal(visibleBakaRead(7, 'other', head, visible), undefined);
   assert.equal(visibleBakaRead(7, 'baka', { ...head, readThrough: 3 }, visible), undefined);

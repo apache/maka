@@ -262,6 +262,7 @@ import {
   sentQuoteSource,
   type SentQuote,
 } from './quoteSelection';
+import { createSpecSessions } from '../../spec/SpecView';
 import { dedupePromptHistory } from '../../../../workbench/app/promptHistory';
 import {
   DraftQuoteStrip,
@@ -270,6 +271,7 @@ import {
   QuoteReturnButton,
   MessageBody,
   ReplyMarkdown,
+  replyExtensions,
   createReplyActions,
   ReplyActions,
   type ReplyOutline,
@@ -1002,6 +1004,7 @@ export function ChatScreen(
 ) {
   const rootId = props.item.rootId;
   const sessionId = props.item.session.id;
+  const specSessions = createSpecSessions();
   const pageKey = 'chat-' + ++nextChatPage;
   const familySource = pageKey + ':family';
   const sidesSource = pageKey + ':sides';
@@ -2882,6 +2885,7 @@ export function ChatScreen(
       style={{ gap: 2 }}
     >
       <MessageBody
+        sessions={specSessions}
         publishOutline={
           props.publishOutline &&
           isCompleteHistoryRow(props.row) &&
@@ -3175,7 +3179,7 @@ export function ChatScreen(
                 : []),
               ...bodies().tail,
             ],
-            (text, extensions) => TextView.parse(text, undefined, extensions),
+            (text, extensions) => TextView.parse(text, undefined, replyExtensions(extensions)),
           )
         : undefined,
     );
@@ -3359,6 +3363,7 @@ export function ChatScreen(
                 }}
               >
                 <MessageBody
+                  sessions={specSessions}
                   onLink={onLink}
                   onShareFile={shareWorkspaceFile}
                   row={row()}
@@ -5366,6 +5371,8 @@ export function ChatScreen(
                   <If when={ctrl.livePreview().body.trim().length > 0}>
                     <View selectable ios={{ detectSelectionData: true }}>
                       <ReplyMarkdown
+                        part={ctrl.livePreview().bodyParts}
+                        sessions={specSessions}
                         body={ctrl.livePreview().body}
                         options={{
                           streaming: isRunning(),
@@ -5499,12 +5506,14 @@ export function ChatScreen(
                           when={turn().goalObjective !== undefined}
                           else={
                             <If
-                              when={turn().bakaText}
+                              when={turn().baka}
                               else={<AgentTranscriptItem turn={turn()} onLocate={locateQuote} />}
                             >
-                              {(text) => (
+                              {(publication) => (
                                 <ReplyMarkdown
-                                  body={text()}
+                                  sessions={specSessions}
+                                  part={publication().part}
+                                  body={publication().text}
                                   selectable
                                   options={{ preserveLineBreaks: true }}
                                   styles={{

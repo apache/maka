@@ -22,11 +22,13 @@ import type { AgentHistoryChunk, ServiceMethods } from '../../bridge';
 export type BakaOutbox = ServiceMethods['agent']['bakaOutbox']['output'];
 type Message = BakaOutbox['messages'][number];
 
+export type BakaPublication = { key: string; part: string; text: string };
+
 export function bakaRows(
   generation: number,
   messages: readonly Pick<Message, 'sequence' | 'turnId' | 'text' | 'choices' | 'attachments'>[],
 ) {
-  const byTurn = new Map<string, { key: string; text: string }[]>();
+  const byTurn = new Map<string, BakaPublication[]>();
   for (const message of messages) {
     if (!message.turnId) continue;
     const text = [
@@ -38,7 +40,11 @@ export function bakaRows(
       .join('\n');
     if (!text.trim()) continue;
     const rows = byTurn.get(message.turnId) ?? [];
-    rows.push({ key: bakaRowKey(generation, message.sequence), text });
+    rows.push({
+      key: bakaRowKey(generation, message.sequence),
+      part: `baka/${message.sequence}`,
+      text,
+    });
     byTurn.set(message.turnId, rows);
   }
   return byTurn;

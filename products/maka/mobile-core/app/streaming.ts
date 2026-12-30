@@ -31,6 +31,16 @@ const attemptKey = (run: string, step: Step) => JSON.stringify([run, step.stepId
 const messageKey = (run: string, message: string, field: string) =>
   JSON.stringify([run, message, field]);
 
+function historyPartKey(row: AgentHistoryChunk) {
+  if (!row.runId) return;
+  if (row.modelPart) return attemptKey(row.runId, row.modelPart) + '/' + row.modelPart.ordinal;
+  if (row.messageId) return messageKey(row.runId, row.messageId, row.field);
+}
+
+export function historyBodyKey(row: AgentHistoryChunk) {
+  return historyPartKey(row) ?? JSON.stringify(row.order);
+}
+
 export interface LiveToolPreview {
   toolUseId: string;
   name: string;
@@ -46,6 +56,7 @@ export interface LivePreviewSnapshot {
   runId: string | null;
   thinking: string;
   body: string;
+  bodyParts: { key: string; offset: number; text: string }[];
   tools: LiveToolPreview[];
   activity: LiveActivityEntry[];
 }
@@ -131,10 +142,8 @@ export class LivePreviewAccumulator {
         continue;
       // Tail reads may start mid-row. Only the bytes up to the published end are covered.
       const end = row.offset + Buffer.byteLength(row.text);
-      if (row.modelPart)
-        this.canonical.set(attemptKey(row.runId, row.modelPart) + '/' + row.modelPart.ordinal, end);
-      else if (row.messageId)
-        this.canonical.set(messageKey(row.runId, row.messageId, row.field), end);
+      const key = historyPartKey(row);
+      if (key) this.canonical.set(key, end);
     }
     return this.publish();
   }
@@ -411,7 +420,7 @@ export class LivePreviewAccumulator {
     }
 
     const thinkingChunks: string[] = [];
-    const bodyChunks: string[] = [];
+    const bodyParts: LivePreviewSnapshot['bodyParts'] = [];
     const tools: LiveToolPreview[] = [];
     const activity: LiveActivityEntry[] = [];
 
@@ -424,7 +433,8 @@ export class LivePreviewAccumulator {
               activity.push({ kind: 'thinking', key: part.key, text: part.text });
           }
         } else if (part.kind === 'body') {
-          if (part.text.length > 0) bodyChunks.push(part.text);
+          if (part.text.length > 0)
+            bodyParts.push({ key: part.key, offset: part.startBytes, text: part.text });
         } else if (part.toolUseId && part.toolName) {
           const tool = {
             toolUseId: part.toolUseId,
@@ -440,7 +450,8 @@ export class LivePreviewAccumulator {
     return {
       runId,
       thinking: thinkingChunks.join('\n\n'),
-      body: bodyChunks.join('\n\n'),
+      bodyParts,
+      body: bodyParts.map((part) => part.text).join('\n\n'),
       tools,
       activity,
     };

@@ -48,6 +48,7 @@ import {
   filledActiveStyle,
   C,
   captionTextStyle,
+  chartColors,
   codeTextStyle,
   controlDisabledStyle,
   controlFocusStyle,
@@ -87,6 +88,7 @@ import {
   renderPieChart,
   renderScatterChart,
   renderSparkline,
+  type ChartTheme,
 } from './charts.tsx';
 import {
   useBoundField,
@@ -95,6 +97,20 @@ import {
   type SpecElementRenderContext,
 } from './runtime.tsx';
 import { compareTableCells } from './sort.ts';
+
+const chartTheme: ChartTheme = {
+  colors: C,
+  palette: chartColors,
+  frameStyle: () =>
+    platform.idiom === 'terminal'
+      ? { backgroundColor: C.card, borderWidth: lineWidth(), borderColor: C.line, borderRadius: 0 }
+      : sheetStyle(10),
+  captionTextStyle,
+  secondaryTextStyle,
+  captionSize: fontSizes.caption,
+  titleWeight: fontWeights.medium,
+  tr,
+};
 
 const terminal = platform.idiom === 'terminal';
 /** A container in a spec: a sheet on the desktop, a lined card in a terminal. */
@@ -802,7 +818,7 @@ function renderMetric(ctx: SpecElementRenderContext): JSX.Element {
           </If>
         </View>
         <If when={spark().length > 1}>
-          <MiniSparkline values={spark} color={trendColor} />
+          <MiniSparkline theme={chartTheme} values={spark} color={trendColor} />
         </If>
       </View>
     </View>
@@ -2988,13 +3004,13 @@ export const specComponentRegistry: SpecComponentRegistry = {
   Timeline: renderTimeline,
   Progress: renderProgress,
   ProgressBar: renderProgressBar,
-  LineChart: renderLineChart,
-  AreaChart: renderAreaChart,
-  BarChart: renderBarChart,
-  PieChart: renderPieChart,
-  ScatterChart: renderScatterChart,
-  Heatmap: renderHeatmap,
-  Sparkline: renderSparkline,
+  LineChart: (ctx) => renderLineChart(ctx, chartTheme),
+  AreaChart: (ctx) => renderAreaChart(ctx, chartTheme),
+  BarChart: (ctx) => renderBarChart(ctx, chartTheme),
+  PieChart: (ctx) => renderPieChart(ctx, chartTheme),
+  ScatterChart: (ctx) => renderScatterChart(ctx, chartTheme),
+  Heatmap: (ctx) => renderHeatmap(ctx, chartTheme),
+  Sparkline: (ctx) => renderSparkline(ctx, chartTheme),
   Tabs: renderTabs,
   TabContent: renderTabContent,
   Accordion: renderAccordion,
