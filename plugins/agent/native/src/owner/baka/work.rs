@@ -390,6 +390,7 @@ impl Owner {
             }
             let (pending, created_at, group) = members.entry(id).or_default();
             *pending |= !watch.reviews.is_empty()
+                || !watch.reviewing.is_empty()
                 || watch.mode == WorkMode::Delegated
                     && !member.archived
                     && match finished {
@@ -1210,6 +1211,7 @@ impl Watch {
     fn set_mode(&mut self, mode: WorkMode) {
         if mode == WorkMode::Direct {
             self.reviews.clear();
+            self.reviewing.clear();
             self.report = Report::Idle;
         }
         if self.mode != mode {

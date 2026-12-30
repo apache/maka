@@ -376,17 +376,15 @@ impl Owner {
         let manager = &update.manager_session_id;
         let id = worker.qualified_id();
         self.baka.load().await.map_err(|e| e.to_string())?;
-        if update.snapshot.member.archived
-            || !self.baka.is(manager)
-            || self
-                .durable
-                .queue()
-                .is_holding(manager.clone())
-                .await
-                .map_err(|e| e.to_string())?
-        {
+        if update.snapshot.member.archived || !self.baka.is(manager) {
             return Ok(false);
         }
+        let holding = self
+            .durable
+            .queue()
+            .is_holding(manager.clone())
+            .await
+            .map_err(|e| e.to_string())?;
         let mut reported = false;
         let mut runs = BTreeSet::new();
         let mut dispatches = BTreeSet::new();
@@ -457,6 +455,10 @@ impl Owner {
                 WorkerOutcome::Deliver { text, row, through } => (text, row, through),
             };
             if current && update.snapshot.terminal != Some(Terminal::Completed) {
+                continue;
+            }
+            if holding {
+                reviews.push((run, Terminal::Completed));
                 continue;
             }
             let target = self.current_delivery_target(&caller, &id).await?;
@@ -571,6 +573,7 @@ impl Owner {
                     watch.report = Report::Pending;
                     update.snapshot.summary = None;
                 }
+                watch.reviews.reverse();
                 let mut next = update.snapshot;
                 next.member.adopted = watch.adopted;
                 let finished = next.terminal.is_some()

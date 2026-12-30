@@ -41,8 +41,6 @@ pub(super) fn watch_key(worker: &str) -> String {
     format!("{WATCH_PREFIX}{worker}")
 }
 
-/// One worker the Baka waits on. Only the last reported Run belongs to the worker;
-/// the Baka's current route is resolved when a report is admitted.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct Watch {
@@ -60,6 +58,8 @@ pub(super) struct Watch {
     pub(super) created_at: u64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) reviews: Vec<(RunId, Terminal)>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) reviewing: BTreeSet<RunId>,
 }
 
 #[derive(Default, PartialEq, Serialize, Deserialize)]
@@ -252,6 +252,10 @@ impl Baka {
             .is_some_and(|(pending, _)| *pending == run)
         {
             watch.reviews.pop();
+        }
+        // A later version may replace the snapshot before this wake is consumed.
+        if watch.remote.is_some() && watch.mode == WorkMode::Delegated {
+            watch.reviewing.insert(run);
         }
         if watch
             .remote
@@ -511,16 +515,17 @@ impl Owner {
         if watches.is_empty() {
             return Ok(None);
         }
-        let awaiting: Vec<_> = watches
-            .iter()
-            .filter_map(|(id, _, watch)| {
-                let watch = watch.as_ref().ok()?;
-                watch
-                    .notified
-                    .filter(|_| watch.report == Report::Pending)
-                    .map(|run| (id.clone(), run))
-            })
-            .collect();
+        let mut awaiting = Vec::new();
+        for (worker, _, watch) in &watches {
+            let Ok(watch) = watch else { continue };
+            awaiting.extend(watch.reviewing.iter().map(|run| (worker.clone(), *run)));
+            if let Some(run) = watch.notified
+                && watch.report == Report::Pending
+                && !watch.reviewing.contains(&run)
+            {
+                awaiting.push((worker.clone(), run));
+            }
+        }
         let (mut consumed, orphaned) = if awaiting.is_empty() {
             (BTreeSet::new(), BTreeSet::new())
         } else {
@@ -559,13 +564,16 @@ impl Owner {
         let mut terminal_candidates = Vec::new();
         let mut interaction_candidates = Vec::new();
         for (worker, revision, watch) in watches {
-            let watch = match watch {
+            let mut watch = match watch {
                 Ok(watch) => watch,
                 Err(error) => {
                     tracing::debug!(%error, worker, "unreadable Baka worker watch");
                     continue;
                 }
             };
+            let previous = watch.reviewing.len();
+            watch.reviewing.retain(|run| !consumed.contains(run));
+            let reviewed = previous != watch.reviewing.len();
             // A published answer has a durable receipt but no Baka run to consume a notice.
             if let Some(run) = watch.notified
                 && watch.report == Report::Pending
@@ -582,23 +590,10 @@ impl Owner {
                     continue;
                 }
                 let snapshot = &remote.snapshot;
-                if let Some((run, terminal)) = watch.reviews.last() {
-                    terminal_candidates.push(TerminalWake {
-                        source: WakeSource {
-                            worker,
-                            revision: revision.expect("live watch revision"),
-                            run: *run,
-                        },
-                        title: snapshot.member.title.clone(),
-                        terminal: terminal.clone(),
-                        watch,
-                    });
-                    continue;
-                }
-                let Some(run) = snapshot.run else {
-                    continue;
-                };
-                if watch.notified == Some(run)
+                if let Some(run) = snapshot.run
+                    && watch.reviews.is_empty()
+                    && watch.reviewing.is_empty()
+                    && watch.notified == Some(run)
                     && consumed.contains(&run)
                     && watch.report == Report::Pending
                     && !snapshot.member.working
@@ -616,6 +611,31 @@ impl Owner {
                         .await?;
                     continue;
                 }
+                if reviewed {
+                    let mutation = Baka::mutation(watch_key(&worker), revision, &watch)
+                        .map_err(|e| e.to_string())?;
+                    match self.baka.storage.batch(vec![mutation]).await {
+                        Ok(_) | Err(StoreError::Conflict { .. }) => (),
+                        Err(e) => return Err(e.to_string()),
+                    }
+                    continue;
+                }
+                if let Some((run, terminal)) = watch.reviews.last() {
+                    terminal_candidates.push(TerminalWake {
+                        source: WakeSource {
+                            worker,
+                            revision: revision.expect("live watch revision"),
+                            run: *run,
+                        },
+                        title: snapshot.member.title.clone(),
+                        terminal: terminal.clone(),
+                        watch,
+                    });
+                    continue;
+                }
+                let Some(run) = snapshot.run else {
+                    continue;
+                };
                 let recoverable_orphan = watch.report == Report::Pending
                     && watch.notified == Some(run)
                     && !snapshot.member.working
@@ -3235,8 +3255,23 @@ mod tests {
         watch.notified = Some(published);
         watch.report = Report::Pending;
         watch.reviews.push((missed, Terminal::Failed));
+        let message_id = delivery::delivery_id(&worker, published);
         storage
-            .batch(vec![Baka::mutation(key.clone(), rev, &watch).unwrap()])
+            .batch(vec![
+                Baka::mutation(key.clone(), rev, &watch).unwrap(),
+                Baka::mutation(
+                    call_key(&baka, &message_id),
+                    None,
+                    &Call {
+                        message_id,
+                        first: 1,
+                        count: 1,
+                        fingerprint: "published".into(),
+                        proactive: false,
+                    },
+                )
+                .unwrap(),
+            ])
             .await
             .unwrap();
         assert_wake(wake_request_id(&worker, missed), &missed.to_string()).await;
@@ -3251,6 +3286,15 @@ mod tests {
         let stored = stored.unwrap();
         assert_eq!(stored.notified, Some(published));
         assert!(stored.reviews.is_empty());
+        assert!(stored.reviewing.contains(&missed));
+        fx.owner.wake_baka_pass().await.unwrap();
+        let items = fx.owner.baka_work_items().await.unwrap();
+        assert!(
+            items
+                .items
+                .iter()
+                .any(|item| item.id == worker && item.bucket == WorkBucket::InProgress)
+        );
         drop(gate);
         fx.close().await;
     }
