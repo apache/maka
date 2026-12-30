@@ -2322,6 +2322,10 @@ export type AgentRoomManageInput_AgentRoomManageAction =
       topic: string;
     }
   | {
+      kind: 'set_default_responder';
+      memberSessionId?: string | null;
+    }
+  | {
       kind: 'add_members';
       memberSessionIds: string[];
     }
@@ -3604,6 +3608,10 @@ export type AgentSessionManageOutput_AgentRoomManageResult =
   | {
       kind: 'topic_updated';
       topic: string;
+    }
+  | {
+      kind: 'default_responder_updated';
+      defaultResponder?: string | null;
     }
   | {
       kind: 'members_added';
@@ -7505,6 +7513,10 @@ export interface ServiceMethods {
             topic: string;
           }
         | {
+            kind: 'default_responder_updated';
+            defaultResponder?: string | null;
+          }
+        | {
             kind: 'members_added';
             added: string[];
           }
@@ -7694,6 +7706,7 @@ export interface ServiceMethods {
       output: {
         sessionId: string;
         topic: string;
+        defaultResponder?: string | null;
         ownerDisplayName?: string | null;
         ownerAvatarId?: string | null;
         members: AgentRoomStateOutput_AgentRoomMember[];

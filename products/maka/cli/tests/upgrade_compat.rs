@@ -1259,6 +1259,8 @@ struct CapsuleManifest {
     room_id: String,
     #[serde(default)]
     room_agent_id: Option<String>,
+    #[serde(default)]
+    room_default_responder: Option<String>,
     room_pre_message: String,
     #[serde(default)]
     room_pre_remote_op: Option<String>,
@@ -4668,6 +4670,12 @@ async fn produce_capsule(
             "action": {"kind":"add_members","memberSessionIds":[room_agent_id]}
         }), Attachments::new()).await;
         assert_eq!(added["kind"], "members_added", "{added}");
+        let set_default = call(&client, "agent", "roomManage", json!({
+            "sessionId": room_id,
+            "action": {"kind":"set_default_responder","memberSessionId":room_agent_id}
+        }), Attachments::new()).await;
+        assert_eq!(set_default["kind"], "default_responder_updated", "{set_default}");
+        assert_eq!(set_default["defaultResponder"], room_agent_id);
         let mut publication = client.publication().await.unwrap();
         host.quit(&mut client).await.expect("Host quit");
         let forwarded_image: String = Connection::open_with_flags(
@@ -4768,7 +4776,8 @@ async fn produce_capsule(
             forwarded_transcript: Some(forwarded_transcript),
             forwarded_draft: Some(forwarded_draft),
             room_id,
-            room_agent_id: Some(room_agent_id),
+            room_agent_id: Some(room_agent_id.clone()),
+            room_default_responder: Some(room_agent_id),
             room_pre_message,
             room_pre_remote_op: Some(room_pre_remote_op),
             room_space_wake: room_guest_wake_run_id.is_some(),
@@ -5562,6 +5571,45 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             let observed = call(&client, "agent", "observe", json!({"sessionId":id}), Attachments::new()).await;
             assert_eq!(observed["session"]["homeRoom"], json!({"kind":"local","roomSessionId":manifest.room_id}));
             assert_eq!(observed["session"]["permissions"]["access"], "danger_full_access");
+            let room_state = call(
+                &client,
+                "agent",
+                "roomState",
+                json!({"sessionId": manifest.room_id}),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(
+                room_state.get("defaultResponder").and_then(Value::as_str),
+                manifest.room_default_responder.as_deref(),
+                "roomState defaultResponder mismatch after upgrade: {room_state}"
+            );
+            let cleared = call(
+                &client,
+                "agent",
+                "roomManage",
+                json!({
+                    "sessionId": manifest.room_id,
+                    "action": {"kind": "set_default_responder", "memberSessionId": null}
+                }),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(cleared["kind"], "default_responder_updated", "{cleared}");
+            assert!(cleared.get("defaultResponder").is_none(), "{cleared}");
+            let restored = call(
+                &client,
+                "agent",
+                "roomManage",
+                json!({
+                    "sessionId": manifest.room_id,
+                    "action": {"kind": "set_default_responder", "memberSessionId": id}
+                }),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(restored["kind"], "default_responder_updated", "{restored}");
+            assert_eq!(restored["defaultResponder"], *id);
             let page = call(&client, "agent", "list", json!({
                 "kind":"agent","filter":"all","rootsOnly":true,"position":{"kind":"start"}
             }), Attachments::new()).await;

@@ -1000,6 +1000,23 @@ impl Statement for SessionLifecycle {
             for guard in std::iter::once(&self.guard).chain(&self.additional_guards) {
                 guard.validate(connection)?;
             }
+            let mut archive_room_notice = Notification::NONE;
+            if matches!(self.action, SessionAction::Archive) {
+                let mut room_stmt = connection.prepare_cached(
+                    "SELECT DISTINCT session FROM agent_room_members WHERE member_session = ?1",
+                )?;
+                let mut rooms = Vec::new();
+                for guard in std::iter::once(&self.guard).chain(&self.additional_guards) {
+                    for room in
+                        room_stmt.query_map([guard.session()], |row| row.get::<_, String>(0))?
+                    {
+                        rooms.push(room?);
+                    }
+                }
+                if !rooms.is_empty() {
+                    archive_room_notice = Notification::METADATA.with_sessions(rooms);
+                }
+            }
             if let Some((prefix, root)) = &self.cascade_root {
                 if !unarchived_descendants_in_tx(connection, prefix, root)?.is_empty() {
                     return Err(StoreError::SessionBusy);
@@ -1007,7 +1024,11 @@ impl Statement for SessionLifecycle {
                 let result =
                     self.owner
                         .retire_baka_work(connection, root, self.guard.data_writer())?;
-                (result.changed, result.notification, Vec::new())
+                (
+                    result.changed,
+                    result.notification.combine(archive_room_notice),
+                    Vec::new(),
+                )
             } else {
                 match &self.work {
                     Some(LifecycleWork::LeaveRoom(membership)) => {
@@ -1018,9 +1039,9 @@ impl Statement for SessionLifecycle {
                             now() as i64,
                         )?;
                         leaving = Some(membership.clone());
-                        (true, notification, Vec::new())
+                        (true, notification.combine(archive_room_notice), Vec::new())
                     }
-                    None => (false, Notification::NONE, Vec::new()),
+                    None => (false, archive_room_notice, Vec::new()),
                 }
             }
         };

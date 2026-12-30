@@ -849,8 +849,7 @@ async fn reconstruct_messages_offline(
         surface,
     )
     .await;
-    let exclude_memory_tools = !is_baka_memory_session
-        || target_view.spec.memory_admission == maka_agent_facts::memory::MemoryAdmission::Excluded;
+    let exclude_memory_tools = !is_baka_memory_session;
     let config = ReconstructConfig {
         exclude_memory_tools,
         include_user_message_ids,

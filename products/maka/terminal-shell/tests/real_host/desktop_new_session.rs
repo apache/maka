@@ -5819,6 +5819,7 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_room_mention_keys_preserve_editor_focus",
     "desktop_room_reply_wakes_an_agent_without_mixing_drafts",
     "desktop_room_scheduled_messages_panel_and_editor",
+    "desktop_room_default_responder_switches_routes_and_renders",
     "desktop_settings_page_shell_preserves_state_and_overlays",
     "desktop_remembers_folders_without_restoring_unsent_drafts",
     "desktop_remembers_home_model_across_reopen_and_unavailable_fallback",
@@ -5888,6 +5889,9 @@ pub(crate) fn run(name: &str) {
         }
         "desktop_room_scheduled_messages_panel_and_editor" => {
             runtime.block_on(rooms::desktop_room_scheduled_messages_panel_and_editor())
+        }
+        "desktop_room_default_responder_switches_routes_and_renders" => {
+            runtime.block_on(rooms::desktop_room_default_responder_switches_routes_and_renders())
         }
         "desktop_settings_page_shell_preserves_state_and_overlays" => {
             runtime.block_on(settings::desktop_settings_page_shell_preserves_state_and_overlays())

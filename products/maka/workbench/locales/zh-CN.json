@@ -5410,6 +5410,10 @@
   "When sidebar is hidden": "侧栏隐藏时显示",
   "Show tasks above composer": "输入框上方显示任务",
   "Show active Baka tasks in a compact row above the composer.": "在输入框上方紧凑显示活跃的 Baka 任务。",
+  "Default Agent": "默认 Agent",
+  "No default Agent": "无默认 Agent",
+  "Remove as default Agent": "取消默认 Agent",
+  "Set as default Agent": "设为默认 Agent",
   "Page not found: {title}": "未找到页面：{title}",
   "Multiple pages match {target}": "多个页面匹配 {target}",
   "{count} matches": "{count} 个匹配"
