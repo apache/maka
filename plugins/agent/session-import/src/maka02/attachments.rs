@@ -24,8 +24,9 @@ use maka_capabilities::filesystem::{
 };
 use std::{collections::HashMap, io::ErrorKind};
 
-pub(super) const ARTIFACTS: &str =
-    "SELECT * FROM artifact_records WHERE session_id=?1 ORDER BY artifact_id";
+pub(super) const ARTIFACTS: &str = "SELECT * FROM artifact_records
+    WHERE session_id=?1 AND json_extract(record_json,'$.status') IS NOT 'deleted'
+    ORDER BY artifact_id";
 pub(super) const OFFLOADED_FILES: &str = "SELECT r.ref_id,CAST(b.payload AS TEXT) AS path
     FROM context_refs r JOIN context_blobs b ON b.blob_id=r.blob_id
     WHERE r.session_id=?1 AND b.storage_kind='managed_file' ORDER BY r.ref_id";

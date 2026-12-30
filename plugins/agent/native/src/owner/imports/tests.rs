@@ -1202,7 +1202,7 @@ async fn maka02_copies_a_chat_with_its_image() {
             r#"CREATE TABLE session_metadata(
                  session_id,name,created_at,last_message_at,is_archived,revision_root_session_id,
                  subagent_parent_session_id,payload_json);
-             CREATE TABLE artifact_records(artifact_id,session_id,relative_path);
+             CREATE TABLE artifact_records(artifact_id,session_id,relative_path,record_json);
              CREATE TABLE session_messages(session_id,sequence,record_json);
              INSERT INTO session_metadata VALUES('chat','Look',0,2,0,NULL,NULL,'{}');
              INSERT INTO session_messages VALUES

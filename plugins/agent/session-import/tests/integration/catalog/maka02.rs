@@ -349,6 +349,17 @@ async fn refuses_a_file_path_that_leaves_its_folder() {
 }
 
 #[tokio::test]
+async fn leaves_out_a_file_that_was_deleted() {
+    let old = OldFolder::new(V0_1);
+    old.file("artifacts/red.png", b"red");
+    old.execute(
+        r#"UPDATE artifact_records SET relative_path='red.png',record_json='{"status":"deleted"}'"#,
+    );
+    let chat = old.read(CHAT_OF_0_1).await.unwrap();
+    assert!(chat.contains(&"0 maka02_0_0_1 returned: [image]".into()));
+}
+
+#[tokio::test]
 async fn lists_the_chats_that_0_2_listed() {
     let old = OldFolder::new(V0_2);
     for (id, root, header) in [
