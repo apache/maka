@@ -364,6 +364,7 @@ export function BakaReplyHeader(
 
 /** Messages the Baka sent with `SendUser`, shown as its reply in the Chat view. */
 export function BakaReply(props: {
+  floating?: boolean;
   messages: () => BakaTranscriptMessage[];
   bakaChat?(): boolean;
   hideFirstGroupHeader?(): boolean;
@@ -1056,6 +1057,7 @@ export function BakaReply(props: {
                         bakaChoiceItemKey(message().sequence, message().choices!.id);
                       return (
                         <BakaChoiceCard
+                          floating={props.floating}
                           sessionId={props.sessionId}
                           sequence={message().sequence}
                           choices={() => message().choices!}

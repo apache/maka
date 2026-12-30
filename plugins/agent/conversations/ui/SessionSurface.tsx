@@ -157,8 +157,10 @@ import {
   loadDraft,
   searchSessions,
   type Host,
+  type Output,
   type RecentModel,
 } from '../../../../products/maka/workbench/app/host';
+import { watchFloating } from '../../../../products/maka/workbench/app/floating/watchFloating';
 import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
 import {
   bodyTextStyle,
@@ -309,7 +311,25 @@ import {
 } from '../../../../products/maka/workbench/app/WorkspaceBrowser';
 import { needsStandaloneBakaSelfCatalog } from '../../../../products/maka/workbench/app/bakaAvatarState';
 import { createBakaWorkers } from '../../../../products/maka/workbench/app/bakaWorkers';
-import { activeWorkers } from '../../../../products/maka/workbench/app/bakaTranscriptCore';
+import { BakaReply } from '../../../../products/maka/workbench/app/BakaReply';
+import { MessageRow } from '../../../../products/maka/workbench/app/MessageRow';
+import {
+  HistoryRows,
+  mergeHistoryPage,
+  historyTurnKey,
+  roomOnlyTurns,
+  type Row,
+} from '../../../../products/maka/workbench/app/history';
+import {
+  orderProcessRows,
+  projectProcessGroups,
+} from '../../../../products/maka/workbench/app/processGroups';
+import { createBakaTranscript } from '../../../../products/maka/workbench/app/bakaTranscript';
+import {
+  activeWorkers,
+  bakaChatHidesRow,
+  isVisibleBakaMessage,
+} from '../../../../products/maka/workbench/app/bakaTranscriptCore';
 import { BakaComposerActions } from '../../../../products/maka/workbench/app/BakaComposerActions';
 import {
   deriveBakaWorkerPills,
@@ -6727,4 +6747,149 @@ function projectComposerSession(
     sendRendered: owner.sendRendered,
     stop: owner.stop,
   };
+}
+
+export function SessionSurface(props: {
+  chrome: 'floating';
+  sessionId: string;
+  host: Host;
+  workspace: ConversationWindow['workspace'];
+}) {
+  const { host, sessionId, workspace } = props;
+  type Page = Extract<Output<'agent', 'history'>, { kind: 'ready' }>;
+  const page = signal<Page | null | undefined>(undefined);
+  const transcript = createBakaTranscript(host, sessionId);
+  let generation = 0;
+  cleanup(() => {
+    generation++;
+    transcript.close();
+  });
+  const load = async () => {
+    const current = ++generation;
+    const next = await host.query('agent', 'history', {
+      sessionId,
+      position: { kind: 'tail' },
+      view: 'chat',
+    });
+    if (current === generation) page.set(next.kind === 'ready' ? next : null);
+    return next;
+  };
+  watchFloating(
+    load().then((initial) =>
+      host.subscribe('agent', 'watch', {
+        sessionId,
+        after: initial.kind === 'ready' ? (initial.through ?? 0) : 0,
+      }),
+    ),
+    async (delta) => {
+      if (
+        delta.kind === 'events' &&
+        delta.events.some(
+          ({ fact }) =>
+            fact.kind === 'opened' ||
+            fact.kind === 'ended' ||
+            fact.kind === 'part_committed' ||
+            fact.kind === 'transcript_changed',
+        )
+      )
+        await load();
+    },
+    () => {
+      generation++;
+      page.set(null);
+    },
+  );
+  const projection = computed(() => {
+    const current = page();
+    if (!current) return null;
+    const history = new HistoryRows();
+    history.put(
+      mergeHistoryPage(current.chunks, (key) => history.byKey.get(key), false, current.through),
+    );
+    return {
+      history,
+      section: projectProcessGroups({
+        rows: orderProcessRows(history.ordered),
+        toolActivity: [],
+        activeTurnId: null,
+      }),
+    };
+  });
+  type Entry = { key: string; row: Row } | { key: string; turnId: string };
+  const messages = (turn: string) =>
+    transcript.forTurn(turn).filter((message) => isVisibleBakaMessage(message, sessionId));
+  const entries = computed(() => {
+    const projected = projection();
+    const identity = transcript.identity();
+    const result: Entry[] = [];
+    if (!projected || identity === 'unknown') return result;
+    const { history, section } = projected;
+    const rooms = roomOnlyTurns(history.ordered);
+    const baka = identity === 'baka';
+    let turn: string | undefined;
+    const publish = () => {
+      if (baka && turn && messages(turn).length) result.push({ key: 'baka/' + turn, turnId: turn });
+    };
+    for (const entry of section.entries) {
+      const row = entry.kind === 'message' ? history.byId.get(entry.rowId) : undefined;
+      const next = entry.kind === 'process' ? entry.turnKey : historyTurnKey(row);
+      if (next !== turn) {
+        publish();
+        turn = next;
+      }
+      if (!row || entry.kind !== 'message' || row.sourceCitation || (turn && rooms.has(turn)))
+        continue;
+      if (baka && bakaChatHidesRow(row)) continue;
+      if (
+        entry.processTurnKey &&
+        !section.turns.get(entry.processTurnKey)?.answerOutputIds.includes(entry.rowId)
+      )
+        continue;
+      if (row.role === 'user' || row.role === 'assistant' || row.role === 'failure')
+        result.push({ key: entry.key, row });
+    }
+    publish();
+    return result;
+  });
+  const scrollTick = signal(0);
+  const shared = {
+    sessionId,
+    scrollTick,
+    userScroll: () => scrollTick.update((n) => n + 1),
+    previewImage: (image: ImagePreview) => workspace()?.openImage(image),
+    openAttachment: (attachment: AttachmentFilePreview) =>
+      workspace()?.openAttachment?.(attachment),
+    openLink: async (target: string, restore: () => boolean) => {
+      await workspace()?.openLink(sessionId, target, restore);
+    },
+  };
+  return (
+    <View style={{ gap: 10 }}>
+      <If when={!entries().length}>
+        <Text style={{ color: C.text }}>
+          {page() === null
+            ? tr('Unavailable')
+            : page() === undefined || transcript.identity() === 'unknown'
+              ? tr('Loading…')
+              : tr('Nothing here yet')}
+        </Text>
+      </If>
+      <Each of={entries()} key={(item) => item.key}>
+        {(item) => {
+          const entry = item();
+          if ('turnId' in entry)
+            return <BakaReply floating {...shared} messages={() => messages(entry.turnId)} />;
+          return (
+            <MessageRow
+              {...shared}
+              compactChat
+              item={() => (item() as { row: Row }).row}
+              through={() => page()?.through ?? 0}
+              toolMaxHeight={() => windowSize().height}
+            />
+          );
+        }}
+      </Each>
+    </View>
+  );
 }

@@ -50,7 +50,7 @@ import { registerQuickToolsShortcutReconciler } from './quickToolsSettingsBus';
 import { createShortcutCoordinator, type ShortcutBindingTarget } from './quickToolsSettingsCore';
 import { inputEditor } from './ComposerEditor';
 import { attachDictation, DictationLivePreview } from './InlineDictation';
-import { holdDictation, HoldDictationOverlay, holdDictationWindowContext } from './holdDictation';
+import { holdDictation, holdDictationWindowContext } from './holdDictation';
 import { dictationPreferences, supportsDictation } from './dictationPreferences';
 import { InlineCallout, Toaster } from './Feedback';
 import { useLocalDayClock } from './localDayClock';
@@ -2532,7 +2532,6 @@ export function QuickLauncher(
             </If>
             <If when={props.opened() && quick.enabled()}>
               <Toaster top={12} right={12} maxWidth={340} />
-              <HoldDictationOverlay windowId="quick-launcher" />
             </If>
           </QuickPopupSurface>
         </holdDictationWindowContext.Provider>

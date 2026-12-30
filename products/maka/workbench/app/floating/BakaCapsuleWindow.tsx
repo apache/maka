@@ -1,0 +1,335 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import {
+  batch,
+  cleanup,
+  computed,
+  effect,
+  reduceMotion,
+  signal,
+  Storage,
+  untracked,
+  View,
+  type JSX,
+} from 'nsh';
+import { displays, Window } from 'nsh/desktop';
+import { subscribeStreamFrame } from '../streamPacing';
+import { lineWidth } from '../ui';
+import { desktopGlass, DesktopCapsule } from '../BakaCapsule';
+import type { BakaWorkbench } from '../bakaWorkbench';
+import { holdDictation, DictationContent } from '../holdDictation';
+import { dictationPreferences, supportsDictation } from '../dictationPreferences';
+import { useHost } from '../host';
+import { BakaFloatingPanel } from './BakaFloatingPanel';
+import {
+  glassFrame,
+  glassInset,
+  glassRadius,
+  headerHeight,
+  interpolateFrame,
+  pinAt,
+  parsePin,
+  solveOverlay,
+  type Layout,
+  type Pin,
+  type Shown,
+} from './FloatingOverlayController';
+import { watchFloating } from './watchFloating';
+import { windowBounds, type DesktopRect } from './windowBounds';
+
+const key = 'maka.baka.desktop.pin';
+
+export function BakaCapsuleWindow(props: {
+  work: BakaWorkbench;
+  visible(value: boolean): void;
+  conversation(id: string): JSX.Element;
+}) {
+  const host = useHost();
+  const request = signal<Shown | null>(null);
+  const expanded = signal(false);
+  const notice = signal<Shown | null>(null);
+
+  const pin = signal<Pin | null | undefined>(undefined);
+  const layout = signal<Layout | undefined>(undefined);
+  const dictating = computed(() => holdDictation.active());
+  if (supportsDictation())
+    void dictationPreferences
+      .initialize()
+      .catch((reason) => console.warn('Dictation settings', reason));
+  void Storage.getItem(key)
+    .then((raw) => pin.set(parsePin(raw)))
+    .catch((reason) => {
+      console.warn('Desktop capsule position', reason);
+      pin.set(null);
+    });
+  watchFloating(
+    host.subscribe('agent', 'watchDesktopOverlay', {}),
+    (state) => {
+      batch(() => {
+        request.set(state.kind === 'shown' ? state : null);
+        expanded.set(state.kind === 'shown' && state.attention === 'expand');
+        notice.set(state.kind === 'shown' && state.attention === 'glance' ? state : null);
+      });
+    },
+    () => request.set(null),
+  );
+  const visible = computed(() => Boolean(request() || dictating()));
+  effect(() => {
+    const screens = displays();
+    const lock = pin();
+    if (!visible() || lock === undefined || !screens.length) {
+      layout.set(undefined);
+      return;
+    }
+    const locked = lock && screens.some((screen) => screen.id === lock.display);
+    const placement = request()?.placement;
+    const recording = dictating();
+    if (recording) notice.set(null);
+    let stale = false;
+    cleanup(() => {
+      stale = true;
+    });
+    const update = async () => {
+      const windows = locked ? [] : await windowBounds();
+      if (stale) return;
+      const next = solveOverlay({
+        screens,
+        windows: windows ?? [],
+        placement,
+        previous: untracked(layout),
+        pin: lock,
+        now: Date.now(),
+        dictating: recording,
+      });
+      layout.set(next);
+    };
+    void update().catch((reason) => console.warn('Desktop geometry', reason));
+  });
+  const shown = computed(() => visible() && layout() !== undefined);
+  effect(() => props.visible(shown() && request() !== null));
+  cleanup(() => props.visible(false));
+  return (
+    <If when={shown()}>
+      <CapsuleSurface
+        work={props.work}
+        rootId={host.rootId}
+        layout={layout()!}
+        request={request()}
+        expanded={expanded()}
+        notice={notice()}
+        dictating={dictating()}
+        conversation={props.conversation}
+        toggle={() => {
+          notice.set(null);
+          expanded.set(!expanded());
+        }}
+        pin={(point) => {
+          const next = pinAt(point, displays());
+          pin.set(next);
+          void Storage.setItem(key, JSON.stringify(next)).catch((reason) =>
+            console.warn('Desktop capsule position', reason),
+          );
+        }}
+      />
+    </If>
+  );
+}
+
+function CapsuleSurface(props: {
+  work: BakaWorkbench;
+  rootId: string;
+  layout: Layout;
+  request: Shown | null;
+  expanded: boolean;
+  dictating: boolean;
+  notice: object | null;
+  conversation(id: string): JSX.Element;
+  toggle(): void;
+  pin(point: { x: number; y: number }): void;
+}) {
+  const frame = signal<DesktopRect>(props.layout.capsule);
+  const content = signal(0);
+  const engaged = signal(false);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const engage = () => {
+    clearTimeout(timer);
+    engaged.set(true);
+  };
+  const leave = () => {
+    clearTimeout(timer);
+    engaged.set(false);
+  };
+  cleanup(() => clearTimeout(timer));
+  effect(() => {
+    props.request;
+    props.expanded;
+    props.dictating;
+    leave();
+  });
+  const open = () => props.expanded && !!props.request && !props.dictating;
+  const target = computed(() => glassFrame(props.layout, open() ? content() : 0));
+  let moving = false;
+  let dragged = false;
+  effect(() => {
+    const to = target();
+    const from = untracked(frame);
+    const win = Window.get('baka-capsule');
+    const snap = dragged || props.dictating || reduceMotion();
+    dragged = false;
+    if (
+      !win ||
+      (from.x === to.x && from.y === to.y && from.width === to.width && from.height === to.height)
+    )
+      return;
+    const place = (rect: DesktopRect) => {
+      frame.set(rect);
+      win.setBounds({
+        origin: { x: rect.x, y: rect.y },
+        size: { width: rect.width, height: rect.height },
+      });
+    };
+    if (snap) {
+      place(to);
+      return;
+    }
+    moving = true;
+    const duration = to.width < from.width ? 232 : 308;
+    let start: number | undefined;
+    const stop = subscribeStreamFrame((now) => {
+      start ??= now;
+      const t = Math.min(1, (now - start) / duration);
+      place(interpolateFrame(from, to, t));
+      moving = t < 1;
+      return moving;
+    });
+    cleanup(() => {
+      stop();
+      moving = false;
+    });
+  });
+  const progress = () => {
+    const { capsule, panel } = props.layout;
+    if (panel.width === capsule.width) return open() ? 1 : 0;
+    return Math.max(
+      0,
+      Math.min(1, (frame().width - capsule.width) / (panel.width - capsule.width)),
+    );
+  };
+  return (
+    <Window
+      id="baka-capsule"
+      kind="panel"
+      frame="none"
+      level="aboveDock"
+      workspaces="all"
+      activate={false}
+      focusable={false}
+      transparent
+      shadow={false}
+      capture={false}
+      pointerEvents="box-none"
+      resizable={false}
+      defaultPosition={{ x: frame().x, y: frame().y }}
+      defaultSize={{ width: frame().width, height: frame().height }}
+      onBoundsChange={({ bounds: { origin, size } }) => {
+        const current = frame();
+        if (
+          moving ||
+          props.dictating ||
+          Math.abs(size.width - current.width) > 1 ||
+          Math.abs(size.height - current.height) > 1 ||
+          (Math.abs(origin.x - current.x) <= 1 && Math.abs(origin.y - current.y) <= 1)
+        )
+          return;
+        dragged = true;
+        frame.set({ ...current, ...origin });
+        props.pin(origin);
+      }}
+    >
+      <If
+        when={props.dictating}
+        else={
+          <View
+            macos={{
+              backdrop: { material: 'hudWindow', blending: 'behindWindow', state: 'active' },
+            }}
+            windows={{ backdrop: { material: 'blur' } }}
+            style={{
+              ...desktopGlass(engaged()),
+              width: frame().width,
+              height: frame().height,
+              borderRadius: headerHeight / 2 - (headerHeight / 2 - glassRadius) * progress(),
+              pointerEvents: 'box-none',
+            }}
+          >
+            <View
+              style={{ pointerEvents: 'box-none' }}
+              onMouseEnter={() => {
+                clearTimeout(timer);
+                timer = setTimeout(engage, 300);
+              }}
+              onMouseLeave={leave}
+              onTouchStartCapture={engage}
+            >
+              <DesktopCapsule
+                work={props.work}
+                rootId={props.rootId}
+                expanded={open()}
+                progress={progress()}
+                notice={props.notice}
+                toggle={props.toggle}
+                open={() => {
+                  Window.get('main')?.focus();
+                  void props.work.openBakaOn(props.rootId);
+                }}
+              />
+              <If when={props.request && (open() || frame().height > headerHeight)}>
+                <View
+                  style={{
+                    marginLeft: glassInset - lineWidth(),
+                    opacity: Math.max(0, progress() * 2 - 1),
+                    pointerEvents: 'box-none',
+                  }}
+                >
+                  <Each of={[props.request!.target]} key={(item) => item}>
+                    {(item) => (
+                      <BakaFloatingPanel
+                        target={item()}
+                        layout={props.layout}
+                        conversation={props.conversation}
+                        engage={engage}
+                        engaged={engaged()}
+                        measure={content.set}
+                      />
+                    )}
+                  </Each>
+                </View>
+              </If>
+            </View>
+          </View>
+        }
+      >
+        <View style={{ width: props.layout.capsule.width, pointerEvents: 'none' }}>
+          <DictationContent />
+        </View>
+      </If>
+    </Window>
+  );
+}

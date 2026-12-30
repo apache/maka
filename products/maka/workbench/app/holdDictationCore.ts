@@ -73,7 +73,7 @@ export interface HoldDictationTimerApi {
 export interface HoldDictationCallbacks {
   isEligible(): boolean;
   getSelection?: () => HoldDictationSelection | null;
-  onStartRecording(anchor: { x: number; y: number }): void;
+  onStartRecording(): void;
   onStopAndTranscribe(): void;
   onCancelRecording(): void;
   onCancelPending?: () => void;
@@ -211,19 +211,14 @@ export function createHoldDictationMachine(
       timer = timers.setTimeout(() => {
         timer = null;
         if (phase !== 'pending') return;
-        const anchor = startPoint;
         const currentSelection = callbacks.getSelection?.() ?? null;
-        if (
-          !anchor ||
-          !callbacks.isEligible() ||
-          hasSelectionExpanded(initialSelection, currentSelection)
-        ) {
+        if (!callbacks.isEligible() || hasSelectionExpanded(initialSelection, currentSelection)) {
           resetToIdle();
           callbacks.onCancelPending?.();
           return;
         }
         phase = 'recording';
-        callbacks.onStartRecording(anchor);
+        callbacks.onStartRecording();
       }, delayMs);
       return true;
     },
