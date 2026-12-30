@@ -2045,6 +2045,15 @@ test('CI setup keys support standard LLVM builds without MAKA_CI_FORGE_VERSION a
   assert.equal(forgeKeys.forge_writer, 'false');
   const rootKeys = await readOutputs({ MAKA_CI_ROLE: 'root', MAKA_CI_PROFILE: 'dev' });
   assert.equal(rootKeys.forge_writer, 'true');
+  assert.match(llvmKeys.nsh_target, /^nsh-target-Linux-ARM64-[0-9a-f]{64}-/u);
+  const profileKeys = await readOutputs({
+    CARGO_INCREMENTAL: '1',
+    CARGO_PROFILE_DEV_DEBUG: '2',
+    CARGO_PROFILE_TEST_DEBUG: '2',
+  });
+  assert.equal(profileKeys.nsh_target, llvmKeys.nsh_target);
+  const nshKeys = await readOutputs({ MAKA_CI_WORKSPACE: 'nsh' });
+  assert.equal(nshKeys.nsh_target, '');
 });
 
 test('web-nsh build script isolates nested Cargo builds from outer Forge wrapper and session state', async () => {
