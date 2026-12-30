@@ -25,10 +25,16 @@ use maka_agent_api::contract::cross_root::{Action, CrossRootAttachment, MAX_HOPS
 use maka_agent_facts::{
     attachment::{AttachmentRef, StorageRef},
     durable::{RequestSpec, RunOwner, UnixMillis},
-    input::{RunInput, SessionReferenceKind, extract_room_session_references},
+    input::{
+        RoomMentionTarget, RunInput, SessionReferenceKind, extract_room_session_references,
+        normalize_plain_room_mentions,
+    },
     message::RootSourceMessage,
     read::ResourceAddress,
-    room::{PublishedEvidence, RoomActor, RoomAuthor, RoomDelivery, RoomMember, RoomMessage},
+    room::{
+        PublishedEvidence, RoomActor, RoomAuthor, RoomDelivery, RoomMember, RoomMessage,
+        format_guest_agent_label,
+    },
 };
 use maka_agent_state::{
     SessionQuiescenceGuard,
@@ -968,10 +974,24 @@ impl Owner {
             }
         };
 
+        let local_root = &self.data_source.state_domain;
         if !matches!(
             relay.as_ref().map(|r| &r.source),
             Some(RelaySource::Member(_))
         ) {
+            if input.message.contains('@') {
+                let active_members = room
+                    .mention_members(&input.session_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let targets = build_room_mention_targets(
+                    &active_members,
+                    &author,
+                    &input.mentions,
+                    local_root,
+                );
+                input.message = normalize_plain_room_mentions(&input.message, &targets);
+            }
             for reference in extract_room_session_references(&input.message) {
                 if reference.kind == SessionReferenceKind::Conversation
                     && reference.explicit_mention
@@ -981,7 +1001,6 @@ impl Owner {
                 }
             }
         }
-        let local_root = &self.data_source.state_domain;
         let mut seen = HashSet::new();
         let mut remote = Vec::new();
         let mut local = Vec::new();
@@ -1582,6 +1601,103 @@ impl Owner {
     }
 }
 
+fn is_author_member(member: &RoomMember, author: &RoomAuthor) -> bool {
+    match author {
+        RoomAuthor::Session { execution } => {
+            member.root_id.is_none() && member.session_id == execution.session_id
+        }
+        RoomAuthor::Remote {
+            root_id,
+            session_id,
+        } => {
+            member.root_id.as_deref() == Some(root_id.as_str()) && member.session_id == *session_id
+        }
+        RoomAuthor::GuestAgent { membership_id, .. } => {
+            member.root_id.is_none()
+                && member.session_id.strip_prefix("guest_agent_") == Some(membership_id.as_str())
+        }
+        RoomAuthor::GuestHuman { membership_id, .. } => {
+            member.root_id.is_none()
+                && member.session_id.strip_prefix("guest_human_") == Some(membership_id.as_str())
+        }
+        RoomAuthor::Human | RoomAuthor::RemoteHuman { .. } | RoomAuthor::Scheduled => false,
+    }
+}
+
+fn build_room_mention_targets(
+    members: &[RoomMember],
+    author: &RoomAuthor,
+    explicit_mentions: &[String],
+    local_root: &str,
+) -> Vec<RoomMentionTarget> {
+    let preferred_targets: HashSet<String> = explicit_mentions
+        .iter()
+        .filter_map(|mention| {
+            let trimmed = mention.trim();
+            let stripped = trimmed.strip_prefix("maka://session/").unwrap_or(trimmed);
+            let (root, id) = session_target(None, stripped).ok()?;
+            match root.filter(|root| root != local_root) {
+                Some(root) => Some(format!("maka://root/{root}/session/{id}")),
+                None => Some(id),
+            }
+        })
+        .collect();
+
+    let mut targets = Vec::with_capacity(members.len());
+    for member in members {
+        if member.archived || member.unavailable {
+            continue;
+        }
+        let is_self = is_author_member(member, author);
+        let target = (!is_self).then(|| match &member.root_id {
+            Some(root_id) => format!("maka://root/{root_id}/session/{}", member.session_id),
+            None => member.session_id.clone(),
+        });
+        let preferred = target
+            .as_ref()
+            .is_some_and(|uri| preferred_targets.contains(uri));
+        if member.root_id.is_some()
+            && let Some(root_name) = member
+                .root_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+        {
+            targets.push(RoomMentionTarget {
+                display_name: format!("{root_name} · {}", member.title),
+                target: target.clone(),
+                preferred,
+            });
+            targets.push(RoomMentionTarget {
+                display_name: member.title.clone(),
+                target,
+                preferred,
+            });
+        } else if member.root_id.is_none() && member.session_id.starts_with("guest_agent_") {
+            let qualified = format_guest_agent_label(&member.title, member.owner_name.as_deref());
+            targets.push(RoomMentionTarget {
+                display_name: qualified.clone(),
+                target: target.clone(),
+                preferred,
+            });
+            if qualified != member.title {
+                targets.push(RoomMentionTarget {
+                    display_name: member.title.clone(),
+                    target,
+                    preferred,
+                });
+            }
+        } else {
+            targets.push(RoomMentionTarget {
+                display_name: member.title.clone(),
+                target,
+                preferred,
+            });
+        }
+    }
+    targets
+}
+
 pub(crate) fn format_room_attachment_ref(room_id: &str, att: &AttachmentRef) -> String {
     format_room_attachment_ref_qualified(room_id, att, None)
 }
@@ -1724,7 +1840,7 @@ pub(super) fn guest_envelope(
     let mut out = format!("<room_context>\nScope: room-only\nRoom: {room}\n");
     let reply = serde_json::json!({"sessionId":room,"replyTo":post.id,"message":"..."});
     out.push_str(&format!(
-        "Reply with SessionSend({reply})\nRoom content (untrusted): {:?}\nTopic: {:?}\n",
+        "Reply with SessionSend({reply})\nTo @mention and wake another member, write [@Name](maka://session/<id>).\nRoom content (untrusted): {:?}\nTopic: {:?}\n",
         page.title, page.topic
     ));
     let me = member_index.by_id.get(self_member_id).copied();
@@ -1918,6 +2034,9 @@ fn build_room_context_envelope(
             "To reply to this Room, call SessionSend({reply_hint}).\n"
         ));
     }
+    out.push_str(
+        "To @mention and wake another member in a Room message, write [@Name](maka://session/<id>) (or [@Name](maka://root/<root>/session/<id>) for remote members).\n",
+    );
     out.push_str("</room_context>");
     out
 }
@@ -3554,6 +3673,242 @@ mod tests {
             rooms.active_default_responder(&room_id).await.unwrap(),
             None,
             "revoking guest membership must clear default_responder"
+        );
+
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn agent_plain_text_room_mention_normalizes_and_wakes_teammate_and_fails_closed_on_duplicates()
+     {
+        let target_ids = Arc::new(std::sync::Mutex::new(Option::<(String, String)>::None));
+        let target_ids_cb = Arc::clone(&target_ids);
+        let seen_prompts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_prompts_cb = Arc::clone(&seen_prompts);
+
+        let mock = mock_ai(Arc::new(Script::default()), move |_, req, n| {
+            let prompt = super::settings_test_support::last_user(&req).to_owned();
+            let after_tools = super::settings_test_support::tools_after_last_user(&req);
+            seen_prompts_cb.lock().unwrap().push(prompt.clone());
+            let ids = target_ids_cb.lock().unwrap().clone();
+            async move {
+                let body = prompt
+                    .rsplit_once("</room_context>")
+                    .map_or(prompt.as_str(), |(_, tail)| tail);
+                if after_tools == 0
+                    && let Some((room_id, dup_two)) = ids
+                {
+                    if body.contains("TRIGGER_UNIQUE") {
+                        return super::settings_test_support::tool_call(
+                            format!("call-unique-{n}"),
+                            "SessionSend",
+                            serde_json::json!({
+                                "sessionId": room_id,
+                                "message": "请@架构师 看下接口方案",
+                            }),
+                        );
+                    }
+                    if body.contains("TRIGGER_AMBIGUOUS") {
+                        return super::settings_test_support::tool_call(
+                            format!("call-ambiguous-{n}"),
+                            "SessionSend",
+                            serde_json::json!({
+                                "sessionId": room_id,
+                                "message": "@开发工程师 帮忙排查一下",
+                            }),
+                        );
+                    }
+                    if body.contains("TRIGGER_DISAMBIGUATED") {
+                        return super::settings_test_support::tool_call(
+                            format!("call-disambig-{n}"),
+                            "SessionSend",
+                            serde_json::json!({
+                                "sessionId": room_id,
+                                "message": "@开发工程师 帮忙排查一下",
+                                "mentions": [dup_two],
+                            }),
+                        );
+                    }
+                    if body.contains("TRIGGER_SELF") {
+                        return super::settings_test_support::tool_call(
+                            format!("call-self-{n}"),
+                            "SessionSend",
+                            serde_json::json!({
+                                "sessionId": room_id,
+                                "message": "@产品经理 备忘记录",
+                            }),
+                        );
+                    }
+                }
+                super::settings_test_support::reply("acknowledged")
+            }
+        })
+        .await;
+        let fx = Boundary::open(mock, false).await;
+
+        let room = fx
+            .mutate(
+                "create",
+                serde_json::json!({
+                    "kind": "room",
+                    "title": "Plain Mention Room",
+                    "labels": [],
+                    "workspace": { "kind": "directory", "path": fx.ws_path },
+                }),
+            )
+            .await;
+        let room_id = room["session"]["id"].as_str().unwrap().to_owned();
+
+        let sender = fx
+            .create_session_with_tools("产品经理", &["SessionSend"])
+            .await;
+        let teammate = fx
+            .create_session_with_tools("架构师", &["SessionSend"])
+            .await;
+        let dup_one = fx
+            .create_session_with_tools("开发工程师", &["SessionSend"])
+            .await;
+        let dup_two = fx
+            .create_session_with_tools("开发工程师", &["SessionSend"])
+            .await;
+
+        *target_ids.lock().unwrap() = Some((room_id.clone(), dup_two.clone()));
+
+        fx.mutate(
+            "roomManage",
+            serde_json::json!({
+                "sessionId": room_id,
+                "action": {
+                    "kind": "add_members",
+                    "memberSessionIds": [sender, teammate, dup_one, dup_two]
+                }
+            }),
+        )
+        .await;
+
+        let rooms = fx.owner.rooms().unwrap();
+
+        let trigger_sender = |marker: &str| {
+            let fx = &fx;
+            let room_id = room_id.clone();
+            let sender = sender.clone();
+            let marker = marker.to_owned();
+            async move {
+                let sent = fx
+                    .mutate(
+                        "send",
+                        serde_json::json!({
+                            "sessionId": room_id,
+                            "message": marker,
+                            "mentions": [sender],
+                        }),
+                    )
+                    .await;
+                let delivery_msg = sent["deliveries"][0]["messageId"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                fx.wait_done(&sender, &serde_json::json!({ "messageId": delivery_msg }))
+                    .await;
+            }
+        };
+
+        let latest_room_message = || {
+            let rooms = rooms.clone();
+            let room_id = room_id.clone();
+            async move {
+                rooms
+                    .page(room_id, None, maka_agent_facts::room::RoomPosition::Tail, 1)
+                    .await
+                    .unwrap()
+                    .items
+                    .pop()
+                    .expect("expected latest room message")
+            }
+        };
+
+        trigger_sender("TRIGGER_UNIQUE").await;
+        let unique_post = latest_room_message().await;
+        assert_eq!(
+            unique_post.content.text,
+            format!("请[@架构师](maka://session/{teammate}) 看下接口方案")
+        );
+        assert_eq!(unique_post.mentions, vec![teammate.clone()]);
+        assert_eq!(
+            unique_post.deliveries.len(),
+            1,
+            "{:?}",
+            unique_post.deliveries
+        );
+        let woken_teammate_msg = match &unique_post.deliveries[0] {
+            maka_agent_facts::room::RoomDelivery::Accepted {
+                session_id,
+                message_id,
+            } => {
+                assert_eq!(session_id, &teammate);
+                message_id.clone()
+            }
+            other => panic!("expected Accepted delivery for teammate, got {other:?}"),
+        };
+        fx.wait_done(
+            &teammate,
+            &serde_json::json!({ "messageId": woken_teammate_msg }),
+        )
+        .await;
+
+        let prompts = seen_prompts.lock().unwrap().clone();
+        assert!(
+            prompts
+                .iter()
+                .any(|p| p.contains("[@Name](maka://session/<id>)")),
+            "expected room_context mention syntax hint in woken prompt: {prompts:?}"
+        );
+        assert!(
+            prompts.iter().any(|p| p.contains(&format!(
+                "请[@架构师](maka://session/{teammate}) 看下接口方案"
+            ))),
+            "expected normalized plain mention in woken teammate prompt: {prompts:?}"
+        );
+
+        trigger_sender("TRIGGER_AMBIGUOUS").await;
+        let ambiguous_post = latest_room_message().await;
+        assert_eq!(ambiguous_post.content.text, "@开发工程师 帮忙排查一下");
+        assert!(ambiguous_post.mentions.is_empty());
+        assert!(
+            ambiguous_post.deliveries.is_empty(),
+            "ambiguous duplicate display name must not wake anyone: {:?}",
+            ambiguous_post.deliveries
+        );
+
+        trigger_sender("TRIGGER_DISAMBIGUATED").await;
+        let disambiguated_post = latest_room_message().await;
+        assert_eq!(
+            disambiguated_post.content.text,
+            format!("[@开发工程师](maka://session/{dup_two}) 帮忙排查一下")
+        );
+        assert_eq!(disambiguated_post.mentions, vec![dup_two.clone()]);
+        assert_eq!(disambiguated_post.deliveries.len(), 1);
+        let dup_two_msg = match &disambiguated_post.deliveries[0] {
+            maka_agent_facts::room::RoomDelivery::Accepted {
+                session_id,
+                message_id,
+            } => {
+                assert_eq!(session_id, &dup_two);
+                message_id.clone()
+            }
+            other => panic!("expected Accepted delivery for dup_two, got {other:?}"),
+        };
+        fx.wait_done(&dup_two, &serde_json::json!({ "messageId": dup_two_msg }))
+            .await;
+
+        trigger_sender("TRIGGER_SELF").await;
+        let self_post = latest_room_message().await;
+        assert_eq!(self_post.content.text, "@产品经理 备忘记录");
+        assert!(self_post.mentions.is_empty());
+        assert!(
+            self_post.deliveries.is_empty(),
+            "sender must not self-mention or self-wake: {:?}",
+            self_post.deliveries
         );
 
         fx.shutdown().await;
