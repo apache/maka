@@ -88,7 +88,9 @@ impl Chat {
                 of_session("SELECT * FROM session_metadata WHERE session_id=?1"),
                 of_session("SELECT * FROM session_messages WHERE session_id=?1 ORDER BY sequence"),
                 of_session(if has_chunks {
-                    "SELECT * FROM session_message_chunks
+                    "SELECT chunk.*,'sha256:'||payload.sha256 AS digest
+                     FROM session_message_chunks AS chunk
+                     JOIN session_message_payloads AS payload USING(session_id,sequence)
                      WHERE session_id=?1 ORDER BY sequence,chunk_index"
                 } else {
                     NO_ROWS

@@ -22,7 +22,7 @@ use super::{
     wire::{Caller, Text, ToolResponse, decode},
 };
 use crate::{Error, exact::rows::Row};
-use maka_agent_facts::model::TextKind;
+use maka_agent_facts::{artifact::content_digest, model::TextKind};
 use maka_capabilities::filesystem::database::{Cell, Table};
 use serde::Deserialize;
 use serde_json::Value;
@@ -89,8 +89,7 @@ pub(super) fn read(messages: &Table, chunks: &Table) -> Result<Vec<Record>, Erro
     let mut records = Vec::with_capacity(messages.rows.len());
     for (index, row) in Row::all(messages).enumerate() {
         let json = match chunked.get(&row.integer("sequence")?) {
-            Some(bytes) => std::str::from_utf8(bytes)
-                .map_err(|_| Error::Invalid("a Maka 0.2 message is not UTF-8"))?,
+            Some(message) => message.json()?,
             None => row.text("record_json")?,
         };
         let record = decode::<StoredMessage>(json)?.into_record(index);
@@ -102,16 +101,31 @@ pub(super) fn read(messages: &Table, chunks: &Table) -> Result<Vec<Record>, Erro
     Ok(records)
 }
 
-fn join(chunks: &Table) -> Result<HashMap<i64, Vec<u8>>, Error> {
-    let mut messages = HashMap::<i64, Vec<u8>>::new();
+#[derive(Default)]
+struct Chunked<'a> {
+    digest: &'a str,
+    data: Vec<u8>,
+}
+
+impl Chunked<'_> {
+    fn json(&self) -> Result<&str, Error> {
+        if content_digest(&self.data) != self.digest {
+            return Err(Error::Invalid("a stored Maka 0.2 message is damaged"));
+        }
+        std::str::from_utf8(&self.data)
+            .map_err(|_| Error::Invalid("a Maka 0.2 message is not UTF-8"))
+    }
+}
+
+fn join(chunks: &Table) -> Result<HashMap<i64, Chunked<'_>>, Error> {
+    let mut messages = HashMap::<_, Chunked>::new();
     for row in Row::all(chunks) {
         let Cell::Blob(data) = row.cell("data")? else {
             return Err(Error::Invalid("a Maka 0.2 message chunk is not binary"));
         };
-        messages
-            .entry(row.integer("sequence")?)
-            .or_default()
-            .extend(data);
+        let message = messages.entry(row.integer("sequence")?).or_default();
+        message.digest = row.text("digest")?;
+        message.data.extend(data);
     }
     Ok(messages)
 }
