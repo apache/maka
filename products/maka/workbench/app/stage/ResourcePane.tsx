@@ -1635,7 +1635,9 @@ function OriginalImage(props: {
 }) {
   const host = useHost();
   effect(() => {
-    if (props.visible()) props.image.mount();
+    if (!props.visible()) return;
+    props.image.visible.set(true);
+    cleanup(() => props.image.visible.set(false));
   });
   const showSourceHeader = () => Boolean(props.image.externalUrl || props.image.hostname);
   const openExternal = () => {

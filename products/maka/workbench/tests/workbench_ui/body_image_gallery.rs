@@ -262,6 +262,30 @@ fn stage_pages_by_occurrence_and_keeps_keyboard_focus_across_viewer_and_boundari
 }
 
 #[test]
+fn fullscreen_keeps_the_gallery_when_the_stage_dialog_unmounts() {
+    let mut app = gallery_app();
+    app.send_host_event("set-docked", serde_json::json!(false))
+        .unwrap();
+    dispatch_attachment_load(&mut app, "Open attachment user-shot.png", 320, 200);
+    app.press("role:button[Open attachment user-shot.png]")
+        .unwrap();
+    app.wait_for("id:image-preview-footer >> text:1/5").unwrap();
+    app.press("role:button[Open image full screen]").unwrap();
+    wait_for_viewer_meta(&mut app, "1 / 5");
+    assert!(
+        app.screen()
+            .layout("id:image-preview-footer")
+            .unwrap()
+            .is_none()
+    );
+    app.press_key("right").unwrap();
+    wait_for_viewer_meta(&mut app, "2 / 5");
+    app.press_key("escape").unwrap();
+    wait_for_viewer_closed(&mut app, "2 / 5");
+    app.wait_for("id:image-preview-footer >> text:2/5").unwrap();
+}
+
+#[test]
 fn stage_tracks_new_images_and_clamps_deleted_occurrences() {
     let mut app = gallery_app();
     app.send_host_event("set-agent-image-count", serde_json::json!(1))

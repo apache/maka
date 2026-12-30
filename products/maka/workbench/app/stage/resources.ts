@@ -135,6 +135,7 @@ function createStageImage(uri: string) {
   });
   return {
     uri,
+    visible: signal(false),
     gallery,
     selection,
     page,
@@ -151,8 +152,7 @@ function createStageImage(uri: string) {
       selection.set('');
       source.set(next);
     },
-    // The visible preview owns one session. Full screen borrows it and shares its cursor.
-    mount() {
+    mountGallery() {
       const resolve = source()?.resolveGallery;
       if (!resolve) return;
       const session = untracked(resolve);
@@ -500,6 +500,15 @@ export function createResources(
   };
 
   const activeTab = () => tabs().find((tab) => tab.instance === active());
+  // Full screen can unmount the Stage dialog. Keep its session until both views are gone.
+  const activeImage = computed(() => {
+    const tab = activeTab();
+    return tab?.kind === 'image' && (tab.image.visible() || imageViewer()?.tab === tab)
+      ? tab.image
+      : null;
+  });
+  effect(() => activeImage()?.mountGallery());
+
   const activeSelectionQuestion = () => {
     const tab = activeTab();
     return tab?.kind === 'file' ? tab.model.selectionQuestion : undefined;
