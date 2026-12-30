@@ -60,6 +60,8 @@ mod hold_dictation;
 mod import_settings;
 #[path = "workbench_ui/interaction_question_stepper.rs"]
 mod interaction_question_stepper;
+#[path = "workbench_ui/maka_ui_provider.rs"]
+mod maka_ui_provider;
 #[path = "workbench_ui/markdown_file_editor_tables.rs"]
 mod markdown_file_editor_tables;
 #[path = "workbench_ui/markdown_image_layout.rs"]

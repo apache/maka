@@ -103,11 +103,14 @@ import {
 import { sidebarPreferences } from './sidebarPreferences';
 import { sideCardDragContext, type SideCardDragHandle } from './SideQuestionCard';
 import { hasOpenModalSurface, WindowDialog } from './ModalDialog';
+import { createHoldRegistry, createSidebarHoverCore } from './sidebarHoverCore';
 import {
-  createHoldRegistry,
-  createSidebarHoverCore,
-  supportsSidebarHoverPeek,
-} from './sidebarHoverCore';
+  acquireSidebarHoverHold,
+  holdSidebarHover,
+  sidebarHoverHoldContext,
+  sidebarHoverSupported,
+  type SidebarHoverAcquireHold,
+} from './sidebarHoverHold';
 
 const CELL = WORKBENCH_CELL;
 const terminal = platform.idiom === 'terminal';
@@ -172,38 +175,7 @@ export function createPreviewDialog(props: { shown(): boolean; suppressed(): boo
   return () => props.shown() && !canDockPreview() && !props.suppressed();
 }
 
-type SidebarHoverAcquireHold = (onCleanup: (release: () => void) => void) => void;
-type SidebarHoverHoldContext = ReturnType<typeof context<SidebarHoverAcquireHold | null>>;
-const SIDEBAR_HOVER_HOLD_CONTEXTS_KEY = Symbol.for('maka.workbench.sidebarHoverHoldContexts');
-type GlobalWithSidebarHoverHoldContexts = typeof globalThis & {
-  [SIDEBAR_HOVER_HOLD_CONTEXTS_KEY]?: WeakMap<typeof context, SidebarHoverHoldContext>;
-};
-// Plugin views can bundle their own copy of this module in the same NSH runtime, while separate
-// app instances/HMR create distinct `context` functions; keying by `context` shares one provider
-// across bundles without reusing a disposed instance's reactive graph.
-const sidebarHoverHoldContext = (): SidebarHoverHoldContext => {
-  const host = globalThis as GlobalWithSidebarHoverHoldContexts;
-  const contexts = (host[SIDEBAR_HOVER_HOLD_CONTEXTS_KEY] ??= new WeakMap());
-  let current = contexts.get(context);
-  if (!current) {
-    current = context<SidebarHoverAcquireHold | null>(null);
-    contexts.set(context, current);
-  }
-  return current;
-};
-
-const sidebarHoverSupported = supportsSidebarHoverPeek(platform.idiom, ownTitleBar);
-
-/** Keeps the floating sidebar open while `active`: e.g. a drag or native folder picker it started. */
-export function holdSidebarHover(active: () => boolean) {
-  if (!sidebarHoverSupported) return;
-  const acquire = sidebarHoverHoldContext()();
-  if (!acquire) return;
-  effect(() => {
-    if (!active()) return;
-    acquire(cleanup);
-  });
-}
+export { acquireSidebarHoverHold, holdSidebarHover };
 
 /** `Popover` that automatically holds a floating hover-peek sidebar open while open. */
 export function Popover(props: Parameters<typeof BasePopover>[0]) {

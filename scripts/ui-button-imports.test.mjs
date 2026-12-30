@@ -18,7 +18,9 @@
  */
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { findViolations, hasBareButtonImport } from './ui-button-imports.mjs';
@@ -54,6 +56,24 @@ test('ignores comments, strings, templates, JSX text, and type-only imports whil
   );
   assert.equal(hasBareButtonImport(skillMsg), false);
   assert.equal(hasBareButtonImport(skillMsg + "\nimport { Button } from 'nsh/base';\n"), true);
+});
+
+test('allows packages/maka-ui/src/components/Button.tsx while flagging bare Button imports elsewhere in packages/maka-ui/src', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maka-ui-button-imports-'));
+  try {
+    mkdirSync(join(dir, 'packages/maka-ui/src/components'), { recursive: true });
+    writeFileSync(
+      join(dir, 'packages/maka-ui/src/components/Button.tsx'),
+      "import { Button as BaseButton } from 'nsh/base';\nexport const X = BaseButton;\n",
+    );
+    writeFileSync(
+      join(dir, 'packages/maka-ui/src/components/Bad.tsx'),
+      "import { Button } from 'nsh/base';\nexport const Y = Button;\n",
+    );
+    assert.deepEqual(findViolations(dir), ['packages/maka-ui/src/components/Bad.tsx']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('repository contains no unapproved bare nsh/base Button imports', () => {
