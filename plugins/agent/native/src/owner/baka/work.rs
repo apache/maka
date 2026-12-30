@@ -904,7 +904,7 @@ impl Owner {
         Ok((item.id, write))
     }
 
-    pub(super) async fn require_work_baka(&self) -> Result<String, String> {
+    pub(in crate::owner) async fn require_work_baka(&self) -> Result<String, String> {
         self.baka.load().await.map_err(|e| e.to_string())?;
         self.active_baka_session(self.baka.session().as_deref())
             .await?
@@ -1415,6 +1415,27 @@ impl Owner {
                 text.push('\n');
             }
             text.push_str(&choices);
+        }
+        let key = format!("call_cursor/{session}");
+        let (rev, through) = self
+            .baka
+            .read::<u64>(&key)
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some((sequence, delta)) = self
+            .durable
+            .call_delta(
+                self.run_owner(),
+                session.into(),
+                through.unwrap_or_default(),
+            )
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            text.push_str(&format!(
+                "\n<sealed_call_history>\n{delta}\n</sealed_call_history>"
+            ));
+            write.put(key, rev, &sequence)?;
         }
         Ok((!text.is_empty()).then_some((text, write)))
     }

@@ -18,7 +18,7 @@
  */
 
 import type { TextViewBlock, TextViewDocument, TextViewInline } from 'nsh/base';
-import { replyImageKey, type ReplyImageSource } from '../../state/replyImages.ts';
+import { replyImageKey, replyImageName, type ReplyImageSource } from '../../state/replyImages.ts';
 import { projectInlines } from './bodyExport.ts';
 
 export type GalleryTile = { label: string; source: ReplyImageSource };
@@ -35,6 +35,31 @@ export function replyMarkdownInput(
 ): { markdown: string | undefined; document: TextViewDocument | undefined } {
   if (parsed) return { markdown: undefined, document: parsed.document };
   return { markdown: body, document: undefined };
+}
+
+// NSH labels the outer link/image button from the display document, not renderImage.
+export function normalizeReplyImageAlts(
+  document: TextViewDocument,
+  resolve: (url: string) => ReplyImageSource | undefined,
+  original: string,
+) {
+  function visit(nodes: (TextViewBlock | TextViewInline)[]) {
+    for (const node of nodes) {
+      if (node.type === 'image' && node.alt?.trim().startsWith('tool-result-image-')) {
+        const source = resolve(node.src);
+        if (source) node.alt = replyImageName(source, node.alt, original);
+      }
+      if ('content' in node && node.content) visit(node.content);
+      if ('children' in node && node.children) visit(node.children);
+      if (node.type === 'details' && node.summary) visit(node.summary);
+      if (node.type === 'list') for (const item of node.items) visit(item.children);
+      if (node.type === 'table')
+        for (const row of [node.head, ...(node.rows ?? [])])
+          for (const cell of row) visit(cell.content);
+    }
+  }
+  visit(document.blocks);
+  for (const note of document.footnotes ?? []) visit(note.children);
 }
 
 // NSH also uses block flow for image-only table cells. Measure the parent,

@@ -23,6 +23,7 @@ import type { HostSettingDomain } from './hostSettingDomains';
 
 export function ComputerSettingsScreen(props: {
   rootId: string;
+  onOpenLog(): void;
   onBack: () => void;
   onOpenNotes: (rootId: string) => void;
   onOpenAutomations: (rootId: string) => void;
@@ -31,6 +32,7 @@ export function ComputerSettingsScreen(props: {
   return (
     <DeviceDetailScreen
       rootId={props.rootId}
+      onOpenLog={props.onOpenLog}
       onBack={props.onBack}
       onOpenNotes={props.onOpenNotes}
       onOpenAutomations={props.onOpenAutomations}

@@ -842,6 +842,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             () => (
               <ConnectionSettings
                 owner={connections}
+                operations={operations}
                 externalAgents={externalAgents}
                 decisionModel={decisionModel}
                 imageGeneration={imageGeneration}

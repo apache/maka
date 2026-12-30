@@ -131,6 +131,14 @@ impl RoomStore {
         }
     }
 
+    pub fn set_muted_statement(&self, session: String, muted: bool) -> SetMutedStatement {
+        SetMutedStatement {
+            owner: self.owner.clone(),
+            session,
+            muted,
+        }
+    }
+
     pub fn set_default_responder_statement(
         &self,
         session: String,
@@ -629,6 +637,12 @@ impl Statement for PostStatement {
             "INSERT INTO agent_catalog_sessions(owner,session,last_sequence) VALUES(?,?,?) ON CONFLICT(owner,session) DO UPDATE SET last_sequence=excluded.last_sequence",
             params![owner, session, integer(message.sequence)?],
         )?;
+        if !matches!(&message.author, RoomAuthor::Human) {
+            c.execute(
+                "UPDATE agent_catalog_sessions SET unread_count=unread_count+1 WHERE owner=? AND session=?",
+                params![owner, session],
+            )?;
+        }
         crate::session_catalog::refresh_activity_at(c, &owner, &session)?;
         // Auto-enroll active participants (agent author + accepted mention targets) into the Roster.
         let mut auto_members: Vec<&str> = Vec::new();
@@ -919,6 +933,43 @@ impl Statement for SetTopicStatement {
     }
 
     fn committed(value: String) -> String {
+        value
+    }
+
+    fn isolated_rejection(error: &StoreError) -> bool {
+        isolated_rejection(error)
+    }
+}
+
+pub struct SetMutedStatement {
+    owner: RunOwner,
+    session: String,
+    muted: bool,
+}
+
+impl Statement for SetMutedStatement {
+    type Value = bool;
+    type Output = bool;
+
+    fn execute(&self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        ensure_room_writable(c, &owner, &self.session)?;
+        let changed = c.execute(
+            "UPDATE agent_rooms SET muted=?1 WHERE owner=?2 AND session=?3 AND muted<>?1",
+            params![self.muted, owner, &self.session],
+        )? > 0;
+        Ok(Prepared {
+            value: self.muted,
+            changed,
+            notification: if changed {
+                Notification::METADATA.with_sessions([self.session.clone()])
+            } else {
+                Notification::NONE
+            },
+        })
+    }
+
+    fn committed(value: bool) -> bool {
         value
     }
 
@@ -1422,6 +1473,14 @@ impl Statement for DeleteMessageStatement {
                 self.message_id,
             ],
         )?;
+        if !matches!(&existing.author, RoomAuthor::Human) {
+            c.execute(
+                "UPDATE agent_catalog_sessions SET unread_count=MAX(unread_count-1,0)
+                 WHERE owner=?1 AND session=?2
+                   AND ?3 > COALESCE((SELECT read_through FROM agent_catalog_controls WHERE owner=?1 AND session=?2),0)",
+                params![owner, self.session, integer(existing.sequence)?],
+            )?;
+        }
         c.execute(
             "DELETE FROM agent_room_pins WHERE owner=? AND session=? AND message=?",
             params![owner, self.session, self.message_id],
@@ -2075,10 +2134,15 @@ impl Query for StateQuery {
         {
             return Err(invalid("Chat is not mounted in this Room"));
         }
-        let (topic, owner_display_name, owner_avatar_id): (String, Option<String>, Option<String>) = c.query_row(
-            "SELECT topic, owner_display_name, owner_avatar_id FROM agent_rooms WHERE owner=? AND session=?",
+        let (topic, owner_display_name, owner_avatar_id, muted): (
+            String,
+            Option<String>,
+            Option<String>,
+            bool,
+        ) = c.query_row(
+            "SELECT topic, owner_display_name, owner_avatar_id, muted FROM agent_rooms WHERE owner=? AND session=?",
             params![owner, self.session],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
         let default_responder = active_default_responder_tx(c, &owner, &self.session)?;
         let owner_display_name =
@@ -2104,6 +2168,7 @@ impl Query for StateQuery {
             default_responder,
             owner_display_name,
             owner_avatar_id,
+            muted,
             members,
             pinned,
             layout: Some(layout),
@@ -2875,7 +2940,7 @@ fn format_backend_spec(spec: &BackendSpec) -> Option<String> {
     match spec {
         BackendSpec::Model { binding, .. } => non_empty(Some(binding.model.as_str())),
         BackendSpec::Executor { selection, .. } => format_executor_selection(selection),
-        BackendSpec::Historical {} => None,
+        BackendSpec::Realtime { .. } | BackendSpec::Historical {} => None,
     }
 }
 

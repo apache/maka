@@ -28,6 +28,8 @@ mod baka_root_quick_terminal;
 mod baka_workbench;
 #[path = "workbench_ui/body_image_gallery.rs"]
 mod body_image_gallery;
+#[path = "workbench_ui/builtin_local_models_ui.rs"]
+mod builtin_local_models_ui;
 #[path = "workbench_ui/channel_settings_hub.rs"]
 mod channel_settings_hub;
 #[path = "workbench_ui/compact_stage_image_preview.rs"]

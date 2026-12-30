@@ -430,7 +430,7 @@ fn classify_run_entry(
         Trigger::Continuation { .. } | Trigger::CheckpointHandoff { .. } => {
             Err("Application settings require verifiable originating run lineage.".into())
         }
-        Trigger::ContextCompact | Trigger::HistorySource => {
+        Trigger::Realtime | Trigger::ContextCompact | Trigger::HistorySource => {
             Err("Application settings can only be modified during interactive runs.".into())
         }
     }

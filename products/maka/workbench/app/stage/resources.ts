@@ -62,7 +62,7 @@ import type { BodyImageGallerySession } from '../bodyImageGallery';
 import type { ImagePreview } from '../ImageThumbnail';
 import { galleryImageKey, type GalleryImage } from '../ImageViewer';
 import type { PullRequestShown } from '../PullRequestTab';
-import { registerMediaOpener, type MediaPreview } from '../viewers/MediaViewer';
+import { registerMediaOpener, type MediaPreview } from '../viewers/mediaOpener';
 import { selectionLeaveDialog } from '../viewers/SelectionAsk';
 import { tr } from '../locale';
 import {
@@ -490,11 +490,9 @@ export function createResources(
     isHumanOnlyTerminalScope(sessionId, workspaceToolsHidden(sessionId)) &&
     canOpenTerminalFor(sessionId);
 
-  const reveal = () => {
-    if (!shown()) {
-      instance.set(instance() + 1);
-      focusRequest.set(true);
-    }
+  const reveal = (focus = !shown()) => {
+    if (!shown()) instance.set(instance() + 1);
+    if (focus) focusRequest.set(true);
     shown.set(true);
     options.stagePanel?.()?.reveal();
   };
@@ -575,6 +573,7 @@ export function createResources(
     targetScope: StageScope,
     identity: string,
     build: (instance: number) => ResourceTab,
+    focus = true,
   ) => {
     if (!admitsScope(targetScope)) return undefined;
     const wasShown = shown();
@@ -586,14 +585,17 @@ export function createResources(
       tabs.set([...tabs(), tab]);
     }
     active.set(tab.instance);
-    reveal();
+    reveal(focus);
     if (targetScope.kind === 'root' && !wasShown) fullscreen.set(true);
-    focusRequest.set(true);
     return tab;
   };
 
-  const open = (sessionId: string, identity: string, build: (instance: number) => ResourceTab) =>
-    openInScope({ kind: 'session', sessionId }, identity, build);
+  const open = (
+    sessionId: string,
+    identity: string,
+    build: (instance: number) => ResourceTab,
+    focus?: boolean,
+  ) => openInScope({ kind: 'session', sessionId }, identity, build, focus);
 
   const resolveScopeForStage = (
     requested: string | null | undefined,
@@ -612,7 +614,7 @@ export function createResources(
   const openPluginStageInScope = (
     contribution: UiContributionRef,
     targetScope: StageScope,
-    stageOptions?: StageOpenOptions,
+    stageOptions?: StageOpenOptions & { focus?: boolean },
   ): boolean => {
     if (contribution.declaration.kind !== 'stage') return false;
     if (!admitsScope(targetScope)) return false;
@@ -649,21 +651,26 @@ export function createResources(
     };
     const tabSessionId = targetScope.kind === 'session' ? targetScope.sessionId : null;
     let created = false;
-    const tab = openInScope(targetScope, identity, (instance) => {
-      created = true;
-      return {
-        kind: 'stage',
-        instance,
-        identity,
-        sessionId: tabSessionId,
-        title: defaultMeta.title,
-        contribution,
-        tabKey,
-        params: signal<unknown>(stageOptions?.params),
-        meta: signal<StageTabMeta>(defaultMeta),
-        activeContext: signal<StageActiveContext | null>(null),
-      };
-    });
+    const tab = openInScope(
+      targetScope,
+      identity,
+      (instance) => {
+        created = true;
+        return {
+          kind: 'stage',
+          instance,
+          identity,
+          sessionId: tabSessionId,
+          title: defaultMeta.title,
+          contribution,
+          tabKey,
+          params: signal<unknown>(stageOptions?.params),
+          meta: signal<StageTabMeta>(defaultMeta),
+          activeContext: signal<StageActiveContext | null>(null),
+        };
+      },
+      stageOptions?.focus,
+    );
     if (!created && tab?.kind === 'stage') {
       if (tab.contribution !== contribution) {
         tabs.set(
@@ -688,7 +695,7 @@ export function createResources(
 
   const openPluginStage = (
     contribution: UiContributionRef,
-    stageOptions?: StageOpenOptions,
+    stageOptions?: StageOpenOptions & { focus?: boolean },
   ): boolean => {
     if (contribution.declaration.kind !== 'stage') return false;
     const workspaceOwned = isWorkspaceStageContribution(contribution);
@@ -761,12 +768,13 @@ export function createResources(
     target: WorkspaceFileTarget,
     restoreFocus?: () => boolean,
     displaySession = target.sessionId,
+    focus = true,
   ) => {
     if (!admits(displaySession)) return;
     const identity = JSON.stringify(['file', target.sessionId, filePathKey(target.path)]);
     if (
       (session() !== displaySession || activeTab()?.identity !== identity) &&
-      deferSelectionLeave(() => openFileRaw(target, restoreFocus, displaySession))
+      deferSelectionLeave(() => openFileRaw(target, restoreFocus, displaySession, focus))
     )
       return;
     const stampedAnchor: WorkspaceFileAnchor | undefined = target.anchor
@@ -775,14 +783,19 @@ export function createResources(
     const enriched: WorkspaceFileTarget = stampedAnchor
       ? { ...target, anchor: stampedAnchor }
       : target;
-    const tab = open(displaySession, identity, (instance) => ({
-      kind: 'file',
-      instance,
+    const tab = open(
+      displaySession,
       identity,
-      sessionId: displaySession,
-      title: target.title,
-      model: createCurrentFile(host, enriched),
-    }));
+      (instance) => ({
+        kind: 'file',
+        instance,
+        identity,
+        sessionId: displaySession,
+        title: target.title,
+        model: createCurrentFile(host, enriched),
+      }),
+      focus,
+    );
     if (tab?.kind === 'file' && stampedAnchor) {
       tab.model.setAnchor?.(stampedAnchor);
     }
@@ -797,6 +810,7 @@ export function createResources(
     target: WorkspaceFileTarget,
     restoreFocus?: () => boolean,
     displaySession = target.sessionId,
+    focus = true,
   ) => {
     if (!admits(displaySession)) return;
     // Dispatch workspace files to any registered Stage claiming their file extension
@@ -817,6 +831,7 @@ export function createResources(
           tabKey,
           params: { kind: 'file', fileTarget: target },
           sessionId: displaySession,
+          focus,
         })
       ) {
         if (restoreFocus) {
@@ -826,7 +841,7 @@ export function createResources(
         return;
       }
     }
-    openFileRaw(target, restoreFocus, displaySession);
+    openFileRaw(target, restoreFocus, displaySession, focus);
   };
 
   const openDiff = (target: CurrentDiffTarget, restoreFocus?: () => boolean) => {
@@ -875,27 +890,33 @@ export function createResources(
     uri: string,
     restoreFocus?: () => boolean,
     meta?: ImageSource,
+    focus = true,
   ) => {
     if (!admits(sessionId)) return;
-    if (deferSelectionLeave(() => showImage(sessionId, uri, restoreFocus, meta))) return;
-    const tab = open(sessionId, uri, (instance) => {
-      const image = createStageImage(uri);
-      return {
-        kind: 'image',
-        instance,
-        identity: uri,
-        sessionId,
-        image,
-        get title() {
-          return image.title || tr('Original image');
-        },
-      };
-    });
+    if (deferSelectionLeave(() => showImage(sessionId, uri, restoreFocus, meta, focus))) return;
+    const tab = open(
+      sessionId,
+      uri,
+      (instance) => {
+        const image = createStageImage(uri);
+        return {
+          kind: 'image',
+          instance,
+          identity: uri,
+          sessionId,
+          image,
+          get title() {
+            return image.title || tr('Original image');
+          },
+        };
+      },
+      focus,
+    );
     if (tab?.kind === 'image') tab.image.open(meta);
     const fallback = headerOpener(sessionId);
     opener = () => restoreFocus?.() || fallback();
   };
-  const openImage = (image: ImagePreview) => {
+  const openImage = (image: ImagePreview, focus = true) => {
     const title = image.title?.trim();
     const meta =
       title || image.resolveGallery
@@ -904,9 +925,9 @@ export function createResources(
             ...(image.resolveGallery ? { resolveGallery: image.resolveGallery } : {}),
           }
         : undefined;
-    showImage(image.source.read.sessionId, image.uri, image.restoreFocus, meta);
+    showImage(image.source.read.sessionId, image.uri, image.restoreFocus, meta, focus);
   };
-  const openAttachment = (attachment: WorkspaceAttachmentPreview) => {
+  const openAttachment = (attachment: WorkspaceAttachmentPreview, focus = true) => {
     if (!admits(attachment.sessionId)) return;
     openFile(
       {
@@ -917,20 +938,26 @@ export function createResources(
       },
       attachment.restoreFocus,
       attachment.sessionId,
+      focus,
     );
   };
-  const openMedia = (media: MediaPreview): boolean => {
+  const openMedia = (media: MediaPreview, focus: boolean): boolean => {
     if (!admits(media.sessionId)) return false;
-    if (deferSelectionLeave(() => openMedia(media))) return true;
+    if (deferSelectionLeave(() => openMedia(media, focus))) return true;
     const identity = JSON.stringify(['media', media.sessionId, media.source]);
-    open(media.sessionId, identity, (instance) => ({
-      kind: 'media',
-      instance,
+    open(
+      media.sessionId,
       identity,
-      sessionId: media.sessionId,
-      title: media.name,
-      media,
-    }));
+      (instance) => ({
+        kind: 'media',
+        instance,
+        identity,
+        sessionId: media.sessionId,
+        title: media.name,
+        media,
+      }),
+      focus,
+    );
     const fallback = headerOpener(media.sessionId);
     opener = () => fallback();
     return true;

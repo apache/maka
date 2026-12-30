@@ -25,7 +25,7 @@ const avatarSize = 38;
 export function bakaCapsuleLayout(work: BakaWorkbench, rootId: string) {
   const computers = work.computers();
   const multi = computers.length > 1;
-  const showAvatar = work.appearance(rootId).showCapsuleAvatar;
+  const showAvatar = !work.desktopCapsule() && work.appearance(rootId).showCapsuleAvatar;
   const bodyHeight = multi ? 42 : 32;
   const overlap = multi ? 8 : 6;
   const height = bodyHeight + (showAvatar ? avatarSize - overlap : 0);
@@ -79,6 +79,8 @@ export function parseCapsulePlace(raw: string | null): CapsulePlace {
 export function bakaCapsuleColors(dark: boolean) {
   return dark
     ? {
+        desktopTint: '#161924c7',
+        desktopActiveTint: '#161924ea',
         tint: '#14141897',
         hoverTint: '#24262fa3',
         activeTint: '#2e313cac',
@@ -89,6 +91,8 @@ export function bakaCapsuleColors(dark: boolean) {
         text: '#fffffff7',
       }
     : {
+        desktopTint: '#ffffffc4',
+        desktopActiveTint: '#fffffff0',
         tint: '#ffffff80',
         hoverTint: '#f2f4f894',
         activeTint: '#e6ebf2a3',

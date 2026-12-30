@@ -1297,6 +1297,7 @@ impl Owner {
                 };
                 let head = self
                     .baka_outbox(&BakaOutboxRead {
+                        call_id: None,
                         session_id: Some(session.clone()),
                         after: 0,
                         before: None,
@@ -1507,6 +1508,7 @@ impl Owner {
         }
         let outbox = self
             .baka_outbox(&BakaOutboxRead {
+                call_id: None,
                 session_id: Some(session.clone()),
                 after: pending.outbox_cursor,
                 before: None,
@@ -1651,6 +1653,7 @@ impl Owner {
         let min_cursor = if targets.unanchored > 0 {
             let head = self
                 .baka_outbox(&BakaOutboxRead {
+                    call_id: None,
                     session_id: Some(baka_session.clone()),
                     after: 0,
                     before: None,
@@ -1681,6 +1684,7 @@ impl Owner {
         };
         let outbox = self
             .baka_outbox(&BakaOutboxRead {
+                call_id: None,
                 session_id: Some(baka_session.clone()),
                 after: min_cursor,
                 before: None,
@@ -2521,6 +2525,7 @@ impl Owner {
                                         } else {
                                             let head = self
                                                 .baka_outbox(&BakaOutboxRead {
+                                                    call_id: None,
                                                     session_id: Some(baka_session.clone()),
                                                     after: 0,
                                                     before: None,

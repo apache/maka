@@ -457,6 +457,8 @@ pub struct RoomState {
     pub owner_display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_avatar_id: Option<String>,
+    #[serde(default)]
+    pub muted: bool,
     pub members: Vec<RoomMember>,
     pub pinned: Vec<RoomMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

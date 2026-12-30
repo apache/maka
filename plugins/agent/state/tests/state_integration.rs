@@ -17,6 +17,20 @@
  * under the License.
  */
 
+// Rebuilding the legacy table validates its triggers, including v51 memory functions.
+fn restore_legacy_run_schema(
+    connection: &rusqlite::Connection,
+) -> Result<(), maka_event_log::StoreError> {
+    for configure in maka_agent_state::MIGRATIONS
+        .iter()
+        .filter_map(|m| m.configure)
+    {
+        configure(connection)?;
+    }
+    connection.execute_batch("ALTER TABLE agent_runs DROP COLUMN realtime")?;
+    Ok(())
+}
+
 #[path = "support/recall_corpus.rs"]
 mod recall_corpus;
 

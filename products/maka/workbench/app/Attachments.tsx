@@ -76,7 +76,8 @@ import { useHost } from './host';
 import { immutableAsset } from './immutableAsset';
 import { useBodyImageGallery } from './bodyImageGallery';
 import { attachmentImageId, isImageAttachment } from './bodyImageGalleryCore';
-import { openMediaInStage, type MediaPreview } from './viewers/MediaViewer';
+import { currentWindow, isAvailable } from 'nsh/desktop';
+import { openMediaInStage, type MediaPreview } from './viewers/mediaOpener';
 import { desktopLeaseHost, openDesktopLeaseSystemPermissions } from './desktopLeaseHost';
 import { offersSystemPermissions } from './systemPermissionsCore';
 
@@ -268,12 +269,13 @@ function FileTile(props: {
   }
   if (props.media) {
     const target = props.media;
+    const windowId = isAvailable && platform.idiom !== 'terminal' ? currentWindow().id : undefined;
     return (
       <Button
         accessibilityLabel={tr('Open attachment {name}', { name: props.name })}
         tooltip={textTooltip(() => `${props.name}\n${detail()}`)}
         onPress={inputAction(() => {
-          openMediaInStage(target);
+          openMediaInStage(target, windowId);
         }, target)}
         style={fileTileStyle(false)}
         hoverStyle={{ borderColor: C.line }}

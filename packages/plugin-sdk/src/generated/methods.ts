@@ -200,6 +200,9 @@ export type AgentAgentRoleOutput_RoleResult =
   | {
       kind: 'thinkingLevelUnavailable';
     };
+export type AgentBakaOutboxOutput_RunId = string;
+export type AgentBakaOutboxOutput_CallSpeaker = 'user' | 'baka';
+export type AgentBakaOutboxOutput_FactId = string;
 /**
  * Who dismissed an open Baka choice card without submitting a choice.
  */
@@ -208,7 +211,6 @@ export type AgentBakaOutboxOutput_AgentBakaChoiceDismissActor = 'baka' | 'user' 
  * Selection cardinality for an inline Baka decision prompt.
  */
 export type AgentBakaOutboxOutput_AgentBakaChoiceMode = 'single' | 'multi';
-export type AgentBakaOutboxOutput_RunId = string;
 /**
  * An original row within the actual read capability supplied by the caller.
  * Marker paths are relative to that capability; none of these fields grants access.
@@ -235,7 +237,6 @@ export type AgentBakaOutboxOutput_HistoryRowAddress =
       messageOrdinal: number;
       partOrdinal: number;
     };
-export type AgentBakaOutboxOutput_FactId = string;
 export type AgentBakaOutboxOutput_AttachmentKind =
   | 'image'
   | 'audio'
@@ -251,6 +252,7 @@ export type AgentBakaWorkItemsOutput_AgentWorkItemOverride = 'proposed' | 'block
  * Selection cardinality for an inline Baka decision prompt.
  */
 export type AgentBakaWorkItemsOutput_AgentBakaChoiceMode = 'single' | 'multi';
+export type AgentBakaWorkItemsOutput_FactId = string;
 /**
  * Who dismissed an open Baka choice card without submitting a choice.
  */
@@ -940,6 +942,7 @@ export type AgentDeliverRootOperationInput_CompletionDestination =
       sessionId: string;
     };
 export type AgentDeliverRootOperationInput_CompletionStatus = 'completed' | 'failed' | 'cancelled';
+export type AgentDismissBakaChoiceOutput_FactId = string;
 /**
  * Who dismissed an open Baka choice card without submitting a choice.
  */
@@ -1564,6 +1567,9 @@ export type AgentLoadedMemoriesOutput_LoadedMemoryKind = 'pinned' | 'active';
 export type AgentManageMemoryInput_ManageMemoryAction = 'add' | 'update' | 'delete' | 'list';
 export type AgentManageMemoryOutput_MemorySource = 'user' | 'baka';
 export type AgentManageMemoryListOutput_MemorySource = 'user' | 'baka';
+export type AgentMarkBakaReadOutput_RunId = string;
+export type AgentMarkBakaReadOutput_CallSpeaker = 'user' | 'baka';
+export type AgentMarkBakaReadOutput_FactId = string;
 /**
  * Who dismissed an open Baka choice card without submitting a choice.
  */
@@ -1572,7 +1578,6 @@ export type AgentMarkBakaReadOutput_AgentBakaChoiceDismissActor = 'baka' | 'user
  * Selection cardinality for an inline Baka decision prompt.
  */
 export type AgentMarkBakaReadOutput_AgentBakaChoiceMode = 'single' | 'multi';
-export type AgentMarkBakaReadOutput_RunId = string;
 /**
  * An original row within the actual read capability supplied by the caller.
  * Marker paths are relative to that capability; none of these fields grants access.
@@ -1599,7 +1604,6 @@ export type AgentMarkBakaReadOutput_HistoryRowAddress =
       messageOrdinal: number;
       partOrdinal: number;
     };
-export type AgentMarkBakaReadOutput_FactId = string;
 export type AgentMarkBakaReadOutput_AttachmentKind =
   | 'image'
   | 'audio'
@@ -2159,6 +2163,7 @@ export type AgentResolveRevealTargetInput_FileReadPath =
   | {
       absolute: string;
     };
+export type AgentRespondBakaChoiceOutput_FactId = string;
 /**
  * Who dismissed an open Baka choice card without submitting a choice.
  */
@@ -2425,6 +2430,10 @@ export type AgentRoomManageInput_AgentRoomManageAction =
   | {
       kind: 'set_default_responder';
       memberSessionId?: string | null;
+    }
+  | {
+      kind: 'set_muted';
+      muted: boolean;
     }
   | {
       kind: 'add_members';
@@ -3715,6 +3724,10 @@ export type AgentSessionManageOutput_AgentRoomManageResult =
       defaultResponder?: string | null;
     }
   | {
+      kind: 'muted_updated';
+      muted: boolean;
+    }
+  | {
       kind: 'members_added';
       added: string[];
     }
@@ -4525,6 +4538,9 @@ export type AgentSystemPermissionStatusOutput_ClosureReason =
 export type AgentSystemPermissionStatusOutput_SystemPermissionGrant =
   | 'accessibility'
   | 'screen_recording';
+export type AgentWatchBakaOutboxOutput_RunId = string;
+export type AgentWatchBakaOutboxOutput_CallSpeaker = 'user' | 'baka';
+export type AgentWatchBakaOutboxOutput_FactId = string;
 /**
  * Who dismissed an open Baka choice card without submitting a choice.
  */
@@ -4533,7 +4549,6 @@ export type AgentWatchBakaOutboxOutput_AgentBakaChoiceDismissActor = 'baka' | 'u
  * Selection cardinality for an inline Baka decision prompt.
  */
 export type AgentWatchBakaOutboxOutput_AgentBakaChoiceMode = 'single' | 'multi';
-export type AgentWatchBakaOutboxOutput_RunId = string;
 /**
  * An original row within the actual read capability supplied by the caller.
  * Marker paths are relative to that capability; none of these fields grants access.
@@ -4560,7 +4575,6 @@ export type AgentWatchBakaOutboxOutput_HistoryRowAddress =
       messageOrdinal: number;
       partOrdinal: number;
     };
-export type AgentWatchBakaOutboxOutput_FactId = string;
 export type AgentWatchBakaOutboxOutput_AttachmentKind =
   | 'image'
   | 'audio'
@@ -4576,10 +4590,28 @@ export type AgentWatchBakaWorkItemsOutput_AgentWorkItemOverride = 'proposed' | '
  * Selection cardinality for an inline Baka decision prompt.
  */
 export type AgentWatchBakaWorkItemsOutput_AgentBakaChoiceMode = 'single' | 'multi';
+export type AgentWatchBakaWorkItemsOutput_FactId = string;
 /**
  * Who dismissed an open Baka choice card without submitting a choice.
  */
 export type AgentWatchBakaWorkItemsOutput_AgentBakaChoiceDismissActor = 'baka' | 'user' | 'system';
+export type AgentWatchDesktopOverlayOutput_DesktopTarget =
+  | {
+      kind: 'message';
+      sessionId: string;
+      sequence: number;
+    }
+  | {
+      kind: 'stage';
+      sessionId: string;
+      sequence: number;
+    }
+  | {
+      kind: 'session';
+      sessionId: string;
+    };
+export type AgentWatchDesktopOverlayOutput_DesktopAttention = 'glance' | 'expand';
+export type AgentWatchDesktopOverlayOutput_DesktopPlacement = 'nearby' | 'left' | 'right';
 /**
  * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
  */
@@ -5636,6 +5668,7 @@ export interface ServiceMethods {
     bakaOutbox: {
       mode: 'query';
       input: {
+        callId?: Runtime.RunId | null;
         /**
          * Return messages with a sequence greater than this cursor, oldest first.
          */
@@ -5661,6 +5694,9 @@ export interface ServiceMethods {
         sessionId?: string | null;
       };
       output: {
+        calls?: AgentBakaOutboxOutput_CallSummary[];
+        callRevision?: number;
+        utterances?: AgentBakaOutboxOutput_CallUtterance[];
         enabled: boolean;
         /**
          * The registered Baka Session, including while archived or awaiting replacement.
@@ -6898,6 +6934,9 @@ export interface ServiceMethods {
         through: number;
       };
       output: {
+        calls?: AgentMarkBakaReadOutput_CallSummary[];
+        callRevision?: number;
+        utterances?: AgentMarkBakaReadOutput_CallUtterance[];
         enabled: boolean;
         /**
          * The registered Baka Session, including while archived or awaiting replacement.
@@ -7522,6 +7561,7 @@ export interface ServiceMethods {
        * Submit the user's decision for a Baka inline choice card.
        */
       input: {
+        utteranceId?: Runtime.FactId | null;
         sessionId: string;
         sequence: number;
         choiceId: string;
@@ -7656,6 +7696,10 @@ export interface ServiceMethods {
         | {
             kind: 'default_responder_updated';
             defaultResponder?: string | null;
+          }
+        | {
+            kind: 'muted_updated';
+            muted: boolean;
           }
         | {
             kind: 'members_added';
@@ -7850,6 +7894,7 @@ export interface ServiceMethods {
         defaultResponder?: string | null;
         ownerDisplayName?: string | null;
         ownerAvatarId?: string | null;
+        muted?: boolean;
         members: AgentRoomStateOutput_AgentRoomMember[];
         pinned: AgentRoomStateOutput_AgentRoomMessage[];
         layout?: AgentRoomStateOutput_RoomLayout | null;
@@ -8453,6 +8498,7 @@ export interface ServiceMethods {
     watchBakaOutbox: {
       mode: 'subscription';
       input: {
+        callId?: Runtime.RunId | null;
         /**
          * Return messages with a sequence greater than this cursor, oldest first.
          */
@@ -8478,6 +8524,9 @@ export interface ServiceMethods {
         sessionId?: string | null;
       };
       output: {
+        calls?: AgentWatchBakaOutboxOutput_CallSummary[];
+        callRevision?: number;
+        utterances?: AgentWatchBakaOutboxOutput_CallUtterance[];
         enabled: boolean;
         /**
          * The registered Baka Session, including while archived or awaiting replacement.
@@ -8550,6 +8599,20 @@ export interface ServiceMethods {
       mode: 'subscription';
       input: Runtime.AgentChecklistRead;
       output: Runtime.AgentChecklist;
+    };
+    watchDesktopOverlay: {
+      mode: 'subscription';
+      input: {};
+      output:
+        | {
+            kind: 'hidden';
+          }
+        | {
+            kind: 'shown';
+            target: AgentWatchDesktopOverlayOutput_DesktopTarget;
+            attention: AgentWatchDesktopOverlayOutput_DesktopAttention;
+            placement?: AgentWatchDesktopOverlayOutput_DesktopPlacement | null;
+          };
     };
     watchDiagnostics: {
       mode: 'subscription';
@@ -9475,6 +9538,8 @@ export interface ServiceMethods {
         ortRuntime: SettingsVoiceAssetsStatusOutput_SettingsVoiceRuntimeStatus;
         localAsr: SettingsVoiceAssetsStatusOutput_SettingsDictationLocalNativeStatus;
         qwen3Acceleration?: SettingsVoiceAssetsStatusOutput_SettingsQwen3Acceleration | null;
+        localLlmAcceleration?: SettingsVoiceAssetsStatusOutput_SettingsQwen3Acceleration | null;
+        builtinLocalConnectionId?: string | null;
         assets: SettingsVoiceAssetsStatusOutput_SettingsVoiceAssetItemSummary[];
       };
     };
@@ -10693,6 +10758,22 @@ export interface AgentAttachmentDescriptorOutput_AgentAttachmentDescriptor {
   bytes: number;
   isImage: boolean;
 }
+export interface AgentBakaOutboxOutput_CallSummary {
+  callId: AgentBakaOutboxOutput_RunId;
+  startedAt: number;
+  endedAt?: number | null;
+  count: number;
+  [k: string]: unknown | undefined;
+}
+export interface AgentBakaOutboxOutput_CallUtterance {
+  callId: AgentBakaOutboxOutput_RunId;
+  sequence: number;
+  occurredAt: number;
+  speaker: AgentBakaOutboxOutput_CallSpeaker;
+  text: string;
+  interrupted: boolean;
+  outboxRef?: number | null;
+}
 /**
  * Most recent discovery association added after a Baka message was published.
  */
@@ -10721,6 +10802,7 @@ export interface AgentBakaOutboxOutput_AgentBakaChoiceResolutionUpdate {
  * Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).
  */
 export interface AgentBakaOutboxOutput_AgentBakaChoiceResolution {
+  utteranceId?: AgentBakaOutboxOutput_FactId | null;
   selectedOptionIds: string[];
   selectedLabels: string[];
   note?: string | null;
@@ -10893,6 +10975,7 @@ export interface AgentBakaWorkItemsOutput_AgentBakaChoiceOption {
  * Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).
  */
 export interface AgentBakaWorkItemsOutput_AgentBakaChoiceResolution {
+  utteranceId?: AgentBakaWorkItemsOutput_FactId | null;
   selectedOptionIds: string[];
   selectedLabels: string[];
   note?: string | null;
@@ -11430,6 +11513,7 @@ export interface AgentDeliverRootOperationInput_AgentPublishedRoomEvidence {
  * Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).
  */
 export interface AgentDismissBakaChoiceOutput_AgentBakaChoiceResolution {
+  utteranceId?: AgentDismissBakaChoiceOutput_FactId | null;
   selectedOptionIds: string[];
   selectedLabels: string[];
   note?: string | null;
@@ -12087,6 +12171,22 @@ export interface AgentManageMemoryListOutput_ManageMemoryListItem {
   createdAt: number;
   expiresAt?: number | null;
 }
+export interface AgentMarkBakaReadOutput_CallSummary {
+  callId: AgentMarkBakaReadOutput_RunId;
+  startedAt: number;
+  endedAt?: number | null;
+  count: number;
+  [k: string]: unknown | undefined;
+}
+export interface AgentMarkBakaReadOutput_CallUtterance {
+  callId: AgentMarkBakaReadOutput_RunId;
+  sequence: number;
+  occurredAt: number;
+  speaker: AgentMarkBakaReadOutput_CallSpeaker;
+  text: string;
+  interrupted: boolean;
+  outboxRef?: number | null;
+}
 /**
  * Most recent discovery association added after a Baka message was published.
  */
@@ -12115,6 +12215,7 @@ export interface AgentMarkBakaReadOutput_AgentBakaChoiceResolutionUpdate {
  * Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).
  */
 export interface AgentMarkBakaReadOutput_AgentBakaChoiceResolution {
+  utteranceId?: AgentMarkBakaReadOutput_FactId | null;
   selectedOptionIds: string[];
   selectedLabels: string[];
   note?: string | null;
@@ -12455,6 +12556,7 @@ export interface AgentResolveRevealTargetInput_WorkspacePath {
  * Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).
  */
 export interface AgentRespondBakaChoiceOutput_AgentBakaChoiceResolution {
+  utteranceId?: AgentRespondBakaChoiceOutput_FactId | null;
   selectedOptionIds: string[];
   selectedLabels: string[];
   note?: string | null;
@@ -13672,6 +13774,22 @@ export interface AgentSystemPermissionStatusOutput_AgentSystemPermissionState {
   grant: AgentSystemPermissionStatusOutput_SystemPermissionGrant;
   effective: boolean;
 }
+export interface AgentWatchBakaOutboxOutput_CallSummary {
+  callId: AgentWatchBakaOutboxOutput_RunId;
+  startedAt: number;
+  endedAt?: number | null;
+  count: number;
+  [k: string]: unknown | undefined;
+}
+export interface AgentWatchBakaOutboxOutput_CallUtterance {
+  callId: AgentWatchBakaOutboxOutput_RunId;
+  sequence: number;
+  occurredAt: number;
+  speaker: AgentWatchBakaOutboxOutput_CallSpeaker;
+  text: string;
+  interrupted: boolean;
+  outboxRef?: number | null;
+}
 /**
  * Most recent discovery association added after a Baka message was published.
  */
@@ -13700,6 +13818,7 @@ export interface AgentWatchBakaOutboxOutput_AgentBakaChoiceResolutionUpdate {
  * Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).
  */
 export interface AgentWatchBakaOutboxOutput_AgentBakaChoiceResolution {
+  utteranceId?: AgentWatchBakaOutboxOutput_FactId | null;
   selectedOptionIds: string[];
   selectedLabels: string[];
   note?: string | null;
@@ -13872,6 +13991,7 @@ export interface AgentWatchBakaWorkItemsOutput_AgentBakaChoiceOption {
  * Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).
  */
 export interface AgentWatchBakaWorkItemsOutput_AgentBakaChoiceResolution {
+  utteranceId?: AgentWatchBakaWorkItemsOutput_FactId | null;
   selectedOptionIds: string[];
   selectedLabels: string[];
   note?: string | null;
@@ -14187,6 +14307,7 @@ export interface SettingsDictationStatusOutput_SettingsDictationPolishTargetSumm
   providerName: string;
   modelId: string;
   isLoopback: boolean;
+  isBuiltinLocal: boolean;
   endpointHost?: string | null;
 }
 export interface SettingsListModelSharesOutput_ModelShareSummary {
@@ -14702,6 +14823,8 @@ export interface SettingsVoiceAssetsStatusOutput_SettingsDictationLocalNativeSta
 export interface SettingsVoiceAssetsStatusOutput_SettingsVoiceAssetItemSummary {
   id: string;
   kind: string;
+  modality?: string | null;
+  tier?: string | null;
   displayName: string;
   version: string;
   license: string;

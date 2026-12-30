@@ -283,7 +283,7 @@ export type DictationDraft = ReturnType<typeof createDictationDraft>;
 
 const voiceAssetsRegistrySymbol = Symbol.for('maka.dictation.voiceAssets');
 
-function getSharedVoiceAssetsController(): VoiceAssetsController {
+export function getSharedVoiceAssetsController(): VoiceAssetsController {
   const globals = globalThis as Record<symbol, Map<string, VoiceAssetsController> | undefined>;
   const registry = (globals[voiceAssetsRegistrySymbol] ??= new Map());
   const rootKey = host.rootId || 'local';
@@ -774,6 +774,14 @@ export function DictationSettings(props: {
       return {
         tone: 'info',
         message: tr('No polish model is available yet. Raw transcripts will be kept as-is.'),
+      };
+    }
+    if (target.isBuiltinLocal) {
+      return {
+        tone: 'info',
+        message: tr(
+          'Audio and transcript polishing both run locally on this device. Nothing leaves your machine.',
+        ),
       };
     }
     if (target.isLoopback) {

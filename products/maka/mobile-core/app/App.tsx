@@ -69,7 +69,7 @@ import { canCompose, type ChatListRows, ChatListScreen } from './screens/chats/C
 import { RunningChatsAccessory, RunningChatsSheet } from './screens/chats/RunningChats';
 import { RoomInviteScreen } from './screens/chats/RoomInviteScreen';
 import { JoinedRoomScreen } from './screens/chats/JoinedRoomScreen';
-import { BakaHome } from './screens/chats/BakaHome';
+import { BakaHome, bakaRoot } from './screens/chats/BakaHome';
 import { ChatScreen } from './screens/chats/ChatScreen';
 import {
   ServerEnrollmentScreen,
@@ -129,6 +129,7 @@ import {
 } from './screens/settings/ConnectionFormScreen';
 import { ConnectionModelScreen } from './screens/settings/ConnectionModelScreen';
 import { WebSearchSettingsScreen } from './screens/settings/WebSearchSettingsScreen';
+import { NetworkLogScreen } from './screens/ConnectionDiagnostics';
 import { NetworkSettingsScreen } from './screens/settings/NetworkSettingsScreen';
 import { NotificationsSettingsScreen } from './screens/settings/NotificationsSettingsScreen';
 import { SettingsRootScreen } from './screens/settings/SettingsRootScreen';
@@ -178,6 +179,7 @@ import { startInboxStore, totalPendingCount, type InboxItem } from './state/inbo
 import { hapticSelection } from './state/preferences';
 import {
   activeHostBakaSessionId,
+  watchBakaAppearance,
   catalogHeadDeferred,
   findScopedSession,
   runningChats,
@@ -191,6 +193,7 @@ import { replaceMemberRoutes } from './state/bakaWorkItems';
 import { ActionButton, BannerNotice, ScreenHeader } from './ui';
 
 type OnboardingRoute =
+  | { name: 'networkLog' }
   | { name: 'welcome' }
   | { name: 'scan'; purpose: 'pair' | 'server' }
   | { name: 'confirm' }
@@ -219,6 +222,7 @@ type ChatsRoute =
 type InboxRoute = { name: 'pending' } | { name: 'review'; item: InboxItem; binding?: string };
 type SettingsRoute =
   | { name: 'automations'; scope: AutomationScope }
+  | { name: 'networkLog' }
   | { name: 'notifications' }
   | { name: 'serverSettings' }
   | { name: 'server'; invitation?: ServerInvite }
@@ -297,6 +301,7 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
     <View style={{ flex: 1, backgroundColor: token('canvas') }}>
       <NavStack state={nav} style={{ flex: 1 }}>
         {(route) => {
+          if (route.name === 'networkLog') return <NetworkLogScreen onBack={() => nav.pop()} />;
           if (route.name === 'server') {
             return (
               <ServerEnrollmentScreen
@@ -315,6 +320,7 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
             if (route.purpose === 'server') {
               return (
                 <ScanScreen
+                  onOpenLog={() => nav.push({ name: 'networkLog' })}
                   mode="server"
                   onBack={() => nav.pop()}
                   onPasteInvitation={() => nav.pop()}
@@ -326,6 +332,7 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
             }
             return (
               <ScanScreen
+                onOpenLog={() => nav.push({ name: 'networkLog' })}
                 mode="pair"
                 onBack={() => nav.pop()}
                 onTicketReady={pushConfirm}
@@ -343,6 +350,7 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
           }
           return (
             <WelcomeScreen
+              onOpenLog={() => nav.push({ name: 'networkLog' })}
               onStartScan={() => nav.push({ name: 'scan', purpose: 'pair' })}
               onCloseModal={props.isModal ? closeAddComputerFlow : undefined}
             />
@@ -379,6 +387,12 @@ function MainTabShell() {
   const homeNav = createNavStack<ChatsRoute>([
     nativeTabs ? { name: 'baka', rootId: initialComputer() } : { name: 'pending' },
   ]);
+  const homeRoot = computed(() => {
+    const page = homeNav.routes()[0];
+    if (page?.name === 'baka') return bakaRoot(page.rootId);
+    if (page?.name === 'chat') return page.item.rootId;
+  });
+  if (nativeTabs) watchBakaAppearance(homeRoot);
   const showPending = (review?: Extract<InboxRoute, { name: 'review' }>) => {
     const routes = homeNav.routes().slice();
     if (routes.at(-1)?.name === 'review') routes.pop();
@@ -1283,6 +1297,7 @@ function MainTabShell() {
     if (route.name === 'scan')
       return (
         <ScanScreen
+          onOpenLog={() => settingsNav.push({ name: 'networkLog' })}
           mode={route.purpose}
           onBack={() => settingsNav.pop()}
           onPasteInvitation={() => settingsNav.pop()}
@@ -1294,6 +1309,7 @@ function MainTabShell() {
           }
         />
       );
+    if (route.name === 'networkLog') return <NetworkLogScreen onBack={() => settingsNav.pop()} />;
     if (route.name === 'notifications')
       return <NotificationsSettingsScreen onBack={() => settingsNav.pop()} />;
     if (route.name === 'serverSettings')
@@ -1340,6 +1356,7 @@ function MainTabShell() {
     if (route.name === 'computer') {
       return (
         <ComputerSettingsScreen
+          onOpenLog={() => settingsNav.push({ name: 'networkLog' })}
           rootId={route.rootId}
           onOpenNotes={openNotes}
           onOpenAutomations={(rootId) =>
@@ -1595,6 +1612,7 @@ function MainTabShell() {
       <SettingsRootScreen
         bottomPadding={rootBottomPadding()}
         modelSettingsRevision={modelSettingsRevision()}
+        onOpenLog={() => settingsNav.push({ name: 'networkLog' })}
         onOpenNotifications={() => settingsNav.push({ name: 'notifications' })}
         onOpenServer={() =>
           settingsNav.push(joinedServer() ? { name: 'serverSettings' } : { name: 'server' })

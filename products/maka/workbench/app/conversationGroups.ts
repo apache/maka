@@ -231,6 +231,7 @@ export function topLevelCount(group: ConversationGroup<unknown>): number {
 
 type MergeableUnreadSession = {
   id: string;
+  kind?: 'agent' | 'room';
   hasUnread?: boolean;
   parentSessionId?: string | null;
   ancestorIds?: readonly string[];
@@ -251,7 +252,8 @@ export function mergeUnreadSessions<T extends MergeableUnreadSession>(
   unread: readonly T[],
   bubbles?: readonly BubbledChild[],
 ): readonly T[] {
-  if (!unread.length) return loaded;
+  const conversations = unread.filter((session) => session.kind !== 'room');
+  if (!conversations.length) return loaded;
   const indexById = new Map<string, number>();
   loaded.forEach((session, index) => indexById.set(session.id, index));
 
@@ -260,7 +262,7 @@ export function mergeUnreadSessions<T extends MergeableUnreadSession>(
   const missingWaitingChildren: T[] = [];
   const seenMissing = new Set<string>();
 
-  for (const session of unread) {
+  for (const session of conversations) {
     const existingIndex = indexById.get(session.id);
     if (existingIndex !== undefined) {
       const existing = (updatedLoaded ?? loaded)[existingIndex]!;

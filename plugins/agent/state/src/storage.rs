@@ -264,7 +264,7 @@ impl Query for ListArchivedRemovableSessions {
                )
                AND NOT EXISTS (
                    SELECT 1 FROM agent_runs ar
-                   WHERE ar.session = s.id AND ar.terminal IS NULL
+                   WHERE ar.session = s.id AND ar.terminal IS NULL AND ar.realtime=0
                )",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -325,8 +325,8 @@ fn read_executor_profile_pins(conn: &Connection) -> ExecutorProfilePins {
 
 fn load_working_sessions(conn: &Connection) -> Result<HashSet<String>, StoreError> {
     let mut working_sessions = HashSet::new();
-    let mut stmt =
-        conn.prepare("SELECT DISTINCT session FROM agent_runs WHERE terminal IS NULL")?;
+    let mut stmt = conn
+        .prepare("SELECT DISTINCT session FROM agent_runs WHERE terminal IS NULL AND realtime=0")?;
     let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
     for row in rows {
         working_sessions.insert(row?);
@@ -1739,7 +1739,7 @@ fn load_worktree_usage(conn: &Connection) -> Result<WorktreeUsageReport, StoreEr
     let mut working_sessions: HashSet<String> = HashSet::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT DISTINCT session FROM agent_runs WHERE terminal IS NULL
+            "SELECT DISTINCT session FROM agent_runs WHERE terminal IS NULL AND realtime=0
              UNION
              SELECT session_id FROM session_retirements WHERE remove_session = 1 AND completed = 0",
         )?;

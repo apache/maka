@@ -2511,6 +2511,223 @@ async fn mark_read_without_message_id_commits_current_durable_tail_atomically() 
 }
 
 #[tokio::test]
+async fn room_unread_count_excludes_own_and_deleted_messages_and_tracks_mute() {
+    use maka_agent_facts::room::{RoomActor, RoomAuthor};
+    use maka_agent_state::room::{Post, RoomStore};
+
+    let dir = tempdir().unwrap();
+    let (root, _store, owner) = open_test_root(dir.path()).await;
+    let data = root.data_writer().unwrap();
+    let rooms = RoomStore::new(data.clone(), owner.clone());
+    let catalog = SessionCatalog::new(data.clone(), owner, "s_".into()).unwrap();
+    create_session(&root, "s_room", "Room", 1_000, None).await;
+    data.write(rooms.create_statement("s_room".into()))
+        .await
+        .unwrap();
+
+    let post = |id: &str, author: RoomAuthor, at: i64| Post {
+        session: "s_room".into(),
+        id: id.into(),
+        at: UnixMillis(at),
+        author,
+        content: serde_json::from_value(json!({"text": id})).unwrap(),
+        reply_to: None,
+        mentions: Vec::new(),
+        deliveries: Vec::new(),
+        published_evidence: Vec::new(),
+    };
+    let active_or_unread = Filter {
+        activity: maka_agent_state::session_catalog::ActivityFilter::ActiveOrUnread,
+        ..root_filter()
+    };
+
+    struct MarkReadTx {
+        catalog: SessionCatalog,
+        session: String,
+        id: maka_agent_facts::durable::FactId,
+        at: UnixMillis,
+        expected_message_id: Option<String>,
+    }
+    impl maka_event_log::writeback::Statement for MarkReadTx {
+        type Value = Option<(maka_agent_state::session_catalog::Record, bool)>;
+        type Output = Self::Value;
+        fn execute(
+            &self,
+            c: &rusqlite::Connection,
+        ) -> Result<maka_event_log::writeback::Prepared<Self::Value>, maka_event_log::StoreError>
+        {
+            let value = self.catalog.mark_read_in_tx(
+                c,
+                &self.session,
+                self.id,
+                self.at,
+                self.expected_message_id.as_deref(),
+            )?;
+            let changed = value.as_ref().is_some_and(|(_, changed)| *changed);
+            Ok(maka_event_log::writeback::Prepared {
+                value,
+                changed,
+                notification: maka_event_log::writeback::Notification::NONE,
+            })
+        }
+        fn committed(value: Self::Value) -> Self::Output {
+            value
+        }
+        fn isolated_rejection(_: &maka_event_log::StoreError) -> bool {
+            false
+        }
+    }
+
+    let initial = catalog.record("s_room").await.unwrap().unwrap();
+    assert!(initial.is_room);
+    assert_eq!(initial.read_state.unread_count, 0);
+    assert!(!initial.read_state.has_unread);
+    assert!(!initial.muted);
+    assert!(
+        profile_ids(&catalog, active_or_unread.clone())
+            .await
+            .is_empty()
+    );
+
+    data.write(rooms.post_statement(post("own", RoomAuthor::Human, 1_100)))
+        .await
+        .unwrap();
+    let own = catalog.record("s_room").await.unwrap().unwrap();
+    assert_eq!(own.read_state.unread_count, 0);
+    assert!(!own.read_state.has_unread);
+    assert!(
+        profile_ids(&catalog, active_or_unread.clone())
+            .await
+            .is_empty()
+    );
+
+    data.write(rooms.post_statement(post("scheduled", RoomAuthor::Scheduled, 1_200)))
+        .await
+        .unwrap();
+    data.write(rooms.post_statement(post(
+        "deleted",
+        RoomAuthor::GuestHuman {
+            membership_id: "guest-1".into(),
+            display_name: "Guest".into(),
+        },
+        1_300,
+    )))
+    .await
+    .unwrap();
+    data.write(rooms.delete_message_statement(
+        "s_room".into(),
+        "deleted".into(),
+        RoomActor::Human,
+        UnixMillis(1_400),
+    ))
+    .await
+    .unwrap();
+    let unread = catalog.record("s_room").await.unwrap().unwrap();
+    assert_eq!(unread.read_state.unread_count, 1);
+    assert!(unread.read_state.has_unread);
+    assert_eq!(
+        profile_ids(&catalog, active_or_unread.clone()).await,
+        vec!["s_room"]
+    );
+
+    let (read, changed) = data
+        .write(MarkReadTx {
+            catalog: catalog.clone(),
+            session: "s_room".into(),
+            id: maka_agent_facts::durable::FactId::new(),
+            at: UnixMillis(1_500),
+            expected_message_id: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(changed);
+    assert_eq!(read.read_state.unread_count, 0);
+    assert!(!read.read_state.has_unread);
+    assert!(
+        profile_ids(&catalog, active_or_unread.clone())
+            .await
+            .is_empty()
+    );
+
+    // An own message advances last_sequence without unread_count, so the Room
+    // must leave active_or_unread instead of being stuck by stale cursor math.
+    data.write(rooms.post_statement(post("own-after-read", RoomAuthor::Human, 1_600)))
+        .await
+        .unwrap();
+    let own_after_read = catalog.record("s_room").await.unwrap().unwrap();
+    assert_eq!(own_after_read.read_state.unread_count, 0);
+    assert!(!own_after_read.read_state.has_unread);
+    assert!(
+        profile_ids(&catalog, active_or_unread.clone())
+            .await
+            .is_empty()
+    );
+
+    data.write(rooms.post_statement(post(
+        "unread-1",
+        RoomAuthor::GuestHuman {
+            membership_id: "guest-2".into(),
+            display_name: "Guest".into(),
+        },
+        1_700,
+    )))
+    .await
+    .unwrap();
+    data.write(rooms.post_statement(post("unread-2", RoomAuthor::Scheduled, 1_800)))
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog
+            .record("s_room")
+            .await
+            .unwrap()
+            .unwrap()
+            .read_state
+            .unread_count,
+        2
+    );
+    data.write(rooms.delete_message_statement(
+        "s_room".into(),
+        "unread-1".into(),
+        RoomActor::Human,
+        UnixMillis(1_900),
+    ))
+    .await
+    .unwrap();
+    let after_delete = catalog.record("s_room").await.unwrap().unwrap();
+    assert_eq!(after_delete.read_state.unread_count, 1);
+    assert!(after_delete.read_state.has_unread);
+    assert_eq!(
+        profile_ids(&catalog, active_or_unread.clone()).await,
+        vec!["s_room"]
+    );
+
+    catalog.rebuild("s_room".into()).await.unwrap();
+    let rebuilt = catalog.record("s_room").await.unwrap().unwrap();
+    assert_eq!(rebuilt.read_state.unread_count, 1);
+    assert!(rebuilt.read_state.has_unread);
+    assert_eq!(
+        profile_ids(&catalog, active_or_unread.clone()).await,
+        vec!["s_room"]
+    );
+
+    data.write(rooms.set_muted_statement("s_room".into(), true))
+        .await
+        .unwrap();
+    let muted = catalog.record("s_room").await.unwrap().unwrap();
+    assert!(muted.muted);
+    assert!(rooms.state("s_room").await.unwrap().muted);
+
+    data.write(rooms.set_muted_statement("s_room".into(), false))
+        .await
+        .unwrap();
+    let unmuted = catalog.record("s_room").await.unwrap().unwrap();
+    assert!(!unmuted.muted);
+    assert!(!rooms.state("s_room").await.unwrap().muted);
+}
+
+#[tokio::test]
 async fn room_guest_member_disambiguation_and_renaming() {
     use maka_agent_facts::room::{RoomAuthor, RoomMember, RoomPosition};
     use maka_agent_state::room::{
@@ -6073,4 +6290,252 @@ async fn catalog_status_blocked_tracks_only_live_runs() {
     let after_resolved = catalog.record("s_monitor").await.unwrap().unwrap();
     assert!(!after_resolved.status.working);
     assert!(!after_resolved.status.blocked);
+}
+
+#[tokio::test]
+async fn realtime_run_keeps_main_prefix_and_uses_occurrence_for_voice_choices() {
+    use maka_agent_facts::{
+        durable::{CallSpeaker, CallUtterance, FactId},
+        tool_call::ToolSettlement,
+    };
+    let dir = tempdir().unwrap();
+    let (root, store, owner) = open_test_root(dir.path()).await;
+    let session = "s_baka";
+    create_session(&root, session, "Baka", 1, None).await;
+    let catalog =
+        SessionCatalog::new(root.data_writer().unwrap(), owner.clone(), "s_".into()).unwrap();
+    let first = admit_user_message(&store, &owner, session, "first", 2).await;
+    terminate_run(&store, first, 3).await;
+    let history = store.session_history(owner.clone(), session.into());
+    let prefix = history.capture().await.unwrap();
+    let empty = ContentBlob::json(&json!({})).unwrap();
+    let input = ContentBlob::json(&RunInput::Realtime {
+        provider: "voice".into(),
+        model: "live".into(),
+    })
+    .unwrap();
+    let mut spec = run_spec(
+        session,
+        &owner,
+        input.reference().clone(),
+        empty.reference(),
+    );
+    spec.backend = BackendSpec::Realtime {
+        provider: "voice".into(),
+        model: "live".into(),
+    };
+    spec.trigger = Trigger::Realtime;
+    let before = catalog.record(session).await.unwrap().unwrap();
+    let opened = store
+        .admit(Admission::new(
+            spec.clone(),
+            UnixMillis(4),
+            vec![empty.clone(), input.clone()],
+        ))
+        .await
+        .unwrap();
+    let call = opened.facts[0].run;
+    assert_eq!(store.latest_run(session.into()).await.unwrap(), Some(first));
+    assert!(!store.latest_run_is_active(session.into()).await.unwrap());
+    let only = catalog.record(session).await.unwrap().unwrap();
+    assert_eq!(only.status, before.status);
+    assert_eq!(only.read_state, before.read_state);
+    assert!(!only.status.working);
+    let delegate = admit_user_message(&store, &owner, session, "delegate", 5).await;
+    assert_eq!(
+        store.latest_run(session.into()).await.unwrap(),
+        Some(delegate)
+    );
+    let claim = store.claim(call).await.unwrap();
+    let tool = Change::new(
+        Fact::CallToolAdmitted {
+            name: "GetRuntimeSnapshot".into(),
+            input_digest: "abc".into(),
+        },
+        UnixMillis(8),
+    );
+    let returned = Change::new(
+        Fact::CallToolSettled {
+            operation: tool.id,
+            settlement: ToolSettlement::Returned,
+            output: json!("ok"),
+        },
+        UnixMillis(9),
+    );
+    let line = |speaker, sequence| {
+        Change::new(
+            Fact::CallUtterance(CallUtterance {
+                call_id: call,
+                sequence,
+                occurred_at: UnixMillis(7),
+                speaker,
+                text: "确认".into(),
+                interrupted: false,
+                outbox_ref: None,
+            }),
+            UnixMillis(10),
+        )
+    };
+    let user = line(CallSpeaker::User, 4);
+    let assistant = line(CallSpeaker::Baka, 5);
+    let (yes, no) = (user.id, assistant.id);
+    store
+        .append(
+            &claim,
+            opened.head,
+            vec![tool, returned, user, assistant],
+            vec![],
+        )
+        .await
+        .unwrap();
+    store.rebuild(call).await.unwrap();
+    let lines = store
+        .recent_utterances(owner.clone(), session.into(), 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        lines
+            .iter()
+            .map(|(_, v)| (v.sequence, v.occurred_at.0))
+            .collect::<Vec<_>>(),
+        [(4, 7), (5, 7)]
+    );
+    assert_eq!(
+        history
+            .capture_at(prefix.through_sequence)
+            .await
+            .unwrap()
+            .digest,
+        prefix.digest
+    );
+    store
+        .check_voice_choice(owner.clone(), session.into(), yes, 6)
+        .await
+        .unwrap();
+    for (id, shown) in [(yes, 7), (yes, 8), (no, 6), (FactId::new(), 6)] {
+        assert!(
+            store
+                .check_voice_choice(owner.clone(), session.into(), id, shown)
+                .await
+                .is_err()
+        );
+    }
+    let both = catalog.record(session).await.unwrap().unwrap();
+    assert!(both.status.working);
+    assert_eq!(both.status.latest.unwrap().run, delegate);
+    let head = maka_agent_state::Head::from(&store.frontier(call).await.unwrap());
+    store
+        .append(
+            &claim,
+            head,
+            (6..=132).map(|seq| line(CallSpeaker::User, seq)).collect(),
+            vec![],
+        )
+        .await
+        .unwrap();
+    let calls = store
+        .call_summaries(owner.clone(), session.into())
+        .await
+        .unwrap();
+    assert_eq!(calls[0].count, 129);
+    let page = store
+        .call_page(owner.clone(), session.into(), call, 0, 100)
+        .await
+        .unwrap();
+    assert_eq!(page.len(), 100);
+    let rest = store
+        .call_page(
+            owner.clone(),
+            session.into(),
+            call,
+            page.last().unwrap().sequence,
+            100,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rest.len(), 29);
+    let mut seq = 0;
+    let mut delivered = Vec::new();
+    while let Some((next, text)) = store
+        .call_delta(owner.clone(), session.into(), seq)
+        .await
+        .unwrap()
+    {
+        assert!(next > seq && text.len() <= 32768);
+        seq = next;
+        delivered.extend(serde_json::from_str::<Vec<serde_json::Value>>(&text).unwrap());
+    }
+    assert_eq!(delivered.len(), 130);
+    assert_eq!(delivered[0]["tool"], "GetRuntimeSnapshot");
+    assert!(delivered[0]["result"]["fact"].is_string());
+    assert!(delivered[0].get("output").is_none());
+    for (i, item) in delivered[1..].iter().enumerate() {
+        assert_eq!(item["sequence"], i + 4);
+    }
+    terminate_run(&store, delegate, 11).await;
+    let main_done = catalog.record(session).await.unwrap().unwrap();
+    assert!(!main_done.status.working);
+    terminate_run(&store, call, 12).await;
+    let all_done = catalog.record(session).await.unwrap().unwrap();
+    assert_eq!(main_done.status, all_done.status);
+    assert_eq!(main_done.read_state, all_done.read_state);
+    let (second, _) = store
+        .admit_call(spec, UnixMillis(13), vec![empty, input])
+        .await
+        .unwrap();
+    let main = admit_user_message(&store, &owner, session, "next", 14).await;
+    let running = catalog.record(session).await.unwrap().unwrap();
+    terminate_run(&store, second.run(), 15).await;
+    let after = catalog.record(session).await.unwrap().unwrap();
+    assert!(after.status.working);
+    assert_eq!(running.status, after.status);
+    assert_eq!(running.read_state, after.read_state);
+    terminate_run(&store, main, 16).await;
+    let data = root.data_writer().unwrap();
+    let freeze = async || {
+        let policy = maka_agent_facts::configuration::policy::StorageLifecyclePolicy {
+            cold_archive_after_days: Some(14),
+            archive_explicitly_archived: true,
+            prune_stale_traces_after_days: None,
+        };
+        let sweep = maka_agent_state::cold_archive::apply_storage_lifecycle(
+            &data,
+            policy,
+            20 * 86_400_000,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sweep.frozen_sessions, 1);
+    };
+    freeze().await;
+    let thawed = store
+        .call_summaries(owner.clone(), session.into())
+        .await
+        .unwrap();
+    assert_eq!(thawed.len(), 1);
+    assert_eq!(thawed[0].count, 129);
+    assert_eq!(thawed[0].ended_at, Some(UnixMillis(12)));
+    freeze().await;
+    assert_eq!(
+        store
+            .call_page(owner.clone(), session.into(), call, 0, 100)
+            .await
+            .unwrap(),
+        page
+    );
+    assert_eq!(
+        store
+            .call_summaries(owner.clone(), session.into())
+            .await
+            .unwrap(),
+        thawed
+    );
+    assert!(
+        store
+            .check_voice_choice(owner, session.into(), yes, 6)
+            .await
+            .is_err()
+    );
 }

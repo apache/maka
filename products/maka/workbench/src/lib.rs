@@ -109,6 +109,14 @@ pub fn bootstrap_bundle() -> Bundle {
 pub fn bootstrap_bundle_with_media_roots(media_roots: impl IntoIterator<Item = PathBuf>) -> Bundle {
     let mut capabilities = Capabilities::all();
     capabilities.host = vec!["*".into()];
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        capabilities
+            .windows
+            .as_mut()
+            .expect("workbench windows")
+            .overlay = true;
+    }
     for root in media_roots {
         if let Some(normalized) = normalize_fs_read_root(&root)
             && !capabilities.fs.read.contains(&normalized)
