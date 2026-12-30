@@ -14,7 +14,7 @@
     "social-preview": "astro build && node scripts/social-preview.mjs"
   },
   "devDependencies": {
-    "@fontsource-variable/geist": "^5.3.1",
+    "@fontsource-variable/geist": "^6.0.1",
     "@fontsource-variable/geist-mono": "^5.3.1",
     "@playwright/test": "^1.66.1",
     "astro": "^7.5.3",
