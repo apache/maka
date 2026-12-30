@@ -61,6 +61,7 @@ test('extractBuiltinLocalModelViews maps curated models with progress and instal
         id: QWEN3_0_6B_Q4KM_ASSET_ID,
         kind: 'llm_model',
         modality: 'llm',
+        tier: 'fast',
         displayName: 'Qwen3 0.6B (Fast)',
         version: 'qwen3-0.6b-q4km-50968a44',
         license: 'Apache-2.0',
@@ -75,9 +76,10 @@ test('extractBuiltinLocalModelViews maps curated models with progress and instal
         id: QWEN3_1_7B_Q4KM_ASSET_ID,
         kind: 'llm_model',
         modality: 'llm',
+        tier: 'balanced',
         displayName: 'Qwen3 1.7B (Balanced)',
         version: 'qwen3-1.7b-q4km-d7f544ee',
-        license: 'Apache-2.0',
+        license: '',
         expectedBytes: 1_107_409_472,
         installedBytes: 0,
         downloadedBytes: 553_704_736,
@@ -90,9 +92,13 @@ test('extractBuiltinLocalModelViews maps curated models with progress and instal
 
   assert.equal(views.length, 2);
   assert.equal(views[0].id, QWEN3_0_6B_Q4KM_ASSET_ID);
+  assert.equal(views[0].tierKey, 'fast');
+  assert.equal(views[0].license, 'Apache-2.0');
   assert.equal(views[0].state, 'installed');
   assert.equal(views[0].progressPercent, 100);
   assert.equal(views[1].id, QWEN3_1_7B_Q4KM_ASSET_ID);
+  assert.equal(views[1].tierKey, 'balanced');
+  assert.equal(views[1].license, null);
   assert.equal(views[1].state, 'downloading');
   assert.equal(views[1].progressPercent, 50);
 });

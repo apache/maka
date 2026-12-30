@@ -105797,6 +105797,9 @@ export const contracts: {
                   modality: {
                     type: ['string', 'null'],
                   },
+                  tier: {
+                    type: ['string', 'null'],
+                  },
                   displayName: {
                     type: 'string',
                   },

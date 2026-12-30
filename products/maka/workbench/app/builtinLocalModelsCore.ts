@@ -33,8 +33,8 @@ export type LocalLlmAcceleration = 'metal' | 'cpu';
 export type BuiltinLocalModelView = {
   id: string;
   displayName: string;
-  tierKey: 'fast' | 'balanced';
-  license: string;
+  tierKey: 'fast' | 'balanced' | null;
+  license: string | null;
   state: VoiceAssetItemSummary['state'];
   expectedBytes: number;
   installedBytes: number;
@@ -71,17 +71,17 @@ export function formatModelBytes(bytes: number): string {
   return `${Math.max(1, Math.round(bytes / mib))} MB`;
 }
 
-function inferTierKey(asset: VoiceAssetItemSummary): 'fast' | 'balanced' {
-  if (asset.id === QWEN3_0_6B_Q4KM_ASSET_ID || asset.id.includes('0.6b')) {
-    return 'fast';
+function resolveTierKey(asset: VoiceAssetItemSummary): 'fast' | 'balanced' | null {
+  if (asset.tier === 'fast' || asset.tier === 'balanced') {
+    return asset.tier;
   }
-  return 'balanced';
+  return null;
 }
 
 /**
  * Project built-in local LLM models directly from backend `voiceAssetsStatus.assets`
- * (single source of truth; no duplicated catalog or byte sizes in frontend code).
- * Returns an empty array while `status` is `null` (loading).
+ * (single source of truth; no duplicated catalog, tier guessing, or default license
+ * fabrication in frontend code). Returns an empty array while `status` is `null`.
  */
 export function extractBuiltinLocalModelViews(
   status: VoiceAssetsStatus | null,
@@ -101,11 +101,13 @@ export function extractBuiltinLocalModelViews(
         : live.state === 'downloading' && expected > 0
           ? Math.max(0, Math.min(100, Math.round((downloaded / expected) * 100)))
           : 0;
+    const license =
+      typeof live.license === 'string' && live.license.trim() ? live.license.trim() : null;
     views.push({
       id: live.id,
       displayName: live.displayName || live.id,
-      tierKey: inferTierKey(live),
-      license: live.license || 'Apache-2.0',
+      tierKey: resolveTierKey(live),
+      license,
       state: live.state,
       expectedBytes: expected,
       installedBytes: live.installedBytes,

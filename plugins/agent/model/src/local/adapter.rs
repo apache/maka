@@ -26,12 +26,13 @@ use super::{LocalModelRuntime, global_runtime};
 use futures_util::future::BoxFuture;
 use maka_agent_facts::model::prompt::{AssistantPart, ContentPart, Message, ToolOutput};
 use maka_agent_facts::model::prompt_source::source::{
-    AssistantRecipe, ChargedBuffer, ContentRecipe, JsonSource, MessageRecipe, MessageSource,
-    RecipeSource, SourceBudget, SourceBytes, TextEncoding, TextSource, ToolOutputRecipe,
+    self, AssistantRecipe, ChargedBuffer, ContentRecipe, JsonSource, MessageRecipe, MessageSource,
+    RecipeSource, SourceBudget, SourceBytes, TextSource, ToolOutputRecipe,
 };
 use maka_agent_facts::model::{ModelEvent, ModelFinishReason, ModelUsage, TextKind};
 use maka_agent_ports::model::{Context, Error, Lifetime, ProviderAdapter, Request, Session};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -76,7 +77,12 @@ impl Session for LocalSession {
                 return Err(Error::Cancelled);
             }
 
-            let messages = collect_chat_messages(&request.prompt).await?;
+            let messages = collect_chat_messages_with_budget(
+                &request.prompt,
+                DEFAULT_LOCAL_PROMPT_BYTE_BUDGET,
+                &context.cancellation,
+            )
+            .await?;
             let model_id = request.provider.model.clone();
             let lease = runtime.acquire(&model_id).await.map_err(Error::Adapter)?;
 
@@ -241,74 +247,178 @@ impl Session for LocalSession {
     }
 }
 
-struct UnboundedBudget;
+/// Maximum cumulative UTF-8 prompt bytes materialized for a single in-process
+/// local inference request (4 MiB comfortably covers a full 40,960-token context
+/// while failing closed before unbounded memory growth).
+pub(crate) const DEFAULT_LOCAL_PROMPT_BYTE_BUDGET: usize = 4 * 1024 * 1024;
+const LOCAL_SOURCE_CHUNK_BYTES: usize = 16 * 1024;
 
-impl SourceBudget for UnboundedBudget {
+/// Bounded SourceBudget enforcing both per-chunk work-buffer limits and a
+/// request-wide cumulative byte ceiling across all frozen prompt source reads.
+struct LocalPromptBudget {
+    max_total_bytes: usize,
+    accumulated_bytes: AtomicUsize,
+}
+
+impl LocalPromptBudget {
+    fn new(max_total_bytes: usize) -> Self {
+        Self {
+            max_total_bytes,
+            accumulated_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    fn charge_accumulated(&self, bytes: usize) -> Result<(), Error> {
+        let mut current = self.accumulated_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = current.saturating_add(bytes);
+            if next > self.max_total_bytes {
+                return Err(Error::Adapter(format!(
+                    "Prompt exceeds built-in local source byte budget ({next} > {} bytes)",
+                    self.max_total_bytes
+                )));
+            }
+            match self.accumulated_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn remaining(&self) -> usize {
+        self.max_total_bytes
+            .saturating_sub(self.accumulated_bytes.load(Ordering::Relaxed))
+    }
+}
+
+impl SourceBudget for LocalPromptBudget {
     fn allocate(
         &self,
         bytes: usize,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = std::io::Result<ChargedBuffer>> + Send + '_>,
     > {
-        Box::pin(async move { Ok(ChargedBuffer::new(vec![0u8; bytes], ())) })
-    }
-}
-
-async fn read_source_bytes(bytes: &SourceBytes) -> Result<Vec<u8>, Error> {
-    match bytes {
-        SourceBytes::Inline(b) => Ok(b.to_vec()),
-        SourceBytes::Source(src) => {
-            let budget: Arc<dyn SourceBudget> = Arc::new(UnboundedBudget);
-            let mut cursor = src.open(budget.clone());
-            let mut out = Vec::new();
-            loop {
-                let buf = budget
-                    .allocate(64 * 1024)
-                    .await
-                    .map_err(|err| Error::Adapter(err.to_string()))?;
-                let read = cursor
-                    .read_chunk(buf)
-                    .await
-                    .map_err(|err| Error::Adapter(err.to_string()))?;
-                if read.bytes_read > 0 {
-                    out.extend_from_slice(&read.buffer.as_ref()[..read.bytes_read]);
-                }
-                if read.eof {
-                    break;
-                }
+        let max_total = self.max_total_bytes;
+        let remaining = self.remaining();
+        Box::pin(async move {
+            let max_chunk = LOCAL_SOURCE_CHUNK_BYTES.max(max_total.min(64 * 1024));
+            if bytes > max_chunk
+                || (bytes > remaining.saturating_add(1) && bytes > LOCAL_SOURCE_CHUNK_BYTES)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "Prompt source allocation exceeds built-in local budget ({bytes} > {max_total} bytes)"
+                    ),
+                ));
             }
-            Ok(out)
-        }
+            Ok(ChargedBuffer::new(vec![0u8; bytes], ()))
+        })
     }
 }
 
-async fn read_text_source(source: &TextSource) -> Result<String, Error> {
-    let raw = read_source_bytes(source.bytes()).await?;
-    match source.encoding() {
-        TextEncoding::Utf8 => String::from_utf8(raw).map_err(|err| Error::Adapter(err.to_string())),
-        TextEncoding::JsonString => {
-            serde_json::from_slice(&raw).map_err(|err| Error::Adapter(err.to_string()))
-        }
+async fn next_recipe_cancellable<T>(
+    cursor: &mut dyn source::RecipeCursor<T>,
+    cancellation: &CancellationToken,
+) -> Result<Option<T>, Error> {
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(Error::Cancelled),
+        res = cursor.next() => res.map_err(|err| Error::Adapter(err.to_string())),
     }
 }
 
-async fn read_json_text(source: &JsonSource) -> Result<String, Error> {
-    let raw = read_source_bytes(source.bytes()).await?;
+async fn read_byte_cursor_bounded(
+    mut cursor: Box<dyn source::ByteCursor>,
+    budget: &Arc<LocalPromptBudget>,
+    cancellation: &CancellationToken,
+) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    let dyn_budget: Arc<dyn SourceBudget> = budget.clone();
+    loop {
+        if cancellation.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let chunk_cap = budget
+            .remaining()
+            .saturating_add(1)
+            .clamp(1, LOCAL_SOURCE_CHUNK_BYTES);
+        let buf = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(Error::Cancelled),
+            res = dyn_budget.allocate(chunk_cap) => {
+                res.map_err(|err| Error::Adapter(err.to_string()))?
+            }
+        };
+        let read = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(Error::Cancelled),
+            res = cursor.read_chunk(buf) => {
+                res.map_err(|err| Error::Adapter(err.to_string()))?
+            }
+        };
+        if read.bytes_read > 0 {
+            budget.charge_accumulated(read.bytes_read)?;
+            out.extend_from_slice(&read.buffer.as_ref()[..read.bytes_read]);
+        }
+        if read.eof {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+async fn read_text_source_bounded(
+    text: &TextSource,
+    budget: &Arc<LocalPromptBudget>,
+    cancellation: &CancellationToken,
+) -> Result<String, Error> {
+    if cancellation.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let dyn_budget: Arc<dyn SourceBudget> = budget.clone();
+    let cursor = source::text::cursor(text.clone(), dyn_budget);
+    let raw = read_byte_cursor_bounded(cursor, budget, cancellation).await?;
+    String::from_utf8(raw).map_err(|err| Error::Adapter(err.to_string()))
+}
+
+async fn read_json_text_bounded(
+    json: &JsonSource,
+    budget: &Arc<LocalPromptBudget>,
+    cancellation: &CancellationToken,
+) -> Result<String, Error> {
+    if cancellation.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let raw = match json.bytes() {
+        SourceBytes::Inline(b) => {
+            budget.charge_accumulated(b.len())?;
+            b.to_vec()
+        }
+        SourceBytes::Source(src) => {
+            let dyn_budget: Arc<dyn SourceBudget> = budget.clone();
+            let cursor = src.open(dyn_budget);
+            read_byte_cursor_bounded(cursor, budget, cancellation).await?
+        }
+    };
     String::from_utf8(raw).map_err(|err| Error::Adapter(err.to_string()))
 }
 
 async fn flatten_content_recipes(
     source: &Arc<dyn RecipeSource<ContentRecipe>>,
+    budget: &Arc<LocalPromptBudget>,
+    cancellation: &CancellationToken,
 ) -> Result<String, Error> {
     let mut cursor = source.open(0);
     let mut buf = String::new();
-    while let Some(recipe) = cursor
-        .next()
-        .await
-        .map_err(|err| Error::Adapter(err.to_string()))?
-    {
+    while let Some(recipe) = next_recipe_cancellable(cursor.as_mut(), cancellation).await? {
         if let ContentRecipe::Text { text, .. } = recipe {
-            let chunk = read_text_source(&text).await?;
+            let chunk = read_text_source_bounded(&text, budget, cancellation).await?;
             if !buf.is_empty() && !chunk.is_empty() {
                 buf.push('\n');
             }
@@ -318,27 +428,35 @@ async fn flatten_content_recipes(
     Ok(buf)
 }
 
-async fn flatten_tool_output_recipe(output: &ToolOutputRecipe) -> Result<String, Error> {
+async fn flatten_tool_output_recipe(
+    output: &ToolOutputRecipe,
+    budget: &Arc<LocalPromptBudget>,
+    cancellation: &CancellationToken,
+) -> Result<String, Error> {
     match output {
-        ToolOutputRecipe::Text(t) | ToolOutputRecipe::ErrorText(t) => read_text_source(t).await,
-        ToolOutputRecipe::Json(j) | ToolOutputRecipe::ErrorJson(j) => read_json_text(j).await,
-        ToolOutputRecipe::Content(parts) => flatten_content_recipes(parts).await,
+        ToolOutputRecipe::Text(t) | ToolOutputRecipe::ErrorText(t) => {
+            read_text_source_bounded(t, budget, cancellation).await
+        }
+        ToolOutputRecipe::Json(j) | ToolOutputRecipe::ErrorJson(j) => {
+            read_json_text_bounded(j, budget, cancellation).await
+        }
+        ToolOutputRecipe::Content(parts) => {
+            flatten_content_recipes(parts, budget, cancellation).await
+        }
     }
 }
 
 async fn collect_messages_from_recipes(
     source: &Arc<dyn MessageSource>,
+    budget: &Arc<LocalPromptBudget>,
+    cancellation: &CancellationToken,
 ) -> Result<Vec<ChatMessage>, Error> {
     let mut cursor = source.open(0);
     let mut out = Vec::with_capacity(source.len());
-    while let Some(recipe) = cursor
-        .next()
-        .await
-        .map_err(|err| Error::Adapter(err.to_string()))?
-    {
+    while let Some(recipe) = next_recipe_cancellable(cursor.as_mut(), cancellation).await? {
         match recipe {
             MessageRecipe::System { content, .. } => {
-                let text = read_text_source(&content).await?;
+                let text = read_text_source_bounded(&content, budget, cancellation).await?;
                 if !text.trim().is_empty() {
                     out.push(ChatMessage {
                         role: "system",
@@ -347,7 +465,7 @@ async fn collect_messages_from_recipes(
                 }
             }
             MessageRecipe::User { content, .. } => {
-                let text = flatten_content_recipes(&content).await?;
+                let text = flatten_content_recipes(&content, budget, cancellation).await?;
                 if !text.is_empty() {
                     out.push(ChatMessage {
                         role: "user",
@@ -358,13 +476,11 @@ async fn collect_messages_from_recipes(
             MessageRecipe::Assistant { content, .. } => {
                 let mut part_cursor = content.open(0);
                 let mut buf = String::new();
-                while let Some(part) = part_cursor
-                    .next()
-                    .await
-                    .map_err(|err| Error::Adapter(err.to_string()))?
+                while let Some(part) =
+                    next_recipe_cancellable(part_cursor.as_mut(), cancellation).await?
                 {
                     if let AssistantRecipe::Text { text, .. } = part {
-                        let chunk = read_text_source(&text).await?;
+                        let chunk = read_text_source_bounded(&text, budget, cancellation).await?;
                         if !buf.is_empty() && !chunk.is_empty() {
                             buf.push('\n');
                         }
@@ -381,13 +497,13 @@ async fn collect_messages_from_recipes(
             MessageRecipe::Tool { content, .. } => {
                 let mut part_cursor = content.open(0);
                 let mut buf = String::new();
-                while let Some(result) = part_cursor
-                    .next()
-                    .await
-                    .map_err(|err| Error::Adapter(err.to_string()))?
+                while let Some(result) =
+                    next_recipe_cancellable(part_cursor.as_mut(), cancellation).await?
                 {
-                    let name = read_text_source(&result.tool_name).await?;
-                    let body = flatten_tool_output_recipe(&result.output).await?;
+                    let name =
+                        read_text_source_bounded(&result.tool_name, budget, cancellation).await?;
+                    let body =
+                        flatten_tool_output_recipe(&result.output, budget, cancellation).await?;
                     if !buf.is_empty() {
                         buf.push('\n');
                     }
@@ -405,19 +521,30 @@ async fn collect_messages_from_recipes(
     Ok(out)
 }
 
-async fn collect_chat_messages(
+pub(crate) async fn collect_chat_messages_with_budget(
     prompt: &maka_agent_facts::model::prompt_source::Prompt,
+    max_total_bytes: usize,
+    cancellation: &CancellationToken,
 ) -> Result<Vec<ChatMessage>, Error> {
+    if cancellation.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let budget = Arc::new(LocalPromptBudget::new(max_total_bytes));
     if let Some(recipes) = prompt.recipes() {
-        return collect_messages_from_recipes(recipes).await;
+        return collect_messages_from_recipes(recipes, &budget, cancellation).await;
     }
 
     let mut cursor = prompt.open();
     let mut out = Vec::new();
-    while let Some(msg) = cursor.next().await? {
+    while let Some(msg) = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return Err(Error::Cancelled),
+        res = cursor.next() => res?,
+    } {
         match msg {
             Message::System { content, .. } => {
                 if !content.trim().is_empty() {
+                    budget.charge_accumulated(content.len())?;
                     out.push(ChatMessage {
                         role: "system",
                         content,
@@ -427,6 +554,7 @@ async fn collect_chat_messages(
             Message::User { content, .. } => {
                 let text = flatten_content_parts(&content);
                 if !text.is_empty() {
+                    budget.charge_accumulated(text.len())?;
                     out.push(ChatMessage {
                         role: "user",
                         content: text,
@@ -444,6 +572,7 @@ async fn collect_chat_messages(
                     }
                 }
                 if !buf.is_empty() {
+                    budget.charge_accumulated(buf.len())?;
                     out.push(ChatMessage {
                         role: "assistant",
                         content: buf,
@@ -464,6 +593,7 @@ async fn collect_chat_messages(
                     buf.push_str(&format!("[{}] {body}", res.tool_name));
                 }
                 if !buf.is_empty() {
+                    budget.charge_accumulated(buf.len())?;
                     out.push(ChatMessage {
                         role: "user",
                         content: buf,

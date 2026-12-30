@@ -185,6 +185,8 @@ pub struct VoiceAssetItemSummary {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modality: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
     pub display_name: String,
     pub version: String,
     pub license: String,

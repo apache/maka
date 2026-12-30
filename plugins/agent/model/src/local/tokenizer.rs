@@ -35,6 +35,18 @@ pub struct ChatMessage {
     pub content: String,
 }
 
+/// Structured token segments for a ChatML prompt so context budgeting can trim
+/// older middle history turns on whole turn boundaries while guaranteeing that
+/// leading system instructions, the latest user turn, and the assistant
+/// generation prefix are never silently truncated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedChatPrompt {
+    pub system_tokens: Vec<u32>,
+    pub history_turns: Vec<Vec<u32>>,
+    pub latest_user_turn: Option<Vec<u32>>,
+    pub generation_prefix: Vec<u32>,
+}
+
 #[derive(Clone, Debug)]
 pub struct GgufBpeTokenizer {
     token_to_id: HashMap<String, u32>,
@@ -196,71 +208,107 @@ impl GgufBpeTokenizer {
         ids
     }
 
-    /// Encode Qwen3 ChatML prompt tokens and return `(tokens, system_prefix_len)`.
-    ///
-    /// `system_prefix_len` marks the end of all leading `system` messages so context
-    /// truncation can preserve system instructions (e.g. dictation polish rules and
-    /// dictionary terms) while trimming older middle turns if a prompt exceeds context.
-    pub fn encode_chat_prompt_with_system_prefix(
+    /// Encode a ChatML prompt into semantic segments (`system_tokens`,
+    /// `history_turns`, `latest_user_turn`, `generation_prefix`) for
+    /// turn-aware context budgeting.
+    pub fn encode_chat_prompt_segments(
         &self,
         messages: &[ChatMessage],
         disable_thinking: bool,
-    ) -> (Vec<u32>, usize) {
-        let mut tokens = Vec::new();
-        let mut system_prefix_len = 0usize;
+    ) -> EncodedChatPrompt {
+        let mut system_tokens = Vec::new();
+        let mut non_system_turns: Vec<(&str, Vec<u32>)> = Vec::new();
         let mut in_leading_system = true;
-        if let (Some(im_start), Some(im_end)) = (self.im_start_id, self.im_end_id) {
-            let nl = self.encode("\n");
-            for msg in messages {
-                tokens.push(im_start);
-                tokens.extend(self.encode(msg.role));
-                tokens.extend(&nl);
-                tokens.extend(self.encode(&msg.content));
-                tokens.push(im_end);
-                tokens.extend(&nl);
-                if in_leading_system && msg.role == "system" {
-                    system_prefix_len = tokens.len();
-                } else {
-                    in_leading_system = false;
-                }
+
+        let chatml = self.im_start_id.zip(self.im_end_id);
+        let nl = if chatml.is_some() {
+            self.encode("\n")
+        } else {
+            Vec::new()
+        };
+
+        for msg in messages {
+            let mut turn_tokens = Vec::new();
+            if let Some((im_start, im_end)) = chatml {
+                turn_tokens.push(im_start);
+                turn_tokens.extend(self.encode(msg.role));
+                turn_tokens.extend(&nl);
+                turn_tokens.extend(self.encode(&msg.content));
+                turn_tokens.push(im_end);
+                turn_tokens.extend(&nl);
+            } else {
+                turn_tokens.extend(self.encode(msg.role));
+                turn_tokens.extend(self.encode(": "));
+                turn_tokens.extend(self.encode(&msg.content));
+                turn_tokens.extend(self.encode("\n"));
             }
-            tokens.push(im_start);
-            tokens.extend(self.encode("assistant"));
-            tokens.extend(&nl);
+
+            if in_leading_system && msg.role == "system" {
+                system_tokens.extend(turn_tokens);
+            } else {
+                in_leading_system = false;
+                non_system_turns.push((msg.role, turn_tokens));
+            }
+        }
+
+        // Preserve at least the latest user turn (plus any trailing turns after it, or
+        // the last non-system turn if no explicit user turn exists).
+        let latest_user_turn = if let Some(last_user_idx) = non_system_turns
+            .iter()
+            .rposition(|(role, _)| *role == "user")
+        {
+            let tail: Vec<u32> = non_system_turns
+                .drain(last_user_idx..)
+                .flat_map(|(_, toks)| toks)
+                .collect();
+            Some(tail)
+        } else {
+            non_system_turns.pop().map(|(_, toks)| toks)
+        };
+        let history_turns: Vec<Vec<u32>> =
+            non_system_turns.into_iter().map(|(_, toks)| toks).collect();
+
+        let mut generation_prefix = Vec::new();
+        if let Some((im_start, _)) = chatml {
+            generation_prefix.push(im_start);
+            generation_prefix.extend(self.encode("assistant"));
+            generation_prefix.extend(&nl);
             if disable_thinking
                 && let (Some(open), Some(close)) = (self.think_open_id, self.think_close_id)
             {
                 // Matches Qwen3 GGUF `tokenizer.chat_template`:
                 // `<|im_start|>assistant\n<think>\n\n</think>\n\n`
                 let double_nl = self.encode("\n\n");
-                tokens.push(open);
-                tokens.extend(&double_nl);
-                tokens.push(close);
-                tokens.extend(&double_nl);
-            }
-        } else {
-            for msg in messages {
-                tokens.extend(self.encode(msg.role));
-                tokens.extend(self.encode(": "));
-                tokens.extend(self.encode(&msg.content));
-                tokens.extend(self.encode("\n"));
-                if in_leading_system && msg.role == "system" {
-                    system_prefix_len = tokens.len();
-                } else {
-                    in_leading_system = false;
-                }
+                generation_prefix.push(open);
+                generation_prefix.extend(&double_nl);
+                generation_prefix.push(close);
+                generation_prefix.extend(&double_nl);
             }
         }
+
+        EncodedChatPrompt {
+            system_tokens,
+            history_turns,
+            latest_user_turn,
+            generation_prefix,
+        }
+    }
+
+    /// Encode Qwen3 ChatML prompt tokens without truncation.
+    pub fn encode_chat_prompt(&self, messages: &[ChatMessage], disable_thinking: bool) -> Vec<u32> {
+        let segs = self.encode_chat_prompt_segments(messages, disable_thinking);
+        let mut tokens = segs.system_tokens;
+        for turn in segs.history_turns {
+            tokens.extend(turn);
+        }
+        if let Some(latest) = segs.latest_user_turn {
+            tokens.extend(latest);
+        }
+        tokens.extend(segs.generation_prefix);
         if tokens.is_empty() {
             tokens.push(0);
         }
-        (tokens, system_prefix_len)
-    }
-
-    /// Encode Qwen3 ChatML prompt tokens.
-    pub fn encode_chat_prompt(&self, messages: &[ChatMessage], disable_thinking: bool) -> Vec<u32> {
-        self.encode_chat_prompt_with_system_prefix(messages, disable_thinking)
-            .0
+        tokens
     }
 
     /// Decode a single token to raw bytes if non-special.

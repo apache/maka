@@ -23,16 +23,17 @@
 //! fallback on Intel macOS, Linux, and Windows. Handles all Candle-supported
 //! GGUF quantizations (Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, F16, BF16, F32), Qwen3
 //! per-head Q/K RMSNorm, GQA, SwiGLU MLP, RoPE, incremental sliced KV cache
-//! (`candle_nn::kv_cache::KvCache`), row-wise on-demand quantized embedding
+//! (`BoundedKvCache` capped strictly within `context_length`), row-wise on-demand quantized embedding
 //! lookup (eliminating full-table F32 RAM bloat), and cooperative cancellation
 //! on every generated token.
 
 use super::LocalAccelerationMode;
-use super::tokenizer::{ChatMessage, GgufBpeTokenizer, ThinkBlockFilter, Utf8StreamDecoder};
+use super::tokenizer::{
+    ChatMessage, EncodedChatPrompt, GgufBpeTokenizer, ThinkBlockFilter, Utf8StreamDecoder,
+};
 use candle_core::quantized::{GgmlDType, QMatMul, ggml_file, gguf_file};
 use candle_core::{D, DType, Device, Module, Tensor};
 use candle_nn::RmsNorm;
-use candle_nn::kv_cache::KvCache;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek};
@@ -40,6 +41,124 @@ use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
 const PREFILL_CHUNK_SIZE: usize = 512;
+const KV_CACHE_GROW_CHUNK: usize = 256;
+
+/// Incremental slice-backed KV cache whose allocated capacity is strictly capped
+/// at `hard_max_seq_len = min(prompt_len + max_new_tokens, context_length)`.
+///
+/// Unlike `candle_nn::kv_cache::Cache` (which sets `grow_by = initial_cap` and
+/// can double past `context_length` on long prompts), this cache starts small for
+/// short generations and grows in bounded `KV_CACHE_GROW_CHUNK` increments that
+/// never exceed `hard_max_seq_len`.
+pub(crate) struct BoundedKvCache {
+    k: Option<Tensor>,
+    v: Option<Tensor>,
+    dim: usize,
+    current_seq_len: usize,
+    capacity: usize,
+    hard_max_seq_len: usize,
+    grow_chunk: usize,
+}
+
+impl BoundedKvCache {
+    pub(crate) fn new(
+        dim: usize,
+        prompt_len: usize,
+        max_new_tokens: usize,
+        context_length: usize,
+    ) -> Self {
+        let hard_max_seq_len = prompt_len
+            .saturating_add(max_new_tokens)
+            .min(context_length)
+            .max(1);
+        let initial_cap = prompt_len
+            .saturating_add(max_new_tokens.min(KV_CACHE_GROW_CHUNK))
+            .min(hard_max_seq_len)
+            .max(1);
+        Self {
+            k: None,
+            v: None,
+            dim,
+            current_seq_len: 0,
+            capacity: initial_cap,
+            hard_max_seq_len,
+            grow_chunk: KV_CACHE_GROW_CHUNK,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hard_max_seq_len(&self) -> usize {
+        self.hard_max_seq_len
+    }
+
+    pub(crate) fn append(
+        &mut self,
+        src_k: &Tensor,
+        src_v: &Tensor,
+    ) -> candle_core::Result<(Tensor, Tensor)> {
+        let seq_len = src_k.dim(self.dim)?;
+        let needed = self.current_seq_len.saturating_add(seq_len);
+        if needed > self.hard_max_seq_len {
+            candle_core::bail!(
+                "KV cache append exceeds hard context cap ({needed} > {})",
+                self.hard_max_seq_len
+            );
+        }
+
+        let (k_buf, v_buf) = match (&mut self.k, &mut self.v) {
+            (Some(k_buf), Some(v_buf)) => {
+                if needed > self.capacity {
+                    let next_cap = needed
+                        .max(self.capacity.saturating_add(self.grow_chunk))
+                        .min(self.hard_max_seq_len);
+                    let add_slots = next_cap.saturating_sub(self.capacity);
+                    if add_slots > 0 {
+                        let mut k_ext_shape = src_k.dims().to_vec();
+                        k_ext_shape[self.dim] = add_slots;
+                        let k_ext = Tensor::zeros(k_ext_shape, src_k.dtype(), src_k.device())?;
+                        *k_buf = Tensor::cat(&[&*k_buf, &k_ext], self.dim)?;
+
+                        let mut v_ext_shape = src_v.dims().to_vec();
+                        v_ext_shape[self.dim] = add_slots;
+                        let v_ext = Tensor::zeros(v_ext_shape, src_v.dtype(), src_v.device())?;
+                        *v_buf = Tensor::cat(&[&*v_buf, &v_ext], self.dim)?;
+
+                        self.capacity = next_cap;
+                    }
+                }
+                (k_buf, v_buf)
+            }
+            _ => {
+                let init_cap = self.capacity.max(needed).min(self.hard_max_seq_len);
+                self.capacity = init_cap;
+                let mut k_shape = src_k.dims().to_vec();
+                k_shape[self.dim] = init_cap;
+                let mut v_shape = src_v.dims().to_vec();
+                v_shape[self.dim] = init_cap;
+                let k_buf = self
+                    .k
+                    .insert(Tensor::zeros(k_shape, src_k.dtype(), src_k.device())?);
+                let v_buf = self
+                    .v
+                    .insert(Tensor::zeros(v_shape, src_v.dtype(), src_v.device())?);
+                (k_buf, v_buf)
+            }
+        };
+        k_buf.slice_set(src_k, self.dim, self.current_seq_len)?;
+        v_buf.slice_set(src_v, self.dim, self.current_seq_len)?;
+        self.current_seq_len = needed;
+
+        Ok((
+            k_buf.narrow(self.dim, 0, self.current_seq_len)?,
+            v_buf.narrow(self.dim, 0, self.current_seq_len)?,
+        ))
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Qwen3Config {
@@ -273,7 +392,7 @@ impl Qwen3Attention {
         cos: &Tensor,
         sin: &Tensor,
         mask: Option<&Tensor>,
-        kv: &mut KvCache,
+        kv: &mut BoundedKvCache,
     ) -> candle_core::Result<Tensor> {
         let (b, seq_len, _) = x.dims3()?;
         let q = self.q_proj.forward(x)?;
@@ -397,7 +516,7 @@ impl Qwen3Layer {
         cos: &Tensor,
         sin: &Tensor,
         mask: Option<&Tensor>,
-        kv: &mut KvCache,
+        kv: &mut BoundedKvCache,
     ) -> candle_core::Result<Tensor> {
         let h = self.attn_norm.forward(x)?;
         let h = self.attn.forward(&h, cos, sin, mask, kv)?;
@@ -524,24 +643,26 @@ impl LoadedQwen3Model {
         }
 
         let embed_file = self.embed_table.open_file()?;
-        let (encoded_tokens, system_prefix_len) = self
+        let encoded_segments = self
             .tokenizer
-            .encode_chat_prompt_with_system_prefix(messages, options.disable_thinking);
+            .encode_chat_prompt_segments(messages, options.disable_thinking);
         let max_prompt_tokens = self
             .config
             .context_length
             .saturating_sub(options.max_new_tokens.min(self.config.context_length / 2))
             .max(1);
-        let prompt_tokens =
-            truncate_preserving_system_prefix(encoded_tokens, system_prefix_len, max_prompt_tokens);
+        let prompt_tokens = budget_chat_prompt_tokens(encoded_segments, max_prompt_tokens)?;
         let input_tokens = prompt_tokens.len() as u64;
 
-        let initial_kv_cap = prompt_tokens
-            .len()
-            .saturating_add(options.max_new_tokens.min(512))
-            .clamp(64, self.config.context_length.max(64));
-        let mut kv_caches: Vec<KvCache> = (0..self.config.num_layers)
-            .map(|_| KvCache::new(2, initial_kv_cap))
+        let mut kv_caches: Vec<BoundedKvCache> = (0..self.config.num_layers)
+            .map(|_| {
+                BoundedKvCache::new(
+                    2,
+                    prompt_tokens.len(),
+                    options.max_new_tokens,
+                    self.config.context_length,
+                )
+            })
             .collect();
 
         // Prefill prompt in chunks so cancellation stays responsive.
@@ -644,7 +765,7 @@ impl LoadedQwen3Model {
         &self,
         tokens: &[u32],
         offset: usize,
-        kv_caches: &mut [KvCache],
+        kv_caches: &mut [BoundedKvCache],
         embed_file: &File,
     ) -> candle_core::Result<Tensor> {
         let seq_len = tokens.len();
@@ -671,30 +792,54 @@ impl LoadedQwen3Model {
     }
 }
 
-/// Truncate an overlong token sequence to `max_tokens` while preserving leading
-/// system instructions (`0..system_prefix_len`) and keeping the newest tail
-/// (most recent user turns and generation prefix).
-pub(crate) fn truncate_preserving_system_prefix(
-    tokens: Vec<u32>,
-    system_prefix_len: usize,
+/// Fit encoded ChatML segments within `max_tokens` by trimming older middle
+/// history turns on whole turn boundaries.
+///
+/// Always preserves leading system instructions, the latest user turn, and the
+/// assistant generation prefix intact; returns an explicit context-limit error
+/// if those required segments alone exceed `max_tokens`.
+pub(crate) fn budget_chat_prompt_tokens(
+    encoded: EncodedChatPrompt,
     max_tokens: usize,
-) -> Vec<u32> {
-    if tokens.len() <= max_tokens {
-        return tokens;
+) -> Result<Vec<u32>, String> {
+    let latest_len = encoded.latest_user_turn.as_ref().map_or(0, Vec::len);
+    let required = encoded
+        .system_tokens
+        .len()
+        .saturating_add(latest_len)
+        .saturating_add(encoded.generation_prefix.len());
+    if required > max_tokens {
+        return Err(format!(
+            "Prompt exceeds built-in local model context limit ({required} required tokens for system instructions, latest user turn, and assistant prefix > {max_tokens} available prompt tokens)"
+        ));
     }
-    let keep_prefix = system_prefix_len
-        .min(tokens.len())
-        .min(max_tokens.saturating_sub(1));
-    if keep_prefix == 0 {
-        let start = tokens.len().saturating_sub(max_tokens);
-        return tokens[start..].to_vec();
+
+    let mut remaining = max_tokens.saturating_sub(required);
+    let mut kept_history: Vec<Vec<u32>> = Vec::new();
+    for turn in encoded.history_turns.into_iter().rev() {
+        if turn.len() <= remaining {
+            remaining -= turn.len();
+            kept_history.push(turn);
+        } else {
+            break;
+        }
     }
-    let tail_budget = max_tokens.saturating_sub(keep_prefix);
-    let tail_start = tokens.len().saturating_sub(tail_budget).max(keep_prefix);
-    let mut out = Vec::with_capacity(keep_prefix + (tokens.len() - tail_start));
-    out.extend_from_slice(&tokens[..keep_prefix]);
-    out.extend_from_slice(&tokens[tail_start..]);
-    out
+    kept_history.reverse();
+
+    let total_len = max_tokens.saturating_sub(remaining);
+    let mut out = Vec::with_capacity(total_len.max(1));
+    out.extend(encoded.system_tokens);
+    for turn in kept_history {
+        out.extend(turn);
+    }
+    if let Some(latest) = encoded.latest_user_turn {
+        out.extend(latest);
+    }
+    out.extend(encoded.generation_prefix);
+    if out.is_empty() {
+        out.push(0);
+    }
+    Ok(out)
 }
 
 /// Apply repeat penalty at most once per unique token ID in `recent_tokens`,

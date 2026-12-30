@@ -613,10 +613,13 @@ impl VoiceAssetsCoordinator {
                 let modality = spec.kind.modality().map(|m| m.as_str().to_owned());
 
                 if let Some(&(downloaded_bytes, total_bytes)) = active_snapshot.get(&spec.id) {
+                    let tier = maka_providers::builtin_local::builtin_local_model_entry(&spec.id)
+                        .map(|entry| entry.tier.to_owned());
                     assets.push(VoiceAssetItemSummary {
                         id: spec.id.clone(),
                         kind,
                         modality,
+                        tier,
                         display_name: spec.display_name.clone(),
                         version: spec.version.clone(),
                         license: spec.license.clone(),
@@ -668,10 +671,13 @@ impl VoiceAssetsCoordinator {
                         ),
                     };
 
+                let tier = maka_providers::builtin_local::builtin_local_model_entry(&spec.id)
+                    .map(|entry| entry.tier.to_owned());
                 assets.push(VoiceAssetItemSummary {
                     id: spec.id.clone(),
                     kind,
                     modality,
+                    tier,
                     display_name: spec.display_name.clone(),
                     version: spec.version.clone(),
                     license: spec.license.clone(),
@@ -3260,8 +3266,8 @@ mod tests {
             vec![QWEN3_0_6B_Q4KM_ASSET_ID]
         );
 
-        // Concurrent sync_builtin_local_connection calls after installing a second model
-        // must retry RevisionConflict/ConnectionExists cleanly and retain BOTH models.
+        // Concurrent install + sync_builtin_local_connection calls must serialize the
+        // scan+sync critical section so an earlier snapshot never clobbers a newer install.
         let second_id = crate::dictation::assets::QWEN3_1_7B_Q4KM_ASSET_ID;
         let second_bytes = b"fake-qwen3-1-7b-gguf-payload-for-concurrent-sync";
         let mut second_spec = VoiceAssetSpec::qwen3_1_7b_q4km();
@@ -3278,18 +3284,22 @@ mod tests {
             two_model_catalog,
             Arc::new(LocalFileAssetSource::new(mirror.path().to_path_buf())),
         );
-        coord2
-            .install(
-                second_id,
-                maka_network::Policy::default(),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        let (r1, r2) = tokio::join!(
+        let (r1, r2, r3) = tokio::join!(
+            async {
+                coord2
+                    .install(
+                        second_id,
+                        maka_network::Policy::default(),
+                        CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap();
+                crate::connections::sync_builtin_local_connection(&store, &coord2).await
+            },
             crate::connections::sync_builtin_local_connection(&store, &coord2),
             crate::connections::sync_builtin_local_connection(&store, &coord2),
         );
+        r3.expect("concurrent sync 3 should succeed");
         r1.expect("concurrent sync 1 should succeed");
         r2.expect("concurrent sync 2 should succeed");
         let after_both = store
@@ -3309,6 +3319,61 @@ mod tests {
         crate::connections::sync_builtin_local_connection(&store, &coord2)
             .await
             .expect("sync after removing 1.7B should succeed");
+
+        // User-defined non-managed connection occupying slug "builtin-local" must fail
+        // explicitly without blind retries or overwriting the user's connection.
+        let conflict_store_tmp = TempDir::new().unwrap();
+        let conflict_ns = maka_event_log::root::RootNamespaces {
+            ownership: conflict_store_tmp.path().join("owners"),
+            control: conflict_store_tmp.path().join("control"),
+        };
+        let conflict_owner = Arc::new(
+            maka_event_log::root::RootOwner::create(
+                &conflict_store_tmp.path().join("root"),
+                &conflict_ns,
+            )
+            .unwrap(),
+        );
+        let conflict_store = maka_config::ConfigurationStore::for_root(conflict_owner)
+            .await
+            .unwrap();
+        let initial_rev = conflict_store.catalog().await.unwrap().revision;
+        let user_conn = conflict_store
+            .create_connection(maka_agent_facts::configuration::CreateCatalogConnectionInput {
+                expected_catalog_revision: initial_rev,
+                connection: maka_agent_facts::configuration::ConnectionCatalogEntryDraft {
+                    slug: maka_providers::builtin_local::CONNECTION_SLUG.to_owned(),
+                    name: "My Custom Local Endpoint".to_owned(),
+                    provider: maka_agent_facts::provider::Identity {
+                        scope: maka_plugin_core::scope::Scope::Profile,
+                        package_id: "maka.api".to_owned(),
+                        entry_id: "maka.api".to_owned(),
+                        name: "openai".to_owned(),
+                    },
+                    configuration: serde_json::json!({ "baseUrl": "http://127.0.0.1:11434/v1" }),
+                    enabled: true,
+                    enabled_model_ids: vec!["custom-model".to_owned()],
+                    model_overrides: None,
+                    request_body_overlay: None,
+                },
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            user_conn,
+            maka_agent_facts::configuration::CatalogMutationResult::Committed { .. }
+        ));
+        let conflict_err =
+            crate::connections::sync_builtin_local_connection(&conflict_store, &coordinator)
+                .await
+                .expect_err("user-occupied builtin-local slug must fail explicitly");
+        assert!(
+            conflict_err.contains("builtin-local"),
+            "unexpected slug conflict error: {conflict_err}"
+        );
+        let preserved = conflict_store.catalog().await.unwrap().connections;
+        assert_eq!(preserved.len(), 1);
+        assert_eq!(preserved[0].name, "My Custom Local Endpoint");
 
         // Removing the LLM asset disables Built-in Local connection cleanly
         coordinator.remove(QWEN3_0_6B_Q4KM_ASSET_ID).await.unwrap();

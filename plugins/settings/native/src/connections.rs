@@ -214,17 +214,27 @@ pub(crate) async fn find_builtin_local_connection_id(store: &ConfigurationStore)
     }
 }
 
+fn builtin_local_sync_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// Synchronize the managed `Built-in Local` connection in `ConfigurationStore` with
 /// the set of downloaded local LLM GGUF weights on disk.
 ///
-/// Fails closed if disk inspection or store mutations fail so transient I/O errors
-/// never disable an active Built-in Local connection.
+/// Serializes only the lightweight disk-scan + catalog-sync critical section so
+/// concurrent model downloads remain fully parallel while preventing an older
+/// install snapshot from overwriting a newer one. Fails closed on transient I/O
+/// errors and reports slug collisions explicitly without blind retries.
 pub(crate) async fn sync_builtin_local_connection(
     store: &ConfigurationStore,
     voice_assets: &crate::dictation::voice_assets_service::VoiceAssetsCoordinator,
 ) -> Result<Option<String>, String> {
-    const MAX_SYNC_ATTEMPTS: usize = 5;
-    for attempt in 0..MAX_SYNC_ATTEMPTS {
+    let _sync_guard = builtin_local_sync_lock().lock().await;
+
+    // At most one refresh pass if an unrelated external Settings edit advanced the
+    // catalog/connection revision while we held the local sync lock.
+    for refreshed in [false, true] {
         let installed_ids = voice_assets.installed_llm_model_ids().await?;
         let catalog = store
             .catalog()
@@ -261,7 +271,7 @@ pub(crate) async fn sync_builtin_local_connection(
                     Ok(
                         CatalogMutationResult::ConnectionStale { .. }
                         | CatalogMutationResult::RevisionConflict { .. },
-                    ) if attempt + 1 < MAX_SYNC_ATTEMPTS => {
+                    ) if !refreshed => {
                         continue;
                     }
                     Ok(other) => {
@@ -279,6 +289,17 @@ pub(crate) async fn sync_builtin_local_connection(
             None => {
                 if installed_ids.is_empty() {
                     return Ok(None);
+                }
+                // Detect deterministic user slug collision before attempting creation.
+                if let Some(conflict) = catalog.connections.iter().find(|row| {
+                    row.slug
+                        .eq_ignore_ascii_case(maka_providers::builtin_local::CONNECTION_SLUG)
+                }) {
+                    return Err(format!(
+                        "Cannot register Built-in Local connection: slug '{}' is already used by connection '{}'",
+                        maka_providers::builtin_local::CONNECTION_SLUG,
+                        conflict.name
+                    ));
                 }
                 let draft = ConnectionCatalogEntryDraft {
                     slug: maka_providers::builtin_local::CONNECTION_SLUG.to_owned(),
@@ -308,13 +329,18 @@ pub(crate) async fn sync_builtin_local_connection(
                         connection: Some(basis),
                         ..
                     }) => return Ok(Some(basis.connection_id)),
-                    // Concurrent install created or updated the catalog first: re-read
-                    // installed models + catalog on the next iteration so no installed
-                    // model ID is dropped.
-                    Ok(
-                        CatalogMutationResult::ConnectionExists { .. }
-                        | CatalogMutationResult::RevisionConflict { .. },
-                    ) if attempt + 1 < MAX_SYNC_ATTEMPTS => {
+                    Ok(CatalogMutationResult::ConnectionExists { .. }) => {
+                        // Do not blindly retry deterministic slug conflicts; only proceed if
+                        // an external caller created the managed Built-in Local connection.
+                        if !refreshed && find_builtin_local_connection_id(store).await.is_some() {
+                            continue;
+                        }
+                        return Err(format!(
+                            "Cannot register Built-in Local connection: slug '{}' is already occupied by another connection",
+                            maka_providers::builtin_local::CONNECTION_SLUG
+                        ));
+                    }
+                    Ok(CatalogMutationResult::RevisionConflict { .. }) if !refreshed => {
                         continue;
                     }
                     Ok(other) => {
@@ -331,7 +357,7 @@ pub(crate) async fn sync_builtin_local_connection(
             }
         }
     }
-    Err("Exhausted retries synchronizing Built-in Local connection".to_owned())
+    Err("Failed to synchronize Built-in Local connection after catalog refresh".to_owned())
 }
 
 pub(crate) async fn usage_limits(

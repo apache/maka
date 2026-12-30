@@ -14706,6 +14706,7 @@ export interface SettingsVoiceAssetsStatusOutput_SettingsVoiceAssetItemSummary {
   id: string;
   kind: string;
   modality?: string | null;
+  tier?: string | null;
   displayName: string;
   version: string;
   license: string;

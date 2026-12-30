@@ -160,11 +160,17 @@ export function BuiltinLocalModelsSection(props: {
     const tierNote =
       item.tierKey === 'fast'
         ? tr('Fast offline dictation polish and lightweight tasks')
-        : tr('Higher-quality offline polishing and general local chat');
+        : item.tierKey === 'balanced'
+          ? tr('Higher-quality offline polishing and general local chat')
+          : '';
     const sizeText = formatModelBytes(
       item.installedBytes > 0 ? item.installedBytes : item.expectedBytes,
     );
-    const meta = `${item.license} · ${sizeText}`;
+    const meta = [item.license, sizeText].filter(Boolean).join(' · ');
+    if (!tierNote) {
+      if (item.state === 'installed') return `${meta} · ${tr('Installed')}`;
+      return meta;
+    }
     if (item.state === 'installed') {
       return tr('{note} · {meta} · Installed', { note: tierNote, meta });
     }
@@ -236,7 +242,16 @@ export function BuiltinLocalModelsSection(props: {
                     label={item().displayName}
                     description={describeModel(item())}
                     detail={
-                      <If when={isDownloading()}>
+                      <If
+                        when={isDownloading()}
+                        else={
+                          <If when={Boolean(item().error)}>
+                            <Text style={{ fontSize: fontSizes.caption, color: C.warning }}>
+                              {item().error ?? ''}
+                            </Text>
+                          </If>
+                        }
+                      >
                         <Text
                           style={{
                             fontSize: fontSizes.caption,
@@ -263,14 +278,16 @@ export function BuiltinLocalModelsSection(props: {
                             marginTop: 6,
                           }}
                         >
-                          <View
-                            style={{
-                              height: 4,
-                              width: `${Math.max(4, item().progressPercent)}%`,
-                              borderRadius: radius(PILL),
-                              backgroundColor: C.accent,
-                            }}
-                          />
+                          <If when={item().progressPercent > 0}>
+                            <View
+                              style={{
+                                height: 4,
+                                width: `${item().progressPercent}%`,
+                                borderRadius: radius(PILL),
+                                backgroundColor: C.accent,
+                              }}
+                            />
+                          </If>
                         </View>
                       </If>
                     }

@@ -17,11 +17,14 @@
  * under the License.
  */
 
+use super::adapter::collect_chat_messages_with_budget;
 use super::qwen3_gguf::{
-    GenerationOptions, GenerationStopReason, LoadedQwen3Model, sample_greedy_with_penalty,
-    truncate_preserving_system_prefix,
+    BoundedKvCache, GenerationOptions, GenerationStopReason, LoadedQwen3Model,
+    budget_chat_prompt_tokens, sample_greedy_with_penalty,
 };
-use super::tokenizer::{ChatMessage, GgufBpeTokenizer, ThinkBlockFilter, Utf8StreamDecoder};
+use super::tokenizer::{
+    ChatMessage, EncodedChatPrompt, GgufBpeTokenizer, ThinkBlockFilter, Utf8StreamDecoder,
+};
 use super::{
     LocalAccelerationMode, LocalModelRuntime, detect_acceleration_mode,
     relative_gguf_path_for_model,
@@ -586,7 +589,8 @@ async fn concurrent_cold_acquire_deduplicates_load_and_unload_prevents_stale_cac
 }
 
 #[test]
-fn repeat_penalty_applies_at_most_once_per_unique_token_and_truncation_keeps_system_prompt() {
+fn repeat_penalty_applies_at_most_once_per_unique_token_and_context_budget_preserves_required_turns()
+ {
     // Repeat penalty deduplication: token 0 appears 10x in recent_tokens.
     // With penalty 1.5, score 3.0 -> 3.0 / 1.5 = 2.0 (still beats token 1's 1.8).
     // If penalty were compounded 10x (1.5^10 = 57.7), token 0 would drop to 0.05 and lose!
@@ -598,19 +602,213 @@ fn repeat_penalty_applies_at_most_once_per_unique_token_and_truncation_keeps_sys
         "unique repeat penalty must not compound per occurrence"
     );
 
-    // System-prompt preserving truncation: keep leading system prefix + newest tail.
-    let tokens: Vec<u32> = (0..20).collect();
-    let truncated = truncate_preserving_system_prefix(tokens, 4, 10);
-    assert_eq!(truncated.len(), 10);
-    assert_eq!(
-        &truncated[..4],
-        &[0, 1, 2, 3],
-        "system prompt prefix preserved"
+    // Turn-aware budgeting: drops oldest middle history turns first while preserving
+    // leading system instructions, latest user turn, and assistant generation prefix intact.
+    let budgeted = budget_chat_prompt_tokens(
+        EncodedChatPrompt {
+            system_tokens: vec![1, 2, 3, 4],
+            history_turns: vec![vec![10, 11, 12], vec![20, 21, 22]],
+            latest_user_turn: Some(vec![30, 31, 32]),
+            generation_prefix: vec![90, 91],
+        },
+        12,
+    )
+    .expect("fits system + newest history turn + latest user + assistant prefix");
+    assert_eq!(budgeted, vec![1, 2, 3, 4, 20, 21, 22, 30, 31, 32, 90, 91]);
+
+    // Long system prompt + latest user turn + generation prefix exceeding max_tokens
+    // MUST return an explicit context-limit error rather than silently dropping the user query.
+    let err = budget_chat_prompt_tokens(
+        EncodedChatPrompt {
+            system_tokens: vec![1; 10],
+            history_turns: vec![],
+            latest_user_turn: Some(vec![30, 31, 32]),
+            generation_prefix: vec![90, 91],
+        },
+        11,
+    )
+    .expect_err("required segments exceeding context limit must fail explicitly");
+    assert!(
+        err.contains("context limit"),
+        "expected explicit context-limit error, got: {err}"
     );
-    assert_eq!(
-        &truncated[4..],
-        &[14, 15, 16, 17, 18, 19],
-        "newest tail preserved"
+}
+
+#[test]
+fn bounded_kv_cache_caps_capacity_within_context_length_for_long_prompts() {
+    // 1. Long-context capacity calculation (36,864 prompt + 4,096 output within 40,960 context):
+    //    initial capacity starts compact (+256) and hard ceiling never exceeds context_length (40,960).
+    let long_cache = BoundedKvCache::new(2, 36_864, 4_096, 40_960);
+    assert_eq!(long_cache.capacity(), 36_864 + 256);
+    assert_eq!(long_cache.hard_max_seq_len(), 40_960);
+
+    // 2. Real tensor append across growth boundaries: prompt_len=600, max_new_tokens=600,
+    //    context_length=1000 -> hard cap = min(1200, 1000) = 1000 (never doubles to 1712!).
+    let mut cache = BoundedKvCache::new(2, 600, 600, 1_000);
+    assert_eq!(cache.hard_max_seq_len(), 1_000);
+    assert_eq!(cache.capacity(), 856);
+
+    let prefill =
+        candle_core::Tensor::zeros((1, 1, 600, 2), candle_core::DType::F32, &Device::Cpu).unwrap();
+    let (k, _) = cache.append(&prefill, &prefill).unwrap();
+    assert_eq!(k.dims(), &[1, 1, 600, 2]);
+    assert_eq!(cache.capacity(), 856);
+
+    let step =
+        candle_core::Tensor::zeros((1, 1, 1, 2), candle_core::DType::F32, &Device::Cpu).unwrap();
+    for step_idx in 1..=400 {
+        let (k, _) = cache.append(&step, &step).unwrap();
+        assert_eq!(k.dims(), &[1, 1, 600 + step_idx, 2]);
+        assert!(
+            cache.capacity() <= 1_000,
+            "KV cache capacity {} exceeded hard context cap 1000 at step {step_idx}",
+            cache.capacity()
+        );
+    }
+    assert_eq!(cache.capacity(), 1_000);
+
+    // Appending past hard_max_seq_len fails closed rather than allocating past context_length.
+    assert!(
+        cache.append(&step, &step).is_err(),
+        "append past hard context cap must fail closed"
+    );
+}
+
+#[tokio::test]
+async fn recipe_prompt_source_enforces_byte_budget_and_cancellation() {
+    use maka_agent_facts::context::PreparedContextBreakdown;
+    use maka_agent_facts::model::prompt_source::source::{
+        ByteCursor, ByteSource, ChargedBuffer, ContentRecipe, MessageMetadata, MessageRecipe,
+        MessageSource, NextRecipe, ReadSource, RecipeCursor, RecipeSource, SourceBudget,
+        SourceBytes, SourceRead, TextEncoding, TextSource,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct VecRecipeSource<T>(Vec<T>);
+    struct VecRecipeCursor<T>(std::collections::VecDeque<T>);
+    impl<T: Send + 'static> RecipeCursor<T> for VecRecipeCursor<T> {
+        fn next(&mut self) -> NextRecipe<'_, T> {
+            let item = self.0.pop_front();
+            Box::pin(async move { Ok(item) })
+        }
+    }
+    impl<T: Clone + Send + Sync + 'static> RecipeSource<T> for VecRecipeSource<T> {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn open(&self, start: usize) -> Box<dyn RecipeCursor<T>> {
+            Box::new(VecRecipeCursor(self.0[start..].iter().cloned().collect()))
+        }
+    }
+    impl MessageSource for VecRecipeSource<MessageRecipe> {
+        fn open_metadata(&self, _start: usize) -> Box<dyn RecipeCursor<MessageMetadata>> {
+            Box::new(VecRecipeCursor(std::collections::VecDeque::new()))
+        }
+    }
+
+    // Streaming ByteSource that yields chunks of 'a' and tracks if read past the budget.
+    struct RepeatingByteSource {
+        total_bytes: usize,
+        block_forever: bool,
+        started: Arc<AtomicBool>,
+    }
+    struct RepeatingByteCursor {
+        remaining: usize,
+        block_forever: bool,
+        started: Arc<AtomicBool>,
+    }
+    impl ByteCursor for RepeatingByteCursor {
+        fn read_chunk(&mut self, mut buf: ChargedBuffer) -> ReadSource<'_> {
+            self.started.store(true, Ordering::SeqCst);
+            let block_forever = self.block_forever;
+            let to_read = self.remaining.min(buf.as_mut().len());
+            self.remaining = self.remaining.saturating_sub(to_read);
+            let eof = self.remaining == 0;
+            Box::pin(async move {
+                if block_forever {
+                    std::future::pending::<()>().await;
+                }
+                buf.as_mut()[..to_read].fill(b'a');
+                Ok(SourceRead {
+                    buffer: buf,
+                    bytes_read: to_read,
+                    eof,
+                })
+            })
+        }
+    }
+    impl ByteSource for RepeatingByteSource {
+        fn len(&self) -> Option<u64> {
+            Some(self.total_bytes as u64)
+        }
+        fn open(&self, _budget: Arc<dyn SourceBudget>) -> Box<dyn ByteCursor> {
+            Box::new(RepeatingByteCursor {
+                remaining: self.total_bytes,
+                block_forever: self.block_forever,
+                started: Arc::clone(&self.started),
+            })
+        }
+    }
+
+    let make_recipe_prompt = |total_bytes: usize, block_forever: bool, started: Arc<AtomicBool>| {
+        let byte_src: Arc<dyn ByteSource> = Arc::new(RepeatingByteSource {
+            total_bytes,
+            block_forever,
+            started,
+        });
+        let text = TextSource::new(SourceBytes::Source(byte_src), TextEncoding::Utf8);
+        let content: Arc<dyn RecipeSource<ContentRecipe>> =
+            Arc::new(VecRecipeSource(vec![ContentRecipe::Text {
+                text,
+                provider_options: None,
+            }]));
+        let messages: Arc<dyn MessageSource> =
+            Arc::new(VecRecipeSource(vec![MessageRecipe::User {
+                is_pinned_memory: false,
+                degradable_media: false,
+                content,
+                provider_options: None,
+            }]));
+        prompt::Prompt::from_recipes(
+            messages,
+            "test-recipe-budget",
+            1,
+            PreparedContextBreakdown::default(),
+        )
+    };
+
+    // 1. Source exceeding configured byte budget fails closed instead of reading unbounded bytes.
+    let p_over = make_recipe_prompt(64 * 1024, false, Arc::new(AtomicBool::new(false)));
+    let budget_err = collect_chat_messages_with_budget(&p_over, 1024, &CancellationToken::new())
+        .await
+        .expect_err("source exceeding byte budget must fail closed");
+    assert!(
+        matches!(budget_err, ModelError::Adapter(ref msg) if msg.contains("budget")),
+        "expected budget error, got: {budget_err:?}"
+    );
+
+    // 2. Cancellation during an active recipe ByteCursor::read_chunk returns Err(Cancelled) promptly.
+    let started = Arc::new(AtomicBool::new(false));
+    let p_hang = make_recipe_prompt(1024, true, Arc::clone(&started));
+    let cancel = CancellationToken::new();
+    let cancel_bg = cancel.clone();
+    let started_bg = Arc::clone(&started);
+    tokio::spawn(async move {
+        while !started_bg.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        cancel_bg.cancel();
+    });
+    let cancel_res = tokio::time::timeout(
+        Duration::from_secs(3),
+        collect_chat_messages_with_budget(&p_hang, 4096, &cancel),
+    )
+    .await
+    .expect("cancellation during recipe source read must not hang");
+    assert!(
+        matches!(cancel_res, Err(ModelError::Cancelled)),
+        "expected Err(Cancelled), got: {cancel_res:?}"
     );
 }
 
