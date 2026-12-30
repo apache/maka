@@ -46,6 +46,7 @@ import {
   canonicalCallForTool,
   groupHasAgentMessages,
   groupLatestToolPresentation,
+  resolvedWorkKinds,
   groupThought,
   resolveActiveGroupTitle,
   shouldSuppressRedundantWorkingGroup,
@@ -95,6 +96,7 @@ import {
   activityPresentation,
   activityTitle,
   rendererTitle,
+  resolveToolPresentation,
   type ToolRendererLookup,
 } from './toolActivityPresentation';
 import { cardFamily, type ToolFamily } from './toolCards';
@@ -210,7 +212,9 @@ function liveStepRow(value: Row | undefined): boolean {
 }
 
 function stepKind(value: Row | undefined): StepKind | undefined {
-  if (value?.tool) return { kind: 'tool', presentation: value.tool.call?.presentation ?? null };
+  if (value?.tool) {
+    return { kind: 'tool', presentation: resolveToolPresentation(value.tool.call) ?? null };
+  }
   if (value?.field === 'thinking') return { kind: 'thought' };
   if (value?.role === 'user' && activityMessage(value.origin)) return { kind: 'message' };
   return undefined;
@@ -1753,7 +1757,7 @@ function activityVerbs(
   const work = groupWork(group, row);
   const ids = work ? group.rowIds.filter((id) => liveStepRow(row(id))) : group.rowIds;
   const kinds = [
-    ...(work?.kinds ?? []),
+    ...resolvedWorkKinds(work),
     ...ids.flatMap((id) => {
       const kind = stepKind(row(id));
       return kind ? [kind] : [];

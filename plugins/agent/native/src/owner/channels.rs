@@ -245,6 +245,7 @@ fn send_rejection_label(reason: SendRejection) -> &'static str {
     match reason {
         SendRejection::ModelUnavailable => "model_unavailable",
         SendRejection::WorkspaceUnavailable => "workspace_unavailable",
+        SendRejection::McpTrustRequired => "mcp_trust_required",
         SendRejection::SkillsUnavailable => "skills_unavailable",
         SendRejection::TurnStopped => "turn_stopped",
         SendRejection::OriginalOperationUnsettled => "original_operation_unsettled",

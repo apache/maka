@@ -1,4 +1,5 @@
 {
+  "Approve workspace connections, then retry this message.": "Approve workspace connections, then retry this message.",
   "Switch to {name}": "Switch to {name}",
   "Enter fullscreen": "Enter fullscreen",
   "Exit fullscreen": "Exit fullscreen",
@@ -1247,5 +1248,21 @@
   "Archived “{title}”": "Archived “{title}”",
   "Search chats": "Search chats",
   "Group tasks": "Group tasks",
-  "Scheduled": "Scheduled"
+  "No items": "No items",
+  "Sparkline": "Sparkline",
+  "Line chart": "Line chart",
+  "Area chart": "Area chart",
+  "Bar chart": "Bar chart",
+  "Pie chart": "Pie chart",
+  "Scatter chart": "Scatter chart",
+  "Heatmap": "Heatmap",
+  "Value": "Value",
+  "Slice {index}": "Slice {index}",
+  "Confirm": "Confirm",
+  "Show spec source": "Show spec source",
+  "Hide spec source": "Hide spec source",
+  "Could not display this interface.": "Could not display this interface.",
+  "Rendering interface…": "Rendering interface…",
+  "Scheduled": "Scheduled",
+  "Check runtime snapshot": "Check runtime snapshot"
 }

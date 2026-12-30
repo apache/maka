@@ -746,6 +746,8 @@ function sendRejection(
       );
     case 'model_unavailable':
       return tr('The selected model is unavailable. Try again or choose another model.');
+    case 'mcp_trust_required':
+      return tr('Approve workspace connections, then retry this message.');
     case 'original_operation_unsettled':
       return tr(
         'Message was not sent because the previous run is unsettled. Your message is kept.',

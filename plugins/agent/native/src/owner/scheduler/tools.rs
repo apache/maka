@@ -3130,6 +3130,30 @@ mod tests {
             .await;
         assert_eq!(created["kind"], "committed", "{created}");
         let task_id = created["taskId"].as_str().unwrap().to_owned();
+        let global = fx.query("schedules", json!({"kind": "list"})).await;
+        assert!(
+            global["tasks"]
+                .as_array()
+                .is_some_and(|rows| rows.is_empty()),
+            "ordinary automation list must keep excluding Room schedules: {global}"
+        );
+        let rooms = fx
+            .query("schedules", json!({"kind": "list", "room": true}))
+            .await;
+        assert_eq!(rooms["tasks"].as_array().map(Vec::len), Some(1), "{rooms}");
+        assert_eq!(rooms["tasks"][0]["id"], task_id, "{rooms}");
+        assert_eq!(rooms["tasks"][0]["room"], true, "{rooms}");
+        let scoped = fx
+            .query(
+                "schedules",
+                json!({"kind": "list", "room": true, "sessionId": room}),
+            )
+            .await;
+        assert_eq!(
+            scoped["tasks"].as_array().map(Vec::len),
+            Some(1),
+            "{scoped}"
+        );
         let observed = fx.query("observe", json!({"sessionId": room})).await;
         let revision = observed["session"]["revision"].as_u64().unwrap();
         let archived = fx

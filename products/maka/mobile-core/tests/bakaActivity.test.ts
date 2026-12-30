@@ -39,6 +39,7 @@ const preview: LivePreviewSnapshot = {
   runId: 'r',
   thinking: '',
   body: '',
+  bodyParts: [],
   activity: [],
   tools: [],
 };
@@ -113,6 +114,28 @@ test('Baka history keeps worker receipts in order while merging tool results and
       { kind: 'body', key: 'body:receipt', row: receipt, projected: false },
       { kind: 'tool', key: 'tool:b', label: 'Tool call', isError: false },
     ],
+  );
+});
+
+test('GetRuntimeSnapshot shows a localized action in live status and history steps', () => {
+  const active = { ...preview, tools: [tool('GetRuntimeSnapshot')] };
+  assert.equal(currentWorkStatus(run, active, false), 'Check runtime snapshot');
+  const rows = [
+    {
+      first: {
+        tool: {
+          toolUseId: 'snap-1',
+          call: {
+            name: 'GetRuntimeSnapshot',
+            presentation: 'maka.agent.Builtin@1/GetRuntimeSnapshot',
+          },
+        },
+      },
+    },
+  ] as HistoryRow[];
+  assert.deepEqual(
+    bakaHistorySteps(rows, (key) => key),
+    [{ kind: 'tool', key: 'tool:snap-1', label: 'Check runtime snapshot', isError: false }],
   );
 });
 

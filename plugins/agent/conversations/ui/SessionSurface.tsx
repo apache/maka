@@ -275,6 +275,7 @@ import {
   InteractionComposer,
   interactionOutcomeSummary,
 } from '../../../../products/maka/workbench/app/InteractionComposer';
+import { ProjectMcp } from '../../../../products/maka/workbench/app/ProjectMcpConsent';
 import type { AttachmentFilePreview } from '../../../../products/maka/workbench/app/Attachments';
 import type { ImagePreview } from '../../../../products/maka/workbench/app/ImageThumbnail';
 import {
@@ -791,7 +792,8 @@ export function createConversationUi(
       return tr('Return to Baka on {computer} to send this task.', {
         computer,
       });
-    if (!work.enabled() || !work.online(host.rootId)) return tr('The computer is unavailable.');
+    if (!work.canManageTasks() || !work.online(host.rootId))
+      return tr('The computer is unavailable.');
     return null;
   });
   const updatePending = (patch: Partial<Omit<PendingDraft, 'revision'>>) => {
@@ -5196,6 +5198,9 @@ export function createConversationUi(
                       />
                     )}
                   </Each>
+                  <If when={input.compact !== undefined}>
+                    <ProjectMcp owner={owner.projectMcp} />
+                  </If>
                 </View>
               );
             }}
@@ -6668,6 +6673,8 @@ function projectComposerSession(
     projectMcp: {
       proposal: owner.projectMcp.proposal,
       pending: owner.projectMcp.pending,
+      pendingAction: owner.projectMcp.pendingAction,
+      resuming: owner.projectMcp.resuming,
       error: owner.projectMcp.error,
       notice: owner.projectMcp.notice,
       trust: owner.projectMcp.trust,

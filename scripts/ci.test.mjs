@@ -1394,6 +1394,63 @@ test('fast PR check runs formatting, ASF headers, migration lock, i18n, oracle g
   assert.ok(testArgs.includes('scripts/ci/comment-hygiene.test.mjs'));
 });
 
+test('invariants check batches shared test targets and rejects missing test binaries', async () => {
+  const calls = [];
+  const exec = executor(
+    root,
+    {},
+    {
+      run: async (exe, args) => {
+        calls.push({ exe, args });
+        const packages = args.filter((arg) => arg === '-p').length;
+        return 'test result: ok. 1 passed; 0 failed\n'.repeat(packages);
+      },
+    },
+  );
+  await exec.check('invariants');
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls[0].args, [
+    'test',
+    '--locked',
+    '-p',
+    'maka-provider-protocol',
+    '-p',
+    'maka-sandbox',
+    '-p',
+    'apply-patch',
+    '-p',
+    'maka-scheduler',
+    '-p',
+    'maka-plugin-core',
+    '--test',
+    'invariants',
+  ]);
+  assert.deepEqual(calls[1].args, [
+    'test',
+    '--locked',
+    '-p',
+    'maka-event-log',
+    '--test',
+    'content_invariants',
+  ]);
+  assert.deepEqual(calls[2].args, [
+    'test',
+    '--locked',
+    '-p',
+    'maka-agent-engine',
+    '--lib',
+    'reconcile::invariants',
+  ]);
+  const short = executor(
+    root,
+    {},
+    {
+      run: async () => 'test result: ok. 1 passed; 0 failed\n',
+    },
+  );
+  await assert.rejects(short.check('invariants'), /fewer than 5 test binaries/u);
+});
+
 test('pure-TS PR typecheck covers plugin-sdk, bundle, and workbench/UI plugins without cargo', async () => {
   const calls = [];
   const exec = executor(root, {}, { run: async (exe, args) => calls.push({ exe, args }) });

@@ -3031,7 +3031,11 @@ function App(
     canNewTask() {
       const root = roots().find((r) => r.rootId === taskRoot());
       return (
-        !creationBlocked() && work.enabled() && work.online(taskRoot()) && !!root && canWrite(root)
+        !creationBlocked() &&
+        work.canManageTasks() &&
+        work.online(taskRoot()) &&
+        !!root &&
+        canWrite(root)
       );
     },
     newTask() {
@@ -3046,7 +3050,7 @@ function App(
           !blocked() &&
           generation === navigationGeneration &&
           work.online(execution) &&
-          work.enabled(),
+          work.canManageTasks(),
         { directDraft: true },
       );
     },

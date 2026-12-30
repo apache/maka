@@ -1,4 +1,5 @@
 {
+  "Approve workspace connections, then retry this message.": "워크스페이스 연결을 승인한 다음 이 메시지를 다시 시도하세요.",
   "Switch to {name}": "{name}(으)로 전환",
   "Enter fullscreen": "전체 화면",
   "Exit fullscreen": "전체 화면 종료",
@@ -1247,5 +1248,21 @@
   "Archived “{title}”": "“{title}” 보관됨",
   "Search chats": "대화 검색",
   "Group tasks": "작업 묶기",
-  "Scheduled": "예약됨"
+  "No items": "항목 없음",
+  "Sparkline": "스파크라인",
+  "Line chart": "선형 차트",
+  "Area chart": "영역 차트",
+  "Bar chart": "막대 차트",
+  "Pie chart": "원형 차트",
+  "Scatter chart": "산점도",
+  "Heatmap": "히트맵",
+  "Value": "값",
+  "Slice {index}": "조각 {index}",
+  "Confirm": "확인",
+  "Show spec source": "스펙 소스 표시",
+  "Hide spec source": "스펙 소스 숨기기",
+  "Could not display this interface.": "이 인터페이스를 표시할 수 없습니다.",
+  "Rendering interface…": "인터페이스 렌더링 중…",
+  "Scheduled": "예약됨",
+  "Check runtime snapshot": "런타임 스냅샷 확인"
 }

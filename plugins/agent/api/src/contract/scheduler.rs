@@ -218,6 +218,9 @@ pub enum ScheduleRead {
         expected_revision: Option<u64>,
         #[serde(default)]
         session_id: Option<String>,
+        /// When true, list Room message schedules instead of ordinary automations.
+        #[serde(default)]
+        room: Option<bool>,
     },
     Get {
         task_id: String,

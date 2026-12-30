@@ -26,6 +26,7 @@ import {
   type Row,
 } from './history.ts';
 import type { HistoryOrder, HistoryRowAddress } from '../../../../packages/plugin-sdk/src/index.js';
+import { resolveToolPresentation } from './runtimeSnapshotCardCore.ts';
 import {
   latestToolActivity,
   runningToolActivityTitle,
@@ -204,13 +205,29 @@ export function groupLatestToolPresentation(
 ): string | null | undefined {
   for (let at = group.rowIds.length - 1; at >= 0; at -= 1) {
     const item = row(group.rowIds[at]);
-    if (item?.tool) return item.tool.call?.presentation ?? null;
+    if (item?.tool) return resolveToolPresentation(item.tool.call) ?? null;
   }
   const work = group.workRowId ? row(group.workRowId)?.work : undefined;
   if (!work) return undefined;
-  if (work.last.kind === 'tool') return work.last.presentation ?? null;
-  if (work.tools > 0) return work.lastToolPresentation ?? null;
+  if (work.last.kind === 'tool') {
+    return work.last.presentation ?? resolveToolPresentation(work.lastCall) ?? null;
+  }
+  if (work.tools > 0) {
+    return work.lastToolPresentation ?? resolveToolPresentation(work.lastCall) ?? null;
+  }
   return undefined;
+}
+
+export function resolvedWorkKinds(work: Row['work'] | undefined) {
+  if (!work) return [];
+  const fallbackPresentation =
+    work.tools === 1 ? (resolveToolPresentation(work.lastCall) ?? null) : null;
+  if (!fallbackPresentation) return work.kinds;
+  return work.kinds.map((kind) =>
+    kind.kind === 'tool' && !kind.presentation
+      ? { ...kind, presentation: fallbackPresentation }
+      : kind,
+  );
 }
 
 /** Whether a process group contains any agent/automation messages (used for its leading icon). */

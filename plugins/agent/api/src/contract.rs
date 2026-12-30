@@ -1179,6 +1179,7 @@ pub enum CompletionRegistration {
 pub enum SendRejection {
     ModelUnavailable,
     WorkspaceUnavailable,
+    McpTrustRequired,
     SkillsUnavailable,
     TurnStopped,
     OriginalOperationUnsettled,

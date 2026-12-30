@@ -1,4 +1,5 @@
 {
+  "Approve workspace connections, then retry this message.": "Одобрите подключения рабочей области, затем повторите отправку этого сообщения.",
   "Switch to {name}": "Переключиться на {name}",
   "Enter fullscreen": "На весь экран",
   "Exit fullscreen": "Выйти из полноэкранного режима",
@@ -1247,5 +1248,21 @@
   "Archived “{title}”": "«{title}» в архиве",
   "Search chats": "Поиск диалогов",
   "Group tasks": "Объединить задачи",
-  "Scheduled": "Запланировано"
+  "No items": "Нет элементов",
+  "Sparkline": "Спарклайн",
+  "Line chart": "Линейный график",
+  "Area chart": "Диаграмма с областями",
+  "Bar chart": "Столбчатая диаграмма",
+  "Pie chart": "Круговая диаграмма",
+  "Scatter chart": "Точечная диаграмма",
+  "Heatmap": "Тепловая карта",
+  "Value": "Значение",
+  "Slice {index}": "Фрагмент {index}",
+  "Confirm": "Подтвердить",
+  "Show spec source": "Показать исходник спецификации",
+  "Hide spec source": "Скрыть исходник спецификации",
+  "Could not display this interface.": "Не удалось отобразить этот интерфейс.",
+  "Rendering interface…": "Отрисовка интерфейса…",
+  "Scheduled": "Запланировано",
+  "Check runtime snapshot": "Проверить снимок состояния"
 }

@@ -3040,6 +3040,10 @@ export type AgentScheduleRead =
       cursor?: string | null;
       expectedRevision?: number | null;
       sessionId?: string | null;
+      /**
+       * When true, list Room message schedules instead of ordinary automations.
+       */
+      room?: boolean | null;
     }
   | {
       kind: 'get';
@@ -4764,6 +4768,7 @@ export type RoomDelivery =
 export type AgentSendRejection =
   | 'model_unavailable'
   | 'workspace_unavailable'
+  | 'mcp_trust_required'
   | 'skills_unavailable'
   | 'turn_stopped'
   | 'original_operation_unsettled';

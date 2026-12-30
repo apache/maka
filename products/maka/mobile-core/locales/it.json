@@ -1,4 +1,5 @@
 {
+  "Approve workspace connections, then retry this message.": "Approva le connessioni del workspace, quindi riprova questo messaggio.",
   "Switch to {name}": "Passa a {name}",
   "Enter fullscreen": "Schermo intero",
   "Exit fullscreen": "Esci da schermo intero",
@@ -1247,5 +1248,21 @@
   "Archived “{title}”": "«{title}» è stata archiviata",
   "Search chats": "Cerca conversazioni",
   "Group tasks": "Raggruppa attività",
-  "Scheduled": "Pianificato"
+  "No items": "Nessun elemento",
+  "Sparkline": "Sparkline",
+  "Line chart": "Grafico a linee",
+  "Area chart": "Grafico ad area",
+  "Bar chart": "Grafico a barre",
+  "Pie chart": "Grafico a torta",
+  "Scatter chart": "Grafico a dispersione",
+  "Heatmap": "Mappa di calore",
+  "Value": "Valore",
+  "Slice {index}": "Porzione {index}",
+  "Confirm": "Conferma",
+  "Show spec source": "Mostra sorgente specifica",
+  "Hide spec source": "Nascondi sorgente specifica",
+  "Could not display this interface.": "Impossibile visualizzare questa interfaccia.",
+  "Rendering interface…": "Rendering interfaccia…",
+  "Scheduled": "Pianificato",
+  "Check runtime snapshot": "Controlla stato di esecuzione"
 }

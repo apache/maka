@@ -51213,6 +51213,7 @@ export const contracts: {
                 enum: [
                   'model_unavailable',
                   'workspace_unavailable',
+                  'mcp_trust_required',
                   'skills_unavailable',
                   'turn_stopped',
                   'original_operation_unsettled',
@@ -54638,6 +54639,7 @@ export const contracts: {
                 enum: [
                   'model_unavailable',
                   'workspace_unavailable',
+                  'mcp_trust_required',
                   'skills_unavailable',
                   'turn_stopped',
                   'original_operation_unsettled',
@@ -58705,6 +58707,12 @@ export const contracts: {
                     type: ['string', 'null'],
                     default: null,
                   },
+                  room: {
+                    description:
+                      'When true, list Room message schedules instead of ordinary automations.',
+                    type: ['boolean', 'null'],
+                    default: null,
+                  },
                 },
                 additionalProperties: false,
                 required: ['kind'],
@@ -62458,6 +62466,7 @@ export const contracts: {
                 enum: [
                   'model_unavailable',
                   'workspace_unavailable',
+                  'mcp_trust_required',
                   'skills_unavailable',
                   'turn_stopped',
                   'original_operation_unsettled',
@@ -71156,6 +71165,7 @@ export const contracts: {
                 enum: [
                   'model_unavailable',
                   'workspace_unavailable',
+                  'mcp_trust_required',
                   'skills_unavailable',
                   'turn_stopped',
                   'original_operation_unsettled',
@@ -79294,6 +79304,12 @@ export const contracts: {
                   },
                   sessionId: {
                     type: ['string', 'null'],
+                    default: null,
+                  },
+                  room: {
+                    description:
+                      'When true, list Room message schedules instead of ordinary automations.',
+                    type: ['boolean', 'null'],
                     default: null,
                   },
                 },
