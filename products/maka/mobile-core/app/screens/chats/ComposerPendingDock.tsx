@@ -21,7 +21,6 @@ import { trimHostWhitespace } from '../../hostText';
 import {
   computed,
   createMotion,
-  inputAction,
   LayoutAnimation,
   reduceMotion,
   Scroll,
@@ -40,7 +39,7 @@ import { roomText } from '../../state/roomDraft';
 import { createTextCopy } from '../../copyText';
 import { hapticSelection } from '../../state/preferences';
 import { motion, spacing, type } from '../../theme/tokens';
-import { Button, Icon, type IconName } from '../../ui';
+import { Button, Icon } from '../../ui';
 import { type OnAttachmentPreview, UploadedAttachments } from './AttachmentStrip';
 import { sendMotionKey, sendTransition } from './sendMotion';
 
@@ -56,6 +55,13 @@ export type QueueEdit = {
 export const pendingDockLimits = { delivery: 152, compactDelivery: 56, queue: 220 } as const;
 
 const actions = { flexDirection: 'row', flexWrap: 'wrap', gap: 4 } as const;
+const queueActionStyle = {
+  width: 48,
+  height: 48,
+  borderRadius: spacing.controlRadius,
+  alignItems: 'center',
+  justifyContent: 'center',
+} as const;
 const preview = { ...type.footnote, numberOfLines: 1, textOverflow: 'ellipsis' } as const;
 const dockSurface = () => ({
   backgroundColor: token('surface-elevated'),
@@ -65,14 +71,7 @@ const dockSurface = () => ({
   borderCurve: 'continuous' as const,
 });
 
-function DockAction(props: {
-  label: string;
-  icon?: IconName;
-  flipped?: boolean;
-  onPress: () => void;
-  disabled?: boolean;
-  destructive?: boolean;
-}) {
+function DockAction(props: { label: string; onPress: () => void; disabled?: boolean }) {
   return (
     <Button
       accessibilityLabel={props.label}
@@ -89,29 +88,7 @@ function DockAction(props: {
         alignItems: 'center',
       }}
     >
-      <If
-        when={props.icon}
-        else={
-          <Text
-            style={{
-              ...type.subheadlineMedium,
-              color: token(props.destructive ? 'glass-destructive' : 'glass-accent'),
-            }}
-          >
-            {props.label}
-          </Text>
-        }
-      >
-        {(icon) => (
-          <View style={{ transform: [{ rotate: props.flipped ? '180deg' : '0deg' }] }}>
-            <Icon
-              name={icon()}
-              color={token(props.destructive ? 'glass-destructive' : 'glass-accent')}
-              size={18}
-            />
-          </View>
-        )}
-      </If>
+      <Text style={{ ...type.subheadlineMedium, color: token('glass-accent') }}>{props.label}</Text>
     </Button>
   );
 }
@@ -599,84 +576,120 @@ export function ComposerPendingDock(props: {
                   when={editing()}
                   else={
                     <Each of={ctrl.queuedMessages()} key={(entry) => entry.messageId}>
-                      {(entry) => (
-                        <View
-                          style={{
-                            borderTopWidth: spacing.hairline,
-                            borderColor: token('glass-border'),
-                            paddingTop: 6,
-                          }}
-                        >
-                          <Text style={{ ...preview, color: token('glass-foreground') }}>
-                            {entry().preview || tr('Queued turn')}
-                          </Text>
-                          <View style={actions}>
-                            <If
-                              when={
-                                ctrl.canMoveQueuedMessage(entry().messageId, -1) ||
-                                ctrl.canMoveQueuedMessage(entry().messageId, 1)
-                              }
+                      {(entry) => {
+                        const messageId = entry().messageId;
+                        const label = () => entry().preview || tr('Queued turn');
+                        const disabled = () => props.generation === undefined || ctrl.queueBusy();
+                        const menuKey = () =>
+                          JSON.stringify([
+                            props.rootId,
+                            props.sessionId,
+                            props.generation,
+                            ctrl.queue()?.revision,
+                            messageId,
+                          ]);
+                        const items = (): MenuButtonItem[] => {
+                          const key = menuKey();
+                          const options: MenuButtonItem[] = [];
+                          if (ctrl.canMoveQueuedMessage(messageId, -1))
+                            options.push({
+                              id: 'up:' + key,
+                              label: tr('Move up'),
+                              icon: 'arrow.up',
+                            });
+                          if (ctrl.canMoveQueuedMessage(messageId, 1))
+                            options.push({
+                              id: 'down:' + key,
+                              label: tr('Move down'),
+                              icon: 'arrow.down',
+                            });
+                          options.push({
+                            id: 'remove:' + key,
+                            label: tr('Remove queued message'),
+                            icon: 'trash',
+                            destructive: true,
+                          });
+                          return options;
+                        };
+                        const select = ({ id }: { id: string }) => {
+                          const revision = ctrl.queue()?.revision;
+                          if (
+                            disabled() ||
+                            editing() ||
+                            revision === undefined ||
+                            !rowPresent(messageId)
+                          )
+                            return;
+                          const key = menuKey();
+                          if (id === 'remove:' + key) void ctrl.cancelQueuedMessage(messageId);
+                          else if (id === 'up:' + key || id === 'down:' + key)
+                            ctrl.moveQueuedMessage({
+                              messageId,
+                              direction: id === 'up:' + key ? -1 : 1,
+                              revision,
+                            });
+                        };
+                        return (
+                          <View
+                            style={{
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              borderTopWidth: spacing.hairline,
+                              borderColor: token('glass-border'),
+                            }}
+                          >
+                            <Button
+                              accessibilityLabel={tr('Edit queued message') + ' · ' + label()}
+                              disabled={disabled() || props.dictating}
+                              onPress={() => props.onEdit(messageId)}
+                              activeStyle={{ backgroundColor: token('glass-action-bg') }}
+                              style={{
+                                flex: 1,
+                                minWidth: 0,
+                                minHeight: 48,
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 8,
+                                borderRadius: spacing.controlRadius,
+                              }}
                             >
-                              <DockAction
-                                icon="chevronDown"
-                                flipped
-                                label={tr('Move {name} up', {
-                                  name: entry().preview || tr('Queued turn'),
-                                })}
-                                disabled={
-                                  props.generation === undefined ||
-                                  ctrl.queueBusy() ||
-                                  !ctrl.canMoveQueuedMessage(entry().messageId, -1)
-                                }
-                                onPress={inputAction(ctrl.moveQueuedMessage, {
-                                  messageId: entry().messageId,
-                                  direction: -1,
-                                  revision: ctrl.queue()?.revision ?? -1,
-                                })}
-                              />
-                              <DockAction
-                                icon="chevronDown"
-                                label={tr('Move {name} down', {
-                                  name: entry().preview || tr('Queued turn'),
-                                })}
-                                disabled={
-                                  props.generation === undefined ||
-                                  ctrl.queueBusy() ||
-                                  !ctrl.canMoveQueuedMessage(entry().messageId, 1)
-                                }
-                                onPress={inputAction(ctrl.moveQueuedMessage, {
-                                  messageId: entry().messageId,
-                                  direction: 1,
-                                  revision: ctrl.queue()?.revision ?? -1,
-                                })}
-                              />
-                            </If>
-                            <DockAction
-                              icon="send"
-                              label={tr('Steer now')}
-                              disabled={props.generation === undefined || ctrl.queueBusy()}
-                              onPress={() => void ctrl.promoteQueuedMessage(entry().messageId)}
-                            />
-                            <DockAction
-                              icon="compose"
-                              label={tr('Edit queued message')}
-                              disabled={
-                                props.generation === undefined ||
-                                ctrl.queueBusy() ||
-                                props.dictating
-                              }
-                              onPress={() => props.onEdit(entry().messageId)}
-                            />
-                            <DockAction
-                              icon="trash"
-                              label={tr('Remove queued message')}
-                              disabled={props.generation === undefined || ctrl.queueBusy()}
-                              destructive
-                              onPress={() => void ctrl.cancelQueuedMessage(entry().messageId)}
-                            />
+                              <Text
+                                style={{
+                                  ...type.footnote,
+                                  numberOfLines: 2,
+                                  textOverflow: 'ellipsis',
+                                  flex: 1,
+                                  color: token('glass-foreground'),
+                                }}
+                              >
+                                {label()}
+                              </Text>
+                              <Icon name="compose" size={16} color={token('glass-muted')} />
+                            </Button>
+                            <Button
+                              accessibilityLabel={tr('Steer now') + ' · ' + label()}
+                              disabled={disabled()}
+                              onPress={() => void ctrl.promoteQueuedMessage(messageId)}
+                              style={queueActionStyle}
+                              activeStyle={{ backgroundColor: token('glass-action-bg') }}
+                            >
+                              <Icon name="send" size={18} color={token('glass-accent')} />
+                            </Button>
+                            <MenuButton
+                              title={label()}
+                              accessibilityLabel={tr('More') + ' · ' + label()}
+                              disabled={disabled()}
+                              items={items()}
+                              onSelect={select}
+                              style={queueActionStyle}
+                              class="disabled:opacity-40"
+                              activeStyle={{ backgroundColor: token('glass-action-bg') }}
+                            >
+                              <Icon name="more" size={18} color={token('glass-muted')} />
+                            </MenuButton>
                           </View>
-                        </View>
-                      )}
+                        );
+                      }}
                     </Each>
                   }
                 >
