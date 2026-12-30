@@ -779,7 +779,9 @@ export function resolveNoteLinkWithIndex<T extends NoteLinkCandidate>(
 
   const normalized = isScheme
     ? normalizeNoteUriTarget(rawTarget)
-    : normalizeWikilinkTarget(rawTarget);
+    : effectiveSyntax === 'note_uri'
+      ? rawTarget.trim() || null
+      : normalizeWikilinkTarget(rawTarget);
   if (!normalized) {
     return { kind: 'missing', normalizedTarget: '' };
   }
@@ -974,20 +976,51 @@ export function mergeHostAndLocalBacklinks<T extends NoteLinkCandidate>(
 }
 
 export function buildWikiSuggestionInsertText(
-  selected: { title: string; personalId?: string },
+  selected: {
+    readonly key?: string;
+    readonly scope?: 'personal' | 'workspace';
+    readonly title: string;
+    readonly personalId?: string;
+    readonly workspaceLabel?: string;
+  },
   allItems: readonly NoteLinkCandidate[],
+  existingIndex?: NoteLinkIndex<NoteLinkCandidate>,
 ): string {
   const title = selected.title.trim();
   if (!title) return '';
+
+  const matchesSelected = (item: NoteLinkCandidate): boolean => {
+    if (selected.key) return item.key === selected.key;
+    if (selected.personalId) {
+      return item.scope === 'personal' && item.personalId === selected.personalId;
+    }
+    if (selected.workspaceLabel) {
+      return item.scope === 'workspace' && item.workspaceLabel === selected.workspaceLabel;
+    }
+    return item.title.trim().toLowerCase() === title.toLowerCase();
+  };
+
+  const index = existingIndex ?? createNoteLinkIndex(allItems);
+  const bare = resolveNoteLinkWithIndex(index, title, 'wikilink');
+  if (bare.kind === 'resolved' && matchesSelected(bare.item)) {
+    return '[[' + title + ']]';
+  }
+
   if (selected.personalId) {
-    const lower = title.toLowerCase();
-    const sameTitleCount = allItems.filter(
-      (item) => item.title.trim().toLowerCase() === lower,
-    ).length;
-    if (sameTitleCount > 1) {
-      return '[[' + selected.personalId + '|' + title + ']]';
+    return selected.personalId.toLowerCase() === title.toLowerCase()
+      ? '[[' + selected.personalId + ']]'
+      : '[[' + selected.personalId + '|' + title + ']]';
+  }
+
+  if (selected.workspaceLabel) {
+    const wsTarget = selected.workspaceLabel.trim();
+    if (wsTarget) {
+      return wsTarget.toLowerCase() === title.toLowerCase()
+        ? '[[' + wsTarget + ']]'
+        : '[[' + wsTarget + '|' + title + ']]';
     }
   }
+
   return '[[' + title + ']]';
 }
 

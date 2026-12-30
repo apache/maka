@@ -26,7 +26,7 @@ use maka_notes_api::{
     NoteSummary, ResolveLinkInput, ResolveLinkOutput,
 };
 
-use crate::{CachedSummary, SummaryMap, ax, scan_summaries_sync, split_frontmatter};
+use crate::{CachedSummary, SummaryMap, ax, scan_summaries_snapshot, split_frontmatter};
 
 #[derive(Clone, Debug)]
 struct InboundEntry {
@@ -337,10 +337,22 @@ impl LinkIndex {
             explicit => explicit,
         };
 
-        let normalized = if has_note_scheme {
-            normalize_note_uri_target(raw_target)
-        } else {
-            normalize_wikilink_target(raw_target)
+        let normalized = match effective_syntax {
+            NoteLinkSyntax::NoteUri => {
+                if has_note_scheme {
+                    normalize_note_uri_target(raw_target)
+                } else {
+                    let trimmed = raw_target.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_owned())
+                    }
+                }
+            }
+            NoteLinkSyntax::Wikilink | NoteLinkSyntax::Auto => {
+                normalize_wikilink_target(raw_target)
+            }
         };
 
         let Some(normalized) = normalized else {
@@ -520,62 +532,67 @@ enum ResolveIdOutcome {
 }
 
 impl LinkIndexCache {
+    pub(crate) fn snapshot_version(&self) -> u64 {
+        self.state.lock().map_or(0, |s| s.version)
+    }
+
     pub(crate) fn upsert_note(&self, cached: Arc<CachedSummary>) {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
+        state.version = state.version.wrapping_add(1);
         if !state.initialized {
+            state.needs_rescan = true;
             return;
         }
         let LinkIndexState {
-            summaries,
-            index,
-            version,
-            ..
+            summaries, index, ..
         } = &mut *state;
         let id = cached.summary.id.clone();
         let prev = summaries.insert(id.clone(), Arc::clone(&cached));
         index.upsert_note(summaries, &id, prev.as_ref(), &cached);
-        *version = version.wrapping_add(1);
     }
 
     pub(crate) fn remove_note(&self, id: &str) {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
+        state.version = state.version.wrapping_add(1);
         if !state.initialized {
+            state.needs_rescan = true;
             return;
         }
         let LinkIndexState {
-            summaries,
-            index,
-            version,
-            ..
+            summaries, index, ..
         } = &mut *state;
         let Some(prev) = summaries.remove(id) else {
             return;
         };
         index.remove_note(summaries, id, &prev);
-        *version = version.wrapping_add(1);
     }
 
     pub(crate) fn mark_dirty(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.needs_rescan = true;
+            state.version = state.version.wrapping_add(1);
         }
     }
 
-    pub(crate) fn sync_from_scan(&self, next: &SummaryMap) {
+    pub(crate) fn sync_from_scan(&self, next: &SummaryMap, expected_version: u64) -> bool {
         let Ok(mut state) = self.state.lock() else {
-            return;
+            return false;
         };
+        if state.version != expected_version {
+            state.needs_rescan = true;
+            return false;
+        }
         if !state.initialized {
             state.summaries = next.clone();
             state.index = LinkIndex::build(&state.summaries);
             state.initialized = true;
             state.needs_rescan = false;
             state.version = state.version.wrapping_add(1);
-            return;
+            return true;
         }
 
         let removed: Vec<String> = state
@@ -620,38 +637,54 @@ impl LinkIndexCache {
             *version = version.wrapping_add(1);
         }
         state.needs_rescan = false;
+        true
     }
 
     fn ensure_ready(
         &self,
         notes_dir: &Path,
         summary_cache: &Mutex<SummaryMap>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<SummaryMap>, String> {
         if let Ok(state) = self.state.lock()
             && state.initialized
             && !state.needs_rescan
         {
-            return Ok(());
+            return Ok(None);
         }
         // Singleflight: coalesce concurrent cold-start or post-bulk-patch scans.
         let _scan_guard = self
             .scan_lock
             .lock()
             .map_err(|_| "notes_link_index_scan_poisoned".to_owned())?;
-        if let Ok(state) = self.state.lock()
-            && state.initialized
-            && !state.needs_rescan
-        {
-            return Ok(());
+        let mut latest_scan: Option<SummaryMap> = None;
+        for _ in 0..4 {
+            if let Ok(state) = self.state.lock()
+                && state.initialized
+                && !state.needs_rescan
+            {
+                return Ok(None);
+            }
+            let start_version = self.snapshot_version();
+            let (summaries, _folders) = scan_summaries_snapshot(notes_dir, summary_cache)?;
+            if self.sync_from_scan(&summaries, start_version) {
+                if let Ok(mut guard) = summary_cache.lock() {
+                    *guard = summaries;
+                }
+                return Ok(None);
+            }
+            latest_scan = Some(summaries);
         }
-        let (summaries, _folders) = scan_summaries_sync(notes_dir, summary_cache)?;
-        self.sync_from_scan(&summaries);
-        Ok(())
+        Ok(latest_scan)
     }
 
     #[cfg(test)]
     pub(crate) fn version(&self) -> u64 {
-        self.state.lock().map_or(0, |s| s.version)
+        self.snapshot_version()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn needs_rescan(&self) -> bool {
+        self.state.lock().is_ok_and(|s| s.needs_rescan)
     }
 }
 
@@ -661,7 +694,10 @@ pub(crate) fn resolve_link_sync(
     link_index_cache: &LinkIndexCache,
     input: &ResolveLinkInput,
 ) -> Result<ResolveLinkOutput, String> {
-    link_index_cache.ensure_ready(notes_dir, summary_cache)?;
+    if let Some(fallback) = link_index_cache.ensure_ready(notes_dir, summary_cache)? {
+        let index = LinkIndex::build(&fallback);
+        return Ok(index.resolve(&fallback, &input.target, input.syntax));
+    }
     let state = link_index_cache
         .state
         .lock()
@@ -677,7 +713,10 @@ pub(crate) fn backlinks_sync(
     link_index_cache: &LinkIndexCache,
     input: &BacklinksInput,
 ) -> Result<BacklinksOutput, String> {
-    link_index_cache.ensure_ready(notes_dir, summary_cache)?;
+    if let Some(fallback) = link_index_cache.ensure_ready(notes_dir, summary_cache)? {
+        let index = LinkIndex::build(&fallback);
+        return Ok(index.backlinks(&fallback, &input.id));
+    }
     let state = link_index_cache
         .state
         .lock()
@@ -1361,5 +1400,89 @@ mod tests {
         let prev = summaries.insert("team/spec".into(), Arc::clone(&n2_retitled));
         index.upsert_note(&summaries, "team/spec", prev.as_ref(), &n2_retitled);
         assert_index_matches_full_rebuild(&index, &summaries);
+    }
+
+    #[test]
+    fn decoded_note_uri_with_hash_never_strips_to_prefix_note() {
+        let mut summaries = SummaryMap::new();
+        let c_note = make_cached("C", "C", "# C", 10);
+        let cs_note = make_cached("C#", "C#", "# C#", 20);
+        let guide = make_cached(
+            "guide",
+            "Guide",
+            "Read [C Sharp](note://C%23) and [Generics](note://C%23#generics).",
+            30,
+        );
+        summaries.insert("C".into(), c_note);
+        summaries.insert("C#".into(), cs_note);
+        summaries.insert("guide".into(), guide);
+
+        let index = LinkIndex::build(&summaries);
+        // Decoded NoteUri target "C#" must resolve to "C#", not "C".
+        match index.resolve(&summaries, "C#", NoteLinkSyntax::NoteUri) {
+            ResolveLinkOutput::Resolved { note, matched_by } => {
+                assert_eq!(note.id, "C#");
+                assert_eq!(matched_by, NoteLinkMatchKind::ExactId);
+            }
+            other => panic!("expected C# resolved, got {other:?}"),
+        }
+        // Raw encoded URI also resolves to "C#".
+        match index.resolve(&summaries, "note://C%23", NoteLinkSyntax::Auto) {
+            ResolveLinkOutput::Resolved { note, .. } => assert_eq!(note.id, "C#"),
+            other => panic!("expected note://C%23 resolved to C#, got {other:?}"),
+        }
+
+        // Backlinks must land on "C#" and never misattribute onto "C".
+        assert!(index.backlinks(&summaries, "C").backlinks.is_empty());
+        let cs_bl = index.backlinks(&summaries, "C#");
+        assert_eq!(cs_bl.backlinks.len(), 1);
+        assert_eq!(cs_bl.backlinks[0].note.id, "guide");
+    }
+
+    #[test]
+    fn stale_concurrent_scan_snapshot_is_dropped_and_keeps_needs_rescan() {
+        let cache = LinkIndexCache::default();
+        let mut initial = SummaryMap::new();
+        initial.insert(
+            "target".into(),
+            make_cached("target", "Target", "# Target", 10),
+        );
+        initial.insert(
+            "src".into(),
+            make_cached("src", "Source", "See [[target]]", 20),
+        );
+
+        let v0 = cache.snapshot_version();
+        assert!(cache.sync_from_scan(&initial, v0));
+        assert!(!cache.needs_rescan());
+
+        // Simulate a concurrent list scan starting at v1, capturing stale `initial` snapshot.
+        let scan_start = cache.snapshot_version();
+
+        // Mid-scan, a mutation updates "src" to drop its link to "target".
+        let updated_src = make_cached("src", "Source", "No links anymore", 30);
+        cache.upsert_note(updated_src);
+
+        // When the stale scan finishes, it must be rejected and keep needs_rescan active.
+        assert!(!cache.sync_from_scan(&initial, scan_start));
+        assert!(cache.needs_rescan());
+
+        // The live index must still reflect the newer mutation (0 backlinks on target).
+        let state = cache.state.lock().unwrap();
+        assert!(
+            state
+                .index
+                .backlinks(&state.summaries, "target")
+                .backlinks
+                .is_empty()
+        );
+        drop(state);
+
+        // Invalidation also bumps version so any concurrent scan started before mark_dirty is dropped.
+        let pre_dirty = cache.snapshot_version();
+        cache.mark_dirty();
+        assert_ne!(cache.snapshot_version(), pre_dirty);
+        assert!(!cache.sync_from_scan(&initial, pre_dirty));
+        assert!(cache.needs_rescan());
     }
 }

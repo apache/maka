@@ -39,7 +39,9 @@ export interface WikiSuggestionItem {
   readonly key: string;
   readonly title: string;
   readonly subtitle: string;
+  readonly scope?: 'personal' | 'workspace';
   readonly personalId?: string;
+  readonly workspaceLabel?: string;
   readonly isNew?: boolean;
 }
 

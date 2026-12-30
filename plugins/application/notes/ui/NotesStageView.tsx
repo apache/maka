@@ -470,7 +470,7 @@ export function NotesStageView(props: {
         index,
       },
     );
-    return mergeHostAndLocalBacklinks(hostIds, local, items);
+    return mergeHostAndLocalBacklinks(hostIds, local, items, index);
   });
 
   const filteredSlashItems = computed(() => {
@@ -502,7 +502,9 @@ export function NotesStageView(props: {
         key: item.key,
         title: item.title,
         subtitle: item.personalId ?? item.subtitle,
+        scope: item.scope,
         personalId: item.personalId,
+        workspaceLabel: item.workspaceLabel,
       }));
     if (raw && !matches.some((m) => m.title.toLowerCase() === q)) {
       return [
@@ -1629,8 +1631,15 @@ export function NotesStageView(props: {
     const token = item.isNew
       ? `[[${item.title}]]`
       : buildWikiSuggestionInsertText(
-          { title: item.title, personalId: item.personalId },
+          {
+            key: item.key,
+            scope: item.scope,
+            title: item.title,
+            personalId: item.personalId,
+            workspaceLabel: item.workspaceLabel,
+          },
           untracked(collectionItems),
+          untracked(noteLinkIndex),
         );
     editor.run(replaceSuggestion(`${token} `, 'wikilink'));
     editor.run(setSuggestionOpen(false, 'wikilink'));
@@ -2460,6 +2469,8 @@ export function NotesStageView(props: {
     }
     if (!visible) {
       backlinksReqSeq += 1;
+      lastBacklinksTargetId = null;
+      hostBacklinkIds.set(null);
       return;
     }
     // Subscribe to personal vault list revisions so edits/moves refresh backlinks live.

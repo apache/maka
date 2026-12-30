@@ -550,6 +550,41 @@ fn build_cached_summary(
     })
 }
 
+struct WrittenNote {
+    note: NoteDocument,
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+fn upsert_cached_summary_sync(
+    summary_cache: &std::sync::Mutex<SummaryMap>,
+    link_index_cache: &links::LinkIndexCache,
+    written: &WrittenNote,
+) {
+    let cached = build_cached_summary(
+        &written.note.id,
+        &written.note.content,
+        written.modified,
+        written.len,
+        written.note.updated_at,
+    );
+    if let Ok(mut guard) = summary_cache.lock() {
+        guard.insert(written.note.id.clone(), Arc::clone(&cached));
+    }
+    link_index_cache.upsert_note(cached);
+}
+
+fn remove_cached_note_sync(
+    summary_cache: &std::sync::Mutex<SummaryMap>,
+    link_index_cache: &links::LinkIndexCache,
+    id: &str,
+) {
+    if let Ok(mut guard) = summary_cache.lock() {
+        guard.remove(id);
+    }
+    link_index_cache.remove_note(id);
+}
+
 impl NotesStore {
     fn invalidate_summary(&self, id: &str) {
         if let Ok(mut guard) = self.summary_cache.lock() {
@@ -558,35 +593,19 @@ impl NotesStore {
         self.link_index_cache.mark_dirty();
     }
 
-    fn upsert_cached_doc(&self, note: &NoteDocument) {
-        let cached = build_cached_summary(
-            &note.id,
-            &note.content,
-            None,
-            note.content.len() as u64,
-            note.updated_at,
-        );
-        if let Ok(mut guard) = self.summary_cache.lock() {
-            guard.insert(note.id.clone(), Arc::clone(&cached));
-        }
-        self.link_index_cache.upsert_note(cached);
-    }
-
-    fn remove_cached_note(&self, id: &str) {
-        if let Ok(mut guard) = self.summary_cache.lock() {
-            guard.remove(id);
-        }
-        self.link_index_cache.remove_note(id);
-    }
-
     async fn list(&self, input: ListInput) -> Result<ListOutput, String> {
         let dir = self.notes_dir.clone();
         let cache = self.summary_cache.clone();
         let link_index_cache = self.link_index_cache.clone();
         let query = input.query.map(|q| q.trim().to_lowercase());
         let mut out = tokio::task::spawn_blocking(move || {
-            let (summaries, folders) = scan_summaries_sync(&dir, &cache)?;
-            link_index_cache.sync_from_scan(&summaries);
+            let start_version = link_index_cache.snapshot_version();
+            let (summaries, folders) = scan_summaries_snapshot(&dir, &cache)?;
+            if link_index_cache.sync_from_scan(&summaries, start_version)
+                && let Ok(mut guard) = cache.lock()
+            {
+                *guard = summaries.clone();
+            }
             Ok::<_, String>(build_list_output(&summaries, folders, query.as_deref()))
         })
         .await
@@ -678,6 +697,8 @@ impl NotesStore {
         }
         let _guard = self.write_lock.lock().await;
         let dir = self.notes_dir.clone();
+        let summary_cache = self.summary_cache.clone();
+        let link_index_cache = self.link_index_cache.clone();
         let id_clone = id.clone();
         let note = tokio::task::spawn_blocking(move || {
             ensure_dirs(&dir)?;
@@ -686,11 +707,12 @@ impl NotesStore {
                     "notes_already_exists: note `{id_clone}` already exists; use NotePatch with expectedRevisions"
                 ));
             }
-            write_note_sync(&dir, &id_clone, &content)
+            let written = write_note_with_meta_sync(&dir, &id_clone, &content)?;
+            upsert_cached_summary_sync(&summary_cache, &link_index_cache, &written);
+            Ok::<_, String>(written.note)
         })
         .await
         .map_err(|_| "notes_create_join_failed".to_owned())??;
-        self.upsert_cached_doc(&note);
         let _ = self.events.send(WatchEvent::Changed {
             id: note.id.clone(),
             revision: note.revision.clone(),
@@ -705,6 +727,8 @@ impl NotesStore {
         }
         let _guard = self.write_lock.lock().await;
         let dir = self.notes_dir.clone();
+        let summary_cache = self.summary_cache.clone();
+        let link_index_cache = self.link_index_cache.clone();
         let id = input.id.clone();
         let expected = input.expected_revision.clone();
         let content = input.content;
@@ -718,13 +742,13 @@ impl NotesStore {
             {
                 return Ok(EditOutput::Conflict { current });
             }
-            let updated = write_note_sync(&dir, &id, &content)?;
-            Ok(EditOutput::Updated { note: updated })
+            let written = write_note_with_meta_sync(&dir, &id, &content)?;
+            upsert_cached_summary_sync(&summary_cache, &link_index_cache, &written);
+            Ok(EditOutput::Updated { note: written.note })
         })
         .await
         .map_err(|_| "notes_edit_join_failed".to_owned())??;
         if let EditOutput::Updated { ref note } = outcome {
-            self.upsert_cached_doc(note);
             let _ = self.events.send(WatchEvent::Changed {
                 id: note.id.clone(),
                 revision: note.revision.clone(),
@@ -740,6 +764,8 @@ impl NotesStore {
         }
         let _guard = self.write_lock.lock().await;
         let dir = self.notes_dir.clone();
+        let summary_cache = self.summary_cache.clone();
+        let link_index_cache = self.link_index_cache.clone();
         let id = input.id.clone();
         let expected = input.expected_revision.clone();
         let old_str = input.old_string;
@@ -794,13 +820,13 @@ impl NotesStore {
             } else {
                 current.content.replacen(&old_str, &new_str, 1)
             };
-            let updated = write_note_sync(&dir, &id, &next_content)?;
-            Ok(EditOutput::Updated { note: updated })
+            let written = write_note_with_meta_sync(&dir, &id, &next_content)?;
+            upsert_cached_summary_sync(&summary_cache, &link_index_cache, &written);
+            Ok(EditOutput::Updated { note: written.note })
         })
         .await
         .map_err(|_| "notes_patch_join_failed".to_owned())??;
         if let EditOutput::Updated { ref note } = outcome {
-            self.upsert_cached_doc(note);
             let _ = self.events.send(WatchEvent::Changed {
                 id: note.id.clone(),
                 revision: note.revision.clone(),
@@ -816,6 +842,8 @@ impl NotesStore {
         validate_id(&dst_id)?;
         let _guard = self.write_lock.lock().await;
         let dir = self.notes_dir.clone();
+        let summary_cache = self.summary_cache.clone();
+        let link_index_cache = self.link_index_cache.clone();
         let src_clone = src_id.clone();
         let dst_clone = dst_id.clone();
         let retitling = input.title.is_some();
@@ -846,30 +874,45 @@ impl NotesStore {
                 fs::rename(&src_path, &dst_path).map_err(|e| format!("notes_move_failed: {e}"))?;
             }
             if let Some(content) = updated {
-                return write_note_sync(&dir, &dst_clone, &content).or_else(|error| {
-                    if src_clone != dst_clone {
-                        fs::rename(dst_path, src_path)
-                            .map_err(|e| format!("{error}; notes_move_rollback_failed: {e}"))?;
-                    }
-                    Err(error)
-                });
+                let written =
+                    write_note_with_meta_sync(&dir, &dst_clone, &content).or_else(|error| {
+                        if src_clone != dst_clone {
+                            fs::rename(&dst_path, &src_path)
+                                .map_err(|e| format!("{error}; notes_move_rollback_failed: {e}"))?;
+                        }
+                        Err(error)
+                    })?;
+                if src_clone != dst_clone {
+                    remove_cached_note_sync(&summary_cache, &link_index_cache, &src_clone);
+                }
+                upsert_cached_summary_sync(&summary_cache, &link_index_cache, &written);
+                return Ok(written.note);
             }
             note.uri = note_uri(&dst_clone);
-            note.id = dst_clone;
+            note.id = dst_clone.clone();
+            if src_clone != dst_clone {
+                let meta = fs::metadata(&dst_path).ok();
+                let written = WrittenNote {
+                    modified: meta.as_ref().and_then(|m| m.modified().ok()),
+                    len: meta
+                        .as_ref()
+                        .map_or(note.content.len() as u64, fs::Metadata::len),
+                    note: note.clone(),
+                };
+                remove_cached_note_sync(&summary_cache, &link_index_cache, &src_clone);
+                upsert_cached_summary_sync(&summary_cache, &link_index_cache, &written);
+            }
             Ok(note)
         })
         .await
         .map_err(|_| "notes_move_join_failed".to_owned())??;
         if src_id != dst_id {
-            self.remove_cached_note(&src_id);
-            self.upsert_cached_doc(&note);
             let _ = self.events.send(WatchEvent::Moved {
                 from_id: src_id,
                 to_id: note.id.clone(),
                 revision: note.revision.clone(),
             });
         } else if retitling {
-            self.upsert_cached_doc(&note);
             let _ = self.events.send(WatchEvent::Changed {
                 id: src_id,
                 revision: note.revision.clone(),
@@ -914,6 +957,8 @@ impl NotesStore {
                 }
                 let _guard = self.write_lock.lock().await;
                 let dir = self.notes_dir.clone();
+                let summary_cache = self.summary_cache.clone();
+                let link_index_cache = self.link_index_cache.clone();
                 let id_clone = id.clone();
                 let title = input.title;
                 let content = input.content;
@@ -929,8 +974,9 @@ impl NotesStore {
                         let Some(next_content) = content else {
                             return Err("notes_write_content_required".into());
                         };
-                        let updated = write_note_sync(&dir, &id_clone, &next_content)?;
-                        Ok(WriteOutput::Updated { note: updated })
+                        let written = write_note_with_meta_sync(&dir, &id_clone, &next_content)?;
+                        upsert_cached_summary_sync(&summary_cache, &link_index_cache, &written);
+                        Ok(WriteOutput::Updated { note: written.note })
                     } else {
                         if expected.is_some() {
                             return Ok(WriteOutput::NotFound);
@@ -950,8 +996,9 @@ impl NotesStore {
                         if initial.len() > MAX_NOTE_BYTES {
                             return Err("notes_content_too_large".into());
                         }
-                        let created = write_note_sync(&dir, &id_clone, &initial)?;
-                        Ok(WriteOutput::Created { note: created })
+                        let written = write_note_with_meta_sync(&dir, &id_clone, &initial)?;
+                        upsert_cached_summary_sync(&summary_cache, &link_index_cache, &written);
+                        Ok(WriteOutput::Created { note: written.note })
                     }
                 })
                 .await
@@ -959,7 +1006,6 @@ impl NotesStore {
                 if let WriteOutput::Created { ref note } | WriteOutput::Updated { ref note } =
                     outcome
                 {
-                    self.upsert_cached_doc(note);
                     let _ = self.events.send(WatchEvent::Changed {
                         id: note.id.clone(),
                         revision: note.revision.clone(),
@@ -1204,11 +1250,16 @@ impl NotesStore {
         validate_id(id)?;
         let _guard = self.write_lock.lock().await;
         let dir = self.notes_dir.clone();
+        let summary_cache = self.summary_cache.clone();
+        let link_index_cache = self.link_index_cache.clone();
         let id_owned = id.to_owned();
         let deleted = tokio::task::spawn_blocking(move || {
             let path = note_path(&dir, &id_owned);
             match fs::remove_file(&path) {
-                Ok(()) => Ok(true),
+                Ok(()) => {
+                    remove_cached_note_sync(&summary_cache, &link_index_cache, &id_owned);
+                    Ok(true)
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
                 Err(err) => Err(format!("notes_delete_failed: {err}")),
             }
@@ -1216,7 +1267,6 @@ impl NotesStore {
         .await
         .map_err(|_| "notes_delete_join_failed".to_owned())??;
         if deleted {
-            self.remove_cached_note(id);
             let _ = self.events.send(WatchEvent::Deleted { id: id.to_owned() });
         }
         Ok(DeleteOutput { deleted })
@@ -1886,19 +1936,33 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
-fn write_note_sync(notes_dir: &Path, id: &str, content: &str) -> Result<NoteDocument, String> {
+fn write_note_with_meta_sync(
+    notes_dir: &Path,
+    id: &str,
+    content: &str,
+) -> Result<WrittenNote, String> {
     let path = note_path(notes_dir, id);
     write_atomic(&path, content.as_bytes())?;
     let meta = fs::metadata(&path).map_err(|e| format!("notes_stat_failed: {e}"))?;
     let title = extract_title(content, "Untitled");
-    Ok(NoteDocument {
-        id: id.to_owned(),
-        title,
-        uri: note_uri(id),
-        content: content.to_owned(),
-        revision: revision_of(content),
-        updated_at: mtime_ms(&meta),
+    let modified = meta.modified().ok();
+    let len = meta.len();
+    Ok(WrittenNote {
+        note: NoteDocument {
+            id: id.to_owned(),
+            title,
+            uri: note_uri(id),
+            content: content.to_owned(),
+            revision: revision_of(content),
+            updated_at: mtime_ms(&meta),
+        },
+        modified,
+        len,
     })
+}
+
+fn write_note_sync(notes_dir: &Path, id: &str, content: &str) -> Result<NoteDocument, String> {
+    write_note_with_meta_sync(notes_dir, id, content).map(|w| w.note)
 }
 
 fn read_sync(notes_dir: &Path, id: &str) -> Result<ReadOutput, String> {
@@ -2009,7 +2073,7 @@ fn scan_dir_recursive(
     Ok(())
 }
 
-fn scan_summaries_sync(
+pub(crate) fn scan_summaries_snapshot(
     notes_dir: &Path,
     cache: &std::sync::Mutex<SummaryMap>,
 ) -> Result<(SummaryMap, Vec<String>), String> {
@@ -2018,10 +2082,18 @@ fn scan_summaries_sync(
     let mut next_cache: BTreeMap<String, Arc<CachedSummary>> = BTreeMap::new();
     let mut folders = BTreeSet::new();
     scan_dir_recursive(notes_dir, "", 0, &snapshot, &mut next_cache, &mut folders)?;
+    Ok((next_cache, folders.into_iter().collect()))
+}
+
+fn scan_summaries_sync(
+    notes_dir: &Path,
+    cache: &std::sync::Mutex<SummaryMap>,
+) -> Result<(SummaryMap, Vec<String>), String> {
+    let (next_cache, folders) = scan_summaries_snapshot(notes_dir, cache)?;
     if let Ok(mut guard) = cache.lock() {
         *guard = next_cache.clone();
     }
-    Ok((next_cache, folders.into_iter().collect()))
+    Ok((next_cache, folders))
 }
 
 fn build_list_output(
@@ -4190,5 +4262,65 @@ Link removed
             .unwrap();
         assert_eq!(store.link_index_cache.version(), ver_after_edit);
         assert_eq!(bl_hot.backlinks.len(), 3);
+
+        // Blocking writes populate real filesystem modified metadata in summary_cache (no forced disk re-read on next scan).
+        {
+            let cache_guard = store.summary_cache.lock().unwrap();
+            let cached_team = cache_guard.get("team/spec").expect("team/spec cached");
+            assert!(cached_team.modified.is_some());
+        }
+
+        // Notes whose ID contains '#' resolve and index accurately via percent-encoded note://C%23.
+        store
+            .create(CreateInput {
+                id: Some("C".into()),
+                title: Some("C".into()),
+                content: Some(
+                    "# C
+"
+                    .into(),
+                ),
+            })
+            .await
+            .unwrap();
+        store
+            .create(CreateInput {
+                id: Some("C#".into()),
+                title: Some("C#".into()),
+                content: Some(
+                    "# C#
+"
+                    .into(),
+                ),
+            })
+            .await
+            .unwrap();
+        store
+            .create(CreateInput {
+                id: Some("langs/index".into()),
+                title: Some("Languages".into()),
+                content: Some(
+                    "# Languages
+
+See [C Sharp](note://C%23) and [Docs](note://C%23#types).
+"
+                    .into(),
+                ),
+            })
+            .await
+            .unwrap();
+
+        let bl_c = store
+            .backlinks(BacklinksInput { id: "C".into() })
+            .await
+            .unwrap();
+        assert!(bl_c.backlinks.is_empty());
+
+        let bl_cs = store
+            .backlinks(BacklinksInput { id: "C#".into() })
+            .await
+            .unwrap();
+        assert_eq!(bl_cs.backlinks.len(), 1);
+        assert_eq!(bl_cs.backlinks[0].note.id, "langs/index");
     }
 }

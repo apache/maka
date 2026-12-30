@@ -99,12 +99,12 @@ function summaryToPersonal(s: NoteSummary, cachedContent?: string): PersonalNote
       )
     : undefined;
   const linkRefs =
-    cachedContent !== undefined
-      ? extractNoteLinks(cachedContent)
-      : hostLinkRefs !== undefined
-        ? hostLinkRefs
-        : s.links.length === 0
-          ? []
+    hostLinkRefs !== undefined
+      ? hostLinkRefs
+      : s.links.length === 0
+        ? []
+        : cachedContent !== undefined
+          ? extractNoteLinks(cachedContent)
           : undefined;
   return {
     id: s.id,

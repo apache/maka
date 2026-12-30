@@ -197,6 +197,158 @@ test('resolveNoteLink separates exact note:// from symbolic [[...]], prioritizes
   );
 });
 
+test('buildWikiSuggestionInsertText disambiguates workspace files shadowed by personal notes or sibling workspace files', () => {
+  const items = [
+    {
+      key: 'personal:n-1',
+      scope: 'personal',
+      title: 'Roadmap',
+      subtitle: 'Personal note',
+      personalId: 'n-1',
+      links: [],
+      linkRefs: [],
+    },
+    {
+      key: 'workspace:Roadmap.md',
+      scope: 'workspace',
+      title: 'Roadmap',
+      subtitle: 'Roadmap.md',
+      workspaceLabel: 'Roadmap.md',
+      links: [],
+      linkRefs: [],
+    },
+    {
+      key: 'workspace:docs/Roadmap.md',
+      scope: 'workspace',
+      title: 'Roadmap',
+      subtitle: 'docs/Roadmap.md',
+      workspaceLabel: 'docs/Roadmap.md',
+      links: [],
+      linkRefs: [],
+    },
+    {
+      key: 'workspace:notes/UniqueDoc.md',
+      scope: 'workspace',
+      title: 'UniqueDoc',
+      subtitle: 'notes/UniqueDoc.md',
+      workspaceLabel: 'notes/UniqueDoc.md',
+      links: [],
+      linkRefs: [],
+    },
+  ];
+
+  // Root workspace file shadowed by personal note "Roadmap" emits [[Roadmap.md|Roadmap]] and round-trips to itself.
+  const rootInsert = buildWikiSuggestionInsertText(items[1], items);
+  assert.equal(rootInsert, '[[Roadmap.md|Roadmap]]');
+  const rootExtracted = extractNoteLinks(rootInsert);
+  assert.equal(rootExtracted.length, 1);
+  const rootResolved = resolveNoteLink(rootExtracted[0].target, items, rootExtracted[0].syntax);
+  assert.equal(rootResolved.kind, 'resolved');
+  assert.equal(rootResolved.item.key, 'workspace:Roadmap.md');
+
+  // Subfolder workspace file emits [[docs/Roadmap.md|Roadmap]] and round-trips to itself.
+  const subInsert = buildWikiSuggestionInsertText(items[2], items);
+  assert.equal(subInsert, '[[docs/Roadmap.md|Roadmap]]');
+  const subExtracted = extractNoteLinks(subInsert);
+  assert.equal(subExtracted.length, 1);
+  const subResolved = resolveNoteLink(subExtracted[0].target, items, subExtracted[0].syntax);
+  assert.equal(subResolved.kind, 'resolved');
+  assert.equal(subResolved.item.key, 'workspace:docs/Roadmap.md');
+
+  // Personal note still resolves uniquely via bare title.
+  const personalInsert = buildWikiSuggestionInsertText(items[0], items);
+  assert.equal(personalInsert, '[[Roadmap]]');
+  const personalResolved = resolveNoteLink('Roadmap', items, 'wikilink');
+  assert.equal(personalResolved.kind, 'resolved');
+  assert.equal(personalResolved.item.key, 'personal:n-1');
+
+  // Unshadowed workspace file still uses clean bare title.
+  assert.equal(buildWikiSuggestionInsertText(items[3], items), '[[UniqueDoc]]');
+});
+
+test('decoded note:// IDs containing # are never stripped a second time in resolution or backlinks', () => {
+  const sourceMd = 'Read [C Sharp](note://C%23) and [C Sharp Section](note://C%23#generics).';
+  const extracted = extractNoteLinks(sourceMd);
+  assert.deepEqual(extracted, [{ syntax: 'note_uri', target: 'C#' }]);
+
+  const items = [
+    {
+      key: 'personal:C',
+      scope: 'personal',
+      title: 'C',
+      subtitle: 'Personal note',
+      personalId: 'C',
+      links: [],
+      linkRefs: [],
+    },
+    {
+      key: 'personal:C#',
+      scope: 'personal',
+      title: 'C#',
+      subtitle: 'Personal note',
+      personalId: 'C#',
+      links: [],
+      linkRefs: [],
+    },
+    {
+      key: 'personal:lang-guide',
+      scope: 'personal',
+      title: 'Language Guide',
+      subtitle: 'Personal note',
+      personalId: 'lang-guide',
+      links: extractAllNoteLinks(sourceMd),
+      linkRefs: extracted,
+    },
+  ];
+
+  // Extracted decoded note_uri target "C#" must resolve to "C#", never "C".
+  const resolved = resolveNoteLink('C#', items, 'note_uri');
+  assert.equal(resolved.kind, 'resolved');
+  assert.equal(resolved.item.personalId, 'C#');
+
+  // Inline doc scanning for [C Sharp](note://C%23) must resolve to "C#".
+  const scanned = scanDocLinks({
+    type: 'doc',
+    content: [
+      {
+        type: 'paragraph',
+        content: [
+          {
+            type: 'text',
+            text: 'C Sharp',
+            marks: [{ type: 'link', attrs: { href: 'note://C%23' } }],
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(scanned.noteLinks.length, 1);
+  assert.equal(scanned.noteLinks[0].target, 'C#');
+  const inlineResolved = resolveNoteLink(
+    scanned.noteLinks[0].target,
+    items,
+    scanned.noteLinks[0].syntax,
+  );
+  assert.equal(inlineResolved.kind, 'resolved');
+  assert.equal(inlineResolved.item.personalId, 'C#');
+
+  // Backlinks must land on "C#" and NOT on "C".
+  const cBacklinks = computeCollectionBacklinks(
+    { scope: 'personal', personalId: 'C', title: 'C' },
+    items,
+  );
+  assert.deepEqual(cBacklinks, []);
+
+  const cSharpBacklinks = computeCollectionBacklinks(
+    { scope: 'personal', personalId: 'C#', title: 'C#' },
+    items,
+  );
+  assert.deepEqual(
+    cSharpBacklinks.map((i) => i.personalId),
+    ['lang-guide'],
+  );
+});
+
 test('scanDocLinks scans wikilinks, note:// marks, and external links while skipping code', () => {
   const doc = {
     type: 'doc',
