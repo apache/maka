@@ -4809,7 +4809,7 @@ impl Cx {
         let target = element_ref();
         let pressed = image.clone();
         let is_link = link.is_some();
-        let index = if is_link {
+        let index = if is_link || image.src.is_empty() {
             None
         } else {
             let current = self.image_offset.get();
@@ -5026,7 +5026,11 @@ fn previewable_images_in_inlines(inlines: &[Inline]) -> u32 {
     let mut total = 0u32;
     for inline in inlines {
         match inline {
-            Inline::Image(_) => total = total.saturating_add(1),
+            Inline::Image(image) => {
+                if !image.src.is_empty() {
+                    total = total.saturating_add(1);
+                }
+            }
             Inline::Link { .. } | Inline::Custom(_) => {}
             Inline::Source { content, .. }
             | Inline::Strong { content }
@@ -6739,14 +6743,15 @@ Middle
     fn ImageOffsetContainers() -> impl IntoElement {
         let scroller = element_ref();
         let initial_streaming = concat!(
+            "![EmptyLead]()\n\n",
             "![Body](same.png)\n\n",
-            "- ![L0](same.png)\n",
+            "- ![EmptyList]() ![L0](same.png)\n",
             "  - ![L0a](same.png)\n",
             "  - ![L0b](same.png)\n",
             "- ![L1](same.png)\n\n",
-            "| ![H0](same.png) | Col |\n",
+            "| ![EmptyHead]() ![H0](same.png) | Col |\n",
             "| --- | --- |\n",
-            "| ![C0](same.png) ![C1](same.png) | ![C2](same.png) |",
+            "| ![C0](same.png) ![EmptyCell]() ![C1](same.png) | ![C2](same.png) |",
         );
         let source = signal(SharedString::from(initial_streaming));
         let streaming = signal(true);
@@ -6813,9 +6818,22 @@ Middle
         })
         .unwrap();
 
-        // Streaming mode exercises streaming_list (including nested list) and streaming_grid.
+        // Streaming mode exercises streaming_list (including nested list) and streaming_grid,
+        // skipping empty-src images so subsequent occurrence indices never shift.
         for expected in [
-            "Body=0", "L0=1", "L0a=2", "L0b=3", "L1=4", "H0=5", "C0=6", "C1=7", "C2=8",
+            "EmptyLead=none",
+            "Body=0",
+            "EmptyList=none",
+            "L0=1",
+            "L0a=2",
+            "L0b=3",
+            "L1=4",
+            "EmptyHead=none",
+            "H0=5",
+            "C0=6",
+            "EmptyCell=none",
+            "C1=7",
+            "C2=8",
         ] {
             app.wait_for(&format!("text:{expected}")).unwrap();
         }

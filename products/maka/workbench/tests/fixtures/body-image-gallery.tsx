@@ -89,6 +89,8 @@ const DETAILS_MD = [
 const TABLE_MD = [
   'Body lead:',
   '',
+  '![Empty placeholder]()',
+  '',
   '![Body lead](attachment:same)',
   '',
   '| Preview | Variant |',

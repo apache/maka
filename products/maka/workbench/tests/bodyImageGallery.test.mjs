@@ -40,6 +40,7 @@ test('extractMarkdownImagesFromDocument collects previewable images in reading o
         type: 'paragraph',
         content: [
           { type: 'text', text: 'Intro ' },
+          { type: 'image', src: '', alt: 'Empty placeholder' },
           { type: 'strong', content: [{ type: 'image', src: 'inline.png', alt: 'Inline' }] },
           {
             type: 'custom',
