@@ -269,6 +269,8 @@ export function MessageRow(props: {
   ownerKey?: () => string;
   toolMaxHeight: () => number;
   toolProgress?(id: string): ToolActivity['phase'] | null;
+  /** The person is about to open or close this row in place. */
+  onOpen?(open: boolean): void;
   onToolReading?(key: string): void;
   inspectTool?(key: string): void;
   finalActions?(
@@ -377,6 +379,8 @@ export function MessageRow(props: {
   };
   const setExpanded = (action: MessageRowToggle) => {
     if (!ownsRow(action)) return;
+    // A tool's details keep their own reading place.
+    if (row().tool == null && row().role !== 'tool_call') props.onOpen?.(action.value);
     animateDisclosure();
     (props.viewState?.expanded ?? fallbackExpanded).set(action.value);
   };
@@ -1381,7 +1385,10 @@ export function MessageRow(props: {
                             : undefined
                         }
                         menu={menu ? withMenu : undefined}
-                        onCollapse={selection.clear}
+                        onToggle={(open) => {
+                          if (!open) selection.clear();
+                          props.onOpen?.(open);
+                        }}
                       >
                         <SkillMessage
                           row={row}
