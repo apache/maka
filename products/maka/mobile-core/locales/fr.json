@@ -1262,5 +1262,6 @@
   "Hide spec source": "Masquer la source de la spécification",
   "Could not display this interface.": "Impossible d’afficher cette interface.",
   "Rendering interface…": "Rendu de l’interface…",
-  "Scheduled": "Planifié"
+  "Scheduled": "Planifié",
+  "Check runtime snapshot": "Consulter l’instantané d’exécution"
 }

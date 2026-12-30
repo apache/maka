@@ -1262,5 +1262,6 @@
   "Hide spec source": "Ocultar código de la interfaz",
   "Could not display this interface.": "No se pudo mostrar esta interfaz.",
   "Rendering interface…": "Renderizando interfaz…",
-  "Scheduled": "Programado"
+  "Scheduled": "Programado",
+  "Check runtime snapshot": "Consultar estado de ejecución"
 }

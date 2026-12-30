@@ -452,19 +452,42 @@ export function executor(
       await node(['scripts/ci/comment-hygiene.mjs', 'check']);
     } else if (id === 'invariants') {
       const invariantRuns = [
-        ['test', '--locked', '-p', 'maka-provider-protocol', '--test', 'invariants'],
-        ['test', '--locked', '-p', 'maka-event-log', '--test', 'content_invariants'],
-        ['test', '--locked', '-p', 'maka-agent-engine', '--lib', 'reconcile::invariants'],
-        ['test', '--locked', '-p', 'maka-sandbox', '--test', 'invariants'],
-        ['test', '--locked', '-p', 'apply-patch', '--test', 'invariants'],
-        ['test', '--locked', '-p', 'maka-scheduler', '--test', 'invariants'],
-        ['test', '--locked', '-p', 'maka-plugin-core', '--test', 'invariants'],
+        {
+          args: [
+            'test',
+            '--locked',
+            '-p',
+            'maka-provider-protocol',
+            '-p',
+            'maka-sandbox',
+            '-p',
+            'apply-patch',
+            '-p',
+            'maka-scheduler',
+            '-p',
+            'maka-plugin-core',
+            '--test',
+            'invariants',
+          ],
+          suites: 5,
+        },
+        {
+          args: ['test', '--locked', '-p', 'maka-event-log', '--test', 'content_invariants'],
+          suites: 1,
+        },
+        {
+          args: ['test', '--locked', '-p', 'maka-agent-engine', '--lib', 'reconcile::invariants'],
+          suites: 1,
+        },
       ];
-      for (const args of invariantRuns) {
+      for (const { args, suites: expected } of invariantRuns) {
         const output = await cargo(args, { capture: true });
         if (output) process.stdout.write(output);
-        if (!/test result: ok\. [1-9]\d* passed/.test(output ?? '')) {
-          throw new Error(`Invariant suite matched zero tests: cargo ${args.join(' ')}`);
+        const passed = output?.match(/test result: ok\. [1-9]\d* passed/gu)?.length ?? 0;
+        if (passed < expected) {
+          throw new Error(
+            `Invariant suites matched fewer than ${expected} test binaries: cargo ${args.join(' ')}`,
+          );
         }
       }
     } else {

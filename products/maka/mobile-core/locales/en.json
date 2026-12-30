@@ -1262,5 +1262,6 @@
   "Hide spec source": "Hide spec source",
   "Could not display this interface.": "Could not display this interface.",
   "Rendering interface…": "Rendering interface…",
-  "Scheduled": "Scheduled"
+  "Scheduled": "Scheduled",
+  "Check runtime snapshot": "Check runtime snapshot"
 }

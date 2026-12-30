@@ -2871,11 +2871,28 @@ async fn continue_imported_chat(
     provider: &str,
     protocol: &str,
 ) -> Value {
+    continue_and_inspect_imported_chat(app, rows, provider, protocol)
+        .await
+        .0
+}
+
+/// Also returns what the request inspector shows for the same request, after its prompt is gone.
+async fn continue_and_inspect_imported_chat(
+    app: &str,
+    rows: &[Value],
+    provider: &str,
+    protocol: &str,
+) -> (Value, Vec<Value>) {
     let (root, file, chat_id) = match app {
         "codex" => (
             ".codex",
             "sessions/rollout-chat.jsonl",
             &rows[0]["payload"]["id"],
+        ),
+        "deepseek_harness" => (
+            ".deepseek",
+            "sessions/project/chat/session.jsonl",
+            &rows[0]["id"],
         ),
         _ => (".claude", "projects/demo/chat.jsonl", &rows[0]["sessionId"]),
     };
@@ -2953,29 +2970,56 @@ async fn continue_imported_chat(
     )
     .await;
     let session_id = copied["session"]["id"].as_str().unwrap();
-    let message = mutate(
-        &opened.services,
-        "send",
-        json!({
-            "sessionId": session_id,
-            "message": "Go on",
-            "backend": {
-                "kind": "model",
-                "connectionId": conn_ids[0],
-                "modelId": "fixture-default"
-            }
-        }),
-    )
-    .await;
-    wait_run(
-        &opened.services,
-        session_id,
-        message["messageId"].as_str().unwrap(),
-    )
-    .await;
+    let mut run = None;
+    for text in ["Go on", "Thanks"] {
+        let message = mutate(
+            &opened.services,
+            "send",
+            json!({
+                "sessionId": session_id,
+                "message": text,
+                "backend": {
+                    "kind": "model",
+                    "connectionId": conn_ids[0],
+                    "modelId": "fixture-default"
+                }
+            }),
+        )
+        .await;
+        wait_run(
+            &opened.services,
+            session_id,
+            message["messageId"].as_str().unwrap(),
+        )
+        .await;
+        let page = query(
+            &opened.services,
+            "history",
+            json!({"sessionId": session_id, "position": {"kind": "tail"}}),
+        )
+        .await;
+        let position = page["chunks"].as_array().unwrap().last().unwrap()["position"].clone();
+        run.get_or_insert((position, Value::Null)).1 = page["through"].clone();
+    }
+    // The prompt of the first run is deleted with the end of the second one.
+    let (position, through) = run.unwrap();
+    let mut input = json!({"sessionId": session_id, "through": through, "position": position});
+    let requests = query(&opened.services, "historyRequests", input.clone()).await;
+    input["attemptId"] = requests["requests"][0]["attemptId"].clone();
+    input["section"] = json!("messages");
+    let mut inspected = Vec::new();
+    loop {
+        let page = query(&opened.services, "historyRequestContext", input.clone()).await;
+        assert_eq!(page["fidelity"], "reconstructed", "{page}");
+        inspected.extend(page["messages"].as_array().unwrap().iter().cloned());
+        let Some(next) = page.get("nextCursor").filter(|next| !next.is_null()) else {
+            break;
+        };
+        input["cursor"] = next.clone();
+    }
     close_opened_host(opened).await;
-    let mut sent = std::mem::take(&mut *sent.lock().unwrap());
-    sent.pop().expect("a request")
+    let sent = std::mem::take(&mut *sent.lock().unwrap());
+    (sent.into_iter().next().expect("a request"), inspected)
 }
 
 #[tokio::test]
@@ -3111,6 +3155,15 @@ async fn imported_custom_calls_are_sent_as_custom_calls() {
                 "arguments": "{\"path\":\"a.txt\"}"
             })),
             item(json!({"type": "function_call_output", "call_id": "read", "output": "hello"})),
+            // One result further down and one that the chat doesn't have.
+            item(json!({"type": "custom_tool_call", "call_id": "late", "name": "exec", "input": "pwd"})),
+            item(json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Faster please"}]
+            })),
+            item(json!({"type": "custom_tool_call_output", "call_id": "late", "output": "/work"})),
+            item(json!({"type": "custom_tool_call", "call_id": "lost", "name": "exec", "input": "id"})),
         ],
         "openai-responses-compatible",
         "openai-responses",
@@ -3137,6 +3190,10 @@ async fn imported_custom_calls_are_sent_as_custom_calls() {
             ["custom_tool_call_output", "list", null, null],
             ["function_call", "read", null, "{\"path\":\"a.txt\"}"],
             ["function_call_output", "read", null, null],
+            ["custom_tool_call", "late", "pwd", null],
+            ["custom_tool_call_output", "late", null, null],
+            ["custom_tool_call", "lost", "id", null],
+            ["custom_tool_call_output", "lost", null, null],
         ])
     );
 }
@@ -3400,6 +3457,302 @@ async fn finish_turn_cancels_the_stream_without_retry() {
     assert!(attempt.private_partial.is_some());
     assert_eq!(attempt.recovery, None);
     fx.shutdown().await;
+}
+
+/// The order of text, calls and results in a request.
+fn request_shapes(body: &Value) -> Vec<String> {
+    let mut shapes: Vec<String> = Vec::new();
+    let tool = |id: &Value, content: &Value| {
+        // Chat Completions gets the parts of a result as one string.
+        let parts = content
+            .as_str()
+            .and_then(|text| serde_json::from_str(text).ok());
+        let parts: &Value = parts.as_ref().unwrap_or(content);
+        let output = match parts[0]["text"].as_str() {
+            Some(text) => text,
+            None if content.to_string().contains("has no result for this call") => "unrecorded",
+            None => panic!("unexpected result: {content}"),
+        };
+        format!("tool {} {output}", id.as_str().unwrap())
+    };
+    for message in body["messages"].as_array().unwrap() {
+        let role = message["role"].as_str().unwrap();
+        if role == "system" {
+            continue;
+        }
+        let content = &message["content"];
+        if role == "tool" {
+            shapes.push(tool(&message["tool_call_id"], content));
+            continue;
+        }
+        let mut shape = vec![role];
+        if content.as_str().is_some_and(|text| !text.is_empty()) {
+            shape.push("text");
+        }
+        for block in content.as_array().into_iter().flatten() {
+            match block["type"].as_str().unwrap() {
+                "tool_result" => shapes.push(tool(&block["tool_use_id"], &block["content"])),
+                "tool_use" => shape.push(block["id"].as_str().unwrap()),
+                kind if shape.last() != Some(&kind) => shape.push(kind),
+                _ => {}
+            }
+        }
+        for call in message["tool_calls"].as_array().into_iter().flatten() {
+            shape.push(call["id"].as_str().unwrap());
+        }
+        if shape.len() > 1 {
+            shapes.push(shape.join(" "));
+        }
+    }
+    // A provider can get two messages of the user as one.
+    shapes.dedup_by(|next, last| next == last && next == "user text");
+    shapes
+}
+
+/// The same for the messages that the request inspector shows.
+fn inspected_shapes(messages: &[Value]) -> Vec<String> {
+    let mut shapes: Vec<String> = Vec::new();
+    for message in messages {
+        let role = message["role"].as_str().unwrap();
+        if role == "system" {
+            continue;
+        }
+        let mut shape = vec![role];
+        for part in message["parts"].as_array().unwrap() {
+            match part["kind"].as_str().unwrap() {
+                "tool_call" => shape.push(part["toolCallId"].as_str().unwrap()),
+                "tool_result" => {
+                    let text = part["parts"][0]["text"].as_str().unwrap();
+                    let output = match text.contains("has no result for this call") {
+                        true => "unrecorded",
+                        false => text,
+                    };
+                    shape.extend([part["toolCallId"].as_str().unwrap(), output]);
+                }
+                kind if shape.last() != Some(&kind) => shape.push(kind),
+                _ => {}
+            }
+        }
+        shapes.push(shape.join(" "));
+    }
+    shapes.dedup_by(|next, last| next == last && next == "user text");
+    shapes
+}
+
+fn claude_chat(rows: Vec<(&str, Value)>) -> Vec<Value> {
+    let mut parent = Value::Null;
+    let mut chat = Vec::new();
+    for (index, (role, block)) in rows.into_iter().enumerate() {
+        let id = format!("row-{index}");
+        let content = if block.is_array() {
+            block
+        } else {
+            json!([block])
+        };
+        let row = json!({
+            "type": role, "uuid": id, "parentUuid": parent, "sessionId": "chat", "cwd": "/work",
+            "timestamp": format!("2026-12-27T00:{:02}:{:02}.000Z", index / 60, index % 60),
+            "message": {"id": id, "role": role, "content": content},
+        });
+        parent = json!(id);
+        chat.push(row);
+    }
+    chat
+}
+
+#[tokio::test]
+async fn imported_calls_are_followed_by_their_results() {
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let call = |id: &str| json!({"type": "tool_use", "id": id, "name": "Read", "input": {"file_path": id}});
+    let result =
+        |id: &str, text: &str| json!({"type": "tool_result", "tool_use_id": id, "content": text});
+    let mut rows = vec![
+        ("user", text("Read three files")),
+        ("assistant", call("one")),
+        ("assistant", call("two")),
+        ("user", result("one", "first")),
+        ("assistant", call("three")),
+        ("user", result("two", "second")),
+        ("user", text("Faster please")),
+        ("user", result("three", "third")),
+        // Some providers start their ids again in every answer.
+        ("assistant", call("one")),
+        ("user", text("Take your time")),
+    ];
+    let mut expected = vec![
+        "user text",
+        "assistant one two",
+        "tool one first",
+        "tool two second",
+        "assistant three",
+        "tool three third",
+        "user text",
+        "assistant one",
+        "tool one fourth",
+        "user text",
+    ];
+    // More messages than one page of the chat has.
+    for _ in 0..40 {
+        rows.extend([("assistant", text("Still at it")), ("user", text("Fine"))]);
+        expected.extend(["assistant text", "user text"]);
+    }
+    rows.extend([
+        ("user", result("one", "fourth")),
+        // Text after a call is the next answer.
+        ("assistant", call("late")),
+        ("assistant", text("Something else")),
+        ("user", result("late", "fifth")),
+        ("user", text("And now")),
+        // Parallel calls after a call that got its result as usual, in two messages and in one.
+        ("assistant", call("four")),
+        ("user", result("four", "sixth")),
+        ("assistant", call("five")),
+        ("assistant", call("six")),
+        ("user", result("five", "seventh")),
+        ("user", result("six", "eighth")),
+        ("assistant", json!([call("seven"), call("eight")])),
+        ("user", result("seven", "ninth")),
+        ("user", result("eight", "tenth")),
+        ("assistant", call("one")),
+    ]);
+    expected.extend([
+        "assistant late",
+        "tool late fifth",
+        "assistant text",
+        "user text",
+        "assistant four",
+        "tool four sixth",
+        "assistant five six",
+        "tool five seventh",
+        "tool six eighth",
+        "assistant seven eight",
+        "tool seven ninth",
+        "tool eight tenth",
+        "assistant one",
+        "tool one unrecorded",
+        "user text",
+    ]);
+    let chat = claude_chat(rows);
+
+    for (provider, protocol) in [
+        ("anthropic-compatible", "anthropic-messages"),
+        ("openai-compatible", "openai-chat-completions"),
+    ] {
+        let (body, inspected) =
+            continue_and_inspect_imported_chat("claude_code", &chat, provider, protocol).await;
+        assert_eq!(request_shapes(&body), expected, "{protocol}");
+        assert_eq!(inspected_shapes(&inspected), expected, "{protocol}");
+    }
+}
+
+#[tokio::test]
+async fn imported_calls_that_the_provider_ran_have_results_in_chat_completions() {
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let call = |id: &str| {
+        json!({
+            "type": "tool_use", "id": id, "name": "web_search", "input": {"query": id},
+            "provider_executed": true
+        })
+    };
+    let chat = claude_chat(vec![
+        ("user", text("Search twice")),
+        ("assistant", call("one")),
+        (
+            "user",
+            json!({"type": "tool_result", "tool_use_id": "one", "content": "first"}),
+        ),
+        ("assistant", call("two")),
+        ("user", text("That is enough")),
+    ]);
+
+    let (body, inspected) = continue_and_inspect_imported_chat(
+        "claude_code",
+        &chat,
+        "openai-compatible",
+        "openai-chat-completions",
+    )
+    .await;
+    let expected = [
+        "user text",
+        "assistant one",
+        "tool one first",
+        "assistant two",
+        "tool two unrecorded",
+        "user text",
+    ];
+    assert_eq!(request_shapes(&body), expected);
+    assert_eq!(inspected_shapes(&inspected), expected);
+
+    // Anthropic doesn't take an ordinary result for a call that it ran itself.
+    let (body, inspected) = continue_and_inspect_imported_chat(
+        "claude_code",
+        &chat,
+        "anthropic-compatible",
+        "anthropic-messages",
+    )
+    .await;
+    for shapes in [request_shapes(&body), inspected_shapes(&inspected)] {
+        assert!(
+            shapes.iter().all(|shape| !shape.starts_with("tool")),
+            "{shapes:?}"
+        );
+    }
+    assert!(body["messages"].to_string().contains("first"), "{body}");
+}
+
+#[tokio::test]
+async fn imported_results_without_an_open_call_are_context() {
+    let call = |id: &str| {
+        json!({"type": "assistant/message", "data": {"message": {"content": [
+            {"type": "tool-call", "id": id, "name": "Read", "arguments": "{}"}
+        ]}}})
+    };
+    let result = |id: &str, text: &str| {
+        json!({"type": "tool/result", "data": {"message": {
+            "toolCallId": id, "content": [{"type": "text", "text": text}], "isError": false
+        }}})
+    };
+    let user = |text: &str| {
+        json!({"type": "user/message", "data": {
+            "id": text, "source": {"kind": "user"}, "content": [{"type": "text", "text": text}]
+        }})
+    };
+    // The user stops the first call, and its result still arrives later.
+    let chat = [
+        json!({"type": "session", "id": "chat", "version": 0, "delegationDepth": 0, "cwd": "/work"}),
+        user("Read the file"),
+        call("slow"),
+        user("Stop, read the other one"),
+        call("fast"),
+        result("slow", "late text"),
+        result("fast", "text"),
+    ];
+    for (provider, protocol) in [
+        ("anthropic-compatible", "anthropic-messages"),
+        ("openai-compatible", "openai-chat-completions"),
+    ] {
+        let (body, inspected) =
+            continue_and_inspect_imported_chat("deepseek_harness", &chat, provider, protocol).await;
+        let shapes = request_shapes(&body);
+        assert_eq!(inspected_shapes(&inspected), shapes, "{protocol}");
+        let mut open: Option<&str> = None;
+        for shape in &shapes {
+            let words: Vec<&str> = shape.split(' ').collect();
+            match words[0] {
+                "assistant" => open = Some(words[1]),
+                "tool" => assert_eq!(open.take(), Some(words[1]), "{protocol}: {shapes:?}"),
+                _ => assert_eq!(open, None, "{protocol}: {shapes:?}"),
+            }
+        }
+        assert_eq!(
+            shapes
+                .iter()
+                .filter(|shape| shape.starts_with("tool"))
+                .count(),
+            2
+        );
+        assert!(body["messages"].to_string().contains("late text"), "{body}");
+    }
 }
 
 #[tokio::test]

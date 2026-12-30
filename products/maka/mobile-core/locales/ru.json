@@ -1262,5 +1262,6 @@
   "Hide spec source": "Скрыть исходник спецификации",
   "Could not display this interface.": "Не удалось отобразить этот интерфейс.",
   "Rendering interface…": "Отрисовка интерфейса…",
-  "Scheduled": "Запланировано"
+  "Scheduled": "Запланировано",
+  "Check runtime snapshot": "Проверить снимок состояния"
 }

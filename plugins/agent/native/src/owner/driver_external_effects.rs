@@ -2711,6 +2711,7 @@ mod tests {
             .expect("external RunSpec");
             let spec = Arc::new(spec);
             let run = RunId::new();
+            let _ordered = self.owner.runs.ordered(session_id).await;
             let head = self
                 .state
                 .admit(Admission::with_identity(
@@ -3431,52 +3432,56 @@ mod tests {
         .expect("excluded external RunSpec");
         let spec = Arc::new(spec);
         let run = RunId::new();
-        let head = host
-            .state
-            .admit(Admission::with_identity(
-                run,
-                (*spec).clone(),
-                UnixMillis(2_000),
-                vec![input_blob, empty.clone()],
-            ))
-            .await
-            .expect("admit excluded run")
-            .head;
-        let claim = host.state.claim(run).await.expect("claim excluded run");
-        let task = ExternalTaskId::new();
-        let activation = Uuid::new_v4().to_string();
-        let task_desc = ContentBlob::json(&json!({
-            "protocol": "maka.native-executor-task",
-            "source": {
-                "executor_id": "external",
-                "package_id": "maka.agent.agent",
-                "entry_id": "external",
-                "activation": activation
-            },
-            "payload": {}
-        }))
-        .expect("task desc");
-        let head = host
-            .state
-            .append(
-                &claim,
-                head,
-                vec![
-                    Change::new(
-                        Fact::ExternalTaskPrepared {
-                            task,
-                            descriptor: task_desc.reference().clone(),
-                            live_workspace: true,
-                        },
-                        UnixMillis(2_010),
-                    ),
-                    Change::new(Fact::ExternalTaskAdmitted { task }, UnixMillis(2_020)),
-                ],
-                vec![task_desc],
-            )
-            .await
-            .expect("admit external task")
-            .head;
+        let (claim, head, task, activation) = {
+            let _ordered = host.owner.runs.ordered(&session_id).await;
+            let head = host
+                .state
+                .admit(Admission::with_identity(
+                    run,
+                    (*spec).clone(),
+                    UnixMillis(2_000),
+                    vec![input_blob, empty.clone()],
+                ))
+                .await
+                .expect("admit excluded run")
+                .head;
+            let claim = host.state.claim(run).await.expect("claim excluded run");
+            let task = ExternalTaskId::new();
+            let activation = Uuid::new_v4().to_string();
+            let task_desc = ContentBlob::json(&json!({
+                "protocol": "maka.native-executor-task",
+                "source": {
+                    "executor_id": "external",
+                    "package_id": "maka.agent.agent",
+                    "entry_id": "external",
+                    "activation": activation
+                },
+                "payload": {}
+            }))
+            .expect("task desc");
+            let head = host
+                .state
+                .append(
+                    &claim,
+                    head,
+                    vec![
+                        Change::new(
+                            Fact::ExternalTaskPrepared {
+                                task,
+                                descriptor: task_desc.reference().clone(),
+                                live_workspace: true,
+                            },
+                            UnixMillis(2_010),
+                        ),
+                        Change::new(Fact::ExternalTaskAdmitted { task }, UnixMillis(2_020)),
+                    ],
+                    vec![task_desc],
+                )
+                .await
+                .expect("admit external task")
+                .head;
+            (claim, head, task, activation)
+        };
 
         let lease = host
             .owner

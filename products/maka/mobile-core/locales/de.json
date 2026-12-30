@@ -1262,5 +1262,6 @@
   "Hide spec source": "Spezifikationsquelle ausblenden",
   "Could not display this interface.": "Diese Oberfläche konnte nicht angezeigt werden.",
   "Rendering interface…": "Oberfläche wird gerendert…",
-  "Scheduled": "Geplant"
+  "Scheduled": "Geplant",
+  "Check runtime snapshot": "Laufzeit-Schnappschuss prüfen"
 }

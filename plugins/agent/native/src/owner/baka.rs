@@ -1573,7 +1573,8 @@ impl ToolPreparer for Baka {
                             .map_err(|error| ToolError::Failed(error.to_string()))?;
                         Ok(ToolOutput::Json(payload).into())
                     })
-                }));
+                })
+                .presented("maka.agent.Builtin@1/GetRuntimeSnapshot".into()));
             }
             if name == GROUP_WORK {
                 let group: WorkGroup = serde_json::from_value(input).map_err(invalid)?;
