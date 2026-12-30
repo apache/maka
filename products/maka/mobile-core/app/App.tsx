@@ -82,6 +82,7 @@ import { ProjectFilesScreen } from './screens/chats/ProjectFilesScreen';
 import { InboxScreen } from './screens/inbox/InboxScreen';
 import { ReviewDetailScreen } from './screens/inbox/ReviewDetailScreen';
 import { NotesScreen } from './screens/NotesScreen';
+import { AutomationsScreen, type AutomationScope } from './screens/AutomationsScreen';
 import type { NotesTarget } from './state/notes';
 import { AdvancedConnectSheet } from './screens/onboarding/AdvancedConnectSheet';
 import { ConfirmDeviceScreen } from './screens/onboarding/ConfirmDeviceScreen';
@@ -196,6 +197,7 @@ type OnboardingRoute =
   | { name: 'server'; invitation?: ServerInvite };
 type MirrorDetail = { name: 'mirrorDetail'; ref: SessionRef };
 type ChatsRoute =
+  | { name: 'automations'; scope: AutomationScope }
   | { name: 'baka'; rootId?: string }
   | InboxRoute
   | { name: 'list' }
@@ -216,6 +218,7 @@ type ChatsRoute =
   | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile; zoomSource?: string };
 type InboxRoute = { name: 'pending' } | { name: 'review'; item: InboxItem; binding?: string };
 type SettingsRoute =
+  | { name: 'automations'; scope: AutomationScope }
   | { name: 'notifications' }
   | { name: 'serverSettings' }
   | { name: 'server'; invitation?: ServerInvite }
@@ -924,6 +927,19 @@ function MainTabShell() {
   const conversationPage = (route: ChatsRoute, nav: typeof chatsNav, tab: number) => {
     const home = nav === homeNav;
     if (route.name === 'pending' || route.name === 'review') return inboxPage(route);
+    if (route.name === 'automations')
+      return (
+        <AutomationsScreen
+          scope={route.scope}
+          active={() =>
+            activeTab() === tab &&
+            nav.routes().at(-1) === route &&
+            !chatsCovered() &&
+            !currentDeepLink()
+          }
+          onBack={() => nav.pop()}
+        />
+      );
     if (route.name === 'baka')
       return (
         <BakaHome
@@ -937,6 +953,7 @@ function MainTabShell() {
           chats={() => openRootLink('chats')}
           settings={() => handleTabChange(2)}
           choose={switchComputer}
+          onOpenAutomations={(rootId) => nav.push({ name: 'automations', scope: { rootId } })}
           pending={() => showPending()}
           open={(item) => homeNav.replace({ name: 'chat', item })}
         />
@@ -1042,6 +1059,7 @@ function MainTabShell() {
       return (
         <ChatScreen
           covered={chatsCovered()}
+          onOpenAutomations={(scope) => nav.push({ name: 'automations', scope })}
           onNewChat={compose}
           onShowChats={() => openRootLink('chats')}
           bakaHome={
@@ -1265,6 +1283,16 @@ function MainTabShell() {
         />
       );
 
+    if (route.name === 'automations')
+      return (
+        <AutomationsScreen
+          scope={route.scope}
+          active={() =>
+            !isPairingModalOpen() && activeTab() === 2 && settingsNav.routes().at(-1) === route
+          }
+          onBack={() => settingsNav.pop()}
+        />
+      );
     if (route.name === 'notes')
       return (
         <NotesScreen
@@ -1278,6 +1306,9 @@ function MainTabShell() {
         <ComputerSettingsScreen
           rootId={route.rootId}
           onOpenNotes={openNotes}
+          onOpenAutomations={(rootId) =>
+            settingsNav.push({ name: 'automations', scope: { rootId } })
+          }
           onBack={() => settingsNav.remove(route)}
           onOpen={(domain, rootId) =>
             settingsNav.push({

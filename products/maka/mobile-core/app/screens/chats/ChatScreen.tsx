@@ -198,11 +198,13 @@ import {
 import { DropHighlight, DropSheet } from './ChatDrop';
 import {
   formatInlineMention,
+  isHumanRoomMember,
   roomMemberId,
   roomMentionAt,
   formatGuestAgentName,
   resolveGuestAgentOwner,
 } from '../../../../workbench/app/roomMessage';
+import type { AutomationScope } from '../AutomationsScreen';
 import { roomReply, type RoomReply } from '../../state/roomDraft';
 import type { RoomMember } from '../../state/sessions';
 import { RoomInfoSheet } from './RoomInfoSheet';
@@ -963,6 +965,7 @@ export function ChatScreen(
     active: Accessor<boolean>;
     covered?: boolean;
     onBack: () => void;
+    onOpenAutomations?: (scope: AutomationScope) => void;
   } & (
     | {
         mainChat?: ScopedSession;
@@ -3485,6 +3488,19 @@ export function ChatScreen(
           ? [{ id: 'files', label: tr('Files & Changes'), icon: 'folder' }]
           : []),
         ...(previewAction ? [previewAction] : []),
+        ...(!pending &&
+        platform.os === 'ios' &&
+        props.onOpenAutomations &&
+        hasAgentEndpoint(activeHostInfo(rootId)) &&
+        (!ctrl.isRoom() || ctrl.roomState())
+          ? [
+              {
+                id: 'automations',
+                label: ctrl.isRoom() ? tr('Scheduled messages') : tr('Automations'),
+                icon: 'clock',
+              },
+            ]
+          : []),
         ...(canSelect()
           ? [{ id: 'select-messages', label: tr('Select messages'), icon: 'checkmark.circle' }]
           : []),
@@ -3635,6 +3651,38 @@ export function ChatScreen(
       void update.then((changed) => {
         if (changed && props.active()) void ctrl.refreshAll();
       });
+      return;
+    }
+    if (id === 'automations') {
+      if (!props.active() || platform.os !== 'ios' || !hasAgentEndpoint(activeHostInfo(rootId)))
+        return;
+      const state = ctrl.roomState();
+      if (ctrl.isRoom()) {
+        if (!state) return;
+        props.onOpenAutomations?.({
+          rootId,
+          sessionId,
+          room: {
+            id: sessionId,
+            title: session().title,
+            members: state.members
+              .filter(
+                (member) =>
+                  !member.unavailable &&
+                  !member.archived &&
+                  !isHumanRoomMember(member) &&
+                  roomMemberId(member) !== sessionId,
+              )
+              .map((member) => ({
+                id: roomMemberId(member),
+                name: memberName(member, members(), { includeGuestFallback: true }),
+              })),
+          },
+        });
+      } else
+        props.onOpenAutomations?.(
+          isBaka() ? { rootId } : { rootId, sessionId, sessionTitle: sessionTitle() },
+        );
       return;
     }
     if (id === 'select-messages') return startSelecting();
@@ -3956,6 +4004,7 @@ export function ChatScreen(
             rootId={rootId}
             choose={props.bakaHome.switchComputer}
             settings={props.bakaHome.settings}
+            onOpenAutomations={(id) => props.onOpenAutomations?.({ rootId: id })}
             status={fitsTitleStatus() ? titleStatus() : null}
           />
         ) : !dropHint() && fitsTitleStatus() && titleStatus() ? (

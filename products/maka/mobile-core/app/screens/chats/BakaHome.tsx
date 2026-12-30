@@ -69,6 +69,7 @@ export function BakaTitle(props: {
   status?: string | null;
   settings: () => void;
   choose: (id: string) => void;
+  onOpenAutomations: (rootId: string) => void;
 }) {
   const name = () => hostById(props.rootId)?.hostName ?? 'Baka';
   const unreadElsewhere = computed(() => {
@@ -139,11 +140,15 @@ export function BakaTitle(props: {
               },
             ]
           : []),
+        ...(platform.os === 'ios' && hasAgentEndpoint(activeHostInfo(props.rootId))
+          ? [{ id: 'automations', label: tr('Automations'), icon: 'clock' }]
+          : []),
         { id: 'add', label: tr('Add Computer'), icon: 'plus' },
         { id: 'settings', label: tr('Me'), icon: 'person.crop.circle' },
       ]}
       onSelect={({ id }) => {
         if (id.startsWith('read:')) void markRead(id);
+        else if (id === 'automations') props.onOpenAutomations(props.rootId);
         else if (id === 'add') openAddComputerFlow();
         else if (id === 'settings') props.settings();
         else if (id !== props.rootId && hostById(id)) props.choose(id);
@@ -184,6 +189,7 @@ export function BakaHome(props: {
   settings: () => void;
   choose: (rootId: string) => void;
   open: (item: ScopedSession) => void;
+  onOpenAutomations: (rootId: string) => void;
   pending: () => void;
   chats: () => void;
 }) {
@@ -250,7 +256,12 @@ export function BakaHome(props: {
       animation="none"
       headerTitle={
         root() ? (
-          <BakaTitle rootId={root()!} choose={props.choose} settings={props.settings} />
+          <BakaTitle
+            rootId={root()!}
+            choose={props.choose}
+            settings={props.settings}
+            onOpenAutomations={props.onOpenAutomations}
+          />
         ) : undefined
       }
       ios={{
