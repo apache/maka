@@ -5687,6 +5687,10 @@ export interface ServiceMethods {
          */
         readThrough: number;
         /**
+         * Earliest unread direct answer across all pages, including outside this window.
+         */
+        firstUnreadWorkerSequence?: number | null;
+        /**
          * Latest `SendUser` text, bounded for list previews. Never internal model output.
          */
         preview: string;
@@ -6919,6 +6923,10 @@ export interface ServiceMethods {
          * Durable, monotonic acknowledgement of messages actually shown to the user.
          */
         readThrough: number;
+        /**
+         * Earliest unread direct answer across all pages, including outside this window.
+         */
+        firstUnreadWorkerSequence?: number | null;
         /**
          * Latest `SendUser` text, bounded for list previews. Never internal model output.
          */
@@ -8490,6 +8498,10 @@ export interface ServiceMethods {
          * Durable, monotonic acknowledgement of messages actually shown to the user.
          */
         readThrough: number;
+        /**
+         * Earliest unread direct answer across all pages, including outside this window.
+         */
+        firstUnreadWorkerSequence?: number | null;
         /**
          * Latest `SendUser` text, bounded for list previews. Never internal model output.
          */

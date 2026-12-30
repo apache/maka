@@ -2870,6 +2870,13 @@ export const contracts: {
                 format: 'uint64',
                 minimum: 0,
               },
+              firstUnreadWorkerSequence: {
+                description:
+                  'Earliest unread direct answer across all pages, including outside this window.',
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+              },
               preview: {
                 description:
                   'Latest `SendUser` text, bounded for list previews. Never internal model output.',
@@ -38901,6 +38908,13 @@ export const contracts: {
                 description:
                   'Durable, monotonic acknowledgement of messages actually shown to the user.',
                 type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              firstUnreadWorkerSequence: {
+                description:
+                  'Earliest unread direct answer across all pages, including outside this window.',
+                type: ['integer', 'null'],
                 format: 'uint64',
                 minimum: 0,
               },
@@ -77778,6 +77792,13 @@ export const contracts: {
                 description:
                   'Durable, monotonic acknowledgement of messages actually shown to the user.',
                 type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              firstUnreadWorkerSequence: {
+                description:
+                  'Earliest unread direct answer across all pages, including outside this window.',
+                type: ['integer', 'null'],
                 format: 'uint64',
                 minimum: 0,
               },
