@@ -248,12 +248,13 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
   const done = () => current() !== null && terminalGoal(current()!);
   const actions = computed((): MenuButtonItem[] => {
     const record = current();
-    if (!goal.view()?.enabled || !record || terminalGoal(record)) return [];
+    if (form() || !goal.view()?.enabled || !record || terminalGoal(record)) return [];
     const items: MenuButtonItem[] = [{ id: 'edit', label: tr('Edit Goal'), icon: 'pencil' }];
-    if (!limited()) items.push({ id: 'budget', label: tr('Edit Budget') });
+    if (!limited())
+      items.push({ id: 'budget', label: tr('Edit Budget'), icon: 'slider.horizontal.3' });
     if (!record.pending)
       items.push({ id: 'complete', label: tr('Mark Complete'), icon: 'checkmark' });
-    items.push({ id: 'cancel', label: tr('Cancel Goal'), destructive: true });
+    items.push({ id: 'cancel', label: tr('Cancel Goal'), icon: 'xmark.circle', destructive: true });
     // A native menu selection can arrive after the watched goal was replaced.
     return items.map((item) => ({ ...item, id: item.id + ':' + record.id }));
   });
@@ -292,6 +293,28 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
         testID: 'goal-close',
         onPress: rejectEdit,
       }}
+      formTrailing={
+        <If when={actions().length > 0}>
+          <MenuButton
+            testID="goal-actions"
+            accessibilityLabel={tr('More') + ' · ' + tr('Goal Details')}
+            disabled={disabled()}
+            items={actions().map((item) =>
+              item.destructive ? { id: 'finish', label: '', inline: true, items: [item] } : item,
+            )}
+            onSelect={selectAction}
+            class="disabled:opacity-40"
+            style={{
+              width: spacing.rowMinHeight,
+              height: spacing.rowMinHeight,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Icon name="more" size={18} color={token('glass-muted')} />
+          </MenuButton>
+        </If>
+      }
       confirm={
         creating()
           ? {
@@ -440,30 +463,9 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
         <If when={!form() && current()}>
           <View style={{ gap: spacing.sectionGap }}>
             <View style={{ gap: 8 }}>
-              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                <Text style={{ ...type.headline, flex: 1, color: token('foreground') }}>
-                  {goalStatus(current()!.status)}
-                </Text>
-                <If when={actions().length > 0}>
-                  <MenuButton
-                    testID="goal-actions"
-                    accessibilityLabel={tr('More') + ' · ' + tr('Goal Details')}
-                    disabled={disabled()}
-                    items={actions()}
-                    onSelect={selectAction}
-                    class="rounded-full disabled:opacity-40"
-                    style={{
-                      width: 48,
-                      height: 48,
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                    }}
-                    activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
-                  >
-                    <Icon name="more" size={18} color={token('glass-muted')} />
-                  </MenuButton>
-                </If>
-              </View>
+              <Text style={{ ...type.headline, color: token('foreground') }}>
+                {goalStatus(current()!.status)}
+              </Text>
               <Text style={{ ...type.body, color: token('foreground') }}>
                 {current()!.objective}
               </Text>
