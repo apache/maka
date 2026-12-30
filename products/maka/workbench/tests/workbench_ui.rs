@@ -106,6 +106,8 @@ mod rich_input_height;
 mod role_scheduled_tool_cards;
 #[path = "workbench_ui/room_composer_delivery.rs"]
 mod room_composer_delivery;
+#[path = "workbench_ui/room_find_recycle.rs"]
+mod room_find_recycle;
 #[path = "workbench_ui/room_join.rs"]
 mod room_join;
 #[path = "workbench_ui/room_non_first_page.rs"]

@@ -221,7 +221,7 @@ export function RoomMessageRow(props: {
     if (recycled) {
       pickerOpen.set(false);
       editFocused.set(false);
-      expanded.set(false);
+      if (!props.setExpanded) localExpanded.set(false);
       selection.clear();
       cancelHighlight?.();
       cancelHighlight = null;

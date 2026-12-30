@@ -706,15 +706,219 @@ async fn scan_step_group(
     }
     Ok((edge.1 == *target, edge))
 }
-fn chat_mode_allows_chunk(chunk: &wire::Chunk, mode: ui::HistorySearchChatMode) -> bool {
+#[derive(Clone, Copy)]
+pub(super) struct SearchQueryFilter<'a> {
+    pub(super) query: &'a str,
+    pub(super) case_sensitive: bool,
+    pub(super) whole_word: bool,
+}
+
+fn is_session_id_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn is_lower_hex_byte(b: u8) -> bool {
+    b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+}
+
+fn parse_session_reference_token(rest: &str) -> Option<(String, usize)> {
+    let bytes = rest.as_bytes();
+    if bytes.len() < 4 || bytes[0] != b'[' || (bytes[1] != b'@' && bytes[1] != b'#') {
+        return None;
+    }
+    let mut label = String::new();
+    label.push(bytes[1] as char);
+    let mut i = 2;
+    let mut label_chars = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\r' || b == b'\n' {
+            return None;
+        }
+        if b == b'\\' {
+            if i + 1 >= bytes.len() {
+                return None;
+            }
+            let next_char = rest[i + 1..].chars().next()?;
+            if next_char == '\r' || next_char == '\n' {
+                return None;
+            }
+            label.push(next_char);
+            label_chars += 1;
+            i += 1 + next_char.len_utf8();
+            continue;
+        }
+        if b == b']' {
+            break;
+        }
+        let ch = rest[i..].chars().next()?;
+        label.push(ch);
+        label_chars += 1;
+        i += ch.len_utf8();
+    }
+    if label_chars == 0 || !rest[i..].starts_with("](") {
+        return None;
+    }
+    let target_start = i + 2;
+    let after_open = &rest[target_start..];
+    let id_start = if after_open.starts_with("maka://session/") {
+        target_start + "maka://session/".len()
+    } else if let Some(after_root) = after_open.strip_prefix("maka://root/") {
+        if after_root.len() < 64
+            || !after_root.as_bytes()[..64]
+                .iter()
+                .all(|&b| is_lower_hex_byte(b))
+        {
+            return None;
+        }
+        if !after_root[64..].starts_with("/session/") {
+            return None;
+        }
+        target_start + "maka://root/".len() + 64 + "/session/".len()
+    } else {
+        return None;
+    };
+    let mut end = id_start;
+    while end < bytes.len() && is_session_id_byte(bytes[end]) {
+        end += 1;
+    }
+    if end == id_start || end >= bytes.len() || bytes[end] != b')' {
+        return None;
+    }
+    Some((label, end + 1))
+}
+
+/// Replaces inline session-reference tokens `[@Label](maka://session/...)` with their visible
+/// labels, mirroring `skillTokenVisibleText` in the workbench UI.
+fn skill_token_visible_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("](maka://") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out: Option<String> = None;
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    let bytes = text.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'['
+            && let Some((label, consumed)) = parse_session_reference_token(&text[i..])
+        {
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[cursor..i]);
+            buf.push_str(&label);
+            i += consumed;
+            cursor = i;
+            continue;
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[cursor..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(text),
+    }
+}
+
+fn fold_simple_unicode_case(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        for lower in ch.to_lowercase() {
+            match lower {
+                'ς' => out.push('σ'),
+                'ſ' => out.push('s'),
+                'K' => out.push('k'),
+                other => out.push(other),
+            }
+        }
+    }
+    out
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn has_word_boundaries(haystack: &str, start: usize, end: usize) -> bool {
+    let left_ok = haystack[..start]
+        .chars()
+        .next_back()
+        .is_none_or(|ch| !is_word_char(ch));
+    let right_ok = haystack[end..]
+        .chars()
+        .next()
+        .is_none_or(|ch| !is_word_char(ch));
+    left_ok && right_ok
+}
+
+fn text_matches_query(haystack: &str, filter: SearchQueryFilter<'_>) -> bool {
+    if filter.query.is_empty() {
+        return true;
+    }
+    if filter.case_sensitive {
+        return haystack
+            .match_indices(filter.query)
+            .any(|(start, matched)| {
+                !filter.whole_word || has_word_boundaries(haystack, start, start + matched.len())
+            });
+    }
+    let folded_haystack = fold_simple_unicode_case(haystack);
+    let folded_query = fold_simple_unicode_case(filter.query);
+    if folded_query.is_empty() {
+        return true;
+    }
+    folded_haystack
+        .match_indices(&folded_query)
+        .any(|(start, matched)| {
+            !filter.whole_word
+                || has_word_boundaries(&folded_haystack, start, start + matched.len())
+        })
+}
+
+fn chunk_matches_visible_chat_query(
+    chunk: &wire::Chunk,
+    filter: Option<SearchQueryFilter<'_>>,
+) -> bool {
+    let Some(filter) = filter else {
+        return true;
+    };
+    if chunk.role != wire::Role::User
+        || chunk.origin.is_some()
+        || chunk.field != wire::HistoryField::Body
+        || chunk.offset != 0
+        || chunk.total_bytes as usize != chunk.text.len()
+        || chunk.text.contains(['\r', '\n'])
+        || chunk.text.contains("![")
+    {
+        return true;
+    }
+    let visible = skill_token_visible_text(&chunk.text);
+    match visible {
+        std::borrow::Cow::Borrowed(_) => true,
+        std::borrow::Cow::Owned(ref visible_text) => text_matches_query(visible_text, filter),
+    }
+}
+
+fn chat_mode_allows_chunk(
+    chunk: &wire::Chunk,
+    mode: ui::HistorySearchChatMode,
+    filter: Option<SearchQueryFilter<'_>>,
+) -> bool {
     use maka_agent_facts::message::MessageOrigin;
     if chunk.tool.is_some() || chunk.source_citation {
         return false;
     }
-    match mode {
+    let role_allowed = match mode {
         ui::HistorySearchChatMode::Ordinary => match chunk.role {
             wire::Role::Compaction | wire::Role::ToolCall | wire::Role::ToolResult => false,
-            wire::Role::User => !matches!(chunk.origin, Some(MessageOrigin::Goal { .. })),
+            wire::Role::User => !matches!(
+                chunk.origin,
+                Some(
+                    MessageOrigin::Goal { .. }
+                        | MessageOrigin::Room { .. }
+                        | MessageOrigin::RoomSpace { .. }
+                )
+            ),
             _ => true,
         },
         ui::HistorySearchChatMode::Baka => match chunk.role {
@@ -725,7 +929,8 @@ fn chat_mode_allows_chunk(chunk: &wire::Chunk, mode: ui::HistorySearchChatMode) 
                 .is_none_or(|origin| matches!(origin, MessageOrigin::Session { .. })),
             _ => false,
         },
-    }
+    };
+    role_allowed && chunk_matches_visible_chat_query(chunk, filter)
 }
 
 pub(super) async fn search_anchor(
@@ -733,6 +938,7 @@ pub(super) async fn search_anchor(
     address: &wire::HistoryRowAddress,
     order: wire::HistoryOrder,
     chat_mode: Option<ui::HistorySearchChatMode>,
+    query_filter: Option<SearchQueryFilter<'_>>,
     cache: &mut Cache,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<Option<(wire::HistoryRowAddress, wire::HistoryOrder)>, String> {
@@ -772,7 +978,7 @@ pub(super) async fn search_anchor(
         .await?
         .row;
     if row.visible {
-        if chat_mode.is_some_and(|mode| !chat_mode_allows_chunk(&row.chunk, mode)) {
+        if chat_mode.is_some_and(|mode| !chat_mode_allows_chunk(&row.chunk, mode, query_filter)) {
             return Ok(None);
         }
         return Ok(Some((row.chunk.position, row.chunk.order)));
@@ -781,7 +987,7 @@ pub(super) async fn search_anchor(
         let first = unpaired_without_media(tree, &position, None, cache, stop)
             .await?
             .row;
-        if chat_mode.is_some_and(|mode| !chat_mode_allows_chunk(&first.chunk, mode)) {
+        if chat_mode.is_some_and(|mode| !chat_mode_allows_chunk(&first.chunk, mode, query_filter)) {
             return Ok(None);
         }
         return Ok(Some((first.chunk.position, first.chunk.order)));
@@ -2889,5 +3095,135 @@ mod tests {
         }
         assert_eq!(joined, raw);
         assert_eq!(expected_offset, raw.len() as u64);
+    }
+
+    #[test]
+    fn chat_mode_filter_excludes_room_origin_and_hidden_session_token_uris() {
+        use maka_agent_facts::{
+            durable::FactId,
+            history::{HistoryOrder, HistoryRowAddress},
+            message::MessageOrigin,
+            room::RoomAuthor,
+        };
+
+        let make_user_chunk = |text: &str, origin: Option<MessageOrigin>| wire::Chunk {
+            imported_turn: None,
+            order: HistoryOrder {
+                path: Vec::new(),
+                item_index: 0,
+            },
+            model_part: None,
+            source_citation: false,
+            citation: None,
+            citation_anchor: None,
+            has_references: false,
+            quotes: Vec::new(),
+            recommendations: None,
+            final_output: false,
+            reply_info: None,
+            final_answer: false,
+            model: None,
+            origin,
+            compaction: None,
+            timing: None,
+            folded_work: None,
+            work: None,
+            field: wire::HistoryField::Body,
+            message_id: Some("msg_1".into()),
+            run_id: None,
+            turn_id: Some("turn_1".into()),
+            timestamp: Some(1),
+            role: wire::Role::User,
+            position: HistoryRowAddress::Live {
+                sequence: 1,
+                fact: FactId::new(),
+                item_index: 0,
+            },
+            offset: 0,
+            total_bytes: text.len() as u64,
+            text: text.to_owned(),
+            tool: None,
+            attachments: Vec::new(),
+        };
+
+        // Room-originated user rows are hidden in Ordinary chat and must be excluded.
+        let room_chunk = make_user_chunk(
+            "room update needle",
+            Some(MessageOrigin::Room {
+                root_id: None,
+                session_id: "room_1".into(),
+                message_id: "rm_1".into(),
+                author: RoomAuthor::Human,
+                reply_to: None,
+                mentions: Vec::new(),
+                hop_count: None,
+            }),
+        );
+        assert!(!chat_mode_allows_chunk(
+            &room_chunk,
+            ui::HistorySearchChatMode::Ordinary,
+            None,
+        ));
+
+        let room_space_chunk = make_user_chunk(
+            "room space needle",
+            Some(MessageOrigin::RoomSpace {
+                room_id: "room_1".into(),
+                space_id: "space_1".into(),
+                seat_id: "seat_1".into(),
+            }),
+        );
+        assert!(!chat_mode_allows_chunk(
+            &room_space_chunk,
+            ui::HistorySearchChatMode::Ordinary,
+            None,
+        ));
+
+        // SkillMessage session reference chips must match visible labels, not hidden URIs.
+        let root_hex = "a".repeat(64);
+        let token_text = format!(
+            r"/skill:review check [@Design Doc](maka://session/sess_42) and [#Ops \[v2\]](maka://root/{root_hex}/session/ops_9)"
+        );
+        assert_eq!(
+            skill_token_visible_text(&token_text),
+            "/skill:review check @Design Doc and #Ops [v2]"
+        );
+        let token_chunk = make_user_chunk(&token_text, None);
+        assert!(!chat_mode_allows_chunk(
+            &token_chunk,
+            ui::HistorySearchChatMode::Ordinary,
+            Some(SearchQueryFilter {
+                query: "sess_42",
+                case_sensitive: false,
+                whole_word: false,
+            }),
+        ));
+        assert!(!chat_mode_allows_chunk(
+            &token_chunk,
+            ui::HistorySearchChatMode::Ordinary,
+            Some(SearchQueryFilter {
+                query: "maka://",
+                case_sensitive: false,
+                whole_word: false,
+            }),
+        ));
+        assert!(chat_mode_allows_chunk(
+            &token_chunk,
+            ui::HistorySearchChatMode::Ordinary,
+            Some(SearchQueryFilter {
+                query: "design doc",
+                case_sensitive: false,
+                whole_word: false,
+            }),
+        ));
+        assert!(chat_mode_allows_chunk(
+            &token_chunk,
+            ui::HistorySearchChatMode::Ordinary,
+            Some(SearchQueryFilter {
+                query: "#ops [v2]",
+                case_sensitive: false,
+                whole_word: false,
+            }),
+        ));
     }
 }

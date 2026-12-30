@@ -533,8 +533,43 @@ export function resolveActiveFindIndex<TTarget>(options: {
  * Matches NSH TextView's built-in amber highlight palette (`SEARCH_MATCH`) so
  * plain-text messages and Markdown TextViews share one visual language.
  */
+/**
+ * Finds a loaded match belonging specifically to the resolved remote target
+ * (`preferredRowId` when present, otherwise `preferredEntryKey`), returning -1
+ * instead of falling back to an unrelated message.
+ */
+export function findLoadedTargetIndex<TTarget>(options: {
+  items: readonly UnifiedFindItem<TTarget>[];
+  preferredEntryKey?: string | null;
+  preferredRowId?: string | null;
+  preferLastInPreferred?: boolean;
+}): number {
+  const { items, preferredEntryKey, preferredRowId, preferLastInPreferred } = options;
+  if (items.length === 0) return -1;
+  const findMatch = (predicate: (item: UnifiedFindItem<TTarget>) => boolean) => {
+    if (preferLastInPreferred) {
+      for (let i = items.length - 1; i >= 0; i -= 1) {
+        if (predicate(items[i]!)) return i;
+      }
+      return -1;
+    }
+    return items.findIndex(predicate);
+  };
+  if (preferredRowId) {
+    return findMatch((item) => item.kind === 'loaded' && item.match.rowId === preferredRowId);
+  }
+  if (preferredEntryKey) {
+    return findMatch((item) => item.kind === 'loaded' && item.match.entryKey === preferredEntryKey);
+  }
+  return -1;
+}
+
+/**
+ * Matches NSH TextView's built-in amber highlight palette (`SEARCH_MATCH`) so
+ * plain-text messages and Markdown TextViews share one visual language.
+ */
 export function searchMatchBackground(dark: boolean, current: boolean): string {
-  if (dark) return current ? 'rgba(217, 119, 6, 0.55)' : 'rgba(217, 119, 6, 0.25)';
+  if (dark) return current ? 'rgba(161, 73, 6, 0.55)' : 'rgba(161, 73, 6, 0.25)';
   return current ? 'rgba(251, 191, 36, 0.55)' : 'rgba(251, 191, 36, 0.25)';
 }
 

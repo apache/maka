@@ -5508,7 +5508,7 @@ fn alert_color(alert: Alert) -> AdaptiveColor {
 
 /// Search matches' background (the `Editor`'s amber), at 25%, the
 /// current one's at 55%.
-const SEARCH_MATCH: AdaptiveColor = AdaptiveColor::rgb(0xfbbf24, 0xd97706);
+const SEARCH_MATCH: AdaptiveColor = AdaptiveColor::rgb(0xfbbf24, 0xa14906);
 
 /// Highlighted text's background, at 40% (`==text==`, `<mark>`): a
 /// marker's yellow.

@@ -28,6 +28,7 @@ import {
   buildUnifiedFindItems,
   currentForPart,
   findLiteralRanges,
+  findLoadedTargetIndex,
   findQueryRanges,
   findTermRanges,
   highlightForPart,
@@ -524,4 +525,55 @@ test('skillTokenVisibleText aligns matching to visible chip labels and excludes 
   assert.equal(segments[2].visibleEnd, 31);
   assert.equal(segments[3].visibleStart, 31);
   assert.equal(segments[3].visibleEnd, visible.length);
+});
+
+test('findLoadedTargetIndex resolves only the revealed target and rejects unrelated fallbacks', () => {
+  const index = buildConversationFindIndex([
+    {
+      entryKey: 'process/turn_1',
+      ownerKey: 'row_other',
+      rowId: 'row_other',
+      segmentKey: 'markdown',
+      ranges: [{ start: 0, end: 6 }],
+    },
+    {
+      entryKey: 'row_target',
+      ownerKey: 'row_target',
+      rowId: 'row_target',
+      segmentKey: 'plain',
+      ranges: [
+        { start: 0, end: 6 },
+        { start: 12, end: 18 },
+      ],
+    },
+  ]);
+  const items = buildUnifiedFindItems(index.matches, [
+    { key: 'remote:1', placement: 'before', target: 'r1' },
+  ]);
+
+  assert.equal(
+    findLoadedTargetIndex({ items, preferredRowId: 'row_target', preferredEntryKey: 'row_target' }),
+    2,
+  );
+  assert.equal(
+    findLoadedTargetIndex({
+      items,
+      preferredRowId: 'row_target',
+      preferredEntryKey: 'row_target',
+      preferLastInPreferred: true,
+    }),
+    3,
+  );
+  // Missing rowId must return -1 even when preferredEntryKey matches a sibling row in the same group.
+  assert.equal(
+    findLoadedTargetIndex({
+      items,
+      preferredRowId: 'row_missing',
+      preferredEntryKey: 'process/turn_1',
+    }),
+    -1,
+  );
+  // Entry-only targets (such as Room or Baka outbox entries) resolve by entryKey and reject misses.
+  assert.equal(findLoadedTargetIndex({ items, preferredEntryKey: 'row_target' }), 2);
+  assert.equal(findLoadedTargetIndex({ items, preferredEntryKey: 'baka/missing' }), -1);
 });

@@ -65,12 +65,18 @@ pub(crate) async fn search(
             .await
             .map_err(|error| error.to_string())?;
         let mut matches = Vec::new();
+        let query_filter = source::SearchQueryFilter {
+            query: &request.query,
+            case_sensitive: request.case_sensitive,
+            whole_word: request.whole_word,
+        };
         for mut found in page.matches {
             if let Some((position, order)) = source::search_anchor(
                 &tree,
                 &found.position,
                 found.order,
                 input.chat_mode,
+                Some(query_filter),
                 &mut cache,
                 &scope.cancellation,
             )

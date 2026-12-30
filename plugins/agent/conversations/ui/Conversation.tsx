@@ -404,7 +404,7 @@ import { createConversationFindController } from '../../../../products/maka/work
 import {
   findQueryRanges,
   RowFindSegmentCache,
-  type BoundedPlainTextCache,
+  BoundedPlainTextCache,
   type FindMatchMode,
   type RemoteFindMatch,
   type SearchableSegment,
@@ -9555,15 +9555,80 @@ export function Conversation(props: ConversationProps) {
     }
   };
 
+  type LocalSearchableItem =
+    | { readonly kind: 'row'; readonly entryKey: string; readonly row: Row }
+    | { readonly kind: 'baka'; readonly entryKey: string; readonly turnId: string };
+
+  const locallySearchable = computed<{
+    readonly items: readonly LocalSearchableItem[];
+    readonly indexedHistoryKeys: ReadonlySet<string>;
+  }>(() => {
+    const items: LocalSearchableItem[] = [];
+    const indexedHistoryKeys = new Set<string>();
+    const seenRowIds = new Set<string>();
+    const pushRowItem = (entryKey: string, row: Row) => {
+      if (row.work) return;
+      const rowId = stableRowId(row);
+      if (seenRowIds.has(rowId)) return;
+      seenRowIds.add(rowId);
+      items.push({ kind: 'row', entryKey, row });
+      if (row.position && hasCompleteBody(row)) {
+        indexedHistoryKeys.add(historyRowKey(row.position, row.field));
+      }
+    };
+    const isOrdinary = ordinaryChat();
+    for (const item of display()) {
+      if (item.kind === 'row') {
+        const row = currentRow(item.rowId);
+        if (row) pushRowItem(item.key, row);
+      } else if (item.kind === 'baka') {
+        items.push({ kind: 'baka', entryKey: item.key, turnId: item.turnId });
+      } else if (item.kind === 'process') {
+        for (const member of item.group.members) {
+          if (member.kind !== 'row') continue;
+          const row = currentRow(member.rowId);
+          if (row) pushRowItem(item.key, row);
+        }
+      } else if (isOrdinary && item.kind === 'summary') {
+        const section = projectedSection(item.turnKey);
+        const turn = section?.turns.get(item.turnKey);
+        if (!section || !turn || turnExpanded(turn)) continue;
+        for (const entry of section.entries) {
+          if (entry.kind === 'process') {
+            if (entry.turnKey !== item.turnKey) continue;
+            for (const member of entry.members) {
+              if (member.kind !== 'row') continue;
+              const row = currentRow(member.rowId);
+              if (row) pushRowItem(entry.key, row);
+            }
+          } else {
+            const row = currentRow(entry.rowId);
+            if (!row) continue;
+            const rowTurn = historyTurnKey(row);
+            const isFoldedProcessRow =
+              entry.processTurnKey === item.turnKey && !turn.answerOutputIds.includes(entry.rowId);
+            const isFoldedFailure = row.role === 'failure' && rowTurn === item.turnKey;
+            if (!isFoldedProcessRow && !isFoldedFailure) continue;
+            pushRowItem(entry.key, row);
+          }
+        }
+      }
+    }
+    return { items, indexedHistoryKeys };
+  });
+
   const isDurableHistoryHitLoaded = (
     hit: AgentHistoryMatch,
     byKey: ReadonlyMap<string, Row>,
+    indexedKeys: ReadonlySet<string>,
   ): boolean => {
     if (hit.field !== 'body' && hit.field !== 'thinking' && hit.field !== 'failure_message') {
       return true;
     }
     const targetField = hit.field === 'thinking' ? 'thinking' : 'body';
-    const loaded = byKey.get(historyRowKey(hit.position, targetField));
+    const key = historyRowKey(hit.position, targetField);
+    if (!indexedKeys.has(key)) return false;
+    const loaded = byKey.get(key);
     if (!loaded || loaded.work) return false;
     if (hit.field === 'failure_message' && loaded.role !== 'failure') return false;
     return hasCompleteBody(loaded);
@@ -9591,6 +9656,7 @@ export function Conversation(props: ConversationProps) {
     const currentHistory = historyRows();
     const loadedByKey = currentHistory.byKey;
     const loadedRows = currentHistory.ordered;
+    const indexedHistoryKeys = locallySearchable().indexedHistoryKeys;
     let firstOrder: HistoryOrder | null = null;
     let firstVisibleAt: number | null = null;
     for (const row of loadedRows) {
@@ -9608,7 +9674,7 @@ export function Conversation(props: ConversationProps) {
           continue;
         }
         if (isBakaChat && hit.field === 'thinking') continue;
-        if (isDurableHistoryHitLoaded(hit, loadedByKey)) continue;
+        if (isDurableHistoryHitLoaded(hit, loadedByKey, indexedHistoryKeys)) continue;
         const placement: 'before' | 'after' =
           firstOrder && compareHistoryOrder(hit.order, firstOrder) < 0 ? 'before' : 'after';
         out.push({
@@ -9747,13 +9813,12 @@ export function Conversation(props: ConversationProps) {
         );
         for (const seg of cached) segments.push(seg);
       };
-      for (const item of display()) {
+      for (const item of locallySearchable().items) {
         if (item.kind === 'row') {
-          const row = currentRow(item.rowId);
-          if (row) pushRow(item.key, row);
-        } else if (item.kind === 'baka') {
+          pushRow(item.entryKey, item.row);
+        } else {
           for (const msg of baka.forTurn(item.turnId)) {
-            const cacheKey = `baka:${item.key}:${msg.sequence}`;
+            const cacheKey = `baka:${item.entryKey}:${msg.sequence}`;
             activeKeys.add(cacheKey);
             const cached = rowSegmentCache.getOrCompute(
               cacheKey,
@@ -9762,8 +9827,8 @@ export function Conversation(props: ConversationProps) {
               () => {
                 const local: SearchableSegment[] = [];
                 collectMarkdownSegments(
-                  item.key,
-                  item.key,
+                  item.entryKey,
+                  item.entryKey,
                   undefined,
                   msg.text,
                   false,
@@ -9781,12 +9846,6 @@ export function Conversation(props: ConversationProps) {
             );
             for (const seg of cached) segments.push(seg);
           }
-        } else if (item.kind === 'process') {
-          for (const member of item.group.members) {
-            if (member.kind !== 'row') continue;
-            const row = currentRow(member.rowId);
-            if (row) pushRow(item.key, row);
-          }
         }
       }
       rowSegmentCache.prune(activeKeys);
@@ -9803,13 +9862,19 @@ export function Conversation(props: ConversationProps) {
       historyFollowPaused.set(true);
       if (match.rowId) {
         const targetRow = currentRow(match.rowId);
-        if (
-          targetRow &&
-          (targetRow.role === 'user' ||
+        if (targetRow) {
+          const rowTurn = historyTurnKey(targetRow);
+          if (rowTurn !== undefined) {
+            const turn = projectedTurn(rowTurn);
+            if (turn) unfoldTurn(turn);
+          }
+          if (
+            targetRow.role === 'user' ||
             targetRow.role === 'thinking' ||
-            targetRow.field === 'thinking')
-        ) {
-          rowState(match.rowId).expanded.set(true);
+            targetRow.field === 'thinking'
+          ) {
+            rowState(match.rowId).expanded.set(true);
+          }
         }
         const entry = displayEntry(match.entryKey);
         if (entry?.kind === 'process') {
@@ -9935,7 +10000,20 @@ export function Conversation(props: ConversationProps) {
         if (!loadedMore || !isCurrent()) break;
         row = historyRows().byKey.get(targetKey);
       }
-      if (!row || !isCurrent()) return null;
+      if (!row || row.work || !isCurrent()) return null;
+      if (!hasCompleteBody(row)) {
+        const probe: SearchableSegment[] = [];
+        collectRowFindSegments(
+          stableRowId(row),
+          row,
+          find.query(),
+          'literal',
+          undefined,
+          new BoundedPlainTextCache(8),
+          probe,
+        );
+        if (probe.length === 0) return null;
+      }
       return revealHistoryRowInChat(row);
     },
     loadMoreRemote: async () => {
@@ -10038,9 +10116,10 @@ export function Conversation(props: ConversationProps) {
           });
           if (!alive || seq !== durableSearchSeq) return false;
           const loadedByKey = historyRows().byKey;
+          const indexedKeys = locallySearchable().indexedHistoryKeys;
           for (const hit of page.matches) {
             collected.push(hit);
-            if (!addedDisplayable && !isDurableHistoryHitLoaded(hit, loadedByKey)) {
+            if (!addedDisplayable && !isDurableHistoryHitLoaded(hit, loadedByKey, indexedKeys)) {
               addedDisplayable = true;
             }
           }

@@ -23,6 +23,7 @@ import {
   buildConversationFindIndex,
   buildUnifiedFindItems,
   currentForPart,
+  findLoadedTargetIndex,
   findQueryRanges,
   highlightForPart,
   rangesForPart,
@@ -232,31 +233,25 @@ export function createConversationFindController<TRemote = never>(
           restoreFailedIndex(previousIndex);
           return;
         }
-        if (resolved.rowId) preferredRowId = resolved.rowId;
-        if (resolved.entryKey) preferredEntryKey = resolved.entryKey;
         const items = unifiedItems();
-        if (items.length === 0) {
-          preferredEntryKey = null;
-          preferredRowId = null;
-          preferLastInPreferred = false;
-          return;
-        }
-        const next = resolveActiveFindIndex({
+        const next = findLoadedTargetIndex({
           items,
-          previous: previousMatch,
-          preferredEntryKey,
-          preferredRowId,
-          preferLastInPreferred,
+          preferredEntryKey: resolved.entryKey,
+          preferredRowId: resolved.rowId,
+          preferLastInPreferred: delta < 0,
         });
-        const item = next >= 0 ? (items[next] ?? null) : null;
         preferredEntryKey = null;
         preferredRowId = null;
         preferLastInPreferred = false;
-        findActiveIndex.set(next);
-        if (item?.kind === 'loaded') {
-          previousMatch = item.match;
-          revealLoadedMatch(item.match);
+        const item = next >= 0 ? (items[next] ?? null) : null;
+        if (item?.kind !== 'loaded') {
+          navigationFailed.set(true);
+          restoreFailedIndex(previousIndex);
+          return;
         }
+        findActiveIndex.set(next);
+        previousMatch = item.match;
+        revealLoadedMatch(item.match);
       })
       .catch((reason) => {
         if (!isCurrent()) return;
@@ -393,8 +388,11 @@ export function createConversationFindController<TRemote = never>(
             return;
           }
           if (!loadedMore) {
-            if (options.remoteFailed?.() || options.remoteHasMore?.()) {
+            if (options.remoteFailed?.()) {
               navigationFailed.set(true);
+              return;
+            }
+            if (options.remoteHasMore?.()) {
               return;
             }
           }
