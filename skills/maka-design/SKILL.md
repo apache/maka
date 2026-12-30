@@ -8,7 +8,7 @@ license: Apache-2.0
 
 Maka's UI architecture has five layers built on `@maka-agent/ui` and the host `UiContext.ui` runtime contract:
 
-1. **Semantic Foundations** (`@maka-agent/ui/tokens`): Pure `resolveTheme(look, environment, accessibility)`, OKLab color derivation, per-surface contrast auditing, type scale, and motion tokens.
+1. **Semantic Foundations** (`@maka-agent/ui/tokens`): Pure `resolveTheme(input: ResolveThemeInput = {})`, OKLab color derivation, per-surface contrast auditing, type scale, and motion tokens.
 2. **Visual Recipes**: 7-level semantic `SURFACE_LEVELS` (`canvas -> panel -> group -> sheet -> inline -> floating -> modal`), state overlay layering, mixed-polarity chrome, and concentric corner radii (`outer - inset`).
 3. **Components**: Orthogonal `Button` (`emphasis` x `tone`), `Surface`, `Section`, `ListRow`, `Switch`, `Select`, `SegmentedControl`, `TextField`, `ModalDialog`, `Popover`, `Menu`, `Tooltip`, `StatusDot`, `Pill`, `Badge`, `BadgeAnchor`, `EmptyState`, `Callout`.
 4. **Task Patterns**: Container-level interaction flows enforcing Single Primary CTA and loading/focus invariants (`SettingsPattern`, `ChoiceApprovalPattern`, `AsyncActionPattern`, `DestructiveActionPattern`, `CollectionPattern`, `InspectorPattern`, `AgentActivityPattern`).

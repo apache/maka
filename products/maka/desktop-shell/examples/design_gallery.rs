@@ -336,7 +336,13 @@ mod platform {
             ),
             CGSize::new(frame.size.width, frame.size.height),
         );
-        let win_id = window.windowNumber() as u32;
+        let raw_win_num = window.windowNumber();
+        if raw_win_num <= 0 {
+            return Err(format!(
+                "window has no valid WindowServer windowNumber ({raw_win_num})"
+            ));
+        }
+        let win_id = raw_win_num as u32;
         let mut values = [win_id as usize as *const std::ffi::c_void];
         // SAFETY: CFArray stores raw CGWindowID integer values without retain callbacks.
         let array = unsafe { CFArray::new(None, values.as_mut_ptr(), 1, std::ptr::null()) }
@@ -534,12 +540,16 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use super::*;
-    use nsh_platform_windows::{AppOptions, run_app_with_config};
+    use nsh_platform_windows::{AppOptions, quit_app, run_app_with_config};
 
     pub fn run(config: EngineConfig, opts: CliOptions) -> Result<ExitCode, String> {
         if opts.capture_dir.is_some() {
             return Err("--capture-dir is currently supported on macOS AppKit".into());
         }
+        config.host.handle("gallery.quit", |call| {
+            call.resolve(JsonValue::Null);
+            quit_app();
+        });
         let options = AppOptions {
             app_id: "org.apache.maka.design-gallery".into(),
             title: "Maka Design System Gallery".into(),
@@ -554,25 +564,33 @@ mod platform {
 #[cfg(target_os = "linux")]
 mod platform {
     use super::*;
-    use nsh_platform_linux::{AppOptions, AppSource, run_app};
+    use nsh_platform_linux::{AppOptions, AppSource, run_app, set_ui_sets};
 
     pub fn run(config: EngineConfig, opts: CliOptions) -> Result<ExitCode, String> {
         if opts.capture_dir.is_some() {
             return Err("--capture-dir is currently supported on macOS AppKit".into());
         }
+        let bundle = match config.app {
+            nsh_engine::App::Js(bundle) => bundle,
+            nsh_engine::App::Rust(_) => return Err("expected JS gallery bundle".into()),
+        };
+        set_ui_sets(config.ui_sets);
         let options = AppOptions {
             app_id: "org.apache.maka.design-gallery".into(),
             title: "Maka Design System Gallery".into(),
             size: (opts.width as i32, opts.height as i32),
-            min_size: Some((960, 640)),
+            limits: config.limits,
+            host: config.host,
             ..Default::default()
         };
-        let exit = run_app(AppSource::Bundle(config.bundle), options);
-        Ok(if exit == nsh_platform_linux::glib::ExitCode::SUCCESS {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        })
+        let exit = run_app(AppSource::Bundle(bundle), options);
+        Ok(
+            if exit == nsh_platform_linux::gtk4::glib::ExitCode::SUCCESS {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            },
+        )
     }
 }
 

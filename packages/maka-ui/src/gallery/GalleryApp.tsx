@@ -17,7 +17,18 @@
  * under the License.
  */
 
-import { Scroll, Text, View, computed, effect, host, platform, signal, type JSX } from 'nsh';
+import {
+  Scroll,
+  Text,
+  View,
+  cleanup,
+  computed,
+  effect,
+  host,
+  platform,
+  signal,
+  type JSX,
+} from 'nsh';
 import {
   Button,
   Divider,
@@ -128,8 +139,16 @@ export function GalleryApp(): JSX.Element {
     }),
   );
 
+  let toastTimer: ReturnType<typeof setTimeout> | null = null;
   const showToast: UiRuntimeContract<JSX.Element>['toast'] = (input) => {
+    if (toastTimer !== null) {
+      clearTimeout(toastTimer);
+    }
     toastText.set(input.title ?? input.message ?? 'Action completed');
+    toastTimer = setTimeout(() => {
+      toastTimer = null;
+      toastText.set(null);
+    }, 2800);
   };
 
   const uiRuntime: UiRuntimeContract<JSX.Element> = {
@@ -161,8 +180,10 @@ export function GalleryApp(): JSX.Element {
   };
 
   // Host replay bridge for deterministic 2x native AppKit screenshot capture.
+  let renderedTimer: ReturnType<typeof setTimeout> | null = null;
+  let stopHostListener: (() => void) | undefined;
   if (typeof host?.on === 'function') {
-    host.on<GalleryHostCommand>('gallery.setState', (cmd) => {
+    stopHostListener = host.on<GalleryHostCommand>('gallery.setState', (cmd) => {
       if (cmd && typeof cmd === 'object') {
         if (cmd.lookId) lookId.set(parseLookId(cmd.lookId));
         if (cmd.scheme) scheme.set(parseScheme(cmd.scheme));
@@ -173,7 +194,11 @@ export function GalleryApp(): JSX.Element {
         if (cmd.section) activeSection.set(parseSectionId(cmd.section));
       }
       const seq = cmd?.seq ?? 0;
-      setTimeout(() => {
+      if (renderedTimer !== null) {
+        clearTimeout(renderedTimer);
+      }
+      renderedTimer = setTimeout(() => {
+        renderedTimer = null;
         try {
           host.post('gallery.rendered', {
             seq,
@@ -189,6 +214,18 @@ export function GalleryApp(): JSX.Element {
       }, 80);
     });
   }
+
+  cleanup(() => {
+    stopHostListener?.();
+    if (renderedTimer !== null) {
+      clearTimeout(renderedTimer);
+      renderedTimer = null;
+    }
+    if (toastTimer !== null) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+  });
 
   effect(() => {
     const currentSection = activeSection();
@@ -464,7 +501,7 @@ export function GalleryApp(): JSX.Element {
                 testID="gallery-reduced-motion-toggle"
                 icon={reducedMotion() ? 'pause' : 'play'}
                 size="sm"
-                emphasis={reducedMotion() ? 'subtle' : 'quiet'}
+                emphasis={reducedMotion() ? 'default' : 'subtle'}
                 label={reducedMotion() ? 'Reduced motion enabled' : 'Motion enabled'}
                 tooltip={reducedMotion() ? 'Reduced motion ON' : 'Standard motion'}
                 onPress={() => reducedMotion.set(!reducedMotion())}

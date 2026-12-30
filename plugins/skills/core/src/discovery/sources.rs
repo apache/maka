@@ -158,5 +158,13 @@ mod tests {
         assert!(generated_index.contains("ds.pattern.settings-instant-vs-draft"));
         assert!(generated_index.contains("ds.pattern.destructive-undo-vs-confirm"));
         assert!(generated_index.contains("ds.runtime.plugin-ui-contract"));
+        assert!(
+            generated_index.contains("[foundations-and-recipes.md](foundations-and-recipes.md)")
+        );
+        assert!(generated_index.contains("[task-patterns.md](task-patterns.md)"));
+        assert!(
+            !generated_index.contains("(references/"),
+            "references/index.md must use sibling relative links without a duplicate references/ prefix"
+        );
     }
 }

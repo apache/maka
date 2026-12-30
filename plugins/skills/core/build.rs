@@ -452,8 +452,9 @@ fn build_design_index(root: &Path, files: &mut BTreeMap<String, PathBuf>) {
             .map(|s| format!("`{s}`"))
             .collect::<Vec<_>>()
             .join(", ");
+        let relative_link = reference.strip_prefix("references/").unwrap_or(reference);
         index.push_str(&format!(
-            "| `{id}` | `{layer}` | `{kind}` | {title} | [{reference}]({reference}) | {scenario_list} |\n"
+            "| `{id}` | `{layer}` | `{kind}` | {title} | [{relative_link}]({relative_link}) | {scenario_list} |\n"
         ));
         details.push_str(&format!(
             "\n### `{id}` (`{kind}` · `{layer}`)\n\n\
@@ -464,7 +465,7 @@ fn build_design_index(root: &Path, files: &mut BTreeMap<String, PathBuf>) {
              - **Skip when**: {}\n\
              - **Public exports (`@maka-agent/ui`)**: {export_list}\n\
              - **Gallery scenarios**: {scenario_list}\n\
-             - **Reference**: [{reference}]({reference})\n",
+             - **Reference**: [{relative_link}]({relative_link})\n",
             symptoms.join("; "),
             signals.join("; "),
             skip.join("; "),

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Text, View, signal, type JSX, type ViewStyle } from 'nsh';
+import { Text, View, cleanup, signal, type JSX, type ViewStyle } from 'nsh';
 import {
   AgentActivityPattern,
   AsyncActionPattern,
@@ -139,15 +139,34 @@ function ScenarioCard(props: {
         >
           {props.subtitle}
         </Text>
-        <Text
+        <View
           style={{
-            fontSize: theme().typography.scaledFontSizes.caption,
-            color: theme().colors.muted,
-            fontFamily: fontFamilies.mono,
+            flexDirection: 'row',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            columnGap: 8,
+            rowGap: 2,
           }}
         >
-          {props.id} · {props.decisionId}
-        </Text>
+          <Text
+            style={{
+              fontSize: theme().typography.scaledFontSizes.caption,
+              color: theme().colors.muted,
+              fontFamily: fontFamilies.mono,
+            }}
+          >
+            {props.id}
+          </Text>
+          <Text
+            style={{
+              fontSize: theme().typography.scaledFontSizes.caption,
+              color: theme().colors.muted,
+              fontFamily: fontFamilies.mono,
+            }}
+          >
+            {props.decisionId}
+          </Text>
+        </View>
       </View>
       <Divider />
       {props.children}
@@ -1144,24 +1163,24 @@ export function ComponentsSection(): JSX.Element {
             decisionId="ds.component.status-and-badge-ruler"
           >
             <View style={{ gap: 10 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <StatusDot tone="accent" />
+                <StatusDot tone="success" />
+                <StatusDot tone="warning" />
+                <StatusDot tone="danger" />
+                <StatusDot tone="muted" ring />
+                <Text
+                  style={{
+                    fontSize: theme().typography.scaledFontSizes.caption,
+                    color: theme().colors.muted,
+                  }}
+                >
+                  {STATUS_DOT_SIZE} pt canonical status dots
+                </Text>
+              </View>
               <View
-                style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}
+                style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}
               >
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                  <StatusDot tone="accent" />
-                  <StatusDot tone="success" />
-                  <StatusDot tone="warning" />
-                  <StatusDot tone="danger" />
-                  <StatusDot tone="muted" ring />
-                  <Text
-                    style={{
-                      fontSize: theme().typography.scaledFontSizes.caption,
-                      color: theme().colors.muted,
-                    }}
-                  >
-                    {STATUS_DOT_SIZE} pt canonical
-                  </Text>
-                </View>
                 <Pill label="Neutral" tone="neutral" size="sm" />
                 <Pill label="Accent" tone="accent" size="sm" />
                 <Pill label="Success" tone="success" size="sm" />
@@ -1279,7 +1298,7 @@ export function PatternsSection(): JSX.Element {
   // 1. SettingsPattern (instant + draft)
   const instantEnabled = signal(true);
   const draftState = signal({
-    value: 'claude-sonnet-4',
+    value: 'maka-default-model',
     dirty: false,
     saving: false,
     error: null as string | null,
@@ -1289,7 +1308,7 @@ export function PatternsSection(): JSX.Element {
   let shouldFailSave = false;
   const draftCtrl = createSettingsController({
     mode: 'draft',
-    initialValue: 'claude-sonnet-4',
+    initialValue: 'maka-default-model',
     onSave: async () => {
       if (shouldFailSave) {
         shouldFailSave = false;
@@ -1305,6 +1324,27 @@ export function PatternsSection(): JSX.Element {
 
   // 3. AsyncActionPattern
   let asyncFailFirst = true;
+  let disposed = false;
+  const asyncTimers = new Set<ReturnType<typeof setTimeout>>();
+  const waitMs = (ms: number): Promise<boolean> =>
+    new Promise((resolve) => {
+      if (disposed) {
+        resolve(false);
+        return;
+      }
+      const handle = setTimeout(() => {
+        asyncTimers.delete(handle);
+        resolve(!disposed);
+      }, ms);
+      asyncTimers.add(handle);
+    });
+  cleanup(() => {
+    disposed = true;
+    for (const handle of asyncTimers) {
+      clearTimeout(handle);
+    }
+    asyncTimers.clear();
+  });
   const asyncLog = signal('idle');
 
   // 4. DestructiveActionPattern
@@ -1391,7 +1431,7 @@ export function PatternsSection(): JSX.Element {
                     label="Stage Draft Edit"
                     emphasis="subtle"
                     size="sm"
-                    onPress={() => draftCtrl.update('gpt-5.2-codex')}
+                    onPress={() => draftCtrl.update('maka-reasoning-model')}
                   />
                   <Button
                     testID="gallery-settings-fail-next"
@@ -1477,14 +1517,14 @@ export function PatternsSection(): JSX.Element {
             workingMessage="Uploading verified tokens…"
             onRun={async (reporter) => {
               reporter.setProgress(0.35, 'Validating contrast matrix…');
-              await new Promise((resolve) => setTimeout(resolve, 340));
+              if (!(await waitMs(340))) return;
               if (asyncFailFirst) {
                 asyncFailFirst = false;
                 asyncLog.set('failed-retryable');
                 throw new Error('Snapshot upload timed out (click Retry to succeed)');
               }
               reporter.setProgress(0.9, 'Finalizing snapshot…');
-              await new Promise((resolve) => setTimeout(resolve, 180));
+              if (!(await waitMs(180))) return;
               asyncLog.set('synced');
             }}
           />

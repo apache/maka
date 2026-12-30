@@ -25,7 +25,7 @@ A 5-layer native design system for Maka workbench surfaces, first-party plugins,
 
 | Layer | Module / Path | Responsibility |
 | --- | --- | --- |
-| **Layer 1 · Semantic Foundations** | `@maka-agent/ui/tokens` (`src/tokens/`) | Pure `resolveTheme(look, environment, accessibility)`, OKLab color math, per-surface contrast audit (`auditThemeContrast`), `FONT_SIZES`, `MOTION_TOKENS`, 9 preset `Look`s |
+| **Layer 1 · Semantic Foundations** | `@maka-agent/ui/tokens` (`src/tokens/`) | Pure `resolveTheme(input: ResolveThemeInput = {})`, OKLab color math, per-surface contrast audit (`auditThemeContrast`), `FONT_SIZES`, `MOTION_TOKENS`, 9 preset `Look`s |
 | **Layer 2 · Visual Recipes** | `@maka-agent/ui/tokens` (`src/tokens/recipes.ts`) | 7-level `SURFACE_LEVELS` (`canvas -> panel -> group -> sheet -> inline -> floating -> modal`), state overlays, mixed-polarity dark sidebar (`sideMarkPalette`), concentric radii (`concentricRadius`) |
 | **Layer 3 · Core Components** | `@maka-agent/ui` (`src/components/`, `src/runtime/`) | Unified `UiContext.ui` (`MakaUiProvider`, `useResolvedTheme`, `UiIcon`), orthogonal `Button` / `IconButton`, `Surface`, `Section`, `ListRow`, `Switch`, `Select`, `SegmentedControl`, `TextField`, `ModalDialog`, `Popover`, `Menu`, `Tooltip`, `StatusDot`, `Pill`, `Badge`, `BadgeAnchor`, `Callout`, `EmptyState` |
 | **Layer 4 · Task Patterns** | `@maka-agent/ui` (`src/patterns/`) | Container-enforced Single Primary CTA (`TaskPatternScope`, `PatternActionBar`) + all 7 task patterns: `SettingsPattern`, `ChoiceApprovalPattern`, `AsyncActionPattern`, `DestructiveActionPattern`, `CollectionPattern`, `InspectorPattern`, `AgentActivityPattern` |

@@ -18,8 +18,8 @@
  */
 
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import {
   GALLERY_CAPTURE_PRESETS,
@@ -32,28 +32,95 @@ import { auditThemeContrast, lookIds, resolveTheme } from '../src/tokens/index.t
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..');
 const SKILL_DIR = join(REPO_ROOT, 'skills/maka-design');
-const MAKA_UI_SRC = join(REPO_ROOT, 'packages/maka-ui/src');
+const MAKA_UI_BARREL = join(REPO_ROOT, 'packages/maka-ui/src/index.ts');
+const DESIGN_GALLERY_RS = join(REPO_ROOT, 'products/maka/desktop-shell/examples/design_gallery.rs');
 
-function collectExportedSymbols(dir) {
+/**
+ * Walks real TypeScript barrel exports starting from `entryFile`, following
+ * `export * from '...'`, `export [type] { ... } from '...'`, and direct declarations.
+ * Any symbol exported in an internal file but omitted from `src/index.ts` will NOT appear.
+ */
+function collectBarrelExports(entryFile, visited = new Set()) {
+  const abs = resolve(entryFile);
+  if (visited.has(abs)) return new Set();
+  visited.add(abs);
+  assert.ok(existsSync(abs), 'missing barrel source file: ' + abs);
+
+  const src = readFileSync(abs, 'utf8');
   const exported = new Set();
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      if (entry.name === 'gallery') continue;
-      for (const sym of collectExportedSymbols(full)) exported.add(sym);
-    } else if (/\.tsx?$/.test(entry.name) && entry.name !== 'index.ts') {
-      const src = readFileSync(full, 'utf8');
-      for (const match of src.matchAll(
-        /^export\s+(?:async\s+)?(?:function|const|class|type|interface|enum)\s+([A-Za-z0-9_]+)/gm,
-      )) {
-        exported.add(match[1]);
-      }
+  const dir = dirname(abs);
+
+  // Direct declarations: export function/const/class/type/interface/enum Foo
+  for (const match of src.matchAll(
+    /^export\s+(?:async\s+)?(?:function|const|let|var|class|type|interface|enum)\s+([A-Za-z0-9_]+)/gm,
+  )) {
+    exported.add(match[1]);
+  }
+
+  // Wildcard re-exports: export * from './sub/index.ts'
+  for (const match of src.matchAll(/^export\s+\*\s+from\s+['"]([^'"]+)['"]/gm)) {
+    const target = resolve(dir, match[1]);
+    for (const sym of collectBarrelExports(target, visited)) {
+      exported.add(sym);
     }
   }
+
+  // Named local/re-exported lists: export [type] { a, b as c } [from '...']
+  for (const match of src.matchAll(
+    /^export\s+(?:type\s+)?\{([^}]+)\}(?:\s+from\s+['"]([^'"]+)['"])?/gm,
+  )) {
+    const fromSpec = match[2];
+    const upstream = fromSpec ? collectBarrelExports(resolve(dir, fromSpec), visited) : null;
+    for (const rawItem of match[1].split(',')) {
+      const cleaned = rawItem.replace(/^\s*type\s+/, '').trim();
+      if (!cleaned) continue;
+      const parts = cleaned.split(/\s+as\s+/);
+      const original = parts[0].trim();
+      const alias = (parts[1] ?? parts[0]).trim();
+      if (upstream) {
+        assert.ok(
+          upstream.has(original),
+          abs + ' re-exports missing symbol ' + original + ' from ' + fromSpec,
+        );
+      }
+      exported.add(alias);
+    }
+  }
+
   return exported;
 }
 
-test('skills/maka-design/decisions.json matches real @maka-agent/ui exports, Gallery scenarios, and bundled references (zero three-way drift)', () => {
+function parseRustCapturePresets(rustSource) {
+  const blockMatch = rustSource.match(
+    /const CAPTURE_PRESETS:\s*&\[CapturePreset\]\s*=\s*&\[([\s\S]*?)\n\s*\];/,
+  );
+  assert.ok(blockMatch, 'CAPTURE_PRESETS definition not found in design_gallery.rs');
+  const presets = [];
+  for (const item of blockMatch[1].matchAll(/CapturePreset\s*\{([\s\S]*?)\}/g)) {
+    const body = item[1];
+    const strField = (name) => {
+      const m = body.match(new RegExp(name + ':\\s*"([^"]+)"'));
+      assert.ok(m, 'missing string field ' + name + ' in CapturePreset');
+      return m[1];
+    };
+    const boolField = (name) => {
+      const m = body.match(new RegExp(name + ':\\s*(true|false)'));
+      assert.ok(m, 'missing bool field ' + name + ' in CapturePreset');
+      return m[1] === 'true';
+    };
+    presets.push({
+      filename: strField('filename'),
+      section: strField('section'),
+      lookId: strField('look'),
+      scheme: strField('scheme'),
+      highContrast: boolField('high_contrast'),
+      sidebarPolarity: strField('sidebar'),
+    });
+  }
+  return presets;
+}
+
+test('skills/maka-design/decisions.json matches real @maka-agent/ui barrel exports, Gallery scenarios, and bundled references (zero three-way drift)', () => {
   const raw = readFileSync(join(SKILL_DIR, 'decisions.json'), 'utf8');
   const doc = JSON.parse(raw);
   assert.equal(doc.schemaVersion, 1);
@@ -65,7 +132,8 @@ test('skills/maka-design/decisions.json matches real @maka-agent/ui exports, Gal
   );
   assert.ok(Array.isArray(doc.decisions) && doc.decisions.length >= 15);
 
-  const realExports = collectExportedSymbols(MAKA_UI_SRC);
+  const barrelExports = collectBarrelExports(MAKA_UI_BARREL);
+  assert.ok(barrelExports.size > 100, 'expected substantial public barrel export surface');
   const realScenarioIds = new Set(GALLERY_SCENARIO_IDS);
   const buildRs = readFileSync(join(REPO_ROOT, 'plugins/skills/core/build.rs'), 'utf8');
   const asfHeaders = readFileSync(join(REPO_ROOT, 'scripts/asf-license-headers.mjs'), 'utf8');
@@ -133,8 +201,11 @@ test('skills/maka-design/decisions.json matches real @maka-agent/ui exports, Gal
     );
     for (const sym of decision.exports) {
       assert.ok(
-        realExports.has(sym),
-        'decision ' + decision.id + ' references nonexistent @maka-agent/ui export ' + sym,
+        barrelExports.has(sym),
+        'decision ' +
+          decision.id +
+          ' references symbol not exported by packages/maka-ui/src/index.ts: ' +
+          sym,
       );
     }
 
@@ -166,8 +237,11 @@ test('skills/maka-design/decisions.json matches real @maka-agent/ui exports, Gal
     }
     for (const sym of scenario.exports) {
       assert.ok(
-        realExports.has(sym),
-        'Gallery scenario ' + scenario.id + ' links unknown @maka-agent/ui export ' + sym,
+        barrelExports.has(sym),
+        'Gallery scenario ' +
+          scenario.id +
+          ' links symbol not exported by packages/maka-ui/src/index.ts: ' +
+          sym,
       );
     }
     assert.ok(
@@ -211,6 +285,24 @@ test('skills/maka-design/decisions.json matches real @maka-agent/ui exports, Gal
       assert.ok(seenDecisionIds.has(match[1]), file + ' cites unknown decision ID ' + match[1]);
     }
   }
+});
+
+test('Rust design_gallery.rs CAPTURE_PRESETS stay 100% in sync with TS GALLERY_CAPTURE_PRESETS', () => {
+  const rustSource = readFileSync(DESIGN_GALLERY_RS, 'utf8');
+  const rustPresets = parseRustCapturePresets(rustSource);
+  const tsPresets = GALLERY_CAPTURE_PRESETS.map((p) => ({
+    filename: p.filename,
+    section: p.state.section,
+    lookId: p.state.lookId,
+    scheme: p.state.scheme,
+    highContrast: p.state.highContrast,
+    sidebarPolarity: p.state.sidebarPolarity,
+  }));
+  assert.deepEqual(
+    rustPresets,
+    tsPresets,
+    'CAPTURE_PRESETS in products/maka/desktop-shell/examples/design_gallery.rs drifted from GALLERY_CAPTURE_PRESETS in scenarios.ts',
+  );
 });
 
 test('Gallery presets and all 108 Look x scheme x sidebar polarity x contrast combinations pass WCAG contrast audit', () => {
