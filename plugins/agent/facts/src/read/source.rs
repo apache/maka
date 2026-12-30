@@ -18,11 +18,11 @@
  */
 
 use super::{
-    IncrementalPageResult, IncrementalPageScan, PageBudget, ReadMetadata, ReadPage, ReadRequest,
-    StreamPosition, TextPageScan,
+    DEFAULT_COMPACT_BODY_BYTES, IncrementalPageResult, IncrementalPageScan, PageBudget,
+    ReadMetadata, ReadPage, ReadRequest, StreamPosition, TextPageScan,
 };
 use crate::model::prompt_source::source::{
-    self as pull, JsonSource, SourceBudget, SourceBytes, TextEncoding, TextSource,
+    self as pull, ByteCursor, JsonSource, SourceBudget, SourceBytes,
     json::{self, JsonKind, JsonValue},
 };
 use serde_json::Value;
@@ -38,17 +38,10 @@ pub async fn projection_page(
     budget: Arc<dyn SourceBudget>,
     stop: &CancellationToken,
 ) -> io::Result<ReadPage> {
-    projection_page_with_budget_and_prefix(
-        projection,
-        tool_name,
-        request,
-        PageBudget::SerializedPage(max_chars),
-        0,
-        budget,
-        stop,
-    )
-    .await
-    .map(|(page, _, _)| page)
+    PageSource::projection(projection, tool_name, &budget)
+        .await?
+        .page(request, max_chars, budget, stop)
+        .await
 }
 
 pub(crate) async fn projection_page_with_budget_and_prefix(
@@ -60,7 +53,8 @@ pub(crate) async fn projection_page_with_budget_and_prefix(
     budget: Arc<dyn SourceBudget>,
     stop: &CancellationToken,
 ) -> io::Result<(ReadPage, Option<String>, String)> {
-    let (parts, metadata) = projection_parts(projection, tool_name, &budget).await?;
+    let PageSource { parts, metadata } =
+        PageSource::projection(projection, tool_name, &budget).await?;
     page_with_budget_and_prefix(
         parts,
         metadata,
@@ -81,30 +75,173 @@ pub async fn json_page(
     budget: Arc<dyn SourceBudget>,
     stop: &CancellationToken,
 ) -> io::Result<ReadPage> {
-    let value = json::inspect(&source, budget.clone()).await?;
-    let (parts, metadata) = display(value, source.into_bytes(), tool_name, &budget).await?;
-    page(parts, metadata, request, max_chars, budget, stop).await
+    PageSource::json(source, tool_name, &budget)
+        .await?
+        .page(request, max_chars, budget, stop)
+        .await
 }
 
-async fn page(
+pub struct PageSource {
     parts: Vec<SourceBytes>,
     metadata: Option<ReadMetadata>,
-    request: &ReadRequest,
-    max_chars: usize,
+}
+
+impl PageSource {
+    pub async fn projection(
+        source: JsonSource,
+        tool_name: &str,
+        budget: &Arc<dyn SourceBudget>,
+    ) -> io::Result<Self> {
+        let (parts, metadata) = projection_parts(source, tool_name, budget).await?;
+        Ok(Self { parts, metadata })
+    }
+
+    pub async fn json(
+        source: JsonSource,
+        tool_name: &str,
+        budget: &Arc<dyn SourceBudget>,
+    ) -> io::Result<Self> {
+        let value = json::inspect(&source, budget.clone()).await?;
+        let (parts, metadata) = display(value, source.into_bytes(), tool_name, budget).await?;
+        Ok(Self { parts, metadata })
+    }
+
+    pub async fn page(
+        self,
+        request: &ReadRequest,
+        max_chars: usize,
+        budget: Arc<dyn SourceBudget>,
+        stop: &CancellationToken,
+    ) -> io::Result<ReadPage> {
+        page_with_budget_and_prefix(
+            self.parts,
+            self.metadata,
+            request,
+            PageBudget::SerializedPage(max_chars),
+            0,
+            budget,
+            stop,
+        )
+        .await
+        .map(|(page, _, _)| page)
+    }
+
+    pub fn into_stream(self, budget: Arc<dyn SourceBudget>) -> IncrementalSourceStream {
+        IncrementalSourceStream::new(self.parts, self.metadata, budget)
+    }
+}
+
+const PAGE_CHUNK_BYTES: usize = 32 * 1024;
+
+pub struct IncrementalSourceStream {
+    parts: std::vec::IntoIter<SourceBytes>,
+    cursor: Option<Box<dyn ByteCursor>>,
+    position: StreamPosition,
+    unread: Vec<u8>,
     budget: Arc<dyn SourceBudget>,
-    stop: &CancellationToken,
-) -> io::Result<ReadPage> {
-    page_with_budget_and_prefix(
-        parts,
-        metadata,
-        request,
-        PageBudget::SerializedPage(max_chars),
-        0,
-        budget,
-        stop,
-    )
-    .await
-    .map(|(page, _, _)| page)
+    metadata: Option<ReadMetadata>,
+    part_started: bool,
+    previous: bool,
+}
+
+impl IncrementalSourceStream {
+    pub fn new(
+        parts: Vec<SourceBytes>,
+        metadata: Option<ReadMetadata>,
+        budget: Arc<dyn SourceBudget>,
+    ) -> Self {
+        let mut parts = parts.into_iter();
+        Self {
+            cursor: parts.next().map(|part| part.open(budget.clone())),
+            parts,
+            position: StreamPosition::default(),
+            unread: Vec::with_capacity(PAGE_CHUNK_BYTES + DEFAULT_COMPACT_BODY_BYTES + 4),
+            budget,
+            metadata,
+            part_started: false,
+            previous: false,
+        }
+    }
+
+    pub fn position(&self) -> StreamPosition {
+        self.position
+    }
+
+    pub async fn next_page(
+        &mut self,
+        request: &ReadRequest,
+        digest: &str,
+        max_chars: usize,
+        stop: &CancellationToken,
+    ) -> io::Result<ReadPage> {
+        let budget = max_chars.saturating_sub(metadata_overhead(self.metadata.as_ref())?);
+        let mut page = IncrementalUtf8Page::new(request, budget, digest, self.position)
+            .map_err(io::Error::other)?;
+        page.reject_nul = false;
+        let mut window_start = self.position.byte;
+        page.push(&self.unread)?;
+        let mut buffer = None;
+        while !page.is_satisfied()
+            && let Some(cursor) = &mut self.cursor
+        {
+            check_stop(stop)?;
+            let read = cursor
+                .read_chunk(match buffer.take() {
+                    Some(buffer) => buffer,
+                    None => self.budget.allocate(PAGE_CHUNK_BYTES).await?,
+                })
+                .await?;
+            let old_len = self.unread.len();
+            if read.bytes_read != 0 {
+                if !self.part_started && self.previous {
+                    self.unread.push(b'\n');
+                }
+                self.unread
+                    .extend_from_slice(&read.buffer.as_ref()[..read.bytes_read]);
+                page.push(&self.unread[old_len..])?;
+                self.part_started = true;
+                self.previous = true;
+            }
+            buffer = Some(read.buffer);
+            if read.eof {
+                self.cursor = self.parts.next().map(|part| part.open(self.budget.clone()));
+                self.part_started = false;
+            }
+            let keep_from = page.scan.start_byte().unwrap_or_else(|| page.byte_offset());
+            self.unread.drain(..keep_from - window_start);
+            window_start = keep_from;
+        }
+        check_stop(stop)?;
+        let mut result = page
+            .finish(self.cursor.is_none())
+            .map_err(io::Error::other)?;
+        if let Some(next) = result.next_cursor {
+            self.unread.drain(..next.byte - window_start);
+            self.position = next;
+        } else {
+            self.unread.clear();
+        }
+        result.page.metadata.clone_from(&self.metadata);
+        Ok(result.page)
+    }
+}
+
+fn metadata_overhead(metadata: Option<&ReadMetadata>) -> io::Result<usize> {
+    metadata
+        .map(serde_json::to_string)
+        .transpose()
+        .map(|value| value.map_or(0, |value| value.encode_utf16().count() + 12))
+        .map_err(io::Error::other)
+}
+
+fn check_stop(stop: &CancellationToken) -> io::Result<()> {
+    if stop.is_cancelled() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "tool call was cancelled",
+        ));
+    }
+    Ok(())
 }
 
 async fn page_with_budget_and_prefix(
@@ -116,12 +253,7 @@ async fn page_with_budget_and_prefix(
     budget: Arc<dyn SourceBudget>,
     stop: &CancellationToken,
 ) -> io::Result<(ReadPage, Option<String>, String)> {
-    let overhead = metadata
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(io::Error::other)?
-        .map_or(0, |value| value.encode_utf16().count() + 12);
+    let overhead = metadata_overhead(metadata.as_ref())?;
     let adjusted_budget = match page_budget {
         PageBudget::SerializedPage(limit) => {
             PageBudget::SerializedPage(limit.saturating_sub(overhead))
@@ -135,15 +267,13 @@ async fn page_with_budget_and_prefix(
     let mut previous = false;
     for bytes in parts {
         let mut cursor = bytes.open(budget.clone());
-        let mut buffer = budget.allocate(32 * 1024).await.map_err(io::Error::other)?;
+        let mut buffer = budget
+            .allocate(PAGE_CHUNK_BYTES)
+            .await
+            .map_err(io::Error::other)?;
         let mut started = false;
         loop {
-            if stop.is_cancelled() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "tool call was cancelled",
-                ));
-            }
+            check_stop(stop)?;
             let read = cursor.read_chunk(buffer).await.map_err(io::Error::other)?;
             if read.bytes_read > 0 {
                 if !started && previous {
@@ -174,7 +304,10 @@ async fn collect(
     maximum: usize,
 ) -> io::Result<Vec<u8>> {
     let mut reader = source.open(budget.clone());
-    let mut buffer = budget.allocate(32 * 1024).await.map_err(io::Error::other)?;
+    let mut buffer = budget
+        .allocate(PAGE_CHUNK_BYTES)
+        .await
+        .map_err(io::Error::other)?;
     let mut bytes = Vec::new();
     loop {
         let read = reader.read_chunk(buffer).await.map_err(io::Error::other)?;
@@ -196,34 +329,22 @@ async fn projection_parts(
     tool_name: &str,
     budget: &Arc<dyn SourceBudget>,
 ) -> io::Result<(Vec<SourceBytes>, Option<ReadMetadata>)> {
-    let mut fields = json::fields(&projection, &["kind", "value"], budget.clone())
-        .await
-        .map_err(io::Error::other)?
-        .into_iter();
-    let kind = fields
-        .next()
-        .flatten()
-        .ok_or_else(|| io::Error::other("Original archived tool projection kind is missing"))?;
-    let value = fields.next().flatten();
-    let kind = small(kind, budget).await?;
-    let encoded = SourceBytes::Source(crate::archive::projection_source(projection));
-    match kind.as_str() {
-        Some("text" | "failure") => Ok((
-            vec![pull::text::bytes(
-                TextSource::new(encoded, TextEncoding::JsonString),
-                budget.clone(),
-            )],
+    use crate::archive::{ProjectionBody, projection_body, projection_source};
+    match projection_body(&projection, budget.clone()).await? {
+        ProjectionBody::Text(text) => Ok((vec![pull::text::bytes(text, budget.clone())], None)),
+        ProjectionBody::Content(_) => Ok((
+            vec![SourceBytes::Source(projection_source(projection))],
             None,
         )),
-        Some("content") => Ok((vec![encoded], None)),
-        Some("json") => {
-            let value = value
-                .ok_or_else(|| io::Error::other("Original archived JSON projection is missing"))?;
-            display(value, encoded, tool_name, budget).await
+        ProjectionBody::Json(value) => {
+            display(
+                value,
+                SourceBytes::Source(projection_source(projection)),
+                tool_name,
+                budget,
+            )
+            .await
         }
-        _ => Err(io::Error::other(
-            "Original archived tool projection codec is unsupported",
-        )),
     }
 }
 
@@ -252,16 +373,17 @@ async fn display(
             .await
             .map_err(io::Error::other)?;
         let mut count = 0;
-        let mut only_known = true;
         while let Some((_, name)) = object
             .next_named_spans(["kind", "text", "content"].into_iter())
             .await
             .map_err(io::Error::other)?
         {
             count += 1;
-            only_known &= name.is_some();
+            if name.is_none() || count > 2 {
+                return Ok((vec![serialized], None));
+            }
         }
-        if only_known && count == 2 {
+        if count == 2 {
             let fields = json::fields(&value.source, &["kind", "text"], budget.clone())
                 .await
                 .map_err(io::Error::other)?;
@@ -285,8 +407,7 @@ async fn display(
                 ));
             }
         }
-        if only_known
-            && count == 1
+        if count == 1
             && tool_name == "Read"
             && let Some(content) = json::field(&value.source, &["content"], budget.clone())
                 .await
@@ -452,6 +573,33 @@ async fn shell(
     Ok(Some((parts, Some(metadata))))
 }
 
+fn push_utf8(
+    pending: &mut Vec<u8>,
+    bytes: &[u8],
+    reject_nul: bool,
+    push: impl FnOnce(&str),
+) -> io::Result<()> {
+    pending.extend_from_slice(bytes);
+    let end = match std::str::from_utf8(pending) {
+        Ok(_) => pending.len(),
+        Err(error) if error.error_len().is_none() => error.valid_up_to(),
+        Err(_) => {
+            return Err(io::Error::other(
+                "Read cannot decode this binary content as UTF-8 text",
+            ));
+        }
+    };
+    let text = std::str::from_utf8(&pending[..end]).map_err(io::Error::other)?;
+    if reject_nul && text.contains('\0') {
+        return Err(io::Error::other(
+            "Read cannot decode this binary content as text",
+        ));
+    }
+    push(text);
+    pending.drain(..end);
+    Ok(())
+}
+
 pub struct Utf8Page<'a> {
     scan: TextPageScan<'a>,
     pending: Vec<u8>,
@@ -459,11 +607,7 @@ pub struct Utf8Page<'a> {
 }
 impl<'a> Utf8Page<'a> {
     pub fn new(request: &'a ReadRequest, budget: usize) -> Self {
-        Self::with_nul_policy(request, budget, true)
-    }
-
-    fn with_nul_policy(request: &'a ReadRequest, budget: usize, reject_nul: bool) -> Self {
-        Self::with_page_budget(request, PageBudget::SerializedPage(budget), reject_nul, 0)
+        Self::with_page_budget(request, PageBudget::SerializedPage(budget), true, 0)
     }
 
     fn with_page_budget(
@@ -479,25 +623,9 @@ impl<'a> Utf8Page<'a> {
         }
     }
     pub fn push(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.pending.extend_from_slice(bytes);
-        let end = match std::str::from_utf8(&self.pending) {
-            Ok(_) => self.pending.len(),
-            Err(error) if error.error_len().is_none() => error.valid_up_to(),
-            Err(_) => {
-                return Err(io::Error::other(
-                    "Read cannot decode this binary content as UTF-8 text",
-                ));
-            }
-        };
-        let text = std::str::from_utf8(&self.pending[..end]).map_err(io::Error::other)?;
-        if self.reject_nul && text.contains('\0') {
-            return Err(io::Error::other(
-                "Read cannot decode this binary content as text",
-            ));
-        }
-        self.scan.push(text);
-        self.pending.drain(..end);
-        Ok(())
+        push_utf8(&mut self.pending, bytes, self.reject_nul, |text| {
+            self.scan.push(text)
+        })
     }
     pub fn finish(self) -> io::Result<ReadPage> {
         self.finish_with_tail_and_prefix(0).map(|(page, _, _)| page)
@@ -559,25 +687,9 @@ impl<'a> IncrementalUtf8Page<'a> {
             }
             return Ok(());
         }
-        self.pending.extend_from_slice(bytes);
-        let end = match std::str::from_utf8(&self.pending) {
-            Ok(_) => self.pending.len(),
-            Err(error) if error.error_len().is_none() => error.valid_up_to(),
-            Err(_) => {
-                return Err(io::Error::other(
-                    "Read cannot decode this binary content as UTF-8 text",
-                ));
-            }
-        };
-        let text = std::str::from_utf8(&self.pending[..end]).map_err(io::Error::other)?;
-        if self.reject_nul && text.contains('\0') {
-            return Err(io::Error::other(
-                "Read cannot decode this binary content as text",
-            ));
-        }
-        self.scan.push(text);
-        self.pending.drain(..end);
-        Ok(())
+        push_utf8(&mut self.pending, bytes, self.reject_nul, |text| {
+            self.scan.push(text)
+        })
     }
 
     pub fn finish(self, reached_eof: bool) -> Result<IncrementalPageResult, super::ReadError> {

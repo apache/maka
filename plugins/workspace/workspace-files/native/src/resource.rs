@@ -30,6 +30,8 @@ use maka_agent_state::{
 use maka_event_log::root_store::DataWriter;
 use maka_host_runtime::application::RootRouter;
 
+pub use archive::ArchiveStreams;
+
 pub fn page_budget() -> usize {
     read_page_budget()
 }
@@ -106,6 +108,7 @@ pub async fn read_attachment(
 
 /// Read a tool result after the calling endpoint has authorized the Session.
 pub async fn read_tool_result(
+    archives: &ArchiveStreams,
     writer: DataWriter,
     owner: RunOwner,
     session_id: String,
@@ -129,6 +132,7 @@ pub async fn read_tool_result(
             .map_err(failed)?;
     }
     let page = archive::read(
+        archives,
         &history,
         &cut,
         &source.item,
