@@ -18,7 +18,8 @@
  */
 
 import { trimHostWhitespace } from '../../hostText.ts';
-import type { AgentHistoryChunk } from '../../bridge';
+import type { AgentHistoryChunk, AgentHistoryPage, HistoryPosition } from '../../bridge';
+import type { DisplayTurn } from '../../state/historyTurns';
 import type { HistoryRow, SideAnchor } from '../../state/chat';
 import { isCompleteHistoryRow } from '../../state/earlierPages.ts';
 
@@ -59,6 +60,76 @@ export function uniqueQuoteSource(
     }
   }
   return found;
+}
+
+export function passageRange(plain: string, text: string) {
+  if (!text) return;
+  const start = plain.indexOf(text);
+  if (start < 0 || plain.indexOf(text, start + 1) >= 0) return;
+  return { start, end: start + text.length };
+}
+
+export function quoteTurnIndex(
+  turns: readonly DisplayTurn[],
+  matches: (row: AgentHistoryChunk) => boolean,
+  messageId?: string | null,
+) {
+  if (messageId?.startsWith('baka/'))
+    return turns.findIndex((turn) => turn.baka?.part === messageId && matches(turn.first));
+  if (messageId) return uniqueQuoteSource(turns, matches) ?? -1;
+  return turns.findLastIndex((turn) => turn.bodies.some(({ first }) => matches(first)));
+}
+
+export function passageSources(turns: readonly DisplayTurn[], hasMoreBefore: boolean) {
+  type Source = { key: string; turnId?: string | null; row?: HistoryRow };
+  const messages = new Map<string, Source | null>();
+  const byTurn = new Map<string, Source | null>();
+  const add = (map: Map<string, Source | null>, id: string, source: Source | null) =>
+    map.set(id, map.has(id) ? null : source);
+  if (hasMoreBefore && turns[0]?.first.turnId) byTurn.set(turns[0].first.turnId, null);
+  for (const turn of turns) {
+    if (turn.baka) {
+      const { turnId } = turn.first;
+      add(messages, turn.baka.part, { key: turn.baka.part, turnId });
+      if (turnId) byTurn.set(turnId, null);
+    }
+    if (turn.folded && turn.first.turnId) byTurn.set(turn.first.turnId, null);
+    for (const row of turn.bodies) {
+      const { role, sourceCitation, messageId, turnId } = row.first;
+      if (role !== 'assistant' || sourceCitation) continue;
+      const source = { key: row.key, turnId, row };
+      if (messageId) add(messages, messageId, source);
+      if (turnId) add(byTurn, turnId, source);
+    }
+  }
+  return (quote: SentQuote, sessionId: string) => {
+    if (quote.truncated || quote.forwarded || !canLocateSentQuote(quote, sessionId)) return;
+    const { sourceMessageId, sourceTurnId } = quote;
+    const source = sourceMessageId ? messages.get(sourceMessageId) : byTurn.get(sourceTurnId!);
+    if (!source || (sourceTurnId && source.turnId !== sourceTurnId)) return;
+    if (!source.row || isCompleteHistoryRow(source.row)) return source.key;
+  };
+}
+
+export async function firstSideQuotes(
+  read: (position: HistoryPosition, through: number | null) => Promise<AgentHistoryPage>,
+  current: () => boolean,
+) {
+  let position: HistoryPosition = { kind: 'tail' };
+  let through: number | null = null;
+  let first: AgentHistoryChunk | undefined;
+  for (let pages = 0; pages < 8; pages++) {
+    const page = await read(position, through);
+    if (!current() || page.kind !== 'ready') return;
+    const user = page.chunks.find(
+      (row) => row.position.kind === 'live' && row.role === 'user' && row.offset === 0 && !row.work,
+    );
+    if (user) first = user;
+    if (!page.before || page.chunks[0]?.position.kind !== 'live')
+      return first && (first.quotes ?? []);
+    through = page.through;
+    position = { kind: 'before', cursor: page.before };
+  }
 }
 
 export const replySource = (row: HistoryRow) =>

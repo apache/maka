@@ -18,10 +18,11 @@
  */
 
 import { trimHostWhitespace } from '../hostText';
-import { effect, signal, untracked } from 'nsh';
+import { cleanup, computed, effect, signal, untracked } from 'nsh';
 import {
   hostMutate,
   hostQuery,
+  type AgentHistoryPage,
   type AgentFork,
   type AgentForkResult,
   type AgentObservation,
@@ -31,6 +32,66 @@ import { tr } from '../locale';
 import { compareHistoryRows, type DraftQuote, type SideAnchor } from './chat';
 import { activeHostInfo } from './hostPool';
 import type { ScopedSession, watchSideQuestions } from './sessions';
+import { firstSideQuotes, type SentQuote } from '../screens/chats/quoteSelection';
+
+export function watchSideQuotes(
+  rootId: string,
+  sessions: () => readonly AgentSession[] | null,
+  active: () => boolean,
+) {
+  const connection = computed(() => activeHostInfo(rootId)?.generation);
+  const passages = signal(new Map<string, SentQuote[]>());
+  effect(() => {
+    const generation = connection();
+    const loaded = new Map<string, SentQuote[]>();
+    passages.set(new Map());
+    if (generation == null) return;
+    effect(() => {
+      const listed = sessions() ?? [];
+      const ids = new Set(listed.map((item) => item.id));
+      const size = loaded.size;
+      for (const id of loaded.keys()) if (!ids.has(id)) loaded.delete(id);
+      if (size !== loaded.size) passages.set(new Map(loaded));
+      if (!active() || loaded.size === listed.length) return;
+      let current = true;
+      cleanup(() => {
+        current = false;
+      });
+      const load = async () => {
+        for (const { id } of listed) {
+          if (loaded.has(id)) continue;
+          try {
+            const quotes = await firstSideQuotes(
+              (position, through) =>
+                hostQuery<AgentHistoryPage>(
+                  'agent',
+                  'history',
+                  {
+                    sessionId: id,
+                    position,
+                    through,
+                    view: 'conversation',
+                    includeThinking: false,
+                  },
+                  rootId,
+                  generation,
+                ),
+              () => current,
+            );
+            if (!current) return;
+            if (quotes) loaded.set(id, quotes);
+          } catch (cause) {
+            if (!current) return;
+            console.warn('Could not read side question quotes', cause);
+          }
+        }
+        if (current) passages.set(new Map(loaded));
+      };
+      void untracked(load);
+    });
+  });
+  return passages;
+}
 
 export type SideDraftSource =
   | { kind: 'row'; anchor: SideAnchor; preview: string }

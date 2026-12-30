@@ -21,12 +21,18 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   exceedsQuoteLimit,
+  firstSideQuotes,
+  passageRange,
+  passageSources,
+  quoteTurnIndex,
   foldedReplySegment,
   lastAnchoredRow,
   replyQuoteRows,
   sentQuoteSource,
   uniqueQuoteSource,
 } from '../app/screens/chats/quoteSelection.ts';
+import { groupHistoryTurns } from '../app/state/historyTurns.ts';
+import { bakaRows } from '../app/screens/chats/bakaTranscript.ts';
 import { earlierPages, joinHistory } from '../app/state/earlierPages.ts';
 import type { AgentHistoryChunk } from '../app/bridge';
 import type { HistoryRow } from '../app/state/chat';
@@ -167,4 +173,116 @@ test('a history quote never jumps to an ambiguous or incomplete source body', ()
     undefined,
   );
   assert.equal(uniqueQuoteSource([{ bodies: [other] }], source), undefined);
+});
+
+function answer(messageId: string, sequence: number): HistoryRow {
+  const first: AgentHistoryChunk = {
+    role: 'assistant',
+    field: 'body',
+    importedTurn: null,
+    tool: null,
+    finalOutput: true,
+    messageId,
+    turnId: 'turn',
+    text: 'same',
+    offset: 0,
+    totalBytes: 4,
+    position: { kind: 'live', sequence, itemIndex: 0, fact: 'message' },
+    order: { path: [sequence], itemIndex: 0 },
+  };
+  return { key: 'row/' + sequence, first, last: first, text: first.text };
+}
+
+test('a quote reveals one exact rendered UTF-16 range or leaves repeated prose unmarked', () => {
+  assert.deepEqual(passageRange('📝 用原文', '原文'), { start: 4, end: 6 });
+  assert.equal(passageRange('same and same', 'same'), undefined);
+  assert.equal(passageRange('aaaa', 'aaa'), undefined);
+  assert.equal(passageRange('once', 'missing'), undefined);
+});
+
+test('publication source survives reconnect and prepend without selecting another identical reply', () => {
+  const quote = {
+    text: 'same',
+    sourceMessageId: 'baka/20',
+    sourceTurnId: 'turn',
+    truncated: false,
+  };
+  const message = (sequence: number) => ({ sequence, turnId: 'turn', text: 'same' });
+  for (const generation of [7, 8]) {
+    const rows = bakaRows(
+      generation,
+      generation === 7 ? [message(20), message(21)] : [message(19), message(20), message(21)],
+    );
+    const turns = groupHistoryTurns([answer('body', 3)], rows);
+    const index = quoteTurnIndex(
+      turns,
+      (row) => row.turnId === quote.sourceTurnId,
+      quote.sourceMessageId,
+    );
+    assert.equal(turns[index].key, 'baka/' + generation + '/20');
+    assert.equal(
+      quoteTurnIndex(turns, () => true, 'baka/22'),
+      -1,
+    );
+    const resolve = passageSources(turns, false);
+    assert.equal(resolve(quote, 'main'), 'baka/20');
+    assert.equal(resolve({ ...quote, sourceMessageId: null }, 'main'), undefined);
+    assert.equal(resolve({ ...quote, sourceSessionId: 'other' }, 'main'), undefined);
+    assert.equal(resolve({ ...quote, sourceTurnId: 'other' }, 'main'), undefined);
+    assert.equal(resolve({ ...quote, truncated: true }, 'main'), undefined);
+  }
+});
+
+test('turn-only history still jumps even when the quoted passage cannot be attributed', () => {
+  const quote = { text: 'same', sourceTurnId: 'turn', truncated: false };
+  const turns = groupHistoryTurns([answer('one', 1), answer('two', 2)]);
+  assert.equal(quoteTurnIndex(turns, sentQuoteSource(quote, 'main')!), 0);
+  const resolve = passageSources(turns, false);
+  assert.equal(resolve(quote, 'main'), undefined);
+  assert.equal(resolve({ ...quote, sourceMessageId: 'two' }, 'main'), 'row/2');
+  const edge = groupHistoryTurns([answer('two', 2)]);
+  assert.equal(passageSources(edge, true)(quote, 'main'), undefined);
+  assert.equal(passageSources(edge, false)(quote, 'main'), 'row/2');
+});
+
+test('side marks come from the first live question, never a follow-up on a partial page', async () => {
+  const question = (sequence: number) => ({
+    ...answer('user', sequence).first,
+    role: 'user' as const,
+    quotes: [{ text: 'same', sourceMessageId: 'body/' + sequence, truncated: false }],
+  });
+  const cursor = { position: question(1).position, offset: 0 };
+  const page = {
+    kind: 'ready' as const,
+    chunks: [question(2)],
+    before: cursor,
+    through: 5,
+    after: null,
+  };
+  assert.deepEqual(
+    await firstSideQuotes(
+      async (position, through) => {
+        if (position.kind === 'tail') return page;
+        assert.deepEqual(position, { kind: 'before', cursor });
+        assert.equal(through, 5);
+        return { ...page, before: null, chunks: [question(1)] };
+      },
+      () => true,
+    ),
+    question(1).quotes,
+  );
+  assert.equal(
+    await firstSideQuotes(
+      async () => page,
+      () => true,
+    ),
+    undefined,
+  );
+  assert.equal(
+    await firstSideQuotes(
+      async () => ({ ...page, before: null }),
+      () => false,
+    ),
+    undefined,
+  );
 });
