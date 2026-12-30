@@ -18,15 +18,17 @@
  */
 
 #![cfg(all(not(target_os = "ios"), not(target_os = "android")))]
+#![allow(clippy::type_complexity)]
 
 use maka_mobile_core::engine_config;
+use nsh_core::platform::{Languages, Os};
 use nsh_engine::HostChannel;
 use nsh_testing::{DialogAnswer, Headless};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 fn snapshot() -> Value {
@@ -80,17 +82,31 @@ fn ordinary_tasks() -> Vec<Value> {
             json!({"lastOutcome": "ok"}),
         ),
         task(
-            "task-failed",
+            "task-done",
             "Broken cleanup",
             "completed",
             json!({
-                "revision": 5,
                 "lastOutcome": "failed",
                 "lastError": "Host rejected delivery",
                 "fireCount": 2
             }),
         ),
     ]
+}
+
+fn room_tasks() -> Vec<Value> {
+    vec![task(
+        "task-room",
+        "Room digest",
+        "active",
+        json!({
+            "room": true,
+            "sessionId": "room-1",
+            "sessionTitle": "Design Room",
+            "schedule": {"kind":"once","runAt": 1900000000000i64},
+            "lastOutcome": "ok"
+        }),
+    )]
 }
 
 fn counts(tasks: &[Value]) -> Value {
@@ -100,15 +116,12 @@ fn counts(tasks: &[Value]) -> Value {
     for task in tasks {
         match task["status"].as_str().unwrap_or("") {
             "completed" | "expired" => finished += 1,
-            "paused" => {
-                active += 1;
-                paused += 1;
-            }
+            "paused" => paused += 1,
             _ => active += 1,
         }
     }
     json!({
-        "active": active - paused,
+        "active": active,
         "paused": paused,
         "finished": finished,
         "clearableFinished": finished,
@@ -116,43 +129,76 @@ fn counts(tasks: &[Value]) -> Value {
     })
 }
 
+fn detail(task: &Value) -> Value {
+    json!({
+        "revision": task["revision"],
+        "timezone": task["timezone"],
+        "misfire": "coalesce",
+        "approved": true,
+        "task": {
+            "id": task["id"],
+            "title": task["title"],
+            "intent": {"kind": "text", "body": "Send the standby report"},
+            "schedule": task["schedule"],
+            "effect": {"kind": "session"},
+            "status": task["status"],
+            "nextFireAt": task["nextFireAt"],
+            "lastFireAt": task["lastFireAt"],
+            "fireCount": task["fireCount"],
+            "createdBy": {"kind": "user"},
+            "createdAt": task["createdAt"],
+            "updatedAt": task["updatedAt"],
+            "runs": [],
+            "lastError": task["lastError"]
+        }
+    })
+}
+
 struct WatchState {
-    ordinary_tasks: Vec<Value>,
+    ordinary: Vec<Value>,
     ordinary_revision: u64,
     ordinary_first_pending: bool,
-    room_tasks: Vec<Value>,
+    rooms: Vec<Value>,
     room_revision: u64,
     subscriptions: HashMap<String, bool>,
     conflict: bool,
 }
 
 impl WatchState {
-    fn ordinary_full_page(&self) -> Value {
-        json!({
+    fn page(tasks: &[Value], revision: u64, next_cursor: Option<&str>) -> Value {
+        let mut page = json!({
             "kind": "page",
-            "revision": self.ordinary_revision,
-            "counts": counts(&self.ordinary_tasks),
-            "tasks": self.ordinary_tasks
-        })
+            "revision": revision,
+            "counts": counts(tasks),
+            "tasks": tasks
+        });
+        if let Some(cursor) = next_cursor {
+            page["nextCursor"] = json!(cursor);
+        }
+        page
     }
 
     fn ordinary_first_page(&self) -> Value {
-        json!({
-            "kind": "page",
-            "revision": self.ordinary_revision,
-            "counts": counts(&self.ordinary_tasks),
-            "tasks": self.ordinary_tasks.iter().take(2).collect::<Vec<_>>(),
-            "nextCursor": "page-2"
-        })
+        Self::page(&self.ordinary[..2], self.ordinary_revision, Some("page-2"))
+    }
+
+    fn ordinary_full_page(&self) -> Value {
+        Self::page(&self.ordinary, self.ordinary_revision, None)
+    }
+
+    fn ordinary_next_page(&self) -> Value {
+        Self::page(&self.ordinary[2..], self.ordinary_revision, None)
     }
 
     fn room_page(&self) -> Value {
-        json!({
-            "kind": "page",
-            "revision": self.room_revision,
-            "counts": counts(&self.room_tasks),
-            "tasks": self.room_tasks
-        })
+        Self::page(&self.rooms, self.room_revision, None)
+    }
+
+    fn task(&self, id: &str) -> Option<&Value> {
+        self.ordinary
+            .iter()
+            .chain(self.rooms.iter())
+            .find(|task| task["id"] == id)
     }
 
     fn page_for(&mut self, room: bool) -> Value {
@@ -168,7 +214,7 @@ impl WatchState {
 }
 
 fn wait_until(app: &mut Headless, label: &str, mut condition: impl FnMut(&[String]) -> bool) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let texts = app
             .screen()
@@ -179,41 +225,89 @@ fn wait_until(app: &mut Headless, label: &str, mut condition: impl FnMut(&[Strin
         if condition(&texts) {
             return;
         }
+        assert!(Instant::now() < deadline, "{label}; on screen: {texts:?}");
+        app.wait(Duration::from_millis(10)).unwrap();
+    }
+}
+
+fn wait_for_mutation(
+    app: &mut Headless,
+    mutations: &Arc<Mutex<Vec<Value>>>,
+    index: usize,
+) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(entry) = mutations.lock().unwrap().get(index).cloned() {
+            return entry;
+        }
         assert!(
-            std::time::Instant::now() < deadline,
-            "{label}; on screen: {texts:?}"
+            Instant::now() < deadline,
+            "schedule mutation #{index} was not sent"
         );
         app.wait(Duration::from_millis(10)).unwrap();
     }
 }
 
-#[test]
-fn mobile_automations_lists_paginates_and_manages_ordinary_and_room_schedules() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let channel = HostChannel::new();
-    channel.handle("ios.bootstrap", |call| call.reply(Ok(snapshot())));
+fn host_queries(
+    channel: &HostChannel,
+    queries: Arc<Mutex<Vec<Value>>>,
+    state: Arc<Mutex<WatchState>>,
+) {
+    channel.handle("ios.hostQuery", move |mut call| {
+        let request = call.take_data();
+        queries.lock().unwrap().push(request.clone());
+        let input = &request["input"];
+        match request["method"].as_str().unwrap_or("") {
+            "schedules" => match input["kind"].as_str().unwrap_or("") {
+                "list" if input["cursor"] == "page-2" => {
+                    let page = state.lock().unwrap().ordinary_next_page();
+                    call.reply(Ok(json!({"value": page})));
+                }
+                "list" => {
+                    call.reply(Err(
+                        format!("unexpected schedule list query: {input}").into()
+                    ));
+                }
+                "get" => {
+                    let id = input["taskId"].as_str().unwrap_or("");
+                    let task = state.lock().unwrap().task(id).cloned();
+                    match task {
+                        Some(task) => call.reply(Ok(
+                            json!({"value": {"kind": "task", "detail": detail(&task)}}),
+                        )),
+                        None => call.reply(Ok(json!({"value": {"kind": "gone"}}))),
+                    }
+                }
+                "preview_schedule" => {
+                    call.reply(Ok(
+                        json!({"value": {"kind": "schedule_preview", "nextFires": []}}),
+                    ));
+                }
+                _ => call.reply(Ok(json!({"value": {}}))),
+            },
+            "observe" => call.reply(Err("test room unavailable".into())),
+            "list" => call.reply(Ok(
+                json!({"value":{"sessions":[],"nextCursor":null,"revision":"1"}}),
+            )),
+            "bakaOutbox" => call.reply(Ok(json!({"value":{
+                "enabled":true,"sessionId":"baka-1","activeSessionId":"baka-1","isBaka":true,
+                "through":0,"openChoices":[],"messages":[],"readThrough":0,"preview":"",
+                "nextAfter":null
+            }}))),
+            "bakaWorkItems" => {
+                call.reply(Ok(json!({"value":{"sessionId":"baka-1","items":[]}})));
+            }
+            "joinedRooms" => {
+                call.reply(Ok(json!({"value":{"rooms":[]}})));
+            }
+            _ => {
+                call.reply(Ok(json!({"value":{}})));
+            }
+        }
+    });
+}
 
-    let state = Arc::new(Mutex::new(WatchState {
-        ordinary_tasks: ordinary_tasks(),
-        ordinary_revision: 5,
-        ordinary_first_pending: true,
-        room_tasks: vec![task(
-            "task-room",
-            "Room digest",
-            "active",
-            json!({
-                "room": true,
-                "sessionId": "room-1",
-                "sessionTitle": "Design Room",
-                "schedule": {"kind":"once","runAt": 1900000000000i64},
-                "nextFireAt": 1900000000000i64
-            }),
-        )],
-        room_revision: 3,
-        subscriptions: HashMap::new(),
-        conflict: false,
-    }));
-
+fn watch_handlers(channel: &HostChannel, state: Arc<Mutex<WatchState>>) {
     let events = channel.clone();
     let subscribe_state = state.clone();
     channel.handle("ios.subscribe", move |mut call| {
@@ -259,72 +353,21 @@ fn mobile_automations_lists_paginates_and_manages_ordinary_and_room_schedules() 
         }
         call.reply(Ok(json!({})));
     });
+}
 
-    let queries = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let query_log = queries.clone();
-    let page2 = task(
-        "task-failed",
-        "Broken cleanup",
-        "completed",
-        json!({
-            "revision": 5,
-            "lastOutcome": "failed",
-            "lastError": "Host rejected delivery",
-            "fireCount": 2
-        }),
-    );
-    channel.handle("ios.hostQuery", move |mut call| {
-        let request = call.take_data();
-        query_log.lock().unwrap().push(request.clone());
-        match request["method"].as_str().unwrap_or("") {
-            "schedules" => {
-                assert_eq!(request["input"]["kind"], "list");
-                assert_eq!(request["input"]["cursor"], "page-2");
-                assert_eq!(request["input"]["expectedRevision"], 5);
-                call.reply(Ok(json!({
-                    "value": {"kind":"page","revision":5,"tasks":[page2.clone()]}
-                })));
-            }
-            "observe" => {
-                call.reply(Err("test room unavailable".into()));
-            }
-            "list" => {
-                call.reply(Ok(
-                    json!({"value":{"sessions":[],"nextCursor":null,"revision":"1"}}),
-                ));
-            }
-            "bakaOutbox" => {
-                call.reply(Ok(json!({"value":{
-                    "enabled":true,"sessionId":"baka-1","activeSessionId":"baka-1","isBaka":true,
-                    "through":0,"openChoices":[],"messages":[],"readThrough":0,"preview":"",
-                    "nextAfter":null
-                }})));
-            }
-            "bakaWorkItems" => {
-                call.reply(Ok(json!({"value":{"sessionId":"baka-1","items":[]}})));
-            }
-            "joinedRooms" => {
-                call.reply(Ok(json!({"value":{"rooms":[]}})));
-            }
-            _ => {
-                call.reply(Ok(json!({"value":{}})));
-            }
-        }
-    });
-
-    let mutations = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let mutation_log = mutations.clone();
-    let mutation_state = state.clone();
-    let mutation_events = channel.clone();
+fn mutation_handler(
+    channel: &HostChannel,
+    state: Arc<Mutex<WatchState>>,
+    mutations: Arc<Mutex<Vec<Value>>>,
+) {
+    let events = channel.clone();
     channel.handle("ios.hostMutate", move |mut call| {
         let request = call.take_data();
         assert_eq!(request["endpoint"], "agent");
         assert_eq!(request["method"], "schedule");
-        mutation_log.lock().unwrap().push(request["input"].clone());
-        let change = &request["input"];
-        let kind = change["kind"].as_str().unwrap_or("");
-        let id = change["taskId"].as_str().unwrap_or("");
-        let mut state = mutation_state.lock().unwrap();
+        let change = request["input"].clone();
+        mutations.lock().unwrap().push(change.clone());
+        let mut state = state.lock().unwrap();
         if state.conflict {
             state.conflict = false;
             call.reply(Ok(json!({"value":{"kind":"conflict","actual":9}})));
@@ -332,28 +375,27 @@ fn mobile_automations_lists_paginates_and_manages_ordinary_and_room_schedules() 
         }
         state.ordinary_revision += 1;
         let revision = state.ordinary_revision;
-        match kind {
-            "pause" | "resume" => {
-                let status = if kind == "pause" { "paused" } else { "active" };
-                for task in &mut state.ordinary_tasks {
-                    task["revision"] = json!(revision);
-                    if task["id"] == id {
-                        task["status"] = json!(status);
-                        if status == "paused" {
-                            task["nextFireAt"] = Value::Null;
-                        } else {
-                            task["nextFireAt"] = json!(1900000000000i64);
-                        }
+        let kind = change["kind"].as_str().unwrap_or("");
+        let id = change["taskId"].as_str().unwrap_or("");
+        if kind == "delete" {
+            state.ordinary.retain(|task| task["id"] != id);
+        }
+        for task in &mut state.ordinary {
+            task["revision"] = json!(revision);
+            if task["id"] == id {
+                match kind {
+                    "pause" => {
+                        task["status"] = json!("paused");
+                        task["nextFireAt"] = Value::Null;
                     }
+                    "resume" => {
+                        task["status"] = json!("active");
+                        task["nextFireAt"] = json!(1900000000000i64);
+                    }
+                    "delete" => {}
+                    other => panic!("unexpected schedule change {other}"),
                 }
             }
-            "delete" => {
-                state.ordinary_tasks.retain(|task| task["id"] != id);
-                for task in &mut state.ordinary_tasks {
-                    task["revision"] = json!(revision);
-                }
-            }
-            other => panic!("unexpected schedule change {other}"),
         }
         let ordinary_page = state.ordinary_full_page();
         let room_page = state.room_page();
@@ -367,7 +409,7 @@ fn mobile_automations_lists_paginates_and_manages_ordinary_and_room_schedules() 
             "value": {"kind":"committed","taskId": id,"revision": revision}
         })));
         for (subscription_id, room) in subscriptions {
-            mutation_events
+            events
                 .send(
                     "ios.subscriptionItem",
                     json!({
@@ -380,148 +422,203 @@ fn mobile_automations_lists_paginates_and_manages_ordinary_and_room_schedules() 
                 .unwrap();
         }
     });
+}
 
-    let mut config = engine_config(channel, runtime.handle().clone());
-    config.environment.tab_bar = false;
-    config.pinned.languages = nsh_core::platform::Languages::parse(["en"]);
-    let mut app = Headless::start(config).unwrap();
-
+fn open_automations(app: &mut Headless) {
     app.wait_for("role:button[Settings]").unwrap();
     app.press("role:button[Settings]").unwrap();
     app.wait_for("role:button[Computer: Studio]").unwrap();
     app.press("role:button[Computer: Studio]").unwrap();
     app.wait_for("role:button[Automations]").unwrap();
     app.press("role:button[Automations]").unwrap();
+}
+
+#[test]
+fn mobile_automations_load_more_and_manage_ordinary_and_room_schedules() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let channel = HostChannel::new();
+    channel.handle("ios.bootstrap", |call| call.reply(Ok(snapshot())));
+
+    let state = Arc::new(Mutex::new(WatchState {
+        ordinary: ordinary_tasks(),
+        ordinary_revision: 5,
+        ordinary_first_pending: true,
+        rooms: room_tasks(),
+        room_revision: 3,
+        subscriptions: HashMap::new(),
+        conflict: false,
+    }));
+    watch_handlers(&channel, state.clone());
+    let queries = Arc::new(Mutex::new(Vec::<Value>::new()));
+    host_queries(&channel, queries.clone(), state.clone());
+    let mutations = Arc::new(Mutex::new(Vec::<Value>::new()));
+    mutation_handler(&channel, state.clone(), mutations.clone());
+
+    let mut config = engine_config(channel, runtime.handle().clone());
+    config.environment.tab_bar = false;
+    config.pinned.languages = Languages::parse(["en"]);
+    let mut app = Headless::start(config).unwrap();
+    open_automations(&mut app);
 
     app.wait_for("Daily backup").unwrap();
     app.wait_for("Paused report").unwrap();
     app.wait_for("Room digest").unwrap();
     let texts = app.screen().texts().join(" ");
-    assert!(texts.contains("Scheduled in rooms (1)"), "{texts}");
+    assert!(texts.contains("Scheduled messages"), "{texts}");
     assert!(texts.contains("Next run:"), "{texts}");
+    assert!(texts.contains("Every 1 days"), "{texts}");
+    assert!(texts.contains("Once · "), "{texts}");
     assert!(
-        queries
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|request| request["method"] == "schedules"
-                && request["input"]["cursor"] == "page-2"),
-        "later schedule pages should be drained"
+        !queries.lock().unwrap().iter().any(|request| {
+            request["method"] == "schedules"
+                && request["input"]["kind"] == "list"
+                && request["input"]["cursor"] == "page-2"
+        }),
+        "schedule pages should load on demand"
     );
 
-    app.type_text("text:Search automations…", "Paused").unwrap();
-    app.wait_for("Paused report").unwrap();
-    app.wait_for_gone("text:Daily backup", Duration::from_secs(3))
+    app.press("role:button[Load more]").unwrap();
+    app.wait_for("Broken cleanup").unwrap();
+    let page_query = queries
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|request| {
+            request["method"] == "schedules"
+                && request["input"]["kind"] == "list"
+                && request["input"]["cursor"] == "page-2"
+        })
+        .cloned()
+        .expect("load more should request the next page");
+    assert_eq!(page_query["input"]["expectedRevision"], 5);
+
+    app.press("role:button[Daily backup]").unwrap();
+    app.wait_for("text:Send the standby report").unwrap();
+    app.wait_for("role:button[Run now]").unwrap();
+    app.wait_for("role:button[Edit]").unwrap();
+    app.wait_for("role:button[Delete]").unwrap();
+    app.press("role:button[Daily backup]").unwrap();
+    app.wait_for_gone("text:Send the standby report", Duration::from_secs(3))
         .unwrap();
-    app.press("role:button[Clear search]").unwrap();
-    app.wait_for("Daily backup").unwrap();
 
-    app.on_dialog(|dialog| {
-        assert!(dialog.buttons.iter().any(|button| button.text == "Pause"));
-        DialogAnswer::Press("Pause".into())
-    });
-    app.press("id:automation-row:task-active").unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let pause = loop {
-        let list = mutations.lock().unwrap().clone();
-        if let Some(entry) = list.first() {
-            break entry.clone();
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "pause mutation not sent"
-        );
-        app.wait(Duration::from_millis(10)).unwrap();
-    };
-    assert_eq!(pause["kind"], "pause");
-    assert_eq!(pause["taskId"], "task-active");
-    assert_eq!(pause["revision"], 5);
-    wait_until(&mut app, "paused task should lose its next run", |texts| {
-        !texts.iter().any(|text| text.contains("Ops\nNext run:"))
-    });
-
+    app.press("role:button[Paused report]").unwrap();
+    app.wait_for("role:button[Delete]").unwrap();
     app.on_dialog(|dialog| {
         assert!(
-            dialog.buttons.iter().any(|button| button.text == "Resume"),
+            dialog.buttons.iter().any(|button| button.text == "Delete"),
             "{:?}",
             dialog.buttons
         );
-        DialogAnswer::Press("Resume".into())
-    });
-    app.press("id:automation-row:task-active").unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let resume = loop {
-        let list = mutations.lock().unwrap().clone();
-        if let Some(entry) = list.get(1) {
-            break entry.clone();
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "resume mutation not sent"
-        );
-        app.wait(Duration::from_millis(10)).unwrap();
-    };
-    assert_eq!(resume["kind"], "resume");
-    assert_eq!(resume["taskId"], "task-active");
-    assert_eq!(resume["revision"], 6);
-    wait_until(&mut app, "resumed task should show its next run", |texts| {
-        texts.iter().any(|text| text.contains("Ops\nNext run:"))
-    });
-
-    app.on_dialog(|dialog| {
-        assert!(dialog.buttons.iter().any(|button| button.text == "Delete"));
         DialogAnswer::Press("Delete".into())
     });
-    app.press("id:automation-row:task-paused").unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let delete = loop {
-        let list = mutations.lock().unwrap().clone();
-        if let Some(entry) = list.get(2) {
-            break entry.clone();
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "delete mutation not sent"
-        );
-        app.wait(Duration::from_millis(10)).unwrap();
-    };
+    app.press("role:button[Delete]").unwrap();
+    let delete = wait_for_mutation(&mut app, &mutations, 0);
     assert_eq!(delete["kind"], "delete");
     assert_eq!(delete["taskId"], "task-paused");
-    assert_eq!(delete["revision"], 7);
+    assert_eq!(delete["revision"], 5);
     app.wait_for_gone("text:Paused report", Duration::from_secs(3))
         .unwrap();
 
     state.lock().unwrap().conflict = true;
+    app.press("role:button[Daily backup]").unwrap();
+    app.wait_for("text:Send the standby report").unwrap();
     app.on_dialog(|dialog| {
         assert!(
-            dialog.buttons.iter().any(|button| button.text == "Pause"),
+            dialog.buttons.iter().any(|button| button.text == "Delete"),
             "{:?}",
             dialog.buttons
         );
-        DialogAnswer::Press("Pause".into())
+        DialogAnswer::Press("Delete".into())
     });
-    app.press("id:automation-row:task-active").unwrap();
+    app.press("role:button[Delete]").unwrap();
+    let conflict = wait_for_mutation(&mut app, &mutations, 1);
+    assert_eq!(conflict["kind"], "delete");
+    assert_eq!(conflict["taskId"], "task-active");
+    assert_eq!(conflict["revision"], 6);
     app.wait_for("text:This automation changed. Reopen it to edit the latest version.")
         .unwrap();
 
     queries.lock().unwrap().clear();
-    app.press("id:room-automation-row:task-room").unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let opened = loop {
-        if let Some(request) = queries
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|request| request["method"] == "observe")
-            .cloned()
-        {
-            break request;
+    app.press("role:button[Room digest]").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if queries.lock().unwrap().iter().any(|request| {
+            request["method"] == "observe" && request["input"]["sessionId"] == "room-1"
+        }) {
+            break;
         }
         assert!(
-            std::time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "tapping a Room schedule should open its Room"
         );
         app.wait(Duration::from_millis(10)).unwrap();
-    };
-    assert_eq!(opened["input"]["sessionId"], "room-1");
+    }
+}
+
+#[test]
+fn mobile_automations_open_with_android_entry_header_action_and_back() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let channel = HostChannel::new();
+    channel.handle("ios.bootstrap", |call| call.reply(Ok(snapshot())));
+
+    let state = Arc::new(Mutex::new(WatchState {
+        ordinary: vec![task(
+            "task-active",
+            "Daily backup",
+            "active",
+            json!({"nextFireAt": 1900000000000i64, "lastOutcome": "ok"}),
+        )],
+        ordinary_revision: 5,
+        ordinary_first_pending: false,
+        rooms: vec![],
+        room_revision: 3,
+        subscriptions: HashMap::new(),
+        conflict: false,
+    }));
+    watch_handlers(&channel, state.clone());
+    let queries = Arc::new(Mutex::new(Vec::<Value>::new()));
+    host_queries(&channel, queries, state.clone());
+    let mutations = Arc::new(Mutex::new(Vec::<Value>::new()));
+    mutation_handler(&channel, state, mutations.clone());
+
+    let mut config = engine_config(channel, runtime.handle().clone());
+    config.environment.tab_bar = false;
+    config.environment.os = Os::Android;
+    config.pinned.languages = Languages::parse(["en"]);
+    let mut app = Headless::start(config).unwrap();
+    open_automations(&mut app);
+    app.wait_for("Daily backup").unwrap();
+
+    app.press("role:button[Daily backup]").unwrap();
+    app.wait_for("text:Send the standby report").unwrap();
+    app.wait_for("role:switch[Enabled]").unwrap();
+    app.press("role:switch[Enabled]").unwrap();
+    let pause = wait_for_mutation(&mut app, &mutations, 0);
+    assert_eq!(pause["kind"], "pause");
+    assert_eq!(pause["taskId"], "task-active");
+    assert_eq!(pause["revision"], 5);
+    wait_until(&mut app, "paused task should lose its next run", |texts| {
+        !texts.iter().any(|text| text.contains("Next run:"))
+    });
+
+    app.press("role:button[Daily backup]").unwrap();
+    app.wait_for("text:Send the standby report").unwrap();
+    app.wait_for("role:switch[Enabled]").unwrap();
+    app.press("role:switch[Enabled]").unwrap();
+    let resume = wait_for_mutation(&mut app, &mutations, 1);
+    assert_eq!(resume["kind"], "resume");
+    assert_eq!(resume["taskId"], "task-active");
+    assert_eq!(resume["revision"], 6);
+    wait_until(&mut app, "resumed task should show its next run", |texts| {
+        texts.iter().any(|text| text.contains("Next run:"))
+    });
+
+    app.press("role:button[New automation]").unwrap();
+    app.wait_for("role:header[New automation]").unwrap();
+    app.press("role:button[Cancel]").unwrap();
+    app.wait_for_gone("role:header[New automation]", Duration::from_secs(3))
+        .unwrap();
+
+    app.back().unwrap();
+    app.wait_for("role:button[Automations]").unwrap();
 }
