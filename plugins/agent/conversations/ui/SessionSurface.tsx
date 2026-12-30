@@ -3915,7 +3915,11 @@ export function createConversationUi(
     removingProject.set(true);
     void (async () => {
       try {
-        const active = await listActiveGroupSessions(host, target);
+        const active = await listActiveGroupSessions(
+          host,
+          target,
+          effectiveFleet()?.bakaWorkbench?.nativeWorkers(host.rootId),
+        );
         if (!alive) return;
         if (active.length > 0) {
           openLocalOverlay(() => ({
@@ -6242,6 +6246,7 @@ export function createConversationUi(
                     <ProjectRemoveDialog
                       target={current.target}
                       initialSessions={current.initialSessions}
+                      nativeWorkers={effectiveFleet()?.bakaWorkbench?.nativeWorkers(host.rootId)}
                       blocked={() => connectionLost() || recovering()}
                       archiveSession={async (session) => {
                         await performSessionAction(control, { kind: 'archive', session });
