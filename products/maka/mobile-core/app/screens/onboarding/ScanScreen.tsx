@@ -17,6 +17,8 @@
  * under the License.
  */
 
+import { recordStep } from '../../state/connectionDiagnostics';
+import { ConnectionDiagnostics } from '../ConnectionDiagnostics';
 import {
   effect,
   lifecycle,
@@ -132,22 +134,34 @@ export function ScanScreen(props: {
     leave();
     props.onBack();
   };
+  let cameraStarted = Date.now();
   const handleScan = async (raw: string) => {
     if (!active() || scanError() || isPairingBusy()) return;
+    const started = Date.now();
+    const scan = (valid: boolean) =>
+      recordStep({
+        source: 'scan',
+        stage: 'qr',
+        outcome: valid ? 'ok' : 'invalid',
+        ms: Math.max(0, Date.now() - started),
+      });
     if (raw.trim().startsWith('maka://server/')) {
       let invitation: ServerInvite;
       try {
         invitation = parseServerInviteLink(raw);
       } catch {
+        scan(false);
         hapticNotification('warning');
         scanError.set(tr('This QR code is not a valid Maka Server invitation.'));
         return;
       }
       hapticNotification('success');
+      scan(true);
       props.onServerInvite(invitation);
       return;
     }
     if (serverMode() || !props.onTicketReady || !isValidPairUri(raw)) {
+      scan(false);
       hapticNotification('warning');
       scanError.set(
         serverMode()
@@ -156,6 +170,7 @@ export function ScanScreen(props: {
       );
       return;
     }
+    scan(true);
     const ticket = await startPairingFromUri(raw);
     if (ticket) {
       hapticNotification('success');
@@ -166,6 +181,7 @@ export function ScanScreen(props: {
   };
 
   const restart = () => {
+    cameraStarted = Date.now();
     status.set(platform.os === 'ios' ? 'initializing' : 'unavailable');
     scanError.set(null);
     settingsError.set(null);
@@ -215,6 +231,12 @@ export function ScanScreen(props: {
               if (state === 'initializing' || state === 'ready') status.set(state);
             }}
             onError={({ code, message }) => {
+              recordStep({
+                source: 'scan',
+                stage: 'camera',
+                outcome: code === 'denied' || code === 'restricted' ? 'accessDenied' : 'failed',
+                ms: Math.max(0, Date.now() - cameraStarted),
+              });
               if (code === 'unavailable') status.set('unavailable');
               else if (code === 'denied') status.set('denied');
               else if (code === 'restricted') status.set('restricted');
@@ -309,6 +331,7 @@ export function ScanScreen(props: {
                   </Text>
                 </If>
                 <View style={{ width: '100%', gap: 8, marginTop: 6 }}>
+                  <ConnectionDiagnostics />
                   <If when={settingsError()}>
                     <Text style={{ ...type.footnote, color: token('destructive') }}>
                       {settingsError()}
@@ -461,6 +484,9 @@ export function ScanScreen(props: {
                   >
                     {scanError()}
                   </Text>
+                  <View style={{ width: '100%' }}>
+                    <ConnectionDiagnostics />
+                  </View>
                   <ActionButton
                     title={tr('Scan again')}
                     variant="glassPrimary"

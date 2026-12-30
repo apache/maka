@@ -84,3 +84,17 @@ A watch replay, app activation or list layout must not clear desktop unread stat
 Room invitation entry uses the existing native menu, alert and Room info sheet. The
 system owns presentation, dismissal, keyboard focus and reduced-motion behavior;
 preview and confirmation update in place.
+
+## Diagnostics
+
+The phone owns a bounded, in-memory timeline. Settings and unpaired onboarding
+push the same page. A row opens its timing and result inline. Keep filters, share,
+copy and clear in the native navigation bar. Separate the latest failure from recent events.
+Follow chat scroll-edge transparency on the navigation bar only. Use opaque grouped surfaces for records.
+Use named menu and row actions for touch and keyboard, with native back.
+
+| Change | Motion and Reduce Motion |
+| --- | --- |
+| Entry, back, share sheet and menus | Native navigation and menu transitions follow system motion settings. |
+| Filter, copy and clear | Existing row press feedback, menu checkmark, copy toast and destructive confirmation. No custom motion. |
+| Event arrival, expiry, details and filtering | Keep dense timestamped rows stable by event sequence. Update text and detail rows without a per-event animation in either mode. |

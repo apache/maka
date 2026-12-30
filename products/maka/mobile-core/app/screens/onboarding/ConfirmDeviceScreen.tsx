@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { ConnectionDiagnostics } from '../ConnectionDiagnostics';
 import { safeAreaInsets, Scroll, signal, Text, View, token } from 'nsh';
 import { Input, NavPage } from 'nsh/base';
 
@@ -174,6 +175,7 @@ export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirme
 
             <If when={currentPairingError()}>
               <BannerNotice tone="destructive" title={currentPairingError()!} />
+              <ConnectionDiagnostics />
             </If>
           </If>
         </Scroll>

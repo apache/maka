@@ -1,0 +1,178 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import { strict as assert } from 'node:assert';
+import { test } from 'node:test';
+import {
+  appendStep,
+  copyLog,
+  diagnosticFile,
+  matchesStep,
+  type ConnectionEntry,
+} from '../app/state/connectionHistory.ts';
+
+test('a failed scan is available before pairing and never retains the original payload', () => {
+  const scan = { source: 'scan', stage: 'qr', outcome: 'invalid', ms: 3 };
+  const history = appendStep(
+    [],
+    { ...scan, uri: 'private', error: 'private', rootId: 'private' },
+    123,
+  );
+  assert.deepEqual(history, [{ ...scan, sequence: 1, at: 123 }]);
+  for (const field of ['source', 'stage', 'outcome', 'ms', 'alias', 'route', 'timings']) {
+    assert.equal(appendStep(history, { ...scan, [field]: 'private' }), history);
+  }
+});
+
+test('a successful retry does not replace the preceding timeout or grow history indefinitely', () => {
+  let history: ConnectionEntry[] = [];
+  for (let i = 0; i < 104; i++)
+    history = appendStep(history, {
+      source: 'server',
+      stage: 'waitConnected',
+      outcome: 'timedOut',
+      ms: 5001,
+      timings: [
+        ['route', 4500],
+        ['waitConnected', 430],
+      ],
+    });
+  history = appendStep(history, { source: 'server', stage: 'install', outcome: 'ok', ms: 2 });
+  assert.equal(history.length, 100);
+  assert.deepEqual(
+    history
+      .slice(0, 2)
+      .map(({ stage, outcome, timings }) => [stage, outcome, timings?.at(-1)?.[1]]),
+    [
+      ['install', 'ok', undefined],
+      ['waitConnected', 'timedOut', 430],
+    ],
+  );
+});
+
+test('time, failure and route filters intersect across hosts without guessing a path', () => {
+  const a = {
+    source: 'server',
+    stage: 'waitConnected',
+    outcome: 'timedOut',
+    route: 'relay',
+    alias: 12,
+    ms: 5000,
+  };
+  let log = appendStep([], a, 0);
+  log = appendStep(log, { ...a, alias: 13, route: null }, 50);
+  log = appendStep(log, { ...a, alias: 14, route: 'direct' }, 60);
+  log = appendStep(
+    log,
+    {
+      ...a,
+      rootId: 'private',
+      query: 'private',
+      error: 'private',
+      timings: [
+        ['route', 150],
+        ['waitConnected', 4800],
+      ],
+    },
+    70,
+  );
+  log = appendStep(log, { ...a, alias: 13, outcome: 'ok' }, 80);
+  const visible = log.filter((e) =>
+    matchesStep(e, { minutes: 5, status: 'failed', kind: 'relay' }, 300000),
+  );
+  assert.deepEqual(
+    visible.map((e) => e.at),
+    [70],
+  );
+  assert.match(
+    copyLog(visible),
+    /H-00000C · server · relay · waitConnected · timedOut · 5000ms · route:150ms \/ waitConnected:4800ms/,
+  );
+  assert.doesNotMatch(copyLog(visible), /private|H-00000D/);
+  assert.equal(copyLog([]), '');
+});
+
+test('only validated phase durations are retained, not references to the event', () => {
+  const event = {
+    source: 'websocket',
+    stage: 'channel',
+    ms: 10,
+    outcome: 'io',
+    timings: [['channel', 9]],
+  };
+  const log = appendStep([], event);
+  event.timings[0][0] = 'private';
+  assert.match(copyLog(log), /channel:9ms/);
+  for (const timings of [
+    event.timings,
+    [['channel', 11]],
+    [['channel', NaN]],
+    [['channel', 1, 'private']],
+    [['validate', 1]],
+  ])
+    assert.equal(appendStep(log, { ...event, timings }), log);
+});
+
+test('manual close is not a failure, but a broken connection can match both filters', () => {
+  const host = { source: 'host', ms: 2100, route: 'direct' };
+  const first = appendStep([], { ...host, stage: 'disconnect', outcome: 'ok' });
+  const log = appendStep(first, { ...host, stage: 'lost', outcome: 'transport' });
+  assert.equal(
+    log.filter((e) => matchesStep(e, { minutes: 0, status: 'closed', kind: 'all' }, Date.now()))
+      .length,
+    2,
+  );
+  assert.deepEqual(
+    log
+      .filter((e) => matchesStep(e, { minutes: 0, status: 'failed', kind: 'all' }, Date.now()))
+      .map((e) => e.stage),
+    ['lost'],
+  );
+});
+
+test('diagnostic text exports the visible snapshot and scope, never the bridge payload', () => {
+  const timeout = {
+    source: 'server',
+    stage: 'directory',
+    outcome: 'timedOut',
+    ms: 5001,
+    token: 'secret',
+    url: 'https://private',
+    error: 'raw',
+  };
+  const log = appendStep(appendStep([], timeout), {
+    source: 'catalog',
+    stage: 'firstPage',
+    outcome: 'ok',
+    ms: 32,
+    alias: 15,
+  });
+  const all = diagnosticFile(log, { minutes: 0, status: 'all', kind: 'all' });
+  assert.match(all, /Records: 2/);
+  assert.match(all, /H-00000F · catalog · firstPage/);
+  assert.doesNotMatch(all, /secret|private|raw/);
+  const filter = { minutes: 5, status: 'failed', kind: 'server' } as const;
+  const text = diagnosticFile(
+    log.filter((step) => matchesStep(step, filter, Date.now())),
+    filter,
+  );
+  assert.match(text, /Time: 5 min \| Status: failed \| Connection: server \| Records: 1/);
+  assert.match(text, /server · directory · timedOut · 5001ms/);
+  assert.doesNotMatch(text, /catalog|H-00000F/);
+});

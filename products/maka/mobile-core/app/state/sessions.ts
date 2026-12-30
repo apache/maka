@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { recordStep } from './connectionDiagnostics';
 import {
   activeChoices,
   bakaHead,
@@ -65,6 +66,7 @@ import {
 } from '../bridge';
 import {
   activeHostInfo,
+  logTarget,
   connectedHosts,
   hostById,
   isBootstrapped,
@@ -1232,6 +1234,20 @@ function receiveCatalogHead(rootId: string, hostName: string, head: CatalogHead)
 }
 
 function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubscription) {
+  const started = Date.now();
+  let pending = true;
+  const firstPage = (outcome: 'ok' | 'failed') => {
+    if (!pending) return;
+    pending = false;
+    if (activeHostInfo(rootId)?.generation !== sub.connectionGeneration) return;
+    recordStep({
+      ...logTarget(rootId),
+      source: 'catalog',
+      stage: 'firstPage',
+      outcome,
+      ms: Math.max(0, Date.now() - started),
+    });
+  };
   sub.stopCatalog = watchHost<AgentSessionPage>(
     rootId,
     sub.connectionGeneration,
@@ -1239,6 +1255,7 @@ function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubsc
     'catalog',
     catalogInput('all'),
     (page) => {
+      firstPage('ok');
       if (showArchived()) return;
       const window = sessionsByHost()[rootId];
       if (sub.headRequest && window?.kind === 'loadingHead' && window.explicit) {
@@ -1254,7 +1271,10 @@ function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubsc
       sub.headRequest = undefined;
       void receiveCatalogHead(rootId, hostName, { generation: sub.connectionGeneration, page });
     },
-    (cause) => sub.catalogWatchError.set(errorMessage(cause)),
+    (cause) => {
+      firstPage('failed');
+      sub.catalogWatchError.set(errorMessage(cause));
+    },
     () => sub.catalogWatchError.set(null),
   );
 }

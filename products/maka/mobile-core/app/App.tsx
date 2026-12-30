@@ -129,6 +129,7 @@ import {
 } from './screens/settings/ConnectionFormScreen';
 import { ConnectionModelScreen } from './screens/settings/ConnectionModelScreen';
 import { WebSearchSettingsScreen } from './screens/settings/WebSearchSettingsScreen';
+import { NetworkLogScreen } from './screens/ConnectionDiagnostics';
 import { NetworkSettingsScreen } from './screens/settings/NetworkSettingsScreen';
 import { NotificationsSettingsScreen } from './screens/settings/NotificationsSettingsScreen';
 import { SettingsRootScreen } from './screens/settings/SettingsRootScreen';
@@ -191,6 +192,7 @@ import { replaceMemberRoutes } from './state/bakaWorkItems';
 import { ActionButton, BannerNotice, ScreenHeader } from './ui';
 
 type OnboardingRoute =
+  | { name: 'networkLog' }
   | { name: 'welcome' }
   | { name: 'scan'; purpose: 'pair' | 'server' }
   | { name: 'confirm' }
@@ -219,6 +221,7 @@ type ChatsRoute =
 type InboxRoute = { name: 'pending' } | { name: 'review'; item: InboxItem; binding?: string };
 type SettingsRoute =
   | { name: 'automations'; scope: AutomationScope }
+  | { name: 'networkLog' }
   | { name: 'notifications' }
   | { name: 'serverSettings' }
   | { name: 'server'; invitation?: ServerInvite }
@@ -297,6 +300,7 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
     <View style={{ flex: 1, backgroundColor: token('canvas') }}>
       <NavStack state={nav} style={{ flex: 1 }}>
         {(route) => {
+          if (route.name === 'networkLog') return <NetworkLogScreen onBack={() => nav.pop()} />;
           if (route.name === 'server') {
             return (
               <ServerEnrollmentScreen
@@ -343,6 +347,7 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
           }
           return (
             <WelcomeScreen
+              onOpenLog={() => nav.push({ name: 'networkLog' })}
               onStartScan={() => nav.push({ name: 'scan', purpose: 'pair' })}
               onCloseModal={props.isModal ? closeAddComputerFlow : undefined}
             />
@@ -1294,6 +1299,7 @@ function MainTabShell() {
           }
         />
       );
+    if (route.name === 'networkLog') return <NetworkLogScreen onBack={() => settingsNav.pop()} />;
     if (route.name === 'notifications')
       return <NotificationsSettingsScreen onBack={() => settingsNav.pop()} />;
     if (route.name === 'serverSettings')
@@ -1595,6 +1601,7 @@ function MainTabShell() {
       <SettingsRootScreen
         bottomPadding={rootBottomPadding()}
         modelSettingsRevision={modelSettingsRevision()}
+        onOpenLog={() => settingsNav.push({ name: 'networkLog' })}
         onOpenNotifications={() => settingsNav.push({ name: 'notifications' })}
         onOpenServer={() =>
           settingsNav.push(joinedServer() ? { name: 'serverSettings' } : { name: 'server' })

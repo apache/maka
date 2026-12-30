@@ -204,13 +204,18 @@ impl Bridge {
         // leave a monitor behind when the system cancels the task.
         let input = json!({"kind":null,"filter":"all","includeArchived":false,"rootsOnly":true,
             "scope":{"kind":"all"},"titleQuery":"","position":{"kind":"start"}});
+        let trace = self.trace("background", &binding.root);
         let page = if let Some(calls) = calls {
             calls.query("agent", "list", input).await.map_err(error)?
         } else {
-            let connection = profile
-                .reconnect(
-                    &self.identity,
-                    credential.as_deref().map(RelayCredential::authorization),
+            let connection = self
+                .dial(
+                    trace,
+                    DialStage::Endpoint,
+                    profile.reconnect(
+                        &self.identity,
+                        credential.as_deref().map(RelayCredential::authorization),
+                    ),
                 )
                 .await
                 .map_err(error)?;

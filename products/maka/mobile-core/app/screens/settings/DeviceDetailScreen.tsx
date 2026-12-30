@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { ConnectionDiagnostics } from '../ConnectionDiagnostics';
 import { platform, safeAreaInsets, Scroll, signal, Text, View, token, type JSX } from 'nsh';
 import { AlertDialog, Input, NavPage } from 'nsh/base';
 import { hasAgentEndpoint, pathLabel } from '../../bridge';
@@ -400,6 +401,7 @@ export function DeviceDetailScreen(props: {
                 />
               </InsetGroup>
             </If>
+            <ConnectionDiagnostics />
             <InsetGroup header={tr('Diagnostics')}>
               <GroupRow
                 title={tr('Connection details')}

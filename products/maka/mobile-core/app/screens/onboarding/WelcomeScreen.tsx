@@ -21,6 +21,7 @@ import { platform, safeAreaInsets, Scroll, Text, View, token } from 'nsh';
 import { NavPage } from 'nsh/base';
 import { isAvailable } from 'nsh/mobile';
 import { tr } from '../../locale';
+import { recentSteps } from '../../state/connectionDiagnostics';
 import {
   cancelActivePairing,
   currentPairingError,
@@ -32,7 +33,11 @@ import { spacing, type } from '../../theme/tokens';
 import { ActionButton, BannerNotice, Icon, ScreenHeader } from '../../ui';
 import { LanguageHeaderButton } from './LanguageMenuTrigger';
 
-export function WelcomeScreen(props: { onStartScan: () => void; onCloseModal?: () => void }) {
+export function WelcomeScreen(props: {
+  onStartScan: () => void;
+  onOpenLog: () => void;
+  onCloseModal?: () => void;
+}) {
   const insets = safeAreaInsets();
   const introduceBaka = platform.os === 'ios' && !props.onCloseModal;
 
@@ -148,6 +153,9 @@ export function WelcomeScreen(props: { onStartScan: () => void; onCloseModal?: (
               openAdvancedConnectSheet();
             }}
           />
+          <If when={!props.onCloseModal && recentSteps().length > 0}>
+            <ActionButton title={tr('Diagnostics')} variant="quiet" onPress={props.onOpenLog} />
+          </If>
         </View>
       </Scroll>
     </NavPage>
