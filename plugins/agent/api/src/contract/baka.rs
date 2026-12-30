@@ -624,3 +624,58 @@ pub enum BakaWorkChange {
 pub struct BakaWorkChanged {
     pub id: String,
 }
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RealtimeStart {
+    pub backend: String,
+    pub url: String,
+    pub screen: bool,
+    pub test: bool,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+pub struct RealtimePush {
+    pub id: uuid::Uuid,
+    pub command: RealtimeCommand,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum RealtimeCommand {
+    Media {
+        audio: String,
+        jpeg: Option<String>,
+        force_listen: bool,
+    },
+    Playout {
+        report: maka_agent_facts::duplex::Playout,
+    },
+    UserEndpoint {
+        through_ms: u64,
+    },
+    Interrupt,
+    Hangup,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum RealtimeUpdate {
+    Ready {
+        id: uuid::Uuid,
+    },
+    Audio {
+        data: String,
+        output: maka_agent_facts::duplex::Output,
+    },
+    StopAudio,
+    AwaitPlayout {
+        id: String,
+        output: maka_agent_facts::duplex::Output,
+    },
+    Caption {
+        text: String,
+        thinking: bool,
+    },
+    Closed,
+}

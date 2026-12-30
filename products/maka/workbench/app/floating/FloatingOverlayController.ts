@@ -92,6 +92,7 @@ export function solveOverlay(input: {
   pin: Pin | null;
   now: number;
   dictating: boolean;
+  realtime?: 'ready' | 'call';
 }): Layout {
   const { screens, windows, pin, previous, now, placement } = input;
   const pinned = screens.find((d) => d.id === pin?.display);
@@ -112,7 +113,10 @@ export function solveOverlay(input: {
   const top = area.y + margin;
   const right = area.x + area.width - margin;
   const bottom = area.y + area.height - margin;
-  const width = Math.min(input.dictating ? 420 : 160, right - left);
+  const width = Math.min(
+    input.dictating ? 420 : input.realtime === 'call' ? 332 : input.realtime ? 204 : 160,
+    right - left,
+  );
   const height = input.dictating ? 112 : headerHeight;
   const panelWidth = Math.min(364, right - left);
   const fitX = (x: number, w: number) => Math.round(Math.max(left, Math.min(x, right - w)));

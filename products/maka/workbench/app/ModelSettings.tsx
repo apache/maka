@@ -41,6 +41,7 @@ import {
   type JSX,
 } from 'nsh';
 import { TitleBar } from 'nsh/base';
+import { supportsRealtime } from './bakaRealtime';
 import { supportsDictation } from './dictationPreferences';
 import type {
   UiContext,
@@ -144,6 +145,7 @@ const sectionGroupLabel = (id: SettingsSectionGroupId) => {
 const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> = {
   general: 'settings',
   dictation: 'mic',
+  bakaRealtime: 'baka',
   connections: 'cpu',
   memory: 'thinking',
   roles: 'baka',
@@ -281,6 +283,7 @@ export function ModelSettings(props: {
       .filter(
         (item) =>
           !quickTool(item) &&
+          (item.id !== 'bakaRealtime' || (localTarget && supportsRealtime())) &&
           !isChannelSettingsContribution(item) &&
           (item.id !== 'remote-access' ||
             management() ||

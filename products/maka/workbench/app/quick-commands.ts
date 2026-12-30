@@ -26,6 +26,11 @@ export type CommandChoice = { readonly shortcut?: string; readonly alias?: strin
 export type CommandChoices = Readonly<Record<string, CommandChoice>>;
 
 export const MAX_ALIAS_LENGTH = 32;
+export const typingShortcut = 'mod+alt+shift+b';
+
+export function isTypingShortcut(key: string, apple: boolean) {
+  return key === typingShortcut || key === typingShortcut.replace('mod', apple ? 'cmd' : 'ctrl');
+}
 
 const isChoice = (value: unknown): value is CommandChoice => {
   const choice = value as Record<string, unknown> | null;

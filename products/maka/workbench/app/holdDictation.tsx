@@ -23,12 +23,15 @@ import {
   context,
   effect,
   keymap,
+  lifecycle,
   signal,
   Text,
   View,
   type GestureResponderEvent,
+  type KeyEvent,
   type JSX,
 } from 'nsh';
+import { realtime } from './bakaRealtime';
 import { dictationPreferences, supportsDictation } from './dictationPreferences';
 import {
   createHoldDictationMachine,
@@ -56,7 +59,9 @@ export const holdDictationWindowContext = context<string>('main');
 
 export function isHoldDictationListeningEnabled(): boolean {
   return (
-    supportsDictation() && dictationPreferences.enabled() && dictationPreferences.holdToDictate()
+    supportsDictation() &&
+    dictationPreferences.enabled() &&
+    (dictationPreferences.holdToDictate() || !!realtime.preferences().hold)
   );
 }
 
@@ -130,7 +135,7 @@ function createHoldDictationController() {
   const isTargetEligible = (target: HoldDictationTarget | null): boolean => {
     if (!target || !supportsDictation()) return false;
     return isHoldTargetEligible({
-      enabled: dictationPreferences.enabled() && dictationPreferences.holdToDictate(),
+      enabled: isHoldDictationListeningEnabled(),
       readonly: target.readonly?.(),
       masked: target.masked?.(),
       disabled: target.disabled?.(),
@@ -324,13 +329,21 @@ function createHoldDictationController() {
     levels,
     seconds,
     livePreview,
+    shortcutDown(target: HoldDictationTarget, hostWindowId: string) {
+      if (machine.phase() !== 'idle') return false;
+      activeTarget = target;
+      quickLauncher = hostWindowId === 'quick-launcher';
+      if (machine.shortcutDown()) return true;
+      activeTarget = null;
+      return false;
+    },
     pointerDown(
       target: HoldDictationTarget,
       event: GestureResponderEvent,
       targetWidth: number,
       hostWindowId: string,
     ) {
-      if (!supportsDictation()) return;
+      if (!supportsDictation() || !dictationPreferences.holdToDictate()) return;
       if (machine.phase() !== 'idle') return;
       activeTarget = target;
       quickLauncher = hostWindowId === 'quick-launcher';
@@ -397,11 +410,12 @@ export const holdDictation = (globals[symbol] ??= createHoldDictationController(
 
 export function bindHoldDictationTarget(target: HoldDictationTarget, enabled?: () => boolean) {
   let width = 0;
+  let held = '';
   const hostWindowId = holdDictationWindowContext();
   if (enabled) {
     let wasEnabled = false;
     effect(() => {
-      const next = enabled();
+      const next = enabled() && (!realtime.preferences().hold || lifecycle() === 'active');
       if (wasEnabled && !next) holdDictation.cancelPendingOrRecording(target);
       wasEnabled = next;
     });
@@ -423,7 +437,31 @@ export function bindHoldDictationTarget(target: HoldDictationTarget, enabled?: (
     onTouchCancelCapture() {
       holdDictation.pointerCancel(target);
     },
+    shortcut: () => realtime.preferences().hold,
+    onKeyDown(event: KeyEvent) {
+      const shortcut = realtime.preferences().hold;
+      if (!shortcut || event.repeat || event.isComposing || !event.defaultPrevented) return;
+      const { platform, control, shift, alt } = event.modifiers;
+      const pressed = [
+        platform && 'cmd',
+        control && 'ctrl',
+        alt && 'alt',
+        shift && 'shift',
+        event.key.toLowerCase(),
+      ]
+        .filter(Boolean)
+        .join('+');
+      if (pressed !== shortcut) return;
+      if (holdDictation.shortcutDown(target, hostWindowId)) held = event.key;
+    },
+    onKeyUp(event: KeyEvent) {
+      if (!held || event.key !== held) return;
+      held = '';
+      if (event.cancelled) holdDictation.pointerCancel(target);
+      else holdDictation.pointerUp(target);
+    },
     onBlur() {
+      held = '';
       holdDictation.blur(target);
     },
     onKeyPress(key: string) {

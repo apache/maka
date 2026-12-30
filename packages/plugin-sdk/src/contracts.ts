@@ -49082,6 +49082,334 @@ export const contracts: {
           },
           resources: {},
         },
+        realtimeCall: {
+          mode: 'subscription',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'RealtimeStart',
+            type: 'object',
+            properties: {
+              backend: {
+                type: 'string',
+              },
+              url: {
+                type: 'string',
+              },
+              screen: {
+                type: 'boolean',
+              },
+              test: {
+                type: 'boolean',
+              },
+            },
+            additionalProperties: false,
+            required: ['backend', 'url', 'screen', 'test'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'RealtimeUpdate',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'ready',
+                  },
+                  id: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'id'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'audio',
+                  },
+                  data: {
+                    type: 'string',
+                  },
+                  output: {
+                    $ref: '#/$defs/Output',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'data', 'output'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'stopAudio',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'awaitPlayout',
+                  },
+                  id: {
+                    type: 'string',
+                  },
+                  output: {
+                    $ref: '#/$defs/Output',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'id', 'output'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'caption',
+                  },
+                  text: {
+                    type: 'string',
+                  },
+                  thinking: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'text', 'thinking'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'closed',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+            ],
+            $defs: {
+              Output: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      Fc: {
+                        type: 'object',
+                        properties: {
+                          generation: {
+                            type: 'integer',
+                            format: 'uint64',
+                            minimum: 0,
+                          },
+                          unit: {
+                            type: 'integer',
+                            format: 'uint64',
+                            minimum: 0,
+                          },
+                        },
+                        required: ['generation', 'unit'],
+                      },
+                    },
+                    required: ['Fc'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      Stream: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['Stream'],
+                    additionalProperties: false,
+                  },
+                ],
+              },
+            },
+          },
+          resources: {},
+        },
+        realtimePush: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'RealtimePush',
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+                format: 'uuid',
+              },
+              command: {
+                $ref: '#/$defs/RealtimeCommand',
+              },
+            },
+            required: ['id', 'command'],
+            $defs: {
+              RealtimeCommand: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'media',
+                      },
+                      audio: {
+                        type: 'string',
+                      },
+                      jpeg: {
+                        type: ['string', 'null'],
+                      },
+                      force_listen: {
+                        type: 'boolean',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'audio', 'force_listen'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'playout',
+                      },
+                      report: {
+                        $ref: '#/$defs/Playout',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'report'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'userEndpoint',
+                      },
+                      through_ms: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'through_ms'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'interrupt',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'hangup',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                ],
+              },
+              Playout: {
+                description:
+                  'Complete confirms continuous playback of the identified unit or stopped transcript.\nOpenAI uses session-relative milliseconds. FC and Gemini use local playback offsets.',
+                type: 'object',
+                properties: {
+                  output: {
+                    $ref: '#/$defs/Output',
+                  },
+                  transcript_id: {
+                    type: ['string', 'null'],
+                  },
+                  from_ms: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  through_ms: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  state: {
+                    $ref: '#/$defs/Playback',
+                  },
+                },
+                required: ['output', 'from_ms', 'through_ms', 'state'],
+              },
+              Output: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      Fc: {
+                        type: 'object',
+                        properties: {
+                          generation: {
+                            type: 'integer',
+                            format: 'uint64',
+                            minimum: 0,
+                          },
+                          unit: {
+                            type: 'integer',
+                            format: 'uint64',
+                            minimum: 0,
+                          },
+                        },
+                        required: ['generation', 'unit'],
+                      },
+                    },
+                    required: ['Fc'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      Stream: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['Stream'],
+                    additionalProperties: false,
+                  },
+                ],
+              },
+              Playback: {
+                type: 'string',
+                enum: ['Progress', 'Complete', 'Interrupted'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'null',
+            type: 'null',
+          },
+          resources: {},
+        },
         recall: {
           mode: 'subscription',
           input: {

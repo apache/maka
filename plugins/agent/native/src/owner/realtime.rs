@@ -29,7 +29,10 @@ use maka_capabilities::call::Scope;
 use maka_host_runtime::application::{Attachments, NativeRequest};
 use std::sync::Weak;
 
+pub(crate) mod connection;
 mod context;
+pub(crate) mod driver;
+pub(crate) mod stream;
 pub use context::*;
 
 #[derive(Clone)]
@@ -40,13 +43,14 @@ pub struct Call {
     execution: ExecutionIdentity,
     claim: DriverClaim,
     spec: Arc<RunSpec>,
-    actions: [maka_model::ToolDefinition; 2],
+    actions: Vec<maka_model::ToolDefinition>,
     head: Head,
     closed: bool,
     tools: maka_tools::ToolCatalog,
     parent: Scope,
     memory: Option<Arc<maka_agent_facts::memory::MemoryProjection>>,
     main: Option<crate::model::AcceptedModel>,
+    updates: driver::Updates,
 }
 
 pub enum Played {
@@ -111,6 +115,15 @@ fn timestamp() -> UnixMillis {
 }
 fn failure(e: impl std::fmt::Display) -> String {
     e.to_string()
+}
+
+fn fact_id(kind: &str, operation_id: &str) -> FactId {
+    FactId::try_from(Uuid::from_bytes(
+        Sha256::digest(format!("{kind}:{operation_id}"))[..16]
+            .try_into()
+            .expect("digest prefix"),
+    ))
+    .expect("operation identity")
 }
 
 impl Owner {
@@ -193,7 +206,7 @@ impl Host {
                 &session,
                 None,
                 turn_id.clone(),
-                send::PinCapture::NewRun,
+                send::PinCapture::Realtime,
                 parent,
             )
             .await
@@ -201,6 +214,7 @@ impl Host {
         let budget = owner
             .capture_budget(&session, &basis, &Trigger::Realtime, "")
             .await?;
+        let actions = voice_actions(&provider);
         let (spec, contents) = owner
             .freeze_run_values(
                 &session,
@@ -242,18 +256,10 @@ impl Host {
                     tools,
                     parent,
                     spec: snapshot,
-                    actions: [
-                        action::<DelegateToMainModel>(
-                            "DelegateToMainModel",
-                            "Queue work in this conversation.",
-                        ),
-                        action::<VoiceChoice>(
-                            "RespondBakaChoice",
-                            "Submit the user's decision with their sealed utterance ID.",
-                        ),
-                    ],
+                    actions,
                     memory: basis.memory,
                     main: basis.model,
+                    updates: driver::Updates::default(),
                 };
                 if call.parent.cancellation.is_cancelled() || call.owner.stop.is_cancelled() {
                     return Err("call_cancelled".to_owned());
@@ -276,9 +282,40 @@ pub struct DelegateToMainModel {
 pub struct VoiceChoice {
     pub sequence: u64,
     pub choice_id: String,
+    #[schemars(skip)]
     pub utterance_id: FactId,
     pub selected_option_ids: Vec<String>,
     pub note: Option<String>,
+}
+
+fn voice_actions(provider: &str) -> Vec<maka_model::ToolDefinition> {
+    let mut tools = vec![action::<DelegateToMainModel>(
+        "DelegateToMainModel",
+        "Queue work in this conversation.",
+    )];
+    if provider != "mini" {
+        tools.push(action::<VoiceChoice>(
+            "RespondBakaChoice",
+            "Submit a choice explicitly confirmed in the latest user utterance.",
+        ));
+    }
+    tools
+}
+
+#[test]
+fn realtime_voice_choices_require_user_transcripts() {
+    let offered = |provider| {
+        voice_actions(provider)
+            .iter()
+            .any(|t| t.name == "RespondBakaChoice")
+    };
+    assert!(!offered("mini"));
+    assert!(offered("gemini"));
+    assert!(
+        voice_actions("mini")
+            .iter()
+            .any(|t| t.name == "DelegateToMainModel")
+    );
 }
 
 fn action<T: schemars::JsonSchema>(name: &str, description: &str) -> maka_model::ToolDefinition {
@@ -351,6 +388,17 @@ impl Call {
         speech: FinalSpeech,
         action_result: bool,
     ) -> Result<Option<FactId>, String> {
+        self.finalize_at(id, Some(occurred_at), speech, action_result)
+            .await
+    }
+
+    async fn finalize_at(
+        &mut self,
+        id: FactId,
+        occurred_at: Option<UnixMillis>,
+        speech: FinalSpeech,
+        action_result: bool,
+    ) -> Result<Option<FactId>, String> {
         let pending = matches!(
             speech,
             FinalSpeech::User {
@@ -373,7 +421,7 @@ impl Call {
         let mut line = CallUtterance {
             call_id,
             sequence: self.head.revision + 1,
-            occurred_at,
+            occurred_at: occurred_at.unwrap_or_else(timestamp),
             speaker,
             text,
             interrupted,
@@ -387,6 +435,11 @@ impl Call {
             .map_err(failure)?
         {
             line.sequence = old.revision;
+            if occurred_at.is_none()
+                && let Fact::CallUtterance(previous) = &old.fact
+            {
+                line.occurred_at = previous.occurred_at;
+            }
             if old.fact != Fact::CallUtterance(line) {
                 return Err("call_utterance_conflict".into());
             }
@@ -439,21 +492,24 @@ impl Call {
         name: String,
         input: Value,
     ) -> Result<(ToolSettlement, Value), String> {
+        self.tool_with_cancel(call_id, name, input, self.parent.cancellation.child_token())
+            .await
+    }
+
+    async fn tool_with_cancel(
+        &mut self,
+        call_id: &str,
+        name: String,
+        input: Value,
+        cancel: CancellationToken,
+    ) -> Result<(ToolSettlement, Value), String> {
         if call_id.is_empty() {
             return Err("empty_call_operation".into());
         }
         let run = self.execution.run_id;
         let operation_id = format!("{run}:{call_id}");
-        let id = |kind: &str| {
-            FactId::try_from(Uuid::from_bytes(
-                Sha256::digest(format!("{kind}:{operation_id}"))[..16]
-                    .try_into()
-                    .expect("digest prefix"),
-            ))
-            .expect("operation identity")
-        };
-        let operation = id("admit");
-        let result = id("settle");
+        let operation = fact_id("admit", &operation_id);
+        let result = fact_id("settle", &operation_id);
         let admission = Fact::CallToolAdmitted {
             name: name.clone(),
             input_digest: hex::encode(Sha256::digest(serde_json::to_vec(&input).map_err(failure)?)),
@@ -501,7 +557,6 @@ impl Call {
                 },
                 custody: Some(access.custody().clone()),
             };
-            let cancel = self.parent.cancellation.child_token();
             let prepared = self
                 .tools
                 .prepare(name, input, context, cancel.clone())

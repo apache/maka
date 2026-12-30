@@ -110,29 +110,7 @@ pub enum Context {
         text: String,
     },
 }
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Output {
-    Fc { generation: u64, unit: u64 },
-    Stream(String),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Playback {
-    Progress,
-    Complete,
-    Interrupted,
-}
-
-#[derive(Debug, Clone)]
-/// Complete confirms continuous playback of the identified unit or stopped transcript.
-/// OpenAI uses session-relative milliseconds. FC and Gemini use local playback offsets.
-pub struct Playout {
-    pub output: Output,
-    pub transcript_id: Option<String>,
-    pub from_ms: u64,
-    pub through_ms: u64,
-    pub state: Playback,
-}
+pub use maka_agent_facts::duplex::{Output, Playback, Playout};
 
 #[derive(Debug, PartialEq)]
 pub enum ActionRequest {
@@ -144,6 +122,7 @@ pub enum ActionRequest {
     Delegation {
         id: String,
         offset_ms: u64,
+        message: Option<String>,
     },
 }
 #[derive(Debug, PartialEq)]
@@ -222,6 +201,7 @@ pub trait RealtimeModelAdapter: Send {
 }
 
 pub enum Input {
+    Close,
     Media(Media),
     Context(Context),
     Playout(Playout),
@@ -361,7 +341,7 @@ async fn run(
     let drive = async {
         let caps = adapter.capabilities();
         let mut last = Instant::now();
-        let mut closing = false;
+        let mut closing = None;
         let mut pending = VecDeque::with_capacity(MAX_PENDING);
         let mut init = first;
         'connect: loop {
@@ -409,7 +389,7 @@ async fn run(
                 if batch.events.is_empty()
                     && let Some(frame) = batch.reconnect.take()
                 {
-                    if closing {
+                    if closing.is_some() {
                         break 'connect;
                     }
                     if batch.wait_for_eof {
@@ -420,11 +400,14 @@ async fn run(
                     init = frame;
                     continue 'connect;
                 }
-                let ready = adapter.ready() && !closing;
+                let ready = adapter.ready() && closing.is_none();
                 let silence = caps.silence_interval.filter(|_| ready);
                 let can_read = pending.len() < MAX_PENDING;
                 batch = tokio::select! {
                     _ = events.closed() => return Err("live event consumer closed".into()),
+                    _ = async { tokio::time::sleep_until(closing.unwrap()).await }, if closing.is_some() => {
+                        return Err("Realtime model did not acknowledge session close".into());
+                    }
                     permit = events.reserve(), if !pending.is_empty() => {
                         permit.map_err(|_| "live event consumer closed")?
                             .send(pending.pop_front().unwrap());
@@ -434,7 +417,7 @@ async fn run(
                         let frame = match frame.map_err(|e| e.to_string())? {
                             Some(Frame::Text(text)) => serde_json::from_str(&text).map_err(|e| e.to_string())?,
                             Some(Frame::Binary(_)) => return Err("unexpected binary live frame".into()),
-                            None if closing => {
+                            None if closing.is_some() => {
                                 publish(&events, &mut pending, Event::Closed("closed".into()))?;
                                 break 'connect;
                             }
@@ -452,8 +435,8 @@ async fn run(
                                 .inspect(|_| last = Instant::now()),
                             Some(Input::Context(update)) => adapter.append_context(update),
                             Some(Input::Playout(report)) => Ok(adapter.report_playout(report)),
-                            None => {
-                                closing = true;
+                            Some(Input::Close) | None => {
+                                closing = Some(Instant::now() + Duration::from_secs(2));
                                 Ok(Batch::send(adapter.close()))
                             }
                         };

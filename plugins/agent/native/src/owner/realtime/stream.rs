@@ -1,0 +1,232 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+use super::{DelegateToMainModel, Owner, action, connection, driver};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use maka_agent_api::contract::{RealtimeCommand, RealtimePush, RealtimeStart, RealtimeUpdate};
+use maka_host_runtime::application::{Context, HostCallerAuthority};
+use maka_model::duplex::{ActivityHint, CallSpeaker, Event, Input, Media, Setup, TranscriptEvent};
+use std::sync::Arc;
+use tokio::sync::{mpsc, watch};
+use uuid::Uuid;
+
+pub(in crate::owner) struct Link {
+    id: Uuid,
+    input: mpsc::Sender<Input>,
+    interrupt: watch::Sender<u64>,
+}
+
+fn desktop(context: &Context) -> Result<(), String> {
+    if !matches!(
+        context.caller().and_then(|c| c.host_authority()),
+        Some(HostCallerAuthority::Local)
+    ) {
+        return Err("realtime_local_desktop_required".into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn push(
+    owner: &Owner,
+    packet: RealtimePush,
+    context: &Context,
+) -> Result<(), String> {
+    desktop(context)?;
+    let tx = {
+        let active = owner.baka.realtime.lock().unwrap();
+        let link = active
+            .as_ref()
+            .filter(|l| l.id == packet.id)
+            .ok_or("realtime_call_inactive")?;
+        if matches!(packet.command, RealtimeCommand::Interrupt) {
+            link.interrupt.send_modify(|v| *v += 1);
+            return Ok(());
+        }
+        link.input.clone()
+    };
+    let decode = |s: String| STANDARD.decode(s).map_err(|e| e.to_string());
+    let command = match packet.command {
+        RealtimeCommand::Media {
+            audio,
+            jpeg,
+            force_listen,
+        } => Input::Media(Media {
+            audio: decode(audio)?,
+            jpeg: jpeg.map(decode).transpose()?,
+            force_listen,
+        }),
+        RealtimeCommand::Playout { report } => Input::Playout(report),
+        RealtimeCommand::UserEndpoint { through_ms } => {
+            Input::Context(maka_model::duplex::Context::UserEndpoint { through_ms })
+        }
+        RealtimeCommand::Hangup => Input::Close,
+        RealtimeCommand::Interrupt => unreachable!(),
+    };
+    tx.send(command)
+        .await
+        .map_err(|_| "realtime_input_closed".into())
+}
+
+struct Active<'a>(&'a Owner);
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.baka.realtime.lock().unwrap().take();
+    }
+}
+
+pub(crate) async fn call(
+    owner: Arc<Owner>,
+    config: RealtimeStart,
+    context: Context,
+) -> Result<RealtimeUpdate, String> {
+    desktop(&context)?;
+    let model = connection::model(&config.backend)?.to_owned();
+    let id = Uuid::new_v4();
+    let (input, rx) = mpsc::channel(16);
+    let (events, mut output) = mpsc::channel(32);
+    let (interrupt, interrupted) = watch::channel(0);
+    {
+        let mut active = owner.baka.realtime.lock().unwrap();
+        if active.is_some() {
+            return Err("realtime_call_already_active".into());
+        }
+        *active = Some(Link {
+            id,
+            input: input.clone(),
+            interrupt,
+        });
+    }
+    let _active = Active(&owner);
+    let stop = context.scope().cancellation.child_token();
+    let request = owner
+        .services
+        .request(context.scope().identity.clone(), stop.child_token())?;
+    let result: Result<RealtimeUpdate, String> = async {
+        let (call, setup) = if config.test {
+            (
+                None,
+                Setup {
+                    model,
+                    system: "Streaming Duplex Conversation!".into(),
+                    bootstrap: Default::default(),
+                    tools: vec![action::<DelegateToMainModel>(
+                        "DelegateToMainModel",
+                        "Queue work in this conversation.",
+                    )],
+                },
+            )
+        } else {
+            let (call, setup) =
+                driver::open(&owner, &request, config.backend.clone(), model).await?;
+            (Some(call), setup)
+        };
+        let (actions, queue) = mpsc::channel(32);
+        let drive = async {
+            if let Some(call) = call {
+                driver::drive(
+                    call,
+                    &request,
+                    queue,
+                    input.clone(),
+                    interrupted,
+                    super::timestamp(),
+                )
+                .await?;
+            }
+            Ok::<_, String>(())
+        };
+        let transport = connection::run(
+            &owner,
+            &config.backend,
+            &config.url,
+            config.screen,
+            setup,
+            rx,
+            events,
+            stop.clone(),
+            config.test,
+        );
+        let forward = async {
+            let actions = actions;
+            while let Some(event) = output.recv().await {
+                let update = match event {
+                    Event::ActivityHint(ActivityHint::Ready) => {
+                        if config.test {
+                            input
+                                .send(Input::Close)
+                                .await
+                                .map_err(|_| "realtime_probe_closed")?;
+                        }
+                        RealtimeUpdate::Ready { id }
+                    }
+                    Event::ActivityHint(ActivityHint::Rejected(reason)) => return Err(reason),
+                    Event::Closed(reason) => {
+                        tracing::debug!(%reason,"Realtime socket closed");
+                        continue;
+                    }
+                    _ if config.test => continue,
+                    Event::Action(_) => {
+                        actions
+                            .send(event)
+                            .await
+                            .map_err(|_| "realtime_driver_closed")?;
+                        continue;
+                    }
+                    Event::Transcript(TranscriptEvent::Updated { text, speaker, .. }) => {
+                        RealtimeUpdate::Caption {
+                            text,
+                            thinking: speaker == CallSpeaker::Baka,
+                        }
+                    }
+                    Event::Transcript(TranscriptEvent::Finalized { .. }) => {
+                        actions
+                            .send(event)
+                            .await
+                            .map_err(|_| "realtime_driver_closed")?;
+                        RealtimeUpdate::Caption {
+                            text: String::new(),
+                            thinking: false,
+                        }
+                    }
+                    Event::BakaAudio { bytes, output } => RealtimeUpdate::Audio {
+                        data: STANDARD.encode(bytes),
+                        output,
+                    },
+                    Event::StopAudio => RealtimeUpdate::StopAudio,
+                    Event::ActivityHint(ActivityHint::AwaitPlayout { id, output }) => {
+                        RealtimeUpdate::AwaitPlayout { id, output }
+                    }
+                    Event::ActivityHint(_) => continue,
+                };
+                context
+                    .emit(serde_json::to_value(update).map_err(|e| e.to_string())?)
+                    .await?;
+            }
+            Ok::<_, String>(())
+        };
+        tokio::try_join!(transport, forward, drive)?;
+        Ok(RealtimeUpdate::Closed)
+    }
+    .await;
+    stop.cancel();
+    let finished = request.finish().await;
+    let update = result?;
+    finished?;
+    Ok(update)
+}

@@ -575,6 +575,7 @@ pub(super) struct Baka {
     creation: Arc<Mutex<()>>,
     desktop: tokio::sync::watch::Sender<DesktopOverlayState>,
     changed: tokio::sync::watch::Sender<()>,
+    pub(super) realtime: std::sync::Mutex<Option<realtime::stream::Link>>,
     pub(super) live_digest: std::sync::Mutex<realtime::Digests>,
     pub(super) call_revision: std::sync::atomic::AtomicU64,
     choice_locks: choices::BakaChoiceLocks,
@@ -598,6 +599,7 @@ impl Baka {
             creation: Arc::new(Mutex::new(())),
             desktop: tokio::sync::watch::channel(DesktopOverlayState::Hidden).0,
             changed: tokio::sync::watch::channel(()).0,
+            realtime: Default::default(),
             live_digest: Default::default(),
             call_revision: Default::default(),
             choice_locks: choices::BakaChoiceLocks::default(),
@@ -6571,6 +6573,69 @@ mod prompt_tests {
         assert_eq!(change(&baka, "archive").await["kind"], "changed");
         assert!(hidden());
         fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn realtime_delegation_includes_the_late_half_of_the_same_utterance() {
+        use super::settings_test_support::{
+            Boundary, Script, last_baka_user, mock_ai, strip_user_message_id_header, tool_call,
+        };
+        use crate::owner::realtime::driver;
+        use maka_model::duplex::{
+            Context, Event, RealtimeModelAdapter, TranscriptEvent, openai_live::OpenAiLive,
+        };
+        use serde_json::json;
+        use tokio::sync::{mpsc, watch};
+
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script.clone(), |script, req, n| async move {
+            script
+                .outputs
+                .lock()
+                .await
+                .push(last_baka_user(&req).to_owned());
+            tool_call(format!("sleep-{n}"), SLEEP, json!({}))
+        })
+        .await;
+        let fx = Boundary::open(mock, true).await;
+        let session = open_baka_on(&fx).await;
+        let sent = send_baka(&fx, &session, "initial").await;
+        fx.wait_done(&session, &sent).await;
+        let request = fx.request();
+        let (call, setup) = driver::open(&fx.owner, &request, "openai".into(), "live".into())
+            .await
+            .unwrap();
+        let mut live = OpenAiLive::default();
+        live.open(setup).unwrap();
+        live.receive(json!({"type":"session.started"})).unwrap();
+        let (tx, events) = mpsc::channel(8);
+        for batch in [
+            live.receive(json!({"type":"session.input_transcript.delta","delta":"帮我查一下","start_ms":0,"end_ms":300})).unwrap(),
+            live.append_context(Context::UserEndpoint { through_ms: 800 }).unwrap(),
+            live.receive(json!({"type":"session.input_transcript.delta","delta":"明天的天气","start_ms":300,"end_ms":640})).unwrap(),
+            live.receive(json!({"type":"session.delegation.created","offset_ms":800,"delegation":{"id":"weather","target":"client"}})).unwrap(),
+        ] {
+            for event in batch.events {
+                if !matches!(event, Event::Transcript(TranscriptEvent::Updated { .. })) {
+                    tx.send(event).await.unwrap();
+                }
+            }
+        }
+        drop(tx);
+        let (input, _output) = mpsc::channel(8);
+        let started = maka_agent_facts::durable::UnixMillis(now() as i64 - 800);
+        driver::drive(call, &request, events, input, watch::channel(0).1, started)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), fx.wait_idle(&session))
+            .await
+            .unwrap();
+        let messages = script.all().await;
+        fx.shutdown().await;
+        assert_eq!(
+            strip_user_message_id_header(messages.last().unwrap()),
+            "帮我查一下明天的天气"
+        );
     }
 
     #[tokio::test]

@@ -22,6 +22,7 @@ import test from 'node:test';
 import { registerMediaOpener, openMediaInStage } from '../app/viewers/mediaOpener.ts';
 import { contrast, compositeOver } from '../../../../packages/maka-ui/src/tokens/color.ts';
 import { defaultRuntimePalette } from '../../../../packages/maka-ui/src/tokens/look.ts';
+import { isTypingShortcut } from '../app/quick-commands.ts';
 import { bakaCapsuleColors } from '../app/bakaCapsuleLayout.ts';
 import {
   floatingTargetKey,
@@ -189,4 +190,33 @@ test('floating audio and video open in their own Stage without taking the main k
     ['video/mp4', false],
     ['video/mp4', true],
   ]);
+});
+
+test('live controls fit at the right edge and hanging up restores the pinned capsule', () => {
+  const pin = pinAt({ x: 1050, y: 808 }, [screen]);
+  const ready = solveOverlay({ ...base, pin, realtime: 'ready' });
+  const call = solveOverlay({ ...base, pin, realtime: 'call', previous: ready });
+  assert.ok(call.capsule.width > ready.capsule.width);
+  assert.ok(call.capsule.x + call.capsule.width <= screen.visibleBounds.size.width);
+  assert.equal(call.capsule.y, ready.capsule.y);
+  assert.deepEqual(
+    solveOverlay({ ...base, pin, realtime: 'ready', previous: call }).capsule,
+    ready.capsule,
+  );
+});
+
+test('quick reply keeps its platform chord and leaves other call shortcuts available', () => {
+  assert.ok(isTypingShortcut('cmd+alt+shift+b', true));
+  assert.ok(isTypingShortcut('ctrl+alt+shift+b', false));
+  assert.ok(!isTypingShortcut('ctrl+alt+shift+b', true));
+  assert.ok(!isTypingShortcut('cmd+alt+shift+v', true));
+});
+
+test('a pinned quick reply panel keeps its frame when a call starts and ends', () => {
+  const pin = pinAt({ x: 1050, y: 808 }, [screen]);
+  const ready = solveOverlay({ ...base, pin, realtime: 'ready' });
+  const call = solveOverlay({ ...base, pin, realtime: 'call', previous: ready });
+  const ended = solveOverlay({ ...base, pin, realtime: 'ready', previous: call });
+  assert.deepEqual(glassFrame(call, 208), glassFrame(ready, 208));
+  assert.deepEqual(glassFrame(ended, 208), glassFrame(ready, 208));
 });

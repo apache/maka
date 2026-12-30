@@ -57,6 +57,11 @@ nsh-platform-linux.workspace = true
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 maka-room-media.workspace = true
+maka-model.workspace = true
+maka-audio-duplex.workspace = true
+maka-computer-use = { workspace = true, features = ["native-desktop"] }
+tokio-util.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = [

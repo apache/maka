@@ -24,51 +24,42 @@ pub const URL: &str = "wss://api.openai.com/v1/live/sessions";
 pub struct OpenAiLive {
     ready: bool,
     user_no: u64,
+    user_through_ms: u64,
+    delegation: Option<(u64, String)>,
     spoken_no: u64,
     user: Vec<(u64, u64, String)>,
     spoken: Vec<(u64, u64, String)>,
 }
 
-fn finish(
-    parts: &mut Vec<(u64, u64, String)>,
-    id: String,
-    speaker: CallSpeaker,
-    through: u64,
-    interrupted: bool,
-    out: &mut Batch,
-) {
-    let start_ms = parts.first().map(|p| p.0);
+fn take_prefix(parts: &mut Vec<(u64, u64, String)>, through: u64) -> Option<(u64, String)> {
+    let start = parts.first()?.0;
     let end = parts.iter().take_while(|(_, ms, _)| *ms <= through).count();
     let text: String = parts.drain(..end).map(|(_, _, text)| text).collect();
-    if interrupted {
-        parts.clear()
-    }
-    if !text.trim().is_empty() {
-        out.events
-            .push(Event::Transcript(TranscriptEvent::Finalized {
-                speaker,
-                id,
-                start_ms,
-                text,
-                interrupted,
-            }));
-    }
+    (!text.trim().is_empty()).then_some((start, text))
 }
 
 impl OpenAiLive {
     fn endpoint(&mut self, through: u64, out: &mut Batch) {
-        let n = self.user.len();
-        finish(
-            &mut self.user,
-            format!("user:{}", self.user_no),
-            CallSpeaker::User,
-            through,
-            false,
-            out,
-        );
-        if self.user.len() != n {
-            self.user_no += 1;
+        let Some((start, text)) = take_prefix(&mut self.user, through) else {
+            return;
+        };
+        // A VAD endpoint seals the available caption, but the same turn's tail can arrive later.
+        if start < self.user_through_ms
+            && let Some((_, prefix)) = &mut self.delegation
+        {
+            prefix.push_str(&text);
+        } else {
+            self.delegation = Some((start, text.clone()));
         }
+        out.events
+            .push(Event::Transcript(TranscriptEvent::Finalized {
+                speaker: CallSpeaker::User,
+                id: format!("user:{}", self.user_no),
+                start_ms: Some(start),
+                text,
+                interrupted: false,
+            }));
+        self.user_no += 1;
     }
     fn output(&self) -> String {
         format!("baka:{}", self.spoken_no)
@@ -124,7 +115,14 @@ impl RealtimeModelAdapter for OpenAiLive {
             }
             Context::UserEndpoint { through_ms } => {
                 let mut out = Batch::default();
+                if through_ms > self.user_through_ms {
+                    if self.user_through_ms != 0 {
+                        self.endpoint(self.user_through_ms, &mut out);
+                    }
+                    self.delegation = None;
+                }
                 self.endpoint(through_ms, &mut out);
+                self.user_through_ms = through_ms;
                 return Ok(out);
             }
             Context::RollWindow(_) | Context::ToolResult { .. } => {
@@ -146,14 +144,19 @@ impl RealtimeModelAdapter for OpenAiLive {
             out.events.push(Event::StopAudio);
         }
         self.spoken.retain(|(start, _, _)| *start >= p.from_ms);
-        finish(
-            &mut self.spoken,
-            id,
-            CallSpeaker::Baka,
-            p.through_ms,
-            interrupted,
-            &mut out,
-        );
+        if let Some((start, text)) = take_prefix(&mut self.spoken, p.through_ms) {
+            out.events
+                .push(Event::Transcript(TranscriptEvent::Finalized {
+                    speaker: CallSpeaker::Baka,
+                    id,
+                    start_ms: Some(start),
+                    text,
+                    interrupted,
+                }));
+        }
+        if interrupted {
+            self.spoken.clear();
+        }
         self.spoken_no += 1;
         out
     }
@@ -171,10 +174,25 @@ impl RealtimeModelAdapter for OpenAiLive {
                 out.events.push(Event::Action(ActionRequest::Delegation {
                     id: field(&v["delegation"], "id")?.into(),
                     offset_ms,
+                    message: self
+                        .delegation
+                        .take_if(|(start, _)| *start <= offset_ms)
+                        .map(|(_, text)| text),
                 }));
             }
             "session.input_transcript.delta" | "session.output_transcript.delta" => {
+                let delta = field(&v, "delta")?;
+                if delta.is_empty() {
+                    return Ok(out);
+                }
+                let start = number(&v, "start_ms")?;
+                let end = number(&v, "end_ms")?;
                 let (speaker, id, parts) = if kind == "session.input_transcript.delta" {
+                    // The desktop VAD boundary can arrive before the server's last caption.
+                    if self.user_through_ms != 0 && end > self.user_through_ms {
+                        self.endpoint(self.user_through_ms, &mut out);
+                        self.user_through_ms = 0;
+                    }
                     (
                         CallSpeaker::User,
                         format!("user:{}", self.user_no),
@@ -183,11 +201,7 @@ impl RealtimeModelAdapter for OpenAiLive {
                 } else {
                     (CallSpeaker::Baka, self.output(), &mut self.spoken)
                 };
-                let delta = field(&v, "delta")?;
-                if delta.is_empty() {
-                    return Ok(out);
-                }
-                parts.push((number(&v, "start_ms")?, number(&v, "end_ms")?, delta.into()));
+                parts.push((start, end, delta.into()));
                 let text = parts.iter().map(|(_, _, s)| s.as_str()).collect();
                 out.events.push(Event::Transcript(TranscriptEvent::Updated {
                     id,

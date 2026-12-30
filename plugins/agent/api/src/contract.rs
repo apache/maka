@@ -2851,6 +2851,14 @@ pub fn contract() -> Contract {
                     method::<BakaOutboxRead, BakaOutbox>(MethodMode::Query),
                 ),
                 (
+                    "realtimeCall".into(),
+                    method::<RealtimeStart, RealtimeUpdate>(MethodMode::Subscription),
+                ),
+                (
+                    "realtimePush".into(),
+                    method::<RealtimePush, ()>(MethodMode::Query),
+                ),
+                (
                     "watchDesktopOverlay".into(),
                     method::<DesktopOverlayRead, DesktopOverlayState>(MethodMode::Subscription),
                 ),

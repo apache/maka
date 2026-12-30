@@ -32,6 +32,7 @@ import {
   textTooltip,
 } from '../ui';
 import { tr } from '../locale';
+import { typingShortcut } from '../quick-commands';
 import {
   confirmSend,
   dismissSend,
@@ -52,7 +53,7 @@ import { createRelayJournal } from './relayJournal';
 import { reportClipboardError, writeClipboardText } from '../MessageCopy';
 import { createRelay, steerSelection, stopRelay, type RelayState, type Editor } from './voiceRelay';
 
-export const typingShortcut = 'mod+alt+shift+b';
+export { typingShortcut };
 
 function Countdown(props: { deadline: number }) {
   const remaining = signal(1.5);

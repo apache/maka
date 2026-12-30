@@ -630,6 +630,12 @@ export declare class ApplicationHost {
   dictationMicrophoneStatus(): string;
   authorizeDictationMicrophone(): Promise<void>;
   dictationMicrophones(): (unknown)[];
+  realtimeCapabilities(): unknown;
+  startRealtime(input: unknown): Promise<void>;
+  stopRealtime(): Promise<void>;
+  muteRealtime(muted: boolean): void;
+  nextRealtime(): Promise<unknown>;
+  probeRealtime(input: unknown): Promise<unknown>;
   legacyDictationKey(): boolean;
   messageDictation(): MessageDictation;
   openLocalPath(path: string): Promise<void>;

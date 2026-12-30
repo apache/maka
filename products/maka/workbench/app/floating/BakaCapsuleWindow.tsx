@@ -33,6 +33,7 @@ import type { FloatingSessionInput } from '../../../../../packages/plugin-sdk/sr
 import { typingShortcut } from './RelayBar';
 import { createRelayInput, type Editor } from './voiceRelay';
 import { displays, Window, GlobalShortcut } from 'nsh/desktop';
+import { realtime } from '../bakaRealtime';
 import { subscribeStreamFrame } from '../streamPacing';
 import { lineWidth } from '../ui';
 import { desktopGlass, DesktopCapsule } from '../BakaCapsule';
@@ -95,7 +96,10 @@ export function BakaCapsuleWindow(props: {
     },
     () => request.set(null),
   );
-  const visible = computed(() => Boolean(request() || dictating()));
+  const voice = computed<'call' | 'ready' | undefined>(() =>
+    realtime.session() === 'call' ? 'call' : realtime.preferences().enabled ? 'ready' : undefined,
+  );
+  const visible = computed(() => Boolean(request() || dictating() || voice()));
   effect(() => {
     const screens = displays();
     const lock = pin();
@@ -106,6 +110,7 @@ export function BakaCapsuleWindow(props: {
     const locked = lock && screens.some((screen) => screen.id === lock.display);
     const placement = request()?.placement;
     const recording = dictating();
+    const mode = voice();
     if (recording) notice.set(null);
     let stale = false;
     cleanup(() => {
@@ -122,6 +127,7 @@ export function BakaCapsuleWindow(props: {
         pin: lock,
         now: Date.now(),
         dictating: recording,
+        realtime: mode,
       });
       layout.set(next);
     };
@@ -334,7 +340,7 @@ function CapsuleSurface(props: {
                 expanded={open()}
                 progress={progress()}
                 notice={props.notice}
-                toggle={props.toggle}
+                toggle={props.request ? props.toggle : undefined}
                 open={() => {
                   Window.get('main')?.focus();
                   void props.work.openBakaOn(props.rootId);
