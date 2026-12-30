@@ -5413,5 +5413,12 @@
   "Recently checked": "Недавно проверено",
   "When sidebar is hidden": "Когда боковая панель скрыта",
   "Show tasks above composer": "Показывать задачи над полем ввода",
-  "Show active Baka tasks in a compact row above the composer.": "Показывать активные задачи Baka компактным рядом над полем ввода."
+  "Show active Baka tasks in a compact row above the composer.": "Показывать активные задачи Baka компактным рядом над полем ввода.",
+  "Default Agent": "Agent по умолчанию",
+  "No default Agent": "Нет Agent по умолчанию",
+  "Remove as default Agent": "Снять Agent по умолчанию",
+  "Set as default Agent": "Назначить Agent по умолчанию",
+  "Page not found: {title}": "Страница не найдена: {title}",
+  "Multiple pages match {target}": "Несколько страниц соответствуют {target}",
+  "{count} matches": "{count} совпадений"
 }

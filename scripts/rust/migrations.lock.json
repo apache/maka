@@ -485,6 +485,10 @@
       "plugins/agent/state/migrations/0122_agent_queue_items_interrupted_run.sql": {
         "version": 122,
         "sha384": "6ac96d4c769aae42c12c0226f3f2d5496a57bb758ad9e760d319e562bbfadca58ea50847f5b1610679e3e70d7a80eb38"
+      },
+      "plugins/agent/state/migrations/0123_room_default_responder.sql": {
+        "version": 123,
+        "sha384": "7004c09d57bec741ab6599d1ee1353b5343245c383d3fb3f9bb62ea49b4364e7d060ac0c2c42b9cbfbf7caf6347cced3"
       }
     },
     "checkpoint-repository": {

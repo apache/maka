@@ -5413,5 +5413,12 @@
   "Recently checked": "Vérifié récemment",
   "When sidebar is hidden": "Lorsque la barre latérale est masquée",
   "Show tasks above composer": "Afficher les tâches au-dessus de la zone de saisie",
-  "Show active Baka tasks in a compact row above the composer.": "Afficher les tâches Baka actives sur une ligne compacte au-dessus de la zone de saisie."
+  "Show active Baka tasks in a compact row above the composer.": "Afficher les tâches Baka actives sur une ligne compacte au-dessus de la zone de saisie.",
+  "Default Agent": "Agent par défaut",
+  "No default Agent": "Aucun Agent par défaut",
+  "Remove as default Agent": "Retirer comme Agent par défaut",
+  "Set as default Agent": "Définir comme Agent par défaut",
+  "Page not found: {title}": "Page introuvable : {title}",
+  "Multiple pages match {target}": "Plusieurs pages correspondent à {target}",
+  "{count} matches": "{count} correspondances"
 }

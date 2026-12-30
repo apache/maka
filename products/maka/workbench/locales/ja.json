@@ -5413,5 +5413,12 @@
   "Recently checked": "最近確認済み",
   "When sidebar is hidden": "サイドバー非表示時のみ",
   "Show tasks above composer": "入力欄の上にタスクを表示",
-  "Show active Baka tasks in a compact row above the composer.": "入力欄の上にアクティブな Baka タスクをコンパクトに表示します。"
+  "Show active Baka tasks in a compact row above the composer.": "入力欄の上にアクティブな Baka タスクをコンパクトに表示します。",
+  "Default Agent": "デフォルト Agent",
+  "No default Agent": "デフォルト Agent なし",
+  "Remove as default Agent": "デフォルト Agent を解除",
+  "Set as default Agent": "デフォルト Agent に設定",
+  "Page not found: {title}": "ページが見つかりません：{title}",
+  "Multiple pages match {target}": "{target} に一致するページが複数あります",
+  "{count} matches": "{count} 件一致"
 }
