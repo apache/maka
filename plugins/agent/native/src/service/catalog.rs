@@ -73,6 +73,7 @@ pub(super) fn catalog_filter(input: &List, exclude_incognito: bool) -> Filter {
         },
         exclude_incognito,
         grouped_only: matches!(input.scope, SessionListScope::Grouped),
+        exclude_scheduled: input.exclude_scheduled,
     }
 }
 

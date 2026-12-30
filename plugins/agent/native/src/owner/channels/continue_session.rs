@@ -493,6 +493,7 @@ pub(super) async fn list_recent_desktop_sessions(
                 filter: SessionFilter::All,
                 include_archived: false,
                 roots_only: true,
+                exclude_scheduled: false,
                 position,
                 scope: SessionListScope::All,
                 title_query: String::new(),

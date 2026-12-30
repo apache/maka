@@ -8494,6 +8494,10 @@ export interface AgentList {
    * Only conversations without a parent and explicitly pinned ones; omitted queries still include all children.
    */
   rootsOnly?: boolean;
+  /**
+   * Leave out conversations a schedule started. Its run history lists them.
+   */
+  excludeScheduled?: boolean;
   position: AgentSessionPosition;
   scope?: AgentSessionListScope;
   /**
