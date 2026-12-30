@@ -29,6 +29,13 @@ const GENERATIVE_UI_RESOURCES: &[&str] = &[
     "references/forms-and-actions.md",
     "references/layout-and-data.md",
 ];
+const DESIGN_RESOURCES: &[&str] = &[
+    "decisions.json",
+    "references/anti-patterns-and-verification.md",
+    "references/components-and-runtime.md",
+    "references/foundations-and-recipes.md",
+    "references/task-patterns.md",
+];
 const AUTHORING_RESOURCES: &[&str] = &[
     "agents/openai.yaml",
     "assets/composer-ui/README.md",
@@ -359,6 +366,116 @@ fn split_contracts(files: &mut BTreeMap<String, PathBuf>) {
     files.insert("references/sdk/contracts.ts".into(), path);
 }
 
+fn build_design_index(root: &Path, files: &mut BTreeMap<String, PathBuf>) {
+    let manifest_path = files
+        .get("decisions.json")
+        .expect("maka-design decisions.json");
+    let raw = fs::read_to_string(manifest_path).expect("read maka-design decisions.json");
+    let doc: serde_json::Value =
+        serde_json::from_str(&raw).expect("parse maka-design decisions.json");
+    assert_eq!(
+        doc["schemaVersion"].as_u64(),
+        Some(1),
+        "maka-design decisions.json must declare schemaVersion: 1"
+    );
+    let decisions = doc["decisions"]
+        .as_array()
+        .expect("maka-design decisions array");
+    assert!(
+        !decisions.is_empty(),
+        "maka-design decisions cannot be empty"
+    );
+
+    let mut index = String::from(
+        "# Maka Design System — Generated Decision Index\n\n\
+         Generated at build time from `decisions.json` (single source of truth). \
+         Every decision ID links universal `rule` / optional `effect` semantics, code `signals`, \
+         `skip` conditions, `@maka-agent/ui` exports, and Gallery scenario IDs.\n\n\
+         ## Summary Table\n\n\
+         | ID | Layer | Kind | Title | Reference | Gallery Scenarios |\n\
+         | --- | --- | --- | --- | --- | --- |\n",
+    );
+    let mut details = String::from("\n## Decision Details\n");
+    for entry in decisions {
+        let id = entry["id"].as_str().expect("decision id");
+        let layer = entry["layer"].as_str().expect("decision layer");
+        let kind = entry["kind"].as_str().expect("decision kind");
+        assert!(
+            matches!(kind, "rule" | "effect"),
+            "maka-design decision {id} has invalid kind {kind:?}"
+        );
+        let title = entry["title"].as_str().expect("decision title");
+        let reference = entry["reference"].as_str().expect("decision reference");
+        assert!(
+            files.contains_key(reference),
+            "maka-design decision {id} references undeclared file {reference:?} under {}",
+            root.display()
+        );
+        let decision_text = entry["decision"].as_str().expect("decision text");
+        let symptoms: Vec<&str> = entry["symptoms"]
+            .as_array()
+            .expect("symptoms")
+            .iter()
+            .map(|v| v.as_str().expect("symptom string"))
+            .collect();
+        let signals: Vec<&str> = entry["signals"]
+            .as_array()
+            .expect("signals")
+            .iter()
+            .map(|v| v.as_str().expect("signal string"))
+            .collect();
+        let skip: Vec<&str> = entry["skip"]
+            .as_array()
+            .expect("skip")
+            .iter()
+            .map(|v| v.as_str().expect("skip string"))
+            .collect();
+        let exports: Vec<&str> = entry["exports"]
+            .as_array()
+            .expect("exports")
+            .iter()
+            .map(|v| v.as_str().expect("export string"))
+            .collect();
+        let scenarios: Vec<&str> = entry["galleryScenarios"]
+            .as_array()
+            .expect("galleryScenarios")
+            .iter()
+            .map(|v| v.as_str().expect("scenario string"))
+            .collect();
+        let scenario_list = scenarios
+            .iter()
+            .map(|s| format!("`{s}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let export_list = exports
+            .iter()
+            .map(|s| format!("`{s}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        index.push_str(&format!(
+            "| `{id}` | `{layer}` | `{kind}` | {title} | [{reference}]({reference}) | {scenario_list} |\n"
+        ));
+        details.push_str(&format!(
+            "\n### `{id}` (`{kind}` · `{layer}`)\n\n\
+             **{title}**\n\n\
+             - **Decision**: {decision_text}\n\
+             - **Symptoms**: {}\n\
+             - **Code signals**: {}\n\
+             - **Skip when**: {}\n\
+             - **Public exports (`@maka-agent/ui`)**: {export_list}\n\
+             - **Gallery scenarios**: {scenario_list}\n\
+             - **Reference**: [{reference}]({reference})\n",
+            symptoms.join("; "),
+            signals.join("; "),
+            skip.join("; "),
+        ));
+    }
+    index.push_str(&details);
+    let out_path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("design-decision-index.md");
+    fs::write(&out_path, index).unwrap();
+    files.insert("references/index.md".into(), out_path);
+}
+
 fn main() {
     let crate_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let repo = crate_dir
@@ -371,6 +488,7 @@ fn main() {
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut source = String::from("const BUNDLED: &[Bundled] = &[\n");
     for (id, relative, resources) in [
+        ("maka-design", "skills/maka-design", DESIGN_RESOURCES),
         (
             "maka-generative-ui",
             "skills/maka-generative-ui",
@@ -386,6 +504,9 @@ fn main() {
         let root = repo.join(relative);
         let mut files = BTreeMap::new();
         collect_declared(&root, resources, "", &mut files);
+        if id == "maka-design" {
+            build_design_index(&root, &mut files);
+        }
         if id == "maka-plugin-authoring" {
             let sdk = repo.join("packages/plugin-sdk/src");
             collect_declared(&sdk, SDK_RESOURCES, "references/sdk/", &mut files);

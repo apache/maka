@@ -186,6 +186,11 @@ fn startup_progress_bundle() -> Bundle {
     })
 }
 
+/// Returns the standard `nsh-base` UI element registry for standalone NSH surfaces (such as the Design System Gallery).
+pub fn base_ui_registry() -> nsh_core::element::Registry {
+    nsh_base::registry()
+}
+
 /// Minimal cross-platform startup view shown when Host boot or database
 /// migration takes longer than the fast-start grace period.
 pub fn startup_configuration(runtime: tokio::runtime::Handle) -> EngineConfig {

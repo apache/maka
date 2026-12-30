@@ -123,4 +123,40 @@ mod tests {
         ]);
         assert_eq!(bundled_sources, expected_sources);
     }
+
+    #[test]
+    fn bundled_maka_design_includes_generated_decision_index_and_references() {
+        let design = BUNDLED
+            .iter()
+            .find(|skill| skill.id == "maka-design")
+            .expect("bundled maka-design skill");
+        let files: std::collections::BTreeMap<&str, _> = design
+            .files
+            .iter()
+            .map(|(name, embedded)| (*name, *embedded))
+            .collect();
+
+        for required in [
+            "decisions.json",
+            "references/index.md",
+            "references/foundations-and-recipes.md",
+            "references/components-and-runtime.md",
+            "references/task-patterns.md",
+            "references/anti-patterns-and-verification.md",
+        ] {
+            let content = files
+                .get(required)
+                .unwrap_or_else(|| panic!("missing bundled maka-design file: {required}"))
+                .expect("bundled maka-design file must be UTF-8 text")
+                .content();
+            assert!(!content.is_empty(), "empty maka-design file: {required}");
+        }
+
+        let generated_index = files.get("references/index.md").unwrap().unwrap().content();
+        assert!(generated_index.contains("ds.foundation.surface-contrast"));
+        assert!(generated_index.contains("ds.pattern.single-primary-cta"));
+        assert!(generated_index.contains("ds.pattern.settings-instant-vs-draft"));
+        assert!(generated_index.contains("ds.pattern.destructive-undo-vs-confirm"));
+        assert!(generated_index.contains("ds.runtime.plugin-ui-contract"));
+    }
 }
