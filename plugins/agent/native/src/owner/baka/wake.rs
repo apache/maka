@@ -51,11 +51,17 @@ pub(super) struct Watch {
     pub(super) work_item_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) remote: Option<super::work::RemoteWork>,
-    /// The last finished logical Run already reported to the Baka.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) notified: Option<RunId>,
     pub(super) report: Report,
     pub(super) created_at: u64,
+}
+
+impl Watch {
+    pub(super) fn pending_report(&self) -> Option<RunId> {
+        self.notified
+            .filter(|_| self.mode == WorkMode::Delegated && self.report == Report::Pending)
+    }
 }
 
 #[derive(Default, PartialEq, Serialize, Deserialize)]
@@ -504,10 +510,7 @@ impl Owner {
             .iter()
             .filter_map(|(id, _, watch)| {
                 let watch = watch.as_ref().ok()?;
-                watch
-                    .notified
-                    .filter(|_| watch.report == Report::Pending)
-                    .map(|run| (id.clone(), run))
+                watch.pending_report().map(|run| (id.clone(), run))
             })
             .collect();
         let (consumed, orphaned) = if awaiting.is_empty() {

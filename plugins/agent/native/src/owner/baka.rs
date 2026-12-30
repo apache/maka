@@ -6211,6 +6211,81 @@ mod prompt_tests {
     }
 
     #[tokio::test]
+    async fn local_direct_handoff_keeps_the_result_and_only_wakes_for_the_next_run() {
+        use super::settings_test_support::{
+            Boundary, Script, last_baka_user, last_user, mock_ai, reply, tool_call,
+        };
+        use serde_json::json;
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script.clone(), |script, req, n| async move {
+            let user = last_baka_user(&req);
+            let input = match user {
+                "check release" => return reply("release ready"),
+                "check build" => return reply("next build passed"),
+                wake if wake.contains(r#""kind":"baka_worker""#) => wake,
+                _ => last_user(&req),
+            };
+            script.outputs.lock().await.push(input.to_owned());
+            tool_call(format!("sleep-{n}"), SLEEP, json!({}))
+        })
+        .await;
+        let fx = Boundary::open(mock, true).await;
+        fx.owner.stop_baka_wake().await;
+        let baka = open_baka_on(&fx).await;
+        let run = async |session: &str, message: &str| {
+            let sent = fx
+                .send(session, json!({"message":message,"backend":fx.backend()}))
+                .await;
+            fx.wait_done(session, &sent).await;
+            fx.wait_idle(session).await;
+        };
+        run(&baka, "start").await;
+        let worker = fx.create_session_with_tools("release", &[]).await;
+        let change = "changeBakaWorkItem";
+        fx.mutate(
+            change,
+            json!({"kind":"adopt","sessionId":worker,"mode":"direct"}),
+        )
+        .await;
+        run(&worker, "check release").await;
+        let queue = fx.owner.durable.queue();
+        let before = queue.revision(baka.clone()).await.unwrap();
+        fx.mutate(
+            change,
+            json!({"kind":"set_mode","id":worker,"mode":"delegated"}),
+        )
+        .await;
+        assert_eq!(
+            fx.query("bakaWorkItems", json!({})).await["items"][0]["bucket"],
+            "done"
+        );
+        fx.owner.run_baka_wake_pass().await.unwrap().unwrap();
+        assert_eq!(queue.revision(baka.clone()).await.unwrap(), before);
+
+        run(&baka, "status").await;
+        assert_eq!(
+            script.count("release ready").await,
+            1,
+            "{:?}",
+            script.all().await
+        );
+        run(&worker, "check build").await;
+        for _ in 0..2 {
+            fx.owner.run_baka_wake_pass().await.unwrap().unwrap();
+            fx.wait_idle(&baka).await;
+        }
+        let inputs = script.all().await;
+        assert_eq!(
+            script.count(r#""kind":"baka_worker""#).await,
+            1,
+            "{inputs:?}"
+        );
+        assert_eq!(script.count("next build passed").await, 1, "{inputs:?}");
+        assert_eq!(script.count("release ready").await, 1, "{inputs:?}");
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn work_items_adopt_direct_and_detach_return_facts_once() {
         use super::settings_test_support::{
             Boundary, Script, last_user, mock_ai, reply, tool_call,

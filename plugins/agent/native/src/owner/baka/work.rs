@@ -808,6 +808,40 @@ impl Owner {
         Ok(())
     }
 
+    async fn write_work_modes(
+        &self,
+        write: &mut WorkWrite,
+        watches: Vec<(&WorkMemberRef, Option<u64>, Watch)>,
+        members: &BTreeSet<WorkMemberRef>,
+        mode: WorkMode,
+    ) -> Result<(), String> {
+        let local: Vec<_> = watches
+            .iter()
+            .filter(|(worker, _, watch)| {
+                watch.remote.is_none() && watch.mode != mode && members.contains(*worker)
+            })
+            .map(|(worker, _, _)| worker.session_id.clone())
+            .collect();
+        let runs = self
+            .durable
+            .latest_runs(local)
+            .await
+            .map_err(|e| e.to_string())?;
+        for (worker, revision, mut watch) in watches {
+            if watch.mode != mode && members.contains(worker) {
+                let finished = match &watch.remote {
+                    Some(remote) => remote.snapshot.terminal.as_ref().and(remote.snapshot.run),
+                    None => runs
+                        .get(&worker.session_id)
+                        .and_then(|r| r.terminal.as_ref().map(|_| r.run)),
+                };
+                watch.change_mode(mode, finished);
+            }
+            write.put(watch_key(&self.member_key(worker)), revision, &watch)?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn group_work(
         &self,
         group: WorkGroup,
@@ -877,16 +911,11 @@ impl Owner {
             }
             item.id = format!("work_{}", Uuid::new_v4().simple());
         }
-        for (worker, rev, mut watch) in watches {
-            watch.work_item_id = ids.contains(worker).then(|| item.id.clone());
-            if watch.work_item_id.is_some() {
-                watch.mode = item.mode;
-                if watch.mode == WorkMode::Direct {
-                    watch.report = Report::Idle;
-                }
-            }
-            write.put(watch_key(&self.member_key(worker)), rev, &watch)?;
+        for (worker, _, watch) in &mut watches {
+            watch.work_item_id = ids.contains(*worker).then(|| item.id.clone());
         }
+        self.write_work_modes(&mut write, watches, &ids, item.mode)
+            .await?;
         item.members = ids;
         item.choice_ids.clear();
         if !group.choice_ids.is_empty() {
@@ -1013,29 +1042,13 @@ impl Owner {
                 let mut selection = self.work_record(&id).await?;
                 let explicit = selection.virtual_watch.is_none();
                 let members = std::mem::take(&mut selection.item.members);
+                let mut watches = Vec::with_capacity(members.len());
                 for worker in &members {
-                    let (revision, mut watch) = self.selected_watch(worker, &mut selection).await?;
-                    if watch.mode == WorkMode::Direct && mode == WorkMode::Delegated {
-                        if let Some(remote) = &watch.remote {
-                            let snapshot = &remote.snapshot;
-                            watch.notified = snapshot.terminal.as_ref().and(snapshot.run);
-                        } else if let (_, Some(cursor)) = self
-                            .baka
-                            .read::<Cursor>(&format!("{CURSORS}{}", worker.qualified_id()))
-                            .await
-                            .map_err(|e| e.to_string())?
-                            && cursor.mode == Some(WorkMode::Direct)
-                            && cursor.finished.is_some()
-                        {
-                            watch.notified = cursor.finished;
-                        }
-                    }
-                    if mode == WorkMode::Direct {
-                        watch.report = Report::Idle;
-                    }
-                    watch.mode = mode;
-                    write.put(watch_key(&self.member_key(worker)), revision, &watch)?;
+                    let (revision, watch) = self.selected_watch(worker, &mut selection).await?;
+                    watches.push((worker, revision, watch));
                 }
+                self.write_work_modes(&mut write, watches, &members, mode)
+                    .await?;
                 if explicit {
                     let WorkSelection {
                         mut item,
@@ -1224,6 +1237,25 @@ pub(super) struct RemoteWork {
 }
 
 impl Watch {
+    fn change_mode(&mut self, mode: WorkMode, finished: Option<RunId>) {
+        match mode {
+            WorkMode::Direct => {
+                if self.remote.is_none() && finished.is_some() && finished != self.notified {
+                    self.notified = finished;
+                    self.report = Report::Pending;
+                } else {
+                    self.report = Report::Idle;
+                }
+            }
+            WorkMode::Delegated => {
+                let deferred = self.report == Report::Pending && self.notified == finished;
+                self.notified = if deferred { None } else { finished };
+                self.report = Report::Idle;
+            }
+        }
+        self.mode = mode;
+    }
+
     pub(super) fn adopted(mode: WorkMode, notified: Option<RunId>, created_at: u64) -> Self {
         Self {
             mode,
@@ -1388,7 +1420,7 @@ impl Owner {
                     && let Some((run, terminal)) = update.finished
                 {
                     delta["result"] = json!(terminal);
-                    if watch.notified != Some(run) {
+                    if watch.pending_report() != Some(run) {
                         let result = self.run_result(&worker.session_id, run, &terminal).await?;
                         delta["summary"] =
                             json!(result.reply.or(result.failure).map(|text| preview(&text)));
