@@ -17,10 +17,8 @@
  * under the License.
  */
 
-#[cfg(windows)]
-mod pcm;
-#[cfg(windows)]
-mod wasapi;
+mod recording;
+use recording::Recording;
 
 use super::{ApplicationClient, Client, Owner, execute};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -42,7 +40,6 @@ use maka_settings_native::dictation::{
         AudioChunk, AudioFormat, VOICE_SAMPLE_RATE_HZ, VoiceEngine, VoiceEngineCapabilities,
         VoiceSession, VoiceSessionConfig,
     },
-    vad::VadConfig,
 };
 use maka_settings_native::dictation::{
     pipeline::{
@@ -55,10 +52,9 @@ use maka_settings_native::dictation::{
 };
 use nsh_core::prelude::*;
 #[cfg(target_os = "macos")]
-use std::ffi::{CStr, CString, c_char, c_void};
-use std::path::Path;
+use std::ffi::{CStr, c_char, c_void};
 #[cfg(any(target_os = "macos", windows, test))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
@@ -72,14 +68,13 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-/// Bounded PCM chunk channel capacity (~10 seconds even with 10 ms Windows WASAPI packets).
 #[cfg(any(target_os = "macos", windows, test))]
 const PCM_CHANNEL_CAPACITY: usize = 1024;
 /// Coalesce queued mic chunks up to 10 seconds (AudioChunk ceiling) so backlogs drain in one shot.
 #[cfg(any(target_os = "macos", windows, test))]
 const MAX_COALESCED_SAMPLES: usize = (VOICE_SAMPLE_RATE_HZ as usize) * 10;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 fn try_send_pcm_chunk(tx: &mpsc::Sender<Vec<i16>>, dropped: &AtomicBool, chunk: Vec<i16>) {
     if matches!(tx.try_send(chunk), Err(mpsc::error::TrySendError::Full(_))) {
         dropped.store(true, Ordering::Release);
@@ -87,95 +82,30 @@ fn try_send_pcm_chunk(tx: &mpsc::Sender<Vec<i16>>, dropped: &AtomicBool, chunk: 
 }
 
 #[cfg(target_os = "macos")]
-type Capture = Result<Option<String>, String>;
-#[cfg(target_os = "macos")]
-type PcmChunkCallback = extern "C" fn(*mut c_void, *const i16, u32);
-#[cfg(target_os = "macos")]
-type PcmDropCallback = extern "C" fn(*mut c_void);
-
+type Key = Result<String, String>;
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn maka_has_dictation_key() -> bool;
-    fn maka_input_devices(
-        context: *mut c_void,
-        append: extern "C" fn(*mut c_void, *const c_char, *const c_char),
-    );
-    fn maka_record_stop(
-        path: *const c_char,
-        context: *mut c_void,
-        done: Option<extern "C" fn(*mut c_void, f64)>,
-    );
-    fn maka_record_sample(
-        path: *const c_char,
-        context: *mut c_void,
-        done: extern "C" fn(*mut c_void, f64),
-    );
-    fn maka_record_message(
-        path: *const c_char,
-        uid: *const c_char,
+    fn maka_dictation_prepare(
         model_connection: bool,
         quick_launcher: bool,
-        pcm_context: *mut c_void,
-        on_pcm: Option<PcmChunkCallback>,
-        drop_pcm: Option<PcmDropCallback>,
         context: *mut c_void,
         done: extern "C" fn(*mut c_void, *const c_char, *const c_char),
     );
 }
 
 #[cfg(target_os = "macos")]
-struct PcmStreamSink {
-    tx: mpsc::Sender<Vec<i16>>,
-    cancelled: CancellationToken,
-    dropped: Arc<AtomicBool>,
-}
-
-#[cfg(target_os = "macos")]
-extern "C" fn on_pcm_chunk(context: *mut c_void, samples: *const i16, count: u32) {
-    if context.is_null() || samples.is_null() || count == 0 {
-        return;
-    }
-    // SAFETY: `context` stays alive until `drop_pcm_context` is called after AudioQueueDispose,
-    // and `samples` points to `count` initialized i16 frames for the duration of this callback.
-    unsafe {
-        let sink = &*context.cast::<PcmStreamSink>();
-        if sink.cancelled.is_cancelled() {
-            return;
-        }
-        let slice = std::slice::from_raw_parts(samples, count as usize);
-        try_send_pcm_chunk(&sink.tx, &sink.dropped, slice.to_vec());
-    }
-}
-
-#[cfg(target_os = "macos")]
-extern "C" fn drop_pcm_context(context: *mut c_void) {
-    if !context.is_null() {
-        // SAFETY: `context` was allocated via `Box::into_raw` in `start` and is dropped once.
-        unsafe {
-            drop(Box::from_raw(context.cast::<PcmStreamSink>()));
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
 extern "C" fn captured(context: *mut c_void, key: *const c_char, error: *const c_char) {
-    // The sheet calls back exactly once. Its strings stay alive for this call.
+    // SAFETY: preparation calls back exactly once with either a borrowed error or a key.
     unsafe {
-        let sender = Box::from_raw(context.cast::<oneshot::Sender<Capture>>());
+        let sender = Box::from_raw(context.cast::<oneshot::Sender<Key>>());
         let string = |p| CStr::from_ptr(p).to_string_lossy().into_owned();
         let _ = sender.send(if !error.is_null() {
             Err(string(error))
         } else {
-            Ok((!key.is_null()).then(|| string(key)))
+            Ok(string(key))
         });
     }
-}
-
-#[cfg(target_os = "macos")]
-extern "C" fn sampled(context: *mut c_void, value: f64) {
-    // Native calls once for each queued sample or stop, including after cancellation.
-    let sender = unsafe { Box::from_raw(context.cast::<oneshot::Sender<f64>>()) };
-    let _ = sender.send(value);
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
@@ -635,14 +565,6 @@ async fn run_pcm_pump(
                 Ok(()) => {
                     pushed_samples = pushed_samples.saturating_add(sample_count);
                 }
-                Err(
-                    VoiceError::BufferLimitExceeded { .. }
-                    | VoiceError::DurationLimitExceeded { .. },
-                ) => {
-                    // Stop accepting further chunks at ceiling while keeping buffered speech committable.
-                    stop_loop = true;
-                    break;
-                }
                 Err(VoiceError::SessionCancelled) => {
                     stop_loop = true;
                     break;
@@ -772,33 +694,6 @@ struct StreamingSessionBridge {
     dropped_pcm: Arc<AtomicBool>,
 }
 
-pub(super) fn microphones() -> Vec<serde_json::Value> {
-    #[cfg(target_os = "macos")]
-    {
-        extern "C" fn append(context: *mut c_void, uid: *const c_char, name: *const c_char) {
-            // The synchronous enumeration lends these two strings for the callback.
-            unsafe {
-                let devices = &mut *context.cast::<Vec<serde_json::Value>>();
-                devices.push(serde_json::json!({
-                    "id": CStr::from_ptr(uid).to_string_lossy(),
-                    "name": CStr::from_ptr(name).to_string_lossy(),
-                }));
-            }
-        }
-        let mut devices = Vec::new();
-        unsafe {
-            maka_input_devices((&raw mut devices).cast(), append);
-        }
-        devices
-    }
-    #[cfg(windows)]
-    {
-        wasapi::microphones()
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    Vec::new()
-}
-
 pub(super) fn legacy_key() -> bool {
     #[cfg(target_os = "macos")]
     unsafe {
@@ -814,7 +709,7 @@ fn cancel_recording(
     recorded: &AtomicBool,
     cancelled: &CancellationToken,
     stream_cancel: &Mutex<Option<VoiceCancellationHandle>>,
-    wav_path: &Path,
+    directory: &Mutex<Option<Arc<tempfile::TempDir>>>,
     stop: impl FnOnce(),
 ) {
     let was_cancelled = cancelled.is_cancelled();
@@ -830,55 +725,7 @@ fn cancel_recording(
     if !was_cancelled && !was_recorded {
         stop();
     }
-    let _ = std::fs::remove_file(wav_path);
-}
-
-async fn finish_audio<S, SFut, T, TFut>(
-    wav_path: &Path,
-    recorded: &AtomicBool,
-    cancelled: &CancellationToken,
-    stop_recording: S,
-    transcribe_audio: T,
-) -> Result<String, String>
-where
-    S: FnOnce() -> SFut,
-    SFut: std::future::Future<Output = Result<bool, String>>,
-    T: FnOnce(Vec<u8>) -> TFut,
-    TFut: std::future::Future<Output = Result<String, String>>,
-{
-    if cancelled.is_cancelled() {
-        return Err("Dictation cancelled".into());
-    }
-    if !recorded.load(Ordering::Acquire) {
-        let stopped = tokio::select! {
-            biased;
-            _ = cancelled.cancelled() => return Err("Dictation cancelled".into()),
-            result = stop_recording() => result?,
-        };
-        if !stopped {
-            return Err("dictation.error.no_audio_recorded".into());
-        }
-        if cancelled.is_cancelled() {
-            return Err("Dictation cancelled".into());
-        }
-        let has_audio = tokio::fs::metadata(wav_path)
-            .await
-            .is_ok_and(|meta| meta.is_file() && meta.len() > 0);
-        if !has_audio {
-            return Err("dictation.error.no_audio_recorded".into());
-        }
-        recorded.store(true, Ordering::Release);
-    }
-    tokio::select! {
-        biased;
-        _ = cancelled.cancelled() => Err("Dictation cancelled".into()),
-        result = async {
-            let wav = tokio::fs::read(wav_path)
-                .await
-                .map_err(|e| e.to_string())?;
-            transcribe_audio(wav).await
-        } => result,
-    }
+    directory.lock().unwrap().take();
 }
 
 #[class]
@@ -888,11 +735,8 @@ pub struct MessageDictation {
     model: OnceLock<(Client, serde_json::Value)>,
     streaming: OnceLock<Arc<StreamingSessionBridge>>,
     stream_cancel: Arc<Mutex<Option<VoiceCancellationHandle>>>,
-    directory: Arc<tempfile::TempDir>,
-    #[cfg(target_os = "macos")]
-    path: CString,
-    #[cfg(windows)]
-    capture: Arc<wasapi::Recorder>,
+    directory: Mutex<Option<Arc<tempfile::TempDir>>>,
+    capture: Mutex<Option<Recording>>,
     key: OnceLock<String>,
     recorded: Arc<AtomicBool>,
     cancelled: CancellationToken,
@@ -901,38 +745,18 @@ pub struct MessageDictation {
 impl MessageDictation {
     pub(super) fn new(owner: Arc<Owner>, source: ApplicationClient) -> Result<Self, String> {
         let directory = tempfile::tempdir().map_err(|e| e.to_string())?;
-        #[cfg(target_os = "macos")]
-        let path = CString::new(
-            directory
-                .path()
-                .join("speech.wav")
-                .as_os_str()
-                .as_encoded_bytes(),
-        )
-        .map_err(|e| e.to_string())?;
         Ok(Self {
             owner,
             source,
             model: OnceLock::new(),
             streaming: OnceLock::new(),
             stream_cancel: Arc::new(Mutex::new(None)),
-            directory: Arc::new(directory),
-            #[cfg(target_os = "macos")]
-            path,
-            #[cfg(windows)]
-            capture: Arc::default(),
+            directory: Mutex::new(Some(Arc::new(directory))),
+            capture: Mutex::new(None),
             key: OnceLock::new(),
             recorded: Arc::new(AtomicBool::new(false)),
             cancelled: CancellationToken::new(),
         })
-    }
-    fn stop(&self) {
-        #[cfg(windows)]
-        self.capture.cancel();
-        #[cfg(target_os = "macos")]
-        unsafe {
-            maka_record_stop(self.path.as_ptr(), std::ptr::null_mut(), None)
-        };
     }
 }
 
@@ -961,8 +785,6 @@ impl MessageDictation {
             }
             let device = nsh_core::storage::Storage::get_item(&format!("{prefix}microphone"))
                 .unwrap_or_default();
-            #[cfg(target_os = "macos")]
-            let device = CString::new(device).map_err(|_| "Invalid microphone identifier")?;
             #[cfg(windows)]
             if connection.is_none() {
                 return Err("dictation.error.model_connection_required".into());
@@ -991,10 +813,8 @@ impl MessageDictation {
                     let (manager, engine) = resolve_cached_local_engine(req.model_id).await?;
                     let config = StreamingPipelineConfig {
                         session: VoiceSessionConfig {
-                            format: AudioFormat::PCM_16KHZ_MONO,
                             language_hint: req.language,
-                            vad: Some(VadConfig::default()),
-                            ..VoiceSessionConfig::default()
+                            ..VoiceSessionConfig::continuous()
                         },
                         vad_policy: VadSelectionPolicy::AutoPreferSilero,
                         ..StreamingPipelineConfig::default()
@@ -1063,110 +883,72 @@ impl MessageDictation {
                 });
             };
 
-            #[cfg(windows)]
-            {
-                let _ = quick_launcher;
-                let ready = this.with(|r| {
-                    if r.cancelled.is_cancelled() {
-                        return Err("Dictation cancelled".into());
-                    }
-                    let pcm_sink = pcm_tx.map(|(tx, dropped)| wasapi::PcmSink { tx, dropped });
-                    r.capture.start(device, pcm_sink)
+            let started = async {
+                let (owner, directory, cancelled) = this.with(|r| {
+                    (
+                        r.owner.clone(),
+                        r.directory.lock().unwrap().clone(),
+                        r.cancelled.clone(),
+                    )
                 });
-                let ready = match ready {
-                    Ok(ready) => ready,
-                    Err(err) => {
-                        cancel_streaming_on_error();
-                        return Err(err);
+                #[cfg(target_os = "macos")]
+                let key = {
+                    let (tx, rx) = oneshot::channel::<Key>();
+                    // SAFETY: preparation owns the sender through the permission decision.
+                    unsafe {
+                        maka_dictation_prepare(
+                            model_connection,
+                            quick_launcher.unwrap_or(false),
+                            Box::into_raw(Box::new(tx)).cast(),
+                            captured,
+                        );
                     }
+                    rx.await.map_err(|e| e.to_string())??
                 };
-                if let Err(e) = ready.await.unwrap_or_else(|e| Err(e.to_string())) {
-                    this.with(|r| r.capture.cancel());
-                    cancel_streaming_on_error();
-                    return Err(e);
+                #[cfg(windows)]
+                let key = {
+                    let _ = quick_launcher;
+                    String::from("model")
+                };
+                if cancelled.is_cancelled() {
+                    return Ok(false);
                 }
+                let input = execute(owner, async move {
+                    tokio::task::spawn_blocking(move || {
+                        if cancelled.is_cancelled() {
+                            return Err("Dictation cancelled".into());
+                        }
+                        Recording::start(
+                            &device,
+                            directory.ok_or("Dictation cancelled")?,
+                            move |frame| {
+                                if let Some((tx, dropped)) = &pcm_tx {
+                                    try_send_pcm_chunk(tx, dropped, frame.to_vec());
+                                }
+                            },
+                        )
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                })
+                .await?;
                 this.with(|r| {
+                    let mut capture = r.capture.lock().unwrap();
                     if r.cancelled.is_cancelled() {
                         return Ok(false);
                     }
                     r.key
-                        .set("model".into())
-                        .map_err(|_| "dictation.error.already_active")?;
-                    Ok(true)
-                })
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let (tx, rx) = oneshot::channel::<Capture>();
-                let start_res = this.with(|recording| {
-                    if recording.cancelled.is_cancelled() {
-                        return Err("Dictation cancelled".to_string());
-                    }
-                    let (pcm_ctx, on_pcm, drop_pcm) = match pcm_tx {
-                        Some((tx, dropped)) => {
-                            let sink = PcmStreamSink {
-                                tx,
-                                cancelled: recording.cancelled.clone(),
-                                dropped,
-                            };
-                            (
-                                Box::into_raw(Box::new(sink)).cast::<c_void>(),
-                                Some(on_pcm_chunk as PcmChunkCallback),
-                                Some(drop_pcm_context as PcmDropCallback),
-                            )
-                        }
-                        None => (std::ptr::null_mut(), None, None),
-                    };
-                    // The native callback owns tx until the permission or recording request resolves,
-                    // and owns pcm_ctx until releasePcmContext drops it after AudioQueueDispose.
-                    unsafe {
-                        maka_record_message(
-                            recording.path.as_ptr(),
-                            device.as_ptr(),
-                            model_connection,
-                            quick_launcher.unwrap_or(false),
-                            pcm_ctx,
-                            on_pcm,
-                            drop_pcm,
-                            Box::into_raw(Box::new(tx)).cast(),
-                            captured,
-                        )
-                    };
-                    Ok(())
-                });
-                if let Err(err) = start_res {
-                    cancel_streaming_on_error();
-                    return Err(err);
-                }
-                let key = match rx.await.map_err(|e| e.to_string()).and_then(|res| res) {
-                    Ok(key) => key,
-                    Err(err) => {
-                        cancel_streaming_on_error();
-                        return Err(err);
-                    }
-                };
-                this.with(|recording| {
-                    let Some(key) = key else {
-                        if let Some(handle) = recording
-                            .stream_cancel
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .take()
-                        {
-                            handle.cancel();
-                        }
-                        return Ok(false);
-                    };
-                    if recording.cancelled.is_cancelled() {
-                        return Ok(false);
-                    }
-                    recording
-                        .key
                         .set(key)
                         .map_err(|_| "Already recording".to_string())?;
+                    *capture = Some(input);
                     Ok(true)
                 })
             }
+            .await;
+            if !matches!(started, Ok(true)) {
+                cancel_streaming_on_error();
+            }
+            started
         }
         #[cfg(not(any(target_os = "macos", windows)))]
         {
@@ -1176,23 +958,13 @@ impl MessageDictation {
     }
 
     pub async fn level(this: Instance<Self>) -> Result<f64, String> {
-        #[cfg(target_os = "macos")]
-        {
-            let (tx, rx) = oneshot::channel::<f64>();
-            this.with(|r| unsafe {
-                maka_record_sample(r.path.as_ptr(), Box::into_raw(Box::new(tx)).cast(), sampled)
-            });
-            rx.await.map_err(|e| e.to_string())
-        }
-        #[cfg(windows)]
-        {
-            this.with(|r| r.capture.level())
-        }
-        #[cfg(not(any(target_os = "macos", windows)))]
-        {
-            let _ = this;
-            Ok(-1.0)
-        }
+        this.with(|r| {
+            r.capture
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or(Ok(-1.), Recording::level)
+        })
     }
 
     /// Pull the next ordered streaming dictation event (`session_started`, `speech_started`,
@@ -1247,68 +1019,48 @@ impl MessageDictation {
             &self.recorded,
             &self.cancelled,
             &self.stream_cancel,
-            &self.directory.path().join("speech.wav"),
-            || self.stop(),
+            &self.directory,
+            || drop(self.capture.lock().unwrap().take()),
         );
     }
 
     pub async fn finish(this: Instance<Self>) -> Result<String, String> {
-        let (owner, directory, key, model, streaming, recorded, cancelled, path) = this.with(|r| {
-            (
-                r.owner.clone(),
-                r.directory.clone(),
-                r.key.get().cloned(),
-                r.model.get().cloned(),
-                r.streaming.get().cloned(),
-                r.recorded.clone(),
-                r.cancelled.clone(),
-                #[cfg(target_os = "macos")]
-                r.path.clone(),
-                #[cfg(windows)]
-                r.capture.clone(),
-                #[cfg(not(any(target_os = "macos", windows)))]
-                (),
-            )
-        });
+        let (owner, directory, key, model, streaming, recorded, cancelled, capture) =
+            this.with(|r| {
+                (
+                    r.owner.clone(),
+                    r.directory.lock().unwrap().clone(),
+                    r.key.get().cloned(),
+                    r.model.get().cloned(),
+                    r.streaming.get().cloned(),
+                    r.recorded.clone(),
+                    r.cancelled.clone(),
+                    r.capture.lock().unwrap().take(),
+                )
+            });
         let key = key.ok_or("Recording has not started")?;
         execute(owner, async move {
+            let directory = directory.ok_or("Dictation cancelled")?;
             let wav_path = directory.path().join("speech.wav");
-            #[cfg(windows)]
-            let (destination, stop_cancelled) = (wav_path.clone(), cancelled.clone());
-
-            let stop_capture = || async move {
-                #[cfg(target_os = "macos")]
-                {
-                    // Wait until the input queue has stopped, PCM sink is dropped, and WAV is finalized.
-                    let (tx, rx) = oneshot::channel::<f64>();
-                    unsafe {
-                        maka_record_stop(
-                            path.as_ptr(),
-                            Box::into_raw(Box::new(tx)).cast(),
-                            Some(sampled),
-                        )
-                    };
-                    Ok(rx.await.map_err(|e| e.to_string())? >= 0.0)
+            let live = streaming.filter(|_| !recorded.load(Ordering::Acquire));
+            if let Some(bridge) = &live {
+                bridge.finishing.store(true, Ordering::Release);
+                if bridge.dropped_pcm.load(Ordering::Acquire) {
+                    bridge.cancel_handle.cancel();
                 }
-                #[cfg(windows)]
-                {
-                    tokio::task::spawn_blocking(move || {
-                        let result = path.finish(&destination);
-                        // Cancellation can race WAV publication after the async waiter exits.
-                        if stop_cancelled.is_cancelled() {
-                            let _ = std::fs::remove_file(&destination);
-                        }
-                        result
-                    })
+            }
+            if let Some(input) = capture {
+                let stopped = tokio::task::spawn_blocking(move || input.finish())
                     .await
-                    .map_err(|e| e.to_string())?
-                }
-                #[cfg(not(any(target_os = "macos", windows)))]
-                {
-                    let () = path;
-                    Ok(true)
-                }
-            };
+                    .map_err(|e| e.to_string())??;
+                recorded.store(stopped, Ordering::Release);
+            }
+            if cancelled.is_cancelled() {
+                return Err("Dictation cancelled".into());
+            }
+            if !recorded.load(Ordering::Acquire) {
+                return Err("dictation.error.no_audio_recorded".into());
+            }
 
             let transcribe_wav = |wav: Vec<u8>| async move {
                 if let Some((client, connection)) = model {
@@ -1360,59 +1112,22 @@ impl MessageDictation {
                 }
             };
 
-            // Live local streaming path: stop mic capture (closing PCM channel), drain pump,
-            // and commit final transcript via StreamingVoiceCoordinator.
-            if let Some(bridge) = streaming
-                && !recorded.load(Ordering::Acquire)
-            {
+            let batch = || async {
+                tokio::select! {
+                    biased;
+                    _ = cancelled.cancelled() => Err("Dictation cancelled".into()),
+                    result = async {
+                        let wav = tokio::fs::read(&wav_path).await.map_err(|e| e.to_string())?;
+                        transcribe_wav(wav).await
+                    } => result,
+                }
+            };
+            if let Some(bridge) = live {
                 let pump_handle = bridge.pump_task.lock().await.take();
                 if let Some(pump_handle) = pump_handle {
-                    if cancelled.is_cancelled() {
-                        return Err("Dictation cancelled".into());
-                    }
-                    // Skip any remaining intermediate partials immediately while capture stops
-                    // and queued PCM packets finish draining. If live frames already overflowed,
-                    // cancel the streaming coordinator right away so no in-flight decode stalls.
-                    bridge.finishing.store(true, Ordering::Release);
                     if bridge.dropped_pcm.load(Ordering::Acquire) {
                         bridge.cancel_handle.cancel();
-                    }
-
-                    let stopped = tokio::select! {
-                        biased;
-                        _ = cancelled.cancelled() => return Err("Dictation cancelled".into()),
-                        result = stop_capture() => result?,
-                    };
-                    if cancelled.is_cancelled() {
-                        return Err("Dictation cancelled".into());
-                    }
-                    let has_wav = tokio::fs::metadata(&wav_path)
-                        .await
-                        .is_ok_and(|meta| meta.is_file() && meta.len() > 0);
-                    if stopped && has_wav {
-                        recorded.store(true, Ordering::Release);
-                    }
-
-                    // If the bounded live PCM queue overflowed during capture, cancel the
-                    // streaming session immediately without waiting for backlogged PCM to drain,
-                    // and fall back to transcribing the complete saved WAV file from disk.
-                    if bridge.dropped_pcm.load(Ordering::Acquire) {
-                        bridge.cancel_handle.cancel();
-                        drop(pump_handle);
-                        if !recorded.load(Ordering::Acquire) {
-                            return Err(
-                                "Streaming audio buffer overflowed and no fallback recording was saved"
-                                    .into(),
-                            );
-                        }
-                        return finish_audio(
-                            &wav_path,
-                            &recorded,
-                            &cancelled,
-                            || async { Ok(true) },
-                            transcribe_wav,
-                        )
-                        .await;
+                        return batch().await;
                     }
 
                     let mut outcome = tokio::select! {
@@ -1428,20 +1143,7 @@ impl MessageDictation {
 
                     if bridge.dropped_pcm.load(Ordering::Acquire) {
                         let _ = outcome.coordinator.cancel().await;
-                        if !recorded.load(Ordering::Acquire) {
-                            return Err(
-                                "Streaming audio buffer overflowed and no fallback recording was saved"
-                                    .into(),
-                            );
-                        }
-                        return finish_audio(
-                            &wav_path,
-                            &recorded,
-                            &cancelled,
-                            || async { Ok(true) },
-                            transcribe_wav,
-                        )
-                        .await;
+                        return batch().await;
                     }
 
                     if let Some(err) = outcome.fatal_error {
@@ -1476,9 +1178,7 @@ impl MessageDictation {
                 }
             }
 
-            // Batch cloud STT (Deepgram / DashScope / Volcengine / OpenAI / DeepSeek), legacy key,
-            // or retry from saved WAV buffer.
-            finish_audio(&wav_path, &recorded, &cancelled, stop_capture, transcribe_wav).await
+            batch().await
         })
         .await
     }
@@ -1520,6 +1220,7 @@ async fn transcribe(wav: Vec<u8>, key: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maka_settings_native::dictation::vad::VadConfig;
     use maka_settings_native::dictation::{
         local_asr::{
             LocalAsrWorker, WHISPER_DEFAULT_EOT, WhisperCrossCache, WhisperInferenceBackend,
@@ -1777,7 +1478,8 @@ mod tests {
         pcm_tx.send(vec![2000i16; 1024]).await.unwrap();
 
         let stopped = AtomicBool::new(false);
-        cancel_recording(&recorded, &cancelled, &stream_cancel, &wav, || {
+        let directory = Mutex::new(Some(Arc::new(dir)));
+        cancel_recording(&recorded, &cancelled, &stream_cancel, &directory, || {
             stopped.store(true, Ordering::SeqCst);
         });
         assert!(stopped.load(Ordering::SeqCst));
@@ -1795,7 +1497,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pcm_pump_handles_duration_ceiling_without_fatal_error() {
+    async fn continuous_dictation_transcribes_speech_after_ten_minutes_of_silence() {
+        let engine = LocalWhisperEngine::with_worker(LocalAsrWorker::spawn_with_loader(|| {
+            Ok(WhisperTranscriber::with_backend(
+                ScriptedBackend {
+                    config: WhisperModelConfig::default(),
+                    tokens: VecDeque::from(vec![10, 11, WHISPER_DEFAULT_EOT]),
+                },
+                test_token_table(),
+            ))
+        }));
+        let (coordinator, _events) = StreamingVoiceCoordinator::start_with_engine(
+            &engine,
+            StreamingPipelineConfig {
+                session: VoiceSessionConfig::continuous(),
+                vad_policy: VadSelectionPolicy::ForceEnergy,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let (tx, rx) = mpsc::channel(2);
+        let pump = tokio::spawn(run_pcm_pump(
+            rx,
+            coordinator,
+            CancellationToken::new(),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        for _ in 0..60 {
+            tx.send(vec![0; 160_000]).await.unwrap();
+        }
+        tx.send(vec![2000; 3200]).await.unwrap();
+        drop(tx);
+        let mut outcome = pump.await.unwrap();
+        assert_eq!(outcome.fatal_error, None);
+        assert_eq!(outcome.pushed_samples, 9_603_200);
+        assert_eq!(
+            outcome.coordinator.finish().await.unwrap(),
+            TranscriptEvent::Final {
+                text: "你好世界".into(),
+                refined: false
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn pcm_pump_reports_an_explicit_limit_instead_of_returning_a_truncated_transcript() {
         let worker = LocalAsrWorker::spawn_with_loader(|| {
             let backend = ScriptedBackend {
                 config: WhisperModelConfig::default(),
@@ -1832,14 +1580,22 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
         ));
 
-        // 200 ms accepted, next 200 ms exceeds 250 ms ceiling and gracefully stops pump
         pcm_tx.send(vec![2000i16; 3200]).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        let _ = pcm_tx.send(vec![2000i16; 3200]).await;
+        pcm_tx.reserve_many(16).await.unwrap();
+        pcm_tx.send(vec![2000i16; 3200]).await.unwrap();
         drop(pcm_tx);
 
         let mut outcome = pump.await.unwrap();
-        assert!(outcome.fatal_error.is_none());
+        assert_eq!(
+            outcome.fatal_error,
+            Some(
+                VoiceError::DurationLimitExceeded {
+                    limit_ms: 250,
+                    attempted_ms: 400
+                }
+                .to_string()
+            )
+        );
         assert_eq!(outcome.pushed_samples, 3200);
         let final_ev = outcome.coordinator.finish().await.unwrap();
         assert_eq!(
