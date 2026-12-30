@@ -482,12 +482,36 @@ export function ReplyMarkdown(
       const nodes: TextViewCustomNode[] = [];
       collectSpecNodes(document.blocks, nodes);
       for (const note of document.footnotes ?? []) collectSpecNodes(note.children, nodes);
-      // NSH also accepts Markdown constructs outside the streaming grammar.
-      // Never transfer an edit to a different card when the parsers disagree.
-      const aligned =
-        cards.length === nodes.length && cards.every((card, i) => card.source === nodes[i]!.text);
-      for (const [i, node] of nodes.entries())
-        node.data = aligned ? cards[i]!.key : part + '/native:' + offset + ':' + i;
+      if (
+        nodes.length === cards.length &&
+        cards.every((card, i) => card.source === nodes[i]!.text)
+      ) {
+        for (const [i, node] of nodes.entries()) node.data = cards[i]!.key;
+      } else {
+        // Only NSH understands all container fences. Ask it which opening markers
+        // became cards, without changing the displayed Markdown or its byte ranges.
+        let byte = offset;
+        let last = 0;
+        const indexed = props.body.replace(
+          /(?:\x60{3,}|~{3,})[ \t]*spec(?=\s|$)/gi,
+          (marker, start) => {
+            byte += Buffer.byteLength(props.body.slice(last, start));
+            last = start;
+            return marker + ' ' + byte;
+          },
+        );
+        const positions = TextView.parse(indexed, props.options, specExtensions);
+        const tagged: TextViewCustomNode[] = [];
+        collectSpecNodes(positions.blocks, tagged);
+        for (const note of positions.footnotes ?? []) collectSpecNodes(note.children, tagged);
+        for (const [i, node] of nodes.entries()) {
+          const start = tagged[i]?.attributes?.meta?.split(' ', 1)[0];
+          node.data =
+            start && tagged[i]?.text === node.text
+              ? part + '/spec:' + start
+              : part + '/native:' + offset + ':' + i;
+        }
+      }
     }
     const gallery = images
       ? collectReplyImages(document, resolve, platform.os === 'ios')

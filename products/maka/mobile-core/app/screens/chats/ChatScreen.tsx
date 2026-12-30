@@ -5431,14 +5431,14 @@ export function ChatScreen(
                           when={turn().goalObjective !== undefined}
                           else={
                             <If
-                              when={turn().bakaText}
+                              when={turn().baka}
                               else={<AgentTranscriptItem turn={turn()} onLocate={locateQuote} />}
                             >
-                              {(text) => (
+                              {(publication) => (
                                 <ReplyMarkdown
                                   sessions={specSessions}
-                                  part={turn().key}
-                                  body={text()}
+                                  part={publication().part}
+                                  body={publication().text}
                                   selectable
                                   options={{ preserveLineBreaks: true }}
                                   styles={{

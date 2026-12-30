@@ -80,6 +80,7 @@ fn spec_form_preserves_local_edits_across_stream_updates_and_isolates_historical
         app.shows("Pending"),
         "top-level card inherited the nested edit"
     );
+    assert_eq!(app.screen().count("text:Pending").unwrap(), 2);
     // Reuse the history view with byte-identical Markdown from another message.
     app.press("role:button[Other message]").unwrap();
     app.wait_for("text:Pending").unwrap();

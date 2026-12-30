@@ -39,18 +39,27 @@ mount(() => {
   const sessions = createSpecSessions();
   const prefix = '早些时候\n\n';
   const offset = Buffer.byteLength(prefix);
-  const published = bakaRows(
-    7,
-    [1, 2].map((sequence) => ({
-      sequence,
-      turnId: 'same',
-      text: '~~~spec\n' + stream.join('\n') + '\n~~~',
-    })),
-  ).get('same')!;
+  const publications = (generation: number) =>
+    bakaRows(
+      generation,
+      [1, 2].map((sequence) => ({
+        sequence,
+        turnId: 'same',
+        text: '~~~spec\n' + stream.join('\n') + '\n~~~',
+      })),
+    ).get('same')!;
+  const published = publications(7);
+  const reconnected = publications(8);
+  const publication = () => (stage() === 10 ? reconnected[0]! : published[stage() - 8]!);
   const body = () =>
     '- Review\n\n  ~~~spec\n  ' +
     stream.slice(0, stage() === 0 ? -1 : undefined).join('\n  ') +
-    (stage() >= 2 ? '\n  ~~~\n\nEnd of reply\n\n' + published[0]!.text : '');
+    (stage() >= 2
+      ? '\n  ~~~\n\nEnd of reply\n\n' +
+        published[0]!.text +
+        '\n\n~~~spec\ninvalid\n~~~\n\n' +
+        published[0]!.text.replace(/^/gm, '> ')
+      : '');
   const onLink = () => {
     throw new Error('Unexpected link');
   };
@@ -74,9 +83,10 @@ mount(() => {
             'Baka first',
             'Baka second',
             'Baka back',
+            'Baka second',
           ][stage()]!
         }
-        onPress={() => stage.set(stage() === 9 ? 8 : stage() + 1)}
+        onPress={() => stage.set(stage() === 10 ? 9 : stage() + 1)}
       />
       <If
         when={stage() < 4}
@@ -88,15 +98,15 @@ mount(() => {
                 sessions={sessions}
                 part={stage() === 5 ? 'B' : 'A'}
                 sourceOffset={stage() === 7 ? 0 : offset}
-                body={(stage() === 7 ? prefix : '') + body() + '\n\n~~~spec\ninvalid\n~~~'}
+                body={(stage() === 7 ? prefix : '') + body()}
                 onLink={onLink}
               />
             }
           >
             <ReplyMarkdown
               sessions={sessions}
-              part={published[stage() - 8]!.key}
-              body={published[stage() - 8]!.text}
+              part={publication().part}
+              body={publication().text}
               onLink={onLink}
             />
           </If>
