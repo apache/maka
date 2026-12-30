@@ -416,6 +416,8 @@ export const motion = {
   /** What a press pushes aside: it has mass, so turned back halfway it keeps its speed, and it
    * settles without passing its place, where it would run into its neighbour. */
   weight: { stiffness: 420, damping: 41, mass: 1 },
+  /** Something let go of by hand: it lands with a hint of give. */
+  toss: { stiffness: 420, damping: 33, mass: 1 },
 
   ease: 'cubic-bezier(0.22, 1, 0.36, 1)',
   easeCurve: [0.22, 1, 0.36, 1] as readonly [number, number, number, number],

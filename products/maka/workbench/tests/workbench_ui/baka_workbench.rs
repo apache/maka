@@ -22,7 +22,7 @@ use std::time::Duration;
 use nsh_core::{
     Size,
     platform::{Environment, Idiom, Os},
-    prelude::px,
+    prelude::{point, px},
 };
 
 use super::quick_settings_navigation::{fixture_app, fixture_app_with};
@@ -170,6 +170,21 @@ fn reversing_panel_exit_keeps_the_page_and_reduced_motion_closes_immediately() {
     app.press(BOARD).unwrap();
     assert!(app.shows("Stage content"));
     assert_ne!(app.screen().id("id:fixture-stage").unwrap(), stage);
+}
+
+#[test]
+fn dragging_the_capsule_does_not_open_its_menu() {
+    let mut app = workbench();
+    app.wait_for(INBOX).unwrap();
+    app.send_host_event("baka-capsule", serde_json::json!(true))
+        .unwrap();
+    let capsule = "id:baka-capsule";
+    app.wait_for(capsule).unwrap();
+    app.drag(capsule, point(px(90.0), px(160.0)), Default::default())
+        .unwrap();
+    assert!(!app.screen().matches("role:button[Trajectory]").unwrap());
+    app.press(capsule).unwrap();
+    app.wait_for("role:button[Trajectory]").unwrap();
 }
 
 #[test]
