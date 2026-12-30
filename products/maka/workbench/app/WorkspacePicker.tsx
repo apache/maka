@@ -60,6 +60,7 @@ import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDia
 import { SettingsButton, SettingsSearch } from './SettingsPage';
 import {
   extendWorkspaceTrail,
+  isWindowsWorkspacePath,
   joinWorkspacePath,
   normalizePastedWorkspacePath,
   parseRecentWorkspaces,
@@ -148,6 +149,13 @@ export function WorkspacePicker(props: {
     return page?.kind === 'children' ? page.directory : null;
   };
   const currentDirectoryPath = computed(() => currentDirectory()?.path ?? null);
+  const hostUsesWindowsPaths = () => {
+    const current = currentDirectoryPath();
+    if (current) return isWindowsWorkspacePath(current);
+    const roots = entries();
+    if (roots.length > 0) return roots.some((entry) => isWindowsWorkspacePath(entry.path));
+    return platform.os === 'windows';
+  };
   const recent = signal<RecentWorkspace[]>([]);
   const recentRows = computed<PickerRow[]>(() =>
     recent().map((item) => ({ kind: 'recent', name: item.path, path: item.path })),
@@ -171,7 +179,7 @@ export function WorkspacePicker(props: {
         row.name.toLowerCase().includes(needle) ||
         (row.kind === 'recent' && row.path.toLowerCase().includes(needle)),
     );
-  const pastedPath = computed(() => normalizePastedWorkspacePath(query()));
+  const pastedPath = computed(() => normalizePastedWorkspacePath(query(), hostUsesWindowsPaths()));
   const matches = computed<PickerRow[]>(() => {
     const read = location();
     const value = query().trim();
@@ -296,7 +304,8 @@ export function WorkspacePicker(props: {
     const read = location();
     const directoryPath = currentDirectoryPath();
     const value = query().trim();
-    const pasted = normalizePastedWorkspacePath(value);
+    const windowsPaths = hostUsesWindowsPaths();
+    const pasted = normalizePastedWorkspacePath(value, windowsPaths);
     const subscribe = targetSubscribe();
     const generation = ++searchGeneration;
     recursive.set(null);
@@ -389,7 +398,7 @@ export function WorkspacePicker(props: {
     const directory = matches().find((entry) => entry.path === action.path);
     if (!directory) return;
     if (directory.kind === 'path') {
-      navigate(workspacePathTrail(directory.path));
+      navigate(workspacePathTrail(directory.path, hostUsesWindowsPaths()));
       return;
     }
     if (error()) return;
@@ -398,7 +407,12 @@ export function WorkspacePicker(props: {
       return;
     }
     navigate(
-      extendWorkspaceTrail(read.trail, currentDirectory(read)?.path ?? null, directory.path),
+      extendWorkspaceTrail(
+        read.trail,
+        currentDirectory(read)?.path ?? null,
+        directory.path,
+        hostUsesWindowsPaths(),
+      ),
     );
   };
   const back = ({ location: original, roots = false }: { location: number; roots?: boolean }) => {

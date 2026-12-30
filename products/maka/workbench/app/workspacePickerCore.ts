@@ -40,7 +40,10 @@ export function parseRecentWorkspaces(value: unknown): RecentWorkspace[] {
   return recent;
 }
 
-export function normalizePastedWorkspacePath(input: string): string | null {
+export function normalizePastedWorkspacePath(
+  input: string,
+  windowsOption?: boolean,
+): string | null {
   let text = input.trim();
   if (!text) return null;
   if (
@@ -76,13 +79,18 @@ export function normalizePastedWorkspacePath(input: string): string | null {
   const root =
     text === '/' || text === '~' || /^~[\\/]$/.test(text) || /^[A-Za-z]:[\\/]$/.test(text);
   if (root) return text;
-  if (text.startsWith('//')) return text.replace(/[\\/]+$/, '');
+  const windows = windowsOption ?? (isWindowsPath(text) || text.startsWith('~\\'));
+  if (text.startsWith('//')) return text.replace(windows ? /[\\/]+$/ : /\/+$/, '');
   if (text.startsWith('/') || text.startsWith('~/')) return text.replace(/\/+$/, '');
-  return text.replace(/[\\/]+$/, '');
+  return text.replace(windows ? /[\\/]+$/ : /\/+$/, '');
+}
+
+export function isWindowsWorkspacePath(path: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(path) || path.startsWith('\\\\');
 }
 
 function isWindowsPath(path: string): boolean {
-  return /^[A-Za-z]:[\\/]/.test(path) || path.startsWith('\\\\');
+  return isWindowsWorkspacePath(path) || path.startsWith('~\\');
 }
 
 export function joinWorkspacePath(base: string, relative: string): string {
@@ -97,7 +105,7 @@ export function joinWorkspacePath(base: string, relative: string): string {
   return base + separator + rest;
 }
 
-export function workspacePathTrail(path: string): AgentDirectory[] {
+export function workspacePathTrail(path: string, windowsOption?: boolean): AgentDirectory[] {
   if (path === '/' || path === '~') return [{ name: path, path }];
   if (/^~[\\/]/.test(path)) {
     const trail: AgentDirectory[] = [{ name: '~', path: '~' }];
@@ -111,8 +119,9 @@ export function workspacePathTrail(path: string): AgentDirectory[] {
     }
     return trail;
   }
+  const windows = windowsOption ?? isWindowsPath(path);
   if (path.startsWith('//')) {
-    const parts = path.split(/[\\/]+/).filter(Boolean);
+    const parts = (windows ? path.split(/[\\/]+/) : path.split('/')).filter(Boolean);
     if (parts.length >= 2) {
       const root = `//${parts[0]}/${parts[1]}`;
       const trail: AgentDirectory[] = [{ name: root, path: root }];
@@ -159,28 +168,30 @@ export function workspacePathTrail(path: string): AgentDirectory[] {
   return [{ name: pathBasename(path), path }];
 }
 
-function isWindowsLikePath(path: string): boolean {
+function isWindowsLikePath(path: string, windowsOption?: boolean): boolean {
   return (
+    windowsOption === true ||
     /^[A-Za-z]:[\\/]/.test(path) ||
     path.startsWith('\\\\') ||
-    path.startsWith('//') ||
     path.startsWith('~\\')
   );
 }
 
-function isDescendantPath(path: string, base: string): boolean {
+function isDescendantPath(path: string, base: string, windows: boolean): boolean {
   if (!path.startsWith(base)) return false;
   const next = path.charAt(base.length);
-  return next === '/' || (isWindowsLikePath(base) && next === '\\');
+  return next === '/' || (windows && next === '\\');
 }
 
 export function extendWorkspaceTrail(
   trail: readonly AgentDirectory[],
   basePath: string | null,
   path: string,
+  windowsOption?: boolean,
 ): AgentDirectory[] {
-  if (!basePath || !isDescendantPath(path, basePath)) return workspacePathTrail(path);
-  const windows = isWindowsLikePath(basePath);
+  const windows = isWindowsLikePath(basePath ?? '', windowsOption);
+  if (!basePath || !isDescendantPath(path, basePath, windows))
+    return workspacePathTrail(path, windows);
   const rest = path.slice(basePath.length).replace(windows ? /^[\\/]+/ : /^\/+/, '');
   if (!rest) return [...trail];
   const segments = (windows ? rest.split(/[\\/]+/) : rest.split('/')).filter(Boolean);

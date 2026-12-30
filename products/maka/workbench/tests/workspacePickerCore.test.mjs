@@ -62,6 +62,11 @@ test('normalizePastedWorkspacePath recognizes pasted folder paths and rejects se
   );
   assert.equal(normalizePastedWorkspacePath('file://server/share/repo'), '\\\\server\\share\\repo');
   assert.equal(normalizePastedWorkspacePath('//server/share/project/'), '//server/share/project');
+  assert.equal(
+    normalizePastedWorkspacePath('//server/share/project\\', true),
+    '//server/share/project',
+  );
+  assert.equal(normalizePastedWorkspacePath('//tmp/reports\\'), '//tmp/reports\\');
   assert.equal(normalizePastedWorkspacePath('/tmp/reports\\'), '/tmp/reports\\');
   assert.equal(normalizePastedWorkspacePath('/tmp/\\draft'), '/tmp/\\draft');
   assert.equal(normalizePastedWorkspacePath('project'), null);
@@ -91,6 +96,10 @@ test('workspacePathTrail builds navigable breadcrumbs for pasted and recent path
   assert.deepEqual(workspacePathTrail('\\\\server\\share\\repo'), [
     { name: '\\\\server\\share', path: '\\\\server\\share' },
     { name: 'repo', path: '\\\\server\\share\\repo' },
+  ]);
+  assert.deepEqual(workspacePathTrail('//tmp/reports\\/draft'), [
+    { name: '//tmp/reports\\', path: '//tmp/reports\\' },
+    { name: 'draft', path: '//tmp/reports\\/draft' },
   ]);
 });
 
@@ -142,4 +151,15 @@ test('extendWorkspaceTrail appends relative descendants and falls back for unrel
     { name: '/', path: '/' },
     { name: 'a\\b', path: '/tmp/a\\b' },
   ]);
+  assert.deepEqual(
+    extendWorkspaceTrail(
+      [{ name: '//tmp/reports\\', path: '//tmp/reports\\' }],
+      '//tmp/reports\\',
+      '//tmp/reports\\/draft',
+    ),
+    [
+      { name: '//tmp/reports\\', path: '//tmp/reports\\' },
+      { name: 'draft', path: '//tmp/reports\\/draft' },
+    ],
+  );
 });
