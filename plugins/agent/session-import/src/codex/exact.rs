@@ -26,7 +26,6 @@ use crate::{
     },
 };
 use maka_agent_facts::history_snapshot::HistoricalRole;
-use maka_capabilities::filesystem::PinnedFile;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -173,16 +172,17 @@ fn category(row: &Value) -> Option<(u8, &'static str, &Value)> {
 
 pub async fn read(
     views: &(impl ReadSource + ?Sized),
-    file: &PinnedFile,
+    source: impl Into<super::Lineage>,
     expected: &str,
     sink: &mut dyn ExactSink,
 ) -> Result<ExactTranscript, Error> {
     crate::transcript::identity(expected)?;
+    let source = source.into();
     let mut plan = Turns::default();
     let mut preferred = BTreeMap::<(TurnKey, String), Preference>::new();
     let mut cwd = None;
     let mut meta = super::MetaTracker::new(expected.to_owned());
-    let mut rows = Rows::new_zstd(file);
+    let mut rows = Rows::lineage(source.clone());
     while let Some(raw) = rows.next().await {
         if let Some(row) = raw.value {
             let turn = plan.observe(&row, raw.number)?;
@@ -228,7 +228,7 @@ pub async fn read(
     let mut last_ordinal = None;
     let mut calls = BTreeMap::new();
     let mut completed_calls = BTreeMap::new();
-    let mut rows = Rows::new_zstd(file);
+    let mut rows = Rows::lineage(source);
     let mut title = None;
     let mut first_input: Option<(TurnKey, String)> = None;
     // The prompt of another chat names this one only if the user wrote nothing in it.

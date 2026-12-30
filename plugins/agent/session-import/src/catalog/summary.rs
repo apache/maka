@@ -19,7 +19,9 @@
 
 use super::{Entry, Format};
 use crate::{
-    Error, deepseek_harness, jsonl,
+    Error,
+    codex::lineage::rollout_id,
+    deepseek_harness, jsonl,
     transcript::{source_cwd, title},
 };
 use maka_capabilities::filesystem::FileInfo;
@@ -122,13 +124,9 @@ pub(super) fn read(
             id
         }
         Format::Codex => {
-            let stem = filename
-                .strip_suffix(".jsonl.zst")
-                .or_else(|| filename.strip_suffix(".jsonl"))
-                .unwrap_or("");
             let Some(id) = scan
                 .id
-                .filter(|id| safe_id(id, false) && stem.ends_with(&format!("-{id}")))
+                .filter(|id| safe_id(id, false) && rollout_id(filename, id).is_some())
             else {
                 return Ok(None);
             };

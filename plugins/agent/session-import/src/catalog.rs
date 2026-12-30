@@ -23,7 +23,7 @@ mod claude_desktop;
 mod codex;
 mod database;
 mod summary;
-use crate::{Error, transcript::source_cwd};
+use crate::{Error, codex::lineage::Reverted, transcript::source_cwd};
 pub(crate) use claude_desktop::apply_metadata as apply_claude_desktop_metadata;
 pub use codex::list as codex;
 pub use database::opencode;
@@ -271,6 +271,11 @@ fn scan(
         if format == Format::Codex && query.include_archived {
             roots.push(("archived_sessions".into(), true));
         }
+        let reverted = if format == Format::Codex {
+            Reverted::find(&reader)?
+        } else {
+            Reverted::default()
+        };
         let mut has_projects = false;
         for (root, archived) in roots {
             let mut has_segments = false;
@@ -309,6 +314,10 @@ fn scan(
                         _ => None,
                     };
                     if let Some(path) = selected {
+                        let reverted = reverted.get(&path);
+                        if matches!(reverted, Some((_, false))) {
+                            return Ok(());
+                        }
                         let input = OpenFile {
                             path: path.clone(),
                             symlinks: Symlinks::Reject,
@@ -361,6 +370,18 @@ fn scan(
                             }
                             Err(error) => return Err(error),
                         };
+                        if let Some((rollouts, _)) = reverted
+                            && let Some(path) = &rollouts.opening
+                            && let Ok(info) = reader.file_info(OpenFile {
+                                path: path.clone(),
+                                symlinks: Symlinks::Reject,
+                            })
+                            && let Ok(Some(opening)) =
+                                summary::read(&reader, format, path.clone(), archived, info)
+                            && opening.title != opening.id
+                        {
+                            entry.title = opening.title;
+                        }
                         if archived_ids.contains(&entry.id) {
                             if !query.include_archived {
                                 return Ok(());
