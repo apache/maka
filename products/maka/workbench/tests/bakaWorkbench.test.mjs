@@ -147,6 +147,19 @@ test('a computer filter keeps a mixed task intact and never opens its offline tw
   assert.equal(index.managed.size, 2);
   assert.deepEqual([...index.native.get('desk')], ['same']);
   assert.deepEqual([...index.native.get('box')], ['same']);
+  const withArchived = indexWorkMembers({
+    items: [
+      {
+        ...group,
+        members: [
+          ...group.members,
+          { rootId: 'desk', sessionId: 'done-worker', adopted: false, archived: true },
+        ],
+      },
+    ],
+  });
+  assert.equal(withArchived.managed.size, 3);
+  assert.deepEqual([...withArchived.native.get('desk')], ['same']);
 });
 
 test('sidebar and board share the bucket list model without a five-item cap and hold slots stably on hover', () => {
