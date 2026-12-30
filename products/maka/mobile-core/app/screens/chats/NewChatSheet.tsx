@@ -154,6 +154,8 @@ export function NewChatSheet(props: {
   );
   const roles = signal<RoleSummary[]>([]);
   const selectedRoleSlug = signal('');
+  const selectedRole = computed(() => roles().find((role) => role.slug === selectedRoleSlug()));
+  const hasRoleChoice = () => roles().length > 0 || !!selectedRoleSlug();
   const memberIds = signal<string[]>([]);
   const createdRoom = signal<ScopedSession | null>(null);
   let titleInput: InputRef | undefined;
@@ -261,11 +263,9 @@ export function NewChatSheet(props: {
       .query('agent', 'roles', { workspace })
       .then((res) => {
         if (!cancelled) {
-          const available = res.roles.filter(
-            (row) => !row.overridden && row.availability.kind === 'available',
+          roles.set(
+            res.roles.filter((row) => !row.overridden && row.availability.kind === 'available'),
           );
-          if (!available.some((role) => role.slug === selectedRoleSlug())) selectedRoleSlug.set('');
-          roles.set(available);
         }
       })
       .catch((cause) => {
@@ -369,7 +369,8 @@ export function NewChatSheet(props: {
 
   const createInput = (): CreateInput | null => {
     const isRoom = modeIndex() === 1;
-    const role = isRoom ? null : (roles().find((item) => item.slug === selectedRoleSlug()) ?? null);
+    const role = isRoom ? null : selectedRole();
+    if (!isRoom && selectedRoleSlug() && !role) return null;
     const picked = selectedWorkspace();
     if (!picked) return null;
     const workspace: AgentWorkspaceSelection =
@@ -688,14 +689,14 @@ export function NewChatSheet(props: {
           </If>
         </InsetGroup>
 
-        <If when={modeIndex() === 0 && (!props.directTask || loadingRoles() || roles().length > 0)}>
+        <If when={modeIndex() === 0 && (!props.directTask || loadingRoles() || hasRoleChoice())}>
           <InsetGroup elevated>
             <GroupRow
               title={tr('Advanced options')}
               multiline
               value={
-                !advanced()
-                  ? roles().find((role) => role.slug === selectedRoleSlug())?.name
+                !advanced() && !loadingRoles() && selectedRoleSlug()
+                  ? (selectedRole()?.name ?? tr('Unavailable'))
                   : undefined
               }
               subtitle={!props.directTask && !advanced() ? title().trim() || undefined : undefined}
@@ -708,12 +709,12 @@ export function NewChatSheet(props: {
                 />
               }
               onPress={() => advanced.update((open) => !open)}
-              divider={advanced() && (loadingRoles() || roles().length > 0)}
+              divider={advanced() && (loadingRoles() || hasRoleChoice())}
             />
             <If when={advanced() && loadingRoles()}>
               <GroupRow title={tr('Loading…')} />
             </If>
-            <If when={advanced() && roles().length > 0}>
+            <If when={advanced() && hasRoleChoice()}>
               <SettingChoice
                 title={tr('Role')}
                 value={selectedRoleSlug()}

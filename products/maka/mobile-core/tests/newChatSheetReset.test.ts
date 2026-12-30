@@ -1035,9 +1035,11 @@ test('direct task creation stays on its Baka host and cancellation or an invalid
   const { NewChatSheet, signal, __mountRoot } = await loadSheet();
   const env = setupEnv(signal);
   env.scope.set('host-c');
-  (globalThis as any).__newChatTest.listHostDirectoryRoots = async () => [
-    { name: '~', path: '/home/a' },
-  ];
+  const host = (globalThis as any).__newChatTest;
+  const { roles } = await host.queryRoles();
+  roles[0].workspace = 'worktree';
+  host.queryRoles = async () => ({ roles });
+  host.listHostDirectoryRoots = async () => [{ name: '~', path: '/home/a' }];
   const open = signal(false);
   const created: Array<Record<string, any>> = [];
   const mounted = __mountRoot(() =>
@@ -1098,14 +1100,28 @@ test('direct task creation stays on its Baka host and cancellation or an invalid
     create.props.onPress();
     await flushMicrotasks();
     assert.equal(env.createCalls.length, 0);
-    env.online.set([{ rootId: 'host-a', hostName: 'HOST-A' }]);
+    const reload = deferred<{ roles: typeof roles }>();
+    host.queryRoles = () => reload.promise;
+    const online = [{ rootId: 'host-a', hostName: 'HOST-A' }];
+    env.online.set(online);
+    await flushMicrotasks();
+    create.props.onPress();
+    assert.equal(env.createCalls.length, 0, 'do not submit while the selected role is unresolved');
+    reload.reject(new Error('roles unavailable'));
+    await flushMicrotasks();
+    create.props.onPress();
+    assert.equal(env.createCalls.length, 0, 'a failed reload must not drop worktree isolation');
+
+    env.online.set([]);
+    host.queryRoles = async () => ({ roles });
+    env.online.set(online);
     await flushMicrotasks();
     create.props.onPress();
     await flushMicrotasks();
     assert.equal(env.createCalls.length, 1);
     assert.equal(env.createCalls[0].rootId, 'host-a');
     assert.equal(env.createCalls[0].kind, 'agent');
-    assert.equal(env.createCalls[0].workspace.projectId, 'p1');
+    assert.deepEqual(env.createCalls[0].workspace, { kind: 'isolated_git', path: '/repo/host-a' });
     assert.equal(env.createCalls[0].role, 'coder');
     assert.equal(env.createCalls[0].title, 'Prepare release');
     assert.equal(env.createCalls[0].automaticTitle, false);
