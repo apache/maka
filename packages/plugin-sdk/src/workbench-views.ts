@@ -475,6 +475,8 @@ export const conversationPreviewView = defineUiViewContract<ConversationPreviewI
 );
 
 export interface RoomNavigationLayout {
+  /** False while the sidebar is covered, so its marks can rest. */
+  visible?: () => boolean;
   contentHeight?: () => number | undefined;
   contentStyle?: () => Record<string, unknown> | undefined;
   scrollbarInset?: () => { left?: number; right?: number } | undefined;

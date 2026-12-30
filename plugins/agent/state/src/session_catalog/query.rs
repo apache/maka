@@ -84,8 +84,8 @@ const ROOM_AGENTS: &str = "CASE WHEN room.session IS NOT NULL THEN
   WHERE m.owner=?1 AND m.session=room.session
     AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=ms.id AND d.remove_session=1))
  +(SELECT COUNT(*) FROM agent_room_remote_members m WHERE m.owner=?1 AND m.session=room.session)
- +(SELECT COUNT(*) FROM agent_room_chat_members m WHERE m.owner=?1 AND m.room=room.session
-    AND m.status='active' AND m.mode='collaborate' AND m.agent_title IS NOT NULL)
+ +(SELECT COUNT(*) FROM agent_room_memberships m JOIN agent_room_actors a ON a.membership_id=m.membership_id
+  WHERE m.owner=?1 AND m.room=room.session AND m.status='active' AND m.mode='collaborate')
  END";
 
 static NEEDS_YOU: LazyLock<String> =

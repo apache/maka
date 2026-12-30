@@ -25,9 +25,11 @@ import {
   reduceMotion,
   Text,
   View,
+  type ViewStyle,
 } from 'nsh';
 import { Icon } from './Icon';
-import { C, isDark } from './ui';
+import { darkBackground } from './look';
+import { C, radius, sidebarSelectedUsesSheet } from './ui';
 
 /**
  * What a sidebar row tells by shape: `blocked` stopped until the person answers, `asking` has a
@@ -89,9 +91,15 @@ export function assignIdentityColors(
   return result;
 }
 
+/** What a row's mark lies on: a selected row can be a light sheet on a dark sidebar. */
+const markGround = (selected: boolean) =>
+  selected && sidebarSelectedUsesSheet() ? C.sheet : C.chrome;
+
 /** Never the orange that means the person is waited for. */
-export function identityColor(colors: IdentityColors, id: string): string {
-  return (isDark() ? identityDark : identityLight)[colors.get(id) ?? 0]!;
+export function identityColor(colors: IdentityColors, id: string, selected = false): string {
+  return (darkBackground(markGround(selected)) ? identityDark : identityLight)[
+    colors.get(id) ?? 0
+  ]!;
 }
 
 function dotAt(cx: CanvasRenderingContext2D, x: number, y: number, r: number) {
@@ -246,89 +254,125 @@ const seatLayouts: readonly (readonly (readonly [number, number])[])[] = [
   ],
 ];
 
-/** A room's own tile: quiet when read, filled with its color as a bubble when something is new. */
+const SEAT = 3;
+const WORKING_SEAT = 2;
+const WORKING_RING = 3.5;
+const GLOBE_RING = 7.8;
+
+/**
+ * A room's own tile: quiet when read, filled with its color as a bubble when something is new.
+ * While an Agent works, a ring stays around its dot; a Room that waits for the person shows
+ * only that.
+ */
 export function SidebarRoomTile(props: {
   /** How many Agents are inside, or null for a Room on another computer. */
   agents(): number | null;
   color(): string;
   unread(): boolean;
-  kind(): Exclude<SidebarStatusKind, 'unread' | 'done'> | null;
-  visible?: () => boolean;
+  selected(): boolean;
+  kind(): 'working' | 'blocked' | null;
+  visible(): boolean;
 }) {
-  const seats = () => seatLayouts[Math.min(props.agents() ?? 0, seatLayouts.length - 1)]!;
-  const working = () => props.kind() === 'working' && seats().length > 0;
-  const badge = () => {
-    const kind = props.kind();
-    return working() ? null : kind;
+  const working = () => props.kind() === 'working';
+  const ground = () => markGround(props.selected());
+  const ink = () => (props.unread() ? ground() : props.color());
+  const seats = () => {
+    const agents = props.agents();
+    if (agents === null) return [];
+    return seatLayouts[Math.min(Math.max(agents, working() ? 1 : 0), seatLayouts.length - 1)]!;
   };
-  return (
-    <View style={{ width: 20, height: 20, flexShrink: 0 }}>
+  const pulse = (): ViewStyle => ({
+    animationName: working() && props.visible() && !reduceMotion() ? 'pulse' : 'none',
+    animationDuration: SIDEBAR_SPIN_MS,
+    animationTimingFunction: 'ease-in-out',
+    animationIterationCount: 'infinite',
+    animationFrameRate: 30,
+  });
+  if (platform.idiom === 'terminal')
+    return (
+      <Text
+        accessibilityElementsHidden
+        style={{
+          color:
+            props.kind() === 'blocked' ? C.warning : props.unread() ? C.accentText : C.secondary,
+        }}
+      >
+        {props.kind() === 'blocked' ? '?' : '#'}
+      </Text>
+    );
+  const tile = () => (
+    <>
       <Canvas
         accessibilityElementsHidden
         style={[
-          { position: 'absolute', left: -2, top: -2, width: 24, height: 26 },
+          { position: 'absolute', left: 0, top: 0, width: 20, height: 24 },
           { pointerEvents: 'none' },
         ]}
         draw={(cx) => {
-          cx.translate(2, 2);
           const full = props.unread();
           cx.fillStyle = props.color();
           if (full) cx.fill(path(roomTail));
-          else cx.globalAlpha = isDark() ? 0.2 : 0.14;
+          else cx.globalAlpha = darkBackground(ground()) ? 0.2 : 0.14;
           cx.beginPath();
-          cx.roundRect(0, 0, 20, 20, 6);
+          cx.roundRect(0, 0, 20, 20, radius(6));
           cx.fill();
           cx.globalAlpha = 1;
-          if (full) cx.fillStyle = C.chrome;
-          seats().forEach(([x, y], index) => {
-            if (working() && index === 0) return;
-            cx.globalAlpha = working() ? 0.4 : 1;
-            dotAt(cx, x, y, 2.9);
+          cx.fillStyle = ink();
+          cx.strokeStyle = ink();
+          const dots = seats();
+          dots.forEach(([x, y], index) => {
+            if (!working() || index > 0) dotAt(cx, x, y, SEAT);
           });
-          if (props.agents() === 0) {
-            cx.strokeStyle = cx.fillStyle;
+          if (working()) {
+            const [x, y] = dots[0] ?? [10, 10];
+            cx.lineWidth = 1.2;
+            cx.beginPath();
+            cx.arc(x, y, dots.length > 0 ? WORKING_RING : GLOBE_RING, 0, Math.PI * 2);
+            cx.stroke();
+          } else if (props.agents() === 0) {
             cx.lineWidth = 1.4;
             cx.beginPath();
             cx.arc(10, 10, 3.2, 0, Math.PI * 2);
             cx.stroke();
           }
-          cx.globalAlpha = 1;
-          if (badge()) {
-            cx.fillStyle = C.chrome;
-            dotAt(cx, 18, 2, 6.8);
-          }
         }}
       />
       <If when={props.agents() === null}>
-        <View style={{ position: 'absolute', left: 4, top: 4 }}>
-          <Icon name="globe" size={12} color={props.unread() ? C.chrome : props.color()} />
+        <View style={{ position: 'absolute', left: 4, top: 4, ...pulse() }}>
+          <Icon name="globe" size={12} color={ink()} />
         </View>
       </If>
-      <If when={working()}>
-        <View
-          accessibilityElementsHidden
-          style={{
-            position: 'absolute',
-            left: seats()[0]![0] - 2.9,
-            top: seats()[0]![1] - 2.9,
-            width: 5.8,
-            height: 5.8,
-            borderRadius: 2.9,
-            backgroundColor: props.unread() ? C.chrome : props.color(),
-            animationName: (props.visible?.() ?? true) && !reduceMotion() ? 'pulse' : 'none',
-            animationDuration: SIDEBAR_SPIN_MS,
-            animationTimingFunction: 'ease-in-out',
-            animationIterationCount: 'infinite',
-            animationFrameRate: 30,
-          }}
-        />
-      </If>
-      <If when={badge()}>
-        {(kind) => (
-          <View style={{ position: 'absolute', right: -4, top: -4 }}>
-            <SidebarStatusMark kind={kind} size={12} />
-          </View>
+      <If when={working() ? seats()[0] : undefined}>
+        {(seat) => (
+          <View
+            accessibilityElementsHidden
+            style={{
+              position: 'absolute',
+              left: seat()[0] - WORKING_SEAT,
+              top: seat()[1] - WORKING_SEAT,
+              width: WORKING_SEAT * 2,
+              height: WORKING_SEAT * 2,
+              borderRadius: WORKING_SEAT,
+              backgroundColor: ink(),
+              ...pulse(),
+            }}
+          />
         )}
+      </If>
+    </>
+  );
+  return (
+    <View
+      style={{
+        width: SIDEBAR_MARK_SLOT,
+        height: SIDEBAR_MARK_SLOT,
+        flexShrink: 0,
+        alignItems: 'center',
+        justifyContent: 'center',
+      }}
+    >
+      <If when={props.kind() === 'blocked'} else={tile()}>
+        <SidebarStatusMark kind={() => 'blocked'} />
       </If>
     </View>
   );

@@ -724,6 +724,9 @@ impl Statement for RemoteMemberStatement {
                 params![owner, self.room, self.root, self.session],
             )?,
         } != 0;
+        if changed {
+            invite::bump_catalog(db)?;
+        }
         Ok(Prepared {
             value: changed,
             changed,
