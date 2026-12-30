@@ -200,6 +200,12 @@ test('late worker publications keep their title and exact text on the original t
     ),
     101,
   );
+  const sparse = insertWorkerReply(
+    { ...publications(6, 105), firstUnreadWorkerSequence: 2 },
+    outbox.messages[1]!,
+  );
+  assert.equal(visibleBakaRead(7, 'baka', sparse, [delivered]), undefined);
+  assert.equal(visibleBakaRead(7, 'baka', { ...sparse, readThrough: 1 }, [delivered]), 2);
   const reordered = publications(1, 4);
   reordered.readThrough = 1;
   reordered.messages[2] = { ...reordered.messages[2]!, turnId: 't1', workerResult: result };

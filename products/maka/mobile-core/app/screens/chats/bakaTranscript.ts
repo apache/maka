@@ -99,16 +99,19 @@ export function visibleBakaRead(
   const messages = outbox.messages ?? [];
   const worker = pendingWorkerReply(generation, { ...outbox, messages });
   if (outbox.firstUnreadWorkerSequence != null && !worker) return;
-  const previous =
-    worker &&
-    messages.findLast(
-      (m) =>
-        m.sequence > outbox.readThrough &&
-        m.sequence < worker.sequence &&
-        m.turnId &&
-        (m.text.trim() || m.choices?.prompt || m.attachments?.length),
-    );
-  const through = previous?.sequence ?? worker?.sequence ?? outbox.through;
+  let through = worker?.sequence ?? outbox.through;
+  if (worker && worker.sequence > outbox.readThrough + 1) {
+    let next = outbox.readThrough + 1;
+    for (const m of messages) {
+      if (m.sequence < next) continue;
+      if (m.sequence !== next) return;
+      if (m.sequence === worker.sequence) break;
+      if (m.turnId && (m.text.trim() || m.choices?.prompt || m.attachments?.length)) {
+        through = m.sequence;
+      }
+      next++;
+    }
+  }
   if (
     outbox.sessionId === sessionId &&
     through > outbox.readThrough &&

@@ -10031,6 +10031,7 @@ export function Conversation(props: ConversationProps) {
       unreadWorker(),
       baka.latest(),
       baka.firstUnreadWorker(),
+      baka.continuousFrom(),
     ),
   );
   let bakaReadInFlight = 0;

@@ -192,6 +192,25 @@ test('an unloaded worker before the last 100 messages blocks speculative tail re
   assert.equal(target(1, undefined), tail.at(-1));
 });
 
+test('a sparse worker cannot acknowledge a regular reply before the loaded tail', () => {
+  const worker = { ...mixed, sequence: 2, turnId: 'old', workerResult: { title: 'Build' } };
+  const tail = Array.from({ length: 100 }, (_, i) => ({
+    ...mixed,
+    sequence: i + 6,
+    turnId: 'new',
+  }));
+  const turns = new Map([
+    ['old', [worker]],
+    ['new', tail],
+  ]);
+  assert.equal(nextBakaReadTarget(turns, 0, worker, tail.at(-1), 2), null);
+  assert.equal(nextBakaReadTarget(turns, 0, worker, tail.at(-1), 2, 6), null);
+  assert.equal(nextBakaReadTarget(turns, 1, worker, tail.at(-1), 2, 6), worker);
+  const before = { ...mixed, sequence: 1, turnId: 'before' };
+  turns.set('before', [before]);
+  assert.equal(nextBakaReadTarget(turns, 0, worker, tail.at(-1), 2, 1), before);
+});
+
 test('tail hydration reads just the missing worker without moving the previous page cursor', async (t) => {
   const worker = { ...mixed, sequence: 1, turnId: 'old', workerResult: { title: 'Build' } };
   const tail = Array.from({ length: 100 }, (_, i) => ({

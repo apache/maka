@@ -841,6 +841,7 @@ export function createBakaTranscriptCore(
     turns: () => byTurn,
     latest: () => latest,
     firstUnreadWorker: () => firstUnreadWorker,
+    continuousFrom: () => nextBefore ?? 1,
     hasMoreBefore: () => nextBefore !== null,
     coversBefore: (timestamp: number | null): boolean =>
       outboxStatus === 'ready' && rangeCoveredBefore(timestamp),
@@ -906,17 +907,19 @@ export function nextBakaReadTarget(
   worker: BakaTranscriptMessage | undefined,
   latest: BakaTranscriptMessage | null,
   firstUnreadWorker?: number,
+  continuousFrom?: number,
 ) {
   // Wait for the authoritative next sequence after a local acknowledgement too.
   if (firstUnreadWorker != null && worker?.sequence !== firstUnreadWorker) return null;
   if (!worker) return latest;
   if (worker.sequence === readThrough + 1) return worker;
+  if (continuousFrom != null && continuousFrom > readThrough + 1) return null;
   let previous: BakaTranscriptMessage | undefined;
   for (const messages of turns.values()) {
     const prior = messages.findLast((message) => message.sequence < worker.sequence);
     if (prior && prior.sequence > (previous?.sequence ?? readThrough)) previous = prior;
   }
-  return previous ?? worker;
+  return previous ?? (continuousFrom == null ? null : worker);
 }
 
 export type BakaReplyAckInput = {
