@@ -208,8 +208,11 @@ async fn history_base(file: &PinnedFile, thread: &str) -> Result<Option<HistoryB
     let line = file
         .with_reader(|reader| Ok(jsonl::first_line(reader, HEAD_BYTES)))
         .await??;
+    parse_history_base(&line, thread)
+}
+fn parse_history_base(line: &[u8], thread: &str) -> Result<Option<HistoryBase>, Error> {
     let head: Head =
-        serde_json::from_slice(&line).map_err(|source| Error::Decode { line: 1, source })?;
+        serde_json::from_slice(line).map_err(|source| Error::Decode { line: 1, source })?;
     let meta = head.payload;
     if head.kind != "session_meta" || meta.id.or(meta.session_id).as_deref() != Some(thread) {
         return Err(Error::Invalid(
@@ -228,6 +231,11 @@ fn stem(path: &str) -> Option<&str> {
 fn split_revert(stem: &str) -> Option<(&str, &str)> {
     stem.rsplit_once('_')
         .filter(|(_, rollout)| rollout.len() == 36 && Uuid::try_parse(rollout).is_ok())
+}
+/// The stem of `path` without the rollout id that a revert adds.
+fn opening_stem(path: &str) -> Option<&str> {
+    let stem = stem(path)?;
+    Some(split_revert(stem).map_or(stem, |(opening, _)| opening))
 }
 fn opens(path: &str, thread: &str) -> bool {
     stem(path).is_some_and(|stem| stem.ends_with(&format!("-{thread}")))
@@ -273,9 +281,36 @@ fn paths(reader: &Reader<'_>) -> Result<Vec<String>, Error> {
 pub(crate) struct Reverted(BTreeMap<String, Rollouts>);
 #[derive(Default)]
 pub(crate) struct Rollouts {
-    /// Holds the first message, which names the thread.
-    pub opening: Option<String>,
+    paths: Vec<String>,
     latest: String,
+}
+impl Rollouts {
+    /// Visits the kept part of each rollout, newest first. `visit` gets a path and where that part
+    /// ends, and returns the first line of the file.
+    pub fn visit_kept(
+        &self,
+        thread: &str,
+        mut visit: impl FnMut(&str, Option<u64>) -> Option<Vec<u8>>,
+    ) {
+        let mut next = Some((self.latest.as_str(), None));
+        // Bases that form a loop would never end.
+        for _ in 0..=self.paths.len() {
+            let Some((path, end)) = next else { return };
+            let Some(line) = visit(path, end) else { return };
+            // As in `Lineage::resolve`, the base of an opening rollout is in another thread.
+            let base = parse_history_base(&line, thread)
+                .ok()
+                .flatten()
+                .filter(|_| !opens(path, thread));
+            next = base.and_then(|base| {
+                let path = self
+                    .paths
+                    .iter()
+                    .find(|path| rollout_id(path, thread) == Some(base.thread_id.as_str()))?;
+                Some((path.as_str(), Some(base.end_byte_offset)))
+            });
+        }
+    }
 }
 impl Reverted {
     pub fn find(reader: &Reader<'_>) -> Result<Self, Error> {
@@ -293,20 +328,18 @@ impl Reverted {
             }
         }
         for path in paths {
-            if let Some(rollouts) = stem(&path)
+            if let Some(rollouts) = opening_stem(&path)
                 .and_then(named_thread)
                 .and_then(|thread| threads.get_mut(thread))
             {
-                rollouts.opening = Some(path);
+                rollouts.paths.push(path);
             }
         }
         Ok(Self(threads))
     }
     /// The reverted thread that `path` belongs to, and whether `path` is where it continues.
     pub fn get(&self, path: &str) -> Option<(&Rollouts, bool)> {
-        let stem = stem(path)?;
-        let opening = split_revert(stem).map_or(stem, |(opening, _)| opening);
-        let rollouts = self.0.get(named_thread(opening)?)?;
+        let rollouts = self.0.get(named_thread(opening_stem(path)?)?)?;
         Some((rollouts, rollouts.latest == path))
     }
 }

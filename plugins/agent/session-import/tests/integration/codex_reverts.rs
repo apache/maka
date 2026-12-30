@@ -162,6 +162,16 @@ impl Codex {
             }
         }
     }
+    async fn titles(&self) -> Vec<String> {
+        let mut titles: Vec<_> = self
+            .list(false)
+            .await
+            .into_iter()
+            .map(|entry| entry.title)
+            .collect();
+        titles.sort();
+        titles
+    }
     /// The conversation, which has to be the same in both readers.
     async fn import(&self, thread: &str, path: &str) -> Result<Vec<String>, Error> {
         let selection = Selection {
@@ -369,6 +379,7 @@ async fn a_fork_imports_only_its_own_turns_after_a_revert() {
         codex.import(THREAD, &restarted.path).await.unwrap(),
         replies(&["anew"])
     );
+    assert_eq!(codex.titles().await, ["anew", "parent"]);
     // The turns of the fork stay readable when its parent is gone.
     std::fs::remove_file(codex.root().join(&parent.path)).unwrap();
     assert_eq!(
@@ -386,11 +397,24 @@ async fn a_fork_imports_only_its_own_turns_after_a_revert() {
 async fn a_revert_that_kept_nothing_stands_alone() {
     let codex = Codex::new().await;
     codex.write(&opening(1, THREAD), meta(THREAD), &["draft"]);
-    let only = codex.write(&revert(2, THREAD, FIRST), meta(THREAD), &["one"]);
+    let only = codex.write(&revert(2, THREAD, FIRST), meta(THREAD), &["one", "draft"]);
     assert_eq!(
         codex.import(THREAD, &only.path).await.unwrap(),
-        replies(&["one"])
+        replies(&["one", "draft"])
     );
+    assert_eq!(codex.titles().await, ["one"]);
+
+    // A later revert continues from there, so the opening file still doesn't name the thread.
+    let next = codex.write(
+        &revert(3, THREAD, SECOND),
+        based(THREAD, FIRST, only.ends[0]),
+        &["two"],
+    );
+    assert_eq!(
+        codex.import(THREAD, &next.path).await.unwrap(),
+        replies(&["one", "two"])
+    );
+    assert_eq!(codex.titles().await, ["one"]);
     codex.close().await;
 }
 

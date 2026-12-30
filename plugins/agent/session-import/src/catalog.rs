@@ -371,16 +371,9 @@ fn scan(
                             Err(error) => return Err(error),
                         };
                         if let Some((rollouts, _)) = reverted
-                            && let Some(path) = &rollouts.opening
-                            && let Ok(info) = reader.file_info(OpenFile {
-                                path: path.clone(),
-                                symlinks: Symlinks::Reject,
-                            })
-                            && let Ok(Some(opening)) =
-                                summary::read(&reader, format, path.clone(), archived, info)
-                            && opening.title != opening.id
+                            && let Some(title) = summary::kept_title(&reader, rollouts, &entry.id)
                         {
-                            entry.title = opening.title;
+                            entry.title = title;
                         }
                         if archived_ids.contains(&entry.id) {
                             if !query.include_archived {

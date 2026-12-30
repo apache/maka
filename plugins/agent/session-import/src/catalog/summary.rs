@@ -20,7 +20,7 @@
 use super::{Entry, Format};
 use crate::{
     Error,
-    codex::lineage::rollout_id,
+    codex::lineage::{Rollouts, rollout_id},
     deepseek_harness, jsonl,
     transcript::{source_cwd, title},
 };
@@ -32,6 +32,8 @@ use maka_capabilities::filesystem::entries::ReadFile;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+const CODEX_BUDGET: usize = 512 * 1024;
+
 pub(super) fn read(
     reader: &Reader<'_>,
     format: Format,
@@ -40,7 +42,7 @@ pub(super) fn read(
     info: FileInfo,
 ) -> Result<Option<Entry>, Error> {
     let budget = match format {
-        Format::Codex | Format::DeepseekHarness => 512 * 1024,
+        Format::Codex | Format::DeepseekHarness => CODEX_BUDGET,
         Format::ClaudeCode | Format::Antigravity => 256 * 1024,
     };
     let mut scan = Scan::default();
@@ -60,14 +62,13 @@ pub(super) fn read(
         scan.cwd = scan.harness.cwd.take().or(scan.cwd);
         scan.has_user_input = scan.harness.has_user;
     } else {
-        let (raw, raw_complete) = window(reader, &path, 0, budget)?;
-        let (head, complete) = if format == Format::Codex && path.ends_with(".jsonl.zst") {
-            let Some(decompressed) = decompress_head(&raw, budget, raw_complete) else {
-                return Ok(None);
-            };
-            decompressed
+        let head = if format == Format::Codex {
+            codex_head(reader, &path)?
         } else {
-            (raw, raw_complete)
+            Some(window(reader, &path, 0, budget)?)
+        };
+        let Some((head, complete)) = head else {
+            return Ok(None);
         };
         observe(&head, complete, format, &mut scan);
         if format == Format::ClaudeCode {
@@ -161,6 +162,27 @@ pub(super) fn read(
         archived,
     }))
 }
+/// The title of a reverted Codex thread is the first prompt that it kept, which may be in any of
+/// its rollouts.
+pub(super) fn kept_title(reader: &Reader<'_>, rollouts: &Rollouts, thread: &str) -> Option<String> {
+    let mut title = None;
+    rollouts.visit_kept(thread, |path, end| {
+        let (mut head, mut complete) = codex_head(reader, path).ok()??;
+        if let Some(end) = end.and_then(|end| usize::try_from(end).ok())
+            && end <= head.len()
+        {
+            head.truncate(end);
+            complete = true;
+        }
+        let mut scan = Scan::default();
+        observe(&head, complete, Format::Codex, &mut scan);
+        title = scan.title.or(title.take());
+        head.split_inclusive(|byte| *byte == b'\n')
+            .next()
+            .map(<[u8]>::to_vec)
+    });
+    title
+}
 pub(super) fn safe_id(id: &str, claude: bool) -> bool {
     !id.is_empty()
         && id.bytes().all(|byte| {
@@ -187,6 +209,16 @@ fn window(
         symlinks: Symlinks::Reject,
     })?;
     Ok((page.bytes, page.next_offset.is_none()))
+}
+
+/// The start of a rollout, and whether that is all of it. `None` if it can't be decompressed.
+fn codex_head(reader: &Reader<'_>, path: &str) -> Result<Option<(Vec<u8>, bool)>, Error> {
+    let (raw, complete) = window(reader, path, 0, CODEX_BUDGET)?;
+    Ok(if path.ends_with(".jsonl.zst") {
+        decompress_head(&raw, CODEX_BUDGET, complete)
+    } else {
+        Some((raw, complete))
+    })
 }
 
 fn decompress_head(raw: &[u8], budget: usize, file_fully_read: bool) -> Option<(Vec<u8>, bool)> {
