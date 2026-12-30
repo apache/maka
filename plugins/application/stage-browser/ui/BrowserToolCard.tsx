@@ -22,10 +22,11 @@ import {
   Button,
   FONT_WEIGHTS,
   MakaUiProvider,
+  proportionalLineHeight,
+  resolveListRowDangerRecipe,
   Surface,
   UiIcon,
   useResolvedTheme,
-  type UiRuntimeContract,
 } from '@maka-agent/ui';
 import type {
   UiContext,
@@ -65,6 +66,8 @@ function BrowserToolCardBody(props: {
 }) {
   const { payload, t, openInBrowser } = props;
   const theme = () => useResolvedTheme();
+  const titleSize = () => theme().typography.fontSizes.secondary;
+  const detailSize = () => theme().typography.fontSizes.small;
 
   return (
     <Surface
@@ -86,9 +89,11 @@ function BrowserToolCardBody(props: {
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
         <Text
           style={{
-            fontSize: theme().typography.fontSizes.secondary,
-            lineHeight: 18,
-            color: payload.ok ? theme().colors.text : theme().colors.danger,
+            fontSize: titleSize(),
+            lineHeight: proportionalLineHeight(titleSize(), theme().terminal),
+            color: payload.ok
+              ? theme().colors.text
+              : resolveListRowDangerRecipe(theme()).foregroundColor,
             fontWeight: FONT_WEIGHTS.medium,
             numberOfLines: 1,
           }}
@@ -99,8 +104,8 @@ function BrowserToolCardBody(props: {
         </Text>
         <Text
           style={{
-            fontSize: theme().typography.fontSizes.small,
-            lineHeight: 16,
+            fontSize: detailSize(),
+            lineHeight: proportionalLineHeight(detailSize(), theme().terminal),
             color: theme().colors.muted,
             numberOfLines: 1,
           }}
@@ -137,20 +142,27 @@ export function BrowserToolCard(
   if (props.field !== 'result') return null;
 
   const payload = parsePayload(props.value);
-  const body = (
+  const ui = props.uiContext.ui;
+
+  if (ui) {
+    return (
+      <MakaUiProvider runtime={ui}>
+        <BrowserToolCardBody
+          payload={payload}
+          sessionId={props.sessionId}
+          t={props.t}
+          openInBrowser={props.openInBrowser}
+        />
+      </MakaUiProvider>
+    );
+  }
+
+  return (
     <BrowserToolCardBody
       payload={payload}
       sessionId={props.sessionId}
       t={props.t}
       openInBrowser={props.openInBrowser}
     />
-  );
-
-  return props.uiContext.ui ? (
-    <MakaUiProvider runtime={props.uiContext.ui as UiRuntimeContract<JSX.Element>}>
-      {body}
-    </MakaUiProvider>
-  ) : (
-    body
   );
 }

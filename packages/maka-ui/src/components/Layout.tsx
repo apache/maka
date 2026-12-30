@@ -18,9 +18,10 @@
  */
 
 import { Text, View, type JSX, type ViewStyle } from 'nsh';
-import { FONT_WEIGHTS, type SurfaceLevel } from '../tokens/index.ts';
+import { FONT_WEIGHTS, proportionalLineHeight, type SurfaceLevel } from '../tokens/index.ts';
 import { useResolvedTheme } from '../runtime/context.tsx';
 import { Button } from './Button.tsx';
+import { resolveListRowDangerRecipe } from './recipes.ts';
 import { Surface } from './Surface.tsx';
 
 export type DividerProps = {
@@ -78,10 +79,13 @@ export type SectionProps = {
 
 /**
  * Semantic titled section grouping related rows or controls inside a Look-derived surface.
+ * Clips rounded body corners so hovered/selected inner rows never bleed past container radii.
  */
 export function Section(props: SectionProps): JSX.Element {
   const theme = () => useResolvedTheme();
   const surface = () => props.surface ?? 'group';
+  const headerSize = () => theme().typography.fontSizes.secondary;
+  const descSize = () => theme().typography.fontSizes.small;
 
   return (
     <View testID={props.testID} style={[{ gap: 8 }, props.style]}>
@@ -94,8 +98,8 @@ export function Section(props: SectionProps): JSX.Element {
                 style={{
                   flex: 1,
                   minWidth: 0,
-                  fontSize: theme().typography.fontSizes.secondary,
-                  lineHeight: 18,
+                  fontSize: headerSize(),
+                  lineHeight: proportionalLineHeight(headerSize(), theme().terminal),
                   fontWeight: FONT_WEIGHTS.medium,
                   color: theme().colors.secondary,
                 }}
@@ -108,8 +112,8 @@ export function Section(props: SectionProps): JSX.Element {
           <If when={Boolean(props.description)}>
             <Text
               style={{
-                fontSize: theme().typography.fontSizes.small,
-                lineHeight: 16,
+                fontSize: descSize(),
+                lineHeight: proportionalLineHeight(descSize(), theme().terminal),
                 color: theme().colors.muted,
               }}
             >
@@ -122,6 +126,7 @@ export function Section(props: SectionProps): JSX.Element {
         level={surface()}
         bordered={props.bordered ?? surface() !== 'panel'}
         style={{
+          overflow: 'hidden',
           ...(props.padded ? { padding: theme().terminal ? 8 : 12 } : {}),
           ...(props.gap !== undefined ? { gap: props.gap } : {}),
           ...props.bodyStyle,
@@ -153,11 +158,15 @@ export type ListRowProps = {
 
 /**
  * Structured list/settings row supporting both static display and interactive selection
- * with dedicated `selected` semantics (never reusing hover fill) and hairline dividers.
+ * with dedicated `selected` semantics (never reusing hover fill), inset focus rings
+ * compatible with clipped `Section` containers, and contrast-verified danger tones.
  */
 export function ListRow(props: ListRowProps): JSX.Element {
   const theme = () => useResolvedTheme();
   const isDanger = () => props.tone === 'danger';
+  const dangerColor = () => resolveListRowDangerRecipe(theme()).foregroundColor;
+  const titleSize = () => theme().typography.fontSizes.body;
+  const subSize = () => theme().typography.fontSizes.small;
 
   const rowContent = () => (
     <View
@@ -173,13 +182,13 @@ export function ListRow(props: ListRowProps): JSX.Element {
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
         <Text
           style={{
-            fontSize: theme().typography.fontSizes.body,
-            lineHeight: 20,
+            fontSize: titleSize(),
+            lineHeight: proportionalLineHeight(titleSize(), theme().terminal),
             fontWeight: props.selected ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
             color: props.disabled
               ? theme().colors.muted
               : isDanger()
-                ? theme().colors.danger
+                ? dangerColor()
                 : theme().colors.text,
             numberOfLines: 1,
             textOverflow: 'ellipsis',
@@ -190,8 +199,8 @@ export function ListRow(props: ListRowProps): JSX.Element {
         <If when={Boolean(props.subtitle)}>
           <Text
             style={{
-              fontSize: theme().typography.fontSizes.small,
-              lineHeight: 16,
+              fontSize: subSize(),
+              lineHeight: proportionalLineHeight(subSize(), theme().terminal),
               color: theme().colors.muted,
               numberOfLines: 2,
               textOverflow: 'ellipsis',
@@ -211,6 +220,17 @@ export function ListRow(props: ListRowProps): JSX.Element {
     minHeight: theme().terminal ? 24 : 38,
     justifyContent: 'flex-start',
   });
+
+  const rowFocusStyle = (): ViewStyle => {
+    const t = theme();
+    if (t.terminal) return { backgroundColor: t.colors.raised };
+    return {
+      outlineWidth: 2,
+      outlineStyle: 'solid',
+      outlineColor: isDanger() ? dangerColor() : t.states.focusRing,
+      outlineOffset: -2,
+    };
+  };
 
   return (
     <View>
@@ -245,6 +265,7 @@ export function ListRow(props: ListRowProps): JSX.Element {
           disabled={props.disabled}
           accessibilityLabel={props.accessibilityLabel ?? props.title}
           onPress={props.onPress}
+          focusVisibleStyle={rowFocusStyle()}
           style={[
             rowPadding(),
             {

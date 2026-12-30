@@ -83,10 +83,7 @@ const FALLBACK_GLYPHS: Readonly<Record<string, string>> = {
 
 function renderFallbackIcon(name: string, props?: UiRuntimeIconProps): JSX.Element {
   const glyph = FALLBACK_GLYPHS[name] ?? '•';
-  const size = () => {
-    const raw = props?.size;
-    return typeof raw === 'function' ? raw() : (raw ?? 14);
-  };
+  const size = props?.size ?? 14;
   const color = () => {
     const raw = props?.color;
     return typeof raw === 'function' ? raw() : raw;
@@ -95,8 +92,8 @@ function renderFallbackIcon(name: string, props?: UiRuntimeIconProps): JSX.Eleme
     <Text
       accessibilityElementsHidden
       style={{
-        fontSize: size(),
-        lineHeight: size(),
+        fontSize: size,
+        lineHeight: size,
         ...(color() ? { color: color() } : {}),
       }}
     >
@@ -233,12 +230,15 @@ export function UiIcon(props: {
 }): JSX.Element {
   const runtime = useUiRuntime();
   return (
-    <Each of={[props.name]} key={(iconName) => iconName}>
-      {(iconName) =>
-        runtime.icon(iconName(), {
-          size: () => props.size ?? 14,
+    <Each
+      of={[{ name: props.name, size: props.size ?? 14, filled: Boolean(props.filled) }]}
+      key={(spec) => `${spec.name}:${spec.size}:${spec.filled ? 1 : 0}`}
+    >
+      {(spec) =>
+        runtime.icon(spec().name, {
+          size: spec().size,
+          filled: spec().filled,
           color: () => (typeof props.color === 'function' ? props.color() : (props.color ?? '')),
-          filled: () => Boolean(props.filled),
         })
       }
     </Each>

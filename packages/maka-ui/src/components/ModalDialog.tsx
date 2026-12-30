@@ -27,8 +27,8 @@ import {
   type JSX,
   type ViewStyle,
 } from 'nsh';
-import { Dialog as BaseDialog, type DialogChangeReason } from 'nsh/base';
-import { FONT_WEIGHTS } from '../tokens/index.ts';
+import { Dialog as BaseDialog, Presence, type DialogChangeReason } from 'nsh/base';
+import { FONT_WEIGHTS, proportionalLineHeight } from '../tokens/index.ts';
 import { useResolvedTheme, useUiOverlays } from '../runtime/context.tsx';
 import { IconButton } from './Button.tsx';
 import { MODAL_WIDTHS, resolveSurfaceStyle, type ModalSize } from './recipes.ts';
@@ -46,6 +46,8 @@ export type ModalHeaderProps = {
 /** Standard modal dialog header with optional icon, description, and trailing close control. */
 export function ModalHeader(props: ModalHeaderProps): JSX.Element {
   const theme = () => useResolvedTheme();
+  const titleSize = () => theme().typography.fontSizes.title;
+  const descSize = () => theme().typography.fontSizes.secondary;
   return (
     <View style={{ gap: 6 }}>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -55,8 +57,8 @@ export function ModalHeader(props: ModalHeaderProps): JSX.Element {
           style={{
             flex: 1,
             minWidth: 0,
-            fontSize: theme().typography.fontSizes.title,
-            lineHeight: 22,
+            fontSize: titleSize(),
+            lineHeight: proportionalLineHeight(titleSize(), theme().terminal),
             fontWeight: FONT_WEIGHTS.semibold,
             color: theme().colors.text,
             numberOfLines: 2,
@@ -77,8 +79,8 @@ export function ModalHeader(props: ModalHeaderProps): JSX.Element {
       <If when={Boolean(props.description)}>
         <Text
           style={{
-            fontSize: theme().typography.fontSizes.secondary,
-            lineHeight: 19,
+            fontSize: descSize(),
+            lineHeight: proportionalLineHeight(descSize(), theme().terminal),
             color: theme().colors.secondary,
           }}
         >
@@ -137,14 +139,16 @@ export type ModalDialogProps = {
 
 /**
  * Layer 3 modal dialog primitive over `nsh/base` `Dialog`.
- * Uses PR 1 modal surface/radius tokens (`24 pt` GUI / `12 pt` terminal) and coordinates
- * open-modal state with the host UI root via `UiContext.ui.overlays.trackModalSurface()`.
+ * Explicitly sets `animation="none"` on `BaseDialog` so `reducedMotion` is strictly respected,
+ * drives enter/exit transitions through theme motion tokens, and coordinates open-modal state
+ * with the host UI root via `UiContext.ui.overlays.trackModalSurface()`.
  */
 export function ModalDialog(props: ModalDialogProps): JSX.Element {
   const theme = () => useResolvedTheme();
   const overlays = useUiOverlays();
   const open = () => props.open !== false;
   const dismissOnBackdrop = () => Boolean(props.dismissOnBackdrop);
+  const animated = () => !theme().terminal && !theme().reducedMotion;
 
   effect(() => {
     if (!open()) return;
@@ -170,6 +174,7 @@ export function ModalDialog(props: ModalDialogProps): JSX.Element {
     <If when={open()}>
       <BaseDialog
         open
+        animation="none"
         testID={props.testID}
         backdropTestID={props.backdropTestID}
         role={props.role ?? 'dialog'}
@@ -194,7 +199,18 @@ export function ModalDialog(props: ModalDialogProps): JSX.Element {
           pointerEvents: 'box-none',
         }}
       >
-        <View
+        <Presence
+          when={open()}
+          startingStyle={animated() ? { opacity: 0, scale: theme().motion.scaleModal } : undefined}
+          endingStyle={
+            animated()
+              ? {
+                  opacity: 0,
+                  scale: theme().motion.scaleModal,
+                  transition: `opacity ${theme().motion.overlayExit}ms ${theme().motion.easeExit}, transform ${theme().motion.overlayExit}ms ${theme().motion.easeExit}`,
+                }
+              : undefined
+          }
           style={[
             {
               width: '100%',
@@ -208,6 +224,11 @@ export function ModalDialog(props: ModalDialogProps): JSX.Element {
               borderWidth: cardSurface().borderWidth,
               borderRadius: cardSurface().borderRadius,
               ...(cardSurface().boxShadow ? { boxShadow: cardSurface().boxShadow } : {}),
+              ...(animated()
+                ? {
+                    transition: `opacity ${theme().motion.overlayEnter}ms ${theme().motion.ease}, transform ${theme().motion.overlayEnter}ms ${theme().motion.ease}`,
+                  }
+                : {}),
             },
             props.style,
           ]}
@@ -224,7 +245,7 @@ export function ModalDialog(props: ModalDialogProps): JSX.Element {
           <If when={props.footer !== undefined}>
             <ModalFooter>{props.footer!}</ModalFooter>
           </If>
-        </View>
+        </Presence>
       </BaseDialog>
     </If>
   );

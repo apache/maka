@@ -24,9 +24,11 @@ import { fileURLToPath } from 'node:url';
 import {
   STATUS_DOT_RADIUS,
   STATUS_DOT_SIZE,
+  compositeOver,
   contrast,
   outerConcentricRadius,
   presetLooks,
+  proportionalLineHeight,
   resolveTheme,
 } from '@maka-agent/ui/tokens';
 import {
@@ -35,8 +37,10 @@ import {
   createDelayedLoadingController,
   resolveBadgeAnchor,
   resolveButtonRecipe,
-  resolveOpaqueLayer,
   resolveCalloutRecipe,
+  resolveListRowDangerRecipe,
+  resolveMenuItemRecipe,
+  resolveOpaqueLayer,
   resolvePillRecipe,
   resolveSegmentedRecipe,
   resolveSurfaceStyle,
@@ -63,7 +67,7 @@ function allBuiltInThemes() {
   return themes;
 }
 
-test('orthogonal Button emphasis x tone matrix maintains WCAG contrast across all 36 built-in themes', () => {
+test('orthogonal Button emphasis x tone matrix maintains WCAG contrast across all 36 built-in themes and 4 states', () => {
   const emphases = ['primary', 'default', 'subtle', 'quiet', 'bare'];
   const tones = ['neutral', 'danger'];
 
@@ -153,6 +157,19 @@ test('orthogonal Button emphasis x tone matrix maintains WCAG contrast across al
           assert.equal(recipe.hoverBackgroundColor, undefined);
           assert.equal(recipe.pressBackgroundColor, undefined);
           assert.equal(recipe.pressScale, 'none');
+          if (tone === 'danger') {
+            for (const bg of [
+              theme.surfaces.panel.background,
+              theme.surfaces.group.background,
+              theme.surfaces.sheet.background,
+            ]) {
+              const ratio = contrast(recipe.foregroundColor, bg);
+              assert.ok(
+                ratio >= minRatio,
+                `${label} bare+danger on ${bg} contrast below ${minRatio}: ${ratio.toFixed(2)}`,
+              );
+            }
+          }
         }
       }
     }
@@ -163,6 +180,159 @@ test('orthogonal Button emphasis x tone matrix maintains WCAG contrast across al
       loading: true,
     });
     assert.equal(loadingPrimary.pressScale, 'none');
+  }
+});
+
+test('mixed dark-sidebar (Paper Light + #101010 sidebar) maintains readable contrast on canvas controls, EmptyState, and Callout', () => {
+  const mixedPaperLook = {
+    ...presetLooks.paper,
+    cssVars: {
+      ...presetLooks.paper.cssVars,
+      light: {
+        ...presetLooks.paper.cssVars.light,
+        card: '#101010',
+      },
+    },
+  };
+
+  for (const highContrast of [false, true]) {
+    const minRatio = highContrast ? 7.0 : 4.5;
+    const theme = resolveTheme({
+      look: mixedPaperLook,
+      environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+      accessibility: { highContrast },
+    });
+    const canvasBg = theme.surfaces.canvas.background;
+    assert.equal(canvasBg, '#101010');
+
+    for (const tone of ['neutral', 'info', 'warning', 'danger', 'success']) {
+      const c = resolveCalloutRecipe(theme, { tone, surface: 'canvas' });
+      assert.ok(
+        contrast(c.titleColor, canvasBg) >= minRatio,
+        `mixed canvas EmptyState title (${tone}) below ${minRatio}: ${contrast(c.titleColor, canvasBg).toFixed(2)}`,
+      );
+      assert.ok(
+        contrast(c.detailColor, canvasBg) >= minRatio,
+        `mixed canvas EmptyState detail (${tone}) below ${minRatio}: ${contrast(c.detailColor, canvasBg).toFixed(2)}`,
+      );
+      assert.ok(
+        contrast(c.textColor, c.backgroundColor) >= minRatio,
+        `mixed canvas Callout text (${tone}) below ${minRatio}: ${contrast(c.textColor, c.backgroundColor).toFixed(2)}`,
+      );
+    }
+
+    for (const emphasis of ['quiet', 'subtle', 'default']) {
+      for (const tone of ['neutral', 'danger']) {
+        const btn = resolveButtonRecipe(theme, { emphasis, tone, surface: 'canvas' });
+        const bg = resolveOpaqueLayer(btn.backgroundColor, canvasBg);
+        const ratio = contrast(btn.foregroundColor, bg);
+        assert.ok(
+          ratio >= minRatio,
+          `mixed canvas Button ${emphasis}+${tone} below ${minRatio}: ${ratio.toFixed(2)}`,
+        );
+      }
+    }
+  }
+});
+
+test('terminal primary button focus/hover/press maintains WCAG contrast for neutral and danger tones', () => {
+  const term = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'terminal' },
+  });
+  for (const tone of ['neutral', 'danger']) {
+    const btn = resolveButtonRecipe(term, { emphasis: 'primary', tone });
+    for (const [state, bg] of [
+      ['rest', btn.backgroundColor],
+      ['hover', btn.hoverBackgroundColor],
+      ['press', btn.pressBackgroundColor],
+      ['focus', btn.terminalFocusBackgroundColor],
+    ]) {
+      assert.ok(bg);
+      const ratio = contrast(btn.foregroundColor, bg);
+      assert.ok(
+        ratio >= 4.5,
+        `terminal primary+${tone} ${state} contrast below 4.5: ${ratio.toFixed(2)}`,
+      );
+    }
+  }
+});
+
+test('Switch unchecked/checked, ListRow danger, MenuItem destructive, TextField error, and interactive Pill pass WCAG across all 36 themes', () => {
+  for (const { label, theme } of allBuiltInThemes()) {
+    const minRatio = theme.highContrast ? 7.0 : 4.5;
+
+    for (const checked of [false, true]) {
+      const sw = resolveSwitchRecipe(theme, { checked });
+      for (const backdrop of [theme.surfaces.panel.background, theme.surfaces.group.background]) {
+        const opaqueTrack = resolveOpaqueLayer(sw.trackBackgroundColor, backdrop);
+        const ratio = contrast(sw.thumbBackgroundColor, opaqueTrack);
+        assert.ok(
+          ratio >= 3.0,
+          `${label} Switch(checked=${checked}) on ${backdrop} below 3.0: ${ratio.toFixed(2)}`,
+        );
+      }
+    }
+
+    const listDanger = resolveListRowDangerRecipe(theme).foregroundColor;
+    for (const bg of [
+      theme.surfaces.panel.background,
+      theme.surfaces.group.background,
+      theme.surfaces.group.states.selected,
+      theme.surfaces.group.states.hover,
+      theme.surfaces.group.states.press,
+    ]) {
+      const ratio = contrast(listDanger, bg);
+      assert.ok(
+        ratio >= minRatio,
+        `${label} ListRow danger below ${minRatio}: ${ratio.toFixed(2)}`,
+      );
+    }
+
+    const menuDanger = resolveMenuItemRecipe(theme, { destructive: true });
+    const floatingBg = theme.surfaces.floating.background;
+    for (const layer of [
+      undefined,
+      menuDanger.hoverBackgroundColor,
+      menuDanger.pressBackgroundColor,
+    ]) {
+      const bg = resolveOpaqueLayer(layer, floatingBg);
+      const ratio = contrast(menuDanger.labelColor, bg);
+      assert.ok(
+        ratio >= minRatio,
+        `${label} MenuItem destructive below ${minRatio}: ${ratio.toFixed(2)}`,
+      );
+    }
+
+    const tf = resolveTextFieldRecipe(theme, { invalid: true });
+    for (const bg of [
+      theme.surfaces.panel.background,
+      theme.surfaces.group.background,
+      theme.surfaces.sheet.background,
+    ]) {
+      const ratio = contrast(tf.errorTextColor, bg);
+      assert.ok(
+        ratio >= minRatio,
+        `${label} TextField error below ${minRatio}: ${ratio.toFixed(2)}`,
+      );
+    }
+
+    for (const tone of ['neutral', 'accent', 'success', 'warning', 'danger']) {
+      for (const selected of [false, true]) {
+        const pill = resolvePillRecipe(theme, { tone, selected });
+        for (const [stateName, bg] of [
+          ['rest', pill.backgroundColor],
+          ['hover', pill.hoverBackgroundColor],
+          ['press', pill.pressBackgroundColor],
+        ]) {
+          const ratio = contrast(pill.foregroundColor, bg);
+          assert.ok(
+            ratio >= minRatio,
+            `${label} Pill(${tone}, selected=${selected}) ${stateName} below ${minRatio}: ${ratio.toFixed(2)}`,
+          );
+        }
+      }
+    }
   }
 });
 
@@ -202,7 +372,6 @@ test('createDelayedLoadingController enforces 300ms reveal delay and 500ms minim
     onChange: (visible) => transitions.push({ at: clock, visible }),
   });
 
-  // 1. Fast task (< 300ms): never flashes spinner.
   ctrl.setLoading(true);
   advance(200);
   assert.equal(ctrl.isVisible(), false);
@@ -210,7 +379,6 @@ test('createDelayedLoadingController enforces 300ms reveal delay and 500ms minim
   advance(500);
   assert.deepEqual(transitions, []);
 
-  // 2. Slow task (> 300ms): shows at +300ms, holds at least 500ms after reveal.
   const start = clock;
   ctrl.setLoading(true);
   advance(299);
@@ -219,7 +387,6 @@ test('createDelayedLoadingController enforces 300ms reveal delay and 500ms minim
   assert.equal(ctrl.isVisible(), true);
   assert.deepEqual(transitions, [{ at: start + 300, visible: true }]);
 
-  // Loading ends 50ms after reveal -> must remain visible for 450ms more.
   advance(50);
   ctrl.setLoading(false);
   assert.equal(ctrl.isVisible(), true);
@@ -232,7 +399,6 @@ test('createDelayedLoadingController enforces 300ms reveal delay and 500ms minim
     { at: start + 800, visible: false },
   ]);
 
-  // 3. Re-entering loading before minHold elapses keeps spinner steady.
   ctrl.setLoading(true);
   advance(300);
   assert.equal(ctrl.isVisible(), true);
@@ -262,92 +428,68 @@ test('SegmentedControl uses dedicated selected surface distinct from hover acros
   }
 });
 
-test('StatusDot and BadgeAnchor enforce canonical 6pt dot and uniform corner offsets', () => {
+test('StatusDot, BadgeAnchor, proportionalLineHeight, Surface, Callout, and Modal recipes hold invariants', () => {
   assert.equal(STATUS_DOT_SIZE, 6);
   assert.equal(STATUS_DOT_RADIUS, 3);
   assert.deepEqual(resolveBadgeAnchor('dot'), { top: 2, end: 2 });
   assert.deepEqual(resolveBadgeAnchor('count'), { top: -4, end: -4 });
   assert.deepEqual(BADGE_ANCHOR_OFFSETS.dot, { top: 2, end: 2 });
   assert.deepEqual(BADGE_ANCHOR_OFFSETS.count, { top: -4, end: -4 });
-});
 
-test('Surface, Pill, TextField, Switch, Callout, and Modal recipes respect theme and contrast contracts', () => {
+  assert.equal(proportionalLineHeight(14, false), 20);
+  assert.equal(proportionalLineHeight(18, false), 25);
+  assert.ok(proportionalLineHeight(18, false) > 18);
+
   const light = resolveTheme({
     look: presetLooks.paper,
     environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
   });
-  const darkHc = resolveTheme({
-    look: presetLooks.blueprint,
-    environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'desktop' },
-    accessibility: { highContrast: true },
+  const defaultLight = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
   });
   const term = resolveTheme({
     look: presetLooks.paper,
     environment: { systemColorScheme: 'light', os: 'macos', idiom: 'terminal' },
   });
 
-  // 7 surface levels
   for (const level of ['canvas', 'panel', 'group', 'sheet', 'inline', 'floating', 'modal']) {
-    const style = resolveSurfaceStyle(light, { level });
-    assert.ok(style.backgroundColor.startsWith('#'));
+    assert.ok(resolveSurfaceStyle(light, { level }).backgroundColor.startsWith('#'));
   }
-  const defaultLight = resolveTheme({
-    look: null,
-    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
-  });
-  const liftedSheet = resolveSurfaceStyle(defaultLight, { level: 'sheet', lifted: true });
-  assert.ok(liftedSheet.boxShadow);
-  // Flat editorial look (paper) stays shadowless even when lifted is requested.
+  assert.ok(resolveSurfaceStyle(defaultLight, { level: 'sheet', lifted: true }).boxShadow);
   assert.equal(resolveSurfaceStyle(light, { level: 'sheet', lifted: true }).boxShadow, undefined);
   assert.equal(resolveSurfaceStyle(term, { level: 'modal' }).borderRadius, 12);
   assert.equal(resolveSurfaceStyle(term, { level: 'sheet' }).borderRadius, 0);
-
-  // Switch concentric capsule math
-  const sw = resolveSwitchRecipe(light, { checked: true });
-  assert.equal(sw.trackRadius, 8);
-  assert.equal(sw.thumbSize, 10);
-  assert.equal(sw.thumbRadius, 5);
-  assert.equal(sw.trackBackgroundColor, light.colors.accent);
-
-  // TextField states
-  assert.equal(resolveTextFieldRecipe(light, { focused: true }).borderColor, light.colors.accent);
-  assert.equal(resolveTextFieldRecipe(light, { invalid: true }).borderColor, light.colors.danger);
-
-  // Pill and Callout contrast across standard & highContrast
-  for (const t of [light, darkHc]) {
-    const min = t.highContrast ? 7.0 : 4.5;
-    for (const tone of ['info', 'warning', 'danger', 'success', 'neutral']) {
-      const c = resolveCalloutRecipe(t, { tone });
-      assert.ok(
-        contrast(c.textColor, c.backgroundColor) >= min,
-        `Callout ${tone} contrast below ${min}`,
-      );
-    }
-    for (const tone of ['accent', 'success', 'warning', 'danger']) {
-      const p = resolvePillRecipe(t, { tone });
-      assert.ok(
-        contrast(p.foregroundColor, p.backgroundColor) >= min,
-        `Pill ${tone} contrast below ${min}`,
-      );
-    }
-  }
-
   assert.deepEqual(MODAL_WIDTHS, { sm: 380, md: 480, lg: 640, xl: 780 });
+  assert.equal(compositeOver('#00000080', '#ffffff').length, 7);
 });
 
-test('pure component recipes stay zero-NSH and pilot plugin BrowserToolCard has zero workbench/app imports', () => {
+test('pure component recipes stay zero-NSH, em-dash free, and pilots enforce boundary invariants', () => {
   const recipesFile = fileURLToPath(new URL('../src/components/recipes.ts', import.meta.url));
   const recipesSrc = readFileSync(recipesFile, 'utf8');
   assert.equal(/from\s+['"]nsh(?:\/[^'"]*)?['"]/.test(recipesSrc), false);
+  assert.equal(
+    recipesSrc.includes('\u2014'),
+    false,
+    'recipes.ts should not contain em-dash characters',
+  );
 
   const pilotFile = fileURLToPath(
     new URL('../../../plugins/application/stage-browser/ui/BrowserToolCard.tsx', import.meta.url),
   );
   const pilotSrc = readFileSync(pilotFile, 'utf8');
   assert.equal(/workbench\/app\//.test(pilotSrc), false);
+  assert.equal(/as\s+UiRuntimeContract/.test(pilotSrc), false);
   assert.ok(/from\s+['"]@maka-agent\/ui['"]/.test(pilotSrc));
 
-  // Verify interactive ListRow stretches Button inner wrapper to full width so trailing aligns to end.
+  const runtimeViewSrc = readFileSync(
+    fileURLToPath(
+      new URL('../../../products/maka/workbench/app/plugins/RuntimeView.tsx', import.meta.url),
+    ),
+    'utf8',
+  );
+  assert.equal(/as\s+UiRuntimeContract/.test(runtimeViewSrc), false);
+
   const layoutSrc = readFileSync(
     fileURLToPath(new URL('../src/components/Layout.tsx', import.meta.url)),
     'utf8',

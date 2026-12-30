@@ -18,7 +18,8 @@
  */
 
 import { Text, View, type JSX, type ViewStyle } from 'nsh';
-import { FONT_WEIGHTS, resolveCornerRadius } from '../tokens/index.ts';
+import { FONT_WEIGHTS, proportionalLineHeight } from '../tokens/index.ts';
+import { resolveThemeCornerRadius } from '../runtime/contract.ts';
 import { UiIcon, useResolvedTheme } from '../runtime/context.tsx';
 import { Button, IconButton } from './Button.tsx';
 import {
@@ -51,17 +52,21 @@ export type EmptyStateProps = {
 };
 
 /**
- * Centered empty/error state region using Look-derived iconography, readable copy width,
- * and orthogonal `Button` actions.
+ * Centered empty/error state region using surface-scoped foregrounds (supporting mixed-polarity
+ * dark sidebars via `surface="canvas"`), readable copy width, and orthogonal `Button` actions.
  */
 export function EmptyState(props: EmptyStateProps): JSX.Element {
   const theme = () => useResolvedTheme();
   const compact = () => Boolean(props.compact);
+  const surface = () => props.surface ?? 'panel';
   const callout = () =>
     resolveCalloutRecipe(theme(), {
       tone: props.tone ?? 'neutral',
-      surface: props.surface ?? 'panel',
+      surface: surface(),
     });
+  const titleSize = () =>
+    compact() ? theme().typography.fontSizes.secondary : theme().typography.fontSizes.body;
+  const descSize = () => theme().typography.fontSizes.small;
 
   return (
     <View
@@ -84,14 +89,11 @@ export function EmptyState(props: EmptyStateProps): JSX.Element {
             width: compact() ? 36 : 48,
             height: compact() ? 36 : 48,
             borderRadius: compact()
-              ? resolveCornerRadius(theme().look, { kind: 'row' })
-              : resolveCornerRadius(theme().look, { kind: 'group' }),
-            backgroundColor:
-              props.surface === 'canvas'
-                ? theme().surfaces.inline.background
-                : theme().surfaces.group.background,
+              ? resolveThemeCornerRadius(theme(), { kind: 'row' })
+              : resolveThemeCornerRadius(theme(), { kind: 'group' }),
+            backgroundColor: callout().iconBoxBackgroundColor,
             borderWidth: theme().geometry.lineWidth,
-            borderColor: theme().colors.lineSoft,
+            borderColor: callout().iconBoxBorderColor,
             alignItems: 'center',
             justifyContent: 'center',
           }}
@@ -105,12 +107,10 @@ export function EmptyState(props: EmptyStateProps): JSX.Element {
       </If>
       <Text
         style={{
-          fontSize: compact()
-            ? theme().typography.fontSizes.secondary
-            : theme().typography.fontSizes.body,
-          lineHeight: compact() ? 18 : 20,
+          fontSize: titleSize(),
+          lineHeight: proportionalLineHeight(titleSize(), theme().terminal),
           fontWeight: FONT_WEIGHTS.medium,
-          color: theme().colors.text,
+          color: callout().titleColor,
           textAlign: 'center',
           maxWidth: compact() ? 240 : 380,
           userSelect: 'text',
@@ -121,9 +121,9 @@ export function EmptyState(props: EmptyStateProps): JSX.Element {
       <If when={Boolean(props.description)}>
         <Text
           style={{
-            fontSize: theme().typography.fontSizes.small,
-            lineHeight: 17,
-            color: theme().colors.muted,
+            fontSize: descSize(),
+            lineHeight: proportionalLineHeight(descSize(), theme().terminal),
+            color: callout().detailColor,
             textAlign: 'center',
             maxWidth: compact() ? 240 : 380,
             userSelect: 'text',
@@ -148,6 +148,7 @@ export function EmptyState(props: EmptyStateProps): JSX.Element {
                 label={item().label}
                 emphasis={item().emphasis ?? 'default'}
                 tone={item().tone ?? 'neutral'}
+                surface={surface()}
                 icon={item().icon}
                 disabled={item().disabled}
                 loading={item().loading}
@@ -179,14 +180,18 @@ export type CalloutProps = {
 
 /**
  * Compact inline callout strip for contextual notices, warnings, and in-place error recovery.
+ * Resolves surface-scoped foregrounds for both `panel` and dark/custom `canvas` sidebars.
  */
 export function Callout(props: CalloutProps): JSX.Element {
   const theme = () => useResolvedTheme();
+  const surface = () => props.surface ?? 'panel';
   const recipe = () =>
     resolveCalloutRecipe(theme(), {
       tone: props.tone ?? 'info',
-      surface: props.surface ?? 'panel',
+      surface: surface(),
     });
+  const bodySize = () => theme().typography.fontSizes.secondary;
+  const detailSize = () => theme().typography.fontSizes.small;
 
   return (
     <View
@@ -218,8 +223,8 @@ export function Callout(props: CalloutProps): JSX.Element {
         <If when={Boolean(props.title)}>
           <Text
             style={{
-              fontSize: theme().typography.fontSizes.secondary,
-              lineHeight: 18,
+              fontSize: bodySize(),
+              lineHeight: proportionalLineHeight(bodySize(), theme().terminal),
               fontWeight: FONT_WEIGHTS.semibold,
               color: recipe().textColor,
             }}
@@ -229,9 +234,9 @@ export function Callout(props: CalloutProps): JSX.Element {
         </If>
         <Text
           style={{
-            fontSize: theme().typography.fontSizes.secondary,
-            lineHeight: 18,
-            color: props.title ? theme().colors.text : recipe().textColor,
+            fontSize: bodySize(),
+            lineHeight: proportionalLineHeight(bodySize(), theme().terminal),
+            color: props.title ? recipe().titleColor : recipe().textColor,
             userSelect: 'text',
           }}
         >
@@ -240,8 +245,8 @@ export function Callout(props: CalloutProps): JSX.Element {
         <If when={Boolean(props.detail)}>
           <Text
             style={{
-              fontSize: theme().typography.fontSizes.small,
-              lineHeight: 16,
+              fontSize: detailSize(),
+              lineHeight: proportionalLineHeight(detailSize(), theme().terminal),
               color: recipe().detailColor,
               userSelect: 'text',
             }}
@@ -262,6 +267,7 @@ export function Callout(props: CalloutProps): JSX.Element {
             <If when={props.action !== undefined}>
               <Button
                 size="sm"
+                surface={surface()}
                 label={props.action!.label}
                 emphasis={props.action!.emphasis ?? 'default'}
                 tone={props.action!.tone ?? (props.tone === 'danger' ? 'danger' : 'neutral')}
@@ -274,6 +280,7 @@ export function Callout(props: CalloutProps): JSX.Element {
             <If when={props.secondaryAction !== undefined}>
               <Button
                 size="sm"
+                surface={surface()}
                 label={props.secondaryAction!.label}
                 emphasis={props.secondaryAction!.emphasis ?? 'quiet'}
                 tone={props.secondaryAction!.tone ?? 'neutral'}
@@ -289,6 +296,7 @@ export function Callout(props: CalloutProps): JSX.Element {
       <If when={props.onDismiss !== undefined}>
         <IconButton
           size="sm"
+          surface={surface()}
           emphasis="quiet"
           icon="close"
           iconSize={12}

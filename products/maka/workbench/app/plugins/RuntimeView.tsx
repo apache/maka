@@ -18,7 +18,7 @@
  */
 
 import { ErrorBoundary, signal, untracked, View, type JSX, type Signal } from 'nsh';
-import { MakaUiProvider, type UiRuntimeContract } from '@maka-agent/ui';
+import { MakaUiProvider } from '@maka-agent/ui';
 import { RegionEmptyError, type RegionFeedbackAction } from '../Feedback';
 import { PaneSkeleton } from '../Loading';
 import { tr } from '../locale';
@@ -215,17 +215,14 @@ function RuntimeView(props: ViewProps) {
         {(value) => {
           const implementation = value();
           const context = plugins.contextFor(entry);
-          const wrapUi = (element: JSX.Element): JSX.Element =>
-            context.ui ? (
-              <MakaUiProvider runtime={context.ui as UiRuntimeContract<JSX.Element>}>
-                {element}
-              </MakaUiProvider>
-            ) : (
-              element
-            );
+          const wrapUi = (render: () => JSX.Element): JSX.Element => {
+            const ui = context.ui;
+            if (!ui) return render();
+            return <MakaUiProvider runtime={ui}>{render()}</MakaUiProvider>;
+          };
           if (implementation.kind === 'tool_renderer') {
             const tool = () => props.input.tool!;
-            return wrapUi(
+            return wrapUi(() =>
               implementation.render({
                 context,
                 get field() {
@@ -249,7 +246,7 @@ function RuntimeView(props: ViewProps) {
           }
           if (implementation.kind === 'command') return null;
           if (implementation.kind === 'root') {
-            return wrapUi(
+            return wrapUi(() =>
               implementation.render({
                 context,
                 runtime: plugins.runtime,
@@ -257,7 +254,7 @@ function RuntimeView(props: ViewProps) {
             );
           }
           if (implementation.kind === 'view') {
-            return wrapUi(
+            return wrapUi(() =>
               implementation.render({
                 context,
                 runtime: plugins.runtime,
@@ -270,7 +267,7 @@ function RuntimeView(props: ViewProps) {
           if (implementation.kind === 'stage') {
             const stageProps = props.input.stage;
             if (!stageProps) throw new Error('Stage view props are missing.');
-            return wrapUi(
+            return wrapUi(() =>
               implementation.render({
                 context,
                 runtime: plugins.runtime,
@@ -278,7 +275,7 @@ function RuntimeView(props: ViewProps) {
               }),
             );
           }
-          return wrapUi(
+          return wrapUi(() =>
             implementation.render({
               context,
               runtime: plugins.runtime,

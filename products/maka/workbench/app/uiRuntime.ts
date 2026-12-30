@@ -84,12 +84,10 @@ export function createWorkbenchUiRuntime(): UiToolkit<JSX.Element> &
       return Icon({
         name: resolved,
         get size() {
-          const size = props?.size;
-          return typeof size === 'function' ? size() : size;
+          return props?.size;
         },
         get filled() {
-          const filled = props?.filled;
-          return typeof filled === 'function' ? filled() : filled;
+          return props?.filled;
         },
         get color() {
           const color = props?.color;

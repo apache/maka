@@ -19,7 +19,8 @@
 
 import { cleanup, effect, signal, split, View, type JSX, type ViewStyle } from 'nsh';
 import { Sheet as BaseSheet, type SheetProps as BaseSheetProps } from 'nsh/base';
-import { resolveCornerRadius, type CornerRadiusRole, type SurfaceLevel } from '../tokens/index.ts';
+import type { CornerRadiusRole, SurfaceLevel } from '../tokens/index.ts';
+import { resolveThemeCornerRadius } from '../runtime/contract.ts';
 import { useResolvedTheme, useUiOverlays } from '../runtime/context.tsx';
 import { resolveSurfaceStyle } from './recipes.ts';
 
@@ -30,7 +31,7 @@ export type SurfaceProps = {
   lifted?: boolean;
   /** Draw hairline border using the surface tier's semantic border color. */
   bordered?: boolean;
-  /** Corner radius role or explicit nominal radius (scaled by active Look). */
+  /** Corner radius role or explicit nominal radius (scaled by active Look or legacy host). */
   radius?: CornerRadiusRole | number;
   testID?: string;
   accessibilityLabel?: string;
@@ -100,7 +101,7 @@ export function Sheet(props: SheetProps): JSX.Element {
     const level = own.surface ?? 'modal';
     const recipe = t.surfaces[level];
     const side = rest.side ?? 'bottom';
-    const corner = t.terminal ? 0 : resolveCornerRadius(t.look, { kind: 'sheet' });
+    const corner = t.terminal ? 0 : resolveThemeCornerRadius(t, { kind: 'sheet' });
     return {
       backgroundColor: recipe.background,
       borderColor: recipe.border,

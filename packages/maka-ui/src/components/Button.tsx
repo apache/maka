@@ -19,6 +19,7 @@
 
 import { split, Text, View, type JSX, type TextStyle, type ViewRef, type ViewStyle } from 'nsh';
 import { Button as BaseButton, Presence } from 'nsh/base';
+import { proportionalLineHeight } from '../tokens/index.ts';
 import { UiIcon, useResolvedTheme, useUiShared } from '../runtime/context.tsx';
 import {
   resolveButtonRecipe,
@@ -26,6 +27,7 @@ import {
   type ButtonPressScale,
   type ButtonSize,
   type ButtonTone,
+  type ControlSurface,
 } from './recipes.ts';
 import { Tooltip, type TooltipPlacement } from './Tooltip.tsx';
 import { useDelayedLoading } from './useDelayedLoading.ts';
@@ -46,6 +48,8 @@ export type ButtonProps = ButtonForwardProps & {
   tone?: ButtonTone;
   /** Control height tier (default `'md'`). */
   size?: ButtonSize;
+  /** Backing surface context (default `'panel'`; pass `'canvas'` on dark/custom chrome sidebars). */
+  surface?: ControlSurface;
   /** Optional text label; alternatively pass custom `children`. */
   label?: string;
   /** Optional leading host icon name resolved via `UiContext.ui.icon`. */
@@ -102,6 +106,7 @@ export function Button(props: ButtonProps): JSX.Element {
       'emphasis',
       'tone',
       'size',
+      'surface',
       'label',
       'icon',
       'trailingIcon',
@@ -137,6 +142,7 @@ export function Button(props: ButtonProps): JSX.Element {
       emphasis: own.emphasis ?? 'default',
       tone: own.tone ?? 'neutral',
       size: own.size ?? 'md',
+      surface: own.surface ?? 'panel',
       disabled: Boolean(rest.disabled),
       loading: loading(),
       selected: Boolean(rest.selected),
@@ -245,7 +251,7 @@ export function Button(props: ButtonProps): JSX.Element {
     const t = theme();
     const r = recipe();
     if (t.terminal) {
-      return { backgroundColor: t.colors.pressed };
+      return { backgroundColor: r.terminalFocusBackgroundColor };
     }
     return {
       outlineWidth: 2,
@@ -265,6 +271,14 @@ export function Button(props: ButtonProps): JSX.Element {
           transition: `opacity ${LOADING_SWAP_MS}ms ${theme().motion.easeSwap}, transform ${LOADING_SWAP_MS}ms ${theme().motion.easeSwap}`,
         };
 
+  const presenceTransition = (): ViewStyle => {
+    const t = theme();
+    if (t.terminal || t.reducedMotion) return {};
+    return {
+      transition: `opacity ${t.motion.indicatorIn}ms ${t.motion.easeSwap}, transform ${t.motion.indicatorIn}ms ${t.motion.easeSwap}`,
+    };
+  };
+
   const resolvedTooltip = () =>
     typeof own.tooltip === 'string' ? (
       <Tooltip content={own.tooltip} placement={own.tooltipPlacement} />
@@ -276,6 +290,8 @@ export function Button(props: ButtonProps): JSX.Element {
     if (typeof own.ref === 'function') own.ref(node);
     if (own.autoFocus) node.focus();
   };
+
+  const labelFontSize = () => theme().typography.fontSizes.secondary;
 
   return (
     <BaseButton
@@ -339,8 +355,8 @@ export function Button(props: ButtonProps): JSX.Element {
             <If when={own.label !== undefined}>
               <Text
                 style={{
-                  fontSize: theme().typography.fontSizes.secondary,
-                  lineHeight: theme().terminal ? 16 : 20,
+                  fontSize: labelFontSize(),
+                  lineHeight: proportionalLineHeight(labelFontSize(), theme().terminal),
                   fontWeight: recipe().fontWeight,
                   color: recipe().foregroundColor,
                   flexShrink: 1,
@@ -368,7 +384,13 @@ export function Button(props: ButtonProps): JSX.Element {
           theme().terminal || theme().reducedMotion ? undefined : { opacity: 0, scale: 0.6 }
         }
         endingStyle={
-          theme().terminal || theme().reducedMotion ? undefined : { opacity: 0, scale: 0.6 }
+          theme().terminal || theme().reducedMotion
+            ? undefined
+            : {
+                opacity: 0,
+                scale: 0.6,
+                transition: `opacity ${theme().motion.indicatorOut}ms ${theme().motion.easeSwap}, transform ${theme().motion.indicatorOut}ms ${theme().motion.easeSwap}`,
+              }
         }
         style={{
           position: 'absolute',
@@ -379,11 +401,21 @@ export function Button(props: ButtonProps): JSX.Element {
           alignItems: 'center',
           justifyContent: 'center',
           pointerEvents: 'none',
+          ...presenceTransition(),
         }}
       >
         <If
           when={!theme().terminal}
-          else={<Text style={{ color: recipe().foregroundColor, lineHeight: 16 }}>◌</Text>}
+          else={
+            <Text
+              style={{
+                color: recipe().foregroundColor,
+                lineHeight: proportionalLineHeight(labelFontSize(), true),
+              }}
+            >
+              ◌
+            </Text>
+          }
         >
           <View
             style={{
@@ -436,6 +468,7 @@ export function IconButton(props: IconButtonProps): JSX.Element {
     'emphasis',
     'tone',
     'size',
+    'surface',
     'tooltip',
     'style',
   ]);
@@ -456,6 +489,7 @@ export function IconButton(props: IconButtonProps): JSX.Element {
       emphasis: emphasis(),
       tone: own.tone ?? 'neutral',
       size: size(),
+      surface: own.surface ?? 'panel',
       disabled: Boolean(rest.disabled),
       loading: Boolean(rest.loading || rest.busy),
       selected: Boolean(rest.selected),
@@ -468,6 +502,7 @@ export function IconButton(props: IconButtonProps): JSX.Element {
       emphasis={emphasis()}
       tone={own.tone ?? 'neutral'}
       size={size()}
+      surface={own.surface ?? 'panel'}
       pressScale={rest.pressScale ?? 'icon'}
       accessibilityLabel={rest.accessibilityLabel ?? own.label}
       tooltip={own.tooltip ?? own.label}

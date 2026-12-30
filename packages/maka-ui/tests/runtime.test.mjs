@@ -21,20 +21,16 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import {
-  PILL,
-  MODAL_RADIUS,
-  presetLooks,
-  resolveCornerRadius,
-  resolveTheme,
-} from '@maka-agent/ui/tokens';
+import { MODAL_RADIUS, PILL, presetLooks, resolveTheme } from '@maka-agent/ui/tokens';
 import {
   MAKA_UI_RUNTIME_CONTEXTS_KEY,
   UI_RUNTIME_CONTRACT_VERSION,
   createRuntimeRegistry,
   createUiThemeAdapter,
   resolveSharedContextSlot,
+  resolveThemeCornerRadius,
   resolveThemeFromUiTheme,
+  resolveThemeNominalRadius,
 } from '../src/runtime/contract.ts';
 
 test('resolveSharedContextSlot shares one Context across independently bundled plugins in the same isolate and isolates distinct app instances', () => {
@@ -144,7 +140,9 @@ test('resolveThemeFromUiTheme returns host resolved() directly and falls back cl
   assert.equal(derived.geometry.lineWidth, 2);
   assert.equal(derived.geometry.controlRadius, 16);
   assert.equal(derived.geometry.modalRadius, MODAL_RADIUS * 2);
-  assert.equal(resolveCornerRadius(derived.look, { kind: 'row' }), 16);
+  assert.equal(resolveThemeCornerRadius(derived, { kind: 'row' }), 16);
+  assert.equal(resolveThemeCornerRadius(derived, { kind: 'tooltip' }), 12);
+  assert.equal(resolveThemeNominalRadius(derived, 10), 20);
 });
 
 test('createRuntimeRegistry handles out-of-order disposal without resurrecting unmounted runtimes', () => {

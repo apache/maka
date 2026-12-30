@@ -34,10 +34,26 @@ export function verifyUiRuntimeContract(context: UiContext): void {
     const _appearance: 'light' | 'dark' = resolved.appearance;
     const _elevation: 'flat' | 'lifted' | 'own' = resolved.geometry.elevation;
     const _modalBg: string = resolved.surfaces.modal.background;
-    void [_appearance, _elevation, _modalBg];
+    const _lookBase: string = resolved.look.base;
+    const _overlayEnter: number = resolved.motion.overlayEnter;
+    const _dotSize: number = resolved.geometry.statusDots.accent.size;
+    const _bodySize: number = resolved.typography.fontSizes.body;
+    const _scaledBody: number = resolved.typography.scaledFontSizes.body;
+    const _nshTheme = resolved.nshTheme;
+    void [
+      _appearance,
+      _elevation,
+      _modalBg,
+      _lookBase,
+      _overlayEnter,
+      _dotSize,
+      _bodySize,
+      _scaledBody,
+      _nshTheme,
+    ];
   }
 
-  void ui.icon('globe', { size: () => 14, color: () => '#000000', filled: () => true });
+  void ui.icon('globe', { size: 14, color: () => '#000000', filled: true });
   void ui.icon('globe', { size: 16, color: '#ffffff', filled: false });
 
   const overlays: UiOverlays | undefined = ui.overlays;

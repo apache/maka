@@ -81,6 +81,16 @@ export const FONT_WEIGHTS = {
   bold: '700',
 } as const;
 
+export type FontSizes = Record<keyof typeof FONT_SIZES, number>;
+
+/**
+ * Computes line height proportionally from a base `fontSize` so native host `font_scale`
+ * (e.g. 14pt -> 18pt) scales both glyph and line box together without vertical clipping.
+ */
+export function proportionalLineHeight(fontSize: number, terminal = false): number {
+  return terminal ? Math.max(16, Math.round(fontSize * 1.25)) : Math.round(fontSize * 1.4);
+}
+
 export const MOTION_TOKENS = {
   hoverIn: 120,
   hoverOut: 200,
@@ -329,7 +339,10 @@ export type ResolvedTheme = {
   };
   motion: MotionTokens;
   typography: {
-    fontSizes: Record<keyof typeof FONT_SIZES, number>;
+    /** Unscaled base font sizes passed to NSH text nodes (host `set_font_scale` scales rendering). */
+    fontSizes: FontSizes;
+    /** Pre-scaled font sizes (`FONT_SIZES * uiScale`) for layout calculations or non-NSH targets. */
+    scaledFontSizes: FontSizes;
     baseFontWeight: number;
     letterSpacing: number;
   };
@@ -537,7 +550,8 @@ export function resolveTheme(input: ResolveThemeInput = {}): ResolvedTheme {
     states,
     motion,
     typography: {
-      fontSizes: scaledFontSizes,
+      fontSizes: { ...FONT_SIZES },
+      scaledFontSizes,
       baseFontWeight: fontWeight,
       letterSpacing: terminal ? 0 : shapeValue(effectiveLook, 'letter-spacing'),
     },

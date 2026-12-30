@@ -1,0 +1,216 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import { mount, signal, Text, View, type JSX } from 'nsh';
+import {
+  Button,
+  createUiThemeAdapter,
+  EmptyState,
+  ListRow,
+  MakaUiProvider,
+  ModalDialog,
+  presetLooks,
+  resolveTheme,
+  Section,
+  SegmentedControl,
+  Select,
+  Switch,
+  TextField,
+  UiIcon,
+  UI_RUNTIME_CONTRACT_VERSION,
+  useResolvedTheme,
+  useUiOverlays,
+  useUiRuntime,
+  useUiShared,
+  type UiRuntimeContract,
+} from '@maka-agent/ui';
+import type { UiContext, UiHost, UiToolkit } from '@maka-agent/plugin-sdk';
+import { BrowserToolCard } from '../../../../../plugins/application/stage-browser/ui/BrowserToolCard';
+
+function makeRuntime(
+  tag: string,
+  dark: boolean,
+  locale: string,
+  onToast: (msg: string) => void,
+): UiToolkit<JSX.Element> {
+  const resolved = () =>
+    resolveTheme({
+      look: dark ? presetLooks.paper : null,
+      environment: { systemColorScheme: dark ? 'dark' : 'light', os: 'macos', idiom: 'desktop' },
+    });
+  const toast: UiToolkit<JSX.Element>['toast'] = (input) => onToast(`${tag}:${input.message}`);
+  return {
+    contractVersion: UI_RUNTIME_CONTRACT_VERSION,
+    theme: createUiThemeAdapter(resolved),
+    icon(name) {
+      return <Text testID={`icon-${tag}-${name}`}>{tag + ':' + name}</Text>;
+    },
+    toast,
+    overlays: {
+      toast,
+      hasOpenModal: () => false,
+      trackModalSurface: () => () => {},
+      holdHoverSidebar: () => () => {},
+    },
+    shared: {
+      locale: () => locale,
+      isRtl: () => false,
+      highContrast: () => false,
+      reducedMotion: () => true,
+      uiScale: () => 1,
+      isTouchIdiom: () => false,
+    },
+  };
+}
+
+// Type-level compile assertion: public UiToolkit<JSX.Element> is directly assignable to
+// UiRuntimeContract<JSX.Element> with ZERO casts.
+function assertDirectContractAssignability(
+  ui: UiToolkit<JSX.Element>,
+): UiRuntimeContract<JSX.Element> {
+  return ui;
+}
+
+function NestedProbe(props: { testID: string; onToastLog(msg: string): void }) {
+  // Hooks invoked synchronously during component setup MUST see the enclosing MakaUiProvider.
+  const runtime = useUiRuntime();
+  const overlays = useUiOverlays();
+  const shared = useUiShared();
+  const setupLocale = shared.locale();
+  const setupAppearance = useResolvedTheme().appearance;
+  const setupVersion = runtime.contractVersion ?? 0;
+
+  return (
+    <View testID={props.testID}>
+      <Text testID={`${props.testID}-summary`}>
+        {`${setupLocale}|${setupAppearance}|v${setupVersion}`}
+      </Text>
+      <UiIcon name="globe" size={14} />
+      <Button
+        testID={`${props.testID}-toast-btn`}
+        emphasis="quiet"
+        label="Fire toast"
+        onPress={() => {
+          overlays.toast({ message: 'ping' });
+          props.onToastLog('clicked');
+        }}
+      />
+    </View>
+  );
+}
+
+mount(() => {
+  const lastToast = signal('none');
+  const switchChecked = signal(false);
+  const selectedChoice = signal<string | null>('alpha');
+  const segment = signal<'a' | 'b'>('a');
+  const fieldText = signal('hello');
+  const clearEvents = signal(0);
+  const modalOpen = signal(false);
+
+  const outerUi = assertDirectContractAssignability(
+    makeRuntime('OUTER', false, 'en', (msg) => lastToast.set(msg)),
+  );
+  const innerUi = assertDirectContractAssignability(
+    makeRuntime('INNER', true, 'zh-CN', (msg) => lastToast.set(msg)),
+  );
+
+  const wrapLazy = (ui: UiToolkit<JSX.Element>, render: () => JSX.Element): JSX.Element => (
+    <MakaUiProvider runtime={ui}>{render()}</MakaUiProvider>
+  );
+
+  const fakeContext = {
+    ui: innerUi,
+  } as unknown as UiContext<UiHost, JSX.Element>;
+
+  return (
+    <MakaUiProvider runtime={outerUi}>
+      <View style={{ padding: 12, gap: 10 }}>
+        <Text testID="last-toast">{lastToast()}</Text>
+        <NestedProbe testID="outer-probe" onToastLog={() => {}} />
+        {wrapLazy(innerUi, () => (
+          <NestedProbe testID="inner-probe" onToastLog={() => {}} />
+        ))}
+        <BrowserToolCard
+          context={fakeContext}
+          uiContext={fakeContext}
+          field="result"
+          value={{ ok: true, url: 'https://example.com', title: 'Example Page' }}
+          sessionId="s1"
+          through={1}
+          tool={{
+            toolUseId: 'c1',
+            call: null,
+            result: null,
+          }}
+          userScroll={() => false}
+          t={Object.assign((key: string) => key, { keywords: () => [] })}
+          openInBrowser={() => {}}
+        />
+        <Switch
+          testID="test-switch"
+          checked={switchChecked()}
+          onChange={(v) => switchChecked.set(v)}
+          label="Toggle me"
+          description="Click label to toggle"
+        />
+        <Text testID="switch-state">{switchChecked() ? 'on' : 'off'}</Text>
+        <Select
+          testID="test-select"
+          options={[
+            { value: 'alpha', label: 'Alpha' },
+            { value: 'beta', label: 'Beta' },
+          ]}
+          value={selectedChoice()}
+          onChange={(v) => selectedChoice.set(v)}
+        />
+        <SegmentedControl
+          options={[
+            { value: 'a', label: 'Tab A', count: 3 },
+            { value: 'b', label: 'Tab B', count: 12 },
+          ]}
+          value={segment()}
+          onChange={(v) => segment.set(v)}
+        />
+        <Section title="Rows">
+          <ListRow title="Row 1" onPress={() => {}} divider />
+          <ListRow title="Delete" tone="danger" onPress={() => {}} />
+        </Section>
+        <TextField
+          label="Query"
+          value={fieldText()}
+          clearable
+          clearLabel="Clear query"
+          onChange={(v) => fieldText.set(v)}
+          onChangeEvent={() => clearEvents.set(clearEvents() + 1)}
+        />
+        <Text testID="field-state">{`${fieldText()}|${clearEvents()}`}</Text>
+        <EmptyState
+          surface="canvas"
+          title="Nothing here"
+          description="Sidebar empty"
+          actions={[{ label: 'Open modal', emphasis: 'quiet', onPress: () => modalOpen.set(true) }]}
+        />
+        <ModalDialog open={modalOpen()} title="Confirm" onCancel={() => modalOpen.set(false)}>
+          <Text>Dialog body</Text>
+        </ModalDialog>
+      </View>
+    </MakaUiProvider>
+  );
+});

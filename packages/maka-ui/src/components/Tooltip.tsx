@@ -23,7 +23,8 @@ import {
   type Placement,
   type TooltipProps as BaseTooltipProps,
 } from 'nsh/base';
-import { resolveCornerRadius } from '../tokens/index.ts';
+import { proportionalLineHeight } from '../tokens/index.ts';
+import { resolveThemeCornerRadius } from '../runtime/contract.ts';
 import { useResolvedTheme } from '../runtime/context.tsx';
 
 const TOOLTIP_MAX_WIDTH = 280;
@@ -39,9 +40,23 @@ export type TooltipProps = Omit<BaseTooltipProps, 'children'> & {
   textStyle?: TextStyle;
 };
 
+function tooltipTransformOrigin(placement: Placement = 'top'): string {
+  switch (placement) {
+    case 'bottom':
+      return '50% 0%';
+    case 'left':
+      return '100% 50%';
+    case 'right':
+      return '0% 50%';
+    default:
+      return '50% 100%';
+  }
+}
+
 /**
  * Adaptive tooltip bubble over `nsh/base` `Tooltip`.
- * Styled from the active `ResolvedTheme` floating surface and motion tokens.
+ * Enters smoothly with theme motion tokens and closes immediately (no endingStyle)
+ * to prevent ghosting while sweeping across adjacent controls.
  */
 export function Tooltip(props: TooltipProps): JSX.Element {
   const [own, rest] = split(props, [
@@ -61,46 +76,52 @@ export function Tooltip(props: TooltipProps): JSX.Element {
   const bubbleStyle = (): ViewStyle => {
     const t = theme();
     const floating = t.surfaces.floating;
+    const animated = !t.terminal && !t.reducedMotion;
     return {
       borderRadius: t.terminal
         ? 0
         : own.rich
-          ? resolveCornerRadius(t.look, { kind: 'row' })
-          : resolveCornerRadius(t.look, { kind: 'tooltip' }),
+          ? resolveThemeCornerRadius(t, { kind: 'row' })
+          : resolveThemeCornerRadius(t, { kind: 'tooltip' }),
       paddingHorizontal: own.rich ? 10 : 8,
       paddingVertical: own.rich ? 8 : 4,
       gap: own.rich ? 6 : 0,
       backgroundColor: floating.background,
       borderWidth: floating.borderWidth,
       borderColor: floating.border,
-      ...(floating.boxShadow ? { boxShadow: floating.boxShadow } : {}),
       maxWidth: TOOLTIP_MAX_WIDTH,
+      ...(animated
+        ? {
+            transformOrigin: tooltipTransformOrigin(rest.placement),
+            transition: `opacity ${t.motion.tooltipEnter}ms ${t.motion.ease}, transform ${t.motion.tooltipEnter}ms ${t.motion.ease}`,
+          }
+        : {}),
     };
   };
 
   const labelStyle = (): TextStyle => {
     const t = theme();
+    const fontSize = t.typography.fontSizes.small;
     return {
-      fontSize: t.typography.fontSizes.small,
-      lineHeight: 16,
+      fontSize,
+      lineHeight: proportionalLineHeight(fontSize, t.terminal),
       color: t.surfaces.floating.foregrounds.text,
       numberOfLines: 4,
       ...own.textStyle,
     };
   };
 
-  const motionProps = () => {
+  const enterProps = () => {
     const t = theme();
     if (t.terminal || t.reducedMotion) return {};
     return {
       startingStyle: { opacity: 0, scale: t.motion.scaleTooltip },
-      endingStyle: { opacity: 0, scale: t.motion.scaleTooltip },
     };
   };
 
   return (
     <BaseTooltip
-      {...motionProps()}
+      {...enterProps()}
       {...rest}
       disabled={own.disabled ?? isEmpty()}
       delay={own.delay ?? theme().motion.tooltipDelay}

@@ -19,7 +19,7 @@
 
 import { signal, split, Text, View, type InputRef, type JSX, type ViewStyle } from 'nsh';
 import { Input as BaseInput, type InputProps as BaseInputProps } from 'nsh/base';
-import { FONT_WEIGHTS } from '../tokens/index.ts';
+import { FONT_WEIGHTS, proportionalLineHeight } from '../tokens/index.ts';
 import { useResolvedTheme, useUiShared } from '../runtime/context.tsx';
 import { IconButton } from './Button.tsx';
 import { resolveTextFieldRecipe } from './recipes.ts';
@@ -45,7 +45,7 @@ export type TextFieldProps = Omit<BaseInputProps, 'onChange' | 'style'> & {
 
 /**
  * Layer 3 text input built over `nsh/base` `Input` with Look-derived focus ring,
- * inline error/helper copy, leading/trailing adornments, and optional clear control.
+ * WCAG-verified error text, CJK IME-safe uncontrolled clearable support, and proportional lineHeight.
  */
 export function TextField(props: TextFieldProps): JSX.Element {
   const [own, rest] = split(props, [
@@ -60,6 +60,7 @@ export function TextField(props: TextFieldProps): JSX.Element {
     'surface',
     'onChange',
     'onChangeEvent',
+    'onCompositionChange',
     'onFocus',
     'onBlur',
     'containerStyle',
@@ -72,7 +73,9 @@ export function TextField(props: TextFieldProps): JSX.Element {
   const theme = () => useResolvedTheme();
   const shared = useUiShared();
   const focused = signal(Boolean(rest.autoFocus));
+  const composing = signal(false);
   const uncontrolledValue = signal(rest.defaultValue ?? '');
+  const clearEpoch = signal(0);
   const isControlled = () => rest.value !== undefined;
   const currentValue = () => (isControlled() ? (rest.value ?? '') : uncontrolledValue());
   const invalid = () => Boolean(own.invalid || own.error);
@@ -87,15 +90,22 @@ export function TextField(props: TextFieldProps): JSX.Element {
     });
 
   const canClear = () =>
-    Boolean(own.clearable) && !rest.disabled && !rest.readonly && currentValue().length > 0;
+    Boolean(own.clearable) &&
+    !rest.disabled &&
+    !rest.readonly &&
+    (currentValue().length > 0 || composing());
+
+  const labelSize = () => theme().typography.fontSizes.secondary;
+  const bodySize = () => theme().typography.fontSizes.body;
+  const helperSize = () => theme().typography.fontSizes.small;
 
   return (
     <View style={[{ gap: 6 }, own.containerStyle]}>
       <If when={Boolean(own.label)}>
         <Text
           style={{
-            fontSize: theme().typography.fontSizes.secondary,
-            lineHeight: 18,
+            fontSize: labelSize(),
+            lineHeight: proportionalLineHeight(labelSize(), theme().terminal),
             fontWeight: FONT_WEIGHTS.medium,
             color: theme().colors.text,
           }}
@@ -132,12 +142,24 @@ export function TextField(props: TextFieldProps): JSX.Element {
         <If when={own.leading !== undefined}>{own.leading}</If>
         <BaseInput
           {...rest}
-          value={isControlled() ? rest.value : own.clearable ? uncontrolledValue() : undefined}
+          // Avoid feeding value back during uncontrolled CJK IME composition; only push empty
+          // value explicitly when user triggers the clear button.
+          value={
+            isControlled()
+              ? rest.value
+              : own.clearable && clearEpoch() > 0 && !composing() && uncontrolledValue() === ''
+                ? ''
+                : undefined
+          }
           ref={(node) => {
             inputRef = node;
             own.ref?.(node);
           }}
           accessibilityLabel={own.accessibilityLabel ?? own.label ?? rest.placeholder ?? undefined}
+          onCompositionChange={(event) => {
+            composing.set(event.composing);
+            own.onCompositionChange?.(event);
+          }}
           onFocus={() => {
             focused.set(true);
             own.onFocus?.();
@@ -155,8 +177,8 @@ export function TextField(props: TextFieldProps): JSX.Element {
             {
               flex: 1,
               minWidth: 0,
-              fontSize: theme().typography.fontSizes.body,
-              lineHeight: 20,
+              fontSize: bodySize(),
+              lineHeight: proportionalLineHeight(bodySize(), theme().terminal),
               color: recipe().textColor,
               placeholderColor: recipe().placeholderColor,
               backgroundColor: 'transparent',
@@ -174,8 +196,14 @@ export function TextField(props: TextFieldProps): JSX.Element {
             iconSize={12}
             label={own.clearLabel ?? 'Clear'}
             onPress={() => {
-              if (!isControlled()) uncontrolledValue.set('');
+              inputRef?.commitComposition();
+              composing.set(false);
+              if (!isControlled()) {
+                uncontrolledValue.set('');
+                clearEpoch.set(clearEpoch() + 1);
+              }
               own.onChange?.('');
+              own.onChangeEvent?.({ value: '' });
               inputRef?.focus();
             }}
           />
@@ -186,9 +214,9 @@ export function TextField(props: TextFieldProps): JSX.Element {
         <Text
           role="alert"
           style={{
-            fontSize: theme().typography.fontSizes.small,
-            lineHeight: 16,
-            color: theme().colors.danger,
+            fontSize: helperSize(),
+            lineHeight: proportionalLineHeight(helperSize(), theme().terminal),
+            color: recipe().errorTextColor,
           }}
         >
           {own.error}
@@ -197,8 +225,8 @@ export function TextField(props: TextFieldProps): JSX.Element {
       <If when={!own.error && Boolean(own.description)}>
         <Text
           style={{
-            fontSize: theme().typography.fontSizes.small,
-            lineHeight: 16,
+            fontSize: helperSize(),
+            lineHeight: proportionalLineHeight(helperSize(), theme().terminal),
             color: theme().colors.muted,
           }}
         >

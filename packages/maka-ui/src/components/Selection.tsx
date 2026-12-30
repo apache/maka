@@ -37,8 +37,15 @@ import {
   type SelectProps as BaseSelectProps,
   type SwitchProps as BaseSwitchProps,
 } from 'nsh/base';
-import { FONT_WEIGHTS, resolveCornerRadius } from '../tokens/index.ts';
+import {
+  FONT_WEIGHTS,
+  concentricRadius,
+  layeredColor,
+  proportionalLineHeight,
+} from '../tokens/index.ts';
+import { resolveThemeCornerRadius } from '../runtime/contract.ts';
 import { UiIcon, useResolvedTheme, useUiOverlays, useUiShared } from '../runtime/context.tsx';
+import { dropdownMotionConfig } from './Overlays.tsx';
 import { resolveSegmentedRecipe, resolveSwitchRecipe } from './recipes.ts';
 
 export type SwitchProps = Omit<BaseSwitchProps, 'onChange'> & {
@@ -51,6 +58,8 @@ export type SwitchProps = Omit<BaseSwitchProps, 'onChange'> & {
 
 /**
  * Layer 3 boolean switch built directly over `nsh/base` `Switch`.
+ * Provides >= 3.0:1 non-text contrast in checked and unchecked states, smooth color/thumb
+ * transitions (respecting reducedMotion), and clickable label/description toggling.
  */
 export function Switch(props: SwitchProps): JSX.Element {
   const [own, rest] = split(props, [
@@ -67,6 +76,13 @@ export function Switch(props: SwitchProps): JSX.Element {
   const theme = () => useResolvedTheme();
   const recipe = () =>
     resolveSwitchRecipe(theme(), { checked: own.checked, disabled: rest.disabled });
+  const animated = () => !theme().terminal && !theme().reducedMotion;
+  const labelSize = () => theme().typography.fontSizes.body;
+  const descSize = () => theme().typography.fontSizes.small;
+
+  const toggle = () => {
+    if (!rest.disabled) own.onChange(!own.checked);
+  };
 
   const control = () => (
     <BaseSwitch
@@ -83,6 +99,14 @@ export function Switch(props: SwitchProps): JSX.Element {
           flexDirection: 'row',
           alignItems: 'center',
           backgroundColor: recipe().trackBackgroundColor,
+          ...(recipe().trackBorderColor
+            ? { borderWidth: theme().geometry.lineWidth, borderColor: recipe().trackBorderColor }
+            : {}),
+          ...(animated()
+            ? {
+                transition: `colors ${theme().motion.hoverIn}ms ${theme().motion.easeOut}`,
+              }
+            : {}),
           ...(rest.disabled && !theme().terminal ? { opacity: 0.45 } : {}),
         },
         own.trackStyle,
@@ -93,6 +117,11 @@ export function Switch(props: SwitchProps): JSX.Element {
           height: recipe().thumbSize,
           borderRadius: recipe().thumbRadius,
           backgroundColor: recipe().thumbBackgroundColor,
+          ...(animated()
+            ? {
+                transition: `transform ${theme().motion.hoverIn}ms ${theme().motion.ease}, colors ${theme().motion.hoverIn}ms ${theme().motion.easeOut}`,
+              }
+            : {}),
         },
         own.thumbStyle,
       ]}
@@ -123,12 +152,20 @@ export function Switch(props: SwitchProps): JSX.Element {
         ]}
       >
         {control()}
-        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+        <View
+          onPress={rest.disabled ? undefined : toggle}
+          style={{
+            flex: 1,
+            minWidth: 0,
+            gap: 2,
+            ...(rest.disabled || theme().terminal ? {} : { cursor: 'pointer' as const }),
+          }}
+        >
           <If when={Boolean(own.label)}>
             <Text
               style={{
-                fontSize: theme().typography.fontSizes.body,
-                lineHeight: 20,
+                fontSize: labelSize(),
+                lineHeight: proportionalLineHeight(labelSize(), theme().terminal),
                 color: rest.disabled ? theme().colors.muted : theme().colors.text,
               }}
             >
@@ -138,8 +175,8 @@ export function Switch(props: SwitchProps): JSX.Element {
           <If when={Boolean(own.description)}>
             <Text
               style={{
-                fontSize: theme().typography.fontSizes.small,
-                lineHeight: 16,
+                fontSize: descSize(),
+                lineHeight: proportionalLineHeight(descSize(), theme().terminal),
                 color: theme().colors.muted,
               }}
             >
@@ -190,6 +227,7 @@ export function Select<T extends string = string>(props: SelectProps<T>): JSX.El
     'triggerStyle',
     'popupStyle',
     'backdropStyle',
+    'itemClass',
     'onOpenChange',
     'trigger',
     'renderItem',
@@ -218,49 +256,104 @@ export function Select<T extends string = string>(props: SelectProps<T>): JSX.El
     }));
 
   const selectedOption = () => own.options.find((opt) => opt.value === currentValue());
-  const optionByValue = (val: string) => own.options.find((opt) => opt.value === val);
+  const motionCfg = () =>
+    dropdownMotionConfig(theme(), rest.placement ?? 'bottom', rest.align ?? 'start');
 
-  const defaultTrigger = () => {
-    const t = theme();
-    const chosen = selectedOption();
-    const height = shared.isTouchIdiom() && !t.terminal ? 36 : own.size === 'sm' ? 26 : 30;
-    return (
-      <View
-        style={[
-          {
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 8,
-            minHeight: height,
-            paddingHorizontal: t.terminal ? 6 : 10,
-            paddingVertical: 4,
-            backgroundColor: t.surfaces.inline.background,
-            borderWidth: t.geometry.lineWidth,
-            borderColor: own.invalid ? t.colors.danger : t.colors.line,
-            borderRadius: t.terminal ? 0 : resolveCornerRadius(t.look, { kind: 'row' }),
-            ...(rest.disabled && !t.terminal ? { opacity: 0.45 } : {}),
-          },
-          own.triggerStyle,
-        ]}
+  const triggerFill = () => theme().surfaces.inline.background;
+  const triggerHeight = () =>
+    shared.isTouchIdiom() && !theme().terminal ? 36 : own.size === 'sm' ? 26 : 30;
+  const triggerFontSize = () => theme().typography.fontSizes.secondary;
+  const popupOuterRadius = () =>
+    theme().terminal ? 0 : resolveThemeCornerRadius(theme(), { kind: 'floating' });
+  const rowRadius = () => (theme().terminal ? 0 : concentricRadius(popupOuterRadius(), 4, 4));
+  const rowMinHeight = () =>
+    shared.isTouchIdiom() && !theme().terminal ? 36 : theme().terminal ? 22 : 28;
+  const rowTitleSize = () => theme().typography.fontSizes.secondary;
+  const rowDetailSize = () => theme().typography.fontSizes.small;
+
+  // Keep reactive getters inside JSX attributes so theme/selection changes update in-place
+  // without recreating the trigger subtree.
+  const defaultTrigger = (
+    <View
+      style={[
+        {
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 8,
+          minHeight: triggerHeight(),
+          paddingHorizontal: theme().terminal ? 6 : 10,
+          paddingVertical: 4,
+          backgroundColor: triggerFill(),
+          borderWidth: theme().geometry.lineWidth,
+          borderColor: own.invalid ? theme().colors.danger : theme().colors.line,
+          borderRadius: theme().terminal ? 0 : resolveThemeCornerRadius(theme(), { kind: 'row' }),
+          ...(!theme().terminal && !theme().reducedMotion
+            ? {
+                transition: `colors ${theme().motion.hoverOut}ms ${theme().motion.easeOut}`,
+              }
+            : {}),
+        },
+        own.triggerStyle,
+      ]}
+      hoverStyle={
+        rest.disabled
+          ? undefined
+          : {
+              backgroundColor: theme().terminal
+                ? theme().colors.pressed
+                : layeredColor(
+                    triggerFill(),
+                    theme().colors.text,
+                    'hover',
+                    theme().dark,
+                    theme().highContrast,
+                  ),
+            }
+      }
+      activeStyle={
+        rest.disabled
+          ? undefined
+          : {
+              backgroundColor: theme().terminal
+                ? theme().colors.pressed
+                : layeredColor(
+                    triggerFill(),
+                    theme().colors.text,
+                    'press',
+                    theme().dark,
+                    theme().highContrast,
+                  ),
+            }
+      }
+      focusVisibleStyle={
+        theme().terminal
+          ? { backgroundColor: theme().colors.pressed }
+          : {
+              outlineWidth: 2,
+              outlineStyle: 'solid',
+              outlineColor: own.invalid ? theme().colors.danger : theme().states.focusRing,
+              outlineOffset: 0,
+            }
+      }
+      disabledStyle={theme().terminal ? undefined : { opacity: 0.45 }}
+    >
+      <Text
+        style={{
+          flex: 1,
+          minWidth: 0,
+          fontSize: triggerFontSize(),
+          lineHeight: proportionalLineHeight(triggerFontSize(), theme().terminal),
+          color: selectedOption() ? theme().colors.text : theme().colors.muted,
+          numberOfLines: 1,
+          textOverflow: 'ellipsis',
+        }}
       >
-        <Text
-          style={{
-            flex: 1,
-            minWidth: 0,
-            fontSize: t.typography.fontSizes.secondary,
-            lineHeight: 18,
-            color: chosen ? t.colors.text : t.colors.muted,
-            numberOfLines: 1,
-            textOverflow: 'ellipsis',
-          }}
-        >
-          {chosen ? chosen.label : (rest.placeholder ?? '')}
-        </Text>
-        <UiIcon name="chevronDown" size={12} color={() => t.colors.muted} />
-      </View>
-    );
-  };
+        {selectedOption() ? selectedOption()!.label : (rest.placeholder ?? '')}
+      </Text>
+      <UiIcon name="down" size={12} color={() => theme().colors.muted} />
+    </View>
+  );
 
   const floatingPopupStyle = (): ViewStyle => {
     const t = theme();
@@ -269,77 +362,84 @@ export function Select<T extends string = string>(props: SelectProps<T>): JSX.El
       backgroundColor: floating.background,
       borderColor: floating.border,
       borderWidth: floating.borderWidth,
-      borderRadius: t.terminal ? 0 : resolveCornerRadius(t.look, { kind: 'floating' }),
+      borderRadius: popupOuterRadius(),
       padding: 4,
       ...(floating.boxShadow ? { boxShadow: floating.boxShadow } : {}),
-    };
-  };
-
-  const dropdownMotion = () => {
-    const t = theme();
-    if (t.terminal || t.reducedMotion) return {};
-    return {
-      popupStartingStyle: { opacity: 0, scale: t.motion.scaleDropdownIn },
-      popupEndingStyle: { opacity: 0, scale: t.motion.scaleDropdownOut },
+      ...motionCfg().popupTransitionStyle,
     };
   };
 
   return (
     <BaseSelect
       presentation="auto"
-      {...dropdownMotion()}
+      popupStartingStyle={motionCfg().popupStartingStyle}
+      popupEndingStyle={motionCfg().popupEndingStyle}
       {...rest}
       items={items()}
       value={own.value}
       defaultValue={own.defaultValue}
-      trigger={own.trigger ?? defaultTrigger()}
+      trigger={own.trigger ?? defaultTrigger}
+      itemClass={
+        own.itemClass ??
+        (theme().terminal
+          ? undefined
+          : `rounded-lg focus:bg-[${theme().surfaces.floating.states.hover}]`)
+      }
       backdropStyle={[{ backgroundColor: theme().colors.scrim }, own.backdropStyle]}
       popupStyle={[floatingPopupStyle(), own.popupStyle]}
       renderItem={
         own.renderItem ??
         ((entry) => {
-          const t = theme();
-          const opt = optionByValue(entry.value);
-          const isSelected = currentValue() === entry.value;
+          const opt = () => own.options[entry.index];
+          const isSelected = () => currentValue() === entry.value;
           return (
             <View
               style={{
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 8,
+                minHeight: rowMinHeight(),
                 paddingHorizontal: 8,
                 paddingVertical: 6,
-                borderRadius: t.terminal ? 0 : resolveCornerRadius(t.look, { kind: 'row' }),
-                backgroundColor: isSelected ? t.surfaces.floating.states.selected : undefined,
+                borderRadius: rowRadius(),
+                backgroundColor: isSelected()
+                  ? theme().surfaces.floating.states.selected
+                  : undefined,
               }}
             >
               <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
                 <Text
                   style={{
-                    fontSize: t.typography.fontSizes.secondary,
-                    lineHeight: 18,
-                    fontWeight: isSelected ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
-                    color: entry.disabled ? t.colors.muted : t.colors.text,
+                    fontSize: rowTitleSize(),
+                    lineHeight: proportionalLineHeight(rowTitleSize(), theme().terminal),
+                    fontWeight: isSelected() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
+                    color: entry.disabled
+                      ? theme().surfaces.floating.foregrounds.muted
+                      : theme().surfaces.floating.foregrounds.text,
                     numberOfLines: 1,
                   }}
                 >
                   {entry.title}
                 </Text>
-                <If when={Boolean(opt?.detail)}>
+                <If when={Boolean(opt()?.detail)}>
                   <Text
                     style={{
-                      fontSize: t.typography.fontSizes.small,
-                      lineHeight: 16,
-                      color: t.colors.muted,
+                      fontSize: rowDetailSize(),
+                      lineHeight: proportionalLineHeight(rowDetailSize(), theme().terminal),
+                      color: theme().surfaces.floating.foregrounds.muted,
                       numberOfLines: 1,
                     }}
                   >
-                    {opt?.detail}
+                    {opt()?.detail}
                   </Text>
                 </If>
               </View>
-              <If when={isSelected}>
-                <UiIcon name="check" size={13} color={() => t.colors.accentText} />
+              <If when={isSelected()}>
+                <UiIcon
+                  name="check"
+                  size={13}
+                  color={() => theme().surfaces.floating.foregrounds.accentText}
+                />
               </If>
             </View>
           );
@@ -383,13 +483,16 @@ export type SegmentedControlProps<T extends string = string> = {
 
 /**
  * Layer 3 segmented control built on `nsh/base` `Tabs` / `Tab`.
- * Uses dedicated `selected` thumb geometry and surface elevation (NEVER reusing hover fill).
+ * Uses dedicated `selected` thumb geometry and surface elevation (NEVER reusing hover fill)
+ * and `tabular-nums` on optional count badges.
  */
 export function SegmentedControl<T extends string = string>(
   props: SegmentedControlProps<T>,
 ): JSX.Element {
   const theme = () => useResolvedTheme();
   const recipe = () => resolveSegmentedRecipe(theme(), { size: props.size ?? 'md' });
+  const labelSize = () => theme().typography.fontSizes.secondary;
+  const countSize = () => theme().typography.fontSizes.caption;
 
   return (
     <Tabs
@@ -480,8 +583,8 @@ export function SegmentedControl<T extends string = string>(
               <Text
                 style={[
                   {
-                    fontSize: theme().typography.fontSizes.secondary,
-                    lineHeight: 18,
+                    fontSize: labelSize(),
+                    lineHeight: proportionalLineHeight(labelSize(), theme().terminal),
                     fontWeight: isSelected() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
                     color: isSelected()
                       ? recipe().selectedForegroundColor
@@ -496,8 +599,9 @@ export function SegmentedControl<T extends string = string>(
               <If when={option().count !== undefined}>
                 <Text
                   style={{
-                    fontSize: theme().typography.fontSizes.caption,
-                    lineHeight: 14,
+                    fontSize: countSize(),
+                    lineHeight: proportionalLineHeight(countSize(), theme().terminal),
+                    fontVariant: ['tabular-nums'],
                     color: theme().colors.muted,
                   }}
                 >

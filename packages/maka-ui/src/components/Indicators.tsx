@@ -23,7 +23,7 @@ import {
   STATUS_DOT_RADIUS,
   STATUS_DOT_SIZE,
   capsuleRadius,
-  layeredColor,
+  proportionalLineHeight,
   resolveStatusDot,
   type StatusDotTone,
 } from '../tokens/index.ts';
@@ -93,7 +93,7 @@ export type PillProps = {
   style?: ViewStyle;
 };
 
-/** Compact capsule tag/filter pill with contrast-verified tinted surface. */
+/** Compact capsule tag/filter pill with contrast-verified rest, hover, and press surfaces. */
 export function Pill(props: PillProps): JSX.Element {
   const theme = () => useResolvedTheme();
   const recipe = () =>
@@ -102,6 +102,8 @@ export function Pill(props: PillProps): JSX.Element {
       selected: props.selected,
       size: props.size ?? 'md',
     });
+  const fontSize = () =>
+    props.size === 'sm' ? theme().typography.fontSizes.caption : theme().typography.fontSizes.small;
 
   const inner = () => (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
@@ -117,11 +119,8 @@ export function Pill(props: PillProps): JSX.Element {
       </If>
       <Text
         style={{
-          fontSize:
-            props.size === 'sm'
-              ? theme().typography.fontSizes.caption
-              : theme().typography.fontSizes.small,
-          lineHeight: props.size === 'sm' ? 14 : 16,
+          fontSize: fontSize(),
+          lineHeight: proportionalLineHeight(fontSize(), theme().terminal),
           fontWeight: props.selected ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
           color: recipe().foregroundColor,
           numberOfLines: 1,
@@ -169,28 +168,8 @@ export function Pill(props: PillProps): JSX.Element {
         selected={props.selected}
         accessibilityLabel={props.accessibilityLabel ?? props.label}
         onPress={props.onPress}
-        hoverStyle={{
-          backgroundColor: theme().terminal
-            ? theme().colors.pressed
-            : layeredColor(
-                recipe().backgroundColor,
-                theme().colors.text,
-                'hover',
-                theme().dark,
-                theme().highContrast,
-              ),
-        }}
-        activeStyle={{
-          backgroundColor: theme().terminal
-            ? theme().colors.pressed
-            : layeredColor(
-                recipe().backgroundColor,
-                theme().colors.text,
-                'press',
-                theme().dark,
-                theme().highContrast,
-              ),
-        }}
+        hoverStyle={{ backgroundColor: recipe().hoverBackgroundColor }}
+        activeStyle={{ backgroundColor: recipe().pressBackgroundColor }}
         style={[shellStyle(), props.style]}
       >
         {inner()}
@@ -213,7 +192,7 @@ export type BadgeProps = {
 };
 
 /**
- * Compact counter pill or canonical 6 pt status dot badge.
+ * Compact counter pill (with `tabular-nums`) or canonical 6 pt status dot badge.
  * Pair with `BadgeAnchor` to keep badge corner offsets uniform across icons and controls.
  */
 export function Badge(props: BadgeProps): JSX.Element {
@@ -245,6 +224,8 @@ export function Badge(props: BadgeProps): JSX.Element {
     const max = props.max ?? 99;
     return count > max ? `${max}+` : String(count);
   };
+
+  const countFontSize = () => theme().typography.fontSizes.micro;
 
   return (
     <If
@@ -280,9 +261,10 @@ export function Badge(props: BadgeProps): JSX.Element {
       >
         <Text
           style={{
-            fontSize: theme().typography.fontSizes.micro,
-            lineHeight: 12,
+            fontSize: countFontSize(),
+            lineHeight: proportionalLineHeight(countFontSize(), theme().terminal),
             fontWeight: FONT_WEIGHTS.semibold,
+            fontVariant: ['tabular-nums'],
             color: badgeColors().foreground,
             numberOfLines: 1,
           }}

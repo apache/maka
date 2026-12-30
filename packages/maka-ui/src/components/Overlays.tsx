@@ -23,20 +23,81 @@ import {
   MenuItem as BaseMenuItem,
   MenuSeparator as BaseMenuSeparator,
   Popover as BasePopover,
+  type Align,
   type MenuItemProps as BaseMenuItemProps,
   type MenuProps as BaseMenuProps,
   type MenuSeparatorProps as BaseMenuSeparatorProps,
+  type Placement,
   type PopoverProps as BasePopoverProps,
 } from 'nsh/base';
-import { resolveCornerRadius, withAlpha } from '../tokens/index.ts';
-import { UiIcon, useResolvedTheme, useUiOverlays } from '../runtime/context.tsx';
+import { proportionalLineHeight, type ResolvedTheme } from '../tokens/index.ts';
+import { resolveThemeCornerRadius } from '../runtime/contract.ts';
+import { UiIcon, useResolvedTheme, useUiOverlays, useUiShared } from '../runtime/context.tsx';
+import { resolveMenuItemRecipe } from './recipes.ts';
+
+function dropdownTransformOrigin(placement: Placement = 'bottom', align: Align = 'start'): string {
+  if (placement === 'bottom') {
+    return align === 'end' ? '100% 0%' : align === 'center' ? '50% 0%' : '0% 0%';
+  }
+  if (placement === 'top') {
+    return align === 'end' ? '100% 100%' : align === 'center' ? '50% 100%' : '0% 100%';
+  }
+  if (placement === 'right') {
+    return align === 'end' ? '0% 100%' : align === 'center' ? '0% 50%' : '0% 0%';
+  }
+  return align === 'end' ? '100% 100%' : align === 'center' ? '100% 50%' : '100% 0%';
+}
+
+/**
+ * Shared enter/exit transition and transformOrigin styles for floating popups (Popover, Menu, Select).
+ * Respects terminal and reducedMotion by omitting animations cleanly.
+ */
+export function dropdownMotionConfig(
+  theme: ResolvedTheme,
+  placement: Placement = 'bottom',
+  align: Align = 'start',
+): {
+  popupTransitionStyle: ViewStyle;
+  popupStartingStyle?: ViewStyle;
+  popupEndingStyle?: ViewStyle;
+} {
+  if (theme.terminal || theme.reducedMotion) {
+    return { popupTransitionStyle: {} };
+  }
+  const m = theme.motion;
+  const dist = m.distanceEnter;
+  const enterOffset: ViewStyle =
+    placement === 'top'
+      ? { translate: [0, dist] }
+      : placement === 'right'
+        ? { translate: [-dist, 0] }
+        : placement === 'left'
+          ? { translate: [dist, 0] }
+          : { translate: [0, -dist] };
+  return {
+    popupTransitionStyle: {
+      transformOrigin: dropdownTransformOrigin(placement, align),
+      transition: `opacity ${m.overlayEnter}ms ${m.ease}, transform ${m.overlayEnter}ms ${m.ease}`,
+    },
+    popupStartingStyle: {
+      opacity: 0,
+      scale: m.scaleDropdownIn,
+      ...enterOffset,
+    },
+    popupEndingStyle: {
+      opacity: 0,
+      scale: m.scaleDropdownOut,
+      transition: `opacity ${m.overlayExit}ms ${m.easeExit}, transform ${m.overlayExit}ms ${m.easeExit}`,
+    },
+  };
+}
 
 export type PopoverProps = BasePopoverProps;
 
 /**
  * Layer 3 popover built on `nsh/base` `Popover`.
- * Styled from `theme.surfaces.floating` and automatically holds a floating hover-peek
- * sidebar open via `UiContext.ui.overlays.holdHoverSidebar()`.
+ * Styled from `theme.surfaces.floating` with full enter/exit transitions and automatic
+ * hover-peek sidebar hold via `UiContext.ui.overlays.holdHoverSidebar()`.
  */
 export function Popover(props: PopoverProps): JSX.Element {
   const [own, rest] = split(props, ['popupStyle', 'onOpenChange']);
@@ -51,6 +112,9 @@ export function Popover(props: PopoverProps): JSX.Element {
     cleanup(release);
   });
 
+  const motionCfg = () =>
+    dropdownMotionConfig(theme(), rest.placement ?? 'bottom', rest.align ?? 'center');
+
   const popupBaseStyle = (): ViewStyle => {
     const t = theme();
     const floating = t.surfaces.floating;
@@ -58,24 +122,17 @@ export function Popover(props: PopoverProps): JSX.Element {
       backgroundColor: floating.background,
       borderColor: floating.border,
       borderWidth: floating.borderWidth,
-      borderRadius: t.terminal ? 0 : resolveCornerRadius(t.look, { kind: 'floating' }),
+      borderRadius: t.terminal ? 0 : resolveThemeCornerRadius(t, { kind: 'floating' }),
       padding: 8,
       ...(floating.boxShadow ? { boxShadow: floating.boxShadow } : {}),
-    };
-  };
-
-  const motionProps = () => {
-    const t = theme();
-    if (t.terminal || t.reducedMotion) return {};
-    return {
-      popupStartingStyle: { opacity: 0, scale: t.motion.scaleDropdownIn },
-      popupEndingStyle: { opacity: 0, scale: t.motion.scaleDropdownOut },
+      ...motionCfg().popupTransitionStyle,
     };
   };
 
   return (
     <BasePopover
-      {...motionProps()}
+      popupStartingStyle={motionCfg().popupStartingStyle}
+      popupEndingStyle={motionCfg().popupEndingStyle}
       {...rest}
       popupStyle={[popupBaseStyle(), own.popupStyle]}
       onOpenChange={(event) => {
@@ -106,6 +163,9 @@ export function Menu(props: MenuProps): JSX.Element {
     cleanup(release);
   });
 
+  const motionCfg = () =>
+    dropdownMotionConfig(theme(), rest.placement ?? 'bottom', rest.align ?? 'start');
+
   const popupBaseStyle = (): ViewStyle => {
     const t = theme();
     const floating = t.surfaces.floating;
@@ -113,25 +173,19 @@ export function Menu(props: MenuProps): JSX.Element {
       backgroundColor: floating.background,
       borderColor: floating.border,
       borderWidth: floating.borderWidth,
-      borderRadius: t.terminal ? 0 : resolveCornerRadius(t.look, { kind: 'floating' }),
+      borderRadius: t.terminal ? 0 : resolveThemeCornerRadius(t, { kind: 'floating' }),
       padding: 4,
+      minWidth: t.terminal ? 18 : 168,
       ...(floating.boxShadow ? { boxShadow: floating.boxShadow } : {}),
-    };
-  };
-
-  const motionProps = () => {
-    const t = theme();
-    if (t.terminal || t.reducedMotion) return {};
-    return {
-      popupStartingStyle: { opacity: 0, scale: t.motion.scaleDropdownIn },
-      popupEndingStyle: { opacity: 0, scale: t.motion.scaleDropdownOut },
+      ...motionCfg().popupTransitionStyle,
     };
   };
 
   return (
     <BaseMenu
       presentation="auto"
-      {...motionProps()}
+      popupStartingStyle={motionCfg().popupStartingStyle}
+      popupEndingStyle={motionCfg().popupEndingStyle}
       {...rest}
       backdropStyle={[{ backgroundColor: theme().colors.scrim }, own.backdropStyle]}
       popupStyle={[popupBaseStyle(), own.popupStyle]}
@@ -151,7 +205,7 @@ export type MenuItemProps = Omit<BaseMenuItemProps, 'children'> & {
   children?: JSX.Element;
 };
 
-/** Styled menu row supporting icons, shortcuts, checkmarks, and destructive tone. */
+/** Styled menu row using concentric inner corners, floating surface states, and 36pt touch targets. */
 export function MenuItem(props: MenuItemProps): JSX.Element {
   const [own, rest] = split(props, [
     'label',
@@ -166,13 +220,17 @@ export function MenuItem(props: MenuItemProps): JSX.Element {
     'accessibilityLabel',
   ]);
   const theme = () => useResolvedTheme();
+  const shared = useUiShared();
   const isDanger = () => Boolean(rest.destructive);
-
-  const labelColor = () => {
-    const c = theme().colors;
-    if (rest.disabled) return c.muted;
-    return isDanger() ? c.danger : c.text;
-  };
+  const itemRecipe = () =>
+    resolveMenuItemRecipe(theme(), {
+      destructive: isDanger(),
+      disabled: Boolean(rest.disabled),
+      popupPadding: 4,
+    });
+  const labelSize = () => theme().typography.fontSizes.secondary;
+  const detailSize = () => theme().typography.fontSizes.small;
+  const shortcutSize = () => theme().typography.fontSizes.caption;
 
   return (
     <BaseMenuItem
@@ -182,31 +240,18 @@ export function MenuItem(props: MenuItemProps): JSX.Element {
         {
           flexDirection: 'row',
           alignItems: 'center',
+          justifyContent: 'flex-start',
           gap: 8,
-          minHeight: theme().terminal ? 22 : 28,
+          minHeight: shared.isTouchIdiom() && !theme().terminal ? 36 : theme().terminal ? 22 : 28,
           paddingHorizontal: 8,
           paddingVertical: 4,
-          borderRadius: theme().terminal ? 0 : resolveCornerRadius(theme().look, { kind: 'row' }),
+          borderRadius: itemRecipe().rowRadius,
           ...(rest.disabled && !theme().terminal ? { opacity: 0.45 } : {}),
         },
         own.style,
       ]}
-      hoverStyle={
-        own.hoverStyle ?? {
-          backgroundColor:
-            isDanger() && !theme().terminal
-              ? withAlpha(theme().colors.danger, theme().dark ? 0.12 : 0.08)
-              : theme().surfaces.floating.states.hover,
-        }
-      }
-      activeStyle={
-        own.activeStyle ?? {
-          backgroundColor:
-            isDanger() && !theme().terminal
-              ? withAlpha(theme().colors.danger, theme().dark ? 0.18 : 0.13)
-              : theme().surfaces.floating.states.press,
-        }
-      }
+      hoverStyle={own.hoverStyle ?? { backgroundColor: itemRecipe().hoverBackgroundColor }}
+      activeStyle={own.activeStyle ?? { backgroundColor: itemRecipe().pressBackgroundColor }}
       focusVisibleStyle={
         own.focusVisibleStyle ??
         (theme().terminal
@@ -214,7 +259,7 @@ export function MenuItem(props: MenuItemProps): JSX.Element {
           : {
               outlineWidth: 2,
               outlineStyle: 'solid',
-              outlineColor: isDanger() ? theme().colors.danger : theme().states.focusRing,
+              outlineColor: isDanger() ? itemRecipe().labelColor : theme().states.focusRing,
               outlineOffset: -2,
             })
       }
@@ -224,19 +269,15 @@ export function MenuItem(props: MenuItemProps): JSX.Element {
       ) : (
         <>
           <If when={Boolean(own.icon)}>
-            <UiIcon
-              name={own.icon!}
-              size={14}
-              color={() => (isDanger() ? theme().colors.danger : theme().colors.secondary)}
-            />
+            <UiIcon name={own.icon!} size={14} color={() => itemRecipe().iconColor} />
           </If>
-          <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+          <View style={{ flexGrow: 1, flexShrink: 1, gap: 1 }}>
             <If when={own.label !== undefined}>
               <Text
                 style={{
-                  fontSize: theme().typography.fontSizes.secondary,
-                  lineHeight: 18,
-                  color: labelColor(),
+                  fontSize: labelSize(),
+                  lineHeight: proportionalLineHeight(labelSize(), theme().terminal),
+                  color: itemRecipe().labelColor,
                   numberOfLines: 1,
                 }}
               >
@@ -246,9 +287,9 @@ export function MenuItem(props: MenuItemProps): JSX.Element {
             <If when={Boolean(own.detail)}>
               <Text
                 style={{
-                  fontSize: theme().typography.fontSizes.small,
-                  lineHeight: 16,
-                  color: theme().colors.muted,
+                  fontSize: detailSize(),
+                  lineHeight: proportionalLineHeight(detailSize(), theme().terminal),
+                  color: theme().surfaces.floating.foregrounds.muted,
                   numberOfLines: 1,
                 }}
               >
@@ -259,16 +300,20 @@ export function MenuItem(props: MenuItemProps): JSX.Element {
           <If when={Boolean(own.shortcut)}>
             <Text
               style={{
-                fontSize: theme().typography.fontSizes.caption,
-                lineHeight: 14,
-                color: theme().colors.muted,
+                fontSize: shortcutSize(),
+                lineHeight: proportionalLineHeight(shortcutSize(), theme().terminal),
+                color: theme().surfaces.floating.foregrounds.muted,
               }}
             >
               {own.shortcut}
             </Text>
           </If>
           <If when={rest.checked === true}>
-            <UiIcon name="check" size={13} color={() => theme().colors.accentText} />
+            <UiIcon
+              name="check"
+              size={13}
+              color={() => theme().surfaces.floating.foregrounds.accentText}
+            />
           </If>
         </>
       )}

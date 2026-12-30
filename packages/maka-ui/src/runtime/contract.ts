@@ -28,7 +28,8 @@ import {
   presetLooks,
   resolveStateLayers,
   resolveTheme,
-  type Look,
+  resolveCornerRadius,
+  type CornerRadiusRole,
   type ResolvedTheme,
   type SemanticPalette,
   type StateOverlay,
@@ -106,9 +107,9 @@ export interface UiRuntimeToastOptions {
 }
 
 export interface UiRuntimeIconProps {
-  readonly size?: number | (() => number);
+  readonly size?: number;
   readonly color?: string | (() => string);
-  readonly filled?: boolean | (() => boolean);
+  readonly filled?: boolean;
 }
 
 export interface UiRuntimeOverlays<Element = unknown> {
@@ -375,6 +376,46 @@ function rebuildLegacySurface(
  * Resolves a full `ResolvedTheme` from any `UiRuntimeTheme`, supporting both modern UI roots
  * that expose `theme.resolved()` and legacy hosts that only provide `isDark/colors/radius/lineWidth`.
  */
+const LEGACY_RADIUS_RESOLVERS = new WeakMap<ResolvedTheme, (n: number) => number>();
+
+/**
+ * Resolves a corner radius for `role`, honoring a legacy `UiTheme.radius()` callback directly
+ * when the theme was synthesized from a legacy host without `resolved()`.
+ */
+export function resolveThemeCornerRadius(theme: ResolvedTheme, role: CornerRadiusRole): number {
+  const legacyRadius = LEGACY_RADIUS_RESOLVERS.get(theme);
+  if (!legacyRadius) {
+    return resolveCornerRadius(theme.look, role);
+  }
+  switch (role.kind) {
+    case 'control':
+      return theme.geometry.controlRadius;
+    case 'tooltip':
+      return legacyRadius(6);
+    case 'row':
+      return legacyRadius(8);
+    case 'group':
+    case 'sheet':
+    case 'floating':
+      return legacyRadius(12);
+    case 'modal':
+      return role.terminal ? MODAL_TERMINAL_RADIUS : theme.geometry.modalRadius;
+    case 'composer':
+      return legacyRadius(18);
+    case 'concentric':
+    case 'outerConcentric':
+    case 'capsule':
+      return resolveCornerRadius(theme.look, role);
+  }
+}
+
+/** Scales an explicit nominal radius through either the legacy host's `radius()` or the active Look. */
+export function resolveThemeNominalRadius(theme: ResolvedTheme, nominal: number): number {
+  if (theme.terminal) return 0;
+  const legacyRadius = LEGACY_RADIUS_RESOLVERS.get(theme);
+  return legacyRadius ? legacyRadius(nominal) : lookRadius(theme.look, nominal);
+}
+
 export function resolveThemeFromUiTheme(
   theme: UiRuntimeTheme | null | undefined,
   environment?: Partial<ThemeEnvironment>,
@@ -399,7 +440,6 @@ export function resolveThemeFromUiTheme(
   const lineWidth = theme.lineWidth();
   const controlRadius = base.terminal ? 8 : theme.radius(PILL);
   const modalRadius = base.terminal ? MODAL_TERMINAL_RADIUS : theme.radius(MODAL_RADIUS);
-  const sampleRadius = base.terminal ? 0 : theme.radius(8);
 
   const mergedColors: SemanticPalette = {
     ...base.colors,
@@ -499,21 +539,8 @@ export function resolveThemeFromUiTheme(
     ),
   };
 
-  const adaptedLook: Look = {
-    ...base.look,
-    cssVars: {
-      ...base.look.cssVars,
-      theme: {
-        ...base.look.cssVars.theme,
-        radius: sampleRadius,
-        'border-width': lineWidth,
-      },
-    },
-  };
-
-  return {
+  const resolved: ResolvedTheme = {
     ...base,
-    look: adaptedLook,
     dark,
     appearance: dark ? 'dark' : 'light',
     colors: mergedColors,
@@ -526,4 +553,8 @@ export function resolveThemeFromUiTheme(
       lineWidth,
     },
   };
+  if (!base.terminal) {
+    LEGACY_RADIUS_RESOLVERS.set(resolved, (n: number) => theme.radius(n));
+  }
+  return resolved;
 }
