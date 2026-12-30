@@ -765,3 +765,86 @@ async fn worker_delivery_matches_parallel_results_to_a_single_request_in_complet
     }
     fx.shutdown().await;
 }
+
+#[tokio::test]
+async fn worker_delivery_backlog_consumes_oldest_first_with_a_per_input_budget() {
+    use maka_agent_facts::durable::{FactId, RunId};
+    let (script, _, _) = Script::new();
+    let mock = mock_ai(script.clone(), |script, req, n| async move {
+        if let Some(batch) = req.messages.iter().rev().find_map(|message| {
+            message
+                .text
+                .split_once("<delivered_worker_answers>\n")?
+                .1
+                .split_once("\n</delivered_worker_answers>")
+                .map(|(data, _)| data.to_owned())
+        }) {
+            script.outputs.lock().await.push(batch);
+        }
+        tool_call(format!("sleep-{n}"), SLEEP, json!({}))
+    })
+    .await;
+    let fx = Boundary::open(mock, true).await;
+    let session = open_baka_on(&fx).await;
+    let mut entries = vec![];
+    for sequence in 1..=33u64 {
+        let run = RunId::new();
+        let worker = format!("job-{sequence}");
+        let result = BakaWorkerResult {
+            root_id: fx.owner.data_source.state_domain.clone(),
+            session_id: worker.clone(),
+            run_id: run,
+            title: worker.clone(),
+            dispatch_id: format!("task-{sequence}"),
+            row: maka_agent_facts::history::HistoryRowAddress::Live {
+                sequence: 1,
+                fact: FactId::new(),
+                item_index: 0,
+            },
+            through: 1,
+        };
+        let answer = json!({
+            "sequence":sequence,"at":100+sequence,"index":0,
+            "messageId":delivery::delivery_id(&worker,run),"turnId":"turn",
+            "workerResult":result,"text":"x".repeat(1024),
+        });
+        entries.push(Baka::mutation(message_key(&session, sequence), None, &answer).unwrap());
+        entries.push(
+            Baka::mutation(
+                format!("{}{session}/{sequence:020}", delivery::PENDING),
+                None,
+                &sequence,
+            )
+            .unwrap(),
+        );
+    }
+    entries.push(
+        Baka::mutation(
+            head_key(&session),
+            None,
+            &Head {
+                through: 33,
+                ..Head::default()
+            },
+        )
+        .unwrap(),
+    );
+    fx.owner.baka.storage.batch(entries).await.unwrap();
+    for question in ["first page", "remaining answers"] {
+        let sent = send_baka(&fx, &session, question).await;
+        fx.wait_done(&session, &sent).await;
+    }
+    let batches: Vec<Vec<Value>> = script
+        .all()
+        .await
+        .iter()
+        .filter_map(|s| serde_json::from_str(s).ok())
+        .collect();
+    assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [32, 1]);
+    for (i, item) in batches.iter().flatten().enumerate() {
+        assert_eq!(item["sequence"], i + 1);
+        assert_eq!(item.get("text").is_some(), i < 16 || i == 32);
+        assert!(item["read"]["messageId"].is_string());
+    }
+    fx.shutdown().await;
+}

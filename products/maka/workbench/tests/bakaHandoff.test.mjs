@@ -191,3 +191,40 @@ test('an unloaded worker before the last 100 messages blocks speculative tail re
   assert.equal(target(1, 1), null);
   assert.equal(target(1, undefined), tail.at(-1));
 });
+
+test('tail hydration reads just the missing worker without moving the previous page cursor', async (t) => {
+  const worker = { ...mixed, sequence: 1, turnId: 'old', workerResult: { title: 'Build' } };
+  const tail = Array.from({ length: 100 }, (_, i) => ({
+    ...mixed,
+    sequence: i + 2,
+    turnId: 'new',
+  }));
+  const reads = [];
+  const transcript = createBakaTranscriptCore(
+    {
+      async query(_endpoint, _method, input) {
+        const head = {
+          sessionId: 'current',
+          isBaka: true,
+          through: 101,
+          firstUnreadWorkerSequence: 1,
+        };
+        if (input.tail) return { ...head, messages: tail, nextBefore: 2 };
+        if (input.limit === 0) return { ...head, messages: [] };
+        reads.push(input);
+        return { ...head, messages: [worker] };
+      },
+    },
+    'previous',
+    () => {},
+  );
+  t.after(transcript.close);
+  await transcript.started;
+  assert.equal(transcript.latest().sequence, 101);
+  assert.deepEqual(transcript.forTurn('old'), [worker]);
+  assert.deepEqual(reads, [{ sessionId: 'previous', after: 0, limit: 1 }]);
+  assert.equal(transcript.hasMoreBefore(), true);
+  await transcript.loadOlder();
+  assert.equal(reads[1].before, 2);
+  assert.deepEqual(transcript.forTurn('old'), [worker]);
+});
