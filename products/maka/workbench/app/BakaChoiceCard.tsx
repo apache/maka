@@ -58,6 +58,7 @@ import {
 } from './bakaChoicesCore';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { Icon } from './Icon';
+import { resolveBakaDisplayName } from './bakaAppearance';
 import { tr } from './locale';
 import { hasOpenModalSurface } from './ModalDialog';
 import {
@@ -82,6 +83,7 @@ import {
   radius,
   stateLayer,
   textTooltip,
+  useBakaNavigation,
 } from './ui';
 
 export type BakaChoiceSubmitHandler = (
@@ -101,9 +103,16 @@ export function BakaChoiceCard(props: {
   onDismiss?: BakaChoiceDismissHandler;
   navigation?: () => BakaChoiceNavPosition | null;
   onNavigateChoice?: (target: BakaOpenChoiceLike) => void;
+  bakaName?: () => string;
   highlighted?: () => boolean;
   cardRef?: (node: ViewRef | null, previous?: ViewRef | null) => void;
 }) {
+  const bakaNavigation = useBakaNavigation();
+  const bakaDisplayName = () =>
+    resolveBakaDisplayName(
+      props.bakaName ? props.bakaName() : bakaNavigation?.work.appearance().displayName,
+      tr('Baka'),
+    );
   const draft = signal<BakaChoiceDraft>(createChoiceDraft());
   const submitting = signal(false);
   const dismissing = signal(false);
@@ -686,7 +695,7 @@ export function BakaChoiceCard(props: {
         const note = settled.dismissedBy === 'system' ? '' : (settled.note?.trim() ?? '');
         const settledLabel = dismissed
           ? settled.dismissedBy === 'baka'
-            ? tr('Dismissed by Baka')
+            ? tr('Dismissed by {name}', { name: bakaDisplayName() })
             : settled.dismissedBy === 'system'
               ? tr('Expired')
               : tr('Dismissed')

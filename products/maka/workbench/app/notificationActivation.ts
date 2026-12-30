@@ -100,12 +100,12 @@ export function resolveSessionWindowTitle(options: {
 }): string | null {
   const id = options.selectedSessionId;
   if (id === null) return null;
+  if (isKnownBakaSession(id, options.sources)) return options.labels.bakaTitle;
   if (options.activeHandle?.sessionId === id) {
     const liveTitle = options.activeHandle.title();
     if (liveTitle !== null) return liveTitle;
   }
   const known = findKnownSession(id, options.sources.catalogs);
   if (known?.title) return known.title;
-  if (isKnownBakaSession(id, options.sources)) return options.labels.bakaTitle;
   return known ? options.labels.untitledTitle : null;
 }

@@ -89,7 +89,11 @@ import {
   workbenchAvatar,
   type BakaSessionSnapshot,
 } from './bakaAvatarState';
-import { defaultBakaAppearance } from './bakaAppearance';
+import {
+  defaultBakaAppearance,
+  hasCustomBakaDisplayName,
+  resolveBakaDisplayName,
+} from './bakaAppearance';
 import { BakaSidebarAvatar } from './BakaSidebarAvatar';
 import { allocateSidebarSectionHeights, canHandOff } from './bakaWorkbenchCore';
 import { createSidebarWorkSection } from './BakaTaskBoard';
@@ -621,7 +625,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     });
   });
   const appearance = () => work?.appearance() ?? defaultBakaAppearance;
-  const bakaName = () => appearance().displayName || tr('Baka');
+  const bakaName = () => resolveBakaDisplayName(appearance().displayName, tr('Baka'));
   const bakaUnread = computed(() => {
     const fleet = props.fleet;
     if (!fleet) return unreadSummary().baka !== null && !bakaSelected();
@@ -1653,7 +1657,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     inputAction(props.newConversation, props.selected())();
   };
   const pendingLabel = () =>
-    appearance().displayName
+    hasCustomBakaDisplayName(appearance())
       ? `${bakaName()} · ${tr('{count} waiting on you', { count: pendingCount() })}`
       : tr('Baka tasks needing attention', { count: pendingCount() });
   const boardOpen = () =>
@@ -1957,7 +1961,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           >
             <Button
               accessibilityLabel={
-                appearance().displayName
+                hasCustomBakaDisplayName(appearance())
                   ? `${bakaName()} · ${bakaSubtitle()}`
                   : tr(bakaAvatarStatusKey(bakaAvatarState()))
               }

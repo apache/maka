@@ -18,6 +18,7 @@
  */
 
 import { computed, effect, Scroll, Text, View } from 'nsh';
+import { resolveBakaDisplayName } from './bakaAppearance';
 import { Icon } from './Icon';
 import type { BakaWorkbench, WorkItem } from './bakaWorkbench';
 import { canHandOff, sameSession, workRef } from './bakaWorkbenchCore';
@@ -76,7 +77,9 @@ export function BakaComputer(props: { work: BakaWorkbench; rootId: string }) {
 
 export function handoffLabel(work: BakaWorkbench, item: WorkItem) {
   return item.mode === 'direct'
-    ? tr('Hand back to {name}', { name: work.appearance().displayName || tr('Baka') })
+    ? tr('Hand back to {name}', {
+        name: resolveBakaDisplayName(work.appearance().displayName, tr('Baka')),
+      })
     : tr('Take over');
 }
 

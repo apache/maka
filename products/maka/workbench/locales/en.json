@@ -5340,5 +5340,11 @@
   "On-device audio stays local. Transcripts and your custom dictionary are sent to local connection {connection}.": "On-device audio stays local. Transcripts and your custom dictionary are sent to local connection {connection}.",
   "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.": "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.",
   "Remove fillers, resolve self-corrections, refine terms, and add punctuation. Falls back to raw text if unavailable.": "Remove fillers, resolve self-corrections, refine terms, and add punctuation. Falls back to raw text if unavailable.",
-  "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).": "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each)."
+  "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).": "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).",
+  "{name} did not reply this time": "{name} did not reply this time",
+  "Dismissed by {name}": "Dismissed by {name}",
+  "Open {name} alongside": "Open {name} alongside",
+  "Waiting for {name}": "Waiting for {name}",
+  "Findings handed to {name}": "Findings handed to {name}",
+  "Return to {name} on {computer} to send this task.": "Return to {name} on {computer} to send this task."
 }

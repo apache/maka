@@ -23,6 +23,7 @@ import {
   finishRequest,
   newRequests,
   notificationPress,
+  notificationSessionTitle,
   notificationSlot,
   pendingNotices,
   requestCategory,
@@ -157,4 +158,17 @@ test('iOS turn alerts skip history, replay and unfenced watches', () => {
   assert.deepEqual(end([ended(5), { sequence: 6, fact: { kind: 'opened' } }]), []);
   assert.deepEqual(end([ended(7), ended(8)]), [ended(8)]);
   assert.deepEqual(end([ended(8)]), []);
+});
+
+test('notificationSessionTitle uses custom Baka name for Baka sessions and falls back safely', () => {
+  assert.equal(
+    notificationSessionTitle('Baka', { isBaka: true, bakaDisplayName: '  Luna  ' }),
+    'Luna',
+  );
+  assert.equal(notificationSessionTitle('Baka', { isBaka: true, bakaDisplayName: '   ' }), 'Baka');
+  assert.equal(notificationSessionTitle('', { isBaka: true, bakaDisplayName: null }), 'Baka');
+  assert.equal(
+    notificationSessionTitle('  Deploy Fix  ', { isBaka: false, bakaDisplayName: 'Luna' }),
+    'Deploy Fix',
+  );
 });

@@ -46,6 +46,7 @@ import {
   workMember,
   workRef,
 } from './bakaWorkbenchCore';
+import { resolveBakaDisplayName } from './bakaAppearance';
 import {
   createBakaPanel,
   createBakaWorkCatalog,
@@ -3080,8 +3081,14 @@ function App(
       <>
         <If when={work.enabled() && work.sessionId() && canOpenBeside(bakaRef())}>
           <Button
-            accessibilityLabel={tr('Open Baka alongside')}
-            tooltip={textTooltip(() => tr('Open Baka alongside'))}
+            accessibilityLabel={tr('Open {name} alongside', {
+              name: resolveBakaDisplayName(work.appearance().displayName, tr('Baka')),
+            })}
+            tooltip={textTooltip(() =>
+              tr('Open {name} alongside', {
+                name: resolveBakaDisplayName(work.appearance().displayName, tr('Baka')),
+              }),
+            )}
             onPress={() => work.openBeside(bakaRef())}
             style={{
               ...controlStyle(),

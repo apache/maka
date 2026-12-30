@@ -5340,5 +5340,11 @@
   "On-device audio stays local. Transcripts and your custom dictionary are sent to local connection {connection}.": "L'audio sul dispositivo resta locale. Le trascrizioni e il dizionario personalizzato vengono inviati alla connessione locale {connection}.",
   "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.": "L'audio resta su questo dispositivo, ma le trascrizioni e il dizionario personalizzato vengono inviati a {connection} per la rifinitura.",
   "Remove fillers, resolve self-corrections, refine terms, and add punctuation. Falls back to raw text if unavailable.": "Rimuove intercalari, risolve autocorrezioni, rifinisce i termini e aggiunge la punteggiatura. Mantiene il testo grezzo se non disponibile.",
-  "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).": "Grafie preferite applicate dopo la trascrizione (un termine per riga, fino a {max} termini, {maxChars} caratteri ciascuno)."
+  "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).": "Grafie preferite applicate dopo la trascrizione (un termine per riga, fino a {max} termini, {maxChars} caratteri ciascuno).",
+  "{name} did not reply this time": "{name} non ha risposto stavolta",
+  "Dismissed by {name}": "Chiuso da {name}",
+  "Open {name} alongside": "Apri {name} a fianco",
+  "Waiting for {name}": "In attesa di {name}",
+  "Findings handed to {name}": "Risultati consegnati a {name}",
+  "Return to {name} on {computer} to send this task.": "Torna a {name} su {computer} per inviare questa attività."
 }

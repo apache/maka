@@ -19,6 +19,7 @@
 
 import { computed, effect, List, platform, reduceMotion, signal, Text, untracked, View } from 'nsh';
 import { MenuItem, MenuSeparator } from 'nsh/base';
+import { resolveBakaDisplayName } from './bakaAppearance';
 import { handoffLabel } from './BakaTaskHeader';
 import type { BakaWorkbench, WorkItem } from './bakaWorkbench';
 import {
@@ -542,7 +543,7 @@ function WorkBucketList(props: {
 
 export function BakaTaskBoard(props: { work: BakaWorkbench; visible?: () => boolean }) {
   const { work } = props;
-  const name = () => work.appearance().displayName || tr('Baka');
+  const name = () => resolveBakaDisplayName(work.appearance().displayName, tr('Baka'));
   const toggleBucket = (bucket: WorkBucket) => {
     animateDisclosure();
     work.toggleBoardBucket(bucket);

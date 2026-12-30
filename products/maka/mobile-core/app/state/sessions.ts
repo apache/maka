@@ -47,6 +47,7 @@ import {
 } from 'nsh';
 import {
   hasAgentEndpoint,
+  hasSettingsEndpoint,
   takeSessionHead,
   hostMutate,
   hostQuery,
@@ -119,7 +120,9 @@ type SessionWindow =
 
 const sessionsByHost = signal<Record<string, SessionWindow>>({});
 type BakaOutbox = ServiceMethods['agent']['bakaOutbox']['output'];
+type AssistantPreferences = ServiceMethods['settings']['assistantPreferences']['output'];
 const bakasByHost = signal<Record<string, BakaHead>>({});
+const bakaDisplayNameByHost = signal<Record<string, string | null>>({});
 const bakaWorkItemsByHost = signal<Record<string, BakaWorkHostState>>({});
 const knownBakaSessionsByHost = signal<Record<string, ReadonlySet<string>>>({});
 
@@ -262,6 +265,10 @@ export function isKnownHostBakaSession(rootId: string, sessionId: string): boole
   return (
     isHostBakaSession(rootId, sessionId) || !!knownBakaSessionsByHost()[rootId]?.has(sessionId)
   );
+}
+
+export function hostBakaDisplayName(rootId: string): string | null {
+  return bakaDisplayNameByHost()[rootId] ?? null;
 }
 
 // A missing live head is unknown; a live head without an active session needs an explicit open.
@@ -421,6 +428,7 @@ interface SessionSubscription {
   catalogWatchError: Signal<string | null>;
   stopBaka: HostWatch;
   stopBakaWork: HostWatch;
+  stopBakaAppearance?: HostWatch;
   headRequest?: { watchRevision?: string };
   bakaRequest?: object;
   bakaWorkRequest?: object;
@@ -1014,6 +1022,7 @@ export async function refreshHostSessions(
   if (retry) {
     sub.stopCatalog?.retry();
     sub.stopBakaWork.retry();
+    sub.stopBakaAppearance?.retry();
     void refreshJoinedRooms(rootId);
   }
   const request: NonNullable<SessionSubscription['headRequest']> = {};
@@ -1714,6 +1723,7 @@ export function startSessionsStore() {
       sub.stopCatalog?.setAvailable(available);
       sub.stopBaka.setAvailable(available);
       sub.stopBakaWork.setAvailable(available);
+      sub.stopBakaAppearance?.setAvailable(available);
     }
   });
 
@@ -1728,6 +1738,7 @@ export function startSessionsStore() {
       sub.stopCatalog?.();
       sub.stopBaka();
       sub.stopBakaWork();
+      sub.stopBakaAppearance?.();
       const window = untracked(() => sessionsByHost()[rootId]);
       if (window?.kind === 'extending' || window?.kind === 'loadingHead') {
         setWindow(rootId, {
@@ -1743,13 +1754,12 @@ export function startSessionsStore() {
     pruneForgottenHosts(pendingHeads, saved);
     pruneForgottenHosts(sessionsByHost, saved);
     pruneForgottenHosts(bakasByHost, saved);
+    pruneForgottenHosts(bakaDisplayNameByHost, saved);
     pruneForgottenHosts(bakaWorkItemsByHost, saved);
     pruneForgottenHosts(knownBakaSessionsByHost, saved);
     pruneForgottenHosts(joinedByHost, saved);
-    for (const {
-      host,
-      connection: { generation },
-    } of current) {
+    for (const { host, connection } of current) {
+      const { generation } = connection;
       const { rootId, hostName } = host;
       const existing = activeSubscriptions.get(rootId);
       if (existing) {
@@ -1792,6 +1802,24 @@ export function startSessionsStore() {
             console.warn('Could not watch Baka work items', cause);
           },
         ),
+        stopBakaAppearance: hasSettingsEndpoint(connection)
+          ? watchHost<AssistantPreferences>(
+              rootId,
+              generation,
+              'bakaAppearance:' + rootId + ':' + ++subSeq,
+              'watchAssistantPreferences',
+              {},
+              (prefs) => {
+                const next = prefs.bakaAppearance?.displayName?.trim() || null;
+                if (untracked(bakaDisplayNameByHost)[rootId] !== next) {
+                  bakaDisplayNameByHost.update((prev) => ({ ...prev, [rootId]: next }));
+                }
+              },
+              (cause) => console.warn('Could not watch Baka appearance', cause),
+              undefined,
+              'settings',
+            )
+          : undefined,
       };
       activeSubscriptions.set(rootId, sub);
       watchSessionCatalog(rootId, hostName, sub);

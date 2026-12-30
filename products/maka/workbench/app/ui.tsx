@@ -39,6 +39,7 @@ import {
 } from 'nsh';
 import type { ScopedSessionRef } from './scopedRoots';
 import { BakaComputer, BakaTaskActions, BakaMemberStrip } from './BakaTaskHeader';
+import { resolveBakaDisplayName } from './bakaAppearance';
 import type { BakaWorkbench } from './bakaWorkbench';
 import { Icon } from './Icon';
 import { CONTROL_RADIUS } from './sideCardLayout';
@@ -2439,25 +2440,31 @@ export function Header(props: {
       <If
         when={desktop && !props.backToChat && taskView() && (work!.selected() === null || task())}
       >
-        <Button
-          accessibilityLabel={tr('Back to Baka')}
-          tooltip={textTooltip(() => tr('Back to Baka'), 'bottom')}
-          disabled={!work!.online(work!.managerRootId())}
-          onPress={() => work!.openBaka()}
-          style={{
-            ...iconStyle(),
-            width: 'auto',
-            flexDirection: 'row',
-            paddingHorizontal: 6,
-            gap: 4,
-          }}
-          focusStyle={quietFocusStyle()}
-          hoverStyle={quietHoverStyle()}
-          activeStyle={quietActiveStyle()}
-        >
-          <Icon name="back" size={16} color={C.secondary} />
-          <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Baka')}</Text>
-        </Button>
+        {() => {
+          const bakaName = () => resolveBakaDisplayName(work!.appearance().displayName, tr('Baka'));
+          const backLabel = () => tr('Back to {name}', { name: bakaName() });
+          return (
+            <Button
+              accessibilityLabel={backLabel()}
+              tooltip={textTooltip(backLabel, 'bottom')}
+              disabled={!work!.online(work!.managerRootId())}
+              onPress={() => work!.openBaka()}
+              style={{
+                ...iconStyle(),
+                width: 'auto',
+                flexDirection: 'row',
+                paddingHorizontal: 6,
+                gap: 4,
+              }}
+              focusStyle={quietFocusStyle()}
+              hoverStyle={quietHoverStyle()}
+              activeStyle={quietActiveStyle()}
+            >
+              <Icon name="back" size={16} color={C.secondary} />
+              <Text style={{ ...captionTextStyle, color: C.secondary }}>{bakaName()}</Text>
+            </Button>
+          );
+        }}
       </If>
       <If
         when={!task() && Boolean(props.titleSlot)}

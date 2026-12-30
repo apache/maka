@@ -193,3 +193,19 @@ export function finishRequest(
     return { kind: 'view', review: { item: { ...item, record }, binding } } as const;
   return { kind: 'remind', item, category, notice: { requestId, later: true } } as const;
 }
+
+export function notificationSessionTitle(
+  sessionTitle: string,
+  options?: {
+    readonly isBaka?: boolean;
+    readonly bakaDisplayName?: string | null;
+    readonly defaultBakaName?: string;
+  },
+): string {
+  if (options?.isBaka) {
+    const custom = options.bakaDisplayName?.trim();
+    if (custom) return custom;
+    return sessionTitle.trim() || options.defaultBakaName?.trim() || 'Baka';
+  }
+  return sessionTitle.trim();
+}

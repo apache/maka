@@ -5340,5 +5340,11 @@
   "On-device audio stays local. Transcripts and your custom dictionary are sent to local connection {connection}.": "本地音频仅在本机处理；转写文本与自定义词典将发送到本地连接 {connection} 进行润色。",
   "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.": "音频仍仅在本机处理，但转写文本与完整自定义词典将发送到 {connection} 进行润色。",
   "Remove fillers, resolve self-corrections, refine terms, and add punctuation. Falls back to raw text if unavailable.": "去除口癖、整理自我改口、修正专有名词并补全标点；不可用时自动保留原始转写。",
-  "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).": "转写后用于纠偏的首选拼写（每行一个词条，最多 {max} 条，每条最多 {maxChars} 个字符）。"
+  "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).": "转写后用于纠偏的首选拼写（每行一个词条，最多 {max} 条，每条最多 {maxChars} 个字符）。",
+  "{name} did not reply this time": "{name} 这一轮没有回复",
+  "Dismissed by {name}": "{name} 已关闭",
+  "Open {name} alongside": "在旁边打开 {name}",
+  "Waiting for {name}": "等待 {name} 接收",
+  "Findings handed to {name}": "发现已交给 {name}",
+  "Return to {name} on {computer} to send this task.": "请切回 {computer} 上的 {name}，再发送这个任务。"
 }

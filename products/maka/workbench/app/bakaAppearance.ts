@@ -28,3 +28,17 @@ export const defaultBakaAppearance: BakaAppearance = {
   showCapsuleAvatar: true,
   avatar: { kind: 'preset', shape: 'classic', color: 'sky' },
 };
+
+export function resolveBakaDisplayName(
+  displayName: string | null | undefined,
+  fallback: string,
+): string {
+  const trimmed = displayName?.trim();
+  return trimmed ? trimmed : fallback;
+}
+
+export function hasCustomBakaDisplayName(
+  appearance: Pick<BakaAppearance, 'displayName'> | null | undefined,
+): boolean {
+  return Boolean(appearance?.displayName?.trim());
+}

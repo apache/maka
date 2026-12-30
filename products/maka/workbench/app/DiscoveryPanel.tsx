@@ -43,6 +43,7 @@ import type {
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { appUpdater } from './appUpdater';
 import type { Host } from './host';
+import { resolveBakaDisplayName } from './bakaAppearance';
 import { currentLocale, tr, type MessageKey } from './locale';
 import { createText, errorText, UiError, renderText, message } from './text';
 import {
@@ -276,6 +277,9 @@ export function DiscoveryWorkspace(props: WorkspaceProps) {
 export function DiscoveryDialog(
   props: (Props & { close(): void; workspace?: false }) | (WorkspaceProps & { workspace: true }),
 ) {
+  const navigation = useBakaNavigation();
+  const bakaName = () =>
+    resolveBakaDisplayName(navigation?.work.appearance(props.host.rootId).displayName, tr('Baka'));
   const narrow = () => props.workspace || windowSize().width < 440;
   const timeFormat = new Intl.DateTimeFormat(currentLocale(), {
     month: '2-digit',
@@ -1114,7 +1118,11 @@ export function DiscoveryDialog(
             ]}
           >
             <View style={formRow}>
-              <Text style={{ ...formLabel(), fontWeight: fontWeights.medium }}>{tr(state())}</Text>
+              <Text style={{ ...formLabel(), fontWeight: fontWeights.medium }}>
+                {state() === 'Discovery delivering'
+                  ? tr('Waiting for {name}', { name: bakaName() })
+                  : tr(state())}
+              </Text>
               <Menu
                 align="end"
                 offset={4}
@@ -1155,7 +1163,13 @@ export function DiscoveryDialog(
               style={{ ...captionTextStyle, color: C.secondary, fontVariant: ['tabular-nums'] }}
             >
               {tr('Discovery last check')}:{' '}
-              {last() ? time(last()?.at) + ' · ' + tr(outcome()) : tr('Discovery no history')}
+              {last()
+                ? time(last()?.at) +
+                  ' · ' +
+                  (outcome() === 'Discovery reported'
+                    ? tr('Findings handed to {name}', { name: bakaName() })
+                    : tr(outcome()))
+                : tr('Discovery no history')}
             </Text>
             <If when={narrow()}>
               <Text style={{ ...captionTextStyle, color: C.secondary }}>

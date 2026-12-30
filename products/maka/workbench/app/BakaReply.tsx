@@ -69,7 +69,7 @@ import { Icon } from './Icon';
 import { BakaComputer } from './BakaTaskHeader';
 import type { ScopedSessionRef } from './scopedRoots';
 import { BakaAvatarView } from './BakaSidebarAvatar';
-import { defaultBakaAppearance } from './bakaAppearance';
+import { defaultBakaAppearance, resolveBakaDisplayName } from './bakaAppearance';
 import { useHost } from './host';
 export { BakaWorking } from './BakaWorking';
 import { splitSpecMarkdown, type SpecRetryControl } from './spec/session.ts';
@@ -254,7 +254,7 @@ export function BakaReplyHeader(
       hasTrailing: hasTrailing(),
     }),
   );
-  const name = () => appearance().displayName || tr('Baka');
+  const name = () => resolveBakaDisplayName(appearance().displayName, tr('Baka'));
   return (
     <View
       onLayout={({ bounds }) => {
@@ -394,6 +394,10 @@ export function BakaReply(props: {
   registerChoiceCardRef?: (key: string, node: ViewRef | null, previous?: ViewRef | null) => void;
   registerMessageRef?: (sequence: number, node: ViewRef | null, previous?: ViewRef | null) => void;
 }) {
+  const replyHost = useHost();
+  const replyWork = useBakaNavigation()?.work;
+  const replyBakaName = () =>
+    resolveBakaDisplayName(replyWork?.appearance(replyHost.rootId).displayName, tr('Baka'));
   const marked = signal<ReadonlySet<string>>(new Set());
   const segmentMatches = new Map<string, readonly string[]>();
   const sameIds = (a: readonly string[] | undefined, b: readonly string[]) =>
@@ -1013,6 +1017,7 @@ export function BakaReply(props: {
                           sessionId={props.sessionId}
                           sequence={message().sequence}
                           choices={() => message().choices!}
+                          bakaName={replyBakaName}
                           onSubmit={props.onSubmitChoice}
                           onDismiss={props.onDismissChoice}
                           navigation={

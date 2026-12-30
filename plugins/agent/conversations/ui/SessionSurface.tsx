@@ -160,6 +160,7 @@ import {
   type RecentModel,
 } from '../../../../products/maka/workbench/app/host';
 import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
+import { resolveBakaDisplayName } from '../../../../products/maka/workbench/app/bakaAppearance';
 import {
   bodyTextStyle,
   C,
@@ -171,6 +172,7 @@ import {
   inspectorLayoutTransition,
   radius,
   textTooltip,
+  useBakaNavigation,
   type BrowserHeader,
   isTouchIdiom,
 } from '../../../../products/maka/workbench/app/ui';
@@ -729,9 +731,16 @@ export function createConversationUi(
       untracked(() => void owner.refresh().catch(report));
     }
   });
+  const bakaNavigation = useBakaNavigation();
   const navigationFleet = signal<WorkspaceBrowserProps['fleet']>(undefined);
   const effectiveFleet = () =>
     navigationFleet() ?? (shell()?.fleet as WorkspaceBrowserProps['fleet']);
+  const bakaDisplayName = (targetRootId = host.rootId) =>
+    resolveBakaDisplayName(
+      (effectiveFleet()?.bakaWorkbench ?? bakaNavigation?.work)?.appearance(targetRootId)
+        .displayName,
+      tr('Baka'),
+    );
   const panelWork = () => {
     const work = effectiveFleet()?.bakaWorkbench;
     return !side && work?.enabled() && work.isBakaSelected() && work.managerRootId() === host.rootId
@@ -782,7 +791,8 @@ export function createConversationUi(
     const computer = work.computerName(manager);
     if (!work.online(manager)) return tr('{computer} is offline', { computer });
     if (manager !== work.managerRootId())
-      return tr('Return to Baka on {computer} to send this task.', {
+      return tr('Return to {name} on {computer} to send this task.', {
+        name: bakaDisplayName(manager),
         computer,
       });
     if (!work.enabled() || !work.online(host.rootId)) return tr('The computer is unavailable.');
@@ -1132,6 +1142,7 @@ export function createConversationUi(
       host,
       () => shell()?.roomDirectory,
       () => bakaSession() ?? null,
+      () => bakaDisplayName(),
     ),
   );
   const composerSession = computed(() => cachedComposerSession(handle()));
@@ -2181,6 +2192,7 @@ export function createConversationUi(
         { kind: 'draft', workspace },
         () => shell()?.roomDirectory,
         () => bakaSession() ?? null,
+        () => bakaDisplayName(),
       ),
       draft: pendingText,
       workspace: pendingWorkspaceLabel,
@@ -3373,6 +3385,7 @@ export function createConversationUi(
       watchNotifications({
         sessions: notificationSessions,
         baka: bakaHead,
+        bakaName: () => bakaDisplayName(),
         viewing: (id) => viewing(id) || window.sideViewing(id),
         rootId: host.rootId,
         async readSession(sessionId) {
@@ -4408,7 +4421,7 @@ export function createConversationUi(
             activeHandle: handle(),
             sources: knownSessionSources,
             labels: {
-              bakaTitle: tr('Baka'),
+              bakaTitle: bakaDisplayName(),
               untitledTitle: tr('Untitled conversation'),
             },
           }),
@@ -5399,10 +5412,10 @@ export function createConversationUi(
                                     { numberOfLines: 1, textOverflow: 'ellipsis' },
                                   ]}
                                 >
-                                  {tr('Baka')}
+                                  {bakaDisplayName()}
                                 </Text>
                                 <ComputerSwitcher
-                                  title={tr('Baka')}
+                                  title={bakaDisplayName()}
                                   testID="baka-computer-switcher"
                                   roots={() => effectiveFleet()?.roots() ?? []}
                                   wslEnvs={() => effectiveFleet()?.wslEnvs() ?? []}
@@ -5771,7 +5784,7 @@ export function createConversationUi(
                   messageTarget={() => {
                     const pane = shell();
                     if (!pane?.closePane && !pane?.besideSessionIds?.().length) return null;
-                    return isBakaSession() ? tr('Baka') : (handle()?.title() ?? null);
+                    return isBakaSession() ? bakaDisplayName() : (handle()?.title() ?? null);
                   }}
                   dropFiles={(drop) => {
                     dropFiles = drop;
@@ -6426,6 +6439,7 @@ function projectComposerCompletion(
   target: AgentCompletionTarget,
   roomDirectory?: () => ConversationShell['roomDirectory'] | undefined,
   currentBakaSessionId?: () => string | null,
+  bakaTitle?: () => string,
 ): ComposerCompletionSource {
   const placeholderBakaCandidate = (options: {
     id: string;
@@ -6436,7 +6450,7 @@ function projectComposerCompletion(
     ({
       id: options.id,
       kind: 'agent',
-      title: tr('Baka'),
+      title: resolveBakaDisplayName(bakaTitle?.(), tr('Baka')),
       updatedAt: 0,
       pinned: false,
       activity: 'idle',
@@ -6572,6 +6586,7 @@ function projectComposerSession(
   host: Host,
   roomDirectory?: () => ConversationShell['roomDirectory'] | undefined,
   currentBakaSessionId?: () => string | null,
+  bakaTitle?: () => string,
 ): ComposerSession<JSX.Element> {
   return {
     sessionId: owner.sessionId,
@@ -6586,6 +6601,7 @@ function projectComposerSession(
       { kind: 'session', sessionId: owner.sessionId },
       roomDirectory,
       currentBakaSessionId,
+      bakaTitle,
     ),
     checklist: {
       read: (offset, limit) =>

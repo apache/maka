@@ -22,6 +22,7 @@ import test from 'node:test';
 import {
   encodeNotificationTarget,
   parseNotificationTarget,
+  resolveSessionWindowTitle,
 } from '../app/notificationActivation.ts';
 
 test('notification targets preserve host identity and special characters', () => {
@@ -48,4 +49,43 @@ test('notification presses reject unscoped and malformed targets', () => {
   ]) {
     assert.equal(parseNotificationTarget(id), null, id);
   }
+});
+
+test('resolveSessionWindowTitle prefers custom Baka title over stored session title', () => {
+  const sources = {
+    catalogs: [
+      () => [
+        { id: 'baka-1', kind: 'agent', title: 'Baka' },
+        { id: 's-2', kind: 'agent', title: 'Sprint Plan' },
+      ],
+    ],
+    bakaSessionId: () => 'baka-1',
+  };
+  assert.equal(
+    resolveSessionWindowTitle({
+      selectedSessionId: 'baka-1',
+      activeHandle: { sessionId: 'baka-1', title: () => 'Baka' },
+      sources,
+      labels: { bakaTitle: 'Luna', untitledTitle: 'Untitled conversation' },
+    }),
+    'Luna',
+  );
+  assert.equal(
+    resolveSessionWindowTitle({
+      selectedSessionId: 'baka-1',
+      activeHandle: { sessionId: 'baka-1', title: () => 'Baka' },
+      sources,
+      labels: { bakaTitle: 'Baka', untitledTitle: 'Untitled conversation' },
+    }),
+    'Baka',
+  );
+  assert.equal(
+    resolveSessionWindowTitle({
+      selectedSessionId: 's-2',
+      activeHandle: null,
+      sources,
+      labels: { bakaTitle: 'Luna', untitledTitle: 'Untitled conversation' },
+    }),
+    'Sprint Plan',
+  );
 });

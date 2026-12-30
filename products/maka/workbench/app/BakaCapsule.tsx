@@ -21,6 +21,7 @@ import { computed, platform, Scroll, signal, Text, View, windowSize } from 'nsh'
 import { Popover, Presence } from 'nsh/base';
 import { type BakaSessionSnapshot, visualState, workbenchAvatar } from './bakaAvatarState';
 import { bakaCapsuleColors, bakaCapsuleLayout } from './bakaCapsuleLayout';
+import { resolveBakaDisplayName } from './bakaAppearance';
 import { BakaAppearancePanel } from './BakaAppearancePanel';
 import { BakaRestartDialog } from './BakaRestart';
 import { BakaAvatarView } from './BakaSidebarAvatar';
@@ -150,7 +151,7 @@ export function BakaCapsule(props: {
       return { label: tr('Waiting on you'), color: C.warning };
     return null;
   });
-  const name = () => work.appearance(rootId).displayName || tr('Baka');
+  const name = () => resolveBakaDisplayName(work.appearance(rootId).displayName, tr('Baka'));
   const backLabel = () => tr('Back to {name}', { name: name() });
   const backParts = computed(() => {
     const [prefix, suffix] = tr('Back to {name}', { name: '{name}' }).split('{name}');

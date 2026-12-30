@@ -19,6 +19,11 @@
 
 import { cleanup, effect, Notifications, untracked } from 'nsh';
 import { encodeNotificationTarget, parseNotificationTarget } from './notificationActivation';
+import {
+  formatBakaOutboxNotification,
+  resolveNotificationBakaTitle,
+  resolveNotificationSessionTitle,
+} from './notificationCore';
 import { collapseNotificationPreview, formatNotificationPreview } from './notificationPreview';
 import type { Output } from './host';
 import type { BrowserSession } from './browsing';
@@ -51,11 +56,11 @@ export const collectUnread = collectUnreadCore;
 export type SessionDetail = Extract<Output<'agent', 'sessionRead'>, { session: unknown }>;
 type InteractionRecord = NonNullable<SessionDetail['pendingInteractions']>[number];
 
-type ReadyNotice = { kind: 'ready'; title: string; body: string };
+type BakaNotice = { kind: 'baka'; preview: string | null | undefined };
 type SessionNotice =
   | { kind: 'waiting' }
   | { kind: 'idle'; terminal?: BrowserSession['lastRunTerminal']; fallback?: BrowserSession };
-type Notice = ReadyNotice | SessionNotice;
+type Notice = BakaNotice | SessionNotice;
 
 const READ_TIMEOUT_MS = 2000;
 
@@ -80,14 +85,17 @@ function isRawJsonObject(raw: string): boolean {
 }
 
 function sessionTitle(
-  session: Pick<BrowserSession, 'title' | 'parentTitle' | 'branch'>,
+  session: Pick<BrowserSession, 'id' | 'title' | 'parentSessionId' | 'parentTitle' | 'branch'>,
   byId: ReadonlyMap<string, BrowserSession> | null,
+  bakaSessionId: string | null,
+  bakaTitle: string,
 ): string {
-  const base = session.title || tr('Untitled conversation');
-  const parent =
-    session.parentTitle?.trim() ||
-    (session.branch?.side ? byId?.get(session.branch.sessionId)?.title?.trim() : undefined);
-  return parent ? `${parent} › ${base}` : base;
+  return resolveNotificationSessionTitle(session, {
+    byId,
+    untitledTitle: tr('Untitled conversation'),
+    bakaSessionId,
+    bakaTitle,
+  });
 }
 
 function labeled(label: string, detail: string | null): string {
@@ -182,6 +190,7 @@ export function watchNotificationPress(open: (rootId: string, sessionId: string)
 export function watchNotifications(props: {
   sessions(): readonly BrowserSession[] | null;
   baka(): BakaHead | null;
+  bakaName?(): string | null | undefined;
   viewing(sessionId: string): boolean;
   rootId: string;
   readSession(sessionId: string): Promise<SessionDetail | null>;
@@ -203,6 +212,10 @@ export function watchNotifications(props: {
     pending.clear();
     cancelInFlight();
   });
+
+  function bakaTitle(): string {
+    return untracked(() => resolveNotificationBakaTitle(props.bakaName?.(), tr('Baka')));
+  }
 
   function show(sessionId: string, title: string, body: string) {
     const id = encodeNotificationTarget(props.rootId, sessionId);
@@ -234,16 +247,26 @@ export function watchNotifications(props: {
       cancel();
       if (props.viewing(id)) return;
       const current = seen?.get(id);
+      const bakaSessionId = lastBaka?.sessionId ?? null;
+      const currentBakaTitle = bakaTitle();
       if (current) {
         if (current.archived || current.activity !== notice.kind) return;
-        const formatted = formatNotice(notice, sessionTitle(current, seen), detail);
+        const formatted = formatNotice(
+          notice,
+          sessionTitle(current, seen, bakaSessionId, currentBakaTitle),
+          detail,
+        );
         if (formatted) show(id, formatted.title, formatted.body);
         return;
       }
       // A working session that finished without unread exits active_or_unread: confirm via detail.
       if (notice.kind !== 'idle' || !fallback || !detail) return;
       if (detail.session?.archived || detail.session?.activity === 'working') return;
-      const formatted = formatNotice(notice, sessionTitle(fallback, seen), detail);
+      const formatted = formatNotice(
+        notice,
+        sessionTitle(fallback, seen, bakaSessionId, currentBakaTitle),
+        detail,
+      );
       if (formatted) show(id, formatted.title, formatted.body);
     });
   }
@@ -254,8 +277,16 @@ export function watchNotifications(props: {
       if ((await Notifications.permission()) !== 'granted') return;
       for (const [id, notice] of pending) {
         if (props.viewing(id)) continue;
-        if (notice.kind === 'ready') show(id, notice.title, notice.body);
-        else resolveAndShow(id, notice, notice.kind === 'idle' ? notice.fallback : undefined);
+        if (notice.kind === 'baka') {
+          const formatted = formatBakaOutboxNotification(notice.preview, {
+            bakaName: untracked(() => props.bakaName?.()),
+            defaultBakaName: tr('Baka'),
+            fallbackBody: tr('Turn finished'),
+          });
+          show(id, formatted.title, formatted.body);
+        } else {
+          resolveAndShow(id, notice, notice.kind === 'idle' ? notice.fallback : undefined);
+        }
       }
     } catch (reason) {
       console.warn('Could not check notification permission:', reason);
@@ -354,9 +385,8 @@ export function watchNotifications(props: {
       if (head.enabled && !props.viewing(head.sessionId)) {
         if (connected && head.through > (prior?.through ?? 0)) {
           pending.set(head.sessionId, {
-            kind: 'ready',
-            title: tr('Baka'),
-            body: previewText(head.preview) ?? tr('Turn finished'),
+            kind: 'baka',
+            preview: head.preview,
           });
         } else if (queued.has(head.sessionId)) {
           pending.set(head.sessionId, queued.get(head.sessionId)!);

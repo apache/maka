@@ -39,9 +39,11 @@ import {
   showToast,
 } from './hostPool';
 import { inboxSnapshot, reliablePendingCount, type InboxItem } from './inbox';
+import { hostBakaDisplayName, isKnownHostBakaSession } from './sessions';
 import {
   categories,
   notificationBinding,
+  notificationSessionTitle,
   notificationSlot,
   notificationPress,
   finishRequest,
@@ -218,7 +220,12 @@ function notify(
       const host = hostById(rootId);
       if (!host || notificationBinding(host) !== binding) return close(key);
       const title =
-        !incognito && activeHostInfo(rootId)?.generation === generation ? sessionTitle.trim() : '';
+        !incognito && activeHostInfo(rootId)?.generation === generation
+          ? notificationSessionTitle(sessionTitle, {
+              isBaka: untracked(() => isKnownHostBakaSession(rootId, sessionId)),
+              bakaDisplayName: untracked(() => hostBakaDisplayName(rootId)),
+            })
+          : '';
       const body = [host.hostName, title].filter(Boolean).join(' · ');
       if (
         !(await Notifications.show({

@@ -176,6 +176,7 @@ import {
   type SendOperation,
   type ScopedHost,
 } from '../../../../products/maka/workbench/app/host';
+import { resolveBakaDisplayName } from '../../../../products/maka/workbench/app/bakaAppearance';
 import {
   Button,
   animateDisclosure,
@@ -193,6 +194,7 @@ import {
   readingMotion,
   inspectorPanelMotionProps,
   toolbarControlStyle,
+  useBakaNavigation,
   type BrowserHeader,
   fontWeights,
   lineWidth,
@@ -868,9 +870,11 @@ export function Conversation(props: ConversationProps) {
   const queued = signal<AgentQueue | null>(null);
   // Held messages wait for the user's next message; they do not keep the Session busy.
   const runnableQueued = () => queued()?.entries.some((entry) => entry.kind !== 'held') ?? false;
+  const bakaNavigation = useBakaNavigation();
+  const bakaDisplayName = () =>
+    resolveBakaDisplayName(bakaNavigation?.work.appearance(host.rootId).displayName, tr('Baka'));
   const title = signal<string | null>(null);
-  const displayTitle = () =>
-    props.bakaSession?.() === sessionId && !title() ? tr('Baka') : title();
+  const displayTitle = () => (props.bakaSession?.() === sessionId ? bakaDisplayName() : title());
   const parentSessionId = signal<string | null>(
     props.knownSession?.(sessionId)?.parentSessionId ?? null,
   );
@@ -5647,7 +5651,7 @@ export function Conversation(props: ConversationProps) {
   };
   const replyBakaMessage = (turnId: string, message: BakaTranscriptMessage): boolean => {
     if (!canEditDraft()) return false;
-    const built = replyToBakaMessage(message, sessionId, tr('Baka'), Date.now());
+    const built = replyToBakaMessage(message, sessionId, bakaDisplayName(), Date.now());
     if (!built) return false;
     const replyQuote = built.sourceTurnId ? built : { ...built, sourceTurnId: turnId };
     const result = setDraftReplyQuote(quotes(), replyQuote, restoringQuotes);
@@ -8943,7 +8947,7 @@ export function Conversation(props: ConversationProps) {
         if (item.kind === 'baka') {
           resolved.push(
             exportMessageFromBakaMessage(item.message, {
-              bakaLabel: tr('Baka'),
+              bakaLabel: bakaDisplayName(),
               conversationTitle,
             }),
           );
@@ -11266,7 +11270,9 @@ export function Conversation(props: ConversationProps) {
           />
         </If>
         <If when={entryKind() === 'bakaNote'}>
-          <BakaNote text={() => tr('Baka did not reply this time')} />
+          <BakaNote
+            text={() => tr('{name} did not reply this time', { name: bakaDisplayName() })}
+          />
         </If>
         <If when={entryKind() === 'baka'}>{renderBaka()}</If>
         <If when={entryKind() === 'row'}>{renderRow()}</If>
