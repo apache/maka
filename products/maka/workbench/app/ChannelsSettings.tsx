@@ -36,7 +36,7 @@ import { SettingsSkeleton } from './Loading';
 import { tr } from './locale';
 import { hasOpenModalSurface } from './ModalDialog';
 import { contributionTitle } from './plugins/context';
-import { useSettingsAnchorHighlight } from './SettingsAnchor';
+import { SettingsReadingPlaceProvider, useSettingsAnchorHighlight } from './SettingsAnchor';
 import {
   SettingsBody,
   SettingsButton,
@@ -275,14 +275,19 @@ export function ChannelsSettings(props: {
             <Each of={selected() ? [selected()!] : []} key={(item) => item.key}>
               {(item) => {
                 const key = item().key;
-                const view = props.runtime.render(item(), {
-                  sessionId: null,
-                  input: {
-                    settings: {
-                      attach: attachInner(key),
-                    },
-                  } satisfies SettingsPageInput<JSX.Element>,
-                });
+                // The channels share one page's place, which belongs to none of them.
+                const view = (
+                  <SettingsReadingPlaceProvider value={() => null}>
+                    {props.runtime.render(item(), {
+                      sessionId: null,
+                      input: {
+                        settings: {
+                          attach: attachInner(key),
+                        },
+                      } satisfies SettingsPageInput<JSX.Element>,
+                    })}
+                  </SettingsReadingPlaceProvider>
+                );
                 cleanup(() => {
                   if (mountedChannelKey() === key) mountedChannelKey.set(null);
                 });

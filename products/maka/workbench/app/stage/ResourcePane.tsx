@@ -448,46 +448,44 @@ export function ResourcePane(props: {
           gap: 4,
         }}
       >
-        <If when={resources.canGoBack() || resources.canGoForward()}>
-          <Button
-            accessibilityLabel={tr('Go back')}
-            tooltip={textTooltip(() => tr('Go back'), 'bottom')}
-            disabled={!resources.canGoBack()}
-            onPress={resources.goBack}
-            style={{
-              ...controlStyle(),
-              width: 28,
-              minHeight: 28,
-              height: 28,
-              paddingHorizontal: 0,
-              paddingVertical: 0,
-              alignItems: 'center',
-            }}
-            focusStyle={quietFocusStyle()}
-            disabledStyle={controlDisabledStyle}
-          >
-            <Icon name="back" size={14} color={C.secondary} />
-          </Button>
-          <Button
-            accessibilityLabel={tr('Go forward')}
-            tooltip={textTooltip(() => tr('Go forward'), 'bottom')}
-            disabled={!resources.canGoForward()}
-            onPress={resources.goForward}
-            style={{
-              ...controlStyle(),
-              width: 28,
-              minHeight: 28,
-              height: 28,
-              paddingHorizontal: 0,
-              paddingVertical: 0,
-              alignItems: 'center',
-            }}
-            focusStyle={quietFocusStyle()}
-            disabledStyle={controlDisabledStyle}
-          >
-            <Icon name="right" size={14} color={C.secondary} />
-          </Button>
-        </If>
+        <Button
+          accessibilityLabel={tr('Go back')}
+          tooltip={textTooltip(() => tr('Go back'), 'bottom')}
+          disabled={!resources.canGoBack()}
+          onPress={resources.goBack}
+          style={{
+            ...controlStyle(),
+            width: 28,
+            minHeight: 28,
+            height: 28,
+            paddingHorizontal: 0,
+            paddingVertical: 0,
+            alignItems: 'center',
+          }}
+          focusStyle={quietFocusStyle()}
+          disabledStyle={controlDisabledStyle}
+        >
+          <Icon name="back" size={14} color={C.secondary} />
+        </Button>
+        <Button
+          accessibilityLabel={tr('Go forward')}
+          tooltip={textTooltip(() => tr('Go forward'), 'bottom')}
+          disabled={!resources.canGoForward()}
+          onPress={resources.goForward}
+          style={{
+            ...controlStyle(),
+            width: 28,
+            minHeight: 28,
+            height: 28,
+            paddingHorizontal: 0,
+            paddingVertical: 0,
+            alignItems: 'center',
+          }}
+          focusStyle={quietFocusStyle()}
+          disabledStyle={controlDisabledStyle}
+        >
+          <Icon name="right" size={14} color={C.secondary} />
+        </Button>
 
         <Scroll
           horizontal
@@ -1057,8 +1055,24 @@ export function ResourcePane(props: {
       </If>
 
       {/* Workspace Files Browser */}
-      <If when={resources.active() === 'files'}>
-        <View style={{ flex: 1, minHeight: 0, padding: 8 }}>
+      <If when={resources.openSections().includes('files')}>
+        <View
+          // Without a size the list would lose its place, so another tab covers it instead.
+          style={{
+            padding: 8,
+            ...(resources.active() === 'files'
+              ? { flex: 1, minHeight: 0 }
+              : {
+                  position: 'absolute',
+                  top: PANEL_HEADER_HEIGHT,
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  visibility: 'hidden',
+                  pointerEvents: 'none',
+                }),
+          }}
+        >
           <WorkspaceFiles model={resources.files} dragFile={dragFile} />
         </View>
       </If>
@@ -1241,6 +1255,7 @@ export function ResourcePane(props: {
                 sessionId={current.sessionId}
                 repo={current.repo}
                 number={current.number}
+                shown={current.shown}
                 reviewStore={resources.reviewStore}
                 canPrompt={resources.canPrompt}
                 deliverPrompt={(text, mode) =>

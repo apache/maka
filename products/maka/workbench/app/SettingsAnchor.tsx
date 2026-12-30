@@ -18,21 +18,31 @@
  */
 
 import { context, signal, effect, cleanup, View, type JSX, type ViewRef } from 'nsh';
+import type { ReadingPlace } from './readingPlace';
 import { C, radius } from './ui';
 
 export type AnchorRequest = { id: string; finish(): void };
 type AnchorContext = () => AnchorRequest | null;
 type AnchorHighlightContext = (id: string | null) => void;
+type ReadingPlaceContext = () => ReadingPlace | null;
 // Plugins can bundle their own copy of this component in the shared UI VM.
 const slot = Symbol.for('maka.settings.anchor-context');
 const highlightSlot = Symbol.for('maka.settings.anchor-highlight-context');
+const placeSlot = Symbol.for('maka.settings.reading-place-context');
 const shared = globalThis as typeof globalThis & {
   [slot]?: ReturnType<typeof context<AnchorContext>>;
   [highlightSlot]?: ReturnType<typeof context<AnchorHighlightContext>>;
+  [placeSlot]?: ReturnType<typeof context<ReadingPlaceContext>>;
 };
 const target = (shared[slot] ??= context<AnchorContext>(() => null));
 const highlightTarget = (shared[highlightSlot] ??= context<AnchorHighlightContext>(() => {}));
+const placeTarget = (shared[placeSlot] ??= context<ReadingPlaceContext>(() => null));
 export const SettingsAnchorProvider = target.Provider;
+export const SettingsReadingPlaceProvider = placeTarget.Provider;
+/** The place of the page being drawn; null for a page that always starts at its top. */
+export function useSettingsReadingPlace() {
+  return placeTarget()();
+}
 export const SettingsAnchorHighlightProvider = highlightTarget.Provider;
 export function useSettingsAnchorHighlight() {
   return highlightTarget();
