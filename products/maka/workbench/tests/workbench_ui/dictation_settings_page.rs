@@ -45,6 +45,7 @@ struct DictationHostState {
     prompt: Option<String>,
     target_is_local: bool,
     target_local_model_id: Option<String>,
+    ort_not_installed: bool,
     polish_enabled: bool,
     polish_connection_id: Option<String>,
     polish_model_id: Option<String>,
@@ -345,24 +346,36 @@ impl DictationTestHost {
                 .target_local_model_id
                 .as_deref()
                 .unwrap_or("whisper-base-int8");
+            let ort_missing = state.ort_not_installed;
             return Ok(json!({
                 "assetsDir": "/tmp/maka-voice-assets",
                 "totalDiskBytes": 160_609_290u64,
                 "installedBytes": 160_609_290u64,
                 "stagingBytes": 0u64,
-                "ortRuntime": {
-                    "state": "configured",
-                    "ready": true,
-                    "loaded": false,
-                    "source": "asset",
-                    "managedAssetId": "onnxruntime",
-                    "detail": null
+                "ortRuntime": if ort_missing {
+                    json!({
+                        "state": "missing",
+                        "ready": false,
+                        "loaded": false,
+                        "source": "missing",
+                        "managedAssetId": "onnxruntime",
+                        "detail": "ONNX Runtime library is not installed"
+                    })
+                } else {
+                    json!({
+                        "state": "configured",
+                        "ready": true,
+                        "loaded": false,
+                        "source": "asset",
+                        "managedAssetId": "onnxruntime",
+                        "detail": null
+                    })
                 },
                 "localAsr": {
-                    "ready": true,
+                    "ready": !ort_missing,
                     "assetsReady": true,
-                    "ortReady": true,
-                    "blockedReason": null,
+                    "ortReady": !ort_missing,
+                    "blockedReason": if ort_missing { json!("local_runtime_missing") } else { Value::Null },
                     "detail": null,
                     "engine": "whisper",
                     "modelId": model_id
@@ -466,10 +479,10 @@ impl DictationTestHost {
                         "version": "1.22.0",
                         "license": "MIT",
                         "expectedBytes": 18_000_000u64,
-                        "installedBytes": 18_000_000u64,
-                        "downloadedBytes": 18_000_000u64,
-                        "state": "installed",
-                        "verified": true,
+                        "installedBytes": if ort_missing { 0u64 } else { 18_000_000u64 },
+                        "downloadedBytes": if ort_missing { 0u64 } else { 18_000_000u64 },
+                        "state": if ort_missing { "not_installed" } else { "installed" },
+                        "verified": !ort_missing,
                         "error": null
                     }
                 ]
@@ -1718,4 +1731,30 @@ fn dictation_on_device_whisper_small_tier_selects_and_displays_assets_and_ort() 
     );
     // ONNX Runtime row must remain visible for Whisper Small (same ORT backend as Whisper Base).
     assert!(app.shows("ONNX Runtime"));
+}
+
+#[test]
+fn dictation_on_device_whisper_small_shows_ort_install_entry_when_ort_missing() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("whisper-small-ort-missing-test:".into()),
+        revision: 1,
+        target_is_local: true,
+        target_local_model_id: Some("whisper-small-int8".into()),
+        ort_not_installed: true,
+        ..Default::default()
+    }));
+
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Whisper Small (CPU · Balanced quality)")
+        .unwrap();
+    // Even when ONNX Runtime is missing/unconfigured, selecting Whisper Small must keep
+    // the ONNX Runtime row and its Install entry visible (verifying isOnnxWhisperModelId).
+    app.wait_for("text:ONNX Runtime").unwrap();
+    app.wait_for(
+        "text:Not installed · Install the platform ONNX Runtime library or set ORT_DYLIB_PATH.",
+    )
+    .unwrap();
+    assert!(app.shows("Install"));
 }

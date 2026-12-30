@@ -31,7 +31,7 @@ use super::assets::{
 };
 use super::local_asr::{
     LocalWhisperEngine, inspect_local_asr_readiness, inspect_local_asr_readiness_from_statuses,
-    is_onnx_whisper_model_id, whisper_model_display_label,
+    is_onnx_whisper_model_id, notify_local_whisper_cache_reconcile, whisper_model_display_label,
 };
 use super::qwen3_asr::{
     Qwen3AsrEngine, cleanup_stale_qwen3_gguf_temps, qwen3_derived_gguf_path,
@@ -270,11 +270,14 @@ impl VoiceAssetsCoordinator {
     }
 
     pub fn unload_whisper_engine(&self) {
-        let mut whisper = self
-            .cached_whisper_engine
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *whisper = None;
+        {
+            let mut whisper = self
+                .cached_whisper_engine
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *whisper = None;
+        }
+        notify_local_whisper_cache_reconcile(None);
     }
 
     /// Release resident model weights when the user switches dictation target or local model.
@@ -298,16 +301,19 @@ impl VoiceAssetsCoordinator {
             self.unload_qwen3_engine();
         }
         let keep_whisper = active_local_model.filter(|id| is_onnx_whisper_model_id(id));
-        let mut whisper = self
-            .cached_whisper_engine
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if whisper
-            .as_ref()
-            .is_some_and(|(cached_id, _)| keep_whisper != Some(cached_id.as_str()))
         {
-            *whisper = None;
+            let mut whisper = self
+                .cached_whisper_engine
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if whisper
+                .as_ref()
+                .is_some_and(|(cached_id, _)| keep_whisper != Some(cached_id.as_str()))
+            {
+                *whisper = None;
+            }
         }
+        notify_local_whisper_cache_reconcile(keep_whisper);
     }
 
     fn invalidate_engine_cache(&self) {

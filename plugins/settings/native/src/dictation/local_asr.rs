@@ -41,7 +41,8 @@ use super::assets::{
 };
 use super::qwen3_asr::probe_qwen3_metal_support;
 use super::silero_vad::{
-    OrtRuntimeSource, ensure_ort_environment, inspect_ort_runtime, resolve_ort_dylib_path,
+    OrtRuntimeSource, ensure_ort_environment, inspect_ort_runtime,
+    resolve_ort_dylib_path_with_verification,
 };
 use super::streaming::{
     AudioChunk, PCM16_BYTES_PER_SAMPLE, TranscriptEvent, UtteranceRangeMs, VOICE_SAMPLE_RATE_HZ,
@@ -59,7 +60,8 @@ use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -376,11 +378,63 @@ pub fn resolve_whisper_asset_paths(
     resolve_whisper_asset_paths_for_model(assets, WHISPER_BASE_INT8_MODEL_ID)
 }
 
+type LocalWhisperCacheInvalidator = Arc<dyn Fn(Option<&str>) + Send + Sync>;
+
+static LOCAL_WHISPER_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn local_whisper_cache_invalidators() -> &'static Mutex<Vec<LocalWhisperCacheInvalidator>> {
+    static LISTENERS: OnceLock<Mutex<Vec<LocalWhisperCacheInvalidator>>> = OnceLock::new();
+    LISTENERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Monotonic invalidation epoch incremented whenever local Whisper assets or
+/// active dictation targets change in this process.
+pub fn local_whisper_cache_epoch() -> u64 {
+    LOCAL_WHISPER_CACHE_EPOCH.load(Ordering::Acquire)
+}
+
+/// Register a process-local cache invalidator invoked when `VoiceAssetsCoordinator`
+/// unloads or reconciles local Whisper engines. `keep_model_id` is `Some(id)` when a
+/// specific ONNX Whisper tier remains active, or `None` to evict all cached engines.
+pub fn register_local_whisper_cache_invalidator(listener: LocalWhisperCacheInvalidator) {
+    let mut guard = local_whisper_cache_invalidators()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.push(listener);
+}
+
+/// Broadcast a cache reconciliation/invalidation event to process-local streaming
+/// Whisper engine caches (such as the Workbench binding's resident engine cache).
+pub fn notify_local_whisper_cache_reconcile(keep_model_id: Option<&str>) {
+    LOCAL_WHISPER_CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
+    let listeners: Vec<LocalWhisperCacheInvalidator> = {
+        let guard = local_whisper_cache_invalidators()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clone()
+    };
+    for listener in listeners {
+        listener(keep_model_id);
+    }
+}
+
 /// Resolve SHA-256-verified local paths for the selected ONNX Whisper model tier
 /// (`whisper-base-int8` or `whisper-small-int8`) and the ONNX Runtime dylib.
 pub fn resolve_whisper_asset_paths_for_model(
     assets: &VoiceAssetManager,
     model_id: &str,
+) -> Result<WhisperAssetPaths, VoiceError> {
+    resolve_whisper_asset_paths_for_model_checked(assets, model_id, true)
+}
+
+/// Resolve local paths for the selected ONNX Whisper model tier, optionally skipping
+/// full SHA-256 reads (`verify_hashes = false`) so callers with a `FileStamp` cache
+/// can inspect metadata cheaply on hot paths and run full SHA-256 only on cold load
+/// or file change.
+pub fn resolve_whisper_asset_paths_for_model_checked(
+    assets: &VoiceAssetManager,
+    model_id: &str,
+    verify_hashes: bool,
 ) -> Result<WhisperAssetPaths, VoiceError> {
     let (encoder_id, decoder_id, tokens_id, model_label) = match model_id {
         WHISPER_BASE_INT8_MODEL_ID => (
@@ -402,13 +456,18 @@ pub fn resolve_whisper_asset_paths_for_model(
         }
     };
 
-    let resolve_verified = |asset_id: &str| -> Result<PathBuf, VoiceError> {
-        match assets.status(asset_id, true) {
+    let resolve_asset = |asset_id: &str| -> Result<PathBuf, VoiceError> {
+        match assets.status(asset_id, verify_hashes) {
             Ok(AssetInstallStatus::Installed {
                 path,
                 verified: true,
                 ..
             }) => Ok(path),
+            Ok(AssetInstallStatus::Installed {
+                path,
+                verified: false,
+                ..
+            }) if !verify_hashes => Ok(path),
             Ok(AssetInstallStatus::NotInstalled) => Err(VoiceError::Backend(format!(
                 "Local voice asset '{asset_id}' is not installed. Download {model_label} in Dictation settings."
             ))),
@@ -426,10 +485,11 @@ pub fn resolve_whisper_asset_paths_for_model(
         }
     };
 
-    let encoder_path = resolve_verified(encoder_id)?;
-    let decoder_path = resolve_verified(decoder_id)?;
-    let tokens_path = resolve_verified(tokens_id)?;
-    let ort_dylib_path = resolve_ort_dylib_path(assets).map_err(VoiceError::Backend)?;
+    let encoder_path = resolve_asset(encoder_id)?;
+    let decoder_path = resolve_asset(decoder_id)?;
+    let tokens_path = resolve_asset(tokens_id)?;
+    let ort_dylib_path = resolve_ort_dylib_path_with_verification(assets, verify_hashes)
+        .map_err(VoiceError::Backend)?;
 
     Ok(WhisperAssetPaths {
         encoder_path,
@@ -1828,6 +1888,12 @@ impl LocalAsrWorker {
         })
     }
 
+    /// Spawn a worker directly from SHA-256-verified `WhisperAssetPaths`, avoiding a
+    /// duplicate full-file hash scan when the caller already verified the assets on cold load.
+    pub fn from_verified_paths(paths: WhisperAssetPaths) -> Self {
+        Self::spawn_with_loader(move || WhisperTranscriber::from_paths(&paths))
+    }
+
     /// Spawn a worker backed by a retryable transcriber loader so transient
     /// initialization errors (such as missing runtime/assets later configured)
     /// recover cleanly on subsequent calls.
@@ -2100,6 +2166,20 @@ impl LocalWhisperEngine {
     ) -> Self {
         let model_id = model_id.into();
         let worker = LocalAsrWorker::from_asset_manager_for_model(assets, model_id.clone());
+        Self {
+            model_id,
+            worker,
+            partial_min_samples: DEFAULT_STREAMING_PARTIAL_MIN_SAMPLES,
+            partial_step_samples: DEFAULT_STREAMING_PARTIAL_STEP_SAMPLES,
+            async_partials: true,
+        }
+    }
+
+    /// Construct an engine from already SHA-256-verified paths so cold initialization
+    /// hashes model weights exactly once instead of repeating verification inside the worker.
+    pub fn from_verified_paths(model_id: impl Into<String>, paths: WhisperAssetPaths) -> Self {
+        let model_id = model_id.into();
+        let worker = LocalAsrWorker::from_verified_paths(paths);
         Self {
             model_id,
             worker,
@@ -4166,5 +4246,61 @@ mod tests {
         let elapsed_ms = started.elapsed().as_millis();
         eprintln!("REAL_WHISPER_OUTPUT ({elapsed_ms} ms): {text}");
         assert!(!text.trim().is_empty(), "transcript should be non-empty");
+    }
+
+    #[test]
+    #[ignore = "requires local ORT_DYLIB_PATH, downloaded Whisper Small INT8 ONNX assets, and MAKA_SMOKE_WAV"]
+    fn real_ort_whisper_small_int8_smoke_test() {
+        let ort_dylib =
+            PathBuf::from(std::env::var("ORT_DYLIB_PATH").expect("ORT_DYLIB_PATH must be set"));
+        let dir = PathBuf::from(
+            std::env::var("MAKA_WHISPER_SMALL_DIR")
+                .or_else(|_| std::env::var("MAKA_WHISPER_DIR"))
+                .expect("MAKA_WHISPER_SMALL_DIR or MAKA_WHISPER_DIR must be set"),
+        );
+        let wav_path =
+            PathBuf::from(std::env::var("MAKA_SMOKE_WAV").expect("MAKA_SMOKE_WAV must be set"));
+        let lang_hint = std::env::var("MAKA_SMOKE_LANG").ok();
+        let paths = WhisperAssetPaths {
+            encoder_path: dir.join("small-encoder.int8.onnx"),
+            decoder_path: dir.join("small-decoder.int8.onnx"),
+            tokens_path: dir.join("small-tokens.txt"),
+            ort_dylib_path: ort_dylib,
+        };
+        let wav = fs::read(&wav_path).expect("read smoke wav");
+        let pcm16 = decode_wav_to_16khz_mono_pcm16(&wav).expect("decode smoke wav");
+
+        let load_started = std::time::Instant::now();
+        let mut transcriber =
+            WhisperTranscriber::from_paths(&paths).expect("load OrtWhisperBackend (Small)");
+        let load_ms = load_started.elapsed().as_millis();
+
+        assert_eq!(transcriber.backend.config().n_text_layer, 12);
+        assert_eq!(transcriber.backend.config().n_text_state, 768);
+        assert_eq!(transcriber.backend.config().n_mels, 80);
+
+        let cold_infer_started = std::time::Instant::now();
+        let cold_text = transcriber
+            .transcribe_pcm16(&pcm16, lang_hint.as_deref(), &CancellationToken::new())
+            .expect("real whisper small cold transcription");
+        let cold_infer_ms = cold_infer_started.elapsed().as_millis();
+
+        let warm_infer_started = std::time::Instant::now();
+        let warm_text = transcriber
+            .transcribe_pcm16(&pcm16, lang_hint.as_deref(), &CancellationToken::new())
+            .expect("real whisper small warm transcription");
+        let warm_infer_ms = warm_infer_started.elapsed().as_millis();
+
+        eprintln!(
+            "REAL_WHISPER_SMALL_SMOKE: load={load_ms}ms, cold_infer={cold_infer_ms}ms, warm_infer={warm_infer_ms}ms, text={cold_text}"
+        );
+        assert!(
+            !cold_text.trim().is_empty(),
+            "transcript should be non-empty"
+        );
+        assert_eq!(
+            cold_text, warm_text,
+            "deterministic greedy decode must match on warm pass"
+        );
     }
 }
