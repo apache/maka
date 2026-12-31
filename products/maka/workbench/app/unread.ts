@@ -18,17 +18,20 @@
  */
 
 import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
-import { descendsFrom, hiddenInConversations } from './sessionNesting.ts';
+import {
+  type ChatLineage,
+  descendsFrom,
+  hiddenBakaWorker,
+  hiddenInConversations,
+} from './sessionNesting.ts';
 
-export type UnreadSessionLike = {
+export type UnreadSessionLike = ChatLineage & {
   id: string;
   archived?: boolean;
   hasUnread?: boolean;
   unreadCount?: number;
   muted?: boolean;
   tailMessageId?: string | null;
-  parentSessionId?: string | null;
-  ancestorIds?: readonly string[];
   pinned?: boolean;
   homeRoom?: AgentSession['homeRoom'];
   groupId?: string | null;
@@ -51,21 +54,15 @@ export type UnreadSummary<T extends UnreadSessionLike = UnreadSessionLike> = {
   count: number;
 };
 
-type SessionLineageLike = {
-  id: string;
-  parentSessionId?: string | null;
-  ancestorIds?: readonly string[];
-};
+type SessionLineageLike = ChatLineage & { id: string };
 
 export function isBakaFamilySession(
   session: SessionLineageLike,
   bakaSessionId: string | null | undefined,
   parents?: ReadonlyMap<string, string | null>,
 ): boolean {
-  if (!bakaSessionId) return false;
-  if (session.id === bakaSessionId || session.parentSessionId === bakaSessionId) return true;
-  if (session.ancestorIds?.includes(bakaSessionId)) return true;
-  if (!parents || !session.parentSessionId) return false;
+  if (session.id === bakaSessionId || hiddenBakaWorker(session, bakaSessionId)) return true;
+  if (!bakaSessionId || !parents || !session.parentSessionId || session.bakaChat) return false;
   return descendsFrom(session.id, bakaSessionId, parents, session.ancestorIds);
 }
 
@@ -90,7 +87,7 @@ export function filterNotificationSessions<T extends UnreadSessionLike>(
     if (session.activity === 'waiting') return true;
     return (
       !hiddenInConversations(session) &&
-      (session.parentSessionId == null || session.pinned === true)
+      (session.parentSessionId == null || session.bakaChat === true || session.pinned === true)
     );
   });
 }
@@ -115,6 +112,7 @@ export function collectUnread<T extends UnreadSessionLike>(
     if (isBakaFamilySession(session, bakaSessionId, parents)) continue;
     if (
       session.parentSessionId != null &&
+      !session.bakaChat &&
       session.pinned !== true &&
       session.activity !== 'waiting' &&
       session.groupId == null

@@ -509,6 +509,10 @@
       "plugins/agent/state/migrations/0128_room_plan_members.sql": {
         "version": 128,
         "sha384": "e33a05dcc8a2ebb7e6b277adeed08e0dc59b0ab27ae0a1bd4b329c167e4e8eac0b97ed5812ba2314f963754f8f9836de"
+      },
+      "plugins/agent/state/migrations/0129_detached_baka_chats.sql": {
+        "version": 129,
+        "sha384": "e9e6e4f1775d54d6e8c0d26081198922af263017ed99cf7e963192b1d900e9c23eaa3ea46cf2a7dda6e93ca9ebd8b27b"
       }
     },
     "checkpoint-repository": {

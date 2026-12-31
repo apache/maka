@@ -84,6 +84,7 @@ export type CatalogSession = Pick<
       | 'homeRoomSessionId'
       | 'parentSessionId'
       | 'ancestorIds'
+      | 'bakaChat'
     >
   >;
 export type CatalogProject = Pick<AgentProject, 'name' | 'path' | 'available' | 'archived'> & {

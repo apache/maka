@@ -1566,7 +1566,12 @@ export function ChatListScreen(props: {
     for (const item of filtered()) {
       const group = grouped || project ? projects.projectFor(item.session) : undefined;
       if (project && group?.key !== project.key) continue;
-      const tabs = chatTabMembership(item.session, searching);
+      const tabs = chatTabMembership(
+        item.session,
+        searching,
+        activeHostBakaSessionId(item.rootId),
+        hostBakaWorkItemForSession(item.rootId, item.session.id),
+      );
       if (tabs.attention) counts.attention++;
       if (tabs.unread) counts.unread++;
       if (!tabs[selected]) continue;

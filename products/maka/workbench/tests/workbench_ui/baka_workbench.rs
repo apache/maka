@@ -820,13 +820,16 @@ fn header_hands_control_back() {
             .matches("id:main >> role:button[Done]")
             .unwrap()
     );
+    let chat = "role:button[Open conversation Record for Release notes · Working]";
     app.press(TAKE).unwrap();
     app.wait_for(HAND_BACK).unwrap();
+    app.wait_for(chat).unwrap();
     assert!(app.screen().matches("id:main >> text:Manual").unwrap());
     assert!(!app.screen().matches(TAKE).unwrap());
     assert!(app.screen().selected(NOTES).unwrap());
     app.press(HAND_BACK).unwrap();
     app.wait_for(TAKE).unwrap();
+    app.wait_for_gone(chat, Duration::from_secs(2)).unwrap();
     assert!(!app.screen().matches(HAND_BACK).unwrap());
     assert!(!app.shows("Manual"));
 }

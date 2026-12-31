@@ -283,12 +283,16 @@ impl Owner {
         &self,
         worker: &str,
         revision: Option<u64>,
-        item_id: Option<&str>,
+        watch: &Watch,
+        archived: bool,
     ) -> Result<(), String> {
         let mut write = self.work_write()?;
+        if archived && watch.belongs_in_chats() {
+            write.promote_chats.push(worker.into());
+        }
         write.mutations = self
             .baka
-            .detach_mutations(worker, revision, item_id)
+            .detach_mutations(worker, revision, watch.work_item_id.as_deref())
             .await
             .map_err(|e| e.to_string())?;
         write
@@ -488,6 +492,8 @@ pub(in crate::owner) struct WorkWrite {
     choices_index: Option<(String, u64)>,
     manager: Option<String>,
     adopt_local: Option<String>,
+    promote_chats: Vec<String>,
+    catalog_changed: bool,
     mark_read: Option<(String, RunId)>,
     owner: maka_agent_facts::durable::RunOwner,
 }
@@ -539,13 +545,36 @@ impl Statement for WorkWrite {
         for operation in &self.outgoing {
             operation.insert(db, &self.owner, None)?;
         }
+        let mut mutations = self.mutations.clone();
+        for id in &self.promote_chats {
+            let key = format!("chat/{id}");
+            if self
+                .baka
+                .storage
+                .read_in_transaction(db, &key, &self.writer)?
+                .is_none()
+            {
+                mutations.push(Mutation {
+                    key,
+                    expected_revision: None,
+                    data: Data::Present(json!(true)),
+                });
+            }
+        }
         let result = self
             .baka
             .storage
-            .prepare_statement(self.mutations.clone(), &self.writer)?
+            .prepare_statement(mutations, &self.writer)?
             .execute(db)?;
         let mut changed = result.changed;
         let mut notification = result.notification.with_topic(CommitTopic::BakaWatches);
+        if self.catalog_changed || !self.promote_chats.is_empty() || self.adopt_local.is_some() {
+            db.execute(
+                "UPDATE agent_catalog_revision SET revision=revision+1 WHERE singleton=1",
+                [],
+            )?;
+            notification = notification.combine(Notification::METADATA);
+        }
         if let Some((worker, run)) = &self.mark_read
             && maka_agent_state::session_catalog::mark_worker_run_read_in_tx(db, worker, *run)?
         {
@@ -605,6 +634,8 @@ impl Owner {
             choices_index: None,
             manager: None,
             adopt_local: None,
+            promote_chats: Vec::new(),
+            catalog_changed: false,
             mark_read: None,
             owner: self.run_owner(),
         }
@@ -647,7 +678,9 @@ impl Owner {
                                     .map_err(RootError::InvalidTransition)?;
                                 self.stage_unbind(&mut write, manager, &worker, &watch)
                                     .map_err(RootError::InvalidTransition)?;
-                            } else if !watch.adopted && watch.mode == WorkMode::Delegated {
+                            } else if watch.belongs_in_chats() {
+                                write.promote_chats.push(id.to_owned());
+                            } else {
                                 maka_agent_state::session_catalog::mark_archived_worker_read_in_tx(
                                     db, id,
                                 )?;
@@ -780,6 +813,20 @@ impl Owner {
         self.work_watch(worker).await
     }
 
+    fn stage_detach(
+        &self,
+        write: &mut WorkWrite,
+        manager: &str,
+        member: &WorkMemberRef,
+        watch: &Watch,
+    ) -> Result<(), String> {
+        if watch.remote.is_some() {
+            return self.stage_unbind(write, manager, member, watch);
+        }
+        write.promote_chats.push(member.session_id.clone());
+        Ok(())
+    }
+
     async fn detach_item(
         &self,
         manager: &str,
@@ -793,7 +840,7 @@ impl Owner {
             if watch.work_item_id.as_deref() != explicit.then_some(id) {
                 return Err("baka_work_conflict".into());
             }
-            self.stage_unbind(write, manager, &member, &watch)?;
+            self.stage_detach(write, manager, &member, &watch)?;
             write.delete(watch_key(&self.member_key(&member)), rev);
         }
         if explicit {
@@ -874,7 +921,7 @@ impl Owner {
         for (worker, rev, mut watch) in watches {
             watch.work_item_id = ids.contains(worker).then(|| item.id.clone());
             if watch.work_item_id.is_some() {
-                watch.set_mode(item.mode);
+                watch.set_mode(item.mode, &mut write);
             }
             write.put(watch_key(&self.member_key(worker)), rev, &watch)?;
         }
@@ -981,7 +1028,7 @@ impl Owner {
             } => {
                 let member = self.work_member(root_id, &session_id)?;
                 let (rev, watch) = self.work_watch(&member).await?;
-                self.stage_unbind(&mut write, &manager, &member, &watch)?;
+                self.stage_detach(&mut write, &manager, &member, &watch)?;
                 write.mutations.extend(
                     self.baka
                         .detach_mutations(
@@ -1030,7 +1077,7 @@ impl Owner {
                                 .and_then(|r| r.terminal.as_ref().map(|_| r.run))
                         };
                     }
-                    watch.set_mode(mode);
+                    watch.set_mode(mode, &mut write);
                     write.put(watch_key(&self.member_key(worker)), revision, &watch)?;
                 }
                 if explicit {
@@ -1221,13 +1268,18 @@ pub(super) struct RemoteWork {
 }
 
 impl Watch {
-    fn set_mode(&mut self, mode: WorkMode) {
+    fn belongs_in_chats(&self) -> bool {
+        self.adopted || self.mode == WorkMode::Direct
+    }
+
+    fn set_mode(&mut self, mode: WorkMode, write: &mut WorkWrite) {
         if mode == WorkMode::Direct {
             self.reviews.clear();
             self.reviewing.clear();
             self.report = Report::Idle;
         }
         if self.mode != mode {
+            write.catalog_changed |= !self.adopted && self.remote.is_none();
             // A later return to Delegated must not restore a pre-takeover publication grant.
             self.delivery_epoch = Some(Uuid::new_v4());
             self.mode = mode;

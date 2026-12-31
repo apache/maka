@@ -19,7 +19,11 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { isHiddenWorker, isUnreadChat } from '../app/state/sessionCatalogCore.ts';
+import {
+  chatTabMembership,
+  isHiddenWorker,
+  isUnreadChat,
+} from '../app/state/sessionCatalogCore.ts';
 import type { AgentWorkItem, AgentWorkMember } from '../app/bridge.ts';
 import {
   activeBakaWorkError,
@@ -70,6 +74,27 @@ function workItem(id: string, overrides: Partial<AgentWorkItem> = {}): AgentWork
     ...overrides,
   };
 }
+
+test('a peer-created root chat follows its manager on another host', () => {
+  const session = {
+    id: 'child',
+    pinned: false,
+    kind: 'agent',
+    activity: 'working',
+    archived: false,
+    hasUnread: true,
+  } as const;
+  for (const [mode, adopted, visible] of [
+    ['delegated', false, false],
+    ['direct', false, true],
+    ['delegated', true, true],
+  ] as const) {
+    const item = workItem('job', { mode, members: [member('child', { adopted })] });
+    const work = indexManagedWorkItems([{ managerRootId: 'host-b', items: [item] }]);
+    const match = work.get(workMemberKey('host-a', 'child'));
+    assert.equal(chatTabMembership(session, false, null, match).all, visible);
+  }
+});
 
 test('groupBakaWorkItems projects the three authoritative buckets in backend order and hides empty buckets', () => {
   const items: AgentWorkItem[] = [

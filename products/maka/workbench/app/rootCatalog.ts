@@ -55,9 +55,8 @@ import {
 } from './scopedRoots';
 import { isObservationCancelled, UiError } from './text';
 import { collectUnread } from './unread';
-import { hiddenInConversations } from './sessionNesting';
 import { workForRoot } from './bakaWorkbench';
-import { mergeBakaChildren } from './conversationGroups';
+import { hiddenInConversations, workspaceSessions } from './sessionNesting';
 
 const PAGE_SIZE = 32;
 
@@ -555,21 +554,19 @@ export function createRootCatalog(
     let delay = 250;
     const stillWatching = () => owns(read) && read.bakaWorkerSessionId === sessionId;
     const client = rootClient(read.root.rootId);
-    let excludeScheduled = Boolean(options?.desktopWorkbench);
-    const workerQuery = () => ({
+    const workerQuery = {
       kind: 'agent' as const,
-      filter: options?.desktopWorkbench ? ('all' as const) : ('active' as const),
+      filter: 'active' as const,
       includeArchived: false,
-      ...(excludeScheduled && { excludeScheduled }),
       scope: { kind: 'children' as const, sessionId },
-    });
+    };
     const connect = async () => {
       if (!stillWatching()) return;
       let stream: RootSubscription<AgentSessionPage> | undefined;
       let lastRevision: string | null = null;
       try {
         stream = await client.subscribe('catalog', {
-          ...workerQuery(),
+          ...workerQuery,
           position: { kind: 'start' },
         });
         if (!stillWatching()) {
@@ -590,7 +587,7 @@ export function createRootCatalog(
                   return Promise.resolve({ ...previous, sessions: [], after: null });
                 }
                 return client.query('agent', 'list', {
-                  ...workerQuery(),
+                  ...workerQuery,
                   position: {
                     kind: 'after',
                     cursor: previous.after!,
@@ -606,9 +603,7 @@ export function createRootCatalog(
             // The catalog moved or a page read failed; keep the previous worker list until the next push.
           }
         }
-      } catch (reason) {
-        // A computer on an earlier version rejects the option; read it without.
-        if (rejectsExcludeScheduled(reason)) excludeScheduled = false;
+      } catch {
         // Reconnect with bounded backoff while this Root remains active.
       } finally {
         if (stream && read.bakaWorkerStream === stream) {
@@ -724,8 +719,10 @@ export function createRootCatalog(
           if (idChanged) {
             if (nextBakaId && read.root.rootId !== excludedCatalogRootId()) {
               watchBakaSelf(read, nextBakaId);
-              watchBakaWorkers(read, nextBakaId);
-              if (!options?.desktopWorkbench) watchBakaReceipts(read, nextBakaId);
+              if (!options?.desktopWorkbench) {
+                watchBakaWorkers(read, nextBakaId);
+                watchBakaReceipts(read, nextBakaId);
+              }
             } else {
               stopBakaSelf(read);
               stopBakaWorkers(read);
@@ -1099,29 +1096,18 @@ export function createRootCatalog(
     );
     const loading = activeSources.some((read) => !read.window && !read.catalogError);
     const currentFilter = filter();
-    const ready = activeSources.flatMap(
-      ({ root, window, catalogError, bakaSessionId, bakaWorkers }) => {
-        if (!window) return [];
-        const loaded: CatalogSession[] = [...window.sessions.values()];
-        const work =
-          currentFilter === 'all' && options?.desktopWorkbench
-            ? workForRoot(root.rootId)
-            : undefined;
-        const sessions = work
-          ? mergeBakaChildren(loaded, bakaWorkers ?? [], work.native).filter(
-              (row) => row.id !== bakaSessionId,
-            )
-          : currentFilter === 'all' && bakaSessionId
-            ? loaded.filter(
-                (row) =>
-                  row.id !== bakaSessionId &&
-                  row.parentSessionId !== bakaSessionId &&
-                  !row.ancestorIds?.includes(bakaSessionId),
-              )
-            : loaded;
-        return [{ rootId: root.rootId, sessions, after: catalogError ? null : window.page.after }];
-      },
-    );
+    const ready = activeSources.flatMap(({ root, window, catalogError, bakaSessionId }) => {
+      if (!window) return [];
+      const loaded: CatalogSession[] = [...window.sessions.values()];
+      const work =
+        currentFilter === 'all' && options?.desktopWorkbench ? workForRoot(root.rootId) : undefined;
+      const baka = work?.sessionId ?? bakaSessionId;
+      const sessions =
+        currentFilter === 'all'
+          ? workspaceSessions(loaded, baka ?? null, 'all', true, work?.native)
+          : loaded;
+      return [{ rootId: root.rootId, sessions, after: catalogError ? null : window.page.after }];
+    });
     return loading
       ? { rows: [], waitingFor: null, hasMore: false, loading }
       : { ...mergeCatalogHeads(ready, extent()), loading };
@@ -1277,18 +1263,10 @@ export function createRootCatalog(
     for (const [rootId, read] of sources) {
       if (read.mirrored || rootId === excluded || !read.groupedSessions?.size) continue;
       if (scopedRoot !== null && rootId !== scopedRoot) continue;
-      const bakaSessionId = read.bakaSessionId;
       const snapshot = options?.desktopWorkbench ? workForRoot(rootId) : undefined;
+      const baka = snapshot?.sessionId ?? read.bakaSessionId;
       for (const session of read.groupedSessions.values()) {
-        if (
-          session.id === bakaSessionId ||
-          hiddenInConversations(session, snapshot?.native) ||
-          (!snapshot &&
-            bakaSessionId &&
-            (session.parentSessionId === bakaSessionId ||
-              session.ancestorIds?.includes(bakaSessionId)))
-        )
-          continue;
+        if (session.id === baka || hiddenInConversations(session, snapshot?.native, baka)) continue;
         rows.push({
           ref: { rootId, sessionId: session.id, kind: session.kind },
           session,

@@ -7411,6 +7411,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&113));
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&125));
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&126));
+        assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&129));
         let versions = &manifest.migrations["runtime-rust.sqlite"];
         continue_room_invite(
             &dirs.root,
@@ -8533,8 +8534,35 @@ async fn upgrade_v118_session_read_retraction_keeps_reported_worker_done() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
+    check_baka_worker_upgrade(&[115, 116, 117], GroupDetach::Consumed).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgrade_baka_group_detached_before_next_turn() {
+    check_baka_worker_upgrade(&[117], GroupDetach::Pending).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgrade_baka_group_detached_by_frozen_manager() {
+    check_baka_worker_upgrade(&[117], GroupDetach::Frozen).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgrade_baka_group_preserves_user_archive_after_detach() {
+    check_baka_worker_upgrade(&[117], GroupDetach::FrozenUserArchived).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupDetach {
+    Pending,
+    Consumed,
+    Frozen,
+    FrozenUserArchived,
+}
+
+async fn check_baka_worker_upgrade(versions: &[u32], group: GroupDetach) {
     let bin = maka_binary();
-    for version in [115, 116, 117] {
+    for &version in versions {
         let projected = version >= 116;
         let tmp = tempfile::tempdir().unwrap();
         let dirs = EnvDirs::in_base(&tmp.path().canonicalize().unwrap());
@@ -8609,6 +8637,23 @@ async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
         remove_fixture_control(&dirs.root).await;
         {
             let db = Connection::open(dirs.root.join("runtime-rust.sqlite")).unwrap();
+            if version == 117 {
+                // Wake cleanup leaves a cursor that emits a detached delta without a user move.
+                let root = maka_event_log::root::resolve(&dirs.root).unwrap();
+                db.execute(
+                    "INSERT INTO plugin_data VALUES('maka.baka','profile',?1,2,NULL),
+                         ('maka.baka','profile',?2,1,?3)",
+                    params![
+                        format!("{prefix}_watch/{pinned}"),
+                        format!(
+                            "{prefix}_cursor/maka://root/{}/session/{pinned}",
+                            root.root_id()
+                        ),
+                        json!({"mode":"delegated","queueRevision":0}).to_string()
+                    ],
+                )
+                .unwrap();
+            }
             for (child, parent) in [
                 (former, previous),
                 (taken, previous),
@@ -8691,7 +8736,12 @@ async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
             assert!(id.starts_with("work_"), "{board}");
             let moved = agent("changeBakaWorkItem", json!({"kind":"detach_item","id":id})).await;
             assert_eq!(moved["id"], id);
-            turn("consume detached member").await;
+            if group != GroupDetach::Pending {
+                turn("consume detached member").await;
+            }
+        }
+        if group == GroupDetach::FrozenUserArchived {
+            change(&client, grouped, "archive").await;
         }
         change(&client, restored, "archive").await;
         change(&client, restored, "restore").await;
@@ -8804,12 +8854,51 @@ async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
             if version == 117 {
                 maka_event_log::migration::run(&db, &maka_product_native::root_migrations())
                     .unwrap();
+                let cursor_live: bool = db.query_row(
+                    "SELECT value_json IS NOT NULL FROM plugin_data WHERE package_id='maka.baka' AND scope_id='profile' AND key=?1",
+                    [format!("{prefix}_cursor/maka://root/{}/session/{grouped}", root.root_id())],
+                    |row| row.get(0),
+                ).unwrap();
+                assert_eq!(cursor_live, group == GroupDetach::Pending);
+                if group == GroupDetach::Pending {
+                    // The same watch/cursor state without membership must stay hidden.
+                    db.execute(
+                        "INSERT INTO plugin_data VALUES('maka.baka','profile',?1,2,NULL)",
+                        [format!("{prefix}_watch/{restored}")],
+                    )
+                    .unwrap();
+                    put(
+                        format!("cursor/maka://root/{}/session/{restored}", root.root_id()),
+                        json!({"mode":"delegated","queueRevision":0}),
+                    );
+                }
+                if matches!(group, GroupDetach::Frozen | GroupDetach::FrozenUserArchived) {
+                    let at = db
+                        .query_row(
+                            "SELECT max(f.at) FROM agent_runs r JOIN agent_facts f ON f.run=r.run WHERE r.session=?1",
+                            [manager],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    let frozen = freeze_session_sync(&db, &owner, manager, at).unwrap();
+                    assert!(matches!(frozen, FreezeOutcome::Frozen { .. }), "{frozen:?}");
+                }
             }
             revert_room_agent_migration(&db);
             db.execute_batch("DROP INDEX agent_queue_items_interrupted_run;")
                 .unwrap();
             db.execute(
-                "DELETE FROM _sqlx_migrations WHERE version IN (118,120,121,122)",
+                "UPDATE plugin_data SET value_json='{}' WHERE package_id='maka.baka' AND scope_id='profile' AND key GLOB ?1",
+                [format!("{prefix}_former/*")],
+            ).unwrap();
+            for id in [taken, detached, grouped] {
+                db.execute(
+                    "DELETE FROM plugin_data WHERE package_id='maka.baka' AND scope_id='profile' AND key=?1",
+                    [format!("{prefix}_chat/{id}")],
+                ).unwrap();
+            }
+            db.execute(
+                "DELETE FROM _sqlx_migrations WHERE version IN (118,120,121,122,129)",
                 [],
             )
             .unwrap();
@@ -8820,6 +8909,12 @@ async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
         let agent = async |method: &str, input: Value| {
             call(&client, "agent", method, input, Attachments::new()).await
         };
+        if group == GroupDetach::FrozenUserArchived {
+            let row = agent("observe", json!({"sessionId":grouped})).await;
+            assert_eq!(row["session"]["archived"], true);
+            assert_eq!(row["session"]["bakaChat"], true);
+            change(&client, grouped, "restore").await;
+        }
         assert_eq!(room_revision(), before + 1);
         let work = agent("bakaWorkItems", json!({})).await;
         assert_eq!(work["sessionId"], manager);
@@ -8864,7 +8959,37 @@ async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
         assert!(roots.iter().any(|s| s["id"] == *ordinary));
         assert!(roots.iter().any(|s| s["id"] == *pinned));
         assert!(roots.iter().any(|s| s["id"] == *taken));
+        for id in [taken, detached] {
+            assert!(
+                roots
+                    .iter()
+                    .any(|s| s["id"] == *id && s["bakaChat"] == true),
+                "{id}: {roots:?}"
+            );
+        }
+        assert!(
+            roots
+                .iter()
+                .any(|s| s["id"] == *pinned && s["bakaChat"] == false)
+        );
+        assert!(
+            children
+                .iter()
+                .any(|s| s["id"] == *restored && s["bakaChat"] == false)
+        );
         if version == 117 {
+            assert!(
+                roots
+                    .iter()
+                    .any(|s| s["id"] == *grouped && s["bakaChat"] == true),
+                "{grouped}"
+            );
+            assert!(
+                roots
+                    .iter()
+                    .any(|s| s["id"] == *new_child && s.get("bakaChat").is_none()),
+                "{new_child}"
+            );
             for id in [grouped, new_child] {
                 assert!(roots.iter().any(|s| s["id"] == *id), "{id}");
             }

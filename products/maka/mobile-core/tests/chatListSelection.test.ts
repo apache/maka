@@ -129,6 +129,7 @@ test('only visible chats contribute to the unread tab and project dot', () => {
     { ...chat, id: 'chat' },
     { ...chat, id: 'room', kind: 'room', unreadCount: 2 },
     { ...chat, id: 'archived', archived: true },
+    { ...chat, id: 'historical', bakaChat: false },
   ] as const;
   const unread = rows.filter((row) => chatTabMembership(row, true).unread);
   assert.deepEqual(
@@ -139,6 +140,22 @@ test('only visible chats contribute to the unread tab and project dot', () => {
     rows.filter((row) => row.kind === 'agent' && isUnreadChat(row)).map((row) => row.id),
     ['chat'],
   );
+});
+
+test('Chats and search keep Baka work out until the host gives the user the conversation', () => {
+  const child = { ...row('a', 'worker').session, parentSessionId: 'baka', hasUnread: true };
+  for (const searching of [false, true]) {
+    for (const activity of ['working', 'idle'] as const) {
+      const worker = { ...child, activity };
+      assert.equal(chatTabMembership(worker, searching, 'baka').all, false);
+      assert.equal(
+        chatTabMembership({ ...worker, bakaChat: false }, searching, 'replacement').unread,
+        false,
+      );
+      assert.equal(chatTabMembership({ ...worker, bakaChat: true }, searching, 'baka').all, true);
+    }
+  }
+  assert.equal(chatTabMembership({ ...child, archived: true }, false, 'baka').all, true);
 });
 
 test('an individually archived room agent remains visible for restore without a search', () => {

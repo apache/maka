@@ -606,6 +606,10 @@ export const contracts: {
                       'Session that initiated creation, independent of fork ancestry and task ownership.',
                     type: ['string', 'null'],
                   },
+                  bakaChat: {
+                    description: 'Whether a Baka descendant belongs in Chats.',
+                    type: ['boolean', 'null'],
+                  },
                   ancestorIds: {
                     description:
                       'Ordered live ancestor session ids from immediate parent to top-level root.',
@@ -4136,6 +4140,10 @@ export const contracts: {
                       'Session that initiated creation, independent of fork ancestry and task ownership.',
                     type: ['string', 'null'],
                   },
+                  bakaChat: {
+                    description: 'Whether a Baka descendant belongs in Chats.',
+                    type: ['boolean', 'null'],
+                  },
                   ancestorIds: {
                     description:
                       'Ordered live ancestor session ids from immediate parent to top-level root.',
@@ -5755,6 +5763,10 @@ export const contracts: {
                     description:
                       'Session that initiated creation, independent of fork ancestry and task ownership.',
                     type: ['string', 'null'],
+                  },
+                  bakaChat: {
+                    description: 'Whether a Baka descendant belongs in Chats.',
+                    type: ['boolean', 'null'],
                   },
                   ancestorIds: {
                     description:
@@ -11309,6 +11321,10 @@ export const contracts: {
                     description:
                       'Session that initiated creation, independent of fork ancestry and task ownership.',
                     type: ['string', 'null'],
+                  },
+                  bakaChat: {
+                    description: 'Whether a Baka descendant belongs in Chats.',
+                    type: ['boolean', 'null'],
                   },
                   ancestorIds: {
                     description:
@@ -17330,6 +17346,10 @@ export const contracts: {
                       'Session that initiated creation, independent of fork ancestry and task ownership.',
                     type: ['string', 'null'],
                   },
+                  bakaChat: {
+                    description: 'Whether a Baka descendant belongs in Chats.',
+                    type: ['boolean', 'null'],
+                  },
                   ancestorIds: {
                     description:
                       'Ordered live ancestor session ids from immediate parent to top-level root.',
@@ -18302,6 +18322,10 @@ export const contracts: {
                     description:
                       'Session that initiated creation, independent of fork ancestry and task ownership.',
                     type: ['string', 'null'],
+                  },
+                  bakaChat: {
+                    description: 'Whether a Baka descendant belongs in Chats.',
+                    type: ['boolean', 'null'],
                   },
                   ancestorIds: {
                     description:
@@ -28480,6 +28504,10 @@ export const contracts: {
                       'Session that initiated creation, independent of fork ancestry and task ownership.',
                     type: ['string', 'null'],
                   },
+                  bakaChat: {
+                    description: 'Whether a Baka descendant belongs in Chats.',
+                    type: ['boolean', 'null'],
+                  },
                   ancestorIds: {
                     description:
                       'Ordered live ancestor session ids from immediate parent to top-level root.',
@@ -29927,6 +29955,10 @@ export const contracts: {
                     description:
                       'Session that initiated creation, independent of fork ancestry and task ownership.',
                     type: ['string', 'null'],
+                  },
+                  bakaChat: {
+                    description: 'Whether a Baka descendant belongs in Chats.',
+                    type: ['boolean', 'null'],
                   },
                   ancestorIds: {
                     description:
@@ -32467,6 +32499,10 @@ export const contracts: {
                     description:
                       'Session that initiated creation, independent of fork ancestry and task ownership.',
                     type: ['string', 'null'],
+                  },
+                  bakaChat: {
+                    description: 'Whether a Baka descendant belongs in Chats.',
+                    type: ['boolean', 'null'],
                   },
                   ancestorIds: {
                     description:
@@ -40256,6 +40292,10 @@ export const contracts: {
                       'Session that initiated creation, independent of fork ancestry and task ownership.',
                     type: ['string', 'null'],
                   },
+                  bakaChat: {
+                    description: 'Whether a Baka descendant belongs in Chats.',
+                    type: ['boolean', 'null'],
+                  },
                   ancestorIds: {
                     description:
                       'Ordered live ancestor session ids from immediate parent to top-level root.',
@@ -41629,6 +41669,10 @@ export const contracts: {
                     description:
                       'Session that initiated creation, independent of fork ancestry and task ownership.',
                     type: ['string', 'null'],
+                  },
+                  bakaChat: {
+                    description: 'Whether a Baka descendant belongs in Chats.',
+                    type: ['boolean', 'null'],
                   },
                   ancestorIds: {
                     description:
@@ -43213,6 +43257,10 @@ export const contracts: {
                     description:
                       'Session that initiated creation, independent of fork ancestry and task ownership.',
                     type: ['string', 'null'],
+                  },
+                  bakaChat: {
+                    description: 'Whether a Baka descendant belongs in Chats.',
+                    type: ['boolean', 'null'],
                   },
                   ancestorIds: {
                     description:
@@ -49987,6 +50035,10 @@ export const contracts: {
                     description:
                       'Session that initiated creation, independent of fork ancestry and task ownership.',
                     type: ['string', 'null'],
+                  },
+                  bakaChat: {
+                    description: 'Whether a Baka descendant belongs in Chats.',
+                    type: ['boolean', 'null'],
                   },
                   ancestorIds: {
                     description:
@@ -62815,6 +62867,10 @@ export const contracts: {
                       'Session that initiated creation, independent of fork ancestry and task ownership.',
                     type: ['string', 'null'],
                   },
+                  bakaChat: {
+                    description: 'Whether a Baka descendant belongs in Chats.',
+                    type: ['boolean', 'null'],
+                  },
                   ancestorIds: {
                     description:
                       'Ordered live ancestor session ids from immediate parent to top-level root.',
@@ -65752,6 +65808,10 @@ export const contracts: {
                     description:
                       'Session that initiated creation, independent of fork ancestry and task ownership.',
                     type: ['string', 'null'],
+                  },
+                  bakaChat: {
+                    description: 'Whether a Baka descendant belongs in Chats.',
+                    type: ['boolean', 'null'],
                   },
                   ancestorIds: {
                     description:
@@ -73557,6 +73617,10 @@ export const contracts: {
                       'Session that initiated creation, independent of fork ancestry and task ownership.',
                     type: ['string', 'null'],
                   },
+                  bakaChat: {
+                    description: 'Whether a Baka descendant belongs in Chats.',
+                    type: ['boolean', 'null'],
+                  },
                   ancestorIds: {
                     description:
                       'Ordered live ancestor session ids from immediate parent to top-level root.',
@@ -74576,6 +74640,10 @@ export const contracts: {
                     description:
                       'Session that initiated creation, independent of fork ancestry and task ownership.',
                     type: ['string', 'null'],
+                  },
+                  bakaChat: {
+                    description: 'Whether a Baka descendant belongs in Chats.',
+                    type: ['boolean', 'null'],
                   },
                   ancestorIds: {
                     description:
