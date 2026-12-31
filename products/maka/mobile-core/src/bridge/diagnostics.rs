@@ -93,7 +93,7 @@ pub(super) fn category(cause: &RemoteClientError) -> &'static str {
     }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Trace {
     pub source: &'static str,
@@ -102,6 +102,14 @@ pub(super) struct Trace {
     pub route: Option<&'static str>,
     pub address: Option<String>,
     pub code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_state: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_known_path: Option<Value>,
     pub attempt: Option<u64>,
     #[serde(skip_serializing_if = "Value::is_null")]
     pub context: Value,
@@ -152,6 +160,13 @@ impl Trace {
         }
     }
 
+    pub fn peer(mut self, peer: &str) -> Self {
+        if self.epoch != 0 {
+            self.peer_id = Some(peer.to_owned());
+        }
+        self
+    }
+
     pub fn named(mut self, name: &str) -> Self {
         if self.epoch != 0 {
             self.name = Some(name.to_owned())
@@ -166,26 +181,35 @@ impl Trace {
         self
     }
 
-    pub fn update_path(&mut self, path: PathSummary) -> Option<Self> {
-        let route = Some(if path.direct { "direct" } else { "relay" });
-        let address = path.remote_authority();
-        if self.route == route && self.address == address {
+    pub fn update_path(&mut self, path: Option<PathSummary>) -> Option<Self> {
+        let previous = (self.path_state, self.route, self.address.take());
+        if let Some(path) = path {
+            self.path_state = Some("selected");
+            self.route = Some(if path.direct { "direct" } else { "relay" });
+            self.address = path.remote_authority();
+            self.rtt_ms = Some(path.rtt.as_millis());
+            self.last_known_path = None;
+        } else {
+            if previous.0 == Some("selected") {
+                self.last_known_path =
+                    Some(json!({"route":previous.1,"address":previous.2,"rttMs":self.rtt_ms}));
+            }
+            self.path_state = Some("unknown");
+            self.route = None;
+            self.rtt_ms = None;
+        }
+        if previous.0 == self.path_state && previous.1 == self.route && previous.2 == self.address {
             return None;
         }
-        let previous_route = std::mem::replace(&mut self.route, route);
-        let previous_address = std::mem::replace(&mut self.address, address);
         let mut change = self.clone();
-        change.context["fromRoute"] = json!(previous_route);
-        change.context["fromAddress"] = json!(previous_address);
+        change.context["fromRoute"] = json!(previous.1.or(previous.0));
+        change.context["fromAddress"] = json!(previous.2);
         Some(change)
     }
 
     pub fn with_path(mut self, path: Option<PathSummary>) -> Self {
-        if self.epoch != 0
-            && let Some(p) = path
-        {
-            self.route = Some(if p.direct { "direct" } else { "relay" });
-            self.address = p.remote_authority();
+        if self.epoch != 0 && self.route != Some("websocket") {
+            self.update_path(path);
         }
         self
     }
@@ -200,25 +224,29 @@ impl Trace {
 }
 
 impl Bridge {
+    pub(super) fn recording(&self, trace: &Trace) -> bool {
+        trace.epoch != 0
+            && self
+                .logs
+                .as_ref()
+                .is_some_and(|logs| logs.epoch() == trace.epoch)
+    }
+
     pub(super) fn trace(&self, source: &'static str, root: &str) -> Trace {
         let epoch = self.logs.as_ref().map_or(0, log_store::Recorder::epoch);
         Trace {
             source,
             epoch,
             root: (epoch != 0 && !root.is_empty()).then(|| root.to_owned()),
-            name: None,
-            route: None,
-            address: None,
-            code: None,
             attempt: (epoch != 0).then(|| NEXT.fetch_add(1, Ordering::Relaxed)),
-            context: Value::Null,
-            error_chain: None,
+            ..Trace::default()
         }
     }
 
     pub(super) fn checkpoint(&self, trace: Trace, stage: &'static str, started: Instant) -> Trace {
         if let Some(logs) = &self.logs
             && trace.epoch != 0
+            && logs.epoch() == trace.epoch
         {
             logs.push(trace.epoch, trace.event(stage, started, "observed"));
         }
@@ -231,13 +259,14 @@ impl Bridge {
         initial: DialStage,
         future: impl Future<Output = Result<T, RemoteClientError>>,
     ) -> Result<T, RemoteClientError> {
-        let Some(logs) = self
-            .logs
-            .as_ref()
-            .filter(|l| trace.epoch != 0 && l.epoch() == trace.epoch)
-        else {
+        let Some(logs) = self.logs.as_ref().filter(|_| trace.epoch != 0) else {
             return future.await;
         };
+        let mut epoch = logs.watch_epoch();
+        if *epoch.borrow() != trace.epoch {
+            *trace = Trace::default();
+            return future.await;
+        }
 
         let started = Instant::now();
         let mut checkpoint = trace.clone();
@@ -249,10 +278,14 @@ impl Bridge {
             checkpoint.context["quicOpenBiMs"] =
                 json!(maka_remote_client::OPEN_BI_TIMEOUT.as_millis());
         }
-        let mut final_trace = checkpoint.clone();
+        let budgets = checkpoint.context.clone();
         let writer = logs.clone();
-        let (result, timings, path) = initial
-            .observe_network(future, move |stage, path, endpoint| {
+        // Dropping the observer must not drop or restart the network operation.
+        tokio::pin!(future);
+        let observed = tokio::select! {
+            biased;
+            _ = epoch.changed() => None,
+            done = initial.observe_network(future.as_mut(), move |stage, path, endpoint, peer| {
                 if writer.epoch() != checkpoint.epoch {
                     return;
                 }
@@ -260,18 +293,36 @@ impl Bridge {
                 if let Some(p) = path {
                     row["route"] = json!(if p.direct { "direct" } else { "relay" });
                     row["address"] = json!(p.remote_authority());
+                    row["pathState"] = json!("selected");
+                    row["rttMs"] = json!(p.rtt.as_millis());
+                }
+                if let Some(peer) = peer {
+                    row["peerId"] = json!(peer);
                 }
                 if let Some(endpoint) = endpoint {
                     row["iroh"] = endpoint.diagnostic_addresses();
                 }
                 row["dial"] = json!(true);
                 writer.push(checkpoint.epoch, row);
-            })
-            .await;
+            }) => Some(done),
+        };
+        let Some((result, timings, path)) = observed else {
+            drop(budgets);
+            *trace = Trace::default();
+            return future.await;
+        };
         let (stage, duration) = timings.last().expect("dial includes its initial stage");
-        final_trace = final_trace.with_path(path);
-        trace.route = final_trace.route;
-        trace.address.clone_from(&final_trace.address);
+        if logs.epoch() != trace.epoch {
+            *trace = Trace::default();
+            return result;
+        }
+        if trace.route != Some("websocket")
+            && (path.is_some() || timings.iter().any(|(s, _)| *s == DialStage::Channel))
+        {
+            trace.update_path(path);
+        }
+        let mut final_trace = trace.clone();
+        final_trace.context = budgets;
         if let Err(cause) = &result {
             final_trace.failure(cause);
         }
@@ -313,6 +364,7 @@ impl Bridge {
     ) {
         if let Some(logs) = &self.logs
             && trace.epoch != 0
+            && logs.epoch() == trace.epoch
         {
             logs.push(trace.epoch, trace.event(stage, started, outcome));
         }
@@ -325,6 +377,9 @@ impl Bridge {
         started: Instant,
         cause: &ServerReadError,
     ) {
+        if !self.recording(&trace) {
+            return;
+        }
         trace.failure(cause);
         trace.code = match cause {
             ServerReadError::Status(s) => Some(i32::from(s.as_u16())),
@@ -341,17 +396,6 @@ impl Bridge {
             _ => "unknown",
         };
         self.record_step(trace, stage, started, outcome);
-    }
-}
-
-pub(super) fn route(info: &serde_json::Value) -> Option<&'static str> {
-    if info["transport"] == "websocket" {
-        return Some("websocket");
-    }
-    match info["pathSummary"]["kind"].as_str() {
-        Some("direct") => Some("direct"),
-        Some("relay") => Some("relay"),
-        _ => None,
     }
 }
 
@@ -416,12 +460,17 @@ impl Bridge {
                 if m.generation.is_some_and(|id| id != active.id) {
                     return Ok(Value::Null);
                 }
-                if active.trace.epoch == m.epoch {
-                    trace = active.trace.clone();
+                if let Some(connected) = logs.active(active.id).filter(|t| t.epoch == m.epoch) {
+                    trace = connected;
                     trace.context["connectionSource"] = json!(trace.source);
                     trace.source = source;
                 }
-                trace.route = route(&active.info).or(trace.route);
+                if logs.epoch() != m.epoch {
+                    return Ok(Value::Null);
+                }
+                if active.info["transport"] == "websocket" {
+                    trace.route = Some("websocket");
+                }
                 if let Ok(calls) = self.fleet.remote_calls(&root) {
                     trace = trace.with_path(calls.path_summary());
                 }

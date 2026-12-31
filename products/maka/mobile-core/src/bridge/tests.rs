@@ -1374,8 +1374,17 @@ async fn admit_anchor(
     session: Uuid,
 ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
     let mut ws = open_anchor(listener).await;
+    send_connected(&mut ws, root, session).await;
+    ws
+}
+
+async fn send_connected(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    root: &str,
+    session: Uuid,
+) {
     send_frame(
-        &mut ws,
+        ws,
         json!({"kind":"connected", "value":{
             "version":1,"epoch":Uuid::new_v4(),"session":session,
             "source":{"stateDomain":root,"deployment":Uuid::new_v4(),"revision":1},
@@ -1384,7 +1393,6 @@ async fn admit_anchor(
         }}),
     )
     .await;
-    ws
 }
 
 async fn open_rpc(
@@ -2530,4 +2538,215 @@ async fn diagnostics_separate_health_failure_and_first_directory_recovery_withou
         );
     }
     assert!(!log.to_string().contains("device-secret"));
+}
+
+#[tokio::test]
+async fn diagnostics_disable_forgets_live_connections_and_exports_only_history() {
+    let (_dir, host, _app, _events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+    let bridge = &host.bridge;
+    let recorder = bridge.logs.as_ref().unwrap();
+    let configure = async |enabled: bool| {
+        bridge
+            .diagnostic_request(
+                json!({"kind":"configure","policy":{"enabled":enabled,"hours":24,"mb":5}}),
+            )
+            .await
+            .unwrap()["epoch"]
+            .as_u64()
+            .unwrap()
+    };
+    let export = async || {
+        let dir = recorder.export(None).await.unwrap();
+        std::fs::read_to_string(dir.path().join(crate::attachments::DIAGNOSTICS_FILE)).unwrap()
+    };
+    let first = configure(true).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (one, _, _anchor) = progress_host(bridge, &listener, "one").await;
+    let (two, _, _other) = progress_host(bridge, &listener, "two").await;
+    let old = recorder.active(one).unwrap().attempt.unwrap();
+    assert!(recorder.active(two).is_some());
+    let history = export().await;
+    assert_eq!(configure(false).await, 0);
+    assert!(recorder.active(one).is_none() && recorder.active(two).is_none());
+    let (hidden, _, _off) = progress_host(bridge, &listener, "not-recorded").await;
+    assert!(recorder.active(hidden).is_none());
+    let disabled = export().await;
+    assert_eq!(
+        disabled.split_once("--- Raw JSONL").unwrap().1,
+        history.split_once("--- Raw JSONL").unwrap().1
+    );
+    assert!(!disabled.contains("not-recorded"));
+    assert!(!disabled.contains("Export environment"));
+    assert_ne!(configure(true).await, first);
+    let (new, _, _new) = progress_host(bridge, &listener, "one").await;
+    assert_ne!(recorder.active(new).unwrap().attempt, Some(old));
+    assert!(recorder.active(two).is_none());
+    let after = export().await;
+    let raw = after.split_once("--- Raw JSONL").unwrap().1;
+    let fresh = raw
+        .strip_prefix(history.split_once("--- Raw JSONL").unwrap().1)
+        .unwrap();
+    assert!(!fresh.contains(&old.to_string()));
+    assert!(!fresh.contains("not-recorded"));
+    bridge
+        .diagnostic_request(json!({"kind":"clear"}))
+        .await
+        .unwrap();
+    assert!(recorder.active(new).is_none());
+}
+
+#[tokio::test]
+async fn diagnostics_relay_gap_restores_same_address_and_loss_has_only_last_known_rtt() {
+    let (_dir, host, _app, _events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+    let bridge = &host.bridge;
+    bridge
+        .diagnostic_request(json!({"kind":"configure","policy":{"enabled":true,"hours":24,"mb":5}}))
+        .await
+        .unwrap();
+    let relay = |ms| {
+        Some(maka_remote_client::PathSummary {
+            direct: false,
+            rtt: Duration::from_millis(ms),
+            remote_addr: serde_json::from_value(json!({"Relay":"https://relay.example:3340/"}))
+                .unwrap(),
+        })
+    };
+    let mut trace = bridge.trace("server", "root").with_path(relay(12));
+    assert!(trace.update_path(relay(27)).is_none());
+    let gap = json!(trace.update_path(None).unwrap());
+    assert_eq!(gap["pathState"], "unknown");
+    assert!(gap["route"].is_null() && gap["address"].is_null() && gap["rttMs"].is_null());
+    assert_eq!(
+        gap["lastKnownPath"],
+        json!({"route":"relay","address":"relay.example:3340","rttMs":27})
+    );
+    assert!(trace.update_path(None).is_none());
+    let back = json!(trace.update_path(relay(19)).unwrap());
+    assert_eq!(back["context"]["fromRoute"], "unknown");
+    assert_eq!(back["route"], "relay");
+    assert_eq!(back["rttMs"], 19);
+    assert!(back["lastKnownPath"].is_null());
+    trace.update_path(None);
+    bridge.record_step(trace, "lost", Instant::now(), "transport");
+    let rows = bridge
+        .diagnostic_request(json!({"kind":"preview"}))
+        .await
+        .unwrap();
+    assert_eq!(rows[0]["lastKnownPath"]["rttMs"], 19);
+    assert!(rows[0]["route"].is_null() && rows[0]["address"].is_null());
+}
+
+#[tokio::test]
+async fn diagnostics_record_distinct_targets_and_route_entry_even_without_channel() {
+    let (_dir, host, _app, _events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+    let bridge = &host.bridge;
+    bridge
+        .diagnostic_request(json!({"kind":"configure","policy":{"enabled":true,"hours":24,"mb":5}}))
+        .await
+        .unwrap();
+    let root = "b".repeat(64);
+    let paired = DeviceIdentity::generate().unwrap().public_key().to_string();
+    let server = DeviceIdentity::generate().unwrap().public_key().to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let profile: HostProfile = serde_json::from_value(json!({
+        "rootId":root, "hostPeerId":paired, "hostName":"Paired",
+        "relays":[{"url":format!("https://{}",listener.local_addr().unwrap())}], "directEndpoints":[]
+    })).unwrap();
+    bridge
+        .state
+        .lock()
+        .await
+        .profiles
+        .insert(root.clone(), profile);
+    let attempt = bridge.dispatch("ios.connectHost", json!({"rootId":root,"automatic":true}));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), attempt)
+            .await
+            .is_err()
+    );
+    bridge
+        .dispatch("ios.disconnectHost", json!({"rootId":root}))
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let directory = roster(bridge, &root, &server, true);
+    let input = json!({"serverUrl":format!("http://{}",listener.local_addr().unwrap()),"inviteToken":"invite","deviceName":"Phone"});
+    let joined = directory_fixture(
+        bridge,
+        &listener,
+        "ios.enrollServer",
+        input,
+        200,
+        &directory,
+    )
+    .await;
+    directory_fixture(
+        bridge,
+        &listener,
+        "ios.refreshServer",
+        json!({"generation":joined["server"]["generation"]}),
+        200,
+        &directory,
+    )
+    .await;
+    let dir = bridge.logs.as_ref().unwrap().export(None).await.unwrap();
+    let text =
+        std::fs::read_to_string(dir.path().join(crate::attachments::DIAGNOSTICS_FILE)).unwrap();
+    let rows: Vec<Value> = text
+        .lines()
+        .filter(|l| l.starts_with('{'))
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let route = rows
+        .iter()
+        .find(|e| e["source"] == "automatic" && e["stage"] == "route")
+        .unwrap();
+    assert_eq!(route["peerId"], paired);
+    assert!(matches!(
+        route["iroh"]["report"].as_str(),
+        Some("available" | "unavailable")
+    ));
+    assert!(route["iroh"]["endpointIps"].is_array());
+    assert!(
+        rows.iter()
+            .any(|e| e["source"] == "server" && e["root"] == root && e["peerId"] == server)
+    );
+}
+
+#[tokio::test]
+async fn diagnostics_switch_during_handshake_drops_only_the_observer() {
+    let (_dir, host, _app, _events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+    let bridge = &host.bridge;
+    let configure = async |enabled: bool| {
+        bridge
+            .diagnostic_request(
+                json!({"kind":"configure","policy":{"enabled":enabled,"hours":24,"mb":5}}),
+            )
+            .await
+            .unwrap();
+    };
+    configure(true).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dial = bridge.dispatch("ios.connectWebSocket", input(&listener));
+    let during = async {
+        let mut ws = open_anchor(&listener).await;
+        configure(false).await;
+        configure(true).await;
+        send_connected(&mut ws, "root", Uuid::new_v4()).await;
+        ws
+    };
+    let (result, _anchor) =
+        tokio::time::timeout(Duration::from_secs(4), async { tokio::join!(dial, during) })
+            .await
+            .unwrap();
+    let id = result.unwrap()["connections"]["root"]["connection"]["generation"]
+        .as_u64()
+        .unwrap();
+    assert!(bridge.logs.as_ref().unwrap().active(id).is_none());
+    let rows = bridge
+        .diagnostic_request(json!({"kind":"preview"}))
+        .await
+        .unwrap();
+    assert_eq!(rows[0]["stage"], "waitConnected");
+    assert_eq!(rows[0]["outcome"], "observed");
 }

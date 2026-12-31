@@ -42,6 +42,7 @@ struct Progress {
                 DialStage,
                 Option<&maka_remote_transport::PathSummary>,
                 Option<&maka_remote_transport::PeerEndpoint>,
+                Option<&str>,
             ) + Send,
     >,
     current: DialStage,
@@ -63,6 +64,14 @@ tokio::task_local! {
 
 impl DialStage {
     pub(crate) fn enter(self) {
+        self.enter_with_endpoint(None);
+    }
+
+    pub(crate) fn enter_route(endpoint: &maka_remote_transport::PeerEndpoint, peer: &str) {
+        Self::Route.enter_with_endpoint(Some((endpoint, peer)));
+    }
+
+    fn enter_with_endpoint(self, route: Option<(&maka_remote_transport::PeerEndpoint, &str)>) {
         let _ = CURRENT.try_with(|cell| {
             let mut progress = cell.borrow_mut();
             if progress.current != self {
@@ -70,7 +79,12 @@ impl DialStage {
                 progress.finish(now);
                 progress.current = self;
                 progress.since = now;
-                (progress.checkpoint)(self, progress.path.as_ref(), None);
+                (progress.checkpoint)(
+                    self,
+                    progress.path.as_ref(),
+                    route.map(|(ep, _)| ep),
+                    route.map(|(_, peer)| peer),
+                );
             }
         });
     }
@@ -84,7 +98,7 @@ impl DialStage {
                 crate::link::Link::Peer(peer) => Some(peer.endpoint.as_ref()),
                 crate::link::Link::WebSocket(_) => None,
             };
-            (progress.checkpoint)(progress.current, progress.path.as_ref(), endpoint);
+            (progress.checkpoint)(progress.current, progress.path.as_ref(), endpoint, None);
         });
     }
 
@@ -102,7 +116,7 @@ impl DialStage {
         Vec<(Self, u128)>,
         Option<maka_remote_transport::PathSummary>,
     ) {
-        self.observe_network(dial, move |stage, path, _| checkpoint(stage, path))
+        self.observe_network(dial, move |stage, path, _, _| checkpoint(stage, path))
             .await
     }
 
@@ -113,6 +127,7 @@ impl DialStage {
             DialStage,
             Option<&maka_remote_transport::PathSummary>,
             Option<&maka_remote_transport::PeerEndpoint>,
+            Option<&str>,
         ) + Send
         + 'static,
     ) -> (
@@ -120,7 +135,7 @@ impl DialStage {
         Vec<(Self, u128)>,
         Option<maka_remote_transport::PathSummary>,
     ) {
-        checkpoint(self, None, None);
+        checkpoint(self, None, None, None);
         let start = Progress {
             checkpoint: Box::new(checkpoint),
             current: self,

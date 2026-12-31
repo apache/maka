@@ -96,6 +96,10 @@ fn timeline(
         write!(out, " recovered")?;
     }
     for (key, value) in [
+        ("peerId", &row["peerId"]),
+        ("pathState", &row["pathState"]),
+        ("rttMs", &row["rttMs"]),
+        ("lastKnownPath", &row["lastKnownPath"]),
         ("connectionSource", &ctx["connectionSource"]),
         ("fromRoute", &ctx["fromRoute"]),
         ("from", &ctx["fromAddress"]),
@@ -406,10 +410,6 @@ impl Store {
         // Inherit iOS protection and backup exclusion from the log directory.
         let dir = crate::attachments::export_directory(&self.dir, SHARE_PREFIX)?;
         let mut out = io::BufWriter::new(fs::File::create(dir.path().join(DIAGNOSTICS_FILE))?);
-        let environment = crate::platform::platform().diagnostic_environment();
-        if !environment.is_null() {
-            writeln!(out, "--- Export environment {environment}")?;
-        }
         if let Some(text) = filtered {
             out.write_all(text.as_bytes())?;
             out.flush()?;
@@ -510,16 +510,33 @@ enum Message {
     Request(Request, oneshot::Sender<Result<Value, String>>),
 }
 
+struct Recording {
+    epoch: tokio::sync::watch::Sender<u64>,
+    active: SyncMutex<BTreeMap<u64, Trace>>,
+}
+
+impl Recording {
+    fn epoch(&self) -> u64 {
+        *self.epoch.borrow()
+    }
+
+    fn reset(&self, epoch: u64) {
+        let mut active = self.active.lock().unwrap();
+        self.epoch.send_replace(epoch);
+        active.clear();
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Recorder {
     tx: Arc<SyncSender<Message>>,
-    epoch: Arc<AtomicU64>,
+    recording: Arc<Recording>,
 }
 
 struct Worker {
     store: Store,
     channel: HostChannel,
-    epoch: Arc<AtomicU64>,
+    recording: Arc<Recording>,
     generation: u64,
     fault: bool,
 }
@@ -572,37 +589,41 @@ impl Worker {
             } else {
                 0
             };
-            self.epoch.store(epoch, Ordering::Release);
+            self.recording.reset(epoch);
         }
         Ok(
-            json!({"policy":self.store.policy,"epoch":self.epoch.load(Ordering::Acquire),
+            json!({"policy":self.store.policy,"epoch":self.recording.epoch(),
             "volumes":self.store.volumes,"fault":self.fault}),
         )
     }
 
-    fn run(mut self, rx: mpsc::Receiver<Message>, tx: std::sync::Weak<SyncSender<Message>>) {
-        let launch = Uuid::new_v4().to_string();
-        let mut environment = Value::Null;
-        let mut monitor = None;
-        let mut monitored = 0;
-        loop {
-            let ticket = self.epoch.load(Ordering::Acquire);
-            if ticket != monitored {
-                monitored = ticket;
-                monitor.take();
-                if ticket != 0 {
-                    environment = crate::platform::platform().diagnostic_environment();
-                    let sender = tx.clone();
-                    monitor = Some(crate::platform::platform().monitor_network(Box::new(move |snapshot| {
-                        if let Some(tx) = sender.upgrade() {
-                            let row = json!({"at":now(),"source":"host","stage":"path","outcome":"observed","ms":0,"systemPath":snapshot});
-                            if tx.try_send(Message::Record(ticket,row)).is_err() {
-                                log::warn!("Network path diagnostic queue unavailable");
-                            }
-                        }
-                    })));
+    fn monitor(
+        &self,
+        sender: std::sync::Weak<SyncSender<Message>>,
+    ) -> Option<(Value, Box<dyn std::any::Any>)> {
+        let recording = self.recording.clone();
+        let ticket = recording.epoch();
+        if ticket == 0 {
+            return None;
+        }
+        let platform = crate::platform::platform();
+        let environment = platform.diagnostic_environment();
+        let handle = platform.monitor_network(Box::new(move |snapshot| {
+            if recording.epoch() != ticket {return;}
+            if let Some(tx) = sender.upgrade() {
+                let row = json!({"at":now(),"source":"host","stage":"path","outcome":"observed","ms":0,"systemPath":snapshot});
+                if tx.try_send(Message::Record(ticket,row)).is_err() {
+                    log::warn!("Network path diagnostic queue unavailable");
                 }
             }
+        }));
+        Some((environment, handle))
+    }
+
+    fn run(mut self, rx: mpsc::Receiver<Message>, tx: std::sync::Weak<SyncSender<Message>>) {
+        let launch = Uuid::new_v4().to_string();
+        let mut monitor = self.monitor(tx.clone());
+        loop {
             let command = if self.store.volumes.is_empty() {
                 rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
             } else {
@@ -619,11 +640,11 @@ impl Worker {
                     })
                 }
                 Ok(Message::Record(ticket, mut event)) => {
-                    if ticket == 0 || ticket != self.epoch.load(Ordering::Acquire) {
+                    if ticket == 0 || ticket != self.recording.epoch() {
                         continue;
                     }
                     event["launch"] = json!(launch);
-                    event["environment"] = environment.clone();
+                    event["environment"] = monitor.as_ref().expect("enabled recorder").0.clone();
                     let at = event["at"].as_u64().expect("record time");
                     self.store.append(&event, at).map(|_| {
                         // No identifying fields in the HostChannel inbox. Details
@@ -636,7 +657,12 @@ impl Worker {
                     continue;
                 }
                 Ok(Message::Request(request, reply)) => {
+                    let before = self.recording.epoch();
                     let result = self.request(request, now());
+                    if before != self.recording.epoch() {
+                        monitor.take();
+                        monitor = self.monitor(tx.clone());
+                    }
                     // The caller can detach while this command is in the queue.
                     let _ = reply.send(result.map_err(error));
                     continue;
@@ -645,7 +671,8 @@ impl Worker {
             if let Err(err) = result {
                 log::error!("Connection log write failed: {}", err.kind());
                 self.fault = true;
-                self.epoch.store(0, Ordering::Release);
+                self.recording.reset(0);
+                monitor.take();
                 self.notify(json!({"fault":true}));
             }
         }
@@ -656,16 +683,19 @@ impl Recorder {
     pub(super) fn open(dir: PathBuf, channel: HostChannel) -> io::Result<Self> {
         let mut store = Store::open(dir)?;
         store.prune(now(), 0)?;
-        let epoch = Arc::new(AtomicU64::new(u64::from(store.policy.enabled)));
+        let recording = Arc::new(Recording {
+            epoch: tokio::sync::watch::Sender::new(u64::from(store.policy.enabled)),
+            active: SyncMutex::new(BTreeMap::new()),
+        });
         let (tx, rx) = mpsc::sync_channel(256);
         let recorder = Self {
             tx: Arc::new(tx),
-            epoch: epoch.clone(),
+            recording: recording.clone(),
         };
         let worker = Worker {
             store,
             channel,
-            epoch,
+            recording,
             generation: 1,
             fault: false,
         };
@@ -676,8 +706,40 @@ impl Recorder {
         Ok(recorder)
     }
 
+    pub(super) fn watch_epoch(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.recording.epoch.subscribe()
+    }
+
     pub(super) fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Acquire)
+        self.recording.epoch()
+    }
+
+    pub(super) fn track(&self, id: u64, trace: Trace) {
+        let mut active = self.recording.active.lock().unwrap();
+        if trace.epoch != 0 && self.epoch() == trace.epoch {
+            active.insert(id, trace);
+        }
+    }
+
+    pub(super) fn active(&self, id: u64) -> Option<Trace> {
+        self.recording.active.lock().unwrap().get(&id).cloned()
+    }
+
+    pub(super) fn finish(&self, id: u64) -> Option<Trace> {
+        self.recording.active.lock().unwrap().remove(&id)
+    }
+
+    pub(super) fn observe_path(
+        &self,
+        id: u64,
+        path: Option<maka_remote_client::PathSummary>,
+    ) -> Option<Trace> {
+        self.recording
+            .active
+            .lock()
+            .unwrap()
+            .get_mut(&id)?
+            .update_path(path)
     }
 
     pub(super) fn push(&self, ticket: u64, mut event: Value) {

@@ -56,7 +56,7 @@ impl PendingPairing {
         saved.check_host_key(&profile)?;
         crate::DialStage::Endpoint.enter();
         let endpoint = bind(identity, &payload.relays, authorization).await?;
-        crate::DialStage::Route.enter();
+        crate::DialStage::enter_route(&endpoint, profile.host_peer_id());
         let connection = endpoint
             .connect_ticket(&ticket)
             .await
@@ -183,7 +183,7 @@ impl HostProfile {
     ) -> Result<RemoteHostConnection, RemoteClientError> {
         let host_key = parse_peer_id(self.host_peer_id())?;
         let endpoint = bind(identity, self.relays(), authorization).await?;
-        crate::DialStage::Route.enter();
+        crate::DialStage::enter_route(&endpoint, self.host_peer_id());
         let connection = endpoint.connect(&host_key).await.map_err(|cause| {
             if cause.is::<maka_remote_transport::PeerAccessRevoked>() {
                 return RemoteClientError::PeerAccessRevoked;

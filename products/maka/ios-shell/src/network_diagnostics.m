@@ -44,8 +44,11 @@ void maka_log_environment(void (^report)(NSString *)) {
 
 void *maka_log_monitor(void (^report)(NSString *)) {
     nw_path_monitor_t monitor = nw_path_monitor_create();
-    nw_path_monitor_set_queue(monitor, dispatch_queue_create("maka.diagnostics.path", NULL));
+    dispatch_queue_t queue = dispatch_queue_create("maka.diagnostics.path", NULL);
+    __block BOOL stopped = NO;
+    nw_path_monitor_set_queue(monitor, queue);
     nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
+        if (stopped) return;
         @autoreleasepool {
             NSMutableArray *types = [NSMutableArray array];
             if (nw_path_uses_interface_type(path, nw_interface_type_wifi)) [types addObject:@"Wi-Fi"];
@@ -75,10 +78,15 @@ void *maka_log_monitor(void (^report)(NSString *)) {
         }
     });
     nw_path_monitor_start(monitor);
-    return (__bridge_retained void *)monitor;
+    dispatch_block_t stop = ^{
+        // Cancellation alone doesn't drain already queued path callbacks.
+        dispatch_sync(queue, ^{ stopped = YES; });
+        nw_path_monitor_cancel(monitor);
+    };
+    return (__bridge_retained void *)stop;
 }
 
 void maka_log_cancel(void *retained) {
-    nw_path_monitor_t monitor = (__bridge_transfer nw_path_monitor_t)retained;
-    nw_path_monitor_cancel(monitor);
+    dispatch_block_t stop = (__bridge_transfer dispatch_block_t)retained;
+    stop();
 }

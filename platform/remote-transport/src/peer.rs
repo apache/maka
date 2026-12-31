@@ -358,6 +358,7 @@ impl PeerEndpoint {
     pub fn diagnostic_addresses(&self) -> serde_json::Value {
         let report = self.endpoint.net_report().get();
         serde_json::json!({
+            "report": if report.is_some() {"available"} else {"unavailable"},
             "endpointIps": self.addr().ip_addrs().copied().collect::<Vec<_>>(),
             "observedV4": report.as_ref().and_then(|r|r.global_v4),
             "observedV6": report.as_ref().and_then(|r|r.global_v6),

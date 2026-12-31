@@ -1655,7 +1655,7 @@ impl ServerDirectory {
         let dial = async {
             let key = parse_peer_id(host.peer_id.as_str())?;
             let endpoint = self.endpoint(identity, &host.relay_urls).await?;
-            crate::DialStage::Route.enter();
+            crate::DialStage::enter_route(&endpoint, host.peer_id.as_str());
             let peer = endpoint
                 .connect_routes(&key, &host.relay_urls)
                 .await

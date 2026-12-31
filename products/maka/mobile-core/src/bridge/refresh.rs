@@ -231,6 +231,7 @@ impl Bridge {
                     .background_dial(
                         self.trace("background", &binding.root)
                             .named(profile.host_name())
+                            .peer(profile.host_peer_id())
                             .candidates(profile.relays(), profile.direct_endpoints()),
                         deadline,
                         profile.reconnect(

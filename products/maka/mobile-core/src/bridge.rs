@@ -256,7 +256,6 @@ struct Pending {
 }
 
 struct ActiveHost {
-    trace: Trace,
     connected_at: Instant,
     dictation_scope: Option<consent::Scope>,
     dictation: CancellationToken,
@@ -1418,7 +1417,10 @@ impl Bridge {
         let mut trace = self
             .trace("pair", pending.pairing.root_id())
             .named(pending.pairing.host_name())
-            .with_path(pending.pairing.path_summary());
+            .peer(pending.pairing.host_peer_id());
+        if self.recording(&trace) {
+            trace = trace.with_path(pending.pairing.path_summary());
+        }
         let redeemed = Box::pin(self.dial(
             &mut trace,
             DialStage::Redeem,
@@ -1585,7 +1587,7 @@ impl Bridge {
             redeem.pause_on_save = true;
         }
         state.clear_admission(root);
-        self.end_connection(&mut state, root_id, "disconnect", "ok");
+        self.end_connection(&mut state, root_id, "disconnect", None);
         let snapshot = self.snapshot(&state);
         self.emit("ios.hostState", snapshot.clone());
         Ok(snapshot)
@@ -1670,7 +1672,7 @@ impl Bridge {
             let parts = SyncMutex::new(Vec::new());
             let response = server
                 .directory_observed(|origin, relay, stage, elapsed, cause| {
-                    if trace.epoch != 0 {
+                    if self.recording(&trace) {
                         parts
                             .lock()
                             .unwrap()
@@ -1678,7 +1680,7 @@ impl Bridge {
                     }
                 })
                 .await;
-            if trace.epoch != 0 {
+            if self.recording(&trace) {
                 trace.context["requests"] = json!(parts.into_inner().unwrap());
                 trace.context["requestElapsedMs"] = json!(started.elapsed().as_millis());
             }
@@ -1795,7 +1797,7 @@ impl Bridge {
                     admissions.push((host.clone(), id, cancel));
                 }
             }
-            if recovering && trace.epoch != 0 {
+            if recovering && self.recording(&trace) {
                 trace.context["recovered"] = json!(true);
             }
             if !admissions.is_empty() || initial || recovering || manual_root.is_some() {
@@ -1821,6 +1823,7 @@ impl Bridge {
                         root.as_str(),
                     )
                     .named(&host.display_name)
+                    .peer(host.peer_id.as_str())
                     .candidates(&host.relay_urls, &[]);
                 if trace.epoch != 0 {
                     trace.context["directoryAttempt"] = json!(directory_attempt);
@@ -1941,6 +1944,7 @@ impl Bridge {
                 root,
             )
             .named(profile.host_name())
+            .peer(profile.host_peer_id())
             .candidates(profile.relays(), profile.direct_endpoints());
         let result = async {
             let connection = cancel
@@ -2092,7 +2096,7 @@ impl Bridge {
             state.cancel_pairing();
         }
         state.clear_admission(root);
-        self.end_connection(&mut state, root_id, "unpair", "ok");
+        self.end_connection(&mut state, root_id, "unpair", None);
         Ok(self.snapshot(&state))
     }
 
@@ -2106,10 +2110,8 @@ impl Bridge {
     ) -> Result<Value, String> {
         let started = Instant::now();
         let mut trace = trace;
-        let change = if transport == "quic" && trace.epoch != 0 {
-            connection
-                .path_summary()
-                .and_then(|selected| trace.update_path(selected))
+        let change = if transport == "quic" && self.recording(&trace) {
+            trace.update_path(connection.path_summary())
         } else {
             None
         };
@@ -2190,10 +2192,14 @@ impl Bridge {
             } else {
                 None
             };
+            if let Some(logs) = &self.logs
+                && trace.epoch != 0
+            {
+                logs.track(id, trace);
+            }
             let previous = state.connections.insert(
                 root.into(),
                 ActiveHost {
-                    trace,
                     connected_at: Instant::now(),
                     dictation_scope,
                     dictation: retired.child_token(),
@@ -2207,7 +2213,7 @@ impl Bridge {
                 },
             );
             if let Some(active) = previous {
-                self.record_end(root, &active, "retired", "ok");
+                self.record_end(&active, "retired", None);
             }
             (self.snapshot(&state), uploads)
         };
@@ -2325,7 +2331,7 @@ impl Bridge {
     }
 
     fn remove_connection(&self, state: &mut State, root_id: &RootId) {
-        self.end_connection(state, root_id, "retired", "ok");
+        self.end_connection(state, root_id, "retired", None);
     }
 
     fn end_connection(
@@ -2333,36 +2339,41 @@ impl Bridge {
         state: &mut State,
         root_id: &RootId,
         stage: &'static str,
-        outcome: &'static str,
+        cause: Option<&RemoteClientError>,
     ) {
         self.fleet.unregister(root_id);
         if let Some(active) = state.connections.remove(root_id.as_str()) {
-            self.record_end(root_id.as_str(), &active, stage, outcome);
+            self.record_end(&active, stage, cause);
         }
-    }
-
-    fn active_trace(&self, root: &str, active: &ActiveHost) -> Trace {
-        if self
-            .logs
-            .as_ref()
-            .is_some_and(|logs| logs.epoch() == active.trace.epoch)
-        {
-            return active.trace.clone();
-        }
-        let mut trace = self.trace("host", root);
-        trace.route = diagnostics::route(&active.info);
-        trace
     }
 
     fn record_end(
         &self,
-        root: &str,
         active: &ActiveHost,
         stage: &'static str,
-        outcome: &'static str,
+        cause: Option<&RemoteClientError>,
     ) {
-        let trace = self.active_trace(root, active);
-        self.record_step(trace, stage, active.connected_at, outcome);
+        if let Some(mut trace) = self.logs.as_ref().and_then(|logs| logs.finish(active.id)) {
+            let outcome = if let Some(cause) = cause {
+                trace.failure(cause);
+                diagnostics::category(cause)
+            } else if stage == "lost" {
+                "closed"
+            } else {
+                "ok"
+            };
+            self.record_step(trace, stage, active.connected_at, outcome);
+        }
+    }
+
+    fn sample_path(&self, active: &ActiveHost, summary: Option<maka_remote_client::PathSummary>) {
+        if let Some(logs) = &self.logs
+            && logs.epoch() != 0
+            && active.info["transport"] == "quic"
+            && let Some(change) = logs.observe_path(active.id, summary)
+        {
+            self.record_step(change, "path", active.connected_at, "ok");
+        }
     }
 
     async fn monitor(
@@ -2386,13 +2397,12 @@ impl Bridge {
                     }
                     disconnected = &mut disconnected => {
                         let mut state = self.state.lock().await;
-                        if let Some(active) = state.connections.get_mut(root).filter(|active| active.id == id) {
+                        if let Some(active) = state.current(root, id) {
                             let mirrored = active.authority == Authority::Server;
-                            let outcome = disconnected.as_ref().err().map_or("closed", diagnostics::category);
-                            if let Err(cause) = &disconnected {
-                                active.trace.failure(cause);
+                            if self.logs.as_ref().is_some_and(|logs| logs.epoch() != 0) {
+                                self.sample_path(active, calls.path_summary());
                             }
-                            self.end_connection(&mut state, &root_id, "lost", outcome);
+                            self.end_connection(&mut state, &root_id, "lost", disconnected.as_ref().err());
                             if let Err(cause) = disconnected
                                 && (mirrored || state.profiles.contains_key(root))
                             {
@@ -2412,17 +2422,7 @@ impl Bridge {
                         let mut state = self.state.lock().await;
                         if let Some(active) = state.connections.get_mut(root).filter(|active| active.id == id)
                         {
-                            if let Some(selected) = summary
-                                && let Some(logs) = &self.logs
-                                && logs.epoch() != 0
-                            {
-                                if active.trace.epoch != logs.epoch() {
-                                    active.trace = self.trace("host", root);
-                                }
-                                if let Some(change) = active.trace.update_path(selected) {
-                                    self.record_step(change, "path", active.connected_at, "ok");
-                                }
-                            }
+                            self.sample_path(active, summary);
                             if active.info["pathSummary"] == path {
                                 continue;
                             }
