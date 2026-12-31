@@ -215,6 +215,46 @@ test('Wave 3 ratchet guards stage-browser and all migrated Dialog/Prompt/Theme/A
   }
 });
 
+test('Wave 4 ratchet guards viewers/**, floating/**, and all migrated Media/Terminal/Find/Startup modules', () => {
+  for (const guarded of [
+    'products/maka/workbench/app/viewers/CsvTableView.tsx',
+    'products/maka/workbench/app/viewers/DocxDocumentView.tsx',
+    'products/maka/workbench/app/viewers/MediaViewer.tsx',
+    'products/maka/workbench/app/viewers/PdfSelectionAsk.tsx',
+    'products/maka/workbench/app/viewers/PdfViewer.tsx',
+    'products/maka/workbench/app/viewers/PreviewTable.tsx',
+    'products/maka/workbench/app/viewers/SelectionAsk.tsx',
+    'products/maka/workbench/app/viewers/SpreadsheetView.tsx',
+    'products/maka/workbench/app/viewers/TableAsk.tsx',
+    'products/maka/workbench/app/viewers/FutureViewer.tsx',
+    'products/maka/workbench/app/floating/BakaCapsuleWindow.tsx',
+    'products/maka/workbench/app/floating/FloatingOutbox.tsx',
+    'products/maka/workbench/app/floating/RelayBar.tsx',
+    'products/maka/workbench/app/floating/FutureOverlay.tsx',
+    'products/maka/workbench/app/Bootstrap.tsx',
+    'products/maka/workbench/app/StartupProgressEntry.tsx',
+    'products/maka/workbench/app/TokenCount.tsx',
+    'products/maka/workbench/app/SidebarFoldRow.tsx',
+    'products/maka/workbench/app/CompactionDivider.tsx',
+    'products/maka/workbench/app/FileDropHint.tsx',
+    'products/maka/workbench/app/ImageThumbnail.tsx',
+    'products/maka/workbench/app/ImageViewer.tsx',
+    'products/maka/workbench/app/MarkdownImage.tsx',
+    'products/maka/workbench/app/MermaidView.tsx',
+    'products/maka/workbench/app/MirrorBrowser.tsx',
+    'products/maka/workbench/app/ToolImage.tsx',
+    'products/maka/workbench/app/VideoViewCard.tsx',
+    'products/maka/workbench/app/SelectionToolbar.tsx',
+    'products/maka/workbench/app/ConversationFindBar.tsx',
+    'products/maka/workbench/app/TerminalFindBar.tsx',
+    'products/maka/workbench/app/TerminalInterrupt.tsx',
+    'products/maka/workbench/app/Terminal.tsx',
+    'products/maka/workbench/app/Terminals.tsx',
+  ]) {
+    assert.equal(isLegacyUiGuardedFile(guarded), true, guarded);
+  }
+});
+
 test('repository contains no unapproved bare nsh/base Button or ratcheted legacy ui.tsx imports', () => {
   assert.equal(LEGACY_SETTINGS_UI_ALLOWED.size, 0);
   assert.deepEqual(findViolations(), []);

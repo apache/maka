@@ -30,6 +30,7 @@ import {
   darkBackground,
   layeredColor,
   lookChoice,
+  lookRadius,
   mix,
   outerConcentricRadius,
   resolveElevationShadow,
@@ -56,8 +57,8 @@ export type ButtonSize = 'sm' | 'md';
 
 export type ButtonPressScale = 'default' | 'icon' | 'none';
 
-/** Backing surface context for transparent or surface-aware controls (supports mixed-polarity sidebars). */
-export type ControlSurface = 'panel' | 'canvas' | 'group';
+/** Backing surface context for transparent or surface-aware controls (supports mixed-polarity sidebars and floating overlays). */
+export type ControlSurface = 'panel' | 'canvas' | 'group' | 'floating';
 
 export type ButtonRecipeInput = {
   emphasis?: ButtonEmphasis;
@@ -1627,6 +1628,40 @@ export function resolveSegmentedThumbStyle(theme: ResolvedTheme): {
     ...(theme.highContrast
       ? { borderWidth: theme.geometry.lineWidth, borderColor: theme.colors.line }
       : {}),
+  };
+}
+
+/**
+ * Canonical pill/rounded control geometry shared by standalone toolbar/chip controls.
+ */
+export function resolveControlStyle(
+  theme: Pick<ResolvedTheme, 'terminal' | 'look'>,
+  options: { readonly touch?: boolean; readonly radius?: number } = {},
+): {
+  readonly minHeight: number;
+  readonly paddingHorizontal: number;
+  readonly paddingVertical: number;
+  readonly borderRadius: number;
+  readonly justifyContent: 'center';
+} {
+  return {
+    minHeight: options.touch ? 36 : 32,
+    paddingHorizontal: 10,
+    paddingVertical: theme.terminal ? 8 : 6,
+    borderRadius: theme.terminal ? 0 : lookRadius(theme.look, options.radius ?? PILL),
+    justifyContent: 'center',
+  };
+}
+
+/**
+ * Canonical surface-aware selected row fill (solid `raised` fill in terminal mode).
+ */
+export function resolveSelectedRowStyle(
+  theme: Pick<ResolvedTheme, 'terminal' | 'colors' | 'surfaces'>,
+  surface: SurfaceLevel = 'panel',
+): { readonly backgroundColor: string } {
+  return {
+    backgroundColor: theme.terminal ? theme.colors.raised : theme.surfaces[surface].states.selected,
   };
 }
 

@@ -36,7 +36,7 @@ import { displays, GlobalShortcut, Menu, Window, type MenuItem } from 'nsh/deskt
 import { realtime } from '../bakaRealtime';
 import { subscribeStreamFrame } from '../streamPacing';
 import { tr } from '../locale';
-import { lineWidth } from '../ui';
+import { useResolvedTheme } from '@maka-agent/ui';
 import { desktopGlass, DesktopCapsule } from '../BakaCapsule';
 import type { BakaWorkbench } from '../bakaWorkbench';
 import { holdDictation, DictationContent } from '../holdDictation';
@@ -449,7 +449,7 @@ function CapsuleSurface(props: {
               <If when={props.request && (open() || frame().height > headerHeight)}>
                 <View
                   style={{
-                    marginLeft: glassInset - lineWidth(),
+                    marginLeft: glassInset - useResolvedTheme().geometry.lineWidth,
                     opacity: Math.max(0, progress() * 2 - 1),
                     pointerEvents: 'box-none',
                   }}

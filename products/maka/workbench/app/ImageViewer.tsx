@@ -49,17 +49,16 @@ import {
 } from './stage/imagePreviewCore';
 import {
   Button,
-  C,
-  captionTextStyle,
-  controlFocusStyle,
-  controlHoverStyle,
-  controlStyle,
-  defaultColors,
-  isDark,
-  radius,
-  textTooltip,
+  defaultPaletteColors,
+  FONT_SIZES,
+  lookRadius,
   PILL,
-} from './ui';
+  resolveButtonRecipe,
+  resolveControlFocusStyle,
+  resolveControlStyle,
+  Tooltip,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 export type ResolvedGalleryImage = {
   uri: string;
@@ -95,12 +94,14 @@ const MAX_ZOOM_CEIL = 12;
 const KEY_PAN_STEP = 32;
 
 // The viewer is dark in every appearance, so its controls take the dark colors.
-const DARK = defaultColors(true);
-const darkControlStyle = () =>
+const DARK = defaultPaletteColors(true);
+const darkControlStyle = (theme: ReturnType<typeof useResolvedTheme>) =>
   ({
-    ...controlStyle(),
+    ...resolveControlStyle(theme, {
+      touch: platform.idiom === 'phone' || platform.idiom === 'pad',
+    }),
     height: 36,
-    borderRadius: radius(PILL),
+    borderRadius: theme.terminal ? 0 : lookRadius(theme.look, PILL),
     alignItems: 'center',
   }) as const;
 const darkHoverStyle = { backgroundColor: DARK.line };
@@ -110,6 +111,7 @@ const darkFocusStyle = { backgroundColor: DARK.line, borderColor: DARK.accent };
 // The mounted resource owns this URI and its original selector. This viewer
 // changes presentation only; it never reads a path or retains another byte store.
 export function ImageViewerButton(props: { image: ViewerImage; open: OpenImageViewer }) {
+  const theme = () => useResolvedTheme();
   const { actions, ...image } = props.image;
   let alive = true;
   let button: ViewRef | undefined;
@@ -127,16 +129,24 @@ export function ImageViewerButton(props: { image: ViewerImage; open: OpenImageVi
   };
   return (
     <Button
+      emphasis="quiet"
       ref={(node) => {
         button = node;
       }}
       accessibilityLabel={tr('Open image full screen')}
-      tooltip={textTooltip(() => tr('Open full screen'))}
+      tooltip={<Tooltip content={tr('Open full screen')} />}
       onPress={inputAction(show, image)}
-      style={{ ...controlStyle(), width: 32, paddingHorizontal: 8, alignItems: 'center' }}
-      focusStyle={controlFocusStyle()}
+      style={{
+        ...resolveControlStyle(theme(), {
+          touch: platform.idiom === 'phone' || platform.idiom === 'pad',
+        }),
+        width: 32,
+        paddingHorizontal: 8,
+        alignItems: 'center',
+      }}
+      focusStyle={resolveControlFocusStyle(theme())}
     >
-      <Icon name="expand" color={C.secondary} />
+      <Icon name="expand" color={resolveButtonRecipe(theme(), { emphasis: 'quiet' }).iconColor} />
     </Button>
   );
 }
@@ -293,8 +303,10 @@ export function createImageCanvas(
         cursor: 'grab',
         ...(options.inline
           ? {
-              backgroundColor: C.surface,
-              borderRadius: radius(8),
+              backgroundColor: useResolvedTheme().surfaces.group.background,
+              borderRadius: useResolvedTheme().terminal
+                ? 0
+                : lookRadius(useResolvedTheme().look, 8),
             }
           : {}),
       }}
@@ -397,7 +409,7 @@ export function createImageCanvas(
                         ...(options.inline && size()
                           ? {
                               borderWidth: inlineFrameBorderWidth(currentScale(), minScale()),
-                              borderColor: C.lineSoft,
+                              borderColor: useResolvedTheme().colors.lineSoft,
                             }
                           : {}),
                       },
@@ -632,7 +644,7 @@ export function ImageViewer(props: {
       >
         <Canvas />
         {/* Light mode on Windows/Linux draws dark window caption glyphs in the top-right corner; back them with chrome fill so they remain visible over the dark viewer. */}
-        <If when={ownTitleBar && !isDark() && controlsRight(true) > 0}>
+        <If when={ownTitleBar && !useResolvedTheme().dark && controlsRight(true) > 0}>
           <View
             style={[
               {
@@ -641,8 +653,10 @@ export function ImageViewer(props: {
                 right: 0,
                 width: controlsRight(true),
                 height: windowTitleBarHeight(),
-                backgroundColor: C.chrome,
-                borderBottomLeftRadius: radius(8),
+                backgroundColor: useResolvedTheme().surfaces.canvas.background,
+                borderBottomLeftRadius: useResolvedTheme().terminal
+                  ? 0
+                  : lookRadius(useResolvedTheme().look, 8),
               },
               { pointerEvents: 'none' },
             ]}
@@ -650,10 +664,25 @@ export function ImageViewer(props: {
         </If>
         <View style={headerStyle()}>
           <View style={[{ flex: 1, gap: 4 }, { pointerEvents: 'none' }]}>
-            <Text style={[{ ...captionTextStyle, color: DARK.text }, { numberOfLines: 1 }]}>
+            <Text
+              style={[
+                {
+                  fontSize: FONT_SIZES.secondary,
+                  lineHeight: useResolvedTheme().terminal ? 16 : 20,
+                  color: DARK.text,
+                },
+                { numberOfLines: 1 },
+              ]}
+            >
               {image().title}
             </Text>
-            <Text style={{ ...captionTextStyle, color: DARK.muted }}>
+            <Text
+              style={{
+                fontSize: FONT_SIZES.secondary,
+                lineHeight: useResolvedTheme().terminal ? 16 : 20,
+                color: DARK.muted,
+              }}
+            >
               {[
                 ...(images().length > 1 ? [`${index() + 1} / ${images().length}`] : []),
                 ...(size()
@@ -664,17 +693,26 @@ export function ImageViewer(props: {
               ].join(' · ')}
             </Text>
             <If when={error()}>
-              <Text style={{ ...captionTextStyle, color: DARK.danger }}>{error()}</Text>
+              <Text
+                style={{
+                  fontSize: FONT_SIZES.secondary,
+                  lineHeight: useResolvedTheme().terminal ? 16 : 20,
+                  color: DARK.danger,
+                }}
+              >
+                {error()}
+              </Text>
             </If>
           </View>
           <Each of={fileActionItems(actions()).reverse()} key={(item) => item.id}>
             {(item) => (
               <Button
+                emphasis="bare"
                 accessibilityLabel={item().label}
-                tooltip={textTooltip(() => item().label)}
+                tooltip={<Tooltip content={item().label} />}
                 onPress={() => item().onSelect()}
                 style={{
-                  ...darkControlStyle(),
+                  ...darkControlStyle(useResolvedTheme()),
                   width: 36,
                   paddingHorizontal: 10,
                   backgroundColor: DARK.raised,
@@ -688,14 +726,15 @@ export function ImageViewer(props: {
             )}
           </Each>
           <Button
+            emphasis="bare"
             ref={(node) => {
               closeButton = node;
             }}
             accessibilityLabel={tr('Close full screen image')}
-            tooltip={textTooltip(() => tr('Close · Esc'))}
+            tooltip={<Tooltip content={tr('Close · Esc')} />}
             onPress={dismiss}
             style={{
-              ...darkControlStyle(),
+              ...darkControlStyle(useResolvedTheme()),
               width: 36,
               paddingHorizontal: 10,
               backgroundColor: DARK.raised,
@@ -729,13 +768,16 @@ export function ImageViewer(props: {
                 ]}
               >
                 <Button
+                  emphasis="bare"
                   accessibilityLabel={item().step < 0 ? tr('Previous image') : tr('Next image')}
-                  tooltip={textTooltip(() =>
-                    item().step < 0 ? tr('Previous image · ←') : tr('Next image · →'),
-                  )}
+                  tooltip={
+                    <Tooltip
+                      content={item().step < 0 ? tr('Previous image · ←') : tr('Next image · →')}
+                    />
+                  }
                   onPress={inputAction(go, item().step)}
                   style={{
-                    ...darkControlStyle(),
+                    ...darkControlStyle(useResolvedTheme()),
                     width: 36,
                     paddingHorizontal: 10,
                     backgroundColor: DARK.raised,
@@ -764,7 +806,9 @@ export function ImageViewer(props: {
               justifyContent: 'center',
               gap: 4,
               padding: 4,
-              borderRadius: radius(24),
+              borderRadius: useResolvedTheme().terminal
+                ? 0
+                : lookRadius(useResolvedTheme().look, 24),
               backgroundColor: DARK.raised,
             }}
           >
@@ -795,18 +839,31 @@ export function ImageViewer(props: {
             >
               {(item) => (
                 <Button
+                  emphasis="bare"
                   accessibilityLabel={item().label()}
-                  tooltip={textTooltip(() => item().label())}
+                  tooltip={<Tooltip content={item().label()} />}
                   onPress={inputAction(control, {
                     key: galleryImageKey(image()),
                     kind: item().kind,
                   })}
-                  style={{ ...darkControlStyle(), minWidth: 36, paddingHorizontal: 12 }}
+                  style={{
+                    ...darkControlStyle(useResolvedTheme()),
+                    minWidth: 36,
+                    paddingHorizontal: 12,
+                  }}
                   hoverStyle={darkHoverStyle}
                   activeStyle={darkActiveStyle}
                   focusStyle={darkFocusStyle}
                 >
-                  <Text style={{ ...captionTextStyle, color: DARK.text }}>{item().caption()}</Text>
+                  <Text
+                    style={{
+                      fontSize: FONT_SIZES.secondary,
+                      lineHeight: useResolvedTheme().terminal ? 16 : 20,
+                      color: DARK.text,
+                    }}
+                  >
+                    {item().caption()}
+                  </Text>
                 </Button>
               )}
             </Each>

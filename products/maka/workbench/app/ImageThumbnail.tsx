@@ -19,21 +19,19 @@
 
 import {
   Button,
-  lineWidth,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  textTooltip,
-  tooltipMotionProps,
-} from './ui';
-import { Tooltip } from 'nsh/base';
+  FONT_SIZES,
+  lookRadius,
+  resolveControlStyle,
+  resolveFocusRingStyle,
+  resolveSurfaceStatusForeground,
+  Tooltip,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { createText } from './text';
-import { cleanup, effect, inputAction, signal, Text, View, Image } from 'nsh';
+import { cleanup, effect, inputAction, platform, signal, Text, View, Image } from 'nsh';
 import { windowSize } from 'nsh';
 import type { ViewRef } from 'nsh';
 import { useHost } from './host';
-import { C, captionTextStyle, controlStyle, richTooltipStyle, tooltipTextStyle } from './ui';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import type {
@@ -149,6 +147,7 @@ export function ImageThumbnail(props: {
       }
     >
       <Button
+        emphasis="bare"
         ref={(node) => {
           button = node;
         }}
@@ -156,37 +155,48 @@ export function ImageThumbnail(props: {
         tooltip={
           props.mini ? (
             <Tooltip
+              rich
               disabled={!size() && !error()}
-              {...tooltipMotionProps()}
               style={{
-                ...richTooltipStyle(),
                 padding: 4,
                 gap: 4,
                 maxWidth: HOVER_MAX.width + 8,
               }}
-            >
-              <View style={{ gap: 4 }}>
-                <If when={size() && resolvedUri()}>
-                  <Image
-                    src={resolvedUri()!}
-                    style={[{ ...hoverSize() }, { objectFit: 'contain' }]}
-                  />
-                </If>
-                <Text style={tooltipTextStyle()}>{caption()}</Text>
-              </View>
-            </Tooltip>
+              content={
+                <View style={{ gap: 4 }}>
+                  <If when={size() && resolvedUri()}>
+                    <Image
+                      src={resolvedUri()!}
+                      style={[{ ...hoverSize() }, { objectFit: 'contain' }]}
+                    />
+                  </If>
+                  <Text
+                    style={{
+                      fontSize: FONT_SIZES.small,
+                      lineHeight: 16,
+                      color: useResolvedTheme().surfaces.floating.foregrounds.text,
+                      numberOfLines: 4,
+                    }}
+                  >
+                    {caption()}
+                  </Text>
+                </View>
+              }
+            />
           ) : (
-            textTooltip(() =>
-              small
-                ? `${props.tooltip ?? props.label ?? tr('Open image preview')}\n${
-                    size()
-                      ? `${size()!.width} × ${size()!.height}`
-                      : error()
-                        ? tr('Image unavailable')
-                        : tr('Loading image…')
-                  }`
-                : undefined,
-            )
+            <Tooltip
+              content={
+                small
+                  ? `${props.tooltip ?? props.label ?? tr('Open image preview')}\n${
+                      size()
+                        ? `${size()!.width} × ${size()!.height}`
+                        : error()
+                          ? tr('Image unavailable')
+                          : tr('Loading image…')
+                    }`
+                  : undefined
+              }
+            />
           )
         }
         disabled={!size()}
@@ -195,27 +205,54 @@ export function ImageThumbnail(props: {
           small
             ? {
                 ...box,
+                paddingHorizontal: 0,
+                paddingVertical: 0,
                 flexShrink: 0,
-                backgroundColor: C.surface,
-                borderWidth: lineWidth(),
-                borderColor: C.lineSoft,
-                borderRadius: props.mini && !props.box ? radius(4) : radius(10),
+                backgroundColor: useResolvedTheme().surfaces.group.background,
+                borderWidth: useResolvedTheme().geometry.lineWidth,
+                borderColor: useResolvedTheme().colors.lineSoft,
+                borderRadius: useResolvedTheme().terminal
+                  ? 0
+                  : lookRadius(useResolvedTheme().look, props.mini && !props.box ? 4 : 10),
                 overflow: 'hidden',
               }
             : {
+                flexDirection: 'column',
+                alignItems: 'flex-start',
+                justifyContent: 'flex-start',
                 alignSelf: 'flex-start',
                 maxWidth: '100%',
-                backgroundColor: C.surface,
+                backgroundColor: useResolvedTheme().surfaces.group.background,
                 padding: 8,
                 gap: 8,
               }
         }
-        hoverStyle={small ? { borderColor: C.secondary } : quietHoverStyle()}
-        activeStyle={small ? { borderColor: C.text, opacity: 0.9 } : quietActiveStyle()}
-        focusStyle={small ? { borderColor: C.accent } : quietFocusStyle()}
+        hoverStyle={
+          small
+            ? { borderColor: useResolvedTheme().surfaces.panel.foregrounds.secondary }
+            : { backgroundColor: useResolvedTheme().surfaces.group.states.hover }
+        }
+        activeStyle={
+          small
+            ? { borderColor: useResolvedTheme().surfaces.panel.foregrounds.text, opacity: 0.9 }
+            : { backgroundColor: useResolvedTheme().surfaces.group.states.press }
+        }
+        focusStyle={
+          small
+            ? { borderColor: useResolvedTheme().colors.accent }
+            : resolveFocusRingStyle(useResolvedTheme())
+        }
       >
         <If when={!small}>
-          <Text style={{ ...captionTextStyle, color: size() ? C.accentText : C.muted }}>
+          <Text
+            style={{
+              fontSize: FONT_SIZES.secondary,
+              lineHeight: useResolvedTheme().terminal ? 16 : 20,
+              color: size()
+                ? useResolvedTheme().surfaces.group.foregrounds.accentText
+                : useResolvedTheme().surfaces.group.foregrounds.muted,
+            }}
+          >
             {size()
               ? tr('Open image · {width} × {height}', {
                   width: String(size()!.width),
@@ -269,7 +306,14 @@ export function ImageThumbnail(props: {
               { pointerEvents: 'none' },
             ]}
           >
-            <Icon name="image" color={error() ? C.danger : C.muted} />
+            <Icon
+              name="image"
+              color={
+                error()
+                  ? resolveSurfaceStatusForeground(useResolvedTheme(), 'group', 'danger')
+                  : useResolvedTheme().surfaces.group.foregrounds.muted
+              }
+            />
           </View>
         </If>
       </Button>
@@ -282,18 +326,47 @@ export function ImageThumbnail(props: {
           }}
         >
           <If when={props.compact}>
-            <Text style={[{ ...captionTextStyle, color: C.text }, { userSelect: 'text' }]}>
+            <Text
+              style={[
+                {
+                  fontSize: FONT_SIZES.secondary,
+                  lineHeight: useResolvedTheme().terminal ? 16 : 20,
+                  color: useResolvedTheme().surfaces.panel.foregrounds.text,
+                },
+                { userSelect: 'text' },
+              ]}
+            >
               {props.tooltip ?? props.label ?? tr('Image')}
             </Text>
-            <Text style={{ ...captionTextStyle, color: C.danger }}>{tr('Image unavailable')}</Text>
+            <Text
+              style={{
+                fontSize: FONT_SIZES.secondary,
+                lineHeight: useResolvedTheme().terminal ? 16 : 20,
+                color: resolveSurfaceStatusForeground(useResolvedTheme(), 'panel', 'danger'),
+              }}
+            >
+              {tr('Image unavailable')}
+            </Text>
           </If>
-          <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>{error()}</Text>
-          <Button
-            onPress={inputAction(retry, action)}
-            style={controlStyle()}
-            focusStyle={quietFocusStyle()}
+          <Text
+            style={[
+              { color: resolveSurfaceStatusForeground(useResolvedTheme(), 'panel', 'danger') },
+              { userSelect: 'text' },
+            ]}
           >
-            <Text style={{ color: C.accentText }}>{tr('Retry image')}</Text>
+            {error()}
+          </Text>
+          <Button
+            emphasis="default"
+            onPress={inputAction(retry, action)}
+            style={resolveControlStyle(useResolvedTheme(), {
+              touch: platform.idiom === 'phone' || platform.idiom === 'pad',
+            })}
+            focusStyle={resolveFocusRingStyle(useResolvedTheme())}
+          >
+            <Text style={{ color: useResolvedTheme().surfaces.panel.foregrounds.accentText }}>
+              {tr('Retry image')}
+            </Text>
           </Button>
         </View>
       </If>

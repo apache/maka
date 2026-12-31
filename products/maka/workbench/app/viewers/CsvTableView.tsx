@@ -17,7 +17,8 @@
  * under the License.
  */
 
-import { cleanup, computed, platform, signal, Text, untracked, View } from 'nsh';
+import { cleanup, computed, signal, Text, untracked, View } from 'nsh';
+import { FONT_SIZES, lookRadius, useResolvedTheme } from '@maka-agent/ui';
 import type { DataTableColumn, DataTableRange } from 'nsh/base';
 import type { CurrentFileModel } from '../CurrentFile';
 import { PreviewTable } from './PreviewTable';
@@ -29,7 +30,7 @@ import type { FileView } from '../host';
 import { Icon } from '../Icon';
 import { tr } from '../locale';
 import { formatCount } from '../numberFormat';
-import { bodyTextStyle, C, captionTextStyle, lineWidth, radius } from '../ui';
+
 import {
   type CsvDelimiter,
   type CsvTruncationInfo,
@@ -143,7 +144,8 @@ export function CsvTableView(props: {
   register(ask: TableAskController): () => void;
   onOpenSource: () => void;
 }) {
-  const terminal = platform.idiom === 'terminal';
+  const theme = () => useResolvedTheme();
+  const terminal = () => theme().terminal;
   const model = props.model;
   const active = computed<CsvPage>(() => {
     const view = props.view();
@@ -246,10 +248,10 @@ export function CsvTableView(props: {
               gap: 12,
               justifyContent: 'center',
               alignItems: 'center',
-              borderRadius: terminal ? 0 : radius(8),
-              borderWidth: terminal ? 1 : lineWidth(),
-              borderColor: C.line,
-              backgroundColor: terminal ? undefined : C.card,
+              borderRadius: terminal() ? 0 : lookRadius(theme().look, 8),
+              borderWidth: terminal() ? 1 : theme().geometry.lineWidth,
+              borderColor: theme().colors.line,
+              backgroundColor: terminal() ? undefined : theme().surfaces.inline.background,
             }}
           >
             <View
@@ -258,21 +260,22 @@ export function CsvTableView(props: {
                 {
                   width: 32,
                   height: 32,
-                  borderRadius: radius(8),
-                  backgroundColor: C.surface,
+                  borderRadius: terminal() ? 0 : lookRadius(theme().look, 8),
+                  backgroundColor: theme().surfaces.group.background,
                   alignItems: 'center',
                   justifyContent: 'center',
                 },
                 { pointerEvents: 'none' },
               ]}
             >
-              <Icon name="mosaic" color={C.muted} />
+              <Icon name="mosaic" color={theme().surfaces.group.foregrounds.muted} />
             </View>
             <Text
               style={[
                 {
-                  ...bodyTextStyle,
-                  color: C.secondary,
+                  fontSize: FONT_SIZES.body,
+                  lineHeight: terminal() ? 16 : 24,
+                  color: theme().surfaces.inline.foregrounds.secondary,
                   textAlign: 'center',
                 },
                 { userSelect: 'none' },
@@ -300,15 +303,16 @@ export function CsvTableView(props: {
           flexDirection: 'row',
           alignItems: 'center',
           justifyContent: 'space-between',
-          paddingHorizontal: terminal ? 0 : 2,
-          minHeight: terminal ? undefined : 18,
+          paddingHorizontal: terminal() ? 0 : 2,
+          minHeight: terminal() ? undefined : 18,
         }}
       >
         <Text
           style={[
             {
-              ...captionTextStyle,
-              color: C.muted,
+              fontSize: FONT_SIZES.secondary,
+              lineHeight: terminal() ? 16 : 20,
+              color: theme().surfaces.panel.foregrounds.muted,
               numberOfLines: 1,
               textOverflow: 'ellipsis',
             },
