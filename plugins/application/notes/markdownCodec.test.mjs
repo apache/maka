@@ -240,6 +240,14 @@ test('multi-line YAML tags list and empty frontmatter update cleanly', () => {
   assert.ok(!updatedEmpty.includes('---\n\nstatus:'), updatedEmpty);
 });
 
+test('a leading horizontal rule stays in the note body on readback', () => {
+  const rule = { type: 'horizontalRule' };
+  const paragraph = { type: 'paragraph', content: [{ type: 'text', text: 'Keep me' }] };
+  const markdown = serializeDocToMarkdown({ type: 'doc', content: [rule, paragraph, rule] });
+  assert.deepEqual(splitFrontmatter(markdown), { frontmatter: '', body: markdown });
+  assert.equal(markdown, '***\n\nKeep me\n\n---\n');
+});
+
 test('serializeDocToMarkdown deterministically serializes blocks, tables, lists, marks, and live blocks without FFI', () => {
   const doc = {
     type: 'doc',
