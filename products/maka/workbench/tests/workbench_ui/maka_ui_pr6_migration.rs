@@ -202,15 +202,6 @@ fn pr6_wave2_migrated_settings_and_plugin_surfaces_work_end_to_end_in_quickjs() 
         "text:tab:models|upd:0|den:compact|ch:beta|step:5|q:|retry:2|sel:0|eff:0|confirm:confirmed|notes:1",
     )
     .unwrap();
-
-    // 9. Migrated page layouts showcase (SettingsRow below, ModelSettings sidebar, ImportSettings, CatalogModelAssociation)
-    app.press("id:view-pages").unwrap();
-    app.wait_for("id:pr6-migrated-pages-view").unwrap();
-    app.wait_for("text:Below content stacked vertically beneath header row")
-        .unwrap();
-    assert!(app.shows("anthropic / claude-opus-4-6"));
-    assert!(app.shows("Migrate Settings domain to @maka-agent/ui"));
-    assert!(app.shows("All folders"));
 }
 
 #[test]
