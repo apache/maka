@@ -36,6 +36,12 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum UserSpeech {
+    Started { turn_id: u64 },
+    Audio { turn_id: u64, wav: Vec<u8> },
+}
+
 pub struct DeviceSession {
     pub caps: RealtimeCapabilities,
     pub test: bool,
@@ -44,6 +50,7 @@ pub struct DeviceSession {
     pub stop: CancellationToken,
     pub events: mpsc::Receiver<Event>,
     pub input: mpsc::Sender<Input>,
+    pub user_speech: Option<mpsc::Sender<UserSpeech>>,
     pub interrupt: watch::Sender<u64>,
     pub meter: watch::Sender<(f32, bool)>,
 }
@@ -278,7 +285,7 @@ async fn connect(
     owner: &Owner,
     config: &RealtimeStart,
     stop: &CancellationToken,
-) -> Result<Option<(Subscription, Uuid, u64)>, String> {
+) -> Result<Option<(Subscription, Uuid, u64, bool)>, String> {
     let deadline = tokio::time::Instant::now() + SETUP_LIMIT;
     let open = async {
         let begin = Instant::now();
@@ -294,14 +301,18 @@ async fn connect(
         result = tokio::time::timeout_at(deadline, open) => result.map_err(|_| "Realtime setup timed out")??,
     };
     let handshake = async {
-        let Update::Ready { id } = read(&sub).await? else {
+        let Update::Ready {
+            id,
+            sidecar_user_transcript,
+        } = read(&sub).await?
+        else {
             return Err("Realtime service did not complete setup".into());
         };
         let ms = begin.elapsed().as_millis() as u64;
         if config.test && !matches!(read(&sub).await?, Update::Closed) {
             return Err("Unexpected probe response".into());
         }
-        Ok((id, ms))
+        Ok((id, ms, sidecar_user_transcript))
     };
     let result = tokio::select! {
         biased;
@@ -310,7 +321,7 @@ async fn connect(
             result.unwrap_or_else(|_| Err("Realtime setup timed out".into())).map(Some),
     };
     match result {
-        Ok(Some((id, ms))) => Ok(Some((sub, id, ms))),
+        Ok(Some((id, ms, sidecar))) => Ok(Some((sub, id, ms, sidecar))),
         Ok(None) => close_after(&sub, Ok(None)).await,
         Err(error) => close_after(&sub, Err(error)).await,
     }
@@ -334,7 +345,7 @@ async fn run(
         "granted" | "checkOnStart" => {}
         _ => return Err("Microphone access denied".into()),
     }
-    let Some((sub, id, ms)) = connect(owner, &config, &stop).await? else {
+    let Some((sub, id, ms, sidecar_user_transcript)) = connect(owner, &config, &stop).await? else {
         return Ok(());
     };
     state.send_modify(|s| {
@@ -344,6 +355,12 @@ async fn run(
     });
     let (event_tx, events) = mpsc::channel(32);
     let (input, mut incoming) = mpsc::channel(32);
+    let (user_speech, speech_rx) = if sidecar_user_transcript && !config.test {
+        let (tx, rx) = mpsc::channel(16);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let (interrupt, mut takeover) = watch::channel(0);
     let (meter, mut levels) = watch::channel((0., false));
     let devices = owner.realtime.run.get().unwrap()(DeviceSession {
@@ -354,6 +371,7 @@ async fn run(
         stop: stop.clone(),
         events,
         input,
+        user_speech,
         interrupt,
         meter,
     });
@@ -433,6 +451,62 @@ async fn run(
         }
     };
     let post = |command| client.query(AGENT, "realtimePush", json!(RealtimePush { id, command }));
+    let sidecar = async {
+        let Some(mut rx) = speech_rx else {
+            return;
+        };
+        loop {
+            let event = tokio::select! {
+                biased;
+                _ = stop.cancelled() => break,
+                event = rx.recv() => match event {
+                    Some(event) => event,
+                    None => break,
+                },
+            };
+            let (turn_id, command) = match event {
+                UserSpeech::Started { turn_id } => {
+                    (turn_id, Command::UserSpeechStarted { turn_id })
+                }
+                UserSpeech::Audio { turn_id, wav } => {
+                    let encoded = tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => break,
+                        res = tokio::task::spawn_blocking(move || STANDARD.encode(wav)) => res,
+                    };
+                    match encoded {
+                        Ok(audio) => (turn_id, Command::UserSpeechAudio { turn_id, audio }),
+                        Err(err) => (
+                            turn_id,
+                            Command::UserSpeechFailed {
+                                turn_id,
+                                reason: format!("Failed to encode user speech audio: {err}"),
+                            },
+                        ),
+                    }
+                }
+            };
+            let is_failure_report = matches!(command, Command::UserSpeechFailed { .. });
+            let sent = tokio::select! {
+                biased;
+                _ = stop.cancelled() => break,
+                res = post(command) => res,
+            };
+            if let Err(error) = sent {
+                eprintln!("Sidecar user speech delivery failed: {error}");
+                if !is_failure_report {
+                    let _ = tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => break,
+                        res = post(Command::UserSpeechFailed {
+                            turn_id,
+                            reason: format!("Sidecar user speech delivery failed: {error}"),
+                        }) => res,
+                    };
+                }
+            }
+        }
+    };
     let transmit = async {
         loop {
             let command = tokio::select! {
@@ -479,7 +553,7 @@ async fn run(
         }
         result
     };
-    let (device, network, ()) = tokio::join!(device, network, display);
+    let (device, network, (), ()) = tokio::join!(device, network, display, sidecar);
     match (device, network) {
         (Err(error), Err(other)) => Err(format!("{error}. {other}")),
         (result, Ok(())) | (Ok(()), result) => result,

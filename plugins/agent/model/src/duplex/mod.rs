@@ -76,6 +76,7 @@ pub struct RealtimeCapabilities {
     pub vision: Vision,
     pub context: ContextSupport,
     pub user_endpoint: bool,
+    pub emits_user_transcript: bool,
     pub silence_interval: Option<Duration>,
 }
 

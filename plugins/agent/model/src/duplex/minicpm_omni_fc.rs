@@ -123,6 +123,7 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
             unit_samples: Some(16000),
             context: ContextSupport::StandaloneEvent,
             user_endpoint: false,
+            emits_user_transcript: RealtimeProtocol::Minicpm.emits_user_transcript(),
             silence_interval: None,
         }
     }

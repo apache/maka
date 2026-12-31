@@ -2199,6 +2199,20 @@ export type AgentRealtimePushInput_RealtimeCommand =
       through_ms: number;
     }
   | {
+      kind: 'userSpeechStarted';
+      turnId: number;
+    }
+  | {
+      kind: 'userSpeechAudio';
+      turnId: number;
+      audio: string;
+    }
+  | {
+      kind: 'userSpeechFailed';
+      turnId: number;
+      reason: string;
+    }
+  | {
       kind: 'interrupt';
     }
   | {
@@ -7649,6 +7663,7 @@ export interface ServiceMethods {
         | {
             kind: 'ready';
             id: string;
+            sidecarUserTranscript?: boolean;
           }
         | {
             kind: 'audio';

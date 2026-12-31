@@ -32,6 +32,9 @@ use std::sync::Weak;
 pub(crate) mod connection;
 mod context;
 pub(crate) mod driver;
+pub(crate) mod sidecar_asr;
+#[cfg(test)]
+mod sidecar_asr_tests;
 pub(crate) mod stream;
 pub use context::*;
 
@@ -186,7 +189,9 @@ impl Host {
         provider: String,
         model: String,
     ) -> Result<Call, String> {
-        self.open_call(parent, provider, model, false).await
+        let allow_voice_choices = protocol_emits_user_transcript(&provider);
+        self.open_call(parent, provider, model, false, allow_voice_choices)
+            .await
     }
 
     async fn open_call(
@@ -195,6 +200,7 @@ impl Host {
         provider: String,
         model: String,
         screen: bool,
+        allow_voice_choices: bool,
     ) -> Result<Call, String> {
         let owner = self.0.upgrade().ok_or("agent_closed")?;
         let session = owner.require_work_baka().await?;
@@ -223,7 +229,7 @@ impl Host {
         let budget = owner
             .capture_budget(&session, &basis, &Trigger::Realtime, "")
             .await?;
-        let actions = voice_actions(&provider);
+        let actions = voice_actions(allow_voice_choices);
         let (spec, contents) = owner
             .freeze_run_values(
                 &session,
@@ -297,34 +303,49 @@ pub struct VoiceChoice {
     pub note: Option<String>,
 }
 
-fn voice_actions(provider: &str) -> Vec<maka_model::ToolDefinition> {
+fn protocol_emits_user_transcript(provider: &str) -> bool {
+    use maka_agent_facts::duplex::RealtimeProtocol;
+    match provider {
+        "openai_live" => RealtimeProtocol::OpenaiLive.emits_user_transcript(),
+        "openai_realtime" => RealtimeProtocol::OpenaiRealtime.emits_user_transcript(),
+        "gemini_live" => RealtimeProtocol::GeminiLive.emits_user_transcript(),
+        "minicpm" => RealtimeProtocol::Minicpm.emits_user_transcript(),
+        _ => false,
+    }
+}
+
+fn voice_actions(allow_voice_choices: bool) -> Vec<maka_model::ToolDefinition> {
     let mut tools = vec![action::<DelegateToMainModel>(
         "DelegateToMainModel",
         "Queue work in this conversation.",
     )];
-    if provider != "minicpm" {
+    if allow_voice_choices {
         tools.push(action::<VoiceChoice>(
             "RespondBakaChoice",
-            "Submit a choice explicitly confirmed in the latest user utterance.",
+            "Submit a choice card explicitly confirmed in the user's latest spoken utterance. If this tool fails due to transcription error, timeout, or empty transcript, inform the user briefly and ask them to click the option in the UI instead of retrying blindly.",
         ));
     }
     tools
 }
 
 #[test]
-fn realtime_voice_choices_require_user_transcripts() {
-    let offered = |provider| {
-        voice_actions(provider)
+fn realtime_voice_choices_follow_user_transcript_capability() {
+    let offered = |allow_voice_choices| {
+        voice_actions(allow_voice_choices)
             .iter()
             .any(|t| t.name == "RespondBakaChoice")
     };
-    assert!(!offered("minicpm"));
-    assert!(offered("gemini_live"));
+    assert!(!offered(false));
+    assert!(offered(true));
     assert!(
-        voice_actions("minicpm")
+        voice_actions(false)
             .iter()
             .any(|t| t.name == "DelegateToMainModel")
     );
+    assert!(!protocol_emits_user_transcript("minicpm"));
+    assert!(protocol_emits_user_transcript("gemini_live"));
+    assert!(protocol_emits_user_transcript("openai_live"));
+    assert!(protocol_emits_user_transcript("openai_realtime"));
 }
 
 fn action<T: schemars::JsonSchema>(name: &str, description: &str) -> maka_model::ToolDefinition {
@@ -338,6 +359,43 @@ fn action<T: schemars::JsonSchema>(name: &str, description: &str) -> maka_model:
     }
 }
 
+fn agent_mutation(
+    request: &NativeRequest,
+    method: &str,
+    input: Value,
+) -> Result<
+    futures_util::future::BoxFuture<
+        'static,
+        maka_host_runtime::application::Result<maka_plugin_core::operation::OperationReply>,
+    >,
+    String,
+> {
+    let own = maka_host_runtime::application::ServiceTarget::Export {
+        name: maka_agent_api::EXPORT.into(),
+    };
+    request
+        .mutate_target(
+            &own,
+            method.into(),
+            input.clone(),
+            Uuid::new_v4(),
+            serde_json::json!({}),
+            Attachments::new(),
+        )
+        .or_else(|_| {
+            request.mutate(
+                "agent",
+                0,
+                method.into(),
+                input,
+                Uuid::new_v4(),
+                serde_json::json!({}),
+                Attachments::new(),
+            )
+        })
+        .map_err(failure)
+}
+
 impl Call {
     pub async fn respond_baka_choice(
         &self,
@@ -346,17 +404,7 @@ impl Call {
     ) -> Result<maka_plugin_core::operation::OperationReply, String> {
         let mut input = serde_json::to_value(&choice).map_err(failure)?;
         input["sessionId"] = Value::String(self.execution.session_id.clone());
-        request
-            .mutate(
-                "agent",
-                0,
-                "respondBakaChoice".into(),
-                input,
-                Uuid::new_v4(),
-                serde_json::json!({}),
-                Attachments::new(),
-            )
-            .map_err(failure)?
+        agent_mutation(request, "respondBakaChoice", input)?
             .await
             .map_err(failure)
     }
@@ -480,17 +528,7 @@ impl Call {
         }
         let key = format!("call:{}:{request_id}", self.execution.run_id);
         let input = serde_json::json!({"sessionId":self.execution.session_id,"idempotencyKey":key,"message":message});
-        request
-            .mutate(
-                "agent",
-                0,
-                "submitMessage".into(),
-                input,
-                Uuid::new_v4(),
-                serde_json::json!({}),
-                Attachments::new(),
-            )
-            .map_err(failure)?
+        agent_mutation(request, "submitMessage", input)?
             .await
             .map_err(failure)
     }

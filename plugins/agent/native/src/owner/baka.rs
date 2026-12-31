@@ -6996,6 +6996,7 @@ mod prompt_tests {
             "openai_live".into(),
             "live".into(),
             false,
+            true,
             Default::default(),
         )
         .await
@@ -7027,6 +7028,7 @@ mod prompt_tests {
             watch::channel(0).1,
             started,
             live.capabilities().context,
+            None,
         )
         .await
         .unwrap();

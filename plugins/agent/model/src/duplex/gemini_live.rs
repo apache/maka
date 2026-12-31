@@ -45,6 +45,7 @@ impl RealtimeModelAdapter for GeminiLive {
             vision: Vision::OptionalJpeg,
             context: ContextSupport::ToolResultOnly,
             user_endpoint: false,
+            emits_user_transcript: RealtimeProtocol::GeminiLive.emits_user_transcript(),
             silence_interval: Some(Duration::from_millis(100)),
         }
     }

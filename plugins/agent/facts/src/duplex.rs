@@ -78,6 +78,13 @@ impl RealtimeProtocol {
             Self::Minicpm => "MiniCPM-o-5.5",
         }
     }
+
+    pub const fn emits_user_transcript(self) -> bool {
+        match self {
+            Self::OpenaiLive | Self::OpenaiRealtime | Self::GeminiLive => true,
+            Self::Minicpm => false,
+        }
+    }
 }
 
 fn websocket_scheme(scheme: &str, allow_ws: bool) -> Result<&'static str, String> {

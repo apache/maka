@@ -16,7 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-use super::{DelegateToMainModel, Owner, action, connection, driver};
+use super::{DelegateToMainModel, Owner, action, connection, driver, sidecar_asr};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use maka_agent_api::contract::{
     RealtimeCommand, RealtimeConnection, RealtimeConnections, RealtimePush, RealtimeStart,
@@ -24,7 +24,10 @@ use maka_agent_api::contract::{
 };
 use maka_host_runtime::application::{Context, HostCallerAuthority};
 use maka_model::duplex::{ActivityHint, CallSpeaker, Event, Input, Media, Setup, TranscriptEvent};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
@@ -33,6 +36,7 @@ pub(in crate::owner) struct Link {
     input: mpsc::Sender<Input>,
     interrupt: watch::Sender<u64>,
     actions: tokio_util::sync::CancellationToken,
+    sidecar: Option<(mpsc::Sender<sidecar_asr::SidecarInput>, Arc<AtomicU64>)>,
 }
 
 fn desktop(context: &Context) -> Result<(), String> {
@@ -78,18 +82,53 @@ async fn send(owner: &Owner, packet: RealtimePush) -> Result<(), String> {
             .as_ref()
             .filter(|l| l.id == packet.id)
             .ok_or("realtime_call_inactive")?;
-        if matches!(packet.command, RealtimeCommand::Interrupt) {
-            link.interrupt.send_modify(|v| *v += 1);
-            return Ok(());
-        }
-        if matches!(
-            packet.command,
-            RealtimeCommand::StopActions | RealtimeCommand::Hangup
-        ) {
-            link.actions.cancel();
-            if matches!(packet.command, RealtimeCommand::StopActions) {
+        match packet.command {
+            RealtimeCommand::Interrupt => {
+                link.interrupt.send_modify(|v| *v += 1);
                 return Ok(());
             }
+            RealtimeCommand::StopActions => {
+                link.actions.cancel();
+                return Ok(());
+            }
+            RealtimeCommand::UserSpeechStarted { turn_id } => {
+                if let Some((sidecar, dropped)) = &link.sidecar
+                    && let Err(error) = sidecar.try_send(sidecar_asr::SidecarInput::Started {
+                        turn_id,
+                        occurred_at: super::timestamp(),
+                    })
+                {
+                    dropped.fetch_max(turn_id, Ordering::Release);
+                    tracing::warn!(turn_id, %error, "Sidecar ASR queue could not accept speech start");
+                }
+                return Ok(());
+            }
+            RealtimeCommand::UserSpeechAudio { turn_id, audio } => {
+                if let Some((sidecar, dropped)) = &link.sidecar
+                    && let Err(error) =
+                        sidecar.try_send(sidecar_asr::SidecarInput::Audio { turn_id, audio })
+                {
+                    dropped.fetch_max(turn_id, Ordering::Release);
+                    tracing::warn!(turn_id, %error, "Sidecar ASR queue could not accept speech audio");
+                }
+                return Ok(());
+            }
+            RealtimeCommand::UserSpeechFailed { turn_id, reason } => {
+                if let Some((sidecar, dropped)) = &link.sidecar
+                    && let Err(error) =
+                        sidecar.try_send(sidecar_asr::SidecarInput::Failed { turn_id, reason })
+                {
+                    dropped.fetch_max(turn_id, Ordering::Release);
+                    tracing::warn!(turn_id, %error, "Sidecar ASR queue could not accept speech failure");
+                }
+                return Ok(());
+            }
+            RealtimeCommand::Hangup => {
+                link.actions.cancel();
+            }
+            RealtimeCommand::Media { .. }
+            | RealtimeCommand::Playout { .. }
+            | RealtimeCommand::UserEndpoint { .. } => {}
         }
         link.input.clone()
     };
@@ -109,7 +148,11 @@ async fn send(owner: &Owner, packet: RealtimePush) -> Result<(), String> {
             Input::Context(maka_model::duplex::Context::UserEndpoint { through_ms })
         }
         RealtimeCommand::Hangup => Input::Close,
-        RealtimeCommand::Interrupt | RealtimeCommand::StopActions => unreachable!(),
+        RealtimeCommand::Interrupt
+        | RealtimeCommand::StopActions
+        | RealtimeCommand::UserSpeechStarted { .. }
+        | RealtimeCommand::UserSpeechAudio { .. }
+        | RealtimeCommand::UserSpeechFailed { .. } => unreachable!(),
     };
     tx.send(command)
         .await
@@ -153,6 +196,7 @@ pub(crate) async fn call(
             input: input.clone(),
             interrupt: interrupt.clone(),
             actions: actions.clone(),
+            sidecar: None,
         });
     }
     let _active = Active(&owner);
@@ -160,7 +204,9 @@ pub(crate) async fn call(
         .services
         .request(context.scope().identity.clone(), actions)?;
     let result: Result<RealtimeUpdate, String> = async {
-        let (call, setup) = if config.test {
+        let adapter = maka_model::duplex::adapter(config.backend, config.screen);
+        let caps = adapter.capabilities();
+        let (call, setup, sidecar_config, sidecar_user_transcript) = if config.test {
             (
                 None,
                 Setup {
@@ -173,22 +219,41 @@ pub(crate) async fn call(
                         "Queue work in this conversation.",
                     )],
                 },
+                None,
+                false,
             )
         } else {
+            let transcript_cap = sidecar_asr::UserTranscriptCapability::resolve(
+                caps.emits_user_transcript,
+                &request,
+            )
+            .await;
+            let allow_voice_choices = transcript_cap.allows_voice_choices();
+            let sidecar_user_transcript = transcript_cap.uses_sidecar();
+            let sidecar_config = transcript_cap.into_sidecar_target().map(|target| {
+                let (sidecar_tx, sidecar_rx) = mpsc::channel(32);
+                let dropped_turn = Arc::new(AtomicU64::new(0));
+                if let Some(link) = owner.baka.realtime.lock().unwrap().as_mut()
+                    && link.id == id
+                {
+                    link.sidecar = Some((sidecar_tx, dropped_turn.clone()));
+                }
+                sidecar_asr::SidecarConfig::new(target, sidecar_rx, dropped_turn)
+            });
             let (call, setup) = driver::open(
                 &owner,
                 &request,
                 config.backend.id().to_owned(),
                 model,
                 config.screen,
+                allow_voice_choices,
                 interrupt,
             )
             .await?;
-            (Some(call), setup)
+            (Some(call), setup, sidecar_config, sidecar_user_transcript)
         };
         let (actions, queue) = mpsc::channel(32);
-        let adapter = maka_model::duplex::adapter(config.backend, config.screen);
-        let support = adapter.capabilities().context;
+        let support = caps.context;
         let drive = async {
             if let Some(call) = call {
                 driver::drive(
@@ -199,6 +264,7 @@ pub(crate) async fn call(
                     interrupted,
                     super::timestamp(),
                     support,
+                    sidecar_config,
                 )
                 .await?;
             }
@@ -216,7 +282,10 @@ pub(crate) async fn call(
                                 .await
                                 .map_err(|_| "realtime_probe_closed")?;
                         }
-                        RealtimeUpdate::Ready { id }
+                        RealtimeUpdate::Ready {
+                            id,
+                            sidecar_user_transcript,
+                        }
                     }
                     Event::ActivityHint(ActivityHint::Rejected(reason)) => return Err(reason),
                     Event::Closed(reason) => {
@@ -293,6 +362,7 @@ async fn realtime_stop_actions_cancels_host_desktop_while_media_is_still_open() 
         "minicpm".into(),
         "live".into(),
         true,
+        false,
         interrupt.clone(),
     )
     .await
@@ -302,6 +372,7 @@ async fn realtime_stop_actions_cancels_host_desktop_while_media_is_still_open() 
         input,
         interrupt,
         actions: request.scope().cancellation.clone(),
+        sidecar: None,
     });
     let press = call.tool(
         "key",

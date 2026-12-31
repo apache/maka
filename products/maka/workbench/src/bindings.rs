@@ -38,7 +38,7 @@ mod permission_window;
 mod plugins;
 mod quick_tools;
 mod realtime;
-pub use realtime::DeviceSession;
+pub use realtime::{DeviceSession, UserSpeech};
 mod remote_access;
 mod resources;
 mod roots;

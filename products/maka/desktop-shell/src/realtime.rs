@@ -24,10 +24,10 @@ mod screen;
 use maka_audio_duplex::{FRAME_SAMPLES, Frame, SAMPLE_RATE, Subscription};
 use maka_computer_use::desktop::PhysicalStopMonitor;
 use maka_model::duplex::{Context, Input, Media, RealtimeCapabilities, Vision};
-use maka_workbench::bindings::DeviceSession;
+use maka_workbench::bindings::{DeviceSession, UserSpeech};
 use playback::PlaybackQueue;
 use screen::Screen;
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::Notify;
 use tokio::{runtime::Handle, sync::mpsc, task};
 
@@ -86,6 +86,7 @@ async fn devices(mut config: DeviceSession) -> Result<(), String> {
         let mut fc = config.caps.unit_samples.map(|_| {
             fc::Duplex::new(config.caps.vision == Vision::RequiredJpegPerUnit)
         });
+        let mut sidecar = config.user_speech.take().map(SidecarCapture::new);
         let mut unmute = None;
         let result = async {
             loop {
@@ -116,6 +117,9 @@ async fn devices(mut config: DeviceSession) -> Result<(), String> {
                             let state = config.muted.borrow_and_update();
                             if state.has_changed() {
                                 unmute = Some(mic.position());
+                                if let Some(sidecar) = &mut sidecar {
+                                    sidecar.flush_on_mute();
+                                }
                                 audio.reset();
                                 if let Some(fc) = &mut fc { fc.reset(); }
                             }
@@ -139,11 +143,23 @@ async fn devices(mut config: DeviceSession) -> Result<(), String> {
                         }
                         if let Some(fc) = &mut fc {
                             let jpeg = screen.as_ref().and_then(|s| s.jpeg.as_deref());
-                            fc.push(&frame, jpeg, output.queued_ms(), &config.input, || {
-                                output.interrupt(&config.input).map(|_| ())
-                            })?;
+                            fc.push_with_observer(
+                                &frame,
+                                jpeg,
+                                output.queued_ms(),
+                                &config.input,
+                                || output.interrupt(&config.input).map(|_| ()),
+                                |block, speaking, playback_active| {
+                                    if let Some(sidecar) = &mut sidecar {
+                                        sidecar.push(block, speaking, playback_active);
+                                    }
+                                },
+                            )?;
                         } else {
                             audio.push(&frame, config.caps, screen.as_mut(), was_speaking, &config.input)?;
+                            if let Some(sidecar) = &mut sidecar {
+                                sidecar.push(&frame, audio.speaking(), playing);
+                            }
                         }
                     }
                 }
@@ -260,6 +276,111 @@ impl Capture {
     }
 }
 
+const SIDECAR_PRE_ROLL_SAMPLES: usize = SAMPLE_RATE / 5;
+const SIDECAR_MAX_UTTERANCE_SAMPLES: usize = SAMPLE_RATE * 30;
+
+struct SidecarCapture {
+    tx: mpsc::Sender<UserSpeech>,
+    pre_roll: VecDeque<i16>,
+    utterance: Vec<i16>,
+    active_turn: Option<u64>,
+    next_turn_id: u64,
+}
+
+impl SidecarCapture {
+    fn new(tx: mpsc::Sender<UserSpeech>) -> Self {
+        Self {
+            tx,
+            pre_roll: VecDeque::with_capacity(SIDECAR_PRE_ROLL_SAMPLES),
+            utterance: Vec::new(),
+            active_turn: None,
+            next_turn_id: 1,
+        }
+    }
+
+    fn push(&mut self, samples: &[i16], speaking: bool, playback_active: bool) {
+        if speaking {
+            if self.active_turn.is_none() {
+                let turn_id = self.next_turn_id;
+                self.next_turn_id = self.next_turn_id.saturating_add(1);
+                self.active_turn = Some(turn_id);
+                self.utterance.clear();
+                if playback_active {
+                    // Never splice speaker playback echo pre-roll into an interrupting turn.
+                    self.pre_roll.clear();
+                    self.utterance.reserve(samples.len());
+                } else {
+                    self.utterance.reserve(self.pre_roll.len() + samples.len());
+                    self.utterance.extend(self.pre_roll.iter().copied());
+                    self.pre_roll.clear();
+                }
+                let _ = self.tx.try_send(UserSpeech::Started { turn_id });
+            }
+            let remaining = SIDECAR_MAX_UTTERANCE_SAMPLES.saturating_sub(self.utterance.len());
+            if remaining > 0 {
+                let take = remaining.min(samples.len());
+                self.utterance.extend_from_slice(&samples[..take]);
+            }
+        } else {
+            if self.active_turn.is_some() {
+                self.finish_turn();
+            }
+            if playback_active {
+                self.pre_roll.clear();
+            } else {
+                self.push_pre_roll(samples);
+            }
+        }
+    }
+
+    fn flush_on_mute(&mut self) {
+        if self.active_turn.is_some() {
+            self.finish_turn();
+        }
+        self.pre_roll.clear();
+    }
+
+    fn finish_turn(&mut self) {
+        let Some(turn_id) = self.active_turn.take() else {
+            return;
+        };
+        let samples = std::mem::take(&mut self.utterance);
+        let wav = if samples.is_empty() {
+            Vec::new()
+        } else {
+            encode_wav_16khz_mono(&samples)
+        };
+        let _ = self.tx.try_send(UserSpeech::Audio { turn_id, wav });
+    }
+
+    fn push_pre_roll(&mut self, samples: &[i16]) {
+        for &s in samples {
+            if self.pre_roll.len() == SIDECAR_PRE_ROLL_SAMPLES {
+                self.pre_roll.pop_front();
+            }
+            self.pre_roll.push_back(s);
+        }
+    }
+}
+
+fn encode_wav_16khz_mono(samples: &[i16]) -> Vec<u8> {
+    let data_bytes = (samples.len() * 2) as u32;
+    let riff_size = data_bytes.saturating_add(36);
+    let rate = SAMPLE_RATE as u32;
+    let mut wav = Vec::with_capacity(44 + samples.len() * 2);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_size.to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wav.extend_from_slice(&rate.to_le_bytes());
+    wav.extend_from_slice(&(rate * 2).to_le_bytes());
+    wav.extend_from_slice(b"\x02\0\x10\0data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for &sample in samples {
+        wav.extend_from_slice(&sample.to_le_bytes());
+    }
+    wav
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,5 +474,199 @@ mod tests {
         assert_eq!(media.audio.len(), 480 * 2);
         assert_eq!(media.audio[..2], i16::MIN.to_le_bytes());
         assert_eq!(media.audio[958..], i16::MAX.to_le_bytes());
+    }
+
+    #[test]
+    fn sidecar_capture_reuses_fc_vad_boundaries_preroll_and_valid_wav() {
+        let mut fc = fc::Duplex::new(false);
+        let (media_tx, mut media_rx) = mpsc::channel(16);
+        let (speech_tx, mut speech_rx) = mpsc::channel(8);
+        let mut sidecar = SidecarCapture::new(speech_tx);
+
+        // Quiet idle ambient frames populate pre-roll without triggering speech.
+        for _ in 0..5 {
+            fc.push_with_observer(
+                &[12; FRAME_SAMPLES],
+                None,
+                0,
+                &media_tx,
+                || Ok(()),
+                |block, speaking, playback| sidecar.push(block, speaking, playback),
+            )
+            .unwrap();
+        }
+        assert!(speech_rx.try_recv().is_err());
+
+        // User speaks loudly -> FC VAD enters Talking -> Started emitted immediately.
+        for _ in 0..8 {
+            fc.push_with_observer(
+                &[4096; FRAME_SAMPLES],
+                None,
+                0,
+                &media_tx,
+                || Ok(()),
+                |block, speaking, playback| sidecar.push(block, speaking, playback),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            speech_rx.try_recv().unwrap(),
+            UserSpeech::Started { turn_id: 1 }
+        );
+        assert!(speech_rx.try_recv().is_err());
+
+        // Silence cuts the utterance -> Audio emitted with valid 16kHz mono PCM16 WAV.
+        for _ in 0..16 {
+            fc.push_with_observer(
+                &[0; FRAME_SAMPLES],
+                None,
+                0,
+                &media_tx,
+                || Ok(()),
+                |block, speaking, playback| sidecar.push(block, speaking, playback),
+            )
+            .unwrap();
+        }
+        let audio = speech_rx.try_recv().expect("speech audio");
+        let UserSpeech::Audio {
+            turn_id: audio_turn,
+            wav,
+        } = audio
+        else {
+            panic!("expected UserSpeech::Audio, got {audio:?}");
+        };
+        assert_eq!(audio_turn, 1);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[36..40], b"data");
+        let data_len = u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize;
+        assert_eq!(wav.len(), 44 + data_len);
+        // Includes idle pre-roll sample (12) + voiced frames + silence tail before cut.
+        let first_sample = i16::from_le_bytes([wav[44], wav[45]]);
+        assert_eq!(first_sample, 12);
+        assert!(data_len > FRAME_SAMPLES * 8 * 2);
+
+        // Drain media queue to keep channel healthy; speaking again increments turn_id.
+        while media_rx.try_recv().is_ok() {}
+        for _ in 0..6 {
+            fc.push_with_observer(
+                &[4096; FRAME_SAMPLES],
+                None,
+                0,
+                &media_tx,
+                || Ok(()),
+                |block, speaking, playback| sidecar.push(block, speaking, playback),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            speech_rx.try_recv().unwrap(),
+            UserSpeech::Started { turn_id: 2 }
+        );
+        // Mute flushes active turn cleanly.
+        sidecar.flush_on_mute();
+        assert!(matches!(
+            speech_rx.try_recv().unwrap(),
+            UserSpeech::Audio { turn_id: 2, wav } if wav.starts_with(b"RIFF")
+        ));
+    }
+
+    #[test]
+    fn sidecar_capture_rejects_short_playback_echo_pulses_and_omits_playback_preroll() {
+        let mut fc = fc::Duplex::new(false);
+        let (media_tx, mut media_rx) = mpsc::channel(32);
+        let (speech_tx, mut speech_rx) = mpsc::channel(8);
+        let mut sidecar = SidecarCapture::new(speech_tx);
+
+        // Feed quiet playback frames (marker sample 120) while Baka is speaking (queued_ms > 0).
+        for _ in 0..6 {
+            fc.push_with_observer(
+                &[120; FRAME_SAMPLES],
+                None,
+                500,
+                &media_tx,
+                || Ok(()),
+                |block, speaking, playback| sidecar.push(block, speaking, playback),
+            )
+            .unwrap();
+        }
+        assert!(sidecar.pre_roll.is_empty());
+
+        // A 40ms (4 blocks = 2 frames) echo pulse above MIN_VOICE_RMS (1000 / 32768 = 0.0305 > 0.012)
+        // must be rejected during playback because tail > 0 requires 5 consecutive hot blocks (50ms).
+        for _ in 0..2 {
+            fc.push_with_observer(
+                &[1000; FRAME_SAMPLES],
+                None,
+                500,
+                &media_tx,
+                || Ok(()),
+                |block, speaking, playback| sidecar.push(block, speaking, playback),
+            )
+            .unwrap();
+        }
+        assert!(sidecar.active_turn.is_none());
+        assert!(speech_rx.try_recv().is_err());
+
+        // Brief playback gap resets hot counter, then sustained user barge-in (60ms+ above threshold)
+        // interrupts playback cleanly and emits Started without splicing playback pre-roll (120).
+        fc.push_with_observer(
+            &[120; FRAME_SAMPLES],
+            None,
+            500,
+            &media_tx,
+            || Ok(()),
+            |block, speaking, playback| sidecar.push(block, speaking, playback),
+        )
+        .unwrap();
+        let mut interrupted = 0usize;
+        for _ in 0..5 {
+            fc.push_with_observer(
+                &[4096; FRAME_SAMPLES],
+                None,
+                500,
+                &media_tx,
+                || {
+                    interrupted += 1;
+                    Ok(())
+                },
+                |block, speaking, playback| sidecar.push(block, speaking, playback),
+            )
+            .unwrap();
+        }
+        assert!(interrupted >= 1);
+        assert_eq!(
+            speech_rx.try_recv().unwrap(),
+            UserSpeech::Started { turn_id: 1 }
+        );
+
+        while media_rx.try_recv().is_ok() {}
+        for _ in 0..16 {
+            fc.push_with_observer(
+                &[0; FRAME_SAMPLES],
+                None,
+                0,
+                &media_tx,
+                || Ok(()),
+                |block, speaking, playback| sidecar.push(block, speaking, playback),
+            )
+            .unwrap();
+        }
+        let UserSpeech::Audio { turn_id: 1, wav } = speech_rx.try_recv().unwrap() else {
+            panic!("expected barge-in UserSpeech::Audio");
+        };
+        let first_sample = i16::from_le_bytes([wav[44], wav[45]]);
+        assert_eq!(
+            first_sample, 4096,
+            "interrupting turn must not include playback echo pre-roll"
+        );
+
+        // Full channel never panics or errors.
+        let (full_tx, _full_rx) = mpsc::channel(1);
+        let mut full_sidecar = SidecarCapture::new(full_tx);
+        for _ in 0..3 {
+            full_sidecar.push(&[4096; FRAME_SAMPLES], true, false);
+            full_sidecar.push(&[0; FRAME_SAMPLES], false, false);
+        }
     }
 }

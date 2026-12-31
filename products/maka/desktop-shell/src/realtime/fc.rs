@@ -179,13 +179,26 @@ impl Duplex {
         false
     }
 
+    #[cfg(test)]
     pub(super) fn push(
+        &mut self,
+        frame: &Frame,
+        jpeg: Option<&[u8]>,
+        queued_ms: u64,
+        input: &Sender<Input>,
+        stop: impl FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.push_with_observer(frame, jpeg, queued_ms, input, stop, |_, _, _| {})
+    }
+
+    pub(super) fn push_with_observer(
         &mut self,
         frame: &Frame,
         jpeg: Option<&[u8]>,
         mut queued_ms: u64,
         input: &Sender<Input>,
         mut stop: impl FnMut() -> Result<(), String>,
+        mut on_block: impl FnMut(&[i16], bool, bool),
     ) -> Result<(), String> {
         for block in frame.chunks_exact(BLOCK) {
             let started = self.detect(block, queued_ms > 0);
@@ -221,11 +234,17 @@ impl Duplex {
                 }
                 self.active = false;
             }
+            let playback_active =
+                queued_ms > 0 || self.tail > 0 || self.voice == Voice::Interrupting;
             if self.voice != Voice::Idle {
-                if self.quiet < 28 && self.silent < 7 {
+                let ended = self.quiet >= 28 || self.silent >= 7;
+                if ended {
+                    self.voice = Voice::Idle;
+                }
+                on_block(block, self.voice != Voice::Idle, playback_active);
+                if !ended {
                     continue;
                 }
-                self.voice = Voice::Idle;
                 if !self.can_advance(1 + u64::from(self.active)) {
                     if !self.video {
                         self.endpoint = Some(self.next.max(self.muted_before));
@@ -243,16 +262,16 @@ impl Duplex {
                 }
                 self.endpoint = Some(self.next);
                 self.emit(vec![0; UNIT_BYTES], None, input)?;
-            } else if self.can_advance(1)
-                && self.decided == self.next
-                && !self.active
-                && self.hot == 0
-            {
-                let waiting = self.decided.saturating_sub(self.pcm_through);
-                if self.endpoint.take().is_some_and(|id| id + 1 == self.next)
-                    || (self.answering && queued_ms + waiting * 500 < 570)
+            } else {
+                on_block(block, false, playback_active);
+                if self.can_advance(1) && self.decided == self.next && !self.active && self.hot == 0
                 {
-                    self.emit(vec![0; UNIT_BYTES], None, input)?;
+                    let waiting = self.decided.saturating_sub(self.pcm_through);
+                    if self.endpoint.take().is_some_and(|id| id + 1 == self.next)
+                        || (self.answering && queued_ms + waiting * 500 < 570)
+                    {
+                        self.emit(vec![0; UNIT_BYTES], None, input)?;
+                    }
                 }
             }
         }
