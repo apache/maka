@@ -1850,6 +1850,8 @@ pub struct VoiceAssetManager {
     in_flight: SharedInFlightMap,
     #[cfg(test)]
     before_commit_publish_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    raw_verify_hash_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl VoiceAssetManager {
@@ -1865,7 +1867,18 @@ impl VoiceAssetManager {
             in_flight: new_shared_in_flight(),
             #[cfg(test)]
             before_commit_publish_hook: None,
+            #[cfg(test)]
+            raw_verify_hash_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_raw_verify_hash_counter(
+        mut self,
+        counter: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        self.raw_verify_hash_count = counter;
+        self
     }
 
     /// Share an existing in-flight reservation map across manager instances targeting
@@ -2184,12 +2197,15 @@ impl VoiceAssetManager {
     }
 
     /// Inspect a raw catalog file directly on disk (bypassing derived-GGUF virtualization)
-    /// and verify exact size + SHA-256. Used to resume multi-shard Qwen3-ASR downloads
-    /// without re-fetching already verified safetensors shards before quantization.
+    /// and verify exact size + SHA-256 while honoring cancellation between read chunks.
     pub(crate) fn verify_raw_asset_on_disk(
         &self,
         asset_id: &str,
+        cancel: &CancellationToken,
     ) -> Result<Option<InstalledAsset>, AssetError> {
+        if cancel.is_cancelled() {
+            return Err(AssetError::Cancelled);
+        }
         let spec = self.spec(asset_id)?;
         let Some(path) = self.installed_path(asset_id)? else {
             return Ok(None);
@@ -2199,8 +2215,14 @@ impl VoiceAssetManager {
         if meta.len() != spec.expected_bytes {
             return Ok(None);
         }
-        let (size_bytes, sha256) =
-            hash_file_streaming(&path, spec.expected_bytes.saturating_add(1))?;
+        #[cfg(test)]
+        self.raw_verify_hash_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (size_bytes, sha256) = hash_file_streaming_cancellable(
+            &path,
+            spec.expected_bytes.saturating_add(1),
+            Some(cancel),
+        )?;
         if size_bytes == spec.expected_bytes && sha256 == spec.sha256 {
             Ok(Some(InstalledAsset {
                 asset_id: spec.id.clone(),
@@ -3180,11 +3202,25 @@ fn atomic_replace_file(staging_path: &Path, final_path: &Path) -> Result<(), Ass
 }
 
 fn hash_file_streaming(path: &Path, max_bytes: u64) -> Result<(u64, String), AssetError> {
+    hash_file_streaming_cancellable(path, max_bytes, None)
+}
+
+fn hash_file_streaming_cancellable(
+    path: &Path,
+    max_bytes: u64,
+    cancel: Option<&CancellationToken>,
+) -> Result<(u64, String), AssetError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(AssetError::Cancelled);
+    }
     let mut file = open_regular_file_nofollow(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; STREAM_READ_BUFFER_BYTES];
     let mut total = 0u64;
     loop {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(AssetError::Cancelled);
+        }
         let read = file
             .read(&mut buf)
             .map_err(|err| AssetError::Io(format!("Failed reading asset: {err}")))?;

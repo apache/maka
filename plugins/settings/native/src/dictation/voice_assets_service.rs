@@ -24,7 +24,7 @@ use super::TranscriptionError;
 #[cfg(test)]
 use super::assets::QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID;
 use super::assets::{
-    AssetError, AssetInstallStatus, AssetPlatform, AssetSource, DownloadProgress,
+    AssetError, AssetInstallStatus, AssetPlatform, AssetSource, DownloadProgress, InstalledAsset,
     ONNX_RUNTIME_ASSET_ID, QWEN3_ASR_0_6B_ASSET_IDS, QWEN3_ASR_0_6B_Q8_MODEL_ID,
     QWEN3_ASR_1_7B_ASSET_IDS, QWEN3_ASR_1_7B_Q8_MODEL_ID, QWEN3_DERIVED_GGUF_SPECS,
     Qwen3DerivedGgufSpec, SharedInFlightMap, VoiceAssetCatalog, VoiceAssetKind, VoiceAssetManager,
@@ -146,6 +146,8 @@ pub struct VoiceAssetsCoordinator {
     in_flight: SharedInFlightMap,
     cached_whisper_engine: Mutex<Option<(String, Arc<LocalWhisperEngine>)>>,
     cached_qwen3_engine: Mutex<Option<(String, Arc<Qwen3AsrEngine>)>>,
+    #[cfg(test)]
+    raw_verify_hash_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Default for VoiceAssetsCoordinator {
@@ -164,6 +166,8 @@ impl VoiceAssetsCoordinator {
             in_flight: new_shared_in_flight(),
             cached_whisper_engine: Mutex::new(None),
             cached_qwen3_engine: Mutex::new(None),
+            #[cfg(test)]
+            raw_verify_hash_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -182,6 +186,8 @@ impl VoiceAssetsCoordinator {
             in_flight: new_shared_in_flight(),
             cached_whisper_engine: Mutex::new(None),
             cached_qwen3_engine: Mutex::new(None),
+            #[cfg(test)]
+            raw_verify_hash_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -198,7 +204,10 @@ impl VoiceAssetsCoordinator {
         } else {
             VoiceAssetManager::with_http(root_dir, network_policy)
         };
-        Ok(manager.with_shared_in_flight(self.in_flight.clone()))
+        let manager = manager.with_shared_in_flight(self.in_flight.clone());
+        #[cfg(test)]
+        let manager = manager.with_raw_verify_hash_counter(self.raw_verify_hash_count.clone());
+        Ok(manager)
     }
 
     fn expand_target_ids(
@@ -666,39 +675,50 @@ impl VoiceAssetsCoordinator {
                     continue;
                 }
 
-                let (state, item_installed_bytes, verified, error) =
-                    match prefetched_statuses.get(&spec.id) {
-                        Some(Ok(AssetInstallStatus::Installed {
-                            size_bytes,
-                            verified,
-                            ..
-                        })) => (
-                            VoiceAssetInstallState::Installed,
-                            *size_bytes,
-                            *verified,
-                            None,
-                        ),
-                        Some(Ok(AssetInstallStatus::Corrupted { path, reason })) => {
-                            let on_disk = std::fs::symlink_metadata(path)
+                let (state, item_installed_bytes, verified, error) = match prefetched_statuses
+                    .get(&spec.id)
+                {
+                    Some(Ok(AssetInstallStatus::Installed {
+                        size_bytes,
+                        verified,
+                        ..
+                    })) => (
+                        VoiceAssetInstallState::Installed,
+                        *size_bytes,
+                        *verified,
+                        None,
+                    ),
+                    Some(Ok(AssetInstallStatus::Corrupted { path, reason })) => {
+                        let is_secondary_qwen3_shard = qwen3_derived_gguf_spec_for_weight_asset(
+                            &spec.id,
+                        )
+                        .is_some_and(|gguf_spec| {
+                            gguf_spec.weight_asset_ids.first() != Some(&spec.id.as_str())
+                        });
+                        let on_disk = if is_secondary_qwen3_shard {
+                            0
+                        } else {
+                            std::fs::symlink_metadata(path)
                                 .map(|m| m.len())
-                                .unwrap_or(0);
-                            (
-                                VoiceAssetInstallState::Corrupted,
-                                on_disk,
-                                false,
-                                Some(reason.clone()),
-                            )
-                        }
-                        Some(Ok(AssetInstallStatus::NotInstalled)) | None => {
-                            (VoiceAssetInstallState::NotInstalled, 0, false, None)
-                        }
-                        Some(Err(err)) => (
+                                .unwrap_or(0)
+                        };
+                        (
                             VoiceAssetInstallState::Corrupted,
-                            0,
+                            on_disk,
                             false,
-                            Some(err.clone()),
-                        ),
-                    };
+                            Some(reason.clone()),
+                        )
+                    }
+                    Some(Ok(AssetInstallStatus::NotInstalled)) | None => {
+                        (VoiceAssetInstallState::NotInstalled, 0, false, None)
+                    }
+                    Some(Err(err)) => (
+                        VoiceAssetInstallState::Corrupted,
+                        0,
+                        false,
+                        Some(err.clone()),
+                    ),
+                };
 
                 let tier = maka_providers::builtin_local::builtin_local_model_entry(&spec.id)
                     .map(|entry| entry.tier.to_owned());
@@ -853,7 +873,16 @@ impl VoiceAssetsCoordinator {
             Vec::new()
         };
 
+        enum AlreadyAssetState {
+            Installed,
+            RawShard(InstalledAsset),
+            NeedsDownload,
+            Cancelled,
+            Failed(String),
+        }
+
         let mut installed_any = false;
+        let mut verified_qwen3_shards: HashMap<String, InstalledAsset> = HashMap::new();
         let mut outcome: Result<VoiceAssetActionResult, String> = Ok(VoiceAssetActionResult {
             asset_id: target_id.trim().to_owned(),
             status: "installed".into(),
@@ -861,7 +890,7 @@ impl VoiceAssetsCoordinator {
             message: None,
         });
 
-        for id in &asset_ids {
+        for (asset_idx, id) in asset_ids.iter().enumerate() {
             if download_cancel.is_cancelled() {
                 outcome = Ok(VoiceAssetActionResult {
                     asset_id: target_id.trim().to_owned(),
@@ -875,122 +904,242 @@ impl VoiceAssetsCoordinator {
             let qwen3_gguf_spec = qwen3_derived_gguf_spec_for_weight_asset(id);
             let is_qwen3_weights = qwen3_gguf_spec.is_some();
 
-            // Skip already-verified assets so resuming a partially installed bundle is fast.
-            // For multi-shard Qwen3 weights, also recognize verified raw safetensors shards
-            // left from an interrupted download so resuming skips re-fetching multi-GB shards.
-            let (already_ok, already_raw_shard) = {
+            let already_state = {
                 let mgr = manager.clone();
                 let check_id = id.clone();
-                tokio::task::spawn_blocking(move || {
-                    let installed = matches!(
-                        mgr.status(&check_id, true),
-                        Ok(AssetInstallStatus::Installed { verified: true, .. })
-                    );
-                    if installed {
-                        return (true, false);
+                let check_cancel = download_cancel.clone();
+                match tokio::task::spawn_blocking(move || {
+                    if check_cancel.is_cancelled() {
+                        return AlreadyAssetState::Cancelled;
                     }
-                    let raw_ok = is_qwen3_weights
-                        && matches!(mgr.verify_raw_asset_on_disk(&check_id), Ok(Some(_)));
-                    (false, raw_ok)
+                    match mgr.status(&check_id, true) {
+                        Ok(AssetInstallStatus::Installed { verified: true, .. }) => {
+                            AlreadyAssetState::Installed
+                        }
+                        Ok(
+                            AssetInstallStatus::NotInstalled
+                            | AssetInstallStatus::Corrupted { .. }
+                            | AssetInstallStatus::Installed {
+                                verified: false, ..
+                            },
+                        ) => {
+                            if is_qwen3_weights {
+                                match mgr.verify_raw_asset_on_disk(&check_id, &check_cancel) {
+                                    Ok(Some(asset)) => AlreadyAssetState::RawShard(asset),
+                                    Ok(None) => AlreadyAssetState::NeedsDownload,
+                                    Err(AssetError::Cancelled) => AlreadyAssetState::Cancelled,
+                                    Err(err) => AlreadyAssetState::Failed(err.to_string()),
+                                }
+                            } else {
+                                AlreadyAssetState::NeedsDownload
+                            }
+                        }
+                        Err(AssetError::Cancelled) => AlreadyAssetState::Cancelled,
+                        Err(err) => AlreadyAssetState::Failed(err.to_string()),
+                    }
                 })
                 .await
-                .unwrap_or((false, false))
+                {
+                    Ok(state) => state,
+                    Err(_) => {
+                        AlreadyAssetState::Failed("Voice asset inspection task panicked".into())
+                    }
+                }
             };
-            if already_ok {
-                if let Some(spec) = self.catalog.get(id) {
-                    let mut guard = self
-                        .active_ops
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if let Some(ActiveAssetOp::Downloading {
-                        downloaded_bytes,
-                        total_bytes,
-                        completed,
-                        ..
-                    }) = guard.get_mut(id)
-                    {
-                        *total_bytes = spec.download_expected_bytes();
-                        *downloaded_bytes = spec.download_expected_bytes();
-                        *completed = true;
-                    }
-                }
-                continue;
-            }
 
-            let install_res = if already_raw_shard {
-                if let Some(spec) = self.catalog.get(id) {
-                    let mut guard = self
-                        .active_ops
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if let Some(ActiveAssetOp::Downloading {
-                        downloaded_bytes,
-                        total_bytes,
-                        ..
-                    }) = guard.get_mut(id)
-                    {
-                        *total_bytes = spec.download_expected_bytes();
-                        *downloaded_bytes = spec.download_expected_bytes().saturating_mul(90) / 100;
-                    }
+            let install_res: Result<InstalledAsset, AssetError> = match already_state {
+                AlreadyAssetState::Cancelled => {
+                    outcome = Ok(VoiceAssetActionResult {
+                        asset_id: target_id.trim().to_owned(),
+                        status: "cancelled".into(),
+                        freed_bytes: 0,
+                        message: Some("Download cancelled".into()),
+                    });
+                    break;
                 }
-                Ok(())
-            } else {
-                let active_ref = self.active_ops.clone();
-                let progress_cb = Arc::new(move |progress: DownloadProgress| {
-                    let mut guard = active_ref
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if let Some(ActiveAssetOp::Downloading {
-                        downloaded_bytes,
-                        total_bytes,
-                        ..
-                    }) = guard.get_mut(&progress.asset_id)
-                    {
-                        *total_bytes = progress.total_bytes;
-                        // Reserve the final 10% of progress for on-device Q8_0 quantization.
-                        *downloaded_bytes = if is_qwen3_weights {
-                            progress.downloaded_bytes.saturating_mul(90) / 100
-                        } else {
-                            progress.downloaded_bytes
-                        };
+                AlreadyAssetState::Failed(err) => {
+                    outcome = Err(err);
+                    break;
+                }
+                AlreadyAssetState::Installed => {
+                    if let Some(spec) = self.catalog.get(id) {
+                        let mut guard = self
+                            .active_ops
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Some(ActiveAssetOp::Downloading {
+                            downloaded_bytes,
+                            total_bytes,
+                            completed,
+                            ..
+                        }) = guard.get_mut(id)
+                        {
+                            *total_bytes = spec.download_expected_bytes();
+                            *downloaded_bytes = spec.download_expected_bytes();
+                            *completed = true;
+                        }
                     }
-                });
-                manager
-                    .install(id, download_cancel.clone(), Some(progress_cb))
-                    .await
-                    .map(|_| ())
+                    continue;
+                }
+                AlreadyAssetState::RawShard(asset) => {
+                    if let Some(spec) = self.catalog.get(id) {
+                        let mut guard = self
+                            .active_ops
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Some(ActiveAssetOp::Downloading {
+                            downloaded_bytes,
+                            total_bytes,
+                            ..
+                        }) = guard.get_mut(id)
+                        {
+                            *total_bytes = spec.download_expected_bytes();
+                            *downloaded_bytes =
+                                spec.download_expected_bytes().saturating_mul(90) / 100;
+                        }
+                    }
+                    Ok(asset)
+                }
+                AlreadyAssetState::NeedsDownload => {
+                    let active_ref = self.active_ops.clone();
+                    let progress_cb = Arc::new(move |progress: DownloadProgress| {
+                        let mut guard = active_ref
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Some(ActiveAssetOp::Downloading {
+                            downloaded_bytes,
+                            total_bytes,
+                            ..
+                        }) = guard.get_mut(&progress.asset_id)
+                        {
+                            *total_bytes = progress.total_bytes;
+                            // Reserve the final 10% of progress for on-device Q8_0 quantization.
+                            *downloaded_bytes = if is_qwen3_weights {
+                                progress.downloaded_bytes.saturating_mul(90) / 100
+                            } else {
+                                progress.downloaded_bytes
+                            };
+                        }
+                    });
+                    manager
+                        .install(id, download_cancel.clone(), Some(progress_cb))
+                        .await
+                }
             };
 
             match install_res {
-                Ok(()) => {
+                Ok(installed_asset) => {
                     if let Some(gguf_spec) = qwen3_gguf_spec {
-                        // Collect all verified raw safetensors shards for this Qwen3 model.
-                        // Multi-shard models (e.g. 1.7B) quantize once all shards are present.
+                        verified_qwen3_shards.insert(id.clone(), installed_asset);
+
+                        let remaining_ids = &asset_ids[asset_idx + 1..];
+                        let awaiting_upcoming_sibling =
+                            gguf_spec.weight_asset_ids.iter().any(|sid| {
+                                !verified_qwen3_shards.contains_key(*sid)
+                                    && remaining_ids.iter().any(|rem| rem == sid)
+                            });
+                        if awaiting_upcoming_sibling {
+                            installed_any = true;
+                            continue;
+                        }
+
+                        // Only inspect sibling shards on disk when the caller targeted a single
+                        // weight shard directly (normal bundle installs already have every shard
+                        // verified in verified_qwen3_shards with 0 redundant disk hashes).
+                        let unverified_siblings: Vec<String> = gguf_spec
+                            .weight_asset_ids
+                            .iter()
+                            .filter(|sid| !verified_qwen3_shards.contains_key(**sid))
+                            .map(|sid| (*sid).to_owned())
+                            .collect();
+
+                        if !unverified_siblings.is_empty() {
+                            enum SiblingCheckOutcome {
+                                Ready(Vec<InstalledAsset>),
+                                Missing(Vec<String>),
+                                Cancelled,
+                                Failed(String),
+                            }
+                            let mgr_check = manager.clone();
+                            let check_cancel = download_cancel.clone();
+                            let check_res = match tokio::task::spawn_blocking(move || {
+                                let mut found = Vec::with_capacity(unverified_siblings.len());
+                                let mut missing = Vec::new();
+                                for sid in &unverified_siblings {
+                                    match mgr_check.verify_raw_asset_on_disk(sid, &check_cancel) {
+                                        Ok(Some(asset)) => found.push(asset),
+                                        Ok(None) => missing.push(sid.clone()),
+                                        Err(AssetError::Cancelled) => {
+                                            return SiblingCheckOutcome::Cancelled;
+                                        }
+                                        Err(err) => {
+                                            return SiblingCheckOutcome::Failed(err.to_string());
+                                        }
+                                    }
+                                }
+                                if missing.is_empty() {
+                                    SiblingCheckOutcome::Ready(found)
+                                } else {
+                                    SiblingCheckOutcome::Missing(missing)
+                                }
+                            })
+                            .await
+                            {
+                                Ok(res) => res,
+                                Err(_) => SiblingCheckOutcome::Failed(
+                                    "Qwen3-ASR sibling shard verification task panicked".into(),
+                                ),
+                            };
+
+                            match check_res {
+                                SiblingCheckOutcome::Ready(found) => {
+                                    for asset in found {
+                                        verified_qwen3_shards.insert(asset.asset_id.clone(), asset);
+                                    }
+                                }
+                                SiblingCheckOutcome::Missing(missing) => {
+                                    installed_any = true;
+                                    outcome = Err(format!(
+                                        "Cannot finalize '{id}' without all required Qwen3-ASR weight shards (missing: {}). Install the '{}' bundle instead.",
+                                        missing.join(", "),
+                                        gguf_spec.model_id
+                                    ));
+                                    break;
+                                }
+                                SiblingCheckOutcome::Cancelled => {
+                                    outcome = Ok(VoiceAssetActionResult {
+                                        asset_id: target_id.trim().to_owned(),
+                                        status: "cancelled".into(),
+                                        freed_bytes: 0,
+                                        message: Some("Download cancelled".into()),
+                                    });
+                                    break;
+                                }
+                                SiblingCheckOutcome::Failed(err) => {
+                                    outcome = Err(err);
+                                    break;
+                                }
+                            }
+                        }
+
                         let shard_ids: Vec<String> = gguf_spec
                             .weight_asset_ids
                             .iter()
                             .map(|s| (*s).to_owned())
                             .collect();
-                        let mgr_check = manager.clone();
-                        let shard_ids_check = shard_ids.clone();
-                        let ready_shards = tokio::task::spawn_blocking(move || {
-                            let mut found = Vec::with_capacity(shard_ids_check.len());
-                            for sid in &shard_ids_check {
-                                match mgr_check.verify_raw_asset_on_disk(sid) {
-                                    Ok(Some(asset)) => found.push(asset),
-                                    _ => return None,
-                                }
-                            }
-                            Some(found)
-                        })
-                        .await
-                        .unwrap_or(None);
-
-                        let Some(verified_shards) = ready_shards else {
-                            // Still waiting on subsequent weight shards in this bundle.
-                            installed_any = true;
-                            continue;
-                        };
+                        let mut verified_shards = Vec::with_capacity(shard_ids.len());
+                        for sid in &shard_ids {
+                            let Some(asset) = verified_qwen3_shards.remove(sid) else {
+                                outcome = Err(format!(
+                                    "Missing verified Qwen3-ASR weight shard '{sid}' before quantization"
+                                ));
+                                break;
+                            };
+                            verified_shards.push(asset);
+                        }
+                        if outcome.is_err() {
+                            break;
+                        }
 
                         let gguf_path =
                             qwen3_derived_gguf_path_for_model(&manager, gguf_spec.model_id)
@@ -1395,45 +1544,47 @@ impl VoiceAssetsCoordinator {
                             },
                         })?;
 
-                let (engine, displaced) = {
-                    let mut guard = self
-                        .cached_qwen3_engine
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    // Re-check active_ops while holding the engine cache lock so install/remove
-                    // cannot race with a new engine reopening GGUF files on Windows.
-                    let active = self
-                        .active_ops
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if Self::has_active_op_for_model_locked(&active, effective_model) {
-                        return Err(TranscriptionError::Transport {
-                            code: "dictation_local_asr_unavailable",
-                            message: format!(
-                                "{model_label} is currently being updated or removed. Try again once the operation finishes."
-                            ),
-                        });
-                    }
-                    drop(active);
-                    if let Some((cached_id, existing)) = guard.as_ref()
-                        && cached_id == effective_model
-                        && existing.is_healthy()
-                    {
-                        (existing.clone(), None)
-                    } else {
-                        let created = Arc::new(Qwen3AsrEngine::from_asset_manager_for_model(
-                            manager,
-                            effective_model,
-                        ));
-                        let old = guard
-                            .replace((effective_model.to_owned(), created.clone()))
-                            .map(|(_, eng)| eng);
-                        (created, old)
+                let engine = loop {
+                    let displaced = {
+                        let mut guard = self
+                            .cached_qwen3_engine
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        // Re-check active_ops while holding the engine cache lock so install/remove
+                        // cannot race with a new engine reopening GGUF files on Windows.
+                        let active = self
+                            .active_ops
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if Self::has_active_op_for_model_locked(&active, effective_model) {
+                            return Err(TranscriptionError::Transport {
+                                code: "dictation_local_asr_unavailable",
+                                message: format!(
+                                    "{model_label} is currently being updated or removed. Try again once the operation finishes."
+                                ),
+                            });
+                        }
+                        drop(active);
+                        if let Some((cached_id, existing)) = guard.as_ref() {
+                            if cached_id == effective_model && existing.is_healthy() {
+                                break existing.clone();
+                            }
+                            guard.take().map(|(_, eng)| eng)
+                        } else {
+                            let created = Arc::new(Qwen3AsrEngine::from_asset_manager_for_model(
+                                manager.clone(),
+                                effective_model,
+                            ));
+                            *guard = Some((effective_model.to_owned(), created.clone()));
+                            break created;
+                        }
+                    };
+                    if let Some(old_engine) = displaced {
+                        // Await worker teardown so resident Metal/CPU weights drop completely
+                        // before loading another Qwen3-ASR tier into unified memory.
+                        old_engine.shutdown_and_wait().await;
                     }
                 };
-                if let Some(old_engine) = displaced {
-                    old_engine.shutdown();
-                }
                 let res = engine
                     .transcribe_pcm16(samples, language_hint, cancel)
                     .await;
@@ -1452,7 +1603,7 @@ impl VoiceAssetsCoordinator {
                 res
             }
             LocalAsrBackendKind::OnnxWhisper => {
-                self.unload_qwen3_engine();
+                self.unload_qwen3_engine_and_wait().await;
                 let engine = {
                     let mut guard = self
                         .cached_whisper_engine
@@ -3879,5 +4030,357 @@ mod tests {
         assert!(removed.freed_bytes > 0);
         assert!(!gguf_path.exists());
         assert!(!sha_path.exists());
+    }
+
+    fn qwen3_1_7b_test_fixture() -> (VoiceAssetCatalog, HashMap<String, Vec<u8>>) {
+        use crate::dictation::assets::{
+            QWEN3_ASR_1_7B_CONFIG_ASSET_ID, QWEN3_ASR_1_7B_CONFIG_RELATIVE_PATH,
+            QWEN3_ASR_1_7B_MERGES_ASSET_ID, QWEN3_ASR_1_7B_MERGES_RELATIVE_PATH,
+            QWEN3_ASR_1_7B_VOCAB_ASSET_ID, QWEN3_ASR_1_7B_VOCAB_RELATIVE_PATH,
+            QWEN3_ASR_1_7B_WEIGHTS_1_ASSET_ID, QWEN3_ASR_1_7B_WEIGHTS_1_RELATIVE_PATH,
+            QWEN3_ASR_1_7B_WEIGHTS_2_ASSET_ID, QWEN3_ASR_1_7B_WEIGHTS_2_RELATIVE_PATH,
+        };
+
+        let cfg_bytes = br#"{"thinker_config":{"audio_config":{},"text_config":{}}}"#.to_vec();
+        let vocab_bytes = br#"{}"#.to_vec();
+        let merges_bytes = b"#version: 0.2
+"
+        .to_vec();
+        let shard1_bytes =
+            minimal_qwen3_shard_safetensors("thinker.model.embed_tokens.weight", &[2, 32]);
+        let shard2_bytes = minimal_qwen3_shard_safetensors("thinker.model.norm.weight", &[32]);
+
+        let mut specs = Vec::new();
+        let mut payloads = HashMap::new();
+        for (id, rel, bytes) in [
+            (
+                QWEN3_ASR_1_7B_CONFIG_ASSET_ID,
+                QWEN3_ASR_1_7B_CONFIG_RELATIVE_PATH,
+                cfg_bytes,
+            ),
+            (
+                QWEN3_ASR_1_7B_VOCAB_ASSET_ID,
+                QWEN3_ASR_1_7B_VOCAB_RELATIVE_PATH,
+                vocab_bytes,
+            ),
+            (
+                QWEN3_ASR_1_7B_MERGES_ASSET_ID,
+                QWEN3_ASR_1_7B_MERGES_RELATIVE_PATH,
+                merges_bytes,
+            ),
+            (
+                QWEN3_ASR_1_7B_WEIGHTS_1_ASSET_ID,
+                QWEN3_ASR_1_7B_WEIGHTS_1_RELATIVE_PATH,
+                shard1_bytes,
+            ),
+            (
+                QWEN3_ASR_1_7B_WEIGHTS_2_ASSET_ID,
+                QWEN3_ASR_1_7B_WEIGHTS_2_RELATIVE_PATH,
+                shard2_bytes,
+            ),
+        ] {
+            let mut spec = test_spec(id, rel, &bytes);
+            spec.license = "Apache-2.0".into();
+            spec.platform = None;
+            specs.push(spec);
+            payloads.insert(id.to_owned(), bytes);
+        }
+        (VoiceAssetCatalog::from_specs(specs).unwrap(), payloads)
+    }
+
+    #[tokio::test]
+    async fn qwen3_1_7b_install_preserves_verified_shards_without_rehash_and_honors_cancel() {
+        use crate::dictation::assets::{
+            QWEN3_ASR_1_7B_Q8_GGUF_RELATIVE_PATH, QWEN3_ASR_1_7B_WEIGHTS_1_ASSET_ID,
+            QWEN3_ASR_1_7B_WEIGHTS_1_RELATIVE_PATH,
+        };
+        use std::sync::atomic::Ordering;
+
+        // 1. Fresh bundle install must perform 0 full-file verify_raw_asset_on_disk re-hashes.
+        let dir1 = tempfile::TempDir::new().unwrap();
+        let (catalog1, payloads1) = qwen3_1_7b_test_fixture();
+        let coord1 = VoiceAssetsCoordinator::with_root_and_source(
+            dir1.path(),
+            catalog1,
+            Arc::new(ScriptedAssetSource::new(payloads1)),
+        );
+        let res = coord1
+            .install(
+                QWEN3_ASR_1_7B_Q8_MODEL_ID,
+                maka_network::Policy::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status, "installed");
+        assert!(
+            dir1.path()
+                .join(QWEN3_ASR_1_7B_Q8_GGUF_RELATIVE_PATH)
+                .is_file()
+        );
+        assert_eq!(
+            coord1.raw_verify_hash_count.load(Ordering::SeqCst),
+            0,
+            "fresh multi-shard install must reuse verified InstalledAsset without re-hashing shards on disk"
+        );
+
+        // 2. Resumed bundle install with shard 1 already verified on disk hashes shard 1 ONCE
+        //    (never re-hashing shard 1 or shard 2 after shard 2 downloads).
+        let dir2 = tempfile::TempDir::new().unwrap();
+        let (catalog2, payloads2) = qwen3_1_7b_test_fixture();
+        let shard1_disk = dir2.path().join(QWEN3_ASR_1_7B_WEIGHTS_1_RELATIVE_PATH);
+        std::fs::create_dir_all(shard1_disk.parent().unwrap()).unwrap();
+        std::fs::write(&shard1_disk, &payloads2[QWEN3_ASR_1_7B_WEIGHTS_1_ASSET_ID]).unwrap();
+
+        let coord2 = VoiceAssetsCoordinator::with_root_and_source(
+            dir2.path(),
+            catalog2,
+            Arc::new(ScriptedAssetSource::new(payloads2)),
+        );
+        let res2 = coord2
+            .install(
+                QWEN3_ASR_1_7B_Q8_MODEL_ID,
+                maka_network::Policy::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res2.status, "installed");
+        assert_eq!(
+            coord2.raw_verify_hash_count.load(Ordering::SeqCst),
+            1,
+            "resumed multi-shard install must hash pre-existing shard 1 exactly once"
+        );
+
+        // 3. Pre-cancelled token aborts raw shard verification immediately with 0 hashes.
+        let dir3 = tempfile::TempDir::new().unwrap();
+        let (catalog3, payloads3) = qwen3_1_7b_test_fixture();
+        let shard1_disk3 = dir3.path().join(QWEN3_ASR_1_7B_WEIGHTS_1_RELATIVE_PATH);
+        std::fs::create_dir_all(shard1_disk3.parent().unwrap()).unwrap();
+        std::fs::write(&shard1_disk3, &payloads3[QWEN3_ASR_1_7B_WEIGHTS_1_ASSET_ID]).unwrap();
+        let mgr3 = VoiceAssetManager::new(
+            dir3.path(),
+            catalog3,
+            Arc::new(ScriptedAssetSource::new(payloads3)),
+        );
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let err = mgr3
+            .verify_raw_asset_on_disk(QWEN3_ASR_1_7B_WEIGHTS_1_ASSET_ID, &cancelled)
+            .unwrap_err();
+        assert!(matches!(err, AssetError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn qwen3_1_7b_single_shard_install_fails_closed_and_surfaces_sibling_io_errors() {
+        use crate::dictation::assets::{
+            QWEN3_ASR_1_7B_WEIGHTS_1_ASSET_ID, QWEN3_ASR_1_7B_WEIGHTS_2_ASSET_ID,
+            QWEN3_ASR_1_7B_WEIGHTS_2_RELATIVE_PATH,
+        };
+
+        // 1. Installing shard 1 alone without shard 2 on disk must return Err, never fake "installed".
+        let dir = tempfile::TempDir::new().unwrap();
+        let (catalog, payloads) = qwen3_1_7b_test_fixture();
+        let coord = VoiceAssetsCoordinator::with_root_and_source(
+            dir.path(),
+            catalog,
+            Arc::new(ScriptedAssetSource::new(payloads)),
+        );
+        let err = coord
+            .install(
+                QWEN3_ASR_1_7B_WEIGHTS_1_ASSET_ID,
+                maka_network::Policy::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("standalone single-shard install without sibling must fail closed");
+        assert!(
+            err.contains(QWEN3_ASR_1_7B_WEIGHTS_2_ASSET_ID),
+            "error must name missing sibling shard: {err}"
+        );
+        let status = coord
+            .status_for_model(Some(QWEN3_ASR_1_7B_Q8_MODEL_ID.into()), false)
+            .await
+            .unwrap();
+        assert!(!status.local_asr.ready);
+
+        // 2. Non-regular path (I/O / unsafe path error) at sibling shard must surface Err cleanly.
+        let shard2_dir = dir.path().join(QWEN3_ASR_1_7B_WEIGHTS_2_RELATIVE_PATH);
+        std::fs::create_dir_all(&shard2_dir).unwrap();
+        let io_err = coord
+            .install(
+                QWEN3_ASR_1_7B_WEIGHTS_1_ASSET_ID,
+                maka_network::Policy::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("sibling verification I/O or unsafe-path error must not be swallowed");
+        assert!(
+            !io_err.contains("missing:"),
+            "non-regular sibling error must propagate original verification error, got: {io_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn qwen3_1_7b_corrupted_status_does_not_double_count_gguf_bytes() {
+        use crate::dictation::assets::{
+            QWEN3_ASR_1_7B_Q8_GGUF_RELATIVE_PATH, QWEN3_ASR_1_7B_WEIGHTS_1_ASSET_ID,
+            QWEN3_ASR_1_7B_WEIGHTS_2_ASSET_ID,
+        };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let (catalog, payloads) = qwen3_1_7b_test_fixture();
+        let gguf_path = dir.path().join(QWEN3_ASR_1_7B_Q8_GGUF_RELATIVE_PATH);
+        std::fs::create_dir_all(gguf_path.parent().unwrap()).unwrap();
+        let corrupt_payload = vec![0xDEu8; 4096];
+        std::fs::write(&gguf_path, &corrupt_payload).unwrap();
+
+        let coord = VoiceAssetsCoordinator::with_root_and_source(
+            dir.path(),
+            catalog,
+            Arc::new(ScriptedAssetSource::new(payloads)),
+        );
+        let status = coord
+            .status_for_model(Some(QWEN3_ASR_1_7B_Q8_MODEL_ID.into()), false)
+            .await
+            .unwrap();
+        let w1 = status
+            .assets
+            .iter()
+            .find(|a| a.id == QWEN3_ASR_1_7B_WEIGHTS_1_ASSET_ID)
+            .unwrap();
+        let w2 = status
+            .assets
+            .iter()
+            .find(|a| a.id == QWEN3_ASR_1_7B_WEIGHTS_2_ASSET_ID)
+            .unwrap();
+        assert_eq!(w1.state, VoiceAssetInstallState::Corrupted);
+        assert_eq!(w2.state, VoiceAssetInstallState::Corrupted);
+        assert_eq!(w1.installed_bytes, 4096);
+        assert_eq!(
+            w2.installed_bytes, 0,
+            "secondary shard must report 0 bytes in Corrupted state to avoid double-counting"
+        );
+    }
+
+    #[tokio::test]
+    async fn transcribe_local_wav_awaits_old_qwen3_engine_teardown_before_loading_new_tier() {
+        use crate::dictation::qwen3_asr::{Qwen3AsrWorker, Qwen3InferenceBackend};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let (catalog, payloads) = qwen3_1_7b_test_fixture();
+        let coord = VoiceAssetsCoordinator::with_root_and_source(
+            dir.path(),
+            catalog,
+            Arc::new(ScriptedAssetSource::new(payloads)),
+        );
+        coord
+            .install(
+                QWEN3_ASR_1_7B_Q8_MODEL_ID,
+                maka_network::Policy::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let old_dropped = Arc::new(AtomicBool::new(false));
+        let old_dropped_bg = old_dropped.clone();
+        struct SlowDropBackend {
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for SlowDropBackend {
+            fn drop(&mut self) {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+        impl Qwen3InferenceBackend for SlowDropBackend {
+            fn open_session(&mut self, _: u64, _: Option<String>, _: bool) {}
+            fn feed_session(
+                &mut self,
+                _: u64,
+                _: &[i16],
+                _: &CancellationToken,
+            ) -> Result<Option<String>, VoiceError> {
+                Ok(None)
+            }
+            fn flush_session_endpoint(
+                &mut self,
+                _: u64,
+                _: &CancellationToken,
+            ) -> Result<Option<String>, VoiceError> {
+                Ok(None)
+            }
+            fn finish_session(
+                &mut self,
+                _: u64,
+                _: &CancellationToken,
+            ) -> Result<String, VoiceError> {
+                Ok(String::new())
+            }
+            fn close_session(&mut self, _: u64) {}
+            fn transcribe_pcm16(
+                &mut self,
+                _: &[i16],
+                _: Option<&str>,
+                _: &CancellationToken,
+            ) -> Result<String, VoiceError> {
+                Ok("old-0.6b".into())
+            }
+        }
+
+        let old_engine = Arc::new(Qwen3AsrEngine::with_worker(
+            Qwen3AsrWorker::spawn_with_loader(move |_| {
+                Ok(SlowDropBackend {
+                    dropped: old_dropped_bg.clone(),
+                })
+            }),
+        ));
+        // Warm up the cached 0.6B worker so SlowDropBackend is live on its blocking thread.
+        assert_eq!(
+            old_engine
+                .transcribe_pcm16(vec![1; 32], None, CancellationToken::new())
+                .await
+                .unwrap(),
+            "old-0.6b"
+        );
+        *coord.cached_qwen3_engine.lock().unwrap() =
+            Some((QWEN3_ASR_0_6B_Q8_MODEL_ID.to_owned(), old_engine));
+
+        // Build minimal valid 16 kHz mono WAV so transcribe_local_wav reaches tier switch.
+        let samples = vec![0i16; 320];
+        let data_len = (samples.len() * 2) as u32;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&32000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for s in samples {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+
+        // Invoking transcribe_local_wav for 1.7B must await SlowDropBackend drop BEFORE
+        // instantiating the 1.7B engine (even though the minimal test GGUF won't run real inference).
+        let _ = coord
+            .transcribe_local_wav(
+                wav,
+                Some(QWEN3_ASR_1_7B_Q8_MODEL_ID),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            old_dropped.load(Ordering::SeqCst),
+            "old 0.6B backend must be completely dropped before transcribe_local_wav loads 1.7B"
+        );
     }
 }
