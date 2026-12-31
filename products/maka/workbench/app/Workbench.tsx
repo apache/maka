@@ -305,6 +305,7 @@ export function createSidebarHover(available: () => boolean): SidebarHover | nul
 export function WorkbenchTitleBar(props: {
   showToggle: boolean;
   expanded: boolean;
+  peeking?: boolean;
   toggle(): void;
   hover?: SidebarHover['hover'];
   buttonRef?: (node: ViewRef) => void;
@@ -351,7 +352,7 @@ export function WorkbenchTitleBar(props: {
       </If>
       <If when={props.showToggle}>
         <SidebarToggle
-          surface={!inlineSidebarTitle() || props.expanded ? 'canvas' : 'panel'}
+          surface={!inlineSidebarTitle() || props.expanded || props.peeking ? 'canvas' : 'panel'}
           buttonRef={props.buttonRef}
           menu={isCompactViewport()}
           expanded={props.expanded}

@@ -3752,6 +3752,7 @@ function App(
             sidebarButton = node;
           }}
           expanded={isCompactViewport() ? menuOpen() : topChromeSidebar.shown()}
+          peeking={Boolean(sidebarHover?.shown()) || menuOpen()}
           toggle={toggleSidebar}
           hover={sidebarHover ? topChromeSidebar.hover : undefined}
         />

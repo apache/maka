@@ -187,6 +187,8 @@ function Pr13Wave9Harness() {
       title: 'Design Reviewer',
       roleName: 'Reviewer',
       backendLabel: 'Claude',
+      workspacePath: '/workspace',
+      activity: 'idle',
       sharedRooms: [
         { sessionId: 'room-rel', title: 'Release Readiness' },
         { sessionId: 'room-ops', title: 'Terminal & Accessibility' },
