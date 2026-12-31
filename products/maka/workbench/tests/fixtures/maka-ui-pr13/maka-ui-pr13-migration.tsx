@@ -64,7 +64,10 @@ import {
 } from '@maka-agent/ui';
 import type { QuoteRef } from '../../../../../../packages/plugin-sdk/src/index.js';
 import type { UiToolkit } from '../../../../../../packages/plugin-sdk/src/workbench.js';
-import type { AgentRoomReaction } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
+import type {
+  AgentRoomMember,
+  AgentRoomReaction,
+} from '../../../../../../packages/plugin-sdk/src/generated/runtime';
 import { installWorkbenchLocaleCatalog } from '../../../app/localeCatalog';
 
 installWorkbenchLocaleCatalog();
@@ -73,6 +76,7 @@ import { DraftQuotes } from '../../../../../../plugins/agent/composer/ui/DraftQu
 import { Icon, isIconName } from '../../../app/Icon';
 import { ReviewBatchBar } from '../../../app/ReviewComposer';
 import { createReviewStore } from '../../../app/reviewState';
+import { RoomMembersModal } from '../../../app/RoomPanels';
 import { RoomReactionStrip } from '../../../app/RoomReactions';
 import { SidebarStatusMark } from '../../../app/SidebarStatusMark';
 import { SpecProblem } from '../../../app/spec/SpecProblem';
@@ -175,6 +179,25 @@ function Pr13Wave9Harness() {
   const jumpedQuote = signal<string>('none');
   const deliveredCount = signal(0);
   const jumpedNote = signal<string>('none');
+  const membersOpen = signal(false);
+
+  const sampleMembers: readonly AgentRoomMember[] = [
+    {
+      sessionId: 'agent-reviewer',
+      title: 'Design Reviewer',
+      roleName: 'Reviewer',
+      backendLabel: 'Claude',
+      sharedRooms: [
+        { sessionId: 'room-rel', title: 'Release Readiness' },
+        { sessionId: 'room-ops', title: 'Terminal & Accessibility' },
+      ],
+    },
+  ];
+
+  const stubHost = {
+    query: async () => ({ roles: [] }) as never,
+    control: async () => ({ reply: {} }) as never,
+  };
 
   const reviewStore = createReviewStore();
   reviewStore.upsertNote({
@@ -183,7 +206,7 @@ function Pr13Wave9Harness() {
     pathLabel: 'packages/maka-ui/src/components/recipes.ts',
     side: 'new',
     startLine: 2170,
-    endLine: 2182,
+    endLine: 2170,
     excerpt: 'const trayBg = darkBackground(canvas) !== theme.dark ? group : canvas;',
     comment: 'Verify opposite-polarity dark sidebar isolation on composer tray.',
   });
@@ -354,6 +377,7 @@ function Pr13Wave9Harness() {
                 Rooms
               </Text>
               <SidebarToggle
+                surface="canvas"
                 expanded={sidebarExpanded()}
                 toggle={() => sidebarExpanded.set(!sidebarExpanded())}
               />
@@ -483,8 +507,15 @@ function Pr13Wave9Harness() {
             >
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <SidebarToggle
+                  surface="panel"
                   expanded={false}
                   toggle={() => sidebarExpanded.set(!sidebarExpanded())}
+                />
+                <Button
+                  size="sm"
+                  emphasis="quiet"
+                  label="Open room members"
+                  onPress={() => membersOpen.set(true)}
                 />
                 <Text style={{ ...resolveDisplayTextStyle(theme()), color: theme().colors.text }}>
                   Maka Design System PR 13 (Wave 9)
@@ -654,6 +685,20 @@ function Pr13Wave9Harness() {
             </Scroll>
           </View>
         </Surface>
+        {membersOpen() ? (
+          <RoomMembersModal
+            sessionId="room-ds"
+            workspacePath="/workspace"
+            host={stubHost}
+            name={(id) => (id === 'agent-reviewer' ? 'Design Reviewer' : id)}
+            members={() => sampleMembers}
+            defaultResponder={() => 'agent-reviewer'}
+            searchSessions={async () => []}
+            onOpenAgent={() => {}}
+            onChanged={async () => {}}
+            onClose={() => membersOpen.set(false)}
+          />
+        ) : null}
       </MakaUiProvider>
     </ErrorBoundary>
   );

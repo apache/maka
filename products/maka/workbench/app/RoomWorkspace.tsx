@@ -124,6 +124,7 @@ import {
   darkBackground,
   floatingSurfaceStyle,
   layeredColor,
+  resolveButtonRecipe,
   resolveControlStyle,
   resolveFocusRingStyle,
   resolveInputBorderRadius,
@@ -170,6 +171,18 @@ const focusRing = () => resolveFocusRingStyle(useResolvedTheme());
 const bodyText = () => bodyStyleOf(useResolvedTheme());
 const captionText = () => captionStyleOf(useResolvedTheme());
 const sbSel = () => resolveSidebarSelectedRowInteractiveColors(useResolvedTheme());
+const sidebarSectionFg = () => {
+  const t = useResolvedTheme();
+  const c = t.surfaces.canvas;
+  const r = resolveButtonRecipe(t, { emphasis: 'subtle', surface: 'canvas' });
+  const restBg = resolveOpaqueLayer(r.backgroundColor ?? c.background, c.background);
+  const hoverBg = resolveOpaqueLayer(r.hoverBackgroundColor ?? restBg, c.background);
+  const pressBg = resolveOpaqueLayer(r.pressBackgroundColor ?? restBg, c.background);
+  return resolveReadableToneAcross(c.foregrounds.muted, [restBg, hoverBg, pressBg], {
+    dark: darkBackground(c.background),
+    highContrast: t.highContrast,
+  });
+};
 const sidebarCanvasFg = (role: 'text' | 'muted') => {
   const t = useResolvedTheme();
   const c = t.surfaces.canvas;
@@ -1615,6 +1628,7 @@ export function createRoomWorkspace(options: {
                 role="header"
                 style={{
                   ...resolveSectionHeaderStyle(theme(), 'canvas'),
+                  color: sidebarSectionFg(),
                   ...SINGLE_LINE_TEXT,
                   flexShrink: 1,
                 }}

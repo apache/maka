@@ -470,7 +470,7 @@ export function StagedAttachments(props: {
                       }}
                     >
                       <Button
-                        emphasis="quiet"
+                        emphasis="bare"
                         ref={(node) => {
                           opener = node;
                         }}
@@ -479,6 +479,8 @@ export function StagedAttachments(props: {
                         onPress={inputAction(view, original.id)}
                         style={{
                           ...thumbBox(theme()),
+                          paddingHorizontal: 0,
+                          paddingVertical: 0,
                           backgroundColor: theme().colors.surface,
                           borderWidth: theme().geometry.lineWidth,
                           borderColor: theme().colors.lineSoft,

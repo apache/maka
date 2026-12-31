@@ -2408,7 +2408,37 @@ test('PR 13 Wave 9 contrast matrix holds across all 40 themes (36 built-in + 4 P
       `${label}: Rooms section header on canvas contrast < ${minText}`,
     );
 
-    // 3. WorkbenchHeader SidebarToggle on both canvas (expanded) and panel (collapsed)
+    // 2b. Collapsible Rooms section header inside subtle canvas Button across rest / hover / press
+    const roomsBtnRecipe = resolveButtonRecipe(theme, { emphasis: 'subtle', surface: 'canvas' });
+    const roomsRestBg = resolveOpaqueLayer(
+      roomsBtnRecipe.backgroundColor ?? canvas.background,
+      canvas.background,
+    );
+    const roomsHoverBg = resolveOpaqueLayer(
+      roomsBtnRecipe.hoverBackgroundColor ?? roomsRestBg,
+      canvas.background,
+    );
+    const roomsPressBg = resolveOpaqueLayer(
+      roomsBtnRecipe.pressBackgroundColor ?? roomsRestBg,
+      canvas.background,
+    );
+    const roomsHeaderFg = resolveReadableToneAcross(
+      canvas.foregrounds.muted,
+      [roomsRestBg, roomsHoverBg, roomsPressBg],
+      canvasCtx,
+    );
+    for (const [stateName, bg] of [
+      ['rest', roomsRestBg],
+      ['hover', roomsHoverBg],
+      ['press', roomsPressBg],
+    ]) {
+      assert.ok(
+        contrast(roomsHeaderFg, bg) >= minText,
+        `${label}: collapsible Rooms header on subtle canvas ${stateName} (${contrast(roomsHeaderFg, bg).toFixed(2)} < ${minText})`,
+      );
+    }
+
+    // 3. WorkbenchHeader SidebarToggle explicit surface ('canvas' incl. collapsed top bar/compact + 'panel')
     for (const hostName of ['canvas', 'panel']) {
       const surf = theme.surfaces[hostName];
       const bgs = [
@@ -2423,9 +2453,27 @@ test('PR 13 Wave 9 contrast matrix holds across all 40 themes (36 built-in + 4 P
       for (const bg of bgs) {
         assert.ok(
           contrast(iconFg, bg) >= minText,
-          `${label}: SidebarToggle icon on ${hostName} contrast < ${minText}`,
+          `${label}: SidebarToggle icon on explicit surface=${hostName} contrast < ${minText}`,
         );
       }
+    }
+
+    // 3b. spec/components.tsx danger Button uses shared emphasis='primary' tone='danger' across rest/hover/press/focus
+    const specDanger = resolveButtonRecipe(theme, {
+      emphasis: 'primary',
+      tone: 'danger',
+      surface: 'panel',
+    });
+    for (const [stateName, bg] of [
+      ['rest', specDanger.backgroundColor],
+      ['hover', specDanger.hoverBackgroundColor],
+      ['press', specDanger.pressBackgroundColor],
+    ]) {
+      assert.ok(bg, `${label}: spec danger button missing ${stateName} background`);
+      assert.ok(
+        contrast(specDanger.foregroundColor, bg) >= 4.5,
+        `${label}: spec danger button ${stateName} contrast (${contrast(specDanger.foregroundColor, bg).toFixed(2)} < 4.5)`,
+      );
     }
 
     // 4. Composer / RoomComposer tray isolation on opposite-polarity dark sidebars + Send button

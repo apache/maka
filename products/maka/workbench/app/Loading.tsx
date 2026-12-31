@@ -45,6 +45,7 @@ import { STREAM_TOKENS, subscribeStreamFrame } from './streamPacing';
 import { StreamText } from './StreamText';
 import {
   FONT_SIZES,
+  MOTION_TOKENS,
   resolveThemeNominalRadius,
   useDelayedLoading,
   useResolvedTheme,
@@ -102,7 +103,7 @@ export function LoadingIndicator(props: { label?: string; size?: number; color?:
   );
 }
 
-export const LOADING_DELAY_MS = theme().motion.feedbackDelay;
+export const LOADING_DELAY_MS = MOTION_TOKENS.feedbackDelay;
 
 function useDelayedVisibility(
   active: () => boolean,

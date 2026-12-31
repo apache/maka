@@ -725,9 +725,11 @@ export function RoomHeaderControls(props: {
                     }}
                     style={{
                       flex: 1,
+                      justifyContent: 'flex-start',
                       borderLeftWidth: 2,
                       borderLeftColor: theme().colors.accent,
                       paddingLeft: 8,
+                      paddingRight: 4,
                       paddingVertical: 4,
                       borderRadius: resolveThemeNominalRadius(theme(), 4),
                     }}
@@ -2324,7 +2326,15 @@ export function RoomMembersModal(props: {
                         props.onClose();
                         props.onOpenAgent(roomMemberId(member()));
                       }}
-                      style={{ flex: 1, minWidth: 0 }}
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        minHeight: 0,
+                        flexDirection: 'column',
+                        alignItems: 'stretch',
+                        paddingHorizontal: 0,
+                        paddingVertical: 0,
+                      }}
                     >
                       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                         <Text

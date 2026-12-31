@@ -1565,8 +1565,10 @@ function renderTabs(ctx: SpecElementRenderContext): JSX.Element {
                     ctx.emit('change');
                   }}
                   style={{
+                    minHeight: 28,
                     height: 28,
                     paddingHorizontal: 10,
+                    paddingVertical: 0,
                     borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), PILL),
                     justifyContent: 'center',
                     backgroundColor: selected() ? theme().colors.raised : 'transparent',
@@ -2834,66 +2836,82 @@ function renderButton(ctx: SpecElementRenderContext): JSX.Element {
   const small = () => p().size === 'sm';
 
   return (
-    <Button
-      emphasis="quiet"
-      accessibilityLabel={String(p().label ?? '')}
-      disabled={Boolean(p().disabled)}
-      onPress={() => ctx.emit('press')}
-      style={{
-        ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
-        minHeight: small() ? 28 : 32,
-        paddingHorizontal: small() ? 10 : 14,
-        paddingVertical: small() ? 4 : 6,
-        alignSelf: 'flex-start',
-        backgroundColor: look().bg,
-        borderWidth: look().border === 'transparent' ? 0 : theme().geometry.lineWidth,
-        borderColor: look().border === 'transparent' ? undefined : look().border,
-      }}
-      hoverStyle={
-        isPrimary()
-          ? { backgroundColor: theme().colors.actionHover }
-          : variant() === 'danger'
-            ? { opacity: 0.9 }
-            : variant() === 'secondary'
-              ? filledHoverStyle(look().bg)
-              : { backgroundColor: theme().surfaces.panel.states.hover }
+    <If
+      when={variant() === 'danger'}
+      else={
+        <Button
+          emphasis="quiet"
+          accessibilityLabel={String(p().label ?? '')}
+          disabled={Boolean(p().disabled)}
+          onPress={() => ctx.emit('press')}
+          style={{
+            ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
+            minHeight: small() ? 28 : 32,
+            paddingHorizontal: small() ? 10 : 14,
+            paddingVertical: small() ? 4 : 6,
+            alignSelf: 'flex-start',
+            backgroundColor: look().bg,
+            borderWidth: look().border === 'transparent' ? 0 : theme().geometry.lineWidth,
+            borderColor: look().border === 'transparent' ? undefined : look().border,
+          }}
+          hoverStyle={
+            isPrimary()
+              ? { backgroundColor: theme().colors.actionHover }
+              : variant() === 'danger'
+                ? { opacity: 0.9 }
+                : variant() === 'secondary'
+                  ? filledHoverStyle(look().bg)
+                  : { backgroundColor: theme().surfaces.panel.states.hover }
+          }
+          activeStyle={
+            isPrimary()
+              ? { backgroundColor: actionPressBg(theme()) }
+              : variant() === 'danger'
+                ? { opacity: 0.8 }
+                : variant() === 'secondary'
+                  ? {
+                      backgroundColor: layeredColor(
+                        look().bg,
+                        theme().colors.text,
+                        'press',
+                        theme().dark,
+                        theme().highContrast,
+                      ),
+                    }
+                  : { backgroundColor: theme().surfaces.panel.states.press }
+          }
+          focusStyle={
+            isPrimary()
+              ? resolveActionFocusStyle(theme())
+              : variant() === 'secondary'
+                ? filledFocusStyle(look().bg)
+                : resolveControlFocusStyle(theme())
+          }
+          disabledStyle={resolveDisabledStyle(theme())}
+        >
+          <Text
+            style={{
+              ...captionStyleOf(theme()),
+              color: look().fg,
+              fontWeight: FONT_WEIGHTS.medium,
+            }}
+          >
+            {String(p().label ?? '')}
+          </Text>
+        </Button>
       }
-      activeStyle={
-        isPrimary()
-          ? { backgroundColor: actionPressBg(theme()) }
-          : variant() === 'danger'
-            ? { opacity: 0.8 }
-            : variant() === 'secondary'
-              ? {
-                  backgroundColor: layeredColor(
-                    look().bg,
-                    theme().colors.text,
-                    'press',
-                    theme().dark,
-                    theme().highContrast,
-                  ),
-                }
-              : { backgroundColor: theme().surfaces.panel.states.press }
-      }
-      focusStyle={
-        isPrimary()
-          ? resolveActionFocusStyle(theme())
-          : variant() === 'secondary'
-            ? filledFocusStyle(look().bg)
-            : resolveControlFocusStyle(theme())
-      }
-      disabledStyle={resolveDisabledStyle(theme())}
     >
-      <Text
-        style={{
-          ...captionStyleOf(theme()),
-          color: look().fg,
-          fontWeight: FONT_WEIGHTS.medium,
-        }}
-      >
-        {String(p().label ?? '')}
-      </Text>
-    </Button>
+      <Button
+        emphasis="primary"
+        tone="danger"
+        size={small() ? 'sm' : 'md'}
+        label={String(p().label ?? '')}
+        accessibilityLabel={String(p().label ?? '')}
+        disabled={Boolean(p().disabled)}
+        onPress={() => ctx.emit('press')}
+        style={{ alignSelf: 'flex-start' }}
+      />
+    </If>
   );
 }
 

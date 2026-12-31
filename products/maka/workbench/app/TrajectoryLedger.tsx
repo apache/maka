@@ -2243,11 +2243,13 @@ export function TrajectoryRecord(props: {
         onPress={props.select}
         style={{
           height: '100%',
+          minHeight: 0,
           flex: 1,
           minWidth: 0,
           borderRadius: 0,
           paddingLeft: props.hasFoldColumn() ? 4 : 10,
           paddingRight: 12,
+          paddingVertical: 0,
           flexDirection: 'row',
           alignItems: 'center',
           gap: 10,

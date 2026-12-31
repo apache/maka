@@ -105,6 +105,7 @@ export function SidebarTitleRow(props: {
       }}
     >
       <SidebarToggle
+        surface="canvas"
         expanded={!props.pin}
         toggle={props.pin ?? props.toggle}
         hover={props.pin ? undefined : props.hover}
@@ -115,6 +116,7 @@ export function SidebarTitleRow(props: {
 
 /** Shows or hides the session browser; its icon previews the change on hover. */
 export function SidebarToggle(props: {
+  surface?: 'canvas' | 'panel';
   menu?: boolean;
   buttonRef?: (node: ViewRef) => void;
   expanded: boolean;
@@ -137,7 +139,7 @@ export function SidebarToggle(props: {
     hovered = false;
     props.hover?.(false, true);
   });
-  const hostSurface = () => (props.expanded ? ('canvas' as const) : ('panel' as const));
+  const hostSurface = () => props.surface ?? ('canvas' as const);
   const iconColor = () => {
     const t = theme();
     const surface = t.surfaces[hostSurface()];
@@ -463,6 +465,7 @@ export function Header(props: {
     >
       <If when={toggle()}>
         <SidebarToggle
+          surface="panel"
           expanded={props.browser.expanded}
           toggle={props.browser.toggle}
           hover={props.browser.sidebarHover}

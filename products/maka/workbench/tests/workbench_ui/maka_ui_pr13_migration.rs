@@ -263,7 +263,7 @@ fn pr13_wave9_vertical_button_stacking_and_compact_heights_stay_stable() {
         .unwrap();
     let note_loc = app
         .screen()
-        .layout("text:packages/maka-ui/src/components/recipes.ts · Lines 2171–2183")
+        .layout("text:packages/maka-ui/src/components/recipes.ts · Line 2171")
         .unwrap()
         .unwrap()
         .bounds;
@@ -276,6 +276,52 @@ fn pr13_wave9_vertical_button_stacking_and_compact_heights_stay_stable() {
     assert!(
         note_body.origin.y > note_loc.origin.y,
         "ReviewBatchBar note body must stack below file/line caption: loc={note_loc:?}, body={note_body:?}"
+    );
+
+    // 4. RoomMembersModal member info button stacks name, role/backend, and shared rooms vertically within bounds
+    app.press("label:Open room members").unwrap();
+    app.wait_for("text:Also in 2 rooms").unwrap();
+    let member_btn = app
+        .screen()
+        .layout("label:Design Reviewer")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    let member_name = app
+        .screen()
+        .layout("text:Design Reviewer")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    let member_role = app
+        .screen()
+        .layout("text:Reviewer · Claude")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    let member_shared = app
+        .screen()
+        .layout("text:Also in 2 rooms")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        member_role.origin.y > member_name.origin.y,
+        "RoomMembersModal role/backend must stack below member name: name={member_name:?}, role={member_role:?}"
+    );
+    assert!(
+        member_shared.origin.y > member_role.origin.y,
+        "RoomMembersModal shared rooms caption must stack below role/backend: role={member_role:?}, shared={member_shared:?}"
+    );
+    assert!(
+        member_role.origin.x + member_role.size.width
+            <= member_btn.origin.x + member_btn.size.width + px(0.5),
+        "RoomMembersModal role/backend must stay within member button right edge: btn={member_btn:?}, role={member_role:?}"
+    );
+    assert!(
+        member_shared.origin.x + member_shared.size.width
+            <= member_btn.origin.x + member_btn.size.width + px(0.5),
+        "RoomMembersModal shared rooms caption must stay within member button right edge: btn={member_btn:?}, shared={member_shared:?}"
     );
 }
 

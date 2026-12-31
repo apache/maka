@@ -351,6 +351,7 @@ export function WorkbenchTitleBar(props: {
       </If>
       <If when={props.showToggle}>
         <SidebarToggle
+          surface={!inlineSidebarTitle() || props.expanded ? 'canvas' : 'panel'}
           buttonRef={props.buttonRef}
           menu={isCompactViewport()}
           expanded={props.expanded}

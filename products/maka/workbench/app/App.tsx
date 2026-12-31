@@ -3314,6 +3314,7 @@ function App(
         >
           <If when={terminal}>
             <SidebarToggle
+              surface="panel"
               expanded={fallbackSidebarVisible()}
               toggle={toggleFallbackSidebar}
               hover={sidebarHover?.hover}
