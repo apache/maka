@@ -431,6 +431,26 @@ test('Wave 9 ratchet guards complete Room*, composer/**, spec/**, trajectory/**,
   }
 });
 
+test('Wave 10 ratchet guards Code/Diff/PR, Quick/Discovery/Automations/Search, and Dictation/Feedback/Share modules', () => {
+  for (const guarded of [
+    'products/maka/workbench/app/Automations.tsx',
+    'products/maka/workbench/app/ChangesStudio.tsx',
+    'products/maka/workbench/app/CurrentDiff.tsx',
+    'products/maka/workbench/app/CurrentFile.tsx',
+    'products/maka/workbench/app/DiscoveryPanel.tsx',
+    'products/maka/workbench/app/Feedback.tsx',
+    'products/maka/workbench/app/InlineDictation.tsx',
+    'products/maka/workbench/app/ModelShareViews.tsx',
+    'products/maka/workbench/app/PullRequestTab.tsx',
+    'products/maka/workbench/app/QuickLauncher.tsx',
+    'products/maka/workbench/app/QuickTools.tsx',
+    'products/maka/workbench/app/RecallSearch.tsx',
+    'products/maka/workbench/app/holdDictation.tsx',
+  ]) {
+    assert.equal(isLegacyUiGuardedFile(guarded), true, guarded);
+  }
+});
+
 test('repository contains no unapproved bare nsh/base Button or ratcheted legacy ui.tsx imports', () => {
   assert.equal(LEGACY_SETTINGS_UI_ALLOWED.size, 0);
   assert.deepEqual(findViolations(), []);

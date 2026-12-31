@@ -26,15 +26,13 @@ import { LoadingIndicator } from './Loading';
 import { tr, type MessageKey } from './locale';
 import {
   Button,
-  C,
-  composerIconSlot,
-  layered,
+  FONT_SIZES,
   PILL,
-  quietHoverStyle,
-  radius,
-  textTooltip,
-  fontSizes,
-} from './ui';
+  resolveComposerIconSlotStyle,
+  resolveInteractiveSurfaceTextColors,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import type { ComposerShelfStatus } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import type { ComposerEditor } from './ComposerEditor';
@@ -473,9 +471,10 @@ export function DictationLivePreview(props: {
   state: Pick<ReturnType<typeof attachDictation>, 'phase' | 'livePreview'>;
   compact?: boolean;
 }) {
+  const theme = () => useResolvedTheme();
   const preview = () => props.state.livePreview();
   const finalizing = () => props.state.phase() === 'upload';
-  const fontSize = props.compact ? fontSizes.small : fontSizes.secondary;
+  const fontSize = props.compact ? FONT_SIZES.small : FONT_SIZES.secondary;
   const maxLines = props.compact ? 2 : 3;
   const horizontalPadding = 2;
   const textWidth = signal(props.compact ? 440 : 540);
@@ -521,16 +520,16 @@ export function DictationLivePreview(props: {
           minWidth: 0,
           fontSize,
           lineHeight: props.compact ? 18 : 20,
-          color: C.text,
+          color: theme().colors.text,
         }}
       >
         <If when={visible().stableText.length > 0}>
-          <Text testID="dictation-preview-stable" style={{ color: C.text }}>
+          <Text testID="dictation-preview-stable" style={{ color: theme().colors.text }}>
             {visible().stableText}
           </Text>
         </If>
         <If when={visible().unstableTail.length > 0}>
-          <Text testID="dictation-preview-unstable" style={{ color: C.muted }}>
+          <Text testID="dictation-preview-unstable" style={{ color: theme().colors.muted }}>
             {visible().unstableTail}
           </Text>
         </If>
@@ -540,6 +539,12 @@ export function DictationLivePreview(props: {
 }
 
 export function DictationBar(props: { state: ReturnType<typeof attachDictation> }) {
+  const theme = () => useResolvedTheme();
+  const isTouch = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+  const iconSlot = () => resolveComposerIconSlotStyle(theme(), { touch: isTouch() });
+  const sheetText = () => resolveInteractiveSurfaceTextColors(theme(), 'sheet');
+  const pressedText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'sheet', { backdrop: theme().colors.pressed });
   const s = props.state;
   const label = () => {
     switch (s.phase()) {
@@ -559,18 +564,32 @@ export function DictationBar(props: { state: ReturnType<typeof attachDictation> 
     Math.floor(s.seconds() / 60) + ':' + String(s.seconds() % 60).padStart(2, '0');
   const action = (name: 'close' | 'check' | 'refresh' | 'send', title: string, run: () => void) => (
     <Button
+      emphasis={name === 'send' ? 'primary' : name === 'close' ? 'quiet' : 'default'}
+      surface="sheet"
+      fill={name === 'close' || name === 'send' ? undefined : theme().colors.pressed}
+      pressScale="icon"
       accessibilityLabel={title}
-      tooltip={textTooltip(() => title)}
+      tooltip={title}
       onPress={run}
       style={{
-        ...composerIconSlot,
-        borderRadius: radius(PILL),
-        backgroundColor: name === 'close' ? undefined : name === 'send' ? C.action : C.pressed,
+        ...iconSlot(),
+        minHeight: iconSlot().height,
+        paddingHorizontal: 0,
+        paddingVertical: 0,
+        borderRadius: resolveThemeNominalRadius(theme(), PILL),
       }}
-      surface={name === 'send' ? 'action' : name === 'close' ? 'quiet' : 'filled'}
-      fill={C.pressed}
     >
-      <Icon name={name} color={name === 'send' ? C.onAction : C.secondary} size={15} />
+      <Icon
+        name={name}
+        color={
+          name === 'send'
+            ? theme().colors.onAction
+            : name === 'close'
+              ? sheetText().secondary
+              : pressedText().secondary
+        }
+        size={15}
+      />
     </Button>
   );
   return (
@@ -578,26 +597,36 @@ export function DictationBar(props: { state: ReturnType<typeof attachDictation> 
       style={{
         flex: 1,
         minWidth: 0,
-        height: composerIconSlot.height,
+        height: iconSlot().height,
         flexDirection: 'row',
         alignItems: 'center',
         gap: 8,
       }}
     >
-      <View style={composerIconSlot}>
+      <View style={iconSlot()}>
         <If when={s.phase() === 'recording'}>
           <View
             testID="recording-dot"
-            style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: C.danger }}
+            style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: theme().colors.danger }}
           />
         </If>
         <If when={s.phase() === 'upload' || s.phase() === 'starting'}>
           <LoadingIndicator size={14} label={label()} />
         </If>
       </View>
-      <Text style={{ fontSize: fontSizes.secondary, color: C.secondary }}>{label()}</Text>
+      <Text style={{ fontSize: FONT_SIZES.secondary, color: theme().colors.secondary }}>
+        {label()}
+      </Text>
       <If when={s.phase() === 'recording' || s.phase() === 'paused'}>
-        <Text style={{ fontSize: fontSizes.small, color: C.muted }}>{seconds()}</Text>
+        <Text
+          style={{
+            fontSize: FONT_SIZES.small,
+            color: theme().colors.muted,
+            fontVariant: ['tabular-nums'],
+          }}
+        >
+          {seconds()}
+        </Text>
         <View
           style={{
             flexDirection: 'row',
@@ -614,7 +643,7 @@ export function DictationBar(props: { state: ReturnType<typeof attachDictation> 
                 width: 2,
                 borderRadius: 1,
                 height: 2 + 20 * s.levels()[i],
-                backgroundColor: C.secondary,
+                backgroundColor: theme().colors.secondary,
               }}
             />
           ))}
@@ -625,8 +654,8 @@ export function DictationBar(props: { state: ReturnType<typeof attachDictation> 
           style={{
             flex: 1,
             minWidth: 0,
-            color: C.muted,
-            fontSize: fontSizes.small,
+            color: theme().colors.muted,
+            fontSize: FONT_SIZES.small,
             numberOfLines: 1,
             textOverflow: 'ellipsis',
           }}

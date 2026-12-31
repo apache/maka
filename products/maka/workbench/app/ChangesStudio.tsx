@@ -101,29 +101,25 @@ import { countPatchLines } from './patchStats';
 import { mergeCollapsedDiffPaths, workingFileEntries } from './workingChanges';
 import {
   Button,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  codeTextStyle,
-  controlDisabledStyle,
-  controlStyle,
   DisclosureChevron,
-  dropdownMotionProps,
-  floatingStyle,
-  menuRowHoverStyle,
-  menuRowStyle,
-  menuSeparatorStyle,
-  layered,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   PILL,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  stateLayer,
-  textTooltip,
-  fontSizes,
-  fontWeights,
-  menuDetailTextStyle,
-} from './ui';
+  dropdownMotionConfig,
+  resolveControlStyle,
+  resolveDisabledStyle,
+  resolveFloatingSurfaceStyle,
+  resolveFocusRingStyle,
+  resolveInteractiveSurfaceTextColors,
+  resolveMenuDetailTextStyle,
+  resolveMenuRowStyle,
+  resolveMenuSeparatorStyle,
+  resolveReadingTextStyle,
+  resolveSecondaryTextStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  withAlpha,
+} from '@maka-agent/ui';
 import type { WorkspaceFileTarget } from './workspaceFileState';
 
 type StudioSourceTab = 'working' | 'branch' | 'commit';
@@ -266,6 +262,26 @@ export function ChangesStudio(props: {
   focusFilePath?: string | null;
   onFocusFileHandled?(): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const panelText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'panel', { includeSelected: true });
+  const groupText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'group', { includeSelected: true });
+  const floatingText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'floating', { includeSelected: true });
+  const accentPillText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'panel', {
+      backdrop: withAlpha(theme().colors.accent, 0.13),
+    });
+  const bodyTextStyle = () => resolveReadingTextStyle(theme());
+  const captionTextStyle = () => resolveSecondaryTextStyle(theme());
+  const menuDetailTextStyle = () => resolveMenuDetailTextStyle(theme());
+  const codeTextStyle = () => ({
+    fontFamily: 'monospace' as const,
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+
   const host = useHost();
   const isPrMode = () => props.prDetail !== undefined;
   const initialCache = untracked(() => props.reviewStore.changesViewCache(props.sessionId));
@@ -475,10 +491,10 @@ export function ChangesStudio(props: {
           deleted: file.deletions,
           statusColor:
             file.status === 'added'
-              ? C.success
+              ? theme().colors.success
               : file.status === 'removed'
-                ? C.danger
-                : C.secondary,
+                ? theme().colors.danger
+                : theme().colors.secondary,
           sourceKey: resolveDiffSourceKey(target),
           pathKey: wsPath.bytesBase64,
           digest: file.digest,
@@ -514,10 +530,10 @@ export function ChangesStudio(props: {
           deleted: sec?.deleted ?? 0,
           statusColor:
             entry.kind === 'added'
-              ? C.success
+              ? theme().colors.success
               : entry.kind === 'deleted' || entry.kind === 'conflicted'
-                ? C.danger
-                : C.secondary,
+                ? theme().colors.danger
+                : theme().colors.secondary,
           sourceKey: resolveDiffSourceKey(target),
           pathKey: entry.path.bytesBase64,
           digest: entry.digest,
@@ -557,7 +573,11 @@ export function ChangesStudio(props: {
         added: sec?.added ?? 0,
         deleted: sec?.deleted ?? 0,
         statusColor:
-          entry.kind === 'added' ? C.success : entry.kind === 'deleted' ? C.danger : C.secondary,
+          entry.kind === 'added'
+            ? theme().colors.success
+            : entry.kind === 'deleted'
+              ? theme().colors.danger
+              : theme().colors.secondary,
         sourceKey: resolveDiffSourceKey(target),
         pathKey: entry.path.bytesBase64,
         digest: entry.digest,
@@ -1215,26 +1235,31 @@ export function ChangesStudio(props: {
         style={{
           height: 36,
           paddingHorizontal: 12,
-          backgroundColor: C.card,
+          backgroundColor: theme().surfaces.group.background,
           borderTopWidth: 1,
           borderBottomWidth: file.collapsed ? 0 : 1,
-          borderColor: C.lineSoft,
+          borderColor: theme().colors.lineSoft,
           flexDirection: 'row',
           alignItems: 'center',
           gap: 8,
         }}
       >
         <Button
+          emphasis="bare"
+          surface="group"
           accessibilityLabel={label}
-          tooltip={textTooltip(() => (file.oldPath ? `${file.oldPath} → ${label}` : label))}
+          tooltip={file.oldPath ? `${file.oldPath} → ${label}` : label}
           onPress={() => {
             diffRef?.toggleFile(file.path);
           }}
           style={{
             flex: 1,
             minWidth: 0,
+            minHeight: 28,
             height: 28,
-            borderRadius: radius(4),
+            paddingHorizontal: 0,
+            paddingVertical: 0,
+            borderRadius: resolveThemeNominalRadius(theme(), 4),
             flexDirection: 'row',
             alignItems: 'center',
             justifyContent: 'flex-start',
@@ -1242,17 +1267,17 @@ export function ChangesStudio(props: {
           }}
           hoverStyle={{ opacity: 0.85 }}
           activeStyle={{ opacity: 0.72 }}
-          focusStyle={quietFocusStyle()}
+          focusStyle={resolveFocusRingStyle(theme())}
         >
-          <DisclosureChevron open={!file.collapsed} size={14} color={C.muted} />
+          <DisclosureChevron open={!file.collapsed} size={14} color={theme().colors.muted} />
           <View style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center' }}>
             <If when={Boolean(dir)}>
               <Text
                 style={[
                   {
-                    ...codeTextStyle,
-                    fontSize: fontSizes.small,
-                    color: C.muted,
+                    ...codeTextStyle(),
+                    fontSize: FONT_SIZES.small,
+                    color: theme().colors.muted,
                     flexShrink: 2,
                     minWidth: 0,
                   },
@@ -1265,10 +1290,10 @@ export function ChangesStudio(props: {
             <Text
               style={[
                 {
-                  ...codeTextStyle,
-                  fontSize: fontSizes.small,
-                  color: C.text,
-                  fontWeight: fontWeights.medium,
+                  ...codeTextStyle(),
+                  fontSize: FONT_SIZES.small,
+                  color: theme().colors.text,
+                  fontWeight: FONT_WEIGHTS.medium,
                   flexShrink: 1,
                 },
                 { numberOfLines: 1 },
@@ -1277,7 +1302,9 @@ export function ChangesStudio(props: {
               {base}
             </Text>
             <If when={Boolean(file.oldPath)}>
-              <Text style={{ ...menuDetailTextStyle, color: C.muted, marginLeft: 8 }}>
+              <Text
+                style={{ ...menuDetailTextStyle(), color: theme().colors.muted, marginLeft: 8 }}
+              >
                 {`← ${basenameLabel(file.oldPath!)}`}
               </Text>
             </If>
@@ -1288,9 +1315,9 @@ export function ChangesStudio(props: {
           <If when={file.added > 0 || file.deleted > 0}>
             <Text
               style={{
-                ...menuDetailTextStyle,
-                color: C.success,
-                fontWeight: fontWeights.medium,
+                ...menuDetailTextStyle(),
+                color: theme().colors.success,
+                fontWeight: FONT_WEIGHTS.medium,
                 fontVariant: ['tabular-nums'],
               }}
             >
@@ -1298,9 +1325,9 @@ export function ChangesStudio(props: {
             </Text>
             <Text
               style={{
-                ...menuDetailTextStyle,
-                color: C.danger,
-                fontWeight: fontWeights.medium,
+                ...menuDetailTextStyle(),
+                color: theme().colors.danger,
+                fontWeight: FONT_WEIGHTS.medium,
                 fontVariant: ['tabular-nums'],
                 marginRight: 4,
               }}
@@ -1312,7 +1339,7 @@ export function ChangesStudio(props: {
           <If when={row !== undefined}>
             <Button
               accessibilityLabel={tr('Mark file as viewed')}
-              tooltip={textTooltip(() => tr('Mark file as viewed'))}
+              tooltip={tr('Mark file as viewed')}
               selected={isViewed()}
               onPress={() => {
                 if (!row) return;
@@ -1330,20 +1357,28 @@ export function ChangesStudio(props: {
                   });
                 }
               }}
+              emphasis="quiet"
+              surface="group"
+              pressScale="icon"
               style={{
                 width: 24,
+                minHeight: 24,
                 height: 24,
-                borderRadius: radius(4),
+                paddingHorizontal: 0,
+                paddingVertical: 0,
+                borderRadius: resolveThemeNominalRadius(theme(), 4),
                 alignItems: 'center',
                 justifyContent: 'center',
-                backgroundColor: isViewed() ? `${C.success}22` : 'transparent',
+                backgroundColor: isViewed()
+                  ? withAlpha(theme().colors.success, 0.13)
+                  : 'transparent',
               }}
-              focusStyle={quietFocusStyle()}
+              focusStyle={resolveFocusRingStyle(theme())}
             >
               <Icon
                 name={isViewed() ? 'check' : 'readOnly'}
                 size={13}
-                color={isViewed() ? C.success : C.muted}
+                color={isViewed() ? theme().colors.success : theme().colors.muted}
               />
             </Button>
           </If>
@@ -1351,7 +1386,7 @@ export function ChangesStudio(props: {
           <If when={Boolean(row?.canOpenSource)}>
             <Button
               accessibilityLabel={tr('Open source file')}
-              tooltip={textTooltip(() => tr('Open source file'))}
+              tooltip={tr('Open source file')}
               onPress={() => {
                 if (!row) return;
                 props.openFile({
@@ -1361,16 +1396,22 @@ export function ChangesStudio(props: {
                   title: label,
                 });
               }}
+              emphasis="quiet"
+              surface="group"
+              pressScale="icon"
               style={{
                 width: 24,
+                minHeight: 24,
                 height: 24,
-                borderRadius: radius(4),
+                paddingHorizontal: 0,
+                paddingVertical: 0,
+                borderRadius: resolveThemeNominalRadius(theme(), 4),
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
-              focusStyle={quietFocusStyle()}
+              focusStyle={resolveFocusRingStyle(theme())}
             >
-              <Icon name="arrow" size={13} color={C.muted} />
+              <Icon name="arrow" size={13} color={theme().colors.muted} />
             </Button>
           </If>
         </View>
@@ -1455,7 +1496,7 @@ export function ChangesStudio(props: {
   return (
     <View
       onLayout={({ bounds }) => studioWidth.set(bounds.size.width)}
-      style={{ flex: 1, minHeight: 0, backgroundColor: C.panel }}
+      style={{ flex: 1, minHeight: 0, backgroundColor: theme().surfaces.panel.background }}
     >
       {/* Top Sub-Header */}
       <View
@@ -1465,7 +1506,7 @@ export function ChangesStudio(props: {
           paddingHorizontal: 12,
           paddingVertical: 4,
           borderBottomWidth: 1,
-          borderBottomColor: C.lineSoft,
+          borderBottomColor: theme().colors.lineSoft,
           flexDirection: 'row',
           alignItems: 'center',
           gap: 8,
@@ -1475,11 +1516,11 @@ export function ChangesStudio(props: {
           when={!isPrMode()}
           else={
             <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>
+              <Text style={{ ...captionTextStyle(), color: theme().colors.secondary }}>
                 {tr('{count} files', { count: allFileRows().length })}
               </Text>
               <If when={viewedCount() > 0}>
-                <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                <Text style={{ ...menuDetailTextStyle(), color: theme().colors.muted }}>
                   {tr('{viewed} / {total} viewed', {
                     viewed: viewedCount(),
                     total: allFileRows().length,
@@ -1506,31 +1547,38 @@ export function ChangesStudio(props: {
               align="start"
               offset={4}
               margin={8}
-              {...dropdownMotionProps('bottom', 'start')}
+              {...dropdownMotionConfig(theme(), 'bottom', 'start')}
               style={{ flexShrink: 0 }}
-              popupStyle={{ ...floatingStyle(), width: 168 }}
+              popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), width: 168 }}
               trigger={
                 <Button
                   accessibilityLabel={sourceTabLabel(sourceTab())}
+                  emphasis="default"
+                  surface="panel"
+                  fill={theme().surfaces.group.background}
                   style={{
+                    minHeight: 28,
                     height: 28,
                     paddingHorizontal: 8,
-                    borderRadius: radius(PILL),
-                    backgroundColor: C.card,
+                    paddingVertical: 0,
+                    borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                    backgroundColor: theme().surfaces.group.background,
                     flexDirection: 'row',
                     alignItems: 'center',
                     gap: 4,
                   }}
-                  surface="filled"
-                  fill={C.card}
-                  focusStyle={quietFocusStyle()}
+                  focusStyle={resolveFocusRingStyle(theme())}
                 >
                   <Text
-                    style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}
+                    style={{
+                      ...captionTextStyle(),
+                      color: theme().colors.text,
+                      fontWeight: FONT_WEIGHTS.medium,
+                    }}
                   >
                     {sourceTabLabel(sourceTab())}
                   </Text>
-                  <Icon name="down" size={12} color={C.muted} />
+                  <Icon name="down" size={12} color={theme().colors.muted} />
                 </Button>
               }
             >
@@ -1543,8 +1591,10 @@ export function ChangesStudio(props: {
                         sourceMenuOpen.set(false);
                         sourceTab.set(tab());
                       }}
-                      style={menuRowStyle()}
-                      focusStyle={quietFocusStyle()}
+                      emphasis="quiet"
+                      surface="floating"
+                      style={resolveMenuRowStyle(theme())}
+                      focusStyle={resolveFocusRingStyle(theme())}
                     >
                       <Icon
                         name={
@@ -1555,13 +1605,17 @@ export function ChangesStudio(props: {
                               : 'gitCommit'
                         }
                         size={14}
-                        color={sourceTab() === tab() ? C.accentText : C.secondary}
+                        color={
+                          sourceTab() === tab()
+                            ? theme().colors.accentText
+                            : theme().colors.secondary
+                        }
                       />
-                      <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
+                      <Text style={{ ...captionTextStyle(), color: theme().colors.text, flex: 1 }}>
                         {sourceTabLabel(tab())}
                       </Text>
                       <If when={sourceTab() === tab()}>
-                        <Icon name="check" size={14} color={C.accentText} />
+                        <Icon name="check" size={14} color={theme().colors.accentText} />
                       </If>
                     </Button>
                   )}
@@ -1573,9 +1627,9 @@ export function ChangesStudio(props: {
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0 }}>
                 <Text
                   style={{
-                    ...menuDetailTextStyle,
-                    color: C.success,
-                    fontWeight: fontWeights.medium,
+                    ...menuDetailTextStyle(),
+                    color: theme().colors.success,
+                    fontWeight: FONT_WEIGHTS.medium,
                     fontVariant: ['tabular-nums'],
                   }}
                 >
@@ -1583,9 +1637,9 @@ export function ChangesStudio(props: {
                 </Text>
                 <Text
                   style={{
-                    ...menuDetailTextStyle,
-                    color: C.danger,
-                    fontWeight: fontWeights.medium,
+                    ...menuDetailTextStyle(),
+                    color: theme().colors.danger,
+                    fontWeight: FONT_WEIGHTS.medium,
                     fontVariant: ['tabular-nums'],
                   }}
                 >
@@ -1617,48 +1671,56 @@ export function ChangesStudio(props: {
                 align="start"
                 offset={4}
                 margin={8}
-                {...dropdownMotionProps('bottom', 'start')}
+                {...dropdownMotionConfig(theme(), 'bottom', 'start')}
                 style={{ minWidth: 0, flexShrink: 1 }}
                 popupStyle={{
-                  ...floatingStyle(),
+                  ...resolveFloatingSurfaceStyle(theme()),
                   width: 280,
                   maxHeight: Math.min(360, Math.max(180, windowSize().height - 32)),
                 }}
                 trigger={
                   <Button
                     accessibilityLabel={tr('Select base branch')}
+                    emphasis="default"
+                    surface="panel"
+                    fill={theme().surfaces.group.background}
                     style={{
                       maxWidth: '100%',
                       minWidth: 0,
+                      minHeight: 28,
                       height: 28,
                       paddingHorizontal: 8,
-                      borderRadius: radius(PILL),
-                      backgroundColor: C.card,
+                      paddingVertical: 0,
+                      borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                      backgroundColor: theme().surfaces.group.background,
                       flexDirection: 'row',
                       alignItems: 'center',
                       justifyContent: 'flex-start',
                       gap: 4,
                     }}
-                    surface="filled"
-                    fill={C.card}
-                    focusStyle={quietFocusStyle()}
+                    focusStyle={resolveFocusRingStyle(theme())}
                   >
-                    <Icon name="gitBranch" size={13} color={C.secondary} />
+                    <Icon name="gitBranch" size={13} color={theme().colors.secondary} />
                     <Text
                       style={[
-                        { ...captionTextStyle, color: C.secondary, flexShrink: 1, minWidth: 0 },
+                        {
+                          ...captionTextStyle(),
+                          color: theme().colors.secondary,
+                          flexShrink: 1,
+                          minWidth: 0,
+                        },
                         { numberOfLines: 1 },
                       ]}
                     >
                       {`${revisions()?.headBranch ?? 'HEAD'} → ${selectedBaseBranch() || tr('Select base branch')}`}
                     </Text>
-                    <Icon name="down" size={12} color={C.muted} />
+                    <Icon name="down" size={12} color={theme().colors.muted} />
                   </Button>
                 }
               >
                 <View style={{ minHeight: 0, flexShrink: 1 }}>
-                  <View style={{ ...menuRowStyle(), gap: 8, flexShrink: 0 }}>
-                    <Icon name="search" size={14} color={C.muted} />
+                  <View style={{ ...resolveMenuRowStyle(theme()), gap: 8, flexShrink: 0 }}>
+                    <Icon name="search" size={14} color={theme().colors.muted} />
                     <Input
                       autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
                       value={branchSearch()}
@@ -1666,22 +1728,22 @@ export function ChangesStudio(props: {
                       placeholder={tr('Filter branches…')}
                       accessibilityLabel={tr('Filter branches…')}
                       style={{
-                        ...captionTextStyle,
+                        ...captionTextStyle(),
                         flex: 1,
                         minWidth: 0,
-                        color: C.text,
-                        placeholderColor: C.muted,
+                        color: theme().colors.text,
+                        placeholderColor: theme().colors.muted,
                       }}
                     />
                   </View>
-                  <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
+                  <View style={[resolveMenuSeparatorStyle(theme()), { pointerEvents: 'none' }]} />
                   <If
                     when={filteredBranches().length > 0}
                     else={
                       <View
                         style={{ paddingHorizontal: 12, paddingVertical: 12, alignItems: 'center' }}
                       >
-                        <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                        <Text style={{ ...menuDetailTextStyle(), color: theme().colors.muted }}>
                           {tr('No matching branches')}
                         </Text>
                       </View>
@@ -1703,26 +1765,35 @@ export function ChangesStudio(props: {
                                 contextMenuOpen.set(false);
                                 selectedBaseBranch.set(b().name);
                               }}
-                              style={menuRowStyle()}
-                              focusStyle={quietFocusStyle()}
+                              emphasis="quiet"
+                              surface="floating"
+                              style={resolveMenuRowStyle(theme())}
+                              focusStyle={resolveFocusRingStyle(theme())}
                             >
                               <Icon
                                 name="gitBranch"
                                 size={14}
                                 color={
-                                  selectedBaseBranch() === b().name ? C.accentText : C.secondary
+                                  selectedBaseBranch() === b().name
+                                    ? theme().colors.accentText
+                                    : theme().colors.secondary
                                 }
                               />
                               <Text
                                 style={[
-                                  { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
+                                  {
+                                    ...captionTextStyle(),
+                                    color: theme().colors.text,
+                                    flex: 1,
+                                    minWidth: 0,
+                                  },
                                   { numberOfLines: 1 },
                                 ]}
                               >
                                 {b().name}
                               </Text>
                               <If when={selectedBaseBranch() === b().name}>
-                                <Icon name="check" size={14} color={C.accentText} />
+                                <Icon name="check" size={14} color={theme().colors.accentText} />
                               </If>
                             </Button>
                           )}
@@ -1745,36 +1816,44 @@ export function ChangesStudio(props: {
                 align="start"
                 offset={4}
                 margin={8}
-                {...dropdownMotionProps('bottom', 'start')}
+                {...dropdownMotionConfig(theme(), 'bottom', 'start')}
                 style={{ minWidth: 0, flexShrink: 1 }}
                 popupStyle={{
-                  ...floatingStyle(),
+                  ...resolveFloatingSurfaceStyle(theme()),
                   width: 340,
                   maxHeight: Math.min(380, Math.max(180, windowSize().height - 32)),
                 }}
                 trigger={
                   <Button
                     accessibilityLabel={tr('Select commit')}
+                    emphasis="default"
+                    surface="panel"
+                    fill={theme().surfaces.group.background}
                     style={{
                       maxWidth: '100%',
                       minWidth: 0,
+                      minHeight: 28,
                       height: 28,
                       paddingHorizontal: 8,
-                      borderRadius: radius(PILL),
-                      backgroundColor: C.card,
+                      paddingVertical: 0,
+                      borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                      backgroundColor: theme().surfaces.group.background,
                       flexDirection: 'row',
                       alignItems: 'center',
                       justifyContent: 'flex-start',
                       gap: 4,
                     }}
-                    surface="filled"
-                    fill={C.card}
-                    focusStyle={quietFocusStyle()}
+                    focusStyle={resolveFocusRingStyle(theme())}
                   >
-                    <Icon name="gitCommit" size={13} color={C.secondary} />
+                    <Icon name="gitCommit" size={13} color={theme().colors.secondary} />
                     <Text
                       style={[
-                        { ...captionTextStyle, color: C.secondary, flexShrink: 1, minWidth: 0 },
+                        {
+                          ...captionTextStyle(),
+                          color: theme().colors.secondary,
+                          flexShrink: 1,
+                          minWidth: 0,
+                        },
                         { numberOfLines: 1 },
                       ]}
                     >
@@ -1782,13 +1861,13 @@ export function ChangesStudio(props: {
                         selectedCommitOid().slice(0, 7) ||
                         tr('Select commit')}
                     </Text>
-                    <Icon name="down" size={12} color={C.muted} />
+                    <Icon name="down" size={12} color={theme().colors.muted} />
                   </Button>
                 }
               >
                 <View style={{ minHeight: 0, flexShrink: 1 }}>
-                  <View style={{ ...menuRowStyle(), gap: 8, flexShrink: 0 }}>
-                    <Icon name="search" size={14} color={C.muted} />
+                  <View style={{ ...resolveMenuRowStyle(theme()), gap: 8, flexShrink: 0 }}>
+                    <Icon name="search" size={14} color={theme().colors.muted} />
                     <Input
                       autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
                       value={commitSearch()}
@@ -1796,22 +1875,22 @@ export function ChangesStudio(props: {
                       placeholder={tr('Filter commits…')}
                       accessibilityLabel={tr('Filter commits…')}
                       style={{
-                        ...captionTextStyle,
+                        ...captionTextStyle(),
                         flex: 1,
                         minWidth: 0,
-                        color: C.text,
-                        placeholderColor: C.muted,
+                        color: theme().colors.text,
+                        placeholderColor: theme().colors.muted,
                       }}
                     />
                   </View>
-                  <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
+                  <View style={[resolveMenuSeparatorStyle(theme()), { pointerEvents: 'none' }]} />
                   <If
                     when={filteredCommits().length > 0}
                     else={
                       <View
                         style={{ paddingHorizontal: 12, paddingVertical: 12, alignItems: 'center' }}
                       >
-                        <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                        <Text style={{ ...menuDetailTextStyle(), color: theme().colors.muted }}>
                           {tr('No matching commits')}
                         </Text>
                       </View>
@@ -1833,14 +1912,16 @@ export function ChangesStudio(props: {
                                 contextMenuOpen.set(false);
                                 selectedCommitOid.set(c().oid);
                               }}
-                              style={menuRowStyle()}
-                              focusStyle={quietFocusStyle()}
+                              emphasis="quiet"
+                              surface="floating"
+                              style={resolveMenuRowStyle(theme())}
+                              focusStyle={resolveFocusRingStyle(theme())}
                             >
                               <Text
                                 style={{
-                                  ...codeTextStyle,
-                                  fontSize: fontSizes.small,
-                                  color: C.muted,
+                                  ...codeTextStyle(),
+                                  fontSize: FONT_SIZES.small,
+                                  color: theme().colors.muted,
                                   width: 56,
                                   flexShrink: 0,
                                 }}
@@ -1849,7 +1930,12 @@ export function ChangesStudio(props: {
                               </Text>
                               <Text
                                 style={[
-                                  { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
+                                  {
+                                    ...captionTextStyle(),
+                                    color: theme().colors.text,
+                                    flex: 1,
+                                    minWidth: 0,
+                                  },
                                   { numberOfLines: 1 },
                                 ]}
                               >
@@ -1876,30 +1962,34 @@ export function ChangesStudio(props: {
             align="end"
             offset={4}
             margin={8}
-            {...dropdownMotionProps('bottom', 'end')}
-            popupStyle={{ ...floatingStyle(), width: 220 }}
+            {...dropdownMotionConfig(theme(), 'bottom', 'end')}
+            popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), width: 220 }}
             trigger={
               <Button
                 accessibilityLabel={tr('review.notes_count', { count: sessionNotes().length })}
+                emphasis="bare"
+                surface="panel"
                 style={{
+                  minHeight: 28,
                   height: 28,
                   paddingHorizontal: 8,
-                  borderRadius: radius(PILL),
-                  backgroundColor: `${C.accent}22`,
+                  paddingVertical: 0,
+                  borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                  backgroundColor: withAlpha(theme().colors.accent, 0.13),
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 4,
                 }}
                 hoverStyle={{ opacity: 0.9 }}
                 activeStyle={{ opacity: 0.78 }}
-                focusStyle={quietFocusStyle()}
+                focusStyle={resolveFocusRingStyle(theme())}
               >
-                <Icon name="note" size={13} color={C.accentText} />
+                <Icon name="note" size={13} color={theme().colors.accentText} />
                 <Text
                   style={{
-                    ...menuDetailTextStyle,
-                    color: C.accentText,
-                    fontWeight: fontWeights.medium,
+                    ...menuDetailTextStyle(),
+                    color: theme().colors.accentText,
+                    fontWeight: FONT_WEIGHTS.medium,
                   }}
                 >
                   {formatCount(sessionNotes().length)}
@@ -1917,11 +2007,15 @@ export function ChangesStudio(props: {
                       notesMenuOpen.set(false);
                     }
                   }}
-                  style={menuRowStyle()}
-                  focusStyle={quietFocusStyle()}
+                  emphasis="quiet"
+                  surface="floating"
+                  style={resolveMenuRowStyle(theme())}
+                  focusStyle={resolveFocusRingStyle(theme())}
                 >
-                  <Icon name="send" size={14} color={C.accentText} />
-                  <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Send review')}</Text>
+                  <Icon name="send" size={14} color={theme().colors.accentText} />
+                  <Text style={{ ...captionTextStyle(), color: theme().colors.text }}>
+                    {tr('Send review')}
+                  </Text>
                 </Button>
                 <Button
                   accessibilityLabel={tr('Add all to prompt')}
@@ -1931,26 +2025,31 @@ export function ChangesStudio(props: {
                       notesMenuOpen.set(false);
                     }
                   }}
-                  style={menuRowStyle()}
-                  focusStyle={quietFocusStyle()}
+                  emphasis="quiet"
+                  surface="floating"
+                  style={resolveMenuRowStyle(theme())}
+                  focusStyle={resolveFocusRingStyle(theme())}
                 >
-                  <Icon name="plus" size={14} color={C.secondary} />
-                  <Text style={{ ...captionTextStyle, color: C.text }}>
+                  <Icon name="plus" size={14} color={theme().colors.secondary} />
+                  <Text style={{ ...captionTextStyle(), color: theme().colors.text }}>
                     {tr('Add all to prompt')}
                   </Text>
                 </Button>
               </If>
               <Button
+                emphasis="quiet"
+                tone="danger"
+                surface="floating"
                 accessibilityLabel={tr('Clear review notes')}
                 onPress={() => {
                   props.reviewStore.clearNotes(props.sessionId);
                   notesMenuOpen.set(false);
                 }}
-                style={menuRowStyle()}
-                focusStyle={quietFocusStyle()}
+                style={resolveMenuRowStyle(theme())}
+                focusStyle={resolveFocusRingStyle(theme())}
               >
-                <Icon name="trash" size={14} color={C.danger} />
-                <Text style={{ ...captionTextStyle, color: C.danger }}>
+                <Icon name="trash" size={14} color={theme().colors.danger} />
+                <Text style={{ ...captionTextStyle(), color: theme().colors.danger }}>
                   {tr('Clear review notes')}
                 </Text>
               </Button>
@@ -1963,8 +2062,8 @@ export function ChangesStudio(props: {
           style={{
             height: 28,
             paddingHorizontal: 2,
-            borderRadius: radius(8),
-            backgroundColor: C.card,
+            borderRadius: resolveThemeNominalRadius(theme(), 8),
+            backgroundColor: theme().surfaces.group.background,
             flexDirection: 'row',
             alignItems: 'center',
             gap: 2,
@@ -1978,21 +2077,27 @@ export function ChangesStudio(props: {
             align="end"
             offset={4}
             margin={8}
-            {...dropdownMotionProps('bottom', 'end')}
-            popupStyle={{ ...floatingStyle(), width: 208 }}
+            {...dropdownMotionConfig(theme(), 'bottom', 'end')}
+            popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), width: 208 }}
             trigger={
               <Button
                 accessibilityLabel={tr('More')}
+                emphasis="quiet"
+                surface="panel"
+                pressScale="icon"
                 style={{
                   width: 24,
+                  minHeight: 24,
                   height: 24,
-                  borderRadius: radius(4),
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
+                  borderRadius: resolveThemeNominalRadius(theme(), 4),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
-                focusStyle={quietFocusStyle()}
+                focusStyle={resolveFocusRingStyle(theme())}
               >
-                <Icon name="more" size={14} color={C.secondary} />
+                <Icon name="more" size={14} color={theme().colors.secondary} />
               </Button>
             }
           >
@@ -2004,11 +2109,13 @@ export function ChangesStudio(props: {
                     moreMenuOpen.set(false);
                     toggleAllCollapsed(true);
                   }}
-                  style={menuRowStyle()}
-                  focusStyle={quietFocusStyle()}
+                  emphasis="quiet"
+                  surface="floating"
+                  style={resolveMenuRowStyle(theme())}
+                  focusStyle={resolveFocusRingStyle(theme())}
                 >
-                  <Icon name="compaction" size={14} color={C.secondary} />
-                  <Text style={{ ...captionTextStyle, color: C.text }}>
+                  <Icon name="compaction" size={14} color={theme().colors.secondary} />
+                  <Text style={{ ...captionTextStyle(), color: theme().colors.text }}>
                     {tr('Collapse all files')}
                   </Text>
                 </Button>
@@ -2018,15 +2125,17 @@ export function ChangesStudio(props: {
                     moreMenuOpen.set(false);
                     toggleAllCollapsed(false);
                   }}
-                  style={menuRowStyle()}
-                  focusStyle={quietFocusStyle()}
+                  emphasis="quiet"
+                  surface="floating"
+                  style={resolveMenuRowStyle(theme())}
+                  focusStyle={resolveFocusRingStyle(theme())}
                 >
-                  <Icon name="expand" size={14} color={C.secondary} />
-                  <Text style={{ ...captionTextStyle, color: C.text }}>
+                  <Icon name="expand" size={14} color={theme().colors.secondary} />
+                  <Text style={{ ...captionTextStyle(), color: theme().colors.text }}>
                     {tr('Expand all files')}
                   </Text>
                 </Button>
-                <View style={menuSeparatorStyle()} />
+                <View style={resolveMenuSeparatorStyle(theme())} />
               </If>
               <Button
                 accessibilityLabel={tr('Wrap lines')}
@@ -2034,19 +2143,21 @@ export function ChangesStudio(props: {
                   patchStudio({ softWrap: !studio().softWrap });
                   moreMenuOpen.set(false);
                 }}
-                style={menuRowStyle()}
-                focusStyle={quietFocusStyle()}
+                emphasis="quiet"
+                surface="floating"
+                style={resolveMenuRowStyle(theme())}
+                focusStyle={resolveFocusRingStyle(theme())}
               >
                 <Icon
                   name="wrap"
                   size={14}
-                  color={studio().softWrap ? C.accentText : C.secondary}
+                  color={studio().softWrap ? theme().colors.accentText : theme().colors.secondary}
                 />
-                <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
+                <Text style={{ ...captionTextStyle(), color: theme().colors.text, flex: 1 }}>
                   {tr('Wrap lines')}
                 </Text>
                 <If when={studio().softWrap}>
-                  <Icon name="check" size={14} color={C.accentText} />
+                  <Icon name="check" size={14} color={theme().colors.accentText} />
                 </If>
               </Button>
               <Button
@@ -2055,15 +2166,21 @@ export function ChangesStudio(props: {
                   patchStudio({ singleFileOverride: !singleFileMode() });
                   moreMenuOpen.set(false);
                 }}
-                style={menuRowStyle()}
-                focusStyle={quietFocusStyle()}
+                emphasis="quiet"
+                surface="floating"
+                style={resolveMenuRowStyle(theme())}
+                focusStyle={resolveFocusRingStyle(theme())}
               >
-                <Icon name="file" size={14} color={singleFileMode() ? C.accentText : C.secondary} />
-                <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
+                <Icon
+                  name="file"
+                  size={14}
+                  color={singleFileMode() ? theme().colors.accentText : theme().colors.secondary}
+                />
+                <Text style={{ ...captionTextStyle(), color: theme().colors.text, flex: 1 }}>
                   {tr('Single-file mode')}
                 </Text>
                 <If when={singleFileMode()}>
-                  <Icon name="check" size={14} color={C.accentText} />
+                  <Icon name="check" size={14} color={theme().colors.accentText} />
                 </If>
               </Button>
             </View>
@@ -2072,18 +2189,24 @@ export function ChangesStudio(props: {
           <If when={!isPrMode()}>
             <Button
               accessibilityLabel={tr('Refresh')}
-              tooltip={textTooltip(() => tr('Refresh'))}
+              tooltip={tr('Refresh')}
               onPress={() => void refreshWorkspaceGit()}
+              emphasis="quiet"
+              surface="group"
+              pressScale="icon"
               style={{
                 width: 24,
+                minHeight: 24,
                 height: 24,
-                borderRadius: radius(4),
+                paddingHorizontal: 0,
+                paddingVertical: 0,
+                borderRadius: resolveThemeNominalRadius(theme(), 4),
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
-              focusStyle={quietFocusStyle()}
+              focusStyle={resolveFocusRingStyle(theme())}
             >
-              <Icon name="refresh" size={13} color={C.secondary} />
+              <Icon name="refresh" size={13} color={theme().colors.secondary} />
             </Button>
           </If>
 
@@ -2091,30 +2214,38 @@ export function ChangesStudio(props: {
             accessibilityLabel={
               studio().diffLayout === 'split' ? tr('Unified diff') : tr('Side-by-side diff')
             }
-            tooltip={textTooltip(() =>
-              studio().diffLayout === 'split' ? tr('Unified diff') : tr('Side-by-side diff'),
-            )}
+            tooltip={studio().diffLayout === 'split' ? tr('Unified diff') : tr('Side-by-side diff')}
             selected={studio().diffLayout === 'split'}
             onPress={() =>
               patchStudio({
                 diffLayout: studio().diffLayout === 'split' ? 'unified' : 'split',
               })
             }
+            emphasis="quiet"
+            surface="panel"
+            pressScale="icon"
             style={{
               width: 24,
+              minHeight: 24,
               height: 24,
-              borderRadius: radius(4),
+              paddingHorizontal: 0,
+              paddingVertical: 0,
+              borderRadius: resolveThemeNominalRadius(theme(), 4),
               alignItems: 'center',
               justifyContent: 'center',
               backgroundColor:
-                studio().diffLayout === 'split' ? stateLayer('selected') : 'transparent',
+                studio().diffLayout === 'split'
+                  ? theme().surfaces.panel.states.selected
+                  : 'transparent',
             }}
-            focusStyle={quietFocusStyle()}
+            focusStyle={resolveFocusRingStyle(theme())}
           >
             <Icon
               name="split"
               size={13}
-              color={studio().diffLayout === 'split' ? C.text : C.secondary}
+              color={
+                studio().diffLayout === 'split' ? theme().colors.text : theme().colors.secondary
+              }
             />
           </Button>
 
@@ -2123,42 +2254,54 @@ export function ChangesStudio(props: {
               accessibilityLabel={
                 allCollapsed() ? tr('Expand all files') : tr('Collapse all files')
               }
-              tooltip={textTooltip(() =>
-                allCollapsed() ? tr('Expand all files') : tr('Collapse all files'),
-              )}
+              tooltip={allCollapsed() ? tr('Expand all files') : tr('Collapse all files')}
               onPress={() => toggleAllCollapsed(!allCollapsed())}
+              emphasis="quiet"
+              surface="panel"
+              pressScale="icon"
               style={{
                 width: 24,
+                minHeight: 24,
                 height: 24,
-                borderRadius: radius(4),
+                paddingHorizontal: 0,
+                paddingVertical: 0,
+                borderRadius: resolveThemeNominalRadius(theme(), 4),
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
-              focusStyle={quietFocusStyle()}
+              focusStyle={resolveFocusRingStyle(theme())}
             >
-              <Icon name="compaction" size={13} color={C.secondary} />
+              <Icon name="compaction" size={13} color={theme().colors.secondary} />
             </Button>
           </If>
 
           <Button
             accessibilityLabel={tr('Changed files')}
-            tooltip={textTooltip(() => tr('Changed files'))}
+            tooltip={tr('Changed files')}
             selected={fileTreeOpen()}
             onPress={() => patchStudio({ fileTreeOpen: !fileTreeOpen() })}
+            emphasis="quiet"
+            surface="panel"
+            pressScale="icon"
             style={{
               width: 24,
+              minHeight: 24,
               height: 24,
-              borderRadius: radius(4),
+              paddingHorizontal: 0,
+              paddingVertical: 0,
+              borderRadius: resolveThemeNominalRadius(theme(), 4),
               alignItems: 'center',
               justifyContent: 'center',
-              backgroundColor: fileTreeOpen() ? stateLayer('selected') : 'transparent',
+              backgroundColor: fileTreeOpen()
+                ? theme().surfaces.panel.states.selected
+                : 'transparent',
             }}
-            focusStyle={quietFocusStyle()}
+            focusStyle={resolveFocusRingStyle(theme())}
           >
             <Icon
               name="panelRight"
               size={13}
-              color={fileTreeOpen() ? C.text : C.secondary}
+              color={fileTreeOpen() ? theme().colors.text : theme().colors.secondary}
               filled={fileTreeOpen()}
             />
           </Button>
@@ -2216,19 +2359,19 @@ export function ChangesStudio(props: {
                       style={{
                         width: 48,
                         height: 48,
-                        borderRadius: radius(12),
-                        backgroundColor: C.card,
+                        borderRadius: resolveThemeNominalRadius(theme(), 12),
+                        backgroundColor: theme().surfaces.group.background,
                         alignItems: 'center',
                         justifyContent: 'center',
                       }}
                     >
-                      <Icon name="diff" size={20} color={C.muted} />
+                      <Icon name="diff" size={20} color={theme().colors.muted} />
                     </View>
                     <Text
                       style={{
-                        ...bodyTextStyle,
-                        color: C.secondary,
-                        fontWeight: fontWeights.medium,
+                        ...bodyTextStyle(),
+                        color: theme().colors.secondary,
+                        fontWeight: FONT_WEIGHTS.medium,
                       }}
                     >
                       {tr('No file changes yet')}
@@ -2243,24 +2386,27 @@ export function ChangesStudio(props: {
                       <Button
                         accessibilityLabel={tr('View branch diff')}
                         onPress={() => sourceTab.set('branch')}
+                        emphasis="default"
+                        surface="panel"
+                        fill={theme().surfaces.group.background}
                         style={{
+                          minHeight: 32,
                           height: 32,
                           paddingHorizontal: 12,
-                          borderRadius: radius(PILL),
-                          backgroundColor: C.card,
+                          paddingVertical: 0,
+                          borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                          backgroundColor: theme().surfaces.group.background,
                           flexDirection: 'row',
                           alignItems: 'center',
                           gap: 8,
                         }}
-                        hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
-                        activeStyle={{ backgroundColor: layered(C.card, 'press') }}
-                        focusStyle={quietFocusStyle()}
+                        focusStyle={resolveFocusRingStyle(theme())}
                       >
                         <Text
                           style={{
-                            ...captionTextStyle,
-                            color: C.text,
-                            fontWeight: fontWeights.medium,
+                            ...captionTextStyle(),
+                            color: theme().colors.text,
+                            fontWeight: FONT_WEIGHTS.medium,
                           }}
                         >
                           {tr('View branch diff')}
@@ -2276,14 +2422,16 @@ export function ChangesStudio(props: {
                       height: 32,
                       paddingHorizontal: 12,
                       borderBottomWidth: 1,
-                      borderBottomColor: C.lineSoft,
-                      backgroundColor: C.background,
+                      borderBottomColor: theme().colors.lineSoft,
+                      backgroundColor: theme().colors.background,
                       flexDirection: 'row',
                       alignItems: 'center',
                       gap: 8,
                     }}
                   >
-                    <Text style={{ ...menuDetailTextStyle, color: C.muted, flex: 1 }}>
+                    <Text
+                      style={{ ...menuDetailTextStyle(), color: theme().colors.muted, flex: 1 }}
+                    >
                       {tr('Large diff — showing one file at a time')}
                     </Text>
                     <Button
@@ -2292,22 +2440,28 @@ export function ChangesStudio(props: {
                       onPress={() =>
                         patchStudio({ activeFileIndex: Math.max(0, clampedFileIndex() - 1) })
                       }
+                      emphasis="quiet"
+                      surface="panel"
+                      pressScale="icon"
                       style={{
                         width: 24,
+                        minHeight: 24,
                         height: 24,
-                        borderRadius: radius(4),
+                        paddingHorizontal: 0,
+                        paddingVertical: 0,
+                        borderRadius: resolveThemeNominalRadius(theme(), 4),
                         alignItems: 'center',
                         justifyContent: 'center',
                       }}
-                      focusStyle={quietFocusStyle()}
-                      disabledStyle={controlDisabledStyle}
+                      focusStyle={resolveFocusRingStyle(theme())}
+                      disabledStyle={resolveDisabledStyle(theme())}
                     >
-                      <Icon name="back" size={13} color={C.secondary} />
+                      <Icon name="back" size={13} color={theme().colors.secondary} />
                     </Button>
                     <Text
                       style={{
-                        ...menuDetailTextStyle,
-                        color: C.secondary,
+                        ...menuDetailTextStyle(),
+                        color: theme().colors.secondary,
                         fontVariant: ['tabular-nums'],
                       }}
                     >
@@ -2324,17 +2478,23 @@ export function ChangesStudio(props: {
                           ),
                         })
                       }
+                      emphasis="quiet"
+                      surface="panel"
+                      pressScale="icon"
                       style={{
                         width: 24,
+                        minHeight: 24,
                         height: 24,
-                        borderRadius: radius(4),
+                        paddingHorizontal: 0,
+                        paddingVertical: 0,
+                        borderRadius: resolveThemeNominalRadius(theme(), 4),
                         alignItems: 'center',
                         justifyContent: 'center',
                       }}
-                      focusStyle={quietFocusStyle()}
-                      disabledStyle={controlDisabledStyle}
+                      focusStyle={resolveFocusRingStyle(theme())}
+                      disabledStyle={resolveDisabledStyle(theme())}
                     >
-                      <Icon name="right" size={13} color={C.secondary} />
+                      <Icon name="right" size={13} color={theme().colors.secondary} />
                     </Button>
                   </View>
                 </If>
@@ -2351,7 +2511,7 @@ export function ChangesStudio(props: {
                         gap: 10,
                       }}
                     >
-                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                      <Text style={{ ...captionTextStyle(), color: theme().colors.muted }}>
                         {filteredFileRows().length === 0
                           ? tr('No matching changes.')
                           : tr('Diff is too large to display inline.')}
@@ -2360,17 +2520,21 @@ export function ChangesStudio(props: {
                         <Button
                           accessibilityLabel={tr('Clear filter')}
                           onPress={() => patchStudio({ filterQuery: '', activeFileIndex: 0 })}
+                          emphasis="quiet"
+                          surface="panel"
                           style={{
-                            ...controlStyle(),
+                            ...resolveControlStyle(theme()),
+                            minHeight: 28,
                             height: 28,
                             paddingHorizontal: 10,
-                            borderRadius: radius(8),
+                            paddingVertical: 0,
+                            borderRadius: resolveThemeNominalRadius(theme(), 8),
                             alignItems: 'center',
                             justifyContent: 'center',
                           }}
-                          focusStyle={quietFocusStyle()}
+                          focusStyle={resolveFocusRingStyle(theme())}
                         >
-                          <Text style={{ ...captionTextStyle, color: C.text }}>
+                          <Text style={{ ...captionTextStyle(), color: theme().colors.text }}>
                             {tr('Clear filter')}
                           </Text>
                         </Button>
@@ -2391,7 +2555,7 @@ export function ChangesStudio(props: {
                     patch={displayedPatch()}
                     layout={studio().diffLayout}
                     softWrap={studio().softWrap}
-                    fontSize={fontSizes.secondary}
+                    fontSize={FONT_SIZES.secondary}
                     lineHeight={20}
                     renderFileHeader={renderFileHeader}
                     annotations={annotations()}
@@ -2438,8 +2602,8 @@ export function ChangesStudio(props: {
               minHeight: 0,
               overflow: 'hidden',
               borderLeftWidth: 1,
-              borderLeftColor: C.lineSoft,
-              backgroundColor: C.panel,
+              borderLeftColor: theme().colors.lineSoft,
+              backgroundColor: theme().surfaces.panel.background,
             }}
           >
             <View
@@ -2449,15 +2613,15 @@ export function ChangesStudio(props: {
                 paddingBottom: 8,
                 gap: 8,
                 borderBottomWidth: 1,
-                borderBottomColor: C.lineSoft,
+                borderBottomColor: theme().colors.lineSoft,
               }}
             >
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <Text
                   style={{
-                    ...menuDetailTextStyle,
-                    fontWeight: fontWeights.medium,
-                    color: C.secondary,
+                    ...menuDetailTextStyle(),
+                    fontWeight: FONT_WEIGHTS.medium,
+                    color: theme().colors.secondary,
                     flex: 1,
                   }}
                 >
@@ -2465,8 +2629,8 @@ export function ChangesStudio(props: {
                 </Text>
                 <Text
                   style={{
-                    ...menuDetailTextStyle,
-                    color: C.muted,
+                    ...menuDetailTextStyle(),
+                    color: theme().colors.muted,
                     fontVariant: ['tabular-nums'],
                   }}
                 >
@@ -2479,40 +2643,46 @@ export function ChangesStudio(props: {
                 style={{
                   height: 28,
                   paddingHorizontal: 8,
-                  borderRadius: radius(8),
-                  backgroundColor: C.card,
+                  borderRadius: resolveThemeNominalRadius(theme(), 8),
+                  backgroundColor: theme().surfaces.group.background,
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 4,
                 }}
               >
-                <Icon name="search" size={12} color={C.muted} />
+                <Icon name="search" size={12} color={theme().colors.muted} />
                 <Input
                   value={studio().filterQuery}
                   onChange={({ value }) => patchStudio({ filterQuery: value, activeFileIndex: 0 })}
                   placeholder={tr('Filter files…')}
                   accessibilityLabel={tr('Filter files…')}
                   style={{
-                    ...captionTextStyle,
+                    ...captionTextStyle(),
                     flex: 1,
                     minWidth: 0,
-                    color: C.text,
+                    color: theme().colors.text,
                   }}
                 />
                 <If when={studio().filterQuery.length > 0}>
                   <Button
                     accessibilityLabel={tr('Clear')}
                     onPress={() => patchStudio({ filterQuery: '', activeFileIndex: 0 })}
+                    emphasis="quiet"
+                    surface="group"
+                    pressScale="icon"
                     style={{
                       width: 20,
+                      minHeight: 20,
                       height: 20,
-                      borderRadius: radius(4),
+                      paddingHorizontal: 0,
+                      paddingVertical: 0,
+                      borderRadius: resolveThemeNominalRadius(theme(), 4),
                       alignItems: 'center',
                       justifyContent: 'center',
                     }}
-                    focusStyle={quietFocusStyle()}
+                    focusStyle={resolveFocusRingStyle(theme())}
                   >
-                    <Icon name="close" size={11} color={C.muted} />
+                    <Icon name="close" size={11} color={theme().colors.muted} />
                   </Button>
                 </If>
               </View>
@@ -2551,13 +2721,13 @@ export function ChangesStudio(props: {
                   <If when={!!row()}>
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
                       <If when={viewed()}>
-                        <Icon name="check" size={12} color={C.success} />
+                        <Icon name="check" size={12} color={theme().colors.success} />
                       </If>
                       <If when={(row()?.added ?? 0) > 0}>
                         <Text
                           style={{
-                            fontSize: fontSizes.caption,
-                            color: C.success,
+                            fontSize: FONT_SIZES.caption,
+                            color: theme().colors.success,
                             fontVariant: ['tabular-nums'],
                           }}
                         >
@@ -2567,15 +2737,15 @@ export function ChangesStudio(props: {
                       <If when={(row()?.deleted ?? 0) > 0}>
                         <Text
                           style={{
-                            fontSize: fontSizes.caption,
-                            color: C.danger,
+                            fontSize: FONT_SIZES.caption,
+                            color: theme().colors.danger,
                             fontVariant: ['tabular-nums'],
                           }}
                         >
                           {`−${formatCount(row()?.deleted ?? 0)}`}
                         </Text>
                       </If>
-                      <Text style={{ fontSize: fontSizes.caption, color: row()?.statusColor }}>
+                      <Text style={{ fontSize: FONT_SIZES.caption, color: row()?.statusColor }}>
                         {gitMark(row()?.status)}
                       </Text>
                     </View>

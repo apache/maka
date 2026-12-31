@@ -45,28 +45,23 @@ import {
 } from './toastStore';
 import {
   Button,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  controlStyle,
-  dropdownMotionProps,
-  filledButtonAccentColor,
-  floatingStyle,
-  layered,
-  lineWidth,
-  motion,
-  PILL,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  stateLayer,
-  textTooltip,
-  fontSizes,
-  fontWeights,
   COMPOSER_TRAY_INSET,
-} from './ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  MOTION_TOKENS,
+  PILL,
+  dropdownMotionConfig,
+  resolveControlStyle,
+  resolveDisabledStyle,
+  resolveFeedbackSurfaceRecipe,
+  resolveFloatingSurfaceStyle,
+  resolveFocusRingStyle,
+  resolveReadingTextStyle,
+  resolveSecondaryTextStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  type FeedbackSurfaceKind,
+} from '@maka-agent/ui';
 
 export interface RegionFeedbackAction {
   readonly label: string;
@@ -81,17 +76,6 @@ const STACK_OFFSET_Y = 10;
 const STACK_SCALE_STEP = 0.04;
 const EXPANDED_GAP = 8;
 const DEFAULT_TOAST_HEIGHT = 44;
-
-function toneColor(tone: ToastTone): string {
-  switch (tone) {
-    case 'danger':
-      return C.danger;
-    case 'warning':
-      return C.warning;
-    case 'info':
-      return C.muted;
-  }
-}
 
 function toneIcon(tone: ToastTone): Parameters<typeof Icon>[0]['name'] {
   switch (tone) {
@@ -109,31 +93,40 @@ function CompactFeedbackButton(props: {
   primary?: boolean;
   disabled?: boolean;
   inert?: boolean;
+  surface?: FeedbackSurfaceKind;
+  tone?: ToastTone;
   onPress: () => void;
 }) {
+  const theme = () => useResolvedTheme();
+  const fb = () =>
+    resolveFeedbackSurfaceRecipe(theme(), props.surface ?? 'floating', props.tone ?? 'info');
   return (
     <Button
+      emphasis="quiet"
+      surface={fb().hostSurface}
       accessibilityLabel={props.label}
       disabled={props.disabled || props.inert}
       onPress={props.onPress}
       style={{
+        minHeight: 24,
         height: 24,
         paddingHorizontal: 8,
-        borderRadius: radius(PILL),
+        paddingVertical: 0,
+        borderRadius: resolveThemeNominalRadius(theme(), PILL),
         justifyContent: 'center',
         alignItems: 'center',
         flexShrink: 0,
       }}
-      hoverStyle={quietHoverStyle()}
-      activeStyle={quietActiveStyle()}
-      focusStyle={quietFocusStyle()}
-      disabledStyle={props.disabled ? controlDisabledStyle : undefined}
+      hoverStyle={{ backgroundColor: fb().hoverBackgroundColor }}
+      activeStyle={{ backgroundColor: fb().pressBackgroundColor }}
+      focusStyle={resolveFocusRingStyle(theme())}
+      disabledStyle={props.disabled ? resolveDisabledStyle(theme()) : undefined}
     >
       <Text
         style={{
-          ...captionTextStyle,
-          fontWeight: props.primary ? fontWeights.medium : fontWeights.regular,
-          color: props.primary ? C.accentText : C.secondary,
+          ...resolveSecondaryTextStyle(theme()),
+          fontWeight: props.primary ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
+          color: props.primary ? fb().actionPrimaryColor : fb().actionSecondaryColor,
         }}
       >
         {props.label}
@@ -142,27 +135,42 @@ function CompactFeedbackButton(props: {
   );
 }
 
-function CompactDismissButton(props: { label?: string; inert?: boolean; onPress: () => void }) {
+function CompactDismissButton(props: {
+  label?: string;
+  inert?: boolean;
+  surface?: FeedbackSurfaceKind;
+  tone?: ToastTone;
+  onPress: () => void;
+}) {
+  const theme = () => useResolvedTheme();
+  const fb = () =>
+    resolveFeedbackSurfaceRecipe(theme(), props.surface ?? 'floating', props.tone ?? 'info');
   const label = () => props.label ?? tr('Dismiss');
   return (
     <Button
+      emphasis="quiet"
+      surface={fb().hostSurface}
+      pressScale="icon"
       accessibilityLabel={label()}
-      tooltip={textTooltip(label)}
+      tooltip={label()}
       disabled={props.inert}
       onPress={props.onPress}
       style={{
         width: 24,
+        minHeight: 24,
         height: 24,
-        borderRadius: radius(6),
+        paddingHorizontal: 0,
+        paddingVertical: 0,
+        borderRadius: resolveThemeNominalRadius(theme(), 6),
         justifyContent: 'center',
         alignItems: 'center',
         flexShrink: 0,
       }}
-      hoverStyle={quietHoverStyle()}
-      activeStyle={quietActiveStyle()}
-      focusStyle={quietFocusStyle()}
+      hoverStyle={{ backgroundColor: fb().hoverBackgroundColor }}
+      activeStyle={{ backgroundColor: fb().pressBackgroundColor }}
+      focusStyle={resolveFocusRingStyle(theme())}
     >
-      <Icon name="close" size={13} color={C.muted} />
+      <Icon name="close" size={13} color={fb().dismissColor} />
     </Button>
   );
 }
@@ -198,6 +206,7 @@ export function Toaster(props: {
     return 0;
   };
 
+  const theme = () => useResolvedTheme();
   const store = props.store ?? getToastStore();
   const initialItems = store.snapshot();
   const items = signal<readonly ToastRecord[]>(initialItems);
@@ -416,158 +425,207 @@ export function Toaster(props: {
     item: () => ToastRecord,
     index: () => number,
     interactive: () => boolean,
-  ) => (
-    <>
-      <View style={{ paddingTop: 1, flexShrink: 0 }}>
-        <Icon name={toneIcon(item().tone)} size={14} color={toneColor(item().tone)} />
-      </View>
-      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-        <If when={Boolean(item().title)}>
+  ) => {
+    const fb = () => resolveFeedbackSurfaceRecipe(theme(), 'floating', item().tone);
+    return (
+      <>
+        <View style={{ paddingTop: 1, flexShrink: 0 }}>
+          <Icon name={toneIcon(item().tone)} size={14} color={fb().iconColor} />
+        </View>
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <If when={Boolean(item().title)}>
+            <Text
+              style={[
+                {
+                  ...resolveSecondaryTextStyle(theme()),
+                  fontWeight: FONT_WEIGHTS.medium,
+                  color: fb().textColor,
+                },
+                { numberOfLines: 1 },
+              ]}
+            >
+              {item().title}
+            </Text>
+          </If>
           <Text
             style={[
-              { ...captionTextStyle, fontWeight: fontWeights.medium, color: C.text },
-              { numberOfLines: 1 },
+              {
+                ...resolveSecondaryTextStyle(theme()),
+                color: item().title ? fb().actionSecondaryColor : fb().textColor,
+              },
+              { numberOfLines: 2, userSelect: 'text' },
             ]}
           >
-            {item().title}
-          </Text>
-        </If>
-        <Text
-          style={[
-            { ...captionTextStyle, color: item().title ? C.secondary : C.text },
-            { numberOfLines: 2, userSelect: 'text' },
-          ]}
-        >
-          {item().message}
-        </Text>
-      </View>
-      <If when={platform.idiom !== 'terminal' && !expanded() && index() === 0 && hiddenCount() > 0}>
-        <View
-          style={{
-            paddingHorizontal: 6,
-            paddingVertical: 1,
-            borderRadius: radius(PILL),
-            backgroundColor: C.cardRaised,
-            flexShrink: 0,
-          }}
-        >
-          <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
-            +{hiddenCount()}
+            {item().message}
           </Text>
         </View>
-      </If>
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0 }}>
-        <If when={item().details !== undefined}>
-          <Popover
-            open={detailsOpenId() === item().id}
-            onOpenChange={({ open }) => {
-              if (open && !interactive()) return;
-              const id = item().id;
-              if (open) detailsOpenId.set(id);
-              else if (detailsOpenId() === id) detailsOpenId.set(null);
+        <If when={!theme().terminal && !expanded() && index() === 0 && hiddenCount() > 0}>
+          <View
+            style={{
+              paddingHorizontal: 6,
+              paddingVertical: 1,
+              borderRadius: resolveThemeNominalRadius(theme(), PILL),
+              backgroundColor: theme().surfaces.floating.states.selected,
+              flexShrink: 0,
             }}
-            align="end"
-            offset={6}
-            margin={8}
-            {...dropdownMotionProps('bottom', 'end')}
-            popupStyle={{
-              ...floatingStyle(),
-              width: Math.min(420, Math.max(260, windowSize().width - 32)),
-              padding: 12,
-              gap: 8,
-            }}
-            trigger={
-              <Button
-                accessibilityLabel={item().details?.label ?? tr('Details')}
-                disabled={!interactive()}
-                selected={detailsOpenId() === item().id}
-                style={{
-                  height: 24,
-                  paddingHorizontal: 8,
-                  borderRadius: radius(PILL),
-                  justifyContent: 'center',
-                  alignItems: 'center',
-                }}
-                selectedStyle={{ backgroundColor: stateLayer('selected') }}
-                hoverStyle={quietHoverStyle()}
-                activeStyle={quietActiveStyle()}
-                focusStyle={quietFocusStyle()}
-              >
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                  {item().details?.label ?? tr('Details')}
-                </Text>
-              </Button>
-            }
           >
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <Text
-                style={{
-                  ...captionTextStyle,
-                  fontWeight: fontWeights.medium,
-                  color: C.text,
-                  flex: 1,
-                }}
-              >
-                {tr('Diagnostic details')}
-              </Text>
-              <Button
-                accessibilityLabel={copiedId() === item().id ? tr('Copied') : tr('Copy')}
-                onPress={() => void copyDetails(item().id, item().details?.text ?? '')}
-                style={{
-                  height: 24,
-                  paddingHorizontal: 8,
-                  borderRadius: radius(PILL),
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 4,
-                }}
-                hoverStyle={quietHoverStyle()}
-                activeStyle={quietActiveStyle()}
-                focusStyle={quietFocusStyle()}
-              >
-                <Icon
-                  name={copiedId() === item().id ? 'check' : 'copy'}
-                  size={13}
-                  color={copiedId() === item().id ? C.accentText : C.secondary}
-                />
+            <Text
+              style={{
+                fontSize: FONT_SIZES.caption,
+                lineHeight: 16,
+                color: fb().detailColor,
+                fontVariant: ['tabular-nums'],
+              }}
+            >
+              +{hiddenCount()}
+            </Text>
+          </View>
+        </If>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0 }}>
+          <If when={item().details !== undefined}>
+            <Popover
+              open={detailsOpenId() === item().id}
+              onOpenChange={({ open }) => {
+                if (open && !interactive()) return;
+                const id = item().id;
+                if (open) detailsOpenId.set(id);
+                else if (detailsOpenId() === id) detailsOpenId.set(null);
+              }}
+              align="end"
+              offset={6}
+              margin={8}
+              {...dropdownMotionConfig(theme(), 'bottom', 'end')}
+              popupStyle={{
+                ...resolveFloatingSurfaceStyle(theme(), {
+                  padding: 12,
+                  maxWidth: Math.min(420, Math.max(260, windowSize().width - 32)),
+                }),
+                width: Math.min(420, Math.max(260, windowSize().width - 32)),
+                gap: 8,
+              }}
+              trigger={
+                <Button
+                  emphasis="quiet"
+                  surface="floating"
+                  accessibilityLabel={item().details?.label ?? tr('Details')}
+                  disabled={!interactive()}
+                  selected={detailsOpenId() === item().id}
+                  style={{
+                    minHeight: 24,
+                    height: 24,
+                    paddingHorizontal: 8,
+                    paddingVertical: 0,
+                    borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                    justifyContent: 'center',
+                    alignItems: 'center',
+                  }}
+                  selectedStyle={{ backgroundColor: theme().surfaces.floating.states.selected }}
+                  hoverStyle={{ backgroundColor: fb().hoverBackgroundColor }}
+                  activeStyle={{ backgroundColor: fb().pressBackgroundColor }}
+                  focusStyle={resolveFocusRingStyle(theme())}
+                >
+                  <Text
+                    style={{
+                      ...resolveSecondaryTextStyle(theme()),
+                      color: fb().actionSecondaryColor,
+                    }}
+                  >
+                    {item().details?.label ?? tr('Details')}
+                  </Text>
+                </Button>
+              }
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <Text
                   style={{
-                    ...captionTextStyle,
-                    color: copiedId() === item().id ? C.accentText : C.secondary,
+                    ...resolveSecondaryTextStyle(theme()),
+                    fontWeight: FONT_WEIGHTS.medium,
+                    color: fb().textColor,
+                    flex: 1,
                   }}
                 >
-                  {copiedId() === item().id ? tr('Copied') : tr('Copy')}
+                  {tr('Diagnostic details')}
                 </Text>
-              </Button>
-            </View>
-            <Scroll style={{ maxHeight: 200 }}>
-              <Text style={[{ ...captionTextStyle, color: C.secondary }, { userSelect: 'text' }]}>
-                {item().details?.text ?? ''}
-              </Text>
-            </Scroll>
-          </Popover>
-        </If>
-        <Each of={item().actions.slice(0, 2)} key={(action) => action.label}>
-          {(action) => (
-            <CompactFeedbackButton
-              label={action().label}
-              primary={action().primary}
+                <Button
+                  emphasis="quiet"
+                  surface="floating"
+                  accessibilityLabel={copiedId() === item().id ? tr('Copied') : tr('Copy')}
+                  onPress={() => void copyDetails(item().id, item().details?.text ?? '')}
+                  style={{
+                    minHeight: 24,
+                    height: 24,
+                    paddingHorizontal: 8,
+                    paddingVertical: 0,
+                    borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 4,
+                  }}
+                  hoverStyle={{ backgroundColor: fb().hoverBackgroundColor }}
+                  activeStyle={{ backgroundColor: fb().pressBackgroundColor }}
+                  focusStyle={resolveFocusRingStyle(theme())}
+                >
+                  <Icon
+                    name={copiedId() === item().id ? 'check' : 'copy'}
+                    size={13}
+                    color={
+                      copiedId() === item().id ? fb().actionPrimaryColor : fb().actionSecondaryColor
+                    }
+                  />
+                  <Text
+                    style={{
+                      ...resolveSecondaryTextStyle(theme()),
+                      color:
+                        copiedId() === item().id
+                          ? fb().actionPrimaryColor
+                          : fb().actionSecondaryColor,
+                    }}
+                  >
+                    {copiedId() === item().id ? tr('Copied') : tr('Copy')}
+                  </Text>
+                </Button>
+              </View>
+              <Scroll style={{ maxHeight: 200 }}>
+                <Text
+                  style={[
+                    { ...resolveSecondaryTextStyle(theme()), color: fb().actionSecondaryColor },
+                    { userSelect: 'text' },
+                  ]}
+                >
+                  {item().details?.text ?? ''}
+                </Text>
+              </Scroll>
+            </Popover>
+          </If>
+          <Each of={item().actions.slice(0, 2)} key={(action) => action.label}>
+            {(action) => (
+              <CompactFeedbackButton
+                surface="floating"
+                tone={item().tone}
+                label={action().label}
+                primary={action().primary}
+                inert={!interactive()}
+                onPress={() => runAction(item().id, action())}
+              />
+            )}
+          </Each>
+          <If when={item().dismissible}>
+            <CompactDismissButton
+              surface="floating"
+              tone={item().tone}
               inert={!interactive()}
-              onPress={() => runAction(item().id, action())}
+              onPress={() => store.dismiss(item().id)}
             />
-          )}
-        </Each>
-        <If when={item().dismissible}>
-          <CompactDismissButton inert={!interactive()} onPress={() => store.dismiss(item().id)} />
-        </If>
-      </View>
-    </>
-  );
+          </If>
+        </View>
+      </>
+    );
+  };
 
   return (
     <If when={rendered().length > 0}>
       <If
-        when={platform.idiom !== 'terminal'}
+        when={!theme().terminal}
         else={
           <If when={visibleItems().length > 0}>
             <View
@@ -586,14 +644,15 @@ export function Toaster(props: {
                 {(item, index) => (
                   <View
                     style={{
-                      ...floatingStyle(),
-                      padding: 0,
+                      ...resolveFloatingSurfaceStyle(theme(), {
+                        padding: 0,
+                        maxWidth: cardWidth(),
+                      }),
                       paddingHorizontal: 10,
                       paddingVertical: 6,
                       flexDirection: 'row',
                       alignItems: 'center',
                       gap: 8,
-                      maxWidth: cardWidth(),
                     }}
                   >
                     {renderCardContent(item, index, () => true)}
@@ -651,9 +710,9 @@ export function Toaster(props: {
               };
               const stackMotion = () =>
                 reduceMotion()
-                  ? { transition: `opacity ${motion.toastExit}ms ${motion.ease}` }
+                  ? { transition: `opacity ${MOTION_TOKENS.toastExit}ms ${MOTION_TOKENS.ease}` }
                   : {
-                      transition: `opacity ${motion.toastExit}ms ${motion.ease}, transform ${motion.toastEnter}ms ${motion.ease}`,
+                      transition: `opacity ${MOTION_TOKENS.toastExit}ms ${MOTION_TOKENS.ease}, transform ${MOTION_TOKENS.toastEnter}ms ${MOTION_TOKENS.ease}`,
                     };
               return (
                 <View
@@ -676,15 +735,17 @@ export function Toaster(props: {
                 >
                   <Presence
                     when={present()}
-                    class={`transition-[opacity,transform] duration-${motion.toastEnter} ease-[cubic-bezier(0.22,1,0.36,1)]`}
-                    startingClass={`opacity-0 -translate-y-3 scale-[${motion.scaleDropdownIn}]`}
-                    endingClass={`opacity-0 -translate-y-2 scale-[${motion.scaleDropdownIn}] duration-${motion.toastExit}`}
+                    class={`transition-[opacity,transform] duration-${MOTION_TOKENS.toastEnter} ease-[cubic-bezier(0.22,1,0.36,1)]`}
+                    startingClass={`opacity-0 -translate-y-3 scale-[${MOTION_TOKENS.scaleDropdownIn}]`}
+                    endingClass={`opacity-0 -translate-y-2 scale-[${MOTION_TOKENS.scaleDropdownIn}] duration-${MOTION_TOKENS.toastExit}`}
                     onClose={() => finishExit(record().id)}
                   >
                     <View
                       style={{
-                        ...floatingStyle(),
-                        padding: 0,
+                        ...resolveFloatingSurfaceStyle(theme(), {
+                          padding: 0,
+                          maxWidth: cardWidth(),
+                        }),
                         width: cardWidth(),
                         ...(isCollapsedBack() ? { height: frontOuterHeight() } : {}),
                       }}
@@ -692,7 +753,7 @@ export function Toaster(props: {
                       <View
                         style={{
                           width: '100%',
-                          borderRadius: radius(11),
+                          borderRadius: resolveThemeNominalRadius(theme(), 11),
                           ...(isCollapsedBack()
                             ? { height: frontInnerHeight(), overflow: 'hidden' as const }
                             : {}),
@@ -737,25 +798,25 @@ export function FloatingNoticeCapsule(props: {
   onDismiss?: () => void;
   style?: ViewStyle;
 }) {
+  const theme = () => useResolvedTheme();
   const tone = () => props.tone ?? 'warning';
+  const fb = () => resolveFeedbackSurfaceRecipe(theme(), 'floating', tone());
   return (
     <View
       style={{
-        ...floatingStyle(),
-        padding: 0,
+        ...resolveFloatingSurfaceStyle(theme(), { padding: 0, maxWidth: 420 }),
         paddingHorizontal: 12,
         paddingVertical: 8,
         flexDirection: 'row',
         alignItems: 'center',
         gap: 8,
-        maxWidth: 420,
         ...props.style,
       }}
     >
-      <Icon name={toneIcon(tone())} size={14} color={toneColor(tone())} />
+      <Icon name={toneIcon(tone())} size={14} color={fb().iconColor} />
       <Text
         style={[
-          { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
+          { ...resolveSecondaryTextStyle(theme()), color: fb().textColor, flex: 1, minWidth: 0 },
           { numberOfLines: 2, userSelect: 'text' },
         ]}
       >
@@ -763,6 +824,8 @@ export function FloatingNoticeCapsule(props: {
       </Text>
       <If when={props.secondaryAction !== undefined}>
         <CompactFeedbackButton
+          surface="floating"
+          tone={tone()}
           label={props.secondaryAction!.label}
           primary={props.secondaryAction!.primary}
           disabled={props.secondaryAction!.disabled}
@@ -771,6 +834,8 @@ export function FloatingNoticeCapsule(props: {
       </If>
       <If when={props.action !== undefined}>
         <CompactFeedbackButton
+          surface="floating"
+          tone={tone()}
           label={props.action!.label}
           primary={props.action!.primary ?? true}
           disabled={props.action!.disabled}
@@ -778,7 +843,7 @@ export function FloatingNoticeCapsule(props: {
         />
       </If>
       <If when={props.onDismiss !== undefined}>
-        <CompactDismissButton onPress={props.onDismiss!} />
+        <CompactDismissButton surface="floating" tone={tone()} onPress={props.onDismiss!} />
       </If>
     </View>
   );
@@ -801,7 +866,10 @@ export function RegionEmptyError(props: {
   actions?: readonly RegionFeedbackAction[];
   style?: ViewStyle;
 }) {
+  const theme = () => useResolvedTheme();
   const tone = () => props.tone ?? 'danger';
+  const surface = () => props.surface ?? 'panel';
+  const fb = () => resolveFeedbackSurfaceRecipe(theme(), surface(), tone());
   const iconName = () => props.icon ?? toneIcon(tone());
   const compact = () => props.compact ?? false;
   const resolvedActions = (): readonly RegionFeedbackAction[] => {
@@ -837,28 +905,28 @@ export function RegionEmptyError(props: {
         ...props.style,
       }}
     >
-      <If when={platform.idiom !== 'terminal'}>
+      <If when={!theme().terminal}>
         <View
           style={{
             width: compact() ? 36 : 48,
             height: compact() ? 36 : 48,
-            borderRadius: compact() ? radius(10) : radius(12),
-            backgroundColor: props.surface === 'chrome' ? C.raised : C.card,
-            borderWidth: lineWidth(),
-            borderColor: C.lineSoft,
+            borderRadius: resolveThemeNominalRadius(theme(), compact() ? 10 : 12),
+            backgroundColor: fb().containerBg,
+            borderWidth: theme().geometry.lineWidth,
+            borderColor: fb().borderColor,
             alignItems: 'center',
             justifyContent: 'center',
           }}
         >
-          <Icon name={iconName()} size={compact() ? 16 : 20} color={toneColor(tone())} />
+          <Icon name={iconName()} size={compact() ? 16 : 20} color={fb().iconColor} />
         </View>
       </If>
       <Text
         style={[
           {
-            ...(compact() ? captionTextStyle : bodyTextStyle),
-            color: C.text,
-            fontWeight: fontWeights.medium,
+            ...(compact() ? resolveSecondaryTextStyle(theme()) : resolveReadingTextStyle(theme())),
+            color: fb().hostTextColor,
+            fontWeight: FONT_WEIGHTS.medium,
             textAlign: 'center',
             maxWidth: compact() ? 220 : 380,
           },
@@ -871,8 +939,8 @@ export function RegionEmptyError(props: {
         <Text
           style={[
             {
-              ...captionTextStyle,
-              color: C.muted,
+              ...resolveSecondaryTextStyle(theme()),
+              color: fb().hostMutedColor,
               textAlign: 'center',
               maxWidth: compact() ? 220 : 380,
             },
@@ -895,32 +963,33 @@ export function RegionEmptyError(props: {
           <Each of={resolvedActions()} key={(item) => item.label}>
             {(item) => (
               <Button
+                emphasis="default"
+                surface={fb().hostSurface}
+                fill={fb().containerBg}
                 accessibilityLabel={item().label}
                 disabled={item().disabled}
                 onPress={() => item().onPress()}
                 style={{
-                  ...controlStyle(),
+                  ...resolveControlStyle(theme()),
+                  minHeight: compact() ? 28 : 32,
                   height: compact() ? 28 : 32,
                   paddingHorizontal: 12,
-                  borderRadius: radius(PILL),
+                  paddingVertical: 0,
+                  borderRadius: resolveThemeNominalRadius(theme(), PILL),
                   justifyContent: 'center',
                   alignItems: 'center',
-                  borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
-                  borderColor: C.line,
-                  backgroundColor: props.surface === 'chrome' ? C.raised : C.card,
+                  borderWidth: theme().terminal ? 0 : theme().geometry.lineWidth,
+                  borderColor: fb().oppositePolarity ? fb().borderColor : theme().colors.line,
+                  backgroundColor: fb().containerBg,
                 }}
-                surface="filled"
-                fill={props.surface === 'chrome' ? C.raised : C.card}
-                focusStyle={quietFocusStyle()}
-                disabledStyle={controlDisabledStyle}
+                focusStyle={resolveFocusRingStyle(theme())}
+                disabledStyle={resolveDisabledStyle(theme())}
               >
                 <Text
                   style={{
-                    ...captionTextStyle,
-                    fontWeight: item().primary ? fontWeights.medium : fontWeights.regular,
-                    color: item().primary
-                      ? filledButtonAccentColor(props.surface === 'chrome' ? C.raised : C.card)
-                      : C.secondary,
+                    ...resolveSecondaryTextStyle(theme()),
+                    fontWeight: item().primary ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
+                    color: item().primary ? fb().actionPrimaryColor : fb().actionSecondaryColor,
                   }}
                 >
                   {item().label}
@@ -949,52 +1018,57 @@ export function InlineCallout(props: {
   dismissLabel?: string;
   style?: ViewStyle;
 }) {
+  const theme = () => useResolvedTheme();
   const tone = () => props.tone ?? 'danger';
+  const surface = () => props.surface ?? 'panel';
+  const fb = () => resolveFeedbackSurfaceRecipe(theme(), surface(), tone());
   const iconName = () => props.icon ?? toneIcon(tone());
-  const textColor = () => {
-    switch (tone()) {
-      case 'danger':
-        return C.danger;
-      case 'warning':
-        return C.warning;
-      case 'info':
-        return C.secondary;
-    }
-  };
   return (
     <View
       style={{
         flexDirection: 'row',
         alignItems: 'center',
         gap: 8,
-        paddingHorizontal: platform.idiom === 'terminal' ? 8 : 10,
-        paddingVertical: platform.idiom === 'terminal' ? 4 : 6,
-        borderRadius: radius(8),
-        ...(platform.idiom === 'terminal'
+        paddingHorizontal: theme().terminal ? 8 : 10,
+        paddingVertical: theme().terminal ? 4 : 6,
+        borderRadius: resolveThemeNominalRadius(theme(), 8),
+        ...(theme().terminal
           ? {}
           : {
-              backgroundColor: props.surface === 'chrome' ? C.raised : C.card,
-              borderWidth: lineWidth(),
-              borderColor: C.lineSoft,
+              backgroundColor: fb().containerBg,
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: fb().borderColor,
             }),
         ...props.style,
       }}
     >
       <View style={{ flexShrink: 0 }}>
-        <Icon name={iconName()} size={14} color={toneColor(tone())} />
+        <Icon name={iconName()} size={14} color={fb().iconColor} />
       </View>
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-        <Text style={[{ ...captionTextStyle, color: textColor() }, { userSelect: 'text' }]}>
+        <Text
+          style={[
+            { ...resolveSecondaryTextStyle(theme()), color: fb().messageColor },
+            { userSelect: 'text' },
+          ]}
+        >
           {props.message}
         </Text>
         <If when={Boolean(props.detail)}>
-          <Text style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'text' }]}>
+          <Text
+            style={[
+              { ...resolveSecondaryTextStyle(theme()), color: fb().detailColor },
+              { userSelect: 'text' },
+            ]}
+          >
             {props.detail}
           </Text>
         </If>
       </View>
       <If when={props.secondaryAction !== undefined}>
         <CompactFeedbackButton
+          surface={surface()}
+          tone={tone()}
           label={props.secondaryAction!.label}
           primary={props.secondaryAction!.primary}
           disabled={props.secondaryAction!.disabled}
@@ -1003,6 +1077,8 @@ export function InlineCallout(props: {
       </If>
       <If when={props.action !== undefined}>
         <CompactFeedbackButton
+          surface={surface()}
+          tone={tone()}
           label={props.action!.label}
           primary={props.action!.primary ?? true}
           disabled={props.action!.disabled}
@@ -1010,7 +1086,12 @@ export function InlineCallout(props: {
         />
       </If>
       <If when={props.onDismiss !== undefined}>
-        <CompactDismissButton label={props.dismissLabel} onPress={props.onDismiss!} />
+        <CompactDismissButton
+          surface={surface()}
+          tone={tone()}
+          label={props.dismissLabel}
+          onPress={props.onDismiss!}
+        />
       </If>
     </View>
   );
@@ -1018,7 +1099,7 @@ export function InlineCallout(props: {
 
 /**
  * What the composer docks above its field: on the desktop, the band of its tray
- * (`composerTrayStyle`) between the tray's line and the field.
+ * (`resolveComposerTrayStyle`) between the tray's line and the field.
  * Shared by Conversations (ComposerDetails) and Rooms (RoomComposer).
  */
 export function ComposerShelf(props: {
@@ -1028,6 +1109,7 @@ export function ComposerShelf(props: {
   style?: ViewStyle;
   children: JSX.Element;
 }) {
+  const theme = () => useResolvedTheme();
   return (
     <View
       accessibilityLabel={props.accessibilityLabel}
@@ -1035,17 +1117,16 @@ export function ComposerShelf(props: {
         minHeight: 0,
         flexShrink: 1,
         overflow: 'hidden',
-        ...(platform.idiom === 'terminal'
+        ...(theme().terminal
           ? {
-              backgroundColor: C.card,
+              backgroundColor: theme().colors.surface,
               marginBottom: 16,
-              borderWidth: lineWidth(),
-              borderColor: C.line,
-              borderRadius: radius(12),
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: theme().colors.line,
+              borderRadius: resolveThemeNominalRadius(theme(), 12),
             }
           : {
-              // The band of the composer's tray above its field (`composerTrayStyle`): no fill or
-              // line of its own.
+              // The band of the composer's tray above its field: no fill or line of its own.
               marginBottom: COMPOSER_TRAY_INSET,
             }),
         ...props.style,
@@ -1068,18 +1149,10 @@ export function ComposerShelfRow(props: {
   onDismiss?: () => void;
   dismissLabel?: string;
 }) {
+  const theme = () => useResolvedTheme();
   const tone = () => props.tone ?? 'info';
+  const fb = () => resolveFeedbackSurfaceRecipe(theme(), 'panel', tone());
   const iconName = () => props.icon ?? toneIcon(tone());
-  const textColor = () => {
-    switch (tone()) {
-      case 'danger':
-        return C.danger;
-      case 'warning':
-        return C.warning;
-      case 'info':
-        return C.secondary;
-    }
-  };
   return (
     <View
       style={{
@@ -1089,20 +1162,27 @@ export function ComposerShelfRow(props: {
         paddingHorizontal: 12,
         paddingVertical: 7,
         flexShrink: 0,
-        ...(props.divided ? { borderBottomWidth: 1, borderBottomColor: C.lineSoft } : {}),
+        ...(props.divided
+          ? { borderBottomWidth: 1, borderBottomColor: theme().colors.lineSoft }
+          : {}),
       }}
     >
       <View style={{ flexShrink: 0 }}>
-        <Icon name={iconName()} size={14} color={toneColor(tone())} />
+        <Icon name={iconName()} size={14} color={fb().iconColor} />
       </View>
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-        <Text style={[{ ...captionTextStyle, color: textColor() }, { userSelect: 'text' }]}>
+        <Text
+          style={[
+            { ...resolveSecondaryTextStyle(theme()), color: fb().messageColor },
+            { userSelect: 'text' },
+          ]}
+        >
           {props.message}
         </Text>
         <If when={Boolean(props.detail)}>
           <Text
             style={[
-              { ...captionTextStyle, color: C.muted },
+              { ...resolveSecondaryTextStyle(theme()), color: fb().detailColor },
               { numberOfLines: 2, userSelect: 'text' },
             ]}
           >
@@ -1112,6 +1192,8 @@ export function ComposerShelfRow(props: {
       </View>
       <If when={props.secondaryAction !== undefined}>
         <CompactFeedbackButton
+          surface="panel"
+          tone={tone()}
           label={props.secondaryAction!.label}
           primary={props.secondaryAction!.primary}
           disabled={props.secondaryAction!.disabled}
@@ -1120,6 +1202,8 @@ export function ComposerShelfRow(props: {
       </If>
       <If when={props.action !== undefined}>
         <CompactFeedbackButton
+          surface="panel"
+          tone={tone()}
           label={props.action!.label}
           primary={props.action!.primary ?? true}
           disabled={props.action!.disabled}
@@ -1127,7 +1211,12 @@ export function ComposerShelfRow(props: {
         />
       </If>
       <If when={props.onDismiss !== undefined}>
-        <CompactDismissButton label={props.dismissLabel} onPress={props.onDismiss!} />
+        <CompactDismissButton
+          surface="panel"
+          tone={tone()}
+          label={props.dismissLabel}
+          onPress={props.onDismiss!}
+        />
       </If>
     </View>
   );

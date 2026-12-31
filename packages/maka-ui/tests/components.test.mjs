@@ -57,6 +57,8 @@ import {
   resolveComposerTrayStyle,
   resolveSelectedRowStyle,
   resolveSheetStyle,
+  resolveFeedbackSurfaceRecipe,
+  resolveInteractiveSurfaceTextColors,
   resolveSidebarSelectedRowInteractiveColors,
   resolveSidebarSelectedRowStyle,
   resolveStatusDotColor,
@@ -2518,6 +2520,156 @@ test('PR 13 Wave 9 contrast matrix holds across all 40 themes (36 built-in + 4 P
         assert.ok(
           contrast(series[i], bg) >= minGraphic,
           `${label}: chart series[${i}] on ${surface} contrast ${contrast(series[i], bg).toFixed(2)} < ${minGraphic}`,
+        );
+      }
+    }
+  }
+});
+
+test('PR 14 Wave 10 WCAG matrix: Feedback surfaces, QuickLauncher/Discovery/Automations/Changes interactive rows, and danger buttons across 36 built-in themes + 4 Paper Light dark sidebars', () => {
+  const cases = allBuiltInThemes();
+  for (const sidebarHex of ['#101010', '#333333']) {
+    for (const highContrast of [false, true]) {
+      cases.push({
+        label: `paper-dark-sidebar(${sidebarHex})/light/${highContrast ? 'hc' : 'std'}`,
+        expectedCanvas: sidebarHex,
+        theme: resolveTheme({
+          look: {
+            ...presetLooks.paper,
+            cssVars: {
+              ...presetLooks.paper.cssVars,
+              light: { ...presetLooks.paper.cssVars.light, card: sidebarHex },
+            },
+          },
+          environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+          accessibility: { highContrast },
+        }),
+      });
+    }
+  }
+  assert.equal(cases.length, 40);
+
+  for (const { label, theme, expectedCanvas } of cases) {
+    const minText = theme.highContrast ? 7.0 : 4.5;
+
+    // 1. Feedback surfaces (panel, chrome, floating) x tones (info, warning, danger) across rest/hover/press
+    for (const surface of ['panel', 'chrome', 'floating']) {
+      for (const tone of ['info', 'warning', 'danger']) {
+        const fb = resolveFeedbackSurfaceRecipe(theme, surface, tone);
+        if (surface === 'chrome' && expectedCanvas) {
+          assert.equal(
+            fb.oppositePolarity,
+            true,
+            `${label}: chrome feedback must detect opposite polarity`,
+          );
+          assert.equal(
+            darkBackground(fb.containerBg),
+            true,
+            `${label}: chrome feedback container must stay dark on dark sidebar`,
+          );
+        }
+        const hostBg = theme.surfaces[fb.hostSurface].background;
+        assert.ok(
+          contrast(fb.hostTextColor, hostBg) >= minText,
+          `${label}: Feedback(${surface},${tone}) hostText contrast < ${minText}`,
+        );
+        assert.ok(
+          contrast(fb.hostMutedColor, hostBg) >= minText,
+          `${label}: Feedback(${surface},${tone}) hostMuted contrast < ${minText}`,
+        );
+        assert.ok(
+          contrast(fb.iconColor, fb.containerBg) >= minText,
+          `${label}: Feedback(${surface},${tone}) icon contrast < ${minText}`,
+        );
+        assert.ok(
+          contrast(fb.messageColor, fb.containerBg) >= minText,
+          `${label}: Feedback(${surface},${tone}) message contrast < ${minText}`,
+        );
+        assert.ok(
+          contrast(fb.detailColor, fb.containerBg) >= minText,
+          `${label}: Feedback(${surface},${tone}) detail contrast < ${minText}`,
+        );
+        const hoverBg = resolveOpaqueLayer(fb.hoverBackgroundColor, fb.containerBg);
+        const pressBg = resolveOpaqueLayer(fb.pressBackgroundColor, fb.containerBg);
+        for (const [st, bg] of [
+          ['rest', fb.containerBg],
+          ['hover', hoverBg],
+          ['press', pressBg],
+        ]) {
+          for (const [role, fg] of [
+            ['text', fb.textColor],
+            ['actionPrimary', fb.actionPrimaryColor],
+            ['actionSecondary', fb.actionSecondaryColor],
+            ['dismiss', fb.dismissColor],
+          ]) {
+            assert.ok(
+              contrast(fg, bg) >= minText,
+              `${label}: Feedback(${surface},${tone}) ${role} on ${st} (${contrast(fg, bg).toFixed(2)} < ${minText})`,
+            );
+          }
+        }
+      }
+    }
+
+    // 2. Interactive row/card foregrounds across rest/hover/press/selected on panel, sheet, floating, canvas
+    for (const surface of ['panel', 'sheet', 'floating', 'canvas']) {
+      const row = resolveInteractiveSurfaceTextColors(theme, surface, { includeSelected: true });
+      for (const [st, bg] of [
+        ['rest', row.restBg],
+        ['hover', row.hoverBg],
+        ['press', row.pressBg],
+        ['selected', row.selectedBg],
+      ]) {
+        for (const [role, fg] of [
+          ['text', row.text],
+          ['secondary', row.secondary],
+          ['muted', row.muted],
+          ['accent', row.accent],
+          ['danger', row.danger],
+          ['warning', row.warning],
+          ['success', row.success],
+        ]) {
+          assert.ok(
+            contrast(fg, bg) >= minText,
+            `${label}: interactive row(${surface}) ${role} on ${st} (${contrast(fg, bg).toFixed(2)} < ${minText})`,
+          );
+        }
+      }
+    }
+
+    // 3. Wave 10 primary danger & quiet danger buttons across rest/hover/press
+    for (const surface of ['panel', 'sheet', 'floating']) {
+      const primaryDanger = resolveButtonRecipe(theme, {
+        emphasis: 'primary',
+        tone: 'danger',
+        surface,
+      });
+      for (const [st, bg] of [
+        ['rest', primaryDanger.backgroundColor],
+        ['hover', primaryDanger.hoverBackgroundColor],
+        ['press', primaryDanger.pressBackgroundColor],
+      ]) {
+        assert.ok(bg, `${label}: primary danger button(${surface}) missing ${st} bg`);
+        assert.ok(
+          contrast(primaryDanger.foregroundColor, bg) >= 4.5,
+          `${label}: primary danger button(${surface}) ${st} contrast (${contrast(primaryDanger.foregroundColor, bg).toFixed(2)} < 4.5)`,
+        );
+      }
+      const quietDanger = resolveButtonRecipe(theme, {
+        emphasis: 'quiet',
+        tone: 'danger',
+        surface,
+      });
+      const hostBg = theme.surfaces[surface].background;
+      for (const [st, rawBg] of [
+        ['rest', quietDanger.backgroundColor ?? hostBg],
+        ['hover', quietDanger.hoverBackgroundColor ?? hostBg],
+        ['press', quietDanger.pressBackgroundColor ?? hostBg],
+      ]) {
+        const bg = resolveOpaqueLayer(rawBg, hostBg);
+        assert.ok(
+          contrast(quietDanger.foregroundColor, bg) >= minText,
+          `${label}: quiet danger button(${surface}) ${st} contrast (${contrast(quietDanger.foregroundColor, bg).toFixed(2)} < ${minText})`,
         );
       }
     }

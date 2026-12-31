@@ -90,6 +90,15 @@ const ALLOWED = new Set([
  * production consumers from 50 to 23), locking 7 complete plugin UI packages + 4 plugin
  * conversation UI files + complete `web-nsh/**` + 5 Workbench subdirectories + 151 Workbench
  * modules onto `@maka-agent/ui`.
+ * Wave 10 (PR 14) converged `resolveTopHighlightStyle`, `resolveFeedbackSurfaceRecipe`
+ * (with Paper Light dark-sidebar isolation), and `resolveInteractiveSurfaceTextColors` in
+ * `@maka-agent/ui`, migrated 13 production files across Code/Diff/PR (4: ChangesStudio,
+ * CurrentDiff, CurrentFile, PullRequestTab), Quick/Discovery/Automations/Search (5: Automations,
+ * DiscoveryPanel, QuickLauncher, QuickTools, RecallSearch), and Dictation/Feedback/Share (4:
+ * InlineDictation, holdDictation, Feedback, ModelShareViews) (reducing remaining legacy `ui.tsx`
+ * production consumers from 23 to 10), locking 7 complete plugin UI packages + 4 plugin
+ * conversation UI files + complete `web-nsh/**` + 5 Workbench subdirectories + 164 Workbench
+ * modules onto `@maka-agent/ui`.
  */
 export const LEGACY_SETTINGS_UI_ALLOWED = new Set([]);
 
@@ -260,6 +269,19 @@ const MIGRATED_WORKBENCH_UI_FILES = new Set([
   'products/maka/workbench/app/WorkbenchHeader.tsx',
   'products/maka/workbench/app/dragDrop.tsx',
   'products/maka/workbench/app/uiRuntime.ts',
+  'products/maka/workbench/app/Automations.tsx',
+  'products/maka/workbench/app/ChangesStudio.tsx',
+  'products/maka/workbench/app/CurrentDiff.tsx',
+  'products/maka/workbench/app/CurrentFile.tsx',
+  'products/maka/workbench/app/DiscoveryPanel.tsx',
+  'products/maka/workbench/app/Feedback.tsx',
+  'products/maka/workbench/app/InlineDictation.tsx',
+  'products/maka/workbench/app/ModelShareViews.tsx',
+  'products/maka/workbench/app/PullRequestTab.tsx',
+  'products/maka/workbench/app/QuickLauncher.tsx',
+  'products/maka/workbench/app/QuickTools.tsx',
+  'products/maka/workbench/app/RecallSearch.tsx',
+  'products/maka/workbench/app/holdDictation.tsx',
 ]);
 
 /** Returns true if `relPath` is inside a migrated/ratcheted domain forbidden from importing legacy `ui.tsx`. */

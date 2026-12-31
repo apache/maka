@@ -150,29 +150,36 @@ import { shouldSuppressTrayLauncherReopen } from './trayMenuCore';
 import type { TrayLauncherToggleOptions } from './trayMenuPreferences';
 import {
   Button,
-  bodyTextStyle,
-  C,
-  dropdownMotionProps,
-  floatingStyle,
-  inputBorderRadius,
-  inputTextStyle,
-  lineWidth,
-  menuDetailTextStyle,
-  menuLabelStyle,
-  menuRowHoverStyle,
-  menuRowStyle,
-  menuSeparatorStyle,
-  motion,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  MOTION_TOKENS,
   PILL,
-  radius,
-  selectedRowStyle,
-  textTooltip,
-  titleTextStyle,
-  topHighlightStyle,
-  fontSizes,
-  fontWeights,
-  secondaryTextStyle,
-} from './ui';
+  darkBackground,
+  dropdownMotionConfig,
+  resolveFloatingSurfaceStyle,
+  resolveInputBorderRadius,
+  resolveInteractiveSurfaceTextColors,
+  resolveMenuDetailTextStyle,
+  resolveMenuLabelStyle,
+  resolveMenuRowStyle,
+  resolveMenuSeparatorStyle,
+  resolveReadingTextStyle,
+  resolveSecondaryTextStyle,
+  resolveSelectedRowStyle,
+  resolveThemeNominalRadius,
+  resolveTitleTextStyle,
+  resolveTopHighlightStyle,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
+
+function resolveInputTextStyle(theme: ResolvedTheme) {
+  const touch = platform.idiom === 'phone' || platform.idiom === 'pad';
+  return {
+    fontSize: touch ? 16 : FONT_SIZES.body,
+    lineHeight: theme.terminal ? 16 : touch ? 22 : 20,
+  };
+}
 
 const MAX_HEIGHT = 560;
 const MAX_LIST_HEIGHT = 360;
@@ -193,13 +200,13 @@ type Navigation = {
   open(sessionId: string, message?: string): boolean;
 };
 
-const frameStyle = () =>
+const frameStyle = (theme: ResolvedTheme) =>
   ({
-    backgroundColor: C.floating,
-    borderRadius: radius(16),
-    borderWidth: lineWidth(),
-    borderColor: C.lineSoft,
-    ...topHighlightStyle(),
+    backgroundColor: theme.surfaces.floating.background,
+    borderRadius: resolveThemeNominalRadius(theme, 16),
+    borderWidth: theme.geometry.lineWidth,
+    borderColor: theme.colors.lineSoft,
+    ...resolveTopHighlightStyle(theme),
     overflow: 'hidden',
   }) as const;
 
@@ -274,6 +281,7 @@ function LauncherRow(props: {
   pressed(): void;
   activate(row: Row): void;
 }) {
+  const theme = () => useResolvedTheme();
   return (
     <QuickRow
       label={[
@@ -307,6 +315,7 @@ function LauncherRow(props: {
 }
 
 function ResultPreview(props: { value: QuickPreview | undefined }) {
+  const theme = () => useResolvedTheme();
   return (
     <View
       style={{
@@ -317,9 +326,12 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
         overflow: 'hidden',
         padding: 16,
         gap: 12,
-        backgroundColor: C.chrome,
-        borderLeftWidth: lineWidth(),
-        borderColor: C.lineSoft,
+        backgroundColor:
+          darkBackground(theme().surfaces.canvas.background) !== theme().dark
+            ? theme().surfaces.group.background
+            : theme().surfaces.canvas.background,
+        borderLeftWidth: theme().geometry.lineWidth,
+        borderColor: theme().colors.lineSoft,
       }}
     >
       <If when={props.value !== undefined}>
@@ -330,10 +342,10 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
                 flex: 1,
                 minHeight: 0,
                 width: '100%',
-                borderRadius: radius(8),
-                borderWidth: lineWidth(),
-                borderColor: C.lineSoft,
-                backgroundColor: C.sheet,
+                borderRadius: resolveThemeNominalRadius(theme(), 8),
+                borderWidth: theme().geometry.lineWidth,
+                borderColor: theme().colors.lineSoft,
+                backgroundColor: theme().surfaces.sheet.background,
                 overflow: 'hidden',
               }}
             >
@@ -352,7 +364,11 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
             >
               <Text
                 testID="quick-preview-text"
-                style={{ ...bodyTextStyle, color: C.text, userSelect: 'text' }}
+                style={{
+                  ...resolveReadingTextStyle(theme()),
+                  color: theme().colors.text,
+                  userSelect: 'text',
+                }}
               >
                 {props.value?.text}
               </Text>
@@ -366,8 +382,8 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
               flexShrink: 0,
               gap: 4,
               paddingTop: 12,
-              borderTopWidth: lineWidth(),
-              borderColor: C.lineSoft,
+              borderTopWidth: theme().geometry.lineWidth,
+              borderColor: theme().colors.lineSoft,
             }}
           >
             <Each
@@ -378,9 +394,9 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
                 <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 12 }}>
                   <Text
                     style={{
-                      fontSize: fontSizes.small,
+                      fontSize: FONT_SIZES.small,
                       lineHeight: 16,
-                      color: C.muted,
+                      color: theme().colors.muted,
                       flexShrink: 0,
                     }}
                   >
@@ -388,10 +404,10 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
                   </Text>
                   <Text
                     style={{
-                      fontSize: fontSizes.small,
+                      fontSize: FONT_SIZES.small,
                       lineHeight: 16,
-                      fontWeight: fontWeights.medium,
-                      color: C.secondary,
+                      fontWeight: FONT_WEIGHTS.medium,
+                      color: theme().colors.secondary,
                       flexShrink: 1,
                       minWidth: 0,
                       textAlign: 'right',
@@ -413,6 +429,7 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
 
 /** A tool's settings in place of the results; Escape or the back button returns to them. */
 function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back(): void }) {
+  const theme = () => useResolvedTheme();
   const navigation = createToolNavigation();
   const busy = () => navigation.inner()?.busy?.() ?? false;
   const back = () => {
@@ -432,32 +449,38 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
           height: 52,
           paddingLeft: 12,
           paddingRight: 16,
-          borderBottomWidth: lineWidth(),
-          borderBottomColor: C.lineSoft,
+          borderBottomWidth: theme().geometry.lineWidth,
+          borderBottomColor: theme().colors.lineSoft,
         }}
       >
         <Button
+          emphasis="quiet"
+          surface="floating"
+          pressScale="icon"
           accessibilityLabel={navigation.inner()?.backLabel?.() ?? tr('Back')}
-          tooltip={textTooltip(() => tr('Back'))}
+          tooltip={tr('Back')}
           disabled={busy()}
           onPress={back}
           style={{
             width: 28,
+            minHeight: 28,
             height: 28,
-            borderRadius: radius(PILL),
+            paddingHorizontal: 0,
+            paddingVertical: 0,
+            borderRadius: resolveThemeNominalRadius(theme(), PILL),
             alignItems: 'center',
             justifyContent: 'center',
           }}
         >
-          <Icon name="back" color={C.muted} size={16} />
+          <Icon name="back" color={theme().colors.muted} size={16} />
         </Button>
         <Text
           style={[
             {
-              ...titleTextStyle,
+              ...resolveTitleTextStyle(theme()),
               flex: 1,
               minWidth: 0,
-              color: C.text,
+              color: theme().colors.text,
             },
             { numberOfLines: 1, textOverflow: 'ellipsis' },
           ]}
@@ -466,22 +489,26 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
         </Text>
         <If when={action() !== null}>
           <Button
+            emphasis="quiet"
+            surface="floating"
             accessibilityLabel={action()!.label}
             disabled={busy() || action()!.disabled === true}
             onPress={() => action()!.run()}
             style={{
+              minHeight: 28,
               height: 28,
               paddingHorizontal: 12,
-              borderRadius: radius(PILL),
+              paddingVertical: 0,
+              borderRadius: resolveThemeNominalRadius(theme(), PILL),
               justifyContent: 'center',
             }}
           >
             <Text
               style={{
-                fontSize: fontSizes.secondary,
+                fontSize: FONT_SIZES.secondary,
                 lineHeight: 18,
-                fontWeight: fontWeights.medium,
-                color: C.accentText,
+                fontWeight: FONT_WEIGHTS.medium,
+                color: theme().colors.accentText,
               }}
             >
               {action()!.label}
@@ -568,6 +595,9 @@ export function Launcher(props: {
   leave(): void;
   context?: (() => UsageContext) | undefined;
 }) {
+  const theme = () => useResolvedTheme();
+  const floatingText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'floating', { includeSelected: true });
   const popup = desktopAvailable ? currentWindow() : null;
   const shortcut = (index: number) =>
     props.commandHeld() && index < 9 ? keymap.label(`mod+${index + 1}`) : undefined;
@@ -1178,14 +1208,14 @@ export function Launcher(props: {
       platform.idiom !== 'terminal'
     ) {
       LayoutAnimation.configureNext({
-        duration: motion.slide,
-        update: { type: 'bezier', bezier: [...motion.easeCurve] },
+        duration: MOTION_TOKENS.slide,
+        update: { type: 'bezier', bezier: [...MOTION_TOKENS.easeCurve] },
       });
     }
     lastResizeKey = key;
   });
   return (
-    <View testID="quick-launcher-frame" style={[frameStyle(), { maxHeight: MAX_HEIGHT }]}>
+    <View testID="quick-launcher-frame" style={[frameStyle(theme()), { maxHeight: MAX_HEIGHT }]}>
       <QuickPageSlide
         pageKey={() => (props.page() ? `settings:${props.page()!.key}` : 'search')}
         depth={() => (props.page() ? 1 : 0)}
@@ -1201,25 +1231,28 @@ export function Launcher(props: {
             <If when={props.scope() !== null}>
               <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
                 <Button
+                  emphasis="default"
+                  surface="floating"
                   focusable={false}
-                  surface="filled"
-                  fill={C.floatingRaised}
+                  fill={theme().colors.pressed}
                   accessibilityLabel={`${props.scope()!.entry.title} · ${tr('Back')}`}
-                  tooltip={textTooltip(() => `${tr('Back')} (${keymap.label('escape')})`)}
+                  tooltip={`${tr('Back')} (${keymap.label('escape')})`}
                   onPress={() => {
                     props.leave();
                     refocus();
                   }}
                   style={{
+                    minHeight: 28,
                     height: 28,
                     paddingHorizontal: 8,
-                    borderRadius: radius(PILL),
+                    paddingVertical: 0,
+                    borderRadius: resolveThemeNominalRadius(theme(), PILL),
                     flexDirection: 'row',
                     alignItems: 'center',
                     gap: 4,
-                    backgroundColor: C.floatingRaised,
-                    borderWidth: lineWidth(),
-                    borderColor: C.lineSoft,
+                    backgroundColor: theme().colors.pressed,
+                    borderWidth: theme().geometry.lineWidth,
+                    borderColor: theme().colors.lineSoft,
                   }}
                 >
                   <If
@@ -1231,7 +1264,7 @@ export function Launcher(props: {
                           <Icon
                             name={props.scope()!.entry.icon as QuickIcon}
                             size={14}
-                            color={C.secondary}
+                            color={theme().colors.secondary}
                           />
                         }
                       >
@@ -1242,22 +1275,27 @@ export function Launcher(props: {
                     <Image
                       src={props.scope()!.entry.image!()!}
                       style={[
-                        { width: 14, height: 14, borderRadius: radius(4), flexShrink: 0 },
+                        {
+                          width: 14,
+                          height: 14,
+                          borderRadius: resolveThemeNominalRadius(theme(), 4),
+                          flexShrink: 0,
+                        },
                         { objectFit: 'contain' },
                       ]}
                     />
                   </If>
                   <Text
                     style={{
-                      fontSize: fontSizes.small,
+                      fontSize: FONT_SIZES.small,
                       lineHeight: 16,
-                      fontWeight: fontWeights.medium,
-                      color: C.text,
+                      fontWeight: FONT_WEIGHTS.medium,
+                      color: theme().colors.text,
                     }}
                   >
                     {props.scope()!.entry.title}
                   </Text>
-                  <Icon name="close" size={12} color={C.muted} />
+                  <Icon name="close" size={12} color={theme().colors.muted} />
                 </Button>
               </View>
             </If>
@@ -1324,37 +1362,43 @@ export function Launcher(props: {
             <If when={voiceAvailable()}>
               <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
                 <Button
+                  emphasis="quiet"
+                  surface="floating"
                   accessibilityLabel={voiceLabel()}
-                  tooltip={textTooltip(() =>
-                    voice.phase() === 'recording' ? tr('Finish and transcribe') : voiceLabel(),
-                  )}
+                  tooltip={
+                    voice.phase() === 'recording' ? tr('Finish and transcribe') : voiceLabel()
+                  }
                   selected={voice.phase() !== 'idle'}
                   onPress={useVoice}
                   style={{
+                    minHeight: 28,
                     height: 28,
                     minWidth: 28,
                     paddingHorizontal: voice.phase() !== 'idle' ? 8 : 0,
-                    borderRadius: radius(PILL),
+                    paddingVertical: 0,
+                    borderRadius: resolveThemeNominalRadius(theme(), PILL),
                     flexDirection: 'row',
                     alignItems: 'center',
                     justifyContent: 'center',
                     gap: 4,
                   }}
-                  selectedStyle={selectedRowStyle()}
+                  selectedStyle={resolveSelectedRowStyle(theme())}
                 >
                   <Icon
                     name="mic"
                     size={16}
                     filled={voice.phase() === 'recording'}
-                    color={voice.phase() === 'recording' ? C.danger : C.muted}
+                    color={
+                      voice.phase() === 'recording' ? theme().colors.danger : theme().colors.muted
+                    }
                   />
                   <If when={voice.phase() !== 'idle'}>
                     <Text
                       style={{
-                        color: C.text,
-                        fontSize: fontSizes.small,
+                        color: theme().colors.text,
+                        fontSize: FONT_SIZES.small,
                         lineHeight: 16,
-                        fontWeight: fontWeights.medium,
+                        fontWeight: FONT_WEIGHTS.medium,
                       }}
                     >
                       {voiceLabel()}
@@ -1368,12 +1412,16 @@ export function Launcher(props: {
                 {(item) => (
                   <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center', flexShrink: 0 }}>
                     <Button
+                      emphasis="quiet"
+                      surface="floating"
                       accessibilityLabel={item().fallback.title}
                       onPress={() => runFallback(item())}
                       style={{
+                        minHeight: 28,
                         height: 28,
                         paddingHorizontal: 8,
-                        borderRadius: radius(PILL),
+                        paddingVertical: 0,
+                        borderRadius: resolveThemeNominalRadius(theme(), PILL),
                         flexDirection: 'row',
                         alignItems: 'center',
                         gap: 4,
@@ -1381,10 +1429,10 @@ export function Launcher(props: {
                     >
                       <Text
                         style={{
-                          color: C.secondary,
-                          fontSize: fontSizes.small,
+                          color: theme().colors.secondary,
+                          fontSize: FONT_SIZES.small,
                           lineHeight: 16,
-                          fontWeight: fontWeights.medium,
+                          fontWeight: FONT_WEIGHTS.medium,
                         }}
                       >
                         {item().fallback.title}
@@ -1422,14 +1470,15 @@ export function Launcher(props: {
                     minHeight: menuOpen()
                       ? Math.min(
                           MAX_LIST_HEIGHT,
-                          Math.max(1, visibleActions().length) * menuRowStyle().minHeight +
+                          Math.max(1, visibleActions().length) *
+                            resolveMenuRowStyle(theme()).minHeight +
                             64 +
                             visibleActions().filter(({ action }) => action.startsGroup).length * 9,
                         )
                       : 0,
                   }),
-              borderTopWidth: lineWidth(),
-              borderTopColor: C.lineSoft,
+              borderTopWidth: theme().geometry.lineWidth,
+              borderTopColor: theme().colors.lineSoft,
             }}
           >
             <View
@@ -1497,9 +1546,9 @@ export function Launcher(props: {
             >
               <Text
                 style={{
-                  ...secondaryTextStyle,
+                  ...resolveSecondaryTextStyle(theme()),
                   textAlign: 'center',
-                  color: C.muted,
+                  color: theme().colors.muted,
                 }}
               >
                 {quick
@@ -1515,12 +1564,21 @@ export function Launcher(props: {
                 paddingHorizontal: 16,
                 paddingVertical: 12,
                 gap: 12,
-                backgroundColor: C.chrome,
-                borderTopWidth: lineWidth(),
-                borderTopColor: C.lineSoft,
+                backgroundColor:
+                  darkBackground(theme().surfaces.canvas.background) !== theme().dark
+                    ? theme().surfaces.group.background
+                    : theme().surfaces.canvas.background,
+                borderTopWidth: theme().geometry.lineWidth,
+                borderTopColor: theme().colors.lineSoft,
               }}
             >
-              <Text style={{ ...bodyTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
+              <Text
+                style={{
+                  ...resolveReadingTextStyle(theme()),
+                  fontWeight: FONT_WEIGHTS.medium,
+                  color: theme().colors.text,
+                }}
+              >
                 {confirm()?.confirm}
               </Text>
               <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8 }}>
@@ -1553,32 +1611,36 @@ export function Launcher(props: {
                   onOpenChange={({ open }) => {
                     if (!actionComposing()) setMenu(open);
                   }}
-                  popupStyle={{ ...floatingStyle(), width: 256 }}
+                  popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), width: 256 }}
                   offset={-32}
                   margin={0}
                   placement="top"
                   align="end"
-                  {...dropdownMotionProps('top', 'end')}
+                  {...dropdownMotionConfig(theme(), 'top', 'end')}
                   trigger={
                     <Button
+                      emphasis="quiet"
+                      surface="floating"
                       accessibilityLabel={tr('Launcher actions')}
                       selected={menuOpen()}
                       style={{
+                        minHeight: 28,
                         height: 28,
                         paddingHorizontal: 8,
-                        borderRadius: radius(PILL),
+                        paddingVertical: 0,
+                        borderRadius: resolveThemeNominalRadius(theme(), PILL),
                         flexDirection: 'row',
                         alignItems: 'center',
                         gap: 4,
                       }}
-                      selectedStyle={selectedRowStyle()}
+                      selectedStyle={resolveSelectedRowStyle(theme())}
                     >
                       <Text
                         style={{
-                          color: C.secondary,
-                          fontSize: fontSizes.small,
+                          color: theme().colors.secondary,
+                          fontSize: FONT_SIZES.small,
                           lineHeight: 16,
-                          fontWeight: fontWeights.medium,
+                          fontWeight: FONT_WEIGHTS.medium,
                         }}
                       >
                         {tr('Launcher actions')}
@@ -1587,7 +1649,13 @@ export function Launcher(props: {
                     </Button>
                   }
                 >
-                  <Text style={{ ...menuLabelStyle(), numberOfLines: 1, textOverflow: 'ellipsis' }}>
+                  <Text
+                    style={{
+                      ...resolveMenuLabelStyle(theme()),
+                      numberOfLines: 1,
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
                     {rows()[selected()]?.title}
                   </Text>
                   <View style={{ justifyContent: 'center', marginBottom: 4 }}>
@@ -1610,25 +1678,25 @@ export function Launcher(props: {
                           selectAction(visibleActions()[activeAction()]?.action);
                       }}
                       style={{
-                        ...inputTextStyle,
+                        ...resolveInputTextStyle(theme()),
                         height: 32,
-                        paddingLeft: 32 - lineWidth(),
+                        paddingLeft: 32 - theme().geometry.lineWidth,
                         paddingRight: 8,
-                        color: C.text,
-                        placeholderColor: C.muted,
-                        backgroundColor: C.background,
-                        borderWidth: lineWidth(),
-                        borderColor: C.line,
-                        borderRadius: inputBorderRadius(),
+                        color: theme().colors.text,
+                        placeholderColor: theme().colors.muted,
+                        backgroundColor: theme().colors.background,
+                        borderWidth: theme().geometry.lineWidth,
+                        borderColor: theme().colors.line,
+                        borderRadius: resolveInputBorderRadius(theme()),
                       }}
-                      focusStyle={{ borderColor: C.accent }}
+                      focusStyle={{ borderColor: theme().colors.accent }}
                     />
                     <View style={{ position: 'absolute', left: 8, pointerEvents: 'none' }}>
-                      <Icon name="search" size={16} color={C.muted} />
+                      <Icon name="search" size={16} color={theme().colors.muted} />
                     </View>
                   </View>
                   <If when={!visibleActions().length}>
-                    <Text style={menuLabelStyle()}>{tr('No matches.')}</Text>
+                    <Text style={resolveMenuLabelStyle(theme())}>{tr('No matches.')}</Text>
                   </If>
                   <Each of={visibleActions()} key={(item) => item.slot}>
                     {(item, index) => {
@@ -1644,7 +1712,7 @@ export function Launcher(props: {
                       return (
                         <>
                           <If when={item().action.startsGroup}>
-                            <MenuSeparator style={menuSeparatorStyle()} />
+                            <MenuSeparator style={resolveMenuSeparatorStyle(theme())} />
                           </If>
                           <MenuItem
                             ref={(node) =>
@@ -1655,25 +1723,33 @@ export function Launcher(props: {
                             }
                             accessibilityLabel={item().action.title}
                             style={{
-                              ...menuRowStyle(),
+                              ...resolveMenuRowStyle(theme()),
                               paddingVertical: 2,
                               minWidth: 184,
-                              ...(active() ? menuRowHoverStyle() : {}),
+                              ...(active()
+                                ? { backgroundColor: theme().surfaces.floating.states.hover }
+                                : {}),
                             }}
-                            hoverStyle={menuRowHoverStyle()}
-                            focusStyle={menuRowHoverStyle()}
+                            hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+                            focusStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
                             onSelect={() => selectAction(item().action)}
                           >
                             <Icon
                               name={item().action.icon ?? 'command'}
                               size={16}
                               filled={active()}
-                              color={destructive() ? C.danger : active() ? C.text : C.secondary}
+                              color={
+                                destructive()
+                                  ? theme().colors.danger
+                                  : active()
+                                    ? theme().colors.text
+                                    : theme().colors.secondary
+                              }
                             />
                             <Text
                               style={{
-                                ...menuDetailTextStyle,
-                                color: destructive() ? C.danger : C.text,
+                                ...resolveMenuDetailTextStyle(theme()),
+                                color: destructive() ? theme().colors.danger : theme().colors.text,
                                 flex: 1,
                                 minWidth: 0,
                               }}
@@ -1710,10 +1786,11 @@ function QuickToolPanel(props: {
   openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
   openStageUri?(uri: string): Promise<boolean>;
 }) {
+  const theme = () => useResolvedTheme();
   // Fallback Escape binding: plugin panels mounted underneath win in LIFO order.
   cleanup(keymap.bind('escape', props.back, { when: 'always' }));
   return (
-    <View style={[frameStyle(), { maxHeight: MAX_HEIGHT }]}>
+    <View style={[frameStyle(theme()), { maxHeight: MAX_HEIGHT }]}>
       {props.runtime.renderView(
         quickPanelTarget(props.tool.instance.path, props.viewId),
         quickPanelView,
@@ -1732,6 +1809,7 @@ function QuickToolPanel(props: {
 
 /** Side-by-side 8px slide + opacity swap between QuickLauncher sub-pages (silent on first mount). */
 function QuickPageSlide(props: { pageKey(): string; depth(): number; children: JSX.Element }) {
+  const theme = () => useResolvedTheme();
   const terminal = platform.idiom === 'terminal';
   if (terminal)
     return <View style={{ width: '100%', flexShrink: 1, minHeight: 0 }}>{props.children}</View>;
@@ -1754,8 +1832,8 @@ function QuickPageSlide(props: { pageKey(): string; depth(): number; children: J
     progress.stop();
     progress.set(0);
     void progress.timing(1, {
-      duration: motion.slide,
-      easing: Easing.bezier(...motion.easeCurve),
+      duration: MOTION_TOKENS.slide,
+      easing: Easing.bezier(...MOTION_TOKENS.easeCurve),
     });
   });
   cleanup(() => progress.stop());
@@ -1787,6 +1865,7 @@ function QuickPopupSurface(props: {
   surfaceDepth?: () => number;
   children: JSX.Element;
 }) {
+  const theme = () => useResolvedTheme();
   const terminal = platform.idiom === 'terminal';
   // A window that does not activate leaves the keyboard with the app in use until focused.
   const popup = desktopAvailable ? currentWindow() : null;
@@ -1800,8 +1879,8 @@ function QuickPopupSurface(props: {
       openProgress.stop();
       openProgress.set(0);
       void openProgress.timing(1, {
-        duration: motion.overlayEnter,
-        easing: Easing.bezier(...motion.easeCurve),
+        duration: MOTION_TOKENS.overlayEnter,
+        easing: Easing.bezier(...MOTION_TOKENS.easeCurve),
       });
     } else if (!visible) {
       openProgress.stop();
@@ -1813,8 +1892,8 @@ function QuickPopupSurface(props: {
     const nextSurface = props.surfaceKey?.() ?? '';
     if (lastSurface && nextSurface && nextSurface !== lastSurface && !terminal && !reduceMotion()) {
       LayoutAnimation.configureNext({
-        duration: motion.slide,
-        update: { type: 'bezier', bezier: [...motion.easeCurve] },
+        duration: MOTION_TOKENS.slide,
+        update: { type: 'bezier', bezier: [...MOTION_TOKENS.easeCurve] },
       });
     }
     lastSurface = nextSurface;
@@ -1838,13 +1917,13 @@ function QuickPopupSurface(props: {
           {
             scale: openProgress.interpolate({
               inputRange: [0, 1],
-              outputRange: [motion.scaleModal, 1],
+              outputRange: [MOTION_TOKENS.scaleModal, 1],
             }),
           },
           {
             translateY: openProgress.interpolate({
               inputRange: [0, 1],
-              outputRange: [-motion.distanceEnter, 0],
+              outputRange: [-MOTION_TOKENS.distanceEnter, 0],
             }),
           },
         ],
@@ -1875,6 +1954,7 @@ export function QuickLauncher(
     }) => () => void;
   },
 ) {
+  const theme = () => useResolvedTheme();
   const { quick } = props;
   const { commands, handles } = quick;
   useLocalDayClock(() => props.opened() && quick.enabled() && lifecycle() !== 'background');
@@ -2556,7 +2636,9 @@ export function QuickLauncher(
                 </If>
               }
             >
-              <View style={[frameStyle(), { maxHeight: MAX_HEIGHT }]}>{props.conversation()}</View>
+              <View style={[frameStyle(theme()), { maxHeight: MAX_HEIGHT }]}>
+                {props.conversation()}
+              </View>
             </If>
             <If when={props.opened() && quick.enabled()}>
               <Toaster top={12} right={12} maxWidth={340} />

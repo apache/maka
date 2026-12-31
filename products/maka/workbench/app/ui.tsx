@@ -19,8 +19,8 @@
 
 import { DisclosureChevron } from '@maka-agent/ui';
 import { tr } from './locale';
-import { context, Overlay, Text, View } from 'nsh';
-import type { JSX, OverlayProps, TextStyle, ViewRef, ViewStyle } from 'nsh';
+import { context, Text, View } from 'nsh';
+import type { JSX, TextStyle, ViewRef, ViewStyle } from 'nsh';
 import { Button as BaseButton, Presence, Tab, Tabs, Tooltip } from 'nsh/base';
 import {
   colorScheme,
@@ -46,7 +46,6 @@ import {
   layeredColor,
   MOTION_TOKENS,
   resolveElevationShadow,
-  resolveFilledAccentText,
   stateOverlayAlpha,
   type StateOverlay,
 } from '@maka-agent/ui/tokens';
@@ -166,8 +165,8 @@ function lookShape(look: () => Look | null, dark?: boolean) {
 }
 /** The shape of the look in effect. */
 const activeLookShape = lookShape(() => appearance.look());
-const { letterSpacing } = activeLookShape;
-export const { radius, lineWidth, raisedShadow, controlShadow } = activeLookShape;
+const { letterSpacing, controlShadow } = activeLookShape;
+export const { radius, lineWidth, raisedShadow } = activeLookShape;
 type Tone = keyof typeof DARK;
 // The desktop window's regions. The sidebar (`chrome`) and the content `panel` are the canvas; the
 // panel is framed by a line. On the panel, a container (a message, a tool's card, the composer's
@@ -254,13 +253,6 @@ export const sectionHeaderTextStyle = () => ({
   fontWeight: fontWeights.medium,
   color: C.muted,
 });
-/** A pane's, card's or dialog's title. */
-export const titleTextStyle = {
-  fontSize: fontSizes.title,
-  lineHeight: 24,
-  letterSpacing: -0.2,
-  fontWeight: fontWeights.semibold,
-};
 /**
  * Semantic motion tokens aligned by usage with `transitions-ds/_tokens.css`.
  * Components read these by intent rather than picking raw millisecond literals.
@@ -343,125 +335,6 @@ export function dropdownMotionProps(
   };
 }
 
-function overlayMotionProps(
-  placement: DropdownPlacement = 'bottom',
-  align: DropdownAlign = 'start',
-): {
-  class?: string;
-  startingClass?: string;
-  endingClass?: string;
-} {
-  if (platform.idiom === 'terminal') return {};
-  const m = dropdownMotion(placement, align);
-  return {
-    class: m.base,
-    startingClass: m.starting,
-    endingClass: m.ending,
-  };
-}
-
-/** Keeps an anchored `Overlay` mounted on its last valid anchor through exit, freezing input while closing. */
-export function AnimatedOverlay(props: {
-  open: boolean;
-  anchor: OverlayProps['anchor'] | null | undefined;
-  placement?: DropdownPlacement;
-  align?: DropdownAlign;
-  offset?: number;
-  margin?: number;
-  onPosition?: OverlayProps['onPosition'];
-  onPressOutside?: OverlayProps['onPressOutside'];
-  onCancel?: OverlayProps['onCancel'];
-  onClosed?: () => void;
-  accessibilityLabel?: string;
-  style?: ViewStyle;
-  children: JSX.Element;
-}) {
-  const terminal = platform.idiom === 'terminal';
-  if (terminal) {
-    let wasOpen = false;
-    effect(() => {
-      const nowOpen = props.open && props.anchor != null;
-      if (wasOpen && !nowOpen) props.onClosed?.();
-      wasOpen = nowOpen;
-    });
-    return (
-      <If when={props.open && props.anchor != null}>
-        <Overlay
-          anchor={props.anchor!}
-          placement={props.placement}
-          align={props.align}
-          offset={props.offset}
-          margin={props.margin}
-          onPosition={props.onPosition}
-          onPressOutside={props.onPressOutside}
-          onCancel={props.onCancel}
-          accessibilityLabel={props.accessibilityLabel}
-          style={props.style}
-        >
-          {props.children}
-        </Overlay>
-      </If>
-    );
-  }
-  const phase = signal<'open' | 'closing' | 'closed'>('closed');
-  const lastAnchor = signal<OverlayProps['anchor'] | null>(null);
-  effect(() => {
-    if (props.open && props.anchor != null) {
-      lastAnchor.set(props.anchor);
-      phase.set('open');
-    } else if (untracked(phase) === 'open') {
-      phase.set('closing');
-    }
-  });
-  const anim = () => overlayMotionProps(props.placement ?? 'bottom', props.align ?? 'start');
-  return (
-    <If when={phase() !== 'closed' && lastAnchor() != null}>
-      <Overlay
-        anchor={props.anchor ?? lastAnchor()!}
-        closing={phase() === 'closing'}
-        placement={props.placement}
-        align={props.align}
-        offset={props.offset}
-        margin={props.margin}
-        onPosition={props.onPosition}
-        onPressOutside={
-          props.onPressOutside
-            ? (event) => {
-                if (untracked(phase) === 'open') props.onPressOutside?.(event);
-              }
-            : undefined
-        }
-        onCancel={
-          props.onCancel
-            ? () => {
-                if (untracked(phase) === 'open') props.onCancel?.();
-              }
-            : undefined
-        }
-        accessibilityLabel={props.accessibilityLabel}
-        style={{ backgroundColor: 'transparent', pointerEvents: 'box-none' }}
-      >
-        <Presence
-          when={phase() === 'open'}
-          class={anim().class}
-          startingClass={anim().startingClass}
-          endingClass={anim().endingClass}
-          style={[props.style, phase() === 'open' ? undefined : { pointerEvents: 'none' }]}
-          onClose={() => {
-            if (untracked(phase) === 'closing') {
-              phase.set('closed');
-              lastAnchor.set(null);
-              props.onClosed?.();
-            }
-          }}
-        >
-          {props.children}
-        </Presence>
-      </Overlay>
-    </If>
-  );
-}
-
 function tooltipOrigin(placement: TooltipPlacement): string {
   if (placement === 'bottom') return 'origin-top';
   if (placement === 'left') return 'origin-right';
@@ -514,7 +387,7 @@ export function inspectorLayoutTransition(opening: boolean) {
 }
 
 /** Subtle state transition for desktop interactive surfaces; disabled on terminal. */
-export const interactiveTransition = () =>
+const interactiveTransition = () =>
   platform.idiom === 'terminal'
     ? {}
     : {
@@ -564,8 +437,6 @@ export const codeTextStyle = {
   fontSize: fontSizes.secondary,
   lineHeight: platform.idiom === 'terminal' ? 16 : 20,
 };
-// Rounded Input clipping rasterizes the editor on a cell surface.
-export const inputBorderRadius = () => (platform.idiom === 'terminal' ? 0 : radius(8));
 export const compact = () => windowSize().height < 480;
 /** A control's name and its shortcut, in the keys of the platform the app runs on. */
 export const shortcut = (label: string, keystroke: string) =>
@@ -578,24 +449,11 @@ export const controlStyle = () =>
     borderRadius: platform.idiom === 'terminal' ? radius(8) : radius(PILL),
     justifyContent: 'center',
   }) as const;
-export const composerIconSlot = {
-  width: platform.idiom === 'terminal' ? 32 : isTouchIdiom() ? 34 : 28,
-  height: platform.idiom === 'terminal' ? 32 : isTouchIdiom() ? 34 : 28,
-  flexShrink: 0,
-  alignItems: 'center',
-  justifyContent: 'center',
-} as const;
-
 export const toolbarControlStyle = () =>
   ({
     ...controlStyle(),
     paddingHorizontal: platform.idiom === 'terminal' ? 12 : 8,
   }) as const;
-/** A text or icon control in a conversation header: the header's controls share one 28-point height on the desktop. */
-export const headerControlStyle = () =>
-  platform.idiom === 'terminal'
-    ? toolbarControlStyle()
-    : ({ ...toolbarControlStyle(), minHeight: 28, height: 28, paddingVertical: 0 } as const);
 /** Leading icon/mark/chevron slot width shared by desktop stream rows. */
 export const DISCLOSURE_LEADING_SLOT = 16;
 /** Gap between the leading slot and label lane on desktop stream rows. */
@@ -647,18 +505,6 @@ export const layered = (fill: string, state: State) =>
   platform.idiom === 'terminal'
     ? C[TERMINAL_STATE[state]]
     : layeredColor(fill, C.text, state, isDark(), highContrast());
-export const filledButtonAccentColor = (fill: string) =>
-  platform.idiom === 'terminal'
-    ? C.accentText
-    : resolveFilledAccentText(C.accentText, fill, C.text, isDark(), highContrast());
-/** A selected row: the selected layer and a 1-point ring of ink inside its edge. */
-export const selectedRowStyle = () =>
-  platform.idiom === 'terminal'
-    ? { backgroundColor: C.raised }
-    : {
-        backgroundColor: stateLayer('selected'),
-        boxShadow: `inset 0 0 0 1px ${highContrast() ? C.line : ink(isDark() ? 0.06 : 0.055)}`,
-      };
 /** The ring keyboard focus draws: the accent at 55%, so it marks without shouting; solid in high
  * contrast. */
 const focusRingColor = () => `${C.accent.slice(0, 7)}${highContrast() ? 'ff' : '8c'}`;
@@ -720,10 +566,6 @@ function lookDepth(look: () => Look | null, dark?: boolean) {
       allowTerminal ? false : terminal,
     );
   return {
-    /** A 1-point top-edge highlight for frameless floating popups whose drop shadow comes from
-     * the OS. */
-    topHighlightStyle: () =>
-      terminal || !lit() ? {} : { boxShadow: `inset 0 1px 0 ${colors.highlight}` },
     /** Level 2, the one shadow under what floats (menus, popovers, a floating composer). */
     floatingElevation: () => shadow(2, true) ?? '',
     /** Level 1: a look's own raised shadow, else the lift; none for a flat look. */
@@ -810,14 +652,8 @@ export const sidebarSelectedUsesSheet = () =>
   platform.idiom !== 'terminal' && contrast(C.sheet, C.chrome) >= SIDEBAR_SHEET_MIN_CONTRAST;
 /** The elevation of the look in effect. */
 const depth = lookDepth(() => appearance.look());
-const { sheetElevation, fieldHighlight } = depth;
-export const {
-  topHighlightStyle,
-  floatingElevation,
-  raisedControlStyle,
-  segmentedThumbStyle,
-  sidebarSelectedRowStyle,
-} = depth;
+const { sheetElevation, fieldHighlight, raisedControlStyle, segmentedThumbStyle } = depth;
+export const { floatingElevation, sidebarSelectedRowStyle } = depth;
 /** A container resting on the content panel: a tool's card, a summary, a settings group. Level 0:
  * the sheet's fill and a `lineSoft` line; `lifted` raises it to level 1, as a message is. Fills are
  * kept for state. */
@@ -828,12 +664,12 @@ export const sheetStyle = (corner = 12, lifted = false) => ({
   borderRadius: radius(corner),
   ...(lifted ? sheetElevation() : {}),
 });
-export { controlWellRadius, PILL };
+export { PILL };
 /** The composer's two rings. The tray, a band in the sidebar's fill ringed by `lineSoft`, holds what
  * the conversation docks above the field (its details, a warning) and frames the field, a lifted
  * sheet with its own ring. `corner` is the field's radius; the tray's is concentric with it.
  * Terminals draw their own composer. */
-export const COMPOSER_TRAY_INSET = 4;
+const COMPOSER_TRAY_INSET = 4;
 export const composerTrayStyle = (corner: number, hasShelf = true) =>
   platform.idiom === 'terminal' || !hasShelf
     ? {}
@@ -893,18 +729,6 @@ export const menuDetailTextStyle = {
   fontSize: fontSizes.small,
   lineHeight: platform.idiom === 'terminal' ? 16 : 18,
 };
-export const menuLabelStyle = () => ({
-  ...sectionHeaderTextStyle(),
-  paddingHorizontal: 8,
-  paddingTop: 8,
-  paddingBottom: 4,
-});
-export const menuSeparatorStyle = () => ({
-  height: 1,
-  backgroundColor: C.lineSoft,
-  marginVertical: 4,
-  marginHorizontal: 8,
-});
 export const quietActiveStyle = () => ({ backgroundColor: stateLayer('press') });
 /** Hover/press layers for a button that owns its own solid fill. */
 const filledHoverStyle = (fill: string) => ({ backgroundColor: layered(fill, 'hover') });
@@ -1646,7 +1470,7 @@ export function ViewSegment(props: {
   );
 }
 
-export { BakaNavigationProvider, useBakaNavigation } from './bakaNavigation';
+export { BakaNavigationProvider } from './bakaNavigation';
 export {
   Header,
   SidebarTitleRow,

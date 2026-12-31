@@ -52,28 +52,31 @@ import type { ModelSettingsOwner } from './settings';
 import { SettingsField, settingsFieldInputStyle } from './SettingsField';
 import { SettingsButton, SettingsConfirm, SettingsRow, SettingsSection } from './SettingsPage';
 import {
-  bodyTextStyle,
   Button,
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  controlWellRadius,
-  fontSizes,
-  fontWeights,
-  ink,
-  inputTextStyle,
-  lineWidth,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   PILL,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  segmentedThumbStyle,
-  ViewSegment,
-  ViewSegmentGroup,
-} from './ui';
+  SegmentedControl,
+  resolveDisabledStyle,
+  resolveFocusRingStyle,
+  resolveInteractiveSurfaceTextColors,
+  resolveReadingTextStyle,
+  resolveSecondaryTextStyle,
+  resolveSegmentedRecipe,
+  resolveSegmentedThumbStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  withAlpha,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
 
-const terminal = platform.idiom === 'terminal';
+function resolveInputTextStyle(theme: ResolvedTheme) {
+  const touch = platform.idiom === 'phone' || platform.idiom === 'pad';
+  return {
+    fontSize: touch ? 16 : FONT_SIZES.body,
+    lineHeight: theme.terminal ? 16 : touch ? 22 : 20,
+  };
+}
 
 const FALLBACK_EXTERNAL_RUNTIMES = [
   { id: 'codex', name: 'Codex' },
@@ -142,20 +145,21 @@ function sourceStatusLabel(key: SourceStatusKey): string {
   }
 }
 
-function toneColor(tone: StatusTone): string {
+function toneColor(theme: ResolvedTheme, tone: StatusTone): string {
   switch (tone) {
     case 'success':
-      return C.success;
+      return theme.colors.success;
     case 'warning':
-      return C.warning;
+      return theme.colors.warning;
     case 'danger':
-      return C.danger;
+      return theme.colors.danger;
     case 'muted':
-      return C.muted;
+      return theme.colors.muted;
   }
 }
 
 function StatusBadge(props: { tone: StatusTone; label: string; usage: ShareUsage }) {
+  const theme = () => useResolvedTheme();
   const count = () => {
     const used = formatTokenCount(props.usage.tokensUsed);
     return props.usage.tokenLimit ? used + ' / ' + formatTokenCount(props.usage.tokenLimit) : used;
@@ -163,33 +167,58 @@ function StatusBadge(props: { tone: StatusTone; label: string; usage: ShareUsage
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
       <If
-        when={!terminal}
-        else={<Text style={{ ...captionTextStyle, color: toneColor(props.tone) }}>●</Text>}
+        when={!theme().terminal}
+        else={
+          <Text
+            style={{ ...resolveSecondaryTextStyle(theme()), color: toneColor(theme(), props.tone) }}
+          >
+            ●
+          </Text>
+        }
       >
         <View
           style={{
             width: 7,
             height: 7,
             borderRadius: 4,
-            backgroundColor: toneColor(props.tone),
+            backgroundColor: toneColor(theme(), props.tone),
             flexShrink: 0,
           }}
         />
       </If>
-      <Text style={{ ...captionTextStyle, color: toneColor(props.tone) }}>{props.label}</Text>
+      <Text
+        style={{ ...resolveSecondaryTextStyle(theme()), color: toneColor(theme(), props.tone) }}
+      >
+        {props.label}
+      </Text>
       <If when={props.usage.tokenLimit || props.usage.tokensUsed > 0}>
-        <Text style={{ ...captionTextStyle, color: C.secondary }}>
+        <Text
+          style={{
+            ...resolveSecondaryTextStyle(theme()),
+            color: theme().colors.secondary,
+            fontVariant: ['tabular-nums'],
+          }}
+        >
           {tr('{count} tokens', { count: count() })}
         </Text>
-        <If when={!terminal && props.usage.tokenLimit}>
-          <View style={{ height: 3, width: 64, borderRadius: 2, backgroundColor: ink(0.1) }}>
+        <If when={!theme().terminal && props.usage.tokenLimit}>
+          <View
+            style={{
+              height: 3,
+              width: 64,
+              borderRadius: 2,
+              backgroundColor: withAlpha(theme().colors.text, 0.1),
+            }}
+          >
             <View
               style={{
                 height: 3,
                 borderRadius: 2,
                 width: `${Math.min(100, (100 * props.usage.tokensUsed) / props.usage.tokenLimit!)}%`,
                 backgroundColor:
-                  props.usage.tokensUsed >= props.usage.tokenLimit! ? C.warning : C.accent,
+                  props.usage.tokensUsed >= props.usage.tokenLimit!
+                    ? theme().colors.warning
+                    : theme().colors.accent,
               }}
             />
           </View>
@@ -207,6 +236,8 @@ function SegmentedBar<T extends string>(props: {
   disabled?: boolean;
   onChange(value: T): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const segRecipe = () => resolveSegmentedRecipe(theme(), { size: 'sm' });
   if (props.wrap) {
     return (
       <View
@@ -214,13 +245,13 @@ function SegmentedBar<T extends string>(props: {
         style={{
           flexDirection: 'row',
           flexWrap: 'wrap',
-          gap: terminal ? 4 : 2,
-          ...(terminal
+          gap: theme().terminal ? 4 : 2,
+          ...(theme().terminal
             ? {}
             : {
-                padding: 2,
-                borderRadius: controlWellRadius(radius(PILL), 2),
-                backgroundColor: ink(0.055),
+                padding: segRecipe().wellPadding,
+                borderRadius: segRecipe().wellRadius,
+                backgroundColor: segRecipe().wellBackgroundColor,
                 alignSelf: 'flex-start' as const,
               }),
         }}
@@ -230,7 +261,7 @@ function SegmentedBar<T extends string>(props: {
             <SettingsButton
               label={opt().label}
               tone={opt().value === props.value ? undefined : 'quiet'}
-              style={opt().value === props.value ? segmentedThumbStyle() : undefined}
+              style={opt().value === props.value ? resolveSegmentedThumbStyle(theme()) : undefined}
               disabled={props.disabled}
               onPress={() => props.onChange(opt().value)}
             />
@@ -240,18 +271,14 @@ function SegmentedBar<T extends string>(props: {
     );
   }
   return (
-    <ViewSegmentGroup accessibilityLabel={props.label} style={{ alignSelf: 'flex-start' }}>
-      <Each of={props.options} key={(opt) => opt.value}>
-        {(opt) => (
-          <ViewSegment
-            label={opt().label}
-            selected={opt().value === props.value}
-            disabled={props.disabled}
-            onPress={() => props.onChange(opt().value)}
-          />
-        )}
-      </Each>
-    </ViewSegmentGroup>
+    <SegmentedControl
+      size="sm"
+      accessibilityLabel={props.label}
+      options={props.options}
+      value={props.value}
+      disabled={props.disabled}
+      onChange={props.onChange}
+    />
   );
 }
 
@@ -265,6 +292,8 @@ function CheckRow(props: {
   trailing?: JSX.Element;
   onPress(): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const rowText = () => resolveInteractiveSurfaceTextColors(theme(), 'sheet');
   return (
     <View
       style={{
@@ -275,6 +304,8 @@ function CheckRow(props: {
       }}
     >
       <Button
+        emphasis="quiet"
+        surface="sheet"
         accessibilityLabel={props.label}
         disabled={props.disabled}
         onPress={props.onPress}
@@ -283,46 +314,55 @@ function CheckRow(props: {
           minWidth: 0,
           flexDirection: 'row',
           alignItems: 'center',
+          justifyContent: 'flex-start',
           gap: 10,
-          paddingVertical: terminal ? 2 : 6,
-          paddingHorizontal: terminal ? 0 : 8,
-          borderRadius: terminal ? 0 : radius(8),
+          paddingVertical: theme().terminal ? 2 : 6,
+          paddingHorizontal: theme().terminal ? 0 : 8,
+          borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), 8),
         }}
-        hoverStyle={quietHoverStyle()}
-        activeStyle={quietActiveStyle()}
-        focusVisibleStyle={quietFocusStyle()}
-        disabledStyle={controlDisabledStyle}
+        focusVisibleStyle={resolveFocusRingStyle(theme())}
+        disabledStyle={resolveDisabledStyle(theme())}
       >
         <View
           style={{
             width: 16,
             height: 16,
-            borderRadius: terminal ? 0 : radius(4),
-            borderWidth: lineWidth(),
-            borderColor: props.checked || props.indeterminate ? C.accent : C.line,
-            backgroundColor: props.checked || props.indeterminate ? C.accent : 'transparent',
+            borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), 4),
+            borderWidth: theme().geometry.lineWidth,
+            borderColor:
+              props.checked || props.indeterminate ? theme().colors.accent : theme().colors.line,
+            backgroundColor:
+              props.checked || props.indeterminate ? theme().colors.accent : 'transparent',
             alignItems: 'center',
             justifyContent: 'center',
             flexShrink: 0,
           }}
         >
           <If when={props.checked}>
-            <Icon name="check" size={12} color={C.onAccent} />
+            <Icon name="check" size={12} color={theme().colors.onAccent} />
           </If>
           <If when={!props.checked && props.indeterminate}>
-            <Icon name="minus" size={12} color={C.onAccent} />
+            <Icon name="minus" size={12} color={theme().colors.onAccent} />
           </If>
         </View>
         <Text
           style={[
-            { ...bodyTextStyle, color: C.text, flex: 1, minWidth: 0 },
+            { ...resolveReadingTextStyle(theme()), color: rowText().text, flex: 1, minWidth: 0 },
             { numberOfLines: 1, textOverflow: 'ellipsis' },
           ]}
         >
           {props.label}
         </Text>
         <If when={props.detail}>
-          <Text style={{ ...captionTextStyle, color: C.muted, flexShrink: 0 }}>{props.detail}</Text>
+          <Text
+            style={{
+              ...resolveSecondaryTextStyle(theme()),
+              color: rowText().muted,
+              flexShrink: 0,
+            }}
+          >
+            {props.detail}
+          </Text>
         </If>
       </Button>
       {props.trailing}
@@ -336,6 +376,7 @@ export function SharedSourceRow(props: {
   onUpdateLink(): void;
   onDisconnect(): void;
 }) {
+  const theme = () => useResolvedTheme();
   const meta = () => sourceStatusMeta(props.source);
   const title = () =>
     props.source.note.trim()
@@ -355,7 +396,7 @@ export function SharedSourceRow(props: {
     <SettingsRow
       label={title()}
       description={description()}
-      leading={<Icon name="link" color={C.secondary} />}
+      leading={<Icon name="link" color={theme().colors.secondary} />}
       detail={
         <StatusBadge
           usage={props.source}
@@ -527,6 +568,7 @@ export function ModelShareDialogs(props: {
 
   const shareDialog = shares.shareDialog;
   const connectDialog = shares.connectDialog;
+  const theme = () => useResolvedTheme();
   const removalTarget = shares.removalTarget;
 
   const formKey = computed(() => {
@@ -574,11 +616,11 @@ export function ModelShareDialogs(props: {
               />
               <View
                 style={{
-                  padding: terminal ? 4 : 12,
-                  borderRadius: terminal ? 0 : radius(10),
-                  backgroundColor: C.card,
-                  borderWidth: lineWidth(),
-                  borderColor: C.lineSoft,
+                  padding: theme().terminal ? 4 : 12,
+                  borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), 10),
+                  backgroundColor: theme().surfaces.group.background,
+                  borderWidth: theme().geometry.lineWidth,
+                  borderColor: theme().colors.lineSoft,
                   gap: 8,
                 }}
               >
@@ -587,18 +629,20 @@ export function ModelShareDialogs(props: {
                   value={linkDialog()?.delivery.uri ?? ''}
                   readonly
                   style={{
-                    ...inputTextStyle,
+                    ...resolveInputTextStyle(theme()),
                     fontFamily: 'monospace',
-                    fontSize: fontSizes.secondary,
-                    color: C.text,
-                    placeholderColor: C.muted,
+                    fontSize: FONT_SIZES.secondary,
+                    color: theme().colors.text,
+                    placeholderColor: theme().colors.muted,
                     backgroundColor: 'transparent',
                     borderWidth: 0,
                     paddingHorizontal: 0,
                     paddingVertical: 0,
                   }}
                 />
-                <Text style={{ ...captionTextStyle, color: C.muted }}>
+                <Text
+                  style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.muted }}
+                >
                   {formatShareExpiry(linkDialog()?.delivery.inviteExpiresAtMs)}
                 </Text>
               </View>
@@ -728,14 +772,14 @@ export function ModelShareDialogs(props: {
               />
               <Scroll
                 style={{ flexShrink: 1, minHeight: 0 }}
-                contentStyle={{ gap: 16, paddingRight: terminal ? 0 : 12 }}
+                contentStyle={{ gap: 16, paddingRight: theme().terminal ? 0 : 12 }}
               >
                 <View style={{ gap: 8 }}>
                   <Text
                     style={{
-                      ...captionTextStyle,
-                      fontWeight: fontWeights.medium,
-                      color: C.secondary,
+                      ...resolveSecondaryTextStyle(theme()),
+                      fontWeight: FONT_WEIGHTS.medium,
+                      color: theme().colors.secondary,
                     }}
                   >
                     {tr('Models')}
@@ -750,17 +794,22 @@ export function ModelShareDialogs(props: {
                   <If when={draft().modelsMode === 'selected'}>
                     <View
                       style={{
-                        borderRadius: terminal ? 0 : radius(10),
-                        borderWidth: lineWidth(),
-                        borderColor: C.lineSoft,
-                        padding: terminal ? 4 : 8,
+                        borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), 10),
+                        borderWidth: theme().geometry.lineWidth,
+                        borderColor: theme().colors.lineSoft,
+                        padding: theme().terminal ? 4 : 8,
                         gap: 4,
                       }}
                     >
                       <If
                         when={owner.connections().length > 0}
                         else={
-                          <Text style={{ ...captionTextStyle, color: C.muted }}>
+                          <Text
+                            style={{
+                              ...resolveSecondaryTextStyle(theme()),
+                              color: theme().colors.muted,
+                            }}
+                          >
                             {tr('No local connections configured.')}
                           </Text>
                         }
@@ -849,9 +898,9 @@ export function ModelShareDialogs(props: {
                 <View style={{ gap: 8 }}>
                   <Text
                     style={{
-                      ...captionTextStyle,
-                      fontWeight: fontWeights.medium,
-                      color: C.secondary,
+                      ...resolveSecondaryTextStyle(theme()),
+                      fontWeight: FONT_WEIGHTS.medium,
+                      color: theme().colors.secondary,
                     }}
                   >
                     {tr('External agents')}
@@ -866,10 +915,10 @@ export function ModelShareDialogs(props: {
                   <If when={draft().externalMode === 'selected'}>
                     <View
                       style={{
-                        borderRadius: terminal ? 0 : radius(10),
-                        borderWidth: lineWidth(),
-                        borderColor: C.lineSoft,
-                        padding: terminal ? 4 : 8,
+                        borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), 10),
+                        borderWidth: theme().geometry.lineWidth,
+                        borderColor: theme().colors.lineSoft,
+                        padding: theme().terminal ? 4 : 8,
                         gap: 4,
                       }}
                     >
@@ -912,9 +961,9 @@ export function ModelShareDialogs(props: {
                 <View style={{ gap: 8 }}>
                   <Text
                     style={{
-                      ...captionTextStyle,
-                      fontWeight: fontWeights.medium,
-                      color: C.secondary,
+                      ...resolveSecondaryTextStyle(theme()),
+                      fontWeight: FONT_WEIGHTS.medium,
+                      color: theme().colors.secondary,
                     }}
                   >
                     {tr('Expiration')}
@@ -934,9 +983,9 @@ export function ModelShareDialogs(props: {
                 <View style={{ gap: 8 }}>
                   <Text
                     style={{
-                      ...captionTextStyle,
-                      fontWeight: fontWeights.medium,
-                      color: C.secondary,
+                      ...resolveSecondaryTextStyle(theme()),
+                      fontWeight: FONT_WEIGHTS.medium,
+                      color: theme().colors.secondary,
                     }}
                   >
                     {tr('Token limit')}
@@ -1047,18 +1096,20 @@ export function ModelShareDialogs(props: {
                   }}
                   style={{
                     ...settingsFieldInputStyle(dialog().connecting),
-                    ...(dialog().previewError ? { borderColor: C.danger } : {}),
+                    ...(dialog().previewError ? { borderColor: theme().colors.danger } : {}),
                     fontFamily: 'monospace',
-                    fontSize: fontSizes.secondary,
-                    ...(terminal
+                    fontSize: FONT_SIZES.secondary,
+                    ...(theme().terminal
                       ? { paddingHorizontal: 0, paddingVertical: 0, height: 16 }
                       : { height: 32 }),
                   }}
-                  focusStyle={{ borderColor: C.accent }}
+                  focusStyle={{ borderColor: theme().colors.accent }}
                 />
 
                 <If when={dialog().previewing}>
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>
+                  <Text
+                    style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.muted }}
+                  >
                     {tr('Verifying share link…')}
                   </Text>
                 </If>
@@ -1072,29 +1123,41 @@ export function ModelShareDialogs(props: {
                     <View style={{ gap: 10 }}>
                       <View
                         style={{
-                          padding: terminal ? 4 : 12,
-                          borderRadius: terminal ? 0 : radius(10),
-                          backgroundColor: C.card,
-                          borderWidth: lineWidth(),
-                          borderColor: C.lineSoft,
+                          padding: theme().terminal ? 4 : 12,
+                          borderRadius: theme().terminal
+                            ? 0
+                            : resolveThemeNominalRadius(theme(), 10),
+                          backgroundColor: theme().surfaces.group.background,
+                          borderWidth: theme().geometry.lineWidth,
+                          borderColor: theme().colors.lineSoft,
                           gap: 6,
                         }}
                       >
                         <Text
                           style={{
-                            ...bodyTextStyle,
-                            fontWeight: fontWeights.medium,
-                            color: C.text,
+                            ...resolveReadingTextStyle(theme()),
+                            fontWeight: FONT_WEIGHTS.medium,
+                            color: theme().colors.text,
                           }}
                         >
                           {p().providerName}
                         </Text>
                         <If when={p().note?.trim()}>
-                          <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                          <Text
+                            style={{
+                              ...resolveSecondaryTextStyle(theme()),
+                              color: theme().colors.secondary,
+                            }}
+                          >
                             {p().note!.trim()}
                           </Text>
                         </If>
-                        <Text style={{ ...captionTextStyle, color: C.muted }}>
+                        <Text
+                          style={{
+                            ...resolveSecondaryTextStyle(theme()),
+                            color: theme().colors.muted,
+                          }}
+                        >
                           {[
                             formatShareScopeSummary(p().scopeSummary),
                             p().grantExpiresAtMs || !p().tokenLimit

@@ -51,7 +51,14 @@ import {
   slicePreviewTailForViewport,
   type LiveDictationPreview,
 } from './streamingDictationCore';
-import { C, floatingStyle, fontSizes, PILL, radius } from './ui';
+import {
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  PILL,
+  resolveFloatingSurfaceStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 export { hasActiveHoldDictation };
 
@@ -471,6 +478,7 @@ export function bindHoldDictationTarget(target: HoldDictationTarget, enabled?: (
 }
 
 export function DictationContent(): JSX.Element {
+  const theme = () => useResolvedTheme();
   const { overlayPhase: phase, seconds, levels, livePreview: currentPreview } = holdDictation;
   const label = () => {
     switch (phase()) {
@@ -492,7 +500,7 @@ export function DictationContent(): JSX.Element {
   const visiblePreview = () =>
     slicePreviewTailForViewport(currentPreview().stableText, currentPreview().unstableTail, {
       widthPx: previewTextBudgetPx,
-      fontSizePx: fontSizes.secondary,
+      fontSizePx: FONT_SIZES.secondary,
       maxLines: 2,
     });
 
@@ -501,12 +509,12 @@ export function DictationContent(): JSX.Element {
       testID="hold-dictation-capsule"
       accessibilityElementsHidden
       style={{
-        ...floatingStyle(),
+        ...resolveFloatingSurfaceStyle(theme(), { padding: 0 }),
         flexDirection: 'column',
         alignItems: hasLivePreview() ? 'stretch' : 'center',
         width: hasLivePreview() ? capsulePreviewWidth : undefined,
         minHeight: CAPSULE_HEIGHT,
-        borderRadius: hasLivePreview() ? radius(14) : radius(PILL),
+        borderRadius: resolveThemeNominalRadius(theme(), hasLivePreview() ? 14 : PILL),
         padding: 0,
         paddingHorizontal: 12,
         paddingVertical: hasLivePreview() ? 8 : 0,
@@ -518,18 +526,21 @@ export function DictationContent(): JSX.Element {
           <Text
             testID="hold-dictation-live-text"
             style={{
-              fontSize: fontSizes.secondary,
+              fontSize: FONT_SIZES.secondary,
               lineHeight: 19,
-              color: C.text,
+              color: theme().colors.text,
             }}
           >
             <If when={visiblePreview().stableText.length > 0}>
-              <Text testID="hold-dictation-preview-stable" style={{ color: C.text }}>
+              <Text testID="hold-dictation-preview-stable" style={{ color: theme().colors.text }}>
                 {visiblePreview().stableText}
               </Text>
             </If>
             <If when={visiblePreview().unstableTail.length > 0}>
-              <Text testID="hold-dictation-preview-unstable" style={{ color: C.muted }}>
+              <Text
+                testID="hold-dictation-preview-unstable"
+                style={{ color: theme().colors.muted }}
+              >
                 {visiblePreview().unstableTail}
               </Text>
             </If>
@@ -559,17 +570,36 @@ export function DictationContent(): JSX.Element {
           <If when={phase() === 'recording'}>
             <View
               testID="hold-dictation-dot"
-              style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: C.danger }}
+              style={{
+                width: 8,
+                height: 8,
+                borderRadius: 4,
+                backgroundColor: theme().colors.danger,
+              }}
             />
           </If>
           <If when={phase() === 'starting' || phase() === 'transcribing'}>
             <LoadingIndicator size={13} label={label()} />
           </If>
-          <Text style={{ fontSize: fontSizes.secondary, fontWeight: '500', color: C.text }}>
+          <Text
+            style={{
+              fontSize: FONT_SIZES.secondary,
+              fontWeight: FONT_WEIGHTS.medium,
+              color: theme().colors.text,
+            }}
+          >
             {label()}
           </Text>
           <If when={phase() === 'recording'}>
-            <Text style={{ fontSize: fontSizes.small, color: C.muted }}>{elapsed()}</Text>
+            <Text
+              style={{
+                fontSize: FONT_SIZES.small,
+                color: theme().colors.muted,
+                fontVariant: ['tabular-nums'],
+              }}
+            >
+              {elapsed()}
+            </Text>
             <View
               testID="hold-dictation-waveform"
               style={{
@@ -587,7 +617,7 @@ export function DictationContent(): JSX.Element {
                       width: 2,
                       height: Math.max(3, Math.round(v * 16)),
                       borderRadius: 1,
-                      backgroundColor: C.danger,
+                      backgroundColor: theme().colors.danger,
                     }}
                   />
                 ))
@@ -599,9 +629,9 @@ export function DictationContent(): JSX.Element {
           <Text
             testID="hold-dictation-hint"
             style={{
-              fontSize: fontSizes.small,
+              fontSize: FONT_SIZES.small,
               lineHeight: 16,
-              color: C.secondary,
+              color: theme().colors.secondary,
               flexShrink: 1,
               minWidth: 0,
             }}
