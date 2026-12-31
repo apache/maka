@@ -908,6 +908,99 @@ export function visibleRoomExtraMentions(input: {
   return visible;
 }
 
+function normalizeMentionId(id: string): string {
+  const trimmed = id.trim();
+  return trimmed.startsWith('maka://session/') ? trimmed.slice('maka://session/'.length) : trimmed;
+}
+
+function stripNonRenderedMentionText(text: string): string {
+  const lines = text.split(/\r?\n/);
+  const visible: string[] = [];
+  let fenceChar = '';
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fenceChar) {
+      if (
+        fenceMatch &&
+        fenceMatch[1][0] === fenceChar &&
+        fenceMatch[1].length >= fenceLen &&
+        fenceMatch[2].trim() === ''
+      ) {
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      continue;
+    }
+    if (fenceMatch && !(fenceMatch[1][0] === '`' && fenceMatch[2].includes('`'))) {
+      fenceChar = fenceMatch[1][0];
+      fenceLen = fenceMatch[1].length;
+      continue;
+    }
+    if (isBlockquoteLine(line)) continue;
+    visible.push(line);
+  }
+
+  const joined = visible.join('\n');
+  let out = '';
+  let i = 0;
+  while (i < joined.length) {
+    if (joined[i] === '`') {
+      let end = i;
+      while (end < joined.length && joined[end] === '`') end++;
+      const ticks = joined.slice(i, end);
+      let close = joined.indexOf(ticks, end);
+      while (close !== -1) {
+        const beforeOk = close === end || joined[close - 1] !== '`';
+        const afterOk =
+          close + ticks.length >= joined.length || joined[close + ticks.length] !== '`';
+        if (beforeOk && afterOk) break;
+        close = joined.indexOf(ticks, close + 1);
+      }
+      if (close !== -1) {
+        i = close + ticks.length;
+        continue;
+      }
+      out += ticks;
+      i = end;
+      continue;
+    }
+    if (joined[i] === '\\' && i + 1 < joined.length) {
+      if (joined[i + 1] === '[') {
+        i += 2;
+        continue;
+      }
+      if (joined[i + 1] === '\\') {
+        out += '\\\\';
+        i += 2;
+        continue;
+      }
+    }
+    out += joined[i];
+    i++;
+  }
+  return out;
+}
+
+export function visibleRoomMessageMentions(input: {
+  text: string;
+  mentions?: readonly string[] | null;
+}): string[] {
+  const inline = new Set(
+    extractInlineMentionIds(stripNonRenderedMentionText(input.text)).map(normalizeMentionId),
+  );
+  const visible: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of input.mentions ?? []) {
+    const id = normalizeMentionId(raw);
+    if (!id || inline.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    visible.push(id);
+  }
+  return visible;
+}
+
 export function planReplyAutoMention(input: {
   sender: string | null;
   selfSessionId: string;

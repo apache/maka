@@ -28,8 +28,10 @@ import {
   isOwnRoomMessage,
   roomAuthorMember,
   guestMember,
+  isHumanRoomMember,
   roomSeatId,
   roomOwnerLabel,
+  visibleRoomMessageMentions,
 } from '../../../../workbench/app/roomMessage';
 import type { AgentRoomMessage } from '../../bridge';
 import { tr } from '../../locale';
@@ -413,6 +415,14 @@ export function RoomTranscriptItem(
       : recipient(id);
   };
   const notices = computed(() => roomDeliveryNotices(props.message.deliveryStates));
+  const structuredMentions = computed(() =>
+    props.message.deletedAt != null
+      ? []
+      : visibleRoomMessageMentions({
+          text: props.message.content.text,
+          mentions: props.message.mentions,
+        }),
+  );
   const stoppable = computed(() =>
     !props.membershipId && props.change && props.message.deletedAt == null
       ? roomStoppableDeliveries(props.message.deliveryStates)
@@ -597,6 +607,61 @@ export function RoomTranscriptItem(
                   onJump={props.onJump}
                 />
               )}
+            </If>
+            <If when={structuredMentions().length > 0}>
+              <View
+                style={{
+                  flexDirection: 'row',
+                  flexWrap: 'wrap',
+                  justifyContent: sender() ? 'flex-start' : 'flex-end',
+                  gap: 4,
+                  marginBottom: 4,
+                }}
+              >
+                <Each of={structuredMentions()} key={(id) => id}>
+                  {(mention) => {
+                    const label = () => '@' + recipient(mention());
+                    const human = () => isHumanRoomMember({ sessionId: mention() });
+                    const nonJumpable = () =>
+                      Boolean(props.membershipId) || human() || mention().startsWith('guest_');
+                    const pillStyle = {
+                      maxWidth: '100%' as const,
+                      borderRadius: spacing.pillRadius,
+                      backgroundColor: token('inline-card'),
+                      paddingHorizontal: 8,
+                      paddingVertical: 2,
+                    };
+                    const pillText = () => (
+                      <Text
+                        style={{
+                          ...type.footnote,
+                          ...oneLine,
+                          color: token(human() ? 'glass-muted' : 'glass-accent'),
+                        }}
+                      >
+                        {label()}
+                      </Text>
+                    );
+                    return (
+                      <If when={!nonJumpable()} else={<View style={pillStyle}>{pillText()}</View>}>
+                        <Button
+                          accessibilityLabel={label()}
+                          onPress={() =>
+                            props.onLink(
+                              mention().startsWith('maka://')
+                                ? mention()
+                                : 'maka://session/' + mention(),
+                            )
+                          }
+                          style={pillStyle}
+                        >
+                          {pillText()}
+                        </Button>
+                      </If>
+                    );
+                  }}
+                </Each>
+              </View>
             </If>
             <ContextMenu
               items={menu()}

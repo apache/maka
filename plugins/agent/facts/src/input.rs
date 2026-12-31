@@ -29,7 +29,7 @@ pub use references::{
     SessionReferenceKind, StageContextRef, TurnRecommendations, extract_note_references,
     extract_room_session_references, extract_session_references, render_directory_references,
     render_note_references, render_quotes, render_session_references, render_stage_context,
-    render_turn_recommendations,
+    render_turn_recommendations, rewrite_room_explicit_mention_uris,
 };
 pub use selections::{Selections, validate_selections};
 pub use sources::{

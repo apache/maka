@@ -8388,7 +8388,7 @@ export interface ServiceMethods {
         expectedRunId?: AgentSessionSendInput_RunId | null;
         attachments?: string[];
         /**
-         * Agent Session IDs to notify when posting in a Room.
+         * Agent member or Session IDs to wake when posting in a Room; plain-text `@Name` in `message` does not wake members.
          */
         mentions?: string[];
         /**
@@ -11566,7 +11566,7 @@ export interface AgentDeliverRootOperationInput_AgentSessionSendInput {
   expectedRunId?: AgentDeliverRootOperationInput_RunId | null;
   attachments?: string[];
   /**
-   * Agent Session IDs to notify when posting in a Room.
+   * Agent member or Session IDs to wake when posting in a Room; plain-text `@Name` in `message` does not wake members.
    */
   mentions?: string[];
   /**
