@@ -50,6 +50,18 @@ Harbor subject 用 `batch --subjects-file` 的 JSON 数组配置。单题调试�
 
 通过 `mounts: [{"source": "/host/cache", "target": "/opt/pi"}]` 声明只读挂载。容器目标必须是规范的绝对路径，不能重复，也不能是 `/`、`/logs` 或其子路径。
 
+## 动态推理强度
+
+开启动态推理强度后，决策模型为每个回合选择思考等级，出现失败或执行多步后 Maka 会再次调高。要与固定等级对比，给两个其余配置相同的 Maka subject 设置下面的 `decisionModel`，其中一个把 `dynamicEffort` 设为 `false`：
+
+```json
+{"protocol":"openai_decisions","url":"https://api.openai.com/v1/decisions","model":"gpt-6-luna","apiKeyEnv":"OPENAI_API_KEY","dynamicEffort":true}
+```
+
+`run`、`batch` 和 `discovery` 可用 `--decision-model JSON` 传入同样的对象。`protocol` 取 `openai_decisions`、`gemini_decisions` 或 `jev`。两种情况下，工具与 Skill 推荐以及电脑操作风险检查都保持关闭。在 `discovery` 中，Baka 休眠前还会用决策模型检查自己的承诺，因此两次运行都要设置。
+
+动态推理强度要求使用 OpenAI 或 Anthropic 官方端点（不设自定义 `baseUrl`），模型除 `off` 外至少有两个思考等级，且 `thinkingLevel` 不为 `off`。不满足时，或决策模型调用失败、超过 1.5 秒时，该回合保持固定等级，也不会报错。早于此设置构建的二进制包会忽略它。报表不显示每一步的推理强度，Token 与成本合计也不含决策模型调用。
+
 ## 报表
 
 单次运行和每格记录都保存 Harbor 提供的分段耗时，例如 `agentExecutionMs`。`summary.json` 对有耗时记录的已判分格求 setup、execution 和 verifier 平均耗时，并汇总已知的 reasoning token 和工具结果。`paired.csv` 在原列后追加双方分段耗时。

@@ -75,6 +75,13 @@ def _populate_agent_context(context: AgentContext, payload: object) -> None:
         context.cost_usd = float(metering["complete"]["costUsd"])
 
 
+def _read_api_key(env_name: str) -> str:
+    api_key = os.environ.get(env_name, "")
+    if not api_key:
+        raise MakaInfraError(f"environment variable '{env_name}' is unset or empty")
+    return api_key
+
+
 class MakaHostAgent(BaseAgent):
     """Harbor adapter that drives native maka host via `/opt/maka-agent/maka-eval guest-run`."""
 
@@ -89,6 +96,7 @@ class MakaHostAgent(BaseAgent):
         self._max_steps: int | None = int(raw_max_steps) if raw_max_steps is not None else None
         raw_timeout_ms = kwargs.pop("timeout_ms", None)
         self._timeout_ms: int | None = int(raw_timeout_ms) if raw_timeout_ms is not None else None
+        self._decision_model: dict | None = kwargs.pop("decision_model", None)
         if not self._model_id:
             raise ValueError("MakaHostAgent requires model_id or model_name")
         super().__init__(logs_dir, model_name=model_name, **kwargs)
@@ -174,11 +182,11 @@ class MakaHostAgent(BaseAgent):
         context: AgentContext,
     ) -> None:
         run_started = time.monotonic()
-        api_key = os.environ.get(self._api_key_env, "")
-        if not api_key:
-            raise MakaInfraError(
-                f"environment variable '{self._api_key_env}' is unset or empty"
-            )
+        api_key = _read_api_key(self._api_key_env)
+        decision_model = self._decision_model and {
+            "config": self._decision_model,
+            "apiKey": _read_api_key(self._decision_model["apiKeyEnv"]),
+        }
 
         request_remote = f"/tmp/maka-eval-request-{os.getpid()}.json"
         q_req = shlex.quote(request_remote)
@@ -202,6 +210,7 @@ class MakaHostAgent(BaseAgent):
                 "thinkingLevel": self._thinking_level,
                 "sandboxMode": self._sandbox_mode,
                 "maxSteps": self._max_steps,
+                "decisionModel": decision_model,
             }
 
             tmp_path: Path | None = None

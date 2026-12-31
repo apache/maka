@@ -31,7 +31,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::atif::{ParsedAtif, parse_artifacts};
-use crate::guest::{GuestEvidence, GuestRunResult, Metering};
+use crate::guest::{DecisionModelConfig, GuestEvidence, GuestRunResult, Metering};
 
 const HARBOR_AGENT_PLUGIN_PY: &str = include_str!("../harbor/maka_host_agent.py");
 const STRIPPED_PROXY_ENV_VARS: [&str; 2] = ["ALL_PROXY", "all_proxy"];
@@ -225,6 +225,9 @@ pub(crate) struct MakaSubjectConfig {
     #[arg(long)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<NonZeroU64>,
+    #[arg(long, value_name = "JSON", value_parser = parse_decision_model)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_model: Option<DecisionModelConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,9 +280,13 @@ impl SubjectConfig {
 
     fn check_artifact_input(&self) -> Result<(), String> {
         match self {
-            Self::Maka(maka) => validate_base_url(maka.base_url.as_deref())?,
+            Self::Maka(maka) => {
+                validate_url("baseUrl", maka.base_url.as_deref())?;
+                let decision_url = maka.decision_model.as_ref().map(|d| d.url.as_str());
+                validate_url("decisionModel.url", decision_url)?;
+            }
             Self::Harbor(hb) => {
-                validate_base_url(hb.base_url.as_deref())?;
+                validate_url("baseUrl", hb.base_url.as_deref())?;
                 for entry in &hb.env {
                     parse_env_ref("agent env", entry)?;
                 }
@@ -320,6 +327,18 @@ pub(crate) fn parse_thinking_level(raw: &str) -> Result<ThinkingLevel, String> {
 
 pub(crate) fn parse_sandbox_mode(raw: &str) -> Result<maka_sandbox::Mode, String> {
     serde_json::from_value(Value::String(raw.to_owned())).map_err(|e| e.to_string())
+}
+
+pub(crate) fn parse_decision_model(raw: &str) -> Result<DecisionModelConfig, String> {
+    serde_json::from_str(raw).map_err(|e| e.to_string())
+}
+
+pub(crate) fn validate_decision_model(config: &DecisionModelConfig) -> Result<(), String> {
+    validate_url("decisionModel.url", Some(&config.url))?;
+    if config.model.trim().is_empty() {
+        return Err("decisionModel.model must not be empty".into());
+    }
+    validate_api_key_env(&config.api_key_env).map_err(|e| format!("decisionModel: {e}"))
 }
 
 pub(crate) fn validate_api_key_env(api_key_env: &str) -> Result<(), String> {
@@ -391,9 +410,12 @@ fn trim_non_empty(value: &mut Option<String>) {
 pub(crate) fn validate_subject(subject: &mut SubjectConfig) -> Result<(), String> {
     match subject {
         SubjectConfig::Maka(maka) => {
-            validate_base_url(maka.base_url.as_deref())?;
+            validate_url("baseUrl", maka.base_url.as_deref())?;
             if maka.provider.trim().is_empty() || maka.model_id.trim().is_empty() {
                 return Err("provider and model must not be empty".into());
+            }
+            if let Some(decision_model) = &maka.decision_model {
+                validate_decision_model(decision_model)?;
             }
             validate_api_key_env(&maka.api_key_env)?;
             let bundle_dir = std::fs::canonicalize(&maka.bundle_dir).map_err(|e| {
@@ -436,10 +458,12 @@ pub(crate) fn validate_subject(subject: &mut SubjectConfig) -> Result<(), String
     }
 }
 
-pub(crate) fn validate_base_url(value: Option<&str>) -> Result<(), String> {
+pub(crate) fn validate_url(label: &str, value: Option<&str>) -> Result<(), String> {
     let Some(url) = value else { return Ok(()) };
     if url.contains(['@', '?', '#']) {
-        return Err("baseUrl cannot contain userinfo, a query, or a fragment".into());
+        return Err(format!(
+            "{label} cannot contain userinfo, a query, or a fragment"
+        ));
     }
     let host = url
         .strip_prefix("http://")
@@ -450,7 +474,7 @@ pub(crate) fn validate_base_url(value: Option<&str>) -> Result<(), String> {
         || url.contains('\\')
         || url.chars().any(|c| c.is_whitespace() || c.is_control())
     {
-        return Err("baseUrl must be an absolute HTTP(S) URL".into());
+        return Err(format!("{label} must be an absolute HTTP(S) URL"));
     }
     Ok(())
 }
@@ -869,6 +893,7 @@ fn build_harbor_job_config(
                     "sandbox_mode": maka.sandbox_mode,
                     "max_steps": maka.max_steps.map(NonZeroU32::get),
                     "timeout_ms": effective_timeout_ms.map(NonZeroU64::get),
+                    "decision_model": maka.decision_model,
                 }
             });
             if let Some(timeout_ms) = effective_timeout_ms {
@@ -1257,6 +1282,10 @@ mod tests {
             "provider": "deepseek", "modelId": "deepseek-flash"});
         let maka = json!({"bundleDir": ".", "provider": "deepseek",
             "modelId": "deepseek-chat", "apiKeyEnv": "EVAL_API_KEY"});
+        let decision_model = |url, api_key_env| {
+            json!({"protocol": "openai_decisions", "url": url, "model": "decision-model",
+                "apiKeyEnv": api_key_env, "dynamicEffort": true})
+        };
         let secret = "secret-token";
         let mount_cases = [
             (json!([mount("relative")]), "absolute POSIX path"),
@@ -1299,6 +1328,21 @@ mod tests {
                 "apiKeyEnv",
                 json!("ALL_PROXY"),
                 "stripped by maka-eval",
+            ),
+            (
+                &maka,
+                "decisionModel",
+                decision_model(
+                    "https://example.com/v1/decisions?key=secret-token",
+                    "EVAL_API_KEY",
+                ),
+                "decisionModel.url cannot contain",
+            ),
+            (
+                &maka,
+                "decisionModel",
+                decision_model("https://example.com/v1/decisions", secret),
+                "decisionModel: invalid api-key-env",
             ),
         ];
         cases.extend(mount_cases.map(|(value, error)| (&harbor, "mounts", value, error)));

@@ -50,6 +50,18 @@ Optional fields include `baseUrl`, `modelApiFormat`, `timeoutMs`, and `setupTime
 
 Use `mounts: [{"source": "/host/cache", "target": "/opt/pi"}]` for read-only mounts. Targets must be unique, normalized absolute container paths. The root path and the `/logs` tree are reserved.
 
+## Dynamic effort
+
+With dynamic effort, a Decision Model picks the thinking level of each turn, and Maka raises it again after a failure or several steps. To compare it with a fixed level, give two otherwise identical Maka subjects this `decisionModel`, one of them with `dynamicEffort` set to `false`:
+
+```json
+{"protocol":"openai_decisions","url":"https://api.openai.com/v1/decisions","model":"gpt-6-luna","apiKeyEnv":"OPENAI_API_KEY","dynamicEffort":true}
+```
+
+`run`, `batch`, and `discovery` accept the same object as `--decision-model JSON`. `protocol` is `openai_decisions`, `gemini_decisions`, or `jev`. Tool and skill suggestions and computer risk checks stay off in both cases. In `discovery`, Baka also uses the Decision Model to check its promises before it sleeps, so set one for both runs.
+
+Dynamic effort needs the official OpenAI or Anthropic endpoint (no custom `baseUrl`), a model with at least two thinking levels besides `off`, and `thinkingLevel` not set to `off`. Without them, or when the Decision Model fails or takes over 1.5 seconds, that turn keeps the fixed level and reports no error. Bundles built before this setting ignore it. Reports don't show the effort of each step, and their token and cost totals leave out Decision Model calls.
+
 ## Reports
 
 Cells and single runs record Harbor's phase durations when available, including `agentExecutionMs`. `summary.json` averages setup, execution, and verifier times across scored trials with those timings, aggregates known reasoning tokens and tool outcomes, and `paired.csv` appends the two subjects' phase durations.

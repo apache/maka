@@ -209,9 +209,14 @@ fn mixed_batch_persists_retries_and_resumes_legacy_artifacts() {
     let summary_path = out.join("summary.json");
     let bundle = env.base.join("bundle");
     write_task_toml(&env.base.join("mixed"), "mixed", Some(10.5));
+    let decision_model = json!({
+        "protocol": "openai_decisions", "url": "https://example.com/v1/decisions",
+        "model": "decision-model", "apiKeyEnv": "EVAL_API_KEY", "dynamicEffort": true
+    });
     let subjects = json!([
         {"id": "maka", "kind": "maka", "bundleDir": bundle, "provider": "deepseek",
-         "model": "deepseek-flash", "apiKeyEnv": "EVAL_API_KEY", "thinkingLevel": "low"},
+         "model": "deepseek-flash", "apiKeyEnv": "EVAL_API_KEY", "thinkingLevel": "low",
+         "decisionModel": decision_model},
         {"id": "pi", "kind": "harbor", "agent": "pi", "provider": "deepseek",
          "modelId": "deepseek-flash", "apiKeyEnv": "EVAL_API_KEY", "thinkingLevel": "low",
          "maxTurns": 12, "version": "0.85.1", "setupTimeoutMs": 1500,
@@ -281,6 +286,7 @@ fn mixed_batch_persists_retries_and_resumes_legacy_artifacts() {
                 assert_eq!(agent["override_timeout_sec"], 40.5);
                 assert_eq!(agent["kwargs"]["timeout_ms"], 10_500);
                 assert_eq!(agent["kwargs"]["thinking_level"], "low");
+                assert_eq!(agent["kwargs"]["decision_model"], decision_model);
                 let compose = cell_dir(subject).join("harbor-init-compose.yaml");
                 assert_eq!(cfg["environment"]["extra_docker_compose"], json!([compose]));
                 assert_eq!(

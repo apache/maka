@@ -7896,6 +7896,7 @@ dependencies = [
  "maka-process",
  "maka-sandbox",
  "maka-settings-native",
+ "maka-workspace-api",
  "serde",
  "serde_json",
  "sha2",
