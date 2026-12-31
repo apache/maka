@@ -62,13 +62,16 @@ import {
   Button,
   controlWellRadius,
   dropdownMotionConfig,
+  floatingSurfaceStyle,
   FONT_SIZES,
   FONT_WEIGHTS,
   layeredColor,
   lookRadius,
   lookShadow,
   PILL,
-  resolveSegmentedThumbShadow,
+  resolveInteractiveTransition,
+  resolveMenuRowStyle,
+  resolveSegmentedThumbStyle,
   resolveSurfaceStatusForeground,
   Tooltip,
   useResolvedTheme,
@@ -119,32 +122,8 @@ const importControlStyle = () => {
     justifyContent: 'center' as const,
   };
 };
-const importInteractiveTransition = () => {
-  const theme = useResolvedTheme();
-  return theme.terminal || theme.reducedMotion
-    ? {}
-    : {
-        transition: `colors ${theme.motion.hoverOut}ms ${theme.motion.easeOut}, opacity ${theme.motion.hoverOut}ms ${theme.motion.easeOut}`,
-      };
-};
-const importFloatingStyle = () => {
-  const theme = useResolvedTheme();
-  return {
-    padding: 4,
-    minHeight: 0,
-    maxWidth:
-      platform.idiom === 'desktop' && platform.os !== 'web'
-        ? ('100%' as const)
-        : Math.max(0, windowSize().width - 16),
-    backgroundColor: theme.surfaces.floating.background,
-    borderWidth: theme.geometry.lineWidth,
-    borderColor: theme.colors.lineSoft,
-    borderRadius: lookRadius(theme.look, 12),
-    ...(theme.terminal || !theme.surfaces.floating.boxShadow
-      ? {}
-      : { boxShadow: theme.surfaces.floating.boxShadow }),
-  };
-};
+const importInteractiveTransition = () => resolveInteractiveTransition(useResolvedTheme());
+const importFloatingStyle = () => floatingSurfaceStyle();
 const importSheetStyle = (corner = 12, lifted = false) => {
   const theme = useResolvedTheme();
   return {
@@ -172,30 +151,8 @@ const importMenuLabelStyle = () => ({
   paddingHorizontal: 8,
   paddingVertical: 4,
 });
-const importMenuRowStyle = () => {
-  const theme = useResolvedTheme();
-  return {
-    minHeight: 32,
-    paddingHorizontal: 8,
-    paddingVertical: theme.terminal ? 8 : 6,
-    borderRadius: lookRadius(theme.look, 8),
-    flexDirection: 'row' as const,
-    alignItems: 'center' as const,
-    justifyContent: 'flex-start' as const,
-    gap: 8,
-  };
-};
-const importSegmentedThumbStyle = () => {
-  const theme = useResolvedTheme();
-  const shadow = resolveSegmentedThumbShadow(theme);
-  return {
-    backgroundColor: theme.surfaces.sheet.background,
-    ...(shadow ? { boxShadow: shadow } : {}),
-    ...(theme.highContrast
-      ? { borderWidth: theme.geometry.lineWidth, borderColor: theme.colors.line }
-      : {}),
-  };
-};
+const importMenuRowStyle = () => resolveMenuRowStyle(useResolvedTheme());
+const importSegmentedThumbStyle = () => resolveSegmentedThumbStyle(useResolvedTheme());
 const importCardButtonHover = () => {
   const theme = useResolvedTheme();
   return {

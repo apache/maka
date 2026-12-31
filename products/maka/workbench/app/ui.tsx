@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { DisclosureChevron } from '@maka-agent/ui';
 import { tr, isRtlLayout } from './locale';
 import { context, Overlay, Text, View } from 'nsh';
 import type { JSX, OverlayProps, TextStyle, ViewRef, ViewStyle } from 'nsh';
@@ -171,7 +172,7 @@ export const chartColors = () => [
 ];
 /** The shape of `look` (null for the default look) in the appearance in effect, or the one
  * `dark` names; terminals keep their own. */
-export function lookShape(look: () => Look | null, dark?: boolean) {
+function lookShape(look: () => Look | null, dark?: boolean) {
   const shaped = () => (platform.idiom === 'terminal' ? null : look());
   const shadowOf = (scale: number) => {
     const value = shaped();
@@ -230,7 +231,7 @@ const REGIONS = {
 type Colors = Record<Tone | keyof typeof REGIONS, string>;
 /** The colors of `look` (null for the default palette) in the appearance in effect, or the one
  * `appearanceDark` names, read anew each time one is. */
-export function lookColors(look: () => Look | null, appearanceDark?: boolean): Colors {
+function lookColors(look: () => Look | null, appearanceDark?: boolean): Colors {
   // The look's tokens and whether its background is dark, made once per look and appearance;
   // null for the default palette and in terminals.
   let made: { look: Look; dark: boolean; tokens: LookTokens; darkBackground: boolean } | null =
@@ -773,7 +774,7 @@ export const highContrast = () => {
   const value = platform.idiom === 'terminal' ? null : appearance.look();
   return !!value && lookChoice(value, 'contrast') === 'high';
 };
-export const stateAlphaOf = stateOverlayAlpha;
+const stateAlphaOf = stateOverlayAlpha;
 const stateAlpha = (state: State) => stateOverlayAlpha(state, isDark(), highContrast());
 /** The ink at `alpha`: a line, a layer or a ring that reads alike on any surface. */
 export const ink = (alpha: number) => `${C.text}${alphaHex(alpha)}`;
@@ -840,7 +841,7 @@ export const actionFocusStyle = () =>
 // draws no highlight, and what floats keeps the shadows alone.
 /** The elevation of `look` (null for the default look) in the appearance in effect, or the one
  * `dark` names; terminals draw none. */
-export function lookDepth(look: () => Look | null, dark?: boolean) {
+function lookDepth(look: () => Look | null, dark?: boolean) {
   const colors = lookColors(look, dark);
   const { controlShadow } = lookShape(look, dark);
   const terminal = platform.idiom === 'terminal';
@@ -864,8 +865,6 @@ export function lookDepth(look: () => Look | null, dark?: boolean) {
       terminal || !lit() ? {} : { boxShadow: `inset 0 1px 0 ${colors.highlight}` },
     /** Level 2, the one shadow under what floats (menus, popovers, a floating composer). */
     floatingElevation: () => shadow(2, true) ?? '',
-    /** Level 3, a modal dialog's shadow: the floating one, farther. */
-    dialogElevation: () => shadow(3, true) ?? '',
     /** Level 1: a look's own raised shadow, else the lift; none for a flat look. */
     sheetElevation: () => {
       const boxShadow = shadow(1);
@@ -954,7 +953,6 @@ const { sheetElevation, fieldHighlight } = depth;
 export const {
   topHighlightStyle,
   floatingElevation,
-  dialogElevation,
   raisedControlStyle,
   segmentedThumbStyle,
   sidebarSelectedRowStyle,
@@ -1669,24 +1667,7 @@ export function animateDisclosure() {
       delete: { type: 'easeOut', property: 'opacity', duration: motion.listExit },
     });
 }
-export function DisclosureChevron(props: { open: boolean; size?: number; color?: string }) {
-  const color = () => props.color ?? C.secondary;
-  return (
-    <If
-      when={platform.idiom !== 'terminal'}
-      else={<Icon name={props.open ? 'down' : 'right'} size={props.size} color={color()} />}
-    >
-      <View
-        style={{
-          rotate: props.open ? '90deg' : '0deg',
-          transition: `transform ${motion.collapse}ms ${motion.ease}`,
-        }}
-      >
-        <Icon name="right" size={props.size} color={color()} />
-      </View>
-    </If>
-  );
-}
+export { DisclosureChevron };
 export function Disclosure(props: {
   label: string;
   tooltip?: string;

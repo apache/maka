@@ -48,6 +48,7 @@ import {
   Button,
   controlWellRadius,
   dropdownMotionConfig,
+  floatingSurfaceStyle,
   FONT_SIZES,
   FONT_WEIGHTS,
   IconButton,
@@ -55,7 +56,12 @@ import {
   lookRadius,
   lookShadow,
   PILL,
-  resolveSegmentedThumbShadow,
+  resolveControlFocusStyle,
+  resolveDisabledStyle,
+  resolveFocusRingStyle,
+  resolveInteractiveTransition,
+  resolveMenuRowStyle,
+  resolveSegmentedThumbStyle,
   resolveSurfaceStatusForeground,
   SegmentedControl,
   Switch as UiSwitch,
@@ -154,36 +160,10 @@ const themeLayered = (fill: string, state: 'hover' | 'press') => {
   if (theme.terminal) return state === 'press' ? theme.colors.pressed : theme.colors.raised;
   return layeredColor(fill, theme.colors.text, state, theme.dark, theme.highContrast);
 };
-const themeInteractiveTransition = () => {
-  const theme = useResolvedTheme();
-  return theme.terminal || theme.reducedMotion
-    ? {}
-    : {
-        transition: `colors ${theme.motion.hoverOut}ms ${theme.motion.easeOut}, opacity ${theme.motion.hoverOut}ms ${theme.motion.easeOut}`,
-      };
-};
-const themeQuietFocusStyle = () => {
-  const theme = useResolvedTheme();
-  return theme.terminal
-    ? { backgroundColor: theme.colors.raised }
-    : {
-        outlineStyle: 'solid' as const,
-        outlineWidth: 2,
-        outlineColor: theme.states.focusRing,
-        outlineOffset: -2,
-      };
-};
-const themeControlFocusStyle = () => {
-  const theme = useResolvedTheme();
-  return {
-    backgroundColor: theme.states.hover,
-    borderColor: theme.colors.accent,
-  };
-};
-const themeControlDisabledStyle = () => {
-  const theme = useResolvedTheme();
-  return theme.terminal ? { backgroundColor: theme.colors.background } : { opacity: 0.5 };
-};
+const themeInteractiveTransition = () => resolveInteractiveTransition(useResolvedTheme());
+const themeQuietFocusStyle = () => resolveFocusRingStyle(useResolvedTheme());
+const themeControlFocusStyle = () => resolveControlFocusStyle(useResolvedTheme());
+const themeControlDisabledStyle = () => resolveDisabledStyle(useResolvedTheme());
 const themeSectionHeaderTextStyle = () => {
   const theme = useResolvedTheme();
   return {
@@ -193,48 +173,9 @@ const themeSectionHeaderTextStyle = () => {
     color: theme.surfaces.panel.foregrounds.muted,
   };
 };
-const themeFloatingStyle = () => {
-  const theme = useResolvedTheme();
-  return {
-    padding: 4,
-    minHeight: 0,
-    maxWidth:
-      platform.idiom === 'desktop' && platform.os !== 'web'
-        ? ('100%' as const)
-        : Math.max(0, windowSize().width - 16),
-    backgroundColor: theme.surfaces.floating.background,
-    borderWidth: theme.geometry.lineWidth,
-    borderColor: theme.colors.lineSoft,
-    borderRadius: lookRadius(theme.look, 12),
-    ...(theme.terminal || !theme.surfaces.floating.boxShadow
-      ? {}
-      : { boxShadow: theme.surfaces.floating.boxShadow }),
-  };
-};
-const themeMenuRowStyle = () => {
-  const theme = useResolvedTheme();
-  return {
-    minHeight: 32,
-    paddingHorizontal: 8,
-    paddingVertical: theme.terminal ? 8 : 6,
-    borderRadius: lookRadius(theme.look, 8),
-    flexDirection: 'row' as const,
-    alignItems: 'center' as const,
-    justifyContent: 'flex-start' as const,
-    gap: 8,
-  };
-};
-const themeSegmentedThumbStyle = () => {
-  const theme = useResolvedTheme();
-  const shadow = resolveSegmentedThumbShadow(theme);
-  return {
-    backgroundColor: theme.surfaces.sheet.background,
-    ...(shadow ? { boxShadow: shadow } : {}),
-    ...(theme.highContrast
-      ? { borderWidth: theme.geometry.lineWidth, borderColor: theme.colors.line }
-      : {}),
-  };
-};
+const themeFloatingStyle = () => floatingSurfaceStyle();
+const themeMenuRowStyle = () => resolveMenuRowStyle(useResolvedTheme());
+const themeSegmentedThumbStyle = () => resolveSegmentedThumbStyle(useResolvedTheme());
 
 /** Tinted container card resting on the panel so controls inside can lift cleanly on top. */
 export const settingsSectionCardStyle = () => {

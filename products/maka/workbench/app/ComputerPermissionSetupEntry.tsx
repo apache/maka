@@ -32,7 +32,14 @@ import {
   type SystemPermissionDisplayGrant,
 } from './ComputerPermissionSetup';
 import type { SystemPermissionRequest } from './computerPermissionSetupState';
-import { C, captionTextStyle, fontWeights } from './ui';
+import {
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  MakaUiProvider,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+import { workbenchUiRuntime } from './uiRuntime';
 
 function ComputerPermissionSetupEntry() {
   const params = shell.params as {
@@ -69,49 +76,72 @@ function ComputerPermissionSetupEntry() {
         error.set(tr('permissionGuide.finderFailed'));
       }
     };
+    const theme = () => useResolvedTheme();
+    const captionStyle = () => ({
+      fontSize: FONT_SIZES.secondary,
+      lineHeight: theme().terminal ? 16 : 20,
+    });
     return (
       <Window
         id="main"
         title={systemPermissionName(grant)}
         titleBar={{ style: 'hidden', height: 0 }}
       >
-        <View class="flex-1 p-3 gap-2" style={{ backgroundColor: C.surface }}>
-          <Text style={{ ...captionTextStyle, color: C.secondary, fontWeight: fontWeights.medium }}>
-            {systemPermissionName(grant)}
-          </Text>
-          <If
-            when={params.nativeApplicationDrag}
-            else={
-              <Text style={{ ...captionTextStyle, color: C.text }}>
-                {tr('permissionGuide.switch', { application })}
-              </Text>
-            }
+        <MakaUiProvider runtime={workbenchUiRuntime}>
+          <View
+            class="flex-1 p-3 gap-2"
+            style={{ backgroundColor: theme().surfaces.group.background }}
           >
-            <PermissionDragRow
-              application={application}
-              onStart={() => error.set('')}
-              onError={() => error.set(tr('permissionSetup.dragFailed'))}
-            />
-          </If>
-          <View class="flex-row items-center justify-end gap-2">
-            <If when={error()}>
-              <Text role="alert" style={{ ...captionTextStyle, color: C.danger, flex: 1 }}>
-                {error()}
-              </Text>
-            </If>
-            <If when={params.nativeApplicationDrag}>
-              <SettingsButton
-                tone="quiet"
-                label={tr('permissionSetup.finder')}
-                onPress={() => void reveal()}
+            <Text
+              style={{
+                ...captionStyle(),
+                color: theme().surfaces.group.foregrounds.secondary,
+                fontWeight: FONT_WEIGHTS.medium,
+              }}
+            >
+              {systemPermissionName(grant)}
+            </Text>
+            <If
+              when={params.nativeApplicationDrag}
+              else={
+                <Text style={{ ...captionStyle(), color: theme().surfaces.group.foregrounds.text }}>
+                  {tr('permissionGuide.switch', { application })}
+                </Text>
+              }
+            >
+              <PermissionDragRow
+                application={application}
+                onStart={() => error.set('')}
+                onError={() => error.set(tr('permissionSetup.dragFailed'))}
               />
             </If>
-            <SettingsButton
-              label={tr('Close')}
-              onPress={() => void shell.call('computerPermissions.close')}
-            />
+            <View class="flex-row items-center justify-end gap-2">
+              <If when={error()}>
+                <Text
+                  role="alert"
+                  style={{
+                    ...captionStyle(),
+                    color: resolveSurfaceStatusForeground(theme(), 'group', 'danger'),
+                    flex: 1,
+                  }}
+                >
+                  {error()}
+                </Text>
+              </If>
+              <If when={params.nativeApplicationDrag}>
+                <SettingsButton
+                  tone="quiet"
+                  label={tr('permissionSetup.finder')}
+                  onPress={() => void reveal()}
+                />
+              </If>
+              <SettingsButton
+                label={tr('Close')}
+                onPress={() => void shell.call('computerPermissions.close')}
+              />
+            </View>
           </View>
-        </View>
+        </MakaUiProvider>
       </Window>
     );
   }
@@ -121,19 +151,21 @@ function ComputerPermissionSetupEntry() {
     throw new Error('Missing system permission request identity.');
   return (
     <Window id="main" title={tr('permissionSetup.title')} titleBar={{ style: 'hidden', height: 0 }}>
-      <HostProvider value={host}>
-        <ComputerPermissionSetup
-          client={computerPermissionClient(host, owner.sessionId, owner.requestId)}
-          request={owner.request}
-          presentation="window"
-          remote={owner.remote}
-          remoteComputer={owner.computer ?? undefined}
-          nativeApplicationDrag={params.nativeApplicationDrag === true}
-          onClose={async () => {
-            await shell.call('computerPermissions.close');
-          }}
-        />
-      </HostProvider>
+      <MakaUiProvider runtime={workbenchUiRuntime}>
+        <HostProvider value={host}>
+          <ComputerPermissionSetup
+            client={computerPermissionClient(host, owner.sessionId, owner.requestId)}
+            request={owner.request}
+            presentation="window"
+            remote={owner.remote}
+            remoteComputer={owner.computer ?? undefined}
+            nativeApplicationDrag={params.nativeApplicationDrag === true}
+            onClose={async () => {
+              await shell.call('computerPermissions.close');
+            }}
+          />
+        </HostProvider>
+      </MakaUiProvider>
     </Window>
   );
 }

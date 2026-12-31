@@ -17,7 +17,18 @@
  * under the License.
  */
 
-import { cleanup, effect, signal, split, Text, View, type JSX, type ViewStyle } from 'nsh';
+import {
+  cleanup,
+  effect,
+  platform,
+  signal,
+  split,
+  Text,
+  View,
+  windowSize,
+  type JSX,
+  type ViewStyle,
+} from 'nsh';
 import {
   Menu as BaseMenu,
   MenuItem as BaseMenuItem,
@@ -33,7 +44,7 @@ import {
 import { proportionalLineHeight, type ResolvedTheme } from '../tokens/index.ts';
 import { resolveThemeCornerRadius } from '../runtime/contract.ts';
 import { UiIcon, useResolvedTheme, useUiOverlays, useUiShared } from '../runtime/context.tsx';
-import { resolveMenuItemRecipe } from './recipes.ts';
+import { resolveFloatingSurfaceStyle, resolveMenuItemRecipe } from './recipes.ts';
 
 function dropdownTransformOrigin(placement: Placement = 'bottom', align: Align = 'start'): string {
   if (placement === 'bottom') {
@@ -90,6 +101,25 @@ export function dropdownMotionConfig(
       transition: `opacity ${m.overlayExit}ms ${m.easeExit}, transform ${m.overlayExit}ms ${m.easeExit}`,
     },
   };
+}
+
+/**
+ * Shared floating surface container style for custom Select/Popover/Menu popups,
+ * clamping width to the viewport on compact/web idioms and using `100%` on native desktop.
+ */
+export function floatingSurfaceStyle(
+  theme?: ResolvedTheme,
+  options?: { readonly padding?: number },
+): ViewStyle {
+  const resolved = theme ?? useResolvedTheme();
+  const maxWidth =
+    platform.idiom === 'desktop' && platform.os !== 'web'
+      ? ('100%' as const)
+      : Math.max(0, windowSize().width - 16);
+  return resolveFloatingSurfaceStyle(resolved, {
+    padding: options?.padding,
+    maxWidth,
+  });
 }
 
 export type PopoverProps = BasePopoverProps;

@@ -195,6 +195,26 @@ test('detects legacy workbench/app/ui.tsx imports in guarded Settings and plugin
   }
 });
 
+test('Wave 3 ratchet guards stage-browser and all migrated Dialog/Prompt/Theme/Account/Update modules', () => {
+  for (const guarded of [
+    'plugins/application/stage-browser/ui/BrowserStageView.tsx',
+    'plugins/application/stage-browser/ui/BrowserToolCard.tsx',
+    'products/maka/workbench/app/ModalDialog.tsx',
+    'products/maka/workbench/app/GoalDialog.tsx',
+    'products/maka/workbench/app/DesktopLeaseDialog.tsx',
+    'products/maka/workbench/app/ProjectMcpConsent.tsx',
+    'products/maka/workbench/app/FormRequest.tsx',
+    'products/maka/workbench/app/ThemeEditor.tsx',
+    'products/maka/workbench/app/ThemeSpecimen.tsx',
+    'products/maka/workbench/app/UsageLimits.tsx',
+    'products/maka/workbench/app/WhatsNew.tsx',
+    'products/maka/workbench/app/SidebarUpdateButton.tsx',
+    'products/maka/workbench/app/UpdateCountdownBanner.tsx',
+  ]) {
+    assert.equal(isLegacyUiGuardedFile(guarded), true, guarded);
+  }
+});
+
 test('repository contains no unapproved bare nsh/base Button or ratcheted legacy ui.tsx imports', () => {
   assert.equal(LEGACY_SETTINGS_UI_ALLOWED.size, 0);
   assert.deepEqual(findViolations(), []);

@@ -34,7 +34,14 @@ import {
 } from '../../../products/maka/workbench/app/SettingsPage';
 import { tr } from '../../../products/maka/workbench/app/locale';
 import { errorText, renderText } from '../../../products/maka/workbench/app/text';
-import { Button, contrast, lookRadius, PILL, useResolvedTheme } from '@maka-agent/ui';
+import {
+  Button,
+  contrast,
+  lookRadius,
+  PILL,
+  resolveFocusRingStyle,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 const KEY = 'maka.screenshot.preferences';
 
@@ -160,12 +167,7 @@ function Swatches(props: { value: string; change(color: string): void }) {
               focusVisibleStyle={
                 theme().terminal
                   ? { borderColor: theme().colors.accent }
-                  : {
-                      outlineWidth: 2,
-                      outlineStyle: 'solid',
-                      outlineColor: theme().states.focusRing,
-                      outlineOffset: 2,
-                    }
+                  : resolveFocusRingStyle(theme(), { offset: 2 })
               }
             />
           );

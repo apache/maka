@@ -59,6 +59,7 @@ import {
   lookRadius,
   PILL,
   proportionalLineHeight,
+  resolveFocusRingStyle,
   useResolvedTheme,
   useUiShared,
 } from '@maka-agent/ui';
@@ -219,16 +220,7 @@ function TrayMenuSeparatorRow(props: {
     <View
       focusable={!alwaysShowControls()}
       accessibilityLabel={tr('Separator')}
-      focusVisibleStyle={
-        theme().terminal
-          ? { backgroundColor: theme().colors.raised }
-          : {
-              outlineStyle: 'solid',
-              outlineWidth: 2,
-              outlineColor: theme().states.focusRing,
-              outlineOffset: -2,
-            }
-      }
+      focusVisibleStyle={resolveFocusRingStyle(theme())}
       onMouseEnter={() => hovered.set(true)}
       onMouseLeave={() => hovered.set(false)}
       onFocusIn={() => focused.set(true)}
@@ -283,16 +275,7 @@ function TrayMenuEntryRow(props: {
     <View
       focusable={!alwaysShowControls()}
       accessibilityLabel={props.label()}
-      focusVisibleStyle={
-        theme().terminal
-          ? { backgroundColor: theme().colors.raised }
-          : {
-              outlineStyle: 'solid',
-              outlineWidth: 2,
-              outlineColor: theme().states.focusRing,
-              outlineOffset: -2,
-            }
-      }
+      focusVisibleStyle={resolveFocusRingStyle(theme())}
       onMouseEnter={() => hovered.set(true)}
       onMouseLeave={() => hovered.set(false)}
       onFocusIn={() => focused.set(true)}

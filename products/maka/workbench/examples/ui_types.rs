@@ -76,6 +76,7 @@ const SOURCES: &[&str] = &[
     "products/maka/workbench/tests/fixtures/maka-ui-patterns.tsx",
     "products/maka/workbench/tests/fixtures/maka-ui-pr5-migration.tsx",
     "products/maka/workbench/tests/fixtures/maka-ui-pr6-migration.tsx",
+    "products/maka/workbench/tests/fixtures/maka-ui-pr7-migration.tsx",
     "products/maka/workbench/tests/fixtures/maka-ui-provider.tsx",
     "products/maka/workbench/tests/fixtures/prompt-dialogs.tsx",
     "products/maka/workbench/tests/fixtures/interaction-question-stepper.tsx",

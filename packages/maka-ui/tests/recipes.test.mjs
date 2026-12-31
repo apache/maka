@@ -33,6 +33,15 @@ import {
   resolveCornerRadius,
   resolveTheme,
 } from '@maka-agent/ui/tokens';
+import {
+  resolveControlFocusStyle,
+  resolveDisabledStyle,
+  resolveFloatingSurfaceStyle,
+  resolveFocusRingStyle,
+  resolveInteractiveTransition,
+  resolveMenuRowStyle,
+  resolveSegmentedThumbStyle,
+} from '../src/components/recipes.ts';
 
 test('7-level surface hierarchy defines fills, borders, elevations, foregrounds, and state layers cleanly', () => {
   const light = resolveTheme({ look: null, environment: { systemColorScheme: 'light' } });
@@ -120,4 +129,64 @@ test('status dot recipe enforces 6pt size and 3pt radius across all semantic ton
     assert.equal(dot.radius, 3);
     assert.equal(dot.color, theme.colors[tone]);
   }
+});
+
+test('shared focus, disabled, transition, floating, menu-row, and thumb recipes adapt to GUI, terminal, HC, and reducedMotion', () => {
+  const gui = resolveTheme({
+    look: presetLooks.default,
+    environment: { systemColorScheme: 'light' },
+  });
+  const term = resolveTheme({
+    look: presetLooks.default,
+    environment: { systemColorScheme: 'dark', idiom: 'terminal' },
+  });
+  const hc = resolveTheme({
+    look: presetLooks.default,
+    environment: { systemColorScheme: 'light' },
+    accessibility: { highContrast: true, reducedMotion: true },
+  });
+
+  // Focus ring & control focus
+  assert.deepEqual(resolveFocusRingStyle(gui), {
+    outlineStyle: 'solid',
+    outlineWidth: 2,
+    outlineColor: gui.states.focusRing,
+    outlineOffset: -2,
+  });
+  assert.deepEqual(resolveFocusRingStyle(term), { backgroundColor: term.colors.raised });
+  assert.deepEqual(resolveControlFocusStyle(gui), {
+    backgroundColor: gui.states.hover,
+    borderColor: gui.colors.accent,
+  });
+  assert.deepEqual(resolveControlFocusStyle(term), { backgroundColor: term.colors.raised });
+
+  // Disabled & interactive transition
+  assert.deepEqual(resolveDisabledStyle(gui), { opacity: 0.5 });
+  assert.deepEqual(resolveDisabledStyle(term), { backgroundColor: term.colors.background });
+  assert.ok(resolveInteractiveTransition(gui).transition?.includes('colors'));
+  assert.deepEqual(resolveInteractiveTransition(term), {});
+  assert.deepEqual(resolveInteractiveTransition(hc), {});
+
+  // Floating surface & menu row
+  const floatingGui = resolveFloatingSurfaceStyle(gui, { maxWidth: '100%' });
+  assert.equal(floatingGui.backgroundColor, gui.surfaces.floating.background);
+  assert.equal(floatingGui.borderRadius, 12);
+  assert.equal(floatingGui.maxWidth, '100%');
+  assert.ok(floatingGui.boxShadow);
+  const floatingTerm = resolveFloatingSurfaceStyle(term);
+  assert.equal(floatingTerm.borderRadius, 0);
+  assert.equal(floatingTerm.boxShadow, undefined);
+
+  const rowGui = resolveMenuRowStyle(gui);
+  assert.equal(rowGui.paddingVertical, 6);
+  assert.equal(rowGui.borderRadius, 8);
+  const rowTerm = resolveMenuRowStyle(term);
+  assert.equal(rowTerm.paddingVertical, 8);
+  assert.equal(rowTerm.borderRadius, 0);
+
+  // Segmented thumb
+  const thumbHc = resolveSegmentedThumbStyle(hc);
+  assert.equal(thumbHc.backgroundColor, hc.surfaces.sheet.background);
+  assert.equal(thumbHc.borderWidth, hc.geometry.lineWidth);
+  assert.equal(thumbHc.borderColor, hc.colors.line);
 });
