@@ -1121,6 +1121,9 @@ function MainTabShell() {
           target={route}
           backLabel={route.backLabel}
           onOpen={(noteId) => nav.push({ name: 'notes', rootId: route.rootId, noteId })}
+          onOpenAllNotes={
+            route.noteId ? () => nav.push({ name: 'notes', rootId: route.rootId }) : undefined
+          }
           onBack={() => nav.pop()}
         />
       );

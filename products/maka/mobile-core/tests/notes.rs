@@ -72,6 +72,8 @@ fn reads_notes_on_the_selected_connection_and_only_fetches_images_on_request() {
     });
     let mut config = engine_config(channel, runtime.handle().clone());
     config.environment.tab_bar = false;
+    // MakaCatalogSearch is registered only by maka-ios-shell; test SearchField invariants on Android.
+    config.environment.os = Os::Android;
     config.pinned.languages = nsh_core::platform::Languages::parse(["en"]);
     let mut app = Headless::start(config).unwrap();
     app.wait_for("role:button[Settings]").unwrap();
@@ -221,3 +223,183 @@ fn assert_chat_note_link(os: Os) {
     app.back().unwrap();
     app.wait_for("text:iOS 清单").unwrap();
 }
+
+#[test]
+fn chat_note_link_not_found_offers_view_all_notes() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let channel = HostChannel::new();
+    let mut connected = snapshot(1);
+    connected["connections"]["studio"]["connection"]["endpoints"] = json!(["agent", "notes"]);
+    channel.handle("ios.bootstrap", move |call| {
+        call.reply(Ok(connected.clone()));
+    });
+    let session = json!({
+        "id":"chat-1", "title":"", "kind":"agent", "activity":"idle",
+        "parentSessionId":null, "branch":null, "labels":[],
+        "dataSource":{"stateDomain":"test","deployment":"test","namespace":[]},
+        "permissions":{"access":"read_only","requestPermissions":false},
+        "boundaryRevision":1, "binding":{"id":"chat-1","permissionEpoch":1},
+        "workspace":{"path":"/tmp/ios"}, "revision":1, "createdAt":1, "updatedAt":1,
+        "archived":false, "pinned":false, "hasUnread":false, "tailMessageId":null
+    });
+    let (tx, rx) = mpsc::channel();
+    channel.handle("ios.hostQuery", move |mut call| {
+        let request = call.take_data();
+        let value = match (request["endpoint"].as_str(), request["method"].as_str()) {
+            (Some("agent"), Some("observe")) => json!({
+                "session":session, "lastCompletedTurnId":null, "compacting":null,
+                "through":1, "parts":[], "toolSeeds":[]
+            }),
+            (Some("agent"), Some("history")) => json!({
+                "kind":"ready", "through":1, "before":null, "after":null,
+                "chunks":[{
+                    "role":"assistant", "field":"body", "offset":0,
+                    "text":"See [Missing](note://missing.md)",
+                    "messageId":"message-1", "turnId":"turn-1", "finalOutput":true,
+                    "position":{"kind":"live","sequence":1,"fact":"fact-1","itemIndex":0},
+                    "order":{"path":[1],"itemIndex":0}
+                }]
+            }),
+            (Some("agent"), Some("pendingInteractions")) => {
+                json!({"revision":1,"entries":[]})
+            }
+            (Some("agent"), Some("queue")) => json!({"revision":1,"entries":[]}),
+            (Some("agent"), Some("models")) => json!({
+                "kind":"ready","revision":"1","choices":[],"refreshing":false,
+                "complete":true,"next":null
+            }),
+            (Some("agent"), Some("joinedRooms")) => json!({"rooms":[]}),
+            (Some("notes"), Some("read")) => {
+                let _ = tx.send(request);
+                json!({"note": null})
+            }
+            (Some("notes"), Some("search")) => {
+                let _ = tx.send(request);
+                json!({"notes":[{"id":"alpha.md", "title":"Alpha note", "updatedAt": 1_798_750_000_000u64, "matches":[{"line":1,"snippet":"SECRET_FM"}]}], "folders":["projects"], "totalMatches":1, "truncated":false})
+            }
+            _ => json!({}),
+        };
+        call.reply(Ok(json!({"value": value})));
+    });
+    let mut config = engine_config(channel, runtime.handle().clone());
+    config.environment.tab_bar = false;
+    config.environment.os = Os::Android;
+    config.pinned.languages = nsh_core::platform::Languages::parse(["en"]);
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("role:button[Settings]").unwrap();
+    app.open_with_url("maka://session/chat-1").unwrap();
+    app.wait_for("text:Missing").unwrap();
+    app.press("text:Missing").unwrap();
+    app.wait_for("Note not found").unwrap();
+    app.wait_for("text:note://missing.md").unwrap();
+    app.press("View all notes").unwrap();
+    app.wait_for("Alpha note").unwrap();
+    assert!(!app.screen().texts().join(" ").contains("SECRET_FM"));
+    assert!(!app.shows("Previous page"));
+    assert!(!app.shows("Next page"));
+    let reqs: Vec<_> = rx.try_iter().collect();
+    assert!(reqs.iter().any(|r| r["method"] == "read" && r["input"]["id"] == "missing.md"));
+    assert!(reqs.iter().any(|r| r["method"] == "search" && r["rootId"] == "studio"));
+    assert!(reqs.iter().all(|r| r["method"] != "readAssetChunk"));
+}
+
+#[test]
+fn notes_reader_follows_links_and_loads_long_note_outline_without_asset_fetches() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let channel = HostChannel::new();
+    channel.handle("ios.bootstrap", |call| call.reply(Ok(snapshot(1))));
+    let (tx, rx) = mpsc::channel();
+    let huge = format!("# Intro\n\n{}\n\n## Details\nBody", "a".repeat(270 * 1024));
+    channel.handle("ios.hostQuery", move |mut call| {
+        let request = call.take_data();
+        tx.send(request.clone()).unwrap();
+        let value = match request["method"].as_str().unwrap() {
+            "search" => json!({
+                "notes": [
+                    {"id":"projects/long.md", "title":"Long spec", "updatedAt": 1_798_750_000_000u64, "matches":[{"line":1,"snippet":"SECRET_SNIPPET"}]},
+                    {"id":"target.md", "title":"Target note", "updatedAt": 1_798_750_000_000u64}
+                ],
+                "folders": ["projects"],
+                "totalMatches": 2,
+                "truncated": false
+            }),
+            "read" => {
+                let input = &request["input"];
+                if input["id"] == "projects/long.md" && input["mode"] == "outline" {
+                    json!({
+                        "note": null,
+                        "outline": [
+                            {"level": 1, "text": "Intro", "startLine": 1, "endLine": 5},
+                            {"level": 2, "text": "Details", "startLine": 6, "endLine": 10}
+                        ],
+                        "totalLines": 10
+                    })
+                } else if input["id"] == "projects/long.md" && input.get("startLine").is_some() {
+                    json!({
+                        "note": {
+                            "id": "projects/long.md",
+                            "title": "Long spec",
+                            "uri": "note://projects/long.md",
+                            "content": "Section text linking [Target](note://target.md)",
+                            "revision": "r1",
+                            "updatedAt": 1_798_750_000_000u64
+                        },
+                        "startLine": input["startLine"],
+                        "endLine": input["endLine"]
+                    })
+                } else if input["id"] == "projects/long.md" {
+                    json!({
+                        "note": {
+                            "id": "projects/long.md",
+                            "title": "Long spec",
+                            "uri": "note://projects/long.md",
+                            "content": huge,
+                            "revision": "r1",
+                            "updatedAt": 1_798_750_000_000u64
+                        }
+                    })
+                } else {
+                    json!({
+                        "note": {
+                            "id": "target.md",
+                            "title": "Target note",
+                            "uri": "note://target.md",
+                            "content": "# Target note\n\nArrived via internal link.",
+                            "revision": "r2",
+                            "updatedAt": 1_798_750_000_000u64
+                        }
+                    })
+                }
+            }
+            other => panic!("unexpected query {other}"),
+        };
+        call.reply(Ok(json!({"value": value})));
+    });
+    let mut config = engine_config(channel, runtime.handle().clone());
+    config.environment.tab_bar = false;
+    config.environment.os = Os::Android;
+    config.pinned.languages = nsh_core::platform::Languages::parse(["en"]);
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("role:button[Settings]").unwrap();
+    app.press("role:button[Settings]").unwrap();
+    app.wait_for("role:button[Computer: Studio]").unwrap();
+    app.press("role:button[Computer: Studio]").unwrap();
+    app.wait_for("role:button[Notes]").unwrap();
+    app.press("role:button[Notes]").unwrap();
+    app.wait_for("Long spec").unwrap();
+    assert!(!app.screen().texts().join(" ").contains("SECRET_SNIPPET"));
+    app.press("Long spec").unwrap();
+    app.wait_for("This note is long; showing by section.").unwrap();
+    app.wait_for("text:Target").unwrap();
+    assert!(app.screen().opened_urls().is_empty());
+    app.press("text:Target").unwrap();
+    app.wait_for("Arrived via internal link.").unwrap();
+    assert!(app.screen().opened_urls().is_empty());
+    let reqs: Vec<_> = rx.try_iter().collect();
+    assert!(reqs.iter().any(|r| r["method"] == "read" && r["input"]["mode"] == "outline"));
+    assert!(reqs.iter().any(|r| r["method"] == "read" && r["input"]["startLine"] == 1));
+    assert!(reqs.iter().any(|r| r["method"] == "read" && r["input"]["id"] == "target.md"));
+    assert!(reqs.iter().all(|r| r["method"] != "readAssetChunk"));
+    assert!(reqs.iter().all(|r| r["method"] != "backlinks"));
+}
+

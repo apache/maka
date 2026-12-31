@@ -30,7 +30,6 @@ import {
   effect,
   inputModality,
   keymap,
-  nativeComponent,
   type NativeComponentRef,
   type ViewRef,
   platform,
@@ -78,6 +77,7 @@ import {
   selectScope,
 } from '../../state/hostPool';
 import { parseRoomInviteUri, type RoomComputer } from '../../state/roomInvite';
+import { CatalogSearch } from '../../ui/CatalogSearch';
 import { hapticSelection } from '../../state/preferences';
 import {
   changeSessionArchive,
@@ -1382,13 +1382,7 @@ export const canCompose = () =>
       (selectedScopeRootId() === null || c.host.rootId === selectedScopeRootId()),
   );
 
-const CatalogSearch = nativeComponent<
-  { initialQuery?: string; placeholder: string },
-  { query: { value: string } }
->('MakaCatalogSearch', {
-  props: ['initialQuery', 'placeholder'],
-  events: ['query'],
-});
+
 
 function CatalogSearchControl(props: { onRef: (ref: NativeComponentRef | undefined) => void }) {
   cleanup(() => props.onRef(undefined));
