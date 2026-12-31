@@ -49448,8 +49448,19 @@ export const contracts: {
             title: 'RealtimeStart',
             type: 'object',
             properties: {
+              mode: {
+                $ref: '#/$defs/RealtimeCallMode',
+                default: 'realtime',
+              },
               backend: {
-                $ref: '#/$defs/RealtimeProtocol',
+                anyOf: [
+                  {
+                    $ref: '#/$defs/RealtimeProtocol',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
               },
               connectionId: {
                 type: ['string', 'null'],
@@ -49468,8 +49479,12 @@ export const contracts: {
               },
             },
             additionalProperties: false,
-            required: ['backend', 'screen', 'test'],
+            required: ['screen', 'test'],
             $defs: {
+              RealtimeCallMode: {
+                type: 'string',
+                enum: ['realtime', 'cascade'],
+              },
               RealtimeProtocol: {
                 type: 'string',
                 enum: ['openai_live', 'openai_realtime', 'gemini_live', 'minicpm'],
@@ -49515,6 +49530,26 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['kind', 'data', 'output'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'speakClause',
+                  },
+                  id: {
+                    type: 'string',
+                  },
+                  output: {
+                    $ref: '#/$defs/Output',
+                  },
+                  text: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'id', 'output', 'text'],
               },
               {
                 type: 'object',
@@ -49809,6 +49844,36 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'userUtterance',
+                      },
+                      text: {
+                        type: 'string',
+                      },
+                      startMs: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'text', 'startMs'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'cancelSpeech',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'interrupt',
                       },
                     },
@@ -49862,6 +49927,9 @@ export const contracts: {
                   },
                   state: {
                     $ref: '#/$defs/Playback',
+                  },
+                  aligned_prefix: {
+                    type: ['string', 'null'],
                   },
                 },
                 required: ['output', 'from_ms', 'through_ms', 'state'],

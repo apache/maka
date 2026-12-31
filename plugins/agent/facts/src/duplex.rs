@@ -56,6 +56,8 @@ pub struct Playout {
     pub from_ms: u64,
     pub through_ms: u64,
     pub state: Playback,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aligned_prefix: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]

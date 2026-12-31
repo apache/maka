@@ -1,0 +1,1667 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+//! Modular local-speech Cascade execution branch.
+//!
+//! Runs as a sibling to `connection::run()` on the shared `(Setup, Receiver<Input>, Sender<Event>)`
+//! boundary inside the existing `Call` + `driver::drive` shell. Local audio capture, VAD, ASR,
+//! and TTS live on Desktop/Workbench; only finalized text, speakable clauses, tool actions, and
+//! playout receipts cross this boundary.
+
+use super::Owner;
+use maka_agent_api::contract::RealtimeStart;
+use maka_agent_engine::ModelSource;
+use maka_agent_facts::{
+    configuration::ModelSelection,
+    context::ModelOperation,
+    language::Language,
+    model::{
+        ModelEvent, ModelToolCall, TextKind, ToolInput,
+        prompt::{AssistantPart, Message, Prompt, ToolOutput, ToolResult},
+    },
+};
+use maka_model::{
+    ModelRequest, ToolChoiceMode, ToolDefinition,
+    duplex::{
+        ActionRequest, ActivityHint, CallSpeaker, Context, Event, Input, Output, Playback, Playout,
+        Setup, TranscriptEvent, bootstrap_text,
+    },
+};
+use serde_json::Value;
+use std::{
+    collections::{HashMap, VecDeque},
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+const MIN_STRONG_CLAUSE_CHARS: usize = 4;
+const SOFT_CLAUSE_CHARS: usize = 16;
+const MAX_CLAUSE_CHARS: usize = 160;
+const MAX_BACKGROUND_UPDATES: usize = 8;
+
+/// Resolved explicit text model selection from `Connections` for Cascade mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CascadeSelection {
+    pub connection_id: String,
+    pub model_id: String,
+}
+
+/// Validates that Cascade has an explicit connection and text model from `Connections`.
+/// Never silently falls back to the global chat default or spawns an external CLI.
+pub(crate) fn resolve_selection(config: &RealtimeStart) -> Result<CascadeSelection, String> {
+    let connection_id = config
+        .connection_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Choose a text model connection".to_owned())?
+        .to_owned();
+    let model_id = config
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Choose a text model".to_owned())?
+        .to_owned();
+    Ok(CascadeSelection {
+        connection_id,
+        model_id,
+    })
+}
+
+pub(crate) async fn resolve_configured_limit(owner: &Owner, config: &RealtimeStart) -> Option<u32> {
+    let selection = resolve_selection(config).ok()?;
+    let material = owner
+        .configuration
+        .observe_enabled_connection(selection.connection_id)
+        .await
+        .ok()??;
+    let snapshot = owner.catalog.snapshot.read().await.clone().ok()?;
+    super::connection::configured_context_limit_from_row(
+        &material.connection,
+        &snapshot,
+        &selection.model_id,
+    )
+}
+
+pub(crate) type BrainStream = mpsc::Receiver<Result<ModelEvent, String>>;
+
+pub(crate) trait CascadeBrain: Send + Sync {
+    fn stream(
+        &self,
+        messages: Vec<Message>,
+        tools: Vec<Arc<ToolDefinition>>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<BrainStream, String>> + Send + '_>>;
+}
+
+struct OwnerModelBrain {
+    owner: Arc<Owner>,
+    selection: CascadeSelection,
+    session_id: String,
+    language: Language,
+}
+
+impl OwnerModelBrain {
+    async fn select_source(&self) -> Result<crate::model::Source, String> {
+        crate::model::Source::select(
+            self.owner.configuration.clone(),
+            self.owner.catalog.clone(),
+            self.owner.credentials_clone(),
+            ModelSelection {
+                host_root_id: None,
+                service_tier: None,
+                connection_id: self.selection.connection_id.clone(),
+                model_id: self.selection.model_id.clone(),
+            },
+            None,
+            self.session_id.clone(),
+            self.owner.source_revision_clone(),
+        )
+        .await
+        .map_err(|error| error.to_string())
+    }
+
+    async fn probe(&self) -> Result<(), String> {
+        let source = self.select_source().await?;
+        let _prepared = source.capture().await.map_err(|error| error.to_string())?;
+        Ok(())
+    }
+}
+
+impl CascadeBrain for OwnerModelBrain {
+    fn stream(
+        &self,
+        messages: Vec<Message>,
+        tools: Vec<Arc<ToolDefinition>>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<BrainStream, String>> + Send + '_>> {
+        Box::pin(async move {
+            let source = self.select_source().await?;
+            let prepared = source.capture().await.map_err(|error| error.to_string())?;
+            let request = ModelRequest {
+                operation: ModelOperation::Inference,
+                language: self.language,
+                provider: prepared.provider,
+                prompt: Prompt::from_messages(messages),
+                tools,
+                tool_choice: ToolChoiceMode::Auto,
+                provider_options: Value::Object(Default::default()),
+                max_output_tokens: None,
+            };
+            let mut model_stream = self
+                .owner
+                .model_executor()
+                .stream_in_conversation(request, cancel.clone(), None)
+                .await
+                .map_err(|error| error.to_string())?;
+            let (tx, rx) = mpsc::channel(32);
+            tokio::spawn(async move {
+                while let Some(item) = model_stream.next().await {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    match item {
+                        Ok(emission) => {
+                            if tx.send(Ok(emission.event)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(maka_model::ModelError::Cancelled) => break,
+                        Err(error) => {
+                            let _ = tx.send(Err(error.to_string())).await;
+                            break;
+                        }
+                    }
+                }
+                let _ = model_stream.cancel_and_wait().await;
+            });
+            Ok(rx)
+        })
+    }
+}
+
+/// Incremental punctuation/clause splitter for streaming text-to-speech synthesis.
+/// Never inserts hardcoded filler phrases and avoids splitting inside decimals or identifiers.
+#[derive(Default)]
+pub(crate) struct ClauseChunker {
+    buffer: String,
+}
+
+impl ClauseChunker {
+    pub(crate) fn push(&mut self, delta: &str) -> Vec<String> {
+        self.buffer.push_str(delta);
+        let mut emitted = Vec::new();
+        while let Some(split_at) = self.find_split_boundary() {
+            let rest = self.buffer.split_off(split_at);
+            let clause = std::mem::replace(&mut self.buffer, rest);
+            let trimmed = clause.trim();
+            if !trimmed.is_empty() {
+                emitted.push(trimmed.to_owned());
+            }
+        }
+        emitted
+    }
+
+    pub(crate) fn flush(&mut self) -> Option<String> {
+        let trimmed = self.buffer.trim().to_owned();
+        self.buffer.clear();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+
+    fn find_split_boundary(&self) -> Option<usize> {
+        let chars: Vec<(usize, char)> = self.buffer.char_indices().collect();
+        let mut non_ws = 0usize;
+        for idx in 0..chars.len() {
+            let (byte_pos, ch) = chars[idx];
+            if !ch.is_whitespace() {
+                non_ws += 1;
+            }
+            let next = chars.get(idx + 1).map(|&(_, c)| c);
+            let end_byte = byte_pos + ch.len_utf8();
+
+            let is_strong = match ch {
+                '。' | '！' | '？' | '\n' => true,
+                '.' | '!' | '?' => match next {
+                    Some(n) => {
+                        n.is_whitespace() || matches!(n, '"' | '\'' | ')' | ']' | '”' | '’' | '）')
+                    }
+                    None => false,
+                },
+                _ => false,
+            };
+            if is_strong && non_ws >= MIN_STRONG_CLAUSE_CHARS {
+                return Some(end_byte);
+            }
+
+            let is_soft = match ch {
+                '，' | '；' | '：' | '、' => true,
+                ',' | ';' | ':' => next.is_some_and(char::is_whitespace),
+                _ => false,
+            };
+            if is_soft && non_ws >= SOFT_CLAUSE_CHARS {
+                return Some(end_byte);
+            }
+        }
+
+        if chars.len() >= MAX_CLAUSE_CHARS {
+            // Prefer splitting at the last whitespace within the window.
+            if let Some(&(pos, ch)) = chars[..MAX_CLAUSE_CHARS]
+                .iter()
+                .rev()
+                .find(|(_, c)| c.is_whitespace())
+            {
+                return Some(pos + ch.len_utf8());
+            }
+            let (pos, ch) = chars[MAX_CLAUSE_CHARS - 1];
+            return Some(pos + ch.len_utf8());
+        }
+        None
+    }
+}
+
+fn join_clauses(existing: &mut String, piece: &str) {
+    let piece = piece.trim();
+    if piece.is_empty() {
+        return;
+    }
+    if existing.is_empty() {
+        existing.push_str(piece);
+        return;
+    }
+    let needs_space = existing.chars().last().is_some_and(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '.' | '!' | '?' | ',' | ';' | ':')
+    }) && piece
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+    if needs_space {
+        existing.push(' ');
+    }
+    existing.push_str(piece);
+}
+
+/// Fallback spoken-prefix estimator when an interrupted playout receipt provides `through_ms`
+/// without a client-side word-boundary `aligned_prefix`.
+fn fallback_aligned_prefix(clause: &str, through_ms: u64) -> String {
+    if through_ms == 0 || clause.trim().is_empty() {
+        return String::new();
+    }
+    // Conservative average speech rate fallback (~180 ms/CJK char, ~65 ms/ASCII char).
+    let estimated_total_ms: u64 = clause
+        .chars()
+        .map(|c| {
+            if c.is_whitespace() {
+                30
+            } else if c.is_ascii() {
+                65
+            } else {
+                180
+            }
+        })
+        .sum::<u64>()
+        .max(200);
+    if through_ms >= estimated_total_ms {
+        return clause.trim().to_owned();
+    }
+    let ratio = (through_ms as f64 / estimated_total_ms as f64).clamp(0.0, 1.0);
+    let total_chars = clause.chars().count();
+    let target_chars = ((total_chars as f64) * ratio).floor() as usize;
+    if target_chars == 0 {
+        return String::new();
+    }
+    let byte_end = clause
+        .char_indices()
+        .nth(target_chars)
+        .map(|(idx, _)| idx)
+        .unwrap_or(clause.len());
+    let slice = &clause[..byte_end];
+    // Snap back to whitespace if cutting mid-ASCII-word.
+    let ends_mid_ascii_word = clause[byte_end..]
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+        && slice
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+    let snapped = if ends_mid_ascii_word {
+        slice
+            .rfind(char::is_whitespace)
+            .map(|idx| &slice[..idx])
+            .unwrap_or(slice)
+    } else {
+        slice
+    };
+    snapped.trim().to_owned()
+}
+
+struct PendingClause {
+    output: Output,
+    text: String,
+}
+
+struct ActiveGeneration {
+    cancel: CancellationToken,
+    stream: BrainStream,
+    part_kinds: HashMap<String, TextKind>,
+    chunker: ClauseChunker,
+    streamed_text: String,
+    step_tool_calls: Vec<ModelToolCall>,
+}
+
+struct PendingToolBatch {
+    calls: Vec<ModelToolCall>,
+    results: HashMap<String, (String, bool)>,
+    turn_id: u64,
+}
+
+impl PendingToolBatch {
+    fn is_complete(&self) -> bool {
+        self.calls
+            .iter()
+            .all(|call| self.results.contains_key(&call.id))
+    }
+
+    fn into_messages(mut self) -> (Message, Message) {
+        let assistant_parts: Vec<AssistantPart> = self
+            .calls
+            .iter()
+            .map(|call| AssistantPart::ToolCall {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                input: call.input.clone(),
+                provider_executed: call.provider_executed.then_some(true),
+                provider_options: call.provider_options.clone(),
+            })
+            .collect();
+        let tool_results: Vec<ToolResult> = self
+            .calls
+            .iter()
+            .map(|call| {
+                let (text, is_error) = self
+                    .results
+                    .remove(&call.id)
+                    .unwrap_or_else(|| ("Tool did not return a result".into(), true));
+                let output = if is_error {
+                    ToolOutput::ErrorText(text)
+                } else {
+                    ToolOutput::Text(text)
+                };
+                match Message::tool(call.id.clone(), call.name.clone(), output) {
+                    Message::Tool { mut content, .. } => content.remove(0),
+                    _ => unreachable!(),
+                }
+            })
+            .collect();
+        (
+            Message::Assistant {
+                content: assistant_parts,
+                provider_options: None,
+            },
+            Message::Tool {
+                content: tool_results,
+                provider_options: None,
+            },
+        )
+    }
+}
+
+struct ActiveTurn {
+    turn_id: u64,
+    next_clause: u64,
+    generation: Option<ActiveGeneration>,
+    pending_clauses: VecDeque<PendingClause>,
+    confirmed_text: String,
+    interrupted: bool,
+    generation_done: bool,
+    speech_cancelled: bool,
+    finalized: bool,
+}
+
+impl ActiveTurn {
+    fn new(turn_id: u64) -> Self {
+        Self {
+            turn_id,
+            next_clause: 0,
+            generation: None,
+            pending_clauses: VecDeque::new(),
+            confirmed_text: String::new(),
+            interrupted: false,
+            generation_done: false,
+            speech_cancelled: false,
+            finalized: false,
+        }
+    }
+
+    fn cancel_generation(&mut self) {
+        if let Some(active_gen) = self.generation.take() {
+            active_gen.cancel.cancel();
+        }
+    }
+
+    fn next_output(&mut self) -> (String, Output) {
+        let clause = self.next_clause;
+        self.next_clause += 1;
+        let tag = format!("{}:{clause}", self.turn_id);
+        (format!("b:{tag}"), Output::Stream(tag))
+    }
+}
+
+fn tool_arguments(input: &ToolInput) -> Value {
+    match input {
+        ToolInput::Json(value) => value.clone(),
+        ToolInput::InvalidJson { raw } => Value::String(raw.clone()),
+    }
+}
+
+pub(crate) async fn run(
+    owner: &Arc<Owner>,
+    config: &RealtimeStart,
+    setup: Setup,
+    language: Language,
+    input: mpsc::Receiver<Input>,
+    events: mpsc::Sender<Event>,
+    stop: CancellationToken,
+) -> Result<(), String> {
+    let selection = resolve_selection(config)?;
+    let session_id = if config.test {
+        "cascade-probe".to_owned()
+    } else {
+        owner.require_work_baka().await?
+    };
+    let brain = OwnerModelBrain {
+        owner: Arc::clone(owner),
+        selection,
+        session_id,
+        language,
+    };
+    if config.test {
+        brain.probe().await?;
+        let _ = events.send(Event::ActivityHint(ActivityHint::Ready)).await;
+        let mut input = input;
+        tokio::select! {
+            _ = stop.cancelled() => {}
+            _ = input.recv() => {}
+        }
+        let _ = events.send(Event::Closed("probe_done".into())).await;
+        return Ok(());
+    }
+    run_with_brain(&brain, setup, input, events, stop).await
+}
+
+pub(crate) async fn run_with_brain(
+    brain: &dyn CascadeBrain,
+    setup: Setup,
+    mut input: mpsc::Receiver<Input>,
+    events: mpsc::Sender<Event>,
+    stop: CancellationToken,
+) -> Result<(), String> {
+    let mut system = setup.system.clone();
+    let boot = bootstrap_text(&setup.bootstrap);
+    if !boot.is_empty() {
+        if !system.is_empty() {
+            system.push_str("\n\n");
+        }
+        system.push_str(&boot);
+    }
+    let system_message = Message::System {
+        content: system,
+        provider_options: None,
+    };
+    let tools: Vec<Arc<ToolDefinition>> = setup.tools.into_iter().map(Arc::new).collect();
+    let interrupt = setup.interrupt;
+
+    let mut history: Vec<Message> = Vec::new();
+    let mut pending_background: VecDeque<String> = VecDeque::new();
+    let mut next_turn: u64 = 1;
+    let mut active_turn: Option<ActiveTurn> = None;
+    let mut pending_tool_batches: Vec<PendingToolBatch> = Vec::new();
+
+    if events
+        .send(Event::ActivityHint(ActivityHint::Ready))
+        .await
+        .is_err()
+    {
+        return Ok(());
+    }
+
+    let result: Result<(), String> = async {
+        loop {
+            let has_generation = active_turn
+                .as_ref()
+                .is_some_and(|turn| turn.generation.is_some());
+
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => {
+                    if let Some(mut turn) = active_turn.take() {
+                        turn.cancel_generation();
+                        finalize_turn_if_needed(&mut turn, &mut history, &events).await?;
+                    }
+                    break;
+                }
+                cmd = input.recv() => {
+                    match cmd {
+                        None | Some(Input::Close) => {
+                            if let Some(mut turn) = active_turn.take() {
+                                turn.cancel_generation();
+                                finalize_turn_if_needed(&mut turn, &mut history, &events).await?;
+                            }
+                            break;
+                        }
+                        Some(Input::Media(_)) => {
+                            // Cascade handles audio locally on Desktop/Workbench; raw media frames are ignored.
+                        }
+                        Some(Input::CancelSpeech) => {
+                            // Speech barge-in cancels active LLM generation and TTS only.
+                            // Never mutates `interrupt` (reserved for physical Esc tool cancellation).
+                            if let Some(turn) = active_turn.as_mut() {
+                                turn.speech_cancelled = true;
+                                turn.cancel_generation();
+                                let _ = events.send(Event::StopAudio).await;
+                                if turn.pending_clauses.is_empty() {
+                                    turn.generation_done = true;
+                                    let _ = events
+                                        .send(Event::Transcript(TranscriptEvent::Updated {
+                                            id: format!("b:{}", turn.turn_id),
+                                            speaker: CallSpeaker::Baka,
+                                            text: String::new(),
+                                        }))
+                                        .await;
+                                    finalize_turn_if_needed(turn, &mut history, &events).await?;
+                                    active_turn = None;
+                                }
+                            }
+                        }
+                        Some(Input::UserUtterance { text, start_ms }) => {
+                            let trimmed = text.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            if let Some(mut previous) = active_turn.take() {
+                                previous.cancel_generation();
+                                if !previous.confirmed_text.is_empty() {
+                                    previous.interrupted = true;
+                                }
+                                previous.pending_clauses.clear();
+                                previous.generation_done = true;
+                                finalize_turn_if_needed(&mut previous, &mut history, &events).await?;
+                            }
+                            let turn_id = next_turn;
+                            next_turn += 1;
+                            events
+                                .send(Event::Transcript(TranscriptEvent::Finalized {
+                                    id: format!("u:{turn_id}"),
+                                    speaker: CallSpeaker::User,
+                                    start_ms: Some(start_ms),
+                                    text: trimmed.to_owned(),
+                                    interrupted: false,
+                                }))
+                                .await
+                                .map_err(|_| "cascade_event_channel_closed".to_owned())?;
+
+                            let mut user_content = String::new();
+                            if !pending_background.is_empty() {
+                                user_content.push_str("[Background Updates]\n");
+                                for update in pending_background.drain(..) {
+                                    user_content.push_str(&update);
+                                    user_content.push('\n');
+                                }
+                                user_content.push('\n');
+                            }
+                            user_content.push_str(trimmed);
+                            history.push(Message::user(user_content));
+
+                            let mut turn = ActiveTurn::new(turn_id);
+                            start_generation(
+                                brain,
+                                &system_message,
+                                &history,
+                                &tools,
+                                &stop,
+                                &mut turn,
+                            )
+                            .await?;
+                            active_turn = Some(turn);
+                        }
+                        Some(Input::Playout(report)) => {
+                            handle_playout(
+                                report,
+                                &mut active_turn,
+                                &mut history,
+                                &events,
+                            )
+                            .await?;
+                        }
+                        Some(Input::Context(Context::Background(text))) => {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                if pending_background.len() >= MAX_BACKGROUND_UPDATES {
+                                    pending_background.pop_front();
+                                }
+                                pending_background.push_back(trimmed.to_owned());
+                            }
+                        }
+                        Some(Input::Context(Context::ToolResult { id, text, is_error })) => {
+                            if let Some(pos) = pending_tool_batches
+                                .iter()
+                                .position(|batch| batch.calls.iter().any(|c| c.id == id))
+                            {
+                                pending_tool_batches[pos]
+                                    .results
+                                    .insert(id, (text, is_error));
+                                if pending_tool_batches[pos].is_complete() {
+                                    let batch = pending_tool_batches.remove(pos);
+                                    let batch_turn_id = batch.turn_id;
+                                    let (assistant_msg, tool_msg) = batch.into_messages();
+                                    let belongs_to_active = active_turn
+                                        .as_ref()
+                                        .is_some_and(|t| t.turn_id == batch_turn_id);
+                                    if belongs_to_active {
+                                        history.push(assistant_msg);
+                                        history.push(tool_msg);
+                                        let turn = active_turn.as_mut().unwrap();
+                                        if !turn.speech_cancelled && !turn.interrupted {
+                                            start_generation(
+                                                brain,
+                                                &system_message,
+                                                &history,
+                                                &tools,
+                                                &stop,
+                                                turn,
+                                            )
+                                            .await?;
+                                        } else {
+                                            turn.generation_done = true;
+                                            if turn.pending_clauses.is_empty() {
+                                                finalize_turn_if_needed(turn, &mut history, &events)
+                                                    .await?;
+                                                active_turn = None;
+                                            }
+                                        }
+                                    } else {
+                                        // Tool finished after the user already moved on; keep history valid.
+                                        history.push(assistant_msg);
+                                        history.push(tool_msg);
+                                    }
+                                }
+                            }
+                        }
+                        Some(Input::Context(
+                            Context::UserEndpoint { .. }
+                            | Context::Thinking { .. }
+                            | Context::Commentary { .. },
+                        )) => {}
+                    }
+                }
+                model_item = async {
+                    match active_turn
+                        .as_mut()
+                        .and_then(|turn| turn.generation.as_mut())
+                    {
+                        Some(active_gen) => active_gen.stream.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if has_generation => {
+                    match model_item {
+                        Some(Ok(event)) => {
+                            handle_model_event(
+                                event,
+                                &mut active_turn,
+                                &mut pending_tool_batches,
+                                &mut history,
+                                &interrupt,
+                                &events,
+                            )
+                            .await?;
+                        }
+                        Some(Err(error)) => {
+                            if let Some(turn) = active_turn.as_mut() {
+                                turn.cancel_generation();
+                                turn.generation_done = true;
+                            }
+                            return Err(error);
+                        }
+                        None => {
+                            finish_generation_step(
+                                &mut active_turn,
+                                &mut pending_tool_batches,
+                                &mut history,
+                                &interrupt,
+                                &events,
+                            )
+                            .await?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    let close_reason = match &result {
+        Ok(()) => "closed".to_owned(),
+        Err(err) => err.clone(),
+    };
+    let _ = events.send(Event::Closed(close_reason)).await;
+    result
+}
+
+async fn start_generation(
+    brain: &dyn CascadeBrain,
+    system_message: &Message,
+    history: &[Message],
+    tools: &[Arc<ToolDefinition>],
+    stop: &CancellationToken,
+    turn: &mut ActiveTurn,
+) -> Result<(), String> {
+    let mut messages = Vec::with_capacity(history.len() + 1);
+    messages.push(system_message.clone());
+    messages.extend(history.iter().cloned());
+    let cancel = stop.child_token();
+    let stream = brain
+        .stream(messages, tools.to_vec(), cancel.clone())
+        .await?;
+    turn.generation = Some(ActiveGeneration {
+        cancel,
+        stream,
+        part_kinds: HashMap::new(),
+        chunker: ClauseChunker::default(),
+        streamed_text: String::new(),
+        step_tool_calls: Vec::new(),
+    });
+    Ok(())
+}
+
+async fn emit_clause(
+    turn: &mut ActiveTurn,
+    clause_text: String,
+    events: &mpsc::Sender<Event>,
+) -> Result<(), String> {
+    let trimmed = clause_text.trim();
+    if trimmed.is_empty() || turn.speech_cancelled || turn.interrupted {
+        return Ok(());
+    }
+    let (id, output) = turn.next_output();
+    turn.pending_clauses.push_back(PendingClause {
+        output: output.clone(),
+        text: trimmed.to_owned(),
+    });
+    events
+        .send(Event::SpeakClause {
+            id: id.clone(),
+            output: output.clone(),
+            text: trimmed.to_owned(),
+        })
+        .await
+        .map_err(|_| "cascade_event_channel_closed".to_owned())?;
+    events
+        .send(Event::ActivityHint(ActivityHint::AwaitPlayout {
+            id,
+            output,
+        }))
+        .await
+        .map_err(|_| "cascade_event_channel_closed".to_owned())?;
+    Ok(())
+}
+
+async fn handle_model_event(
+    event: ModelEvent,
+    active_turn: &mut Option<ActiveTurn>,
+    pending_tool_batches: &mut Vec<PendingToolBatch>,
+    history: &mut Vec<Message>,
+    interrupt: &tokio::sync::watch::Sender<u64>,
+    events: &mpsc::Sender<Event>,
+) -> Result<(), String> {
+    let Some(turn) = active_turn.as_mut() else {
+        return Ok(());
+    };
+    match event {
+        ModelEvent::PartStarted { id, text_kind, .. } => {
+            if let Some(active_gen) = turn.generation.as_mut() {
+                active_gen.part_kinds.insert(id, text_kind);
+            }
+        }
+        ModelEvent::PartDelta { id, text, .. } => {
+            let (clauses, caption) = {
+                let Some(active_gen) = turn.generation.as_mut() else {
+                    return Ok(());
+                };
+                if active_gen.part_kinds.get(&id).copied() == Some(TextKind::Thinking) {
+                    return Ok(());
+                }
+                active_gen.streamed_text.push_str(&text);
+                let clauses = active_gen.chunker.push(&text);
+                (clauses, active_gen.streamed_text.clone())
+            };
+            events
+                .send(Event::Transcript(TranscriptEvent::Updated {
+                    id: format!("b:{}", turn.turn_id),
+                    speaker: CallSpeaker::Baka,
+                    text: caption,
+                }))
+                .await
+                .map_err(|_| "cascade_event_channel_closed".to_owned())?;
+            for clause in clauses {
+                emit_clause(turn, clause, events).await?;
+            }
+        }
+        ModelEvent::ToolCall(call) => {
+            let flushed = turn
+                .generation
+                .as_mut()
+                .and_then(|active_gen| active_gen.chunker.flush());
+            if let Some(clause) = flushed {
+                emit_clause(turn, clause, events).await?;
+            }
+            if let Some(active_gen) = turn.generation.as_mut() {
+                active_gen.step_tool_calls.push(call);
+            }
+        }
+        ModelEvent::Finished { .. } => {
+            finish_generation_step(
+                active_turn,
+                pending_tool_batches,
+                history,
+                interrupt,
+                events,
+            )
+            .await?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+async fn finish_generation_step(
+    active_turn: &mut Option<ActiveTurn>,
+    pending_tool_batches: &mut Vec<PendingToolBatch>,
+    history: &mut Vec<Message>,
+    interrupt: &tokio::sync::watch::Sender<u64>,
+    events: &mpsc::Sender<Event>,
+) -> Result<(), String> {
+    let Some(turn) = active_turn.as_mut() else {
+        return Ok(());
+    };
+    let Some(mut active_gen) = turn.generation.take() else {
+        return Ok(());
+    };
+    if let Some(clause) = active_gen.chunker.flush() {
+        emit_clause(turn, clause, events).await?;
+    }
+    if !active_gen.step_tool_calls.is_empty() && !turn.speech_cancelled && !turn.interrupted {
+        let received_interrupt = *interrupt.borrow();
+        let calls = active_gen.step_tool_calls;
+        for call in &calls {
+            events
+                .send(Event::Action(ActionRequest::ToolCall {
+                    interrupt: received_interrupt,
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: tool_arguments(&call.input),
+                }))
+                .await
+                .map_err(|_| "cascade_event_channel_closed".to_owned())?;
+        }
+        pending_tool_batches.push(PendingToolBatch {
+            calls,
+            results: HashMap::new(),
+            turn_id: turn.turn_id,
+        });
+        return Ok(());
+    }
+    turn.generation_done = true;
+    if turn.pending_clauses.is_empty() {
+        finalize_turn_if_needed(turn, history, events).await?;
+        *active_turn = None;
+    }
+    Ok(())
+}
+
+async fn handle_playout(
+    report: Playout,
+    active_turn: &mut Option<ActiveTurn>,
+    history: &mut Vec<Message>,
+    events: &mpsc::Sender<Event>,
+) -> Result<(), String> {
+    if report.state == Playback::Progress {
+        return Ok(());
+    }
+    let Some(turn) = active_turn.as_mut() else {
+        return Ok(());
+    };
+    let Some(pos) = turn
+        .pending_clauses
+        .iter()
+        .position(|clause| clause.output == report.output)
+    else {
+        // Stale or already-dropped clause receipt.
+        return Ok(());
+    };
+
+    match report.state {
+        Playback::Progress => {}
+        Playback::Complete => {
+            let clause = turn.pending_clauses.remove(pos).unwrap();
+            join_clauses(&mut turn.confirmed_text, &clause.text);
+            if turn.generation_done && turn.pending_clauses.is_empty() {
+                finalize_turn_if_needed(turn, history, events).await?;
+                *active_turn = None;
+            }
+        }
+        Playback::Interrupted => {
+            turn.cancel_generation();
+            turn.interrupted = true;
+            turn.generation_done = true;
+            let clause = turn.pending_clauses.remove(pos).unwrap();
+            let prefix = match report.aligned_prefix {
+                Some(prefix) => prefix.trim().to_owned(),
+                None => fallback_aligned_prefix(&clause.text, report.through_ms),
+            };
+            if !prefix.is_empty() {
+                join_clauses(&mut turn.confirmed_text, &prefix);
+            }
+            // Drop all subsequent unplayed clauses from both CallUtterance and LLM history.
+            turn.pending_clauses.clear();
+            finalize_turn_if_needed(turn, history, events).await?;
+            *active_turn = None;
+        }
+    }
+    Ok(())
+}
+
+async fn finalize_turn_if_needed(
+    turn: &mut ActiveTurn,
+    history: &mut Vec<Message>,
+    events: &mpsc::Sender<Event>,
+) -> Result<(), String> {
+    if turn.finalized {
+        return Ok(());
+    }
+    turn.finalized = true;
+    let text = turn.confirmed_text.trim().to_owned();
+    if text.is_empty() {
+        return Ok(());
+    }
+    events
+        .send(Event::Transcript(TranscriptEvent::Finalized {
+            id: format!("b:{}", turn.turn_id),
+            speaker: CallSpeaker::Baka,
+            start_ms: None,
+            text: text.clone(),
+            interrupted: turn.interrupted,
+        }))
+        .await
+        .map_err(|_| "cascade_event_channel_closed".to_owned())?;
+    history.push(Message::Assistant {
+        content: vec![AssistantPart::Text {
+            text,
+            provider_options: None,
+        }],
+        provider_options: None,
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::owner::baka::realtime_desktop::fixture;
+    use crate::owner::realtime::driver;
+    use maka_agent_api::contract::RealtimeCallMode;
+    use maka_agent_facts::{
+        durable::{CallUtterance, UnixMillis},
+        model::{ModelFinishReason, ModelUsage},
+    };
+    use maka_model::duplex::ContextSupport;
+    use serde_json::json;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::sync::{Notify, watch};
+
+    struct ScriptedBrain {
+        recorded_prompts: Arc<Mutex<Vec<Vec<Message>>>>,
+        turns: Mutex<VecDeque<Vec<ModelEvent>>>,
+        slow_first_turn: Option<Arc<Notify>>,
+        cancelled_count: Arc<AtomicUsize>,
+    }
+
+    impl ScriptedBrain {
+        fn new(turns: Vec<Vec<ModelEvent>>) -> Self {
+            Self {
+                recorded_prompts: Arc::new(Mutex::new(Vec::new())),
+                turns: Mutex::new(turns.into()),
+                slow_first_turn: None,
+                cancelled_count: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        fn with_blocking_turn(gate: Arc<Notify>, turns: Vec<Vec<ModelEvent>>) -> Self {
+            Self {
+                recorded_prompts: Arc::new(Mutex::new(Vec::new())),
+                turns: Mutex::new(turns.into()),
+                slow_first_turn: Some(gate),
+                cancelled_count: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl CascadeBrain for ScriptedBrain {
+        fn stream(
+            &self,
+            messages: Vec<Message>,
+            _tools: Vec<Arc<ToolDefinition>>,
+            cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<BrainStream, String>> + Send + '_>> {
+            self.recorded_prompts.lock().unwrap().push(messages);
+            let scripted = self.turns.lock().unwrap().pop_front().unwrap_or_default();
+            let gate = self.slow_first_turn.clone();
+            let cancelled = Arc::clone(&self.cancelled_count);
+            Box::pin(async move {
+                let (tx, rx) = mpsc::channel(32);
+                tokio::spawn(async move {
+                    if let Some(gate) = gate {
+                        tokio::select! {
+                            _ = cancel.cancelled() => {
+                                cancelled.fetch_add(1, Ordering::SeqCst);
+                                return;
+                            }
+                            _ = gate.notified() => {}
+                        }
+                    }
+                    for ev in scripted {
+                        if cancel.is_cancelled() {
+                            cancelled.fetch_add(1, Ordering::SeqCst);
+                            return;
+                        }
+                        if tx.send(Ok(ev)).await.is_err() {
+                            return;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                });
+                Ok(rx)
+            })
+        }
+    }
+
+    fn text_events(chunks: &[&str]) -> Vec<ModelEvent> {
+        let mut out = vec![ModelEvent::PartStarted {
+            id: "p0".into(),
+            text_kind: TextKind::Text,
+            provider_options: None,
+        }];
+        for chunk in chunks {
+            out.push(ModelEvent::PartDelta {
+                id: "p0".into(),
+                text: (*chunk).to_owned(),
+                provider_options: None,
+            });
+        }
+        out.push(ModelEvent::PartFinished {
+            id: "p0".into(),
+            provider_options: None,
+        });
+        out.push(ModelEvent::Finished {
+            compaction: None,
+            reason: ModelFinishReason::Stop,
+            usage: ModelUsage::default(),
+            provider_options: None,
+        });
+        out
+    }
+
+    fn make_setup(interrupt: watch::Sender<u64>) -> Setup {
+        Setup {
+            interrupt,
+            model: "test-text-model".into(),
+            system: "Be brief.".into(),
+            tools: vec![],
+            bootstrap: Default::default(),
+        }
+    }
+
+    #[test]
+    fn clause_chunker_splits_cn_en_and_preserves_decimals_and_identifiers() {
+        let mut chunker = ClauseChunker::default();
+        let mut clauses = Vec::new();
+        clauses.extend(chunker.push("我检查了 cascade.rs 的第 3.14 节。"));
+        clauses.extend(chunker.push("Everything looks solid! "));
+        clauses.extend(chunker.push("接下来我们可以直接跑测试"));
+        if let Some(tail) = chunker.flush() {
+            clauses.push(tail);
+        }
+        assert_eq!(
+            clauses,
+            vec![
+                "我检查了 cascade.rs 的第 3.14 节。",
+                "Everything looks solid!",
+                "接下来我们可以直接跑测试",
+            ]
+        );
+    }
+
+    #[test]
+    fn cascade_selection_requires_explicit_connection_and_model() {
+        let missing_conn = RealtimeStart {
+            mode: RealtimeCallMode::Cascade,
+            backend: None,
+            connection_id: None,
+            model: Some("gpt-5".into()),
+            endpoint: None,
+            screen: false,
+            test: false,
+        };
+        assert!(resolve_selection(&missing_conn).is_err());
+
+        let missing_model = RealtimeStart {
+            mode: RealtimeCallMode::Cascade,
+            backend: None,
+            connection_id: Some("conn-1".into()),
+            model: Some("   ".into()),
+            endpoint: None,
+            screen: false,
+            test: false,
+        };
+        assert!(resolve_selection(&missing_model).is_err());
+
+        let valid = RealtimeStart {
+            mode: RealtimeCallMode::Cascade,
+            backend: None,
+            connection_id: Some("conn-1".into()),
+            model: Some("claude-sonnet".into()),
+            endpoint: None,
+            screen: true,
+            test: false,
+        };
+        assert_eq!(
+            resolve_selection(&valid).unwrap(),
+            CascadeSelection {
+                connection_id: "conn-1".into(),
+                model_id: "claude-sonnet".into(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_speech_during_thinking_aborts_llm_without_cancelling_foreground_tools() {
+        let gate = Arc::new(Notify::new());
+        let brain = ScriptedBrain::with_blocking_turn(
+            Arc::clone(&gate),
+            vec![text_events(&["这段话不该被说出。"])],
+        );
+        let (interrupt_tx, interrupt_rx) = watch::channel(0u64);
+        let (input_tx, input_rx) = mpsc::channel(16);
+        let (events_tx, mut events_rx) = mpsc::channel(32);
+        let stop = CancellationToken::new();
+
+        let runner = tokio::spawn({
+            let stop = stop.clone();
+            let setup = make_setup(interrupt_tx.clone());
+            async move { run_with_brain(&brain, setup, input_rx, events_tx, stop).await }
+        });
+
+        assert_eq!(
+            events_rx.recv().await,
+            Some(Event::ActivityHint(ActivityHint::Ready))
+        );
+
+        input_tx
+            .send(Input::UserUtterance {
+                text: "帮我分析一下代码".into(),
+                start_ms: 500,
+            })
+            .await
+            .unwrap();
+
+        // User transcript seals immediately with original capture start_ms.
+        assert_eq!(
+            events_rx.recv().await,
+            Some(Event::Transcript(TranscriptEvent::Finalized {
+                id: "u:1".into(),
+                speaker: CallSpeaker::User,
+                start_ms: Some(500),
+                text: "帮我分析一下代码".into(),
+                interrupted: false,
+            }))
+        );
+
+        // User speaks again while LLM is still in thinking / TTFT (no clauses emitted yet).
+        input_tx.send(Input::CancelSpeech).await.unwrap();
+
+        // Must emit StopAudio, must NOT increment physical Esc interrupt watch, must NOT seal assistant text.
+        assert_eq!(events_rx.recv().await, Some(Event::StopAudio));
+        assert_eq!(*interrupt_rx.borrow(), 0);
+        // Next event is clearing thinking caption.
+        assert_eq!(
+            events_rx.recv().await,
+            Some(Event::Transcript(TranscriptEvent::Updated {
+                id: "b:1".into(),
+                speaker: CallSpeaker::Baka,
+                text: String::new(),
+            }))
+        );
+
+        input_tx.send(Input::Close).await.unwrap();
+        let mut remaining = Vec::new();
+        while let Some(ev) = events_rx.recv().await {
+            remaining.push(ev);
+        }
+        assert!(
+            !remaining.iter().any(|e| matches!(
+                e,
+                Event::SpeakClause { .. }
+                    | Event::Transcript(TranscriptEvent::Finalized {
+                        speaker: CallSpeaker::Baka,
+                        ..
+                    })
+            )),
+            "thinking-phase CancelSpeech must not emit clauses or seal assistant transcript: {remaining:?}"
+        );
+        runner.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn playout_interrupted_truncates_call_utterance_and_llm_history_and_drops_unplayed_clauses()
+     {
+        let brain = ScriptedBrain::new(vec![
+            text_events(&[
+                "第一句已经播完。",
+                "第二句被中途打断了。",
+                "第三句完全没播到。",
+            ]),
+            text_events(&["明白，换个方向。"]),
+        ]);
+        let recorded = Arc::clone(&brain.recorded_prompts);
+        let (interrupt_tx, _) = watch::channel(0u64);
+        let (input_tx, input_rx) = mpsc::channel(16);
+        let (events_tx, mut events_rx) = mpsc::channel(64);
+        let stop = CancellationToken::new();
+
+        let runner = tokio::spawn({
+            let stop = stop.clone();
+            let setup = make_setup(interrupt_tx);
+            async move { run_with_brain(&brain, setup, input_rx, events_tx, stop).await }
+        });
+
+        assert_eq!(
+            events_rx.recv().await,
+            Some(Event::ActivityHint(ActivityHint::Ready))
+        );
+
+        // Turn 1
+        input_tx
+            .send(Input::UserUtterance {
+                text: "说说你的方案".into(),
+                start_ms: 100,
+            })
+            .await
+            .unwrap();
+
+        let mut clauses = Vec::new();
+        while clauses.len() < 3 {
+            if let Some(Event::SpeakClause { output, text, .. }) = events_rx.recv().await {
+                clauses.push((output, text));
+            }
+        }
+        assert_eq!(
+            clauses,
+            vec![
+                (Output::Stream("1:0".into()), "第一句已经播完。".into()),
+                (Output::Stream("1:1".into()), "第二句被中途打断了。".into()),
+                (Output::Stream("1:2".into()), "第三句完全没播到。".into()),
+            ]
+        );
+
+        // Clause 0 finishes, clause 1 is interrupted mid-way, clause 2 is unplayed.
+        input_tx
+            .send(Input::Playout(Playout {
+                output: Output::Stream("1:0".into()),
+                transcript_id: Some("b:1:0".into()),
+                from_ms: 0,
+                through_ms: 900,
+                state: Playback::Complete,
+                aligned_prefix: None,
+            }))
+            .await
+            .unwrap();
+        input_tx
+            .send(Input::Playout(Playout {
+                output: Output::Stream("1:1".into()),
+                transcript_id: Some("b:1:1".into()),
+                from_ms: 0,
+                through_ms: 420,
+                state: Playback::Interrupted,
+                aligned_prefix: Some("第二句被".into()),
+            }))
+            .await
+            .unwrap();
+        input_tx
+            .send(Input::Playout(Playout {
+                output: Output::Stream("1:2".into()),
+                transcript_id: Some("b:1:2".into()),
+                from_ms: 0,
+                through_ms: 0,
+                state: Playback::Interrupted,
+                aligned_prefix: Some(String::new()),
+            }))
+            .await
+            .unwrap();
+
+        // Wait for the finalized Baka transcript event.
+        let mut finalized_baka = None;
+        while finalized_baka.is_none() {
+            match events_rx.recv().await {
+                Some(Event::Transcript(TranscriptEvent::Finalized {
+                    speaker: CallSpeaker::Baka,
+                    text,
+                    interrupted,
+                    ..
+                })) => {
+                    finalized_baka = Some((text, interrupted));
+                }
+                Some(_) => {}
+                None => panic!("channel closed before Baka finalized"),
+            }
+        }
+        assert_eq!(
+            finalized_baka,
+            Some(("第一句已经播完。第二句被".into(), true))
+        );
+
+        // Turn 2: verify Cascade's in-call LLM history matches the exact played prefix.
+        input_tx
+            .send(Input::UserUtterance {
+                text: "先停一下".into(),
+                start_ms: 2_500,
+            })
+            .await
+            .unwrap();
+
+        loop {
+            if let Some(Event::SpeakClause { output, .. }) = events_rx.recv().await
+                && output == Output::Stream("2:0".into())
+            {
+                break;
+            }
+        }
+
+        let prompts = recorded.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 2);
+        let turn2_history = &prompts[1];
+        let assistant_texts: Vec<String> = turn2_history
+            .iter()
+            .filter_map(|m| match m {
+                Message::Assistant { content, .. } => Some(
+                    content
+                        .iter()
+                        .filter_map(|p| match p {
+                            AssistantPart::Text { text, .. } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<String>(),
+                ),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistant_texts, vec!["第一句已经播完。第二句被"]);
+        assert!(
+            !assistant_texts[0].contains("第三句"),
+            "unplayed clause must never leak into LLM history"
+        );
+
+        input_tx.send(Input::Close).await.unwrap();
+        runner.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn thinking_tokens_never_spoken_and_no_hardcoded_filler_during_tool_call() {
+        let step1 = vec![
+            ModelEvent::PartStarted {
+                id: "think".into(),
+                text_kind: TextKind::Thinking,
+                provider_options: None,
+            },
+            ModelEvent::PartDelta {
+                id: "think".into(),
+                text: "Internal chain of thought that must stay silent.".into(),
+                provider_options: None,
+            },
+            ModelEvent::PartFinished {
+                id: "think".into(),
+                provider_options: None,
+            },
+            ModelEvent::ToolCall(ModelToolCall {
+                id: "tc-1".into(),
+                name: "DelegateToMainModel".into(),
+                input: ToolInput::Json(json!({"message": "Run full benchmark"})),
+                provider_options: None,
+                provider_executed: false,
+            }),
+            ModelEvent::Finished {
+                compaction: None,
+                reason: ModelFinishReason::ToolCalls,
+                usage: ModelUsage::default(),
+                provider_options: None,
+            },
+        ];
+        let step2 = text_events(&["好的，已经交给了主模型。"]);
+        let brain = ScriptedBrain::new(vec![step1, step2]);
+        let (interrupt_tx, _) = watch::channel(0u64);
+        let (input_tx, input_rx) = mpsc::channel(16);
+        let (events_tx, mut events_rx) = mpsc::channel(32);
+        let stop = CancellationToken::new();
+
+        let runner = tokio::spawn({
+            let stop = stop.clone();
+            let setup = make_setup(interrupt_tx);
+            async move { run_with_brain(&brain, setup, input_rx, events_tx, stop).await }
+        });
+
+        assert_eq!(
+            events_rx.recv().await,
+            Some(Event::ActivityHint(ActivityHint::Ready))
+        );
+        input_tx
+            .send(Input::UserUtterance {
+                text: "跑一下基准测试".into(),
+                start_ms: 200,
+            })
+            .await
+            .unwrap();
+
+        // Expect User finalized, then directly ToolCall with ZERO SpeakClause before tool result.
+        let mut saw_tool_call = false;
+        let mut clauses_before_tool = Vec::new();
+        while !saw_tool_call {
+            match events_rx.recv().await.unwrap() {
+                Event::SpeakClause { text, .. } => clauses_before_tool.push(text),
+                Event::Action(ActionRequest::ToolCall { id, name, .. }) => {
+                    assert_eq!(id, "tc-1");
+                    assert_eq!(name, "DelegateToMainModel");
+                    saw_tool_call = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            clauses_before_tool.is_empty(),
+            "must not emit thinking text or hardcoded filler before tool call: {clauses_before_tool:?}"
+        );
+
+        // Return tool result and verify natural spoken follow-up.
+        input_tx
+            .send(Input::Context(Context::ToolResult {
+                id: "tc-1".into(),
+                text: "queued".into(),
+                is_error: false,
+            }))
+            .await
+            .unwrap();
+
+        let mut spoken = Vec::new();
+        while spoken.is_empty() {
+            if let Some(Event::SpeakClause { text, .. }) = events_rx.recv().await {
+                spoken.push(text);
+            }
+        }
+        assert_eq!(spoken, vec!["好的，已经交给了主模型。"]);
+
+        input_tx.send(Input::Close).await.unwrap();
+        runner.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cascade_driver_integration_disables_screen_desktop_preserves_start_ms_and_prompt_handoffs()
+     {
+        let (fx, _, _desktop_calls) = fixture().await;
+        let request = fx.request();
+        let handoffs_before = fx.owner.prompt_handoffs.entry_count();
+
+        let (interrupt_tx, interrupt_rx) = watch::channel(0u64);
+        let (call, setup) = driver::open_cascade(
+            &fx.owner,
+            &request,
+            "cascade-text-model".into(),
+            None,
+            interrupt_tx.clone(),
+        )
+        .await
+        .unwrap();
+
+        // v1 guardrails: screen sharing and Desktop tool are strictly disabled; RespondBakaChoice & DelegateToMainModel remain enabled.
+        assert!(
+            !setup.tools.iter().any(|t| t.name == "Desktop"),
+            "Cascade v1 must not expose Desktop tool"
+        );
+        assert!(setup.tools.iter().any(|t| t.name == "DelegateToMainModel"));
+        assert!(setup.tools.iter().any(|t| t.name == "RespondBakaChoice"));
+        assert!(!setup.system.contains("Screen sharing is on."));
+        assert!(!setup.system.contains("Use Desktop only"));
+
+        let session_id = call.execution.session_id.clone();
+        let run_id = call.execution.run_id;
+        let run_owner = call.spec.owner.clone();
+        let epoch_started = UnixMillis(1_700_000_000_000);
+        let brain = ScriptedBrain::new(vec![text_events(&["收到，我记住了。"])]);
+
+        let (input_tx, input_rx) = mpsc::channel(16);
+        let (events_tx, mut events_rx) = mpsc::channel(32);
+        let (driver_tx, driver_rx) = mpsc::channel(32);
+        let stop = CancellationToken::new();
+
+        let drive_fut = driver::drive(
+            call,
+            &request,
+            driver_rx,
+            mpsc::channel(1).1,
+            input_tx.clone(),
+            interrupt_rx,
+            epoch_started,
+            ContextSupport::StandaloneEvent,
+            None,
+        );
+        let cascade_fut = run_with_brain(&brain, setup, input_rx, events_tx, stop.clone());
+        let client_fut = async {
+            assert_eq!(
+                events_rx.recv().await,
+                Some(Event::ActivityHint(ActivityHint::Ready))
+            );
+            // Send user utterance with capture offset start_ms = 1_234 ms.
+            input_tx
+                .send(Input::UserUtterance {
+                    text: "确认执行".into(),
+                    start_ms: 1_234,
+                })
+                .await
+                .unwrap();
+
+            let mut saw_clause = false;
+            while let Some(ev) = events_rx.recv().await {
+                match ev {
+                    Event::Transcript(TranscriptEvent::Finalized { .. }) => {
+                        let is_baka = matches!(
+                            ev,
+                            Event::Transcript(TranscriptEvent::Finalized {
+                                speaker: CallSpeaker::Baka,
+                                ..
+                            })
+                        );
+                        driver_tx.send(ev).await.unwrap();
+                        if is_baka {
+                            break;
+                        }
+                    }
+                    Event::SpeakClause { id, output, .. } => {
+                        saw_clause = true;
+                        input_tx
+                            .send(Input::Playout(Playout {
+                                output,
+                                transcript_id: Some(id),
+                                from_ms: 0,
+                                through_ms: 600,
+                                state: Playback::Complete,
+                                aligned_prefix: None,
+                            }))
+                            .await
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_clause);
+            input_tx.send(Input::Close).await.unwrap();
+            drop(driver_tx);
+            Ok::<_, String>(())
+        };
+        tokio::try_join!(cascade_fut, drive_fut, client_fut).unwrap();
+
+        // Verify PromptHandoffs had zero writes.
+        assert_eq!(fx.owner.prompt_handoffs.entry_count(), handoffs_before);
+
+        // Verify sealed CallUtterance captured exact epoch_started + start_ms timestamp.
+        let utterances: Vec<CallUtterance> = fx
+            .owner
+            .durable
+            .call_page(run_owner, session_id, run_id, 0, 50)
+            .await
+            .unwrap();
+        let user_utt = utterances
+            .iter()
+            .find(|u| u.speaker == CallSpeaker::User && u.text == "确认执行")
+            .expect("sealed user utterance");
+        assert_eq!(user_utt.occurred_at, UnixMillis(epoch_started.0 + 1_234));
+        assert!(!user_utt.interrupted);
+        let baka_utt = utterances
+            .iter()
+            .find(|u| u.speaker == CallSpeaker::Baka && u.text == "收到，我记住了。")
+            .expect("sealed baka utterance");
+        assert!(!baka_utt.interrupted);
+
+        request.finish().await.unwrap();
+        fx.shutdown().await;
+    }
+}

@@ -26,7 +26,7 @@ use maka_computer_use::desktop::PhysicalStopMonitor;
 use maka_model::duplex::{
     ActivityHint, Context, Event, Input, Media, RealtimeCapabilities, Vision,
 };
-use maka_workbench::bindings::{DeviceSession, UserSpeech};
+use maka_workbench::bindings::{CascadeMicFrame, DeviceSession, UserSpeech};
 use playback::PlaybackQueue;
 use screen::Screen;
 use std::{collections::VecDeque, sync::Arc};
@@ -89,6 +89,8 @@ async fn devices(mut config: DeviceSession) -> Result<(), String> {
             fc::Duplex::new(config.caps.vision == Vision::RequiredJpegPerUnit)
         });
         let mut sidecar = config.user_speech.take().map(SidecarCapture::new);
+        let mut cascade = config.cascade.take();
+        let mut cascade_barge_in_open = cascade.is_some();
         let mut unmute = None;
         let result = async {
             loop {
@@ -101,8 +103,24 @@ async fn devices(mut config: DeviceSession) -> Result<(), String> {
                         config.meter.send_replace((audio.level, false));
                         if let Some(fc) = &mut fc {
                             fc.interrupt(&config.input)?;
-                        } else {
+                        } else if cascade.is_none() {
                             audio.force_listen = true;
+                        }
+                    }
+                    barge_in = async {
+                        match cascade.as_mut() {
+                            Some(c) => c.barge_in.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    }, if cascade_barge_in_open && playback.is_some() => {
+                        match barge_in {
+                            Some(()) => {
+                                playback.as_mut().unwrap().interrupt(&config.input)?;
+                                config.meter.send_replace((audio.level, false));
+                            }
+                            None => {
+                                cascade_barge_in_open = false;
+                            }
                         }
                     }
                     event = config.events.recv(), if !config.test => {
@@ -131,12 +149,12 @@ async fn devices(mut config: DeviceSession) -> Result<(), String> {
                         if muted {
                             frame.fill(0);
                         }
-                        audio.measure(&frame, fc.is_none());
+                        audio.measure(&frame, fc.is_none() && cascade.is_none());
                         let Some(output) = &mut playback else {
                             config.meter.send_replace((audio.level, false));
                             continue;
                         };
-                        if fc.is_none() && !was_speaking && audio.speaking() {
+                        if fc.is_none() && cascade.is_none() && !was_speaking && audio.speaking() {
                             audio.force_listen |= output.interrupt(&config.input)?;
                         }
                         let playing = output.advance(&config.input)?;
@@ -144,7 +162,14 @@ async fn devices(mut config: DeviceSession) -> Result<(), String> {
                         if let Some(video) = &mut screen {
                             video.update()?;
                         }
-                        if let Some(fc) = &mut fc {
+                        if let Some(cascade) = &cascade {
+                            let _ = cascade.mic_frames.try_send(CascadeMicFrame {
+                                offset_ms: audio.through_ms,
+                                samples: frame,
+                                muted,
+                                playing,
+                            });
+                        } else if let Some(fc) = &mut fc {
                             let jpeg = screen.as_ref().and_then(|s| s.jpeg.as_deref());
                             fc.push_with_observer(
                                 &frame,

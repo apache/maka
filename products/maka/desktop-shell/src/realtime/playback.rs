@@ -60,6 +60,7 @@ impl Segment {
             from_ms: self.from_ms,
             through_ms: self.from_ms + samples * 1000 / u64::from(rate),
             state,
+            aligned_prefix: None,
         })
     }
 }
@@ -369,6 +370,7 @@ fn only_discard_tail_reports_when_both_session_and_input_are_closed() {
             from_ms: 0,
             through_ms: 50,
             state: Playback::Interrupted,
+            aligned_prefix: None,
         })
     };
     drop(rx);

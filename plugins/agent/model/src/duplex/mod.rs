@@ -270,7 +270,15 @@ pub enum TranscriptEvent {
 
 #[derive(Debug, PartialEq)]
 pub enum Event {
-    BakaAudio { bytes: Vec<u8>, output: Output },
+    BakaAudio {
+        bytes: Vec<u8>,
+        output: Output,
+    },
+    SpeakClause {
+        id: String,
+        output: Output,
+        text: String,
+    },
     StopAudio,
     Transcript(TranscriptEvent),
     Action(ActionRequest),
@@ -356,6 +364,8 @@ pub enum Input {
     Media(Media),
     Context(Context),
     Playout(Playout),
+    UserUtterance { text: String, start_ms: u64 },
+    CancelSpeech,
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {

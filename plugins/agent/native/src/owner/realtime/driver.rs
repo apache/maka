@@ -184,10 +184,59 @@ pub(crate) async fn open(
     interrupt: watch::Sender<u64>,
 ) -> Result<(Call, Setup), String> {
     let screen_sharing = is_screen_sharing(backend, screen);
+    open_with_provider(
+        owner,
+        request,
+        backend.id().to_owned(),
+        model,
+        screen_sharing,
+        allow_voice_choices,
+        configured_limit_tokens,
+        interrupt,
+    )
+    .await
+}
+
+/// Opens a Cascade call inside the shared `Call` + `driver::drive` shell.
+/// Cascade v1 is strictly text-only: screen sharing and the `Desktop` tool are always disabled.
+pub(crate) async fn open_cascade(
+    owner: &Arc<Owner>,
+    request: &NativeRequest,
+    model: String,
+    configured_limit_tokens: Option<u32>,
+    interrupt: watch::Sender<u64>,
+) -> Result<(Call, Setup), String> {
+    open_with_provider(
+        owner,
+        request,
+        "cascade".to_owned(),
+        model,
+        false,
+        true,
+        configured_limit_tokens,
+        interrupt,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared call open path for realtime and cascade modes"
+)]
+async fn open_with_provider(
+    owner: &Arc<Owner>,
+    request: &NativeRequest,
+    provider: String,
+    model: String,
+    screen_sharing: bool,
+    allow_voice_choices: bool,
+    configured_limit_tokens: Option<u32>,
+    interrupt: watch::Sender<u64>,
+) -> Result<(Call, Setup), String> {
     let mut call = Host(Arc::downgrade(owner))
         .open_call(
             request.scope(),
-            backend.id().to_owned(),
+            provider,
             model.clone(),
             screen_sharing,
             allow_voice_choices,
