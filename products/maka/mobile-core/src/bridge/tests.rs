@@ -576,7 +576,13 @@ async fn directory_denial_fences_server_calls_and_mirror_even_across_recovery() 
             admit_anchor(&host, &root, session)
         );
         let connected = bridge
-            .install(generation, connection.unwrap(), "quic", None)
+            .install_observed(
+                bridge.trace("host", ""),
+                generation,
+                connection.unwrap(),
+                "quic",
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -1429,7 +1435,13 @@ async fn dictation_anchor(
         admit_anchor(&host, root, Uuid::new_v4())
     );
     let snapshot = bridge
-        .install(generation, connection.unwrap(), "quic", None)
+        .install_observed(
+            bridge.trace("host", ""),
+            generation,
+            connection.unwrap(),
+            "quic",
+            None,
+        )
         .await
         .unwrap();
     let choice = snapshot["connections"][root]["connection"]
@@ -1844,7 +1856,13 @@ async fn background_refresh_hands_off_one_paired_head_and_respects_disconnect() 
         admit_anchor(&listener, "root", session)
     );
     bridge
-        .install(generation, connection.unwrap(), "quic", None)
+        .install_observed(
+            bridge.trace("host", ""),
+            generation,
+            connection.unwrap(),
+            "quic",
+            None,
+        )
         .await
         .unwrap();
     let page = json!({"revision":"digest","sessions":[{"id":"fresh"}],"after":null});
@@ -1920,7 +1938,13 @@ async fn background_refresh_keeps_fast_host_when_another_stalls_and_foreground_c
             admit_anchor(&listener, root, session)
         );
         bridge
-            .install(generation, connection.unwrap(), "quic", None)
+            .install_observed(
+                bridge.trace("host", ""),
+                generation,
+                connection.unwrap(),
+                "quic",
+                None,
+            )
             .await
             .unwrap();
         fixtures.push((listener, session, anchor));
@@ -2337,6 +2361,24 @@ async fn background_refresh_reports_waiting_for_connected_on_deadline() {
         .unwrap();
     assert_eq!(event["stage"], "waitConnected");
     assert_eq!(event["outcome"], "timedOut");
+    let log = host
+        .bridge
+        .diagnostic_request(json!({"kind":"preview"}))
+        .await
+        .unwrap();
+    let failure = &log[0];
+    assert!(failure["errorChain"].to_string().contains("TimedOut"));
+    assert_eq!(
+        failure["stageMs"],
+        failure["timings"].as_array().unwrap().last().unwrap()[1]
+    );
+    assert!(
+        failure["budgets"]["waitConnected"]["sharedRemainingAtEntryMs"]
+            .as_u64()
+            .unwrap()
+            <= 1000
+    );
+    assert!(failure["budgets"]["waitConnected"]["ownMs"].is_null());
     assert!(event["at"].as_u64().is_some());
 }
 
@@ -2372,4 +2414,120 @@ async fn diagnostics_require_opt_in_and_reject_payloads_before_writing() {
     let data = std::fs::read_to_string(dir.path().join("Diagnostics").join(file)).unwrap();
     assert!(data.contains("ticket"));
     assert!(!data.contains("fixture-secret"));
+}
+
+#[tokio::test]
+async fn diagnostics_keep_connection_identity_through_delivery_loss_and_retry() {
+    let (_dir, host, _app, _events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+    let bridge = &host.bridge;
+    let policy = bridge
+        .diagnostic_request(json!({"kind":"configure","policy":{"enabled":true,"hours":24,"mb":5}}))
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (generation, _, anchor) = progress_host(bridge, &listener, "root").await;
+    let delivery = json!({"kind":"record","step":{"epoch":policy["epoch"],"stage":"firstWatchDelivery","outcome":"ok","root":"root","ms":17,"generation":generation}});
+    bridge.diagnostic_request(delivery.clone()).await.unwrap();
+    drop(anchor);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while bridge.state.lock().await.connections.contains_key("root") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let (_, _, _new) = progress_host(bridge, &listener, "root").await;
+    bridge.diagnostic_request(delivery).await.unwrap();
+    let list = bridge
+        .diagnostic_request(json!({"kind":"list"}))
+        .await
+        .unwrap();
+    let log = bridge
+        .diagnostic_request(json!({"kind":"read","id":list["volumes"][0]["id"]}))
+        .await
+        .unwrap();
+    let rows = log.as_array().unwrap();
+    let stages: Vec<_> = rows
+        .iter()
+        .rev()
+        .map(|e| e["stage"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        stages,
+        [
+            "validate",
+            "install",
+            "firstWatchDelivery",
+            "lost",
+            "validate",
+            "install"
+        ]
+    );
+    let id = rows[2]["attempt"].as_u64().unwrap();
+    assert!(rows[2..].iter().all(|row| row["attempt"] == id));
+    assert_ne!(rows[0]["attempt"], id);
+    assert_eq!(rows[0]["attempt"], rows[1]["attempt"]);
+    assert!(rows.iter().all(|e| e["root"] == "root"
+        && e["address"] == listener.local_addr().unwrap().to_string()
+        && e["launch"].is_string()));
+    assert!(!log.to_string().contains("fixture"));
+}
+
+#[tokio::test]
+async fn diagnostics_separate_health_failure_and_first_directory_recovery_without_admissions() {
+    let (_dir, host, _app, _events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+    let bridge = &host.bridge;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut directory = roster(
+        bridge,
+        &"a".repeat(64),
+        &DeviceIdentity::generate().unwrap().public_key().to_string(),
+        false,
+    );
+    directory["hosts"] = json!([]);
+    let join = json!({"serverUrl":format!("http://{}",listener.local_addr().unwrap()),"inviteToken":"one-time","deviceName":"Phone"});
+    let joined =
+        directory_fixture(bridge, &listener, "ios.enrollServer", join, 200, &directory).await;
+    bridge
+        .diagnostic_request(json!({"kind":"configure","policy":{"enabled":true,"hours":24,"mb":5}}))
+        .await
+        .unwrap();
+    for status in [503, 503, 200, 200] {
+        with_directory(
+            &listener,
+            200,
+            &directory,
+            status,
+            bridge.dispatch(
+                "ios.refreshServer",
+                json!({"generation":joined["server"]["generation"]}),
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    let list = bridge
+        .diagnostic_request(json!({"kind":"list"}))
+        .await
+        .unwrap();
+    let log = bridge
+        .diagnostic_request(json!({"kind":"read","id":list["volumes"][0]["id"]}))
+        .await
+        .unwrap();
+    let rows = log.as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["context"]["recovered"], true);
+    for row in &rows[1..] {
+        assert_eq!(row["stage"], "directory");
+        assert!(
+            row["context"]["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(
+                    |req| req["stage"] == "health" && req["errorChain"].to_string().contains("503")
+                )
+        );
+    }
+    assert!(!log.to_string().contains("device-secret"));
 }

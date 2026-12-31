@@ -34,13 +34,20 @@ export function startConnectionDiagnostics() {
   });
 }
 
-export function recordStep(step: ConnectionStep & { epoch?: number }) {
+export function recordStep(step: ConnectionStep & { epoch?: number; generation?: number }) {
   const epoch = step.epoch ?? diagnosticEpoch();
   if (platform.os !== 'ios' || !epoch || epoch !== diagnosticEpoch()) return;
   void host
     .call('ios.diagnostics', {
       kind: 'record',
-      step: { epoch, stage: step.stage, ms: step.ms, outcome: step.outcome, root: step.root },
+      step: {
+        epoch,
+        stage: step.stage,
+        ms: step.ms,
+        outcome: step.outcome,
+        root: step.root,
+        generation: step.generation,
+      },
     })
     .catch((cause) => console.warn('Diagnostic record failed', cause));
 }

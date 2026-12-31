@@ -25,6 +25,8 @@ fn main() {
         println!("cargo:rerun-if-changed=src/attachments/drag.m");
         let source = "src/attachments/document_scan.m";
         println!("cargo:rerun-if-changed=src/refresh.m");
+        println!("cargo:rerun-if-changed=src/network_diagnostics.m");
+        println!("cargo:rustc-link-lib=framework=Network");
         println!("cargo:rerun-if-changed=src/rotors.m");
         println!("cargo:rerun-if-changed=src/paste.m");
         println!("cargo:rerun-if-changed=src/symbols.m");
@@ -39,6 +41,7 @@ fn main() {
             .file("src/attachments/drag.m")
             .file(source)
             .file("src/refresh.m")
+            .file("src/network_diagnostics.m")
             .file("src/rotors.m")
             .file("src/paste.m")
             .file("src/symbols.m")

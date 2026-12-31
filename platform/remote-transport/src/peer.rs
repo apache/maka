@@ -47,7 +47,28 @@ use std::{
 pub const SLEEP_WATCH_TICK: Duration = Duration::from_secs(2);
 
 const MAX_CONCURRENT_BIDI_STREAMS: u32 = 1024;
-const OPEN_BI_TIMEOUT: Duration = Duration::from_secs(15);
+pub fn transport_diagnostic(cause: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    if cause.is::<StreamBudgetExhausted>() {
+        return Some("QUIC open_bi stream budget exhausted");
+    }
+    if cause.is::<ConnectError>() {
+        return Some("iroh connect error");
+    }
+    if cause.is::<ConnectingError>() {
+        return Some("iroh connecting error");
+    }
+    Some(match cause.downcast_ref::<ConnectionError>()? {
+        ConnectionError::TimedOut => "QUIC timed out",
+        ConnectionError::LocallyClosed => "QUIC locally closed",
+        ConnectionError::ApplicationClosed(_) => "QUIC application closed",
+        ConnectionError::ConnectionClosed(_) => "QUIC peer closed",
+        ConnectionError::Reset => "QUIC reset",
+        ConnectionError::TransportError(_) => "QUIC transport error",
+        _ => "QUIC connection error",
+    })
+}
+
+pub const OPEN_BI_TIMEOUT: Duration = Duration::from_secs(15);
 const ROOM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 const SLEEP_JUMP_MARGIN: Duration = Duration::from_secs(4);
@@ -332,6 +353,17 @@ impl PeerEndpoint {
     /// Prompt discovery to refresh after a route change or app suspension.
     pub async fn network_change(&self) {
         self.endpoint.network_change().await;
+    }
+
+    pub fn diagnostic_addresses(&self) -> serde_json::Value {
+        let report = self.endpoint.net_report().get();
+        serde_json::json!({
+            "endpointIps": self.addr().ip_addrs().copied().collect::<Vec<_>>(),
+            "observedV4": report.as_ref().and_then(|r|r.global_v4),
+            "observedV6": report.as_ref().and_then(|r|r.global_v6),
+            "mappingVariesV4": report.as_ref().and_then(|r|r.mapping_varies_by_dest_ipv4),
+            "mappingVariesV6": report.as_ref().and_then(|r|r.mapping_varies_by_dest_ipv6),
+        })
     }
 
     pub fn addr(&self) -> EndpointAddr {
@@ -986,6 +1018,7 @@ pub struct PeerConnection {
     client_key: DevicePublicKey,
 }
 
+#[derive(Clone)]
 pub struct PathSummary {
     pub direct: bool,
     pub rtt: Duration,

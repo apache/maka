@@ -167,11 +167,18 @@ impl Bridge {
 
     pub(super) async fn background_dial(
         &self,
-        trace: Trace,
+        mut trace: Trace,
         deadline: Deadline,
         dial: impl Future<Output = Result<RemoteHostConnection, RemoteClientError>>,
     ) -> Result<RemoteHostConnection, RemoteClientError> {
-        self.dial(&trace, DialStage::Endpoint, async {
+        if trace.epoch != 0 {
+            trace.context["backgroundRemainingMs"] = json!(
+                deadline
+                    .saturating_duration_since(Deadline::now())
+                    .as_millis()
+            );
+        }
+        self.dial(&mut trace, DialStage::Endpoint, async {
             timeout_at(deadline, dial)
                 .await
                 .map_err(|_| std::io::Error::from(ErrorKind::TimedOut))?
@@ -223,7 +230,8 @@ impl Bridge {
                 let connection = self
                     .background_dial(
                         self.trace("background", &binding.root)
-                            .named(profile.host_name()),
+                            .named(profile.host_name())
+                            .candidates(profile.relays(), profile.direct_endpoints()),
                         deadline,
                         profile.reconnect(
                             &self.identity,

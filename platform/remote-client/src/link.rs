@@ -34,7 +34,7 @@ pub(crate) enum Link {
 
 pub(crate) struct PeerLink {
     // The endpoint must remain alive for the lifetime of its connection.
-    endpoint: Arc<PeerEndpoint>,
+    pub(crate) endpoint: Arc<PeerEndpoint>,
     connection: PeerConnection,
 }
 

@@ -104,6 +104,8 @@ pub struct MakaServerReadClient {
 }
 
 impl MakaServerReadClient {
+    pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+    pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
     pub fn new(server_url: &str, trust: TlsTrust) -> Result<Self, ServerReadError> {
         Self::new_with_insecure_http(server_url, trust, false)
     }
@@ -119,8 +121,8 @@ impl MakaServerReadClient {
         let http = Client::builder()
             .redirect(Policy::none())
             .no_proxy()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(15))
+            .connect_timeout(Self::CONNECT_TIMEOUT)
+            .timeout(Self::REQUEST_TIMEOUT)
             .tls_backend_preconfigured(tls)
             .build()
             .map_err(http_error)?;
@@ -417,7 +419,7 @@ impl MakaServerReadClient {
     ) -> Result<T, ServerReadError> {
         let response = match &self.relay {
             Some(relay) => relay
-                .send(request, Duration::from_secs(15))
+                .send(request, Self::REQUEST_TIMEOUT)
                 .await
                 .map_err(ServerReadError::Relay)?,
             None => request.send().await.map_err(http_error)?,
@@ -1366,11 +1368,46 @@ impl ServerConnection {
     }
 
     pub async fn directory(&self) -> Result<ServerDirectory, ServerReadError> {
+        self.directory_observed(|_, _, _, _, _| {}).await
+    }
+
+    pub async fn directory_observed(
+        &self,
+        report: impl Fn(&str, bool, &'static str, Duration, Option<&ServerReadError>),
+    ) -> Result<ServerDirectory, ServerReadError> {
         let token = self.token.clone();
+        let report = &report;
         let (snapshot, health) = self
             .run_with_failover(move |c| {
                 let token = token.clone();
-                async move { tokio::try_join!(c.directory(&token), c.health()) }
+                async move {
+                    let started = std::time::Instant::now();
+
+                    tokio::try_join!(
+                        async {
+                            let result = c.directory(&token).await;
+                            report(
+                                c.origin.as_str(),
+                                c.is_relay_backed(),
+                                "directory",
+                                started.elapsed(),
+                                result.as_ref().err(),
+                            );
+                            result
+                        },
+                        async {
+                            let result = c.health().await;
+                            report(
+                                c.origin.as_str(),
+                                c.is_relay_backed(),
+                                "health",
+                                started.elapsed(),
+                                result.as_ref().err(),
+                            );
+                            result
+                        }
+                    )
+                }
             })
             .await?;
         self.update_server_urls_from_health(&health.server_urls)
@@ -1512,6 +1549,7 @@ impl ServerConnection {
 }
 
 impl ServerDirectory {
+    pub const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
     /// Check the snapshot fetched for this attempt, not a cached directory after an auth failure.
     pub fn device_denial(&self, identity: &DeviceIdentity) -> Option<ServerDeviceDenial> {
         let peer = identity.public_key().to_string();
@@ -1646,7 +1684,7 @@ impl ServerDirectory {
                 _ => RemoteClientError::HostHandshakeFailed(Box::new(cause)),
             })
         };
-        tokio::time::timeout(Duration::from_secs(5), dial)
+        tokio::time::timeout(Self::DIAL_TIMEOUT, dial)
             .await
             .map_err(|error| {
                 RemoteClientError::Io(io::Error::new(io::ErrorKind::TimedOut, error))

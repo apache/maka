@@ -26,7 +26,106 @@ use std::{
     path::Path,
     sync::mpsc::{self, RecvTimeoutError, SyncSender},
 };
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
+
+fn utc(at: u64) -> io::Result<String> {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(at) * 1_000_000)
+        .map_err(io::Error::other)?
+        .format(&Rfc3339)
+        .map_err(io::Error::other)
+}
+
+fn timeline(
+    out: &mut impl Write,
+    row: &Value,
+    failures: &mut BTreeMap<String, usize>,
+) -> io::Result<()> {
+    let field = |key: &str| row[key].as_str().unwrap_or("-");
+    let (stage, source, outcome) = (field("stage"), field("source"), field("outcome"));
+    let at = utc(row["at"]
+        .as_u64()
+        .ok_or_else(|| io::Error::other("Missing diagnostic time"))?)?;
+    write!(out, "--- {at}")?;
+    if let Some(id) = row["attempt"].as_u64() {
+        write!(out, " #{id}")?;
+    }
+    write!(out, " {source}")?;
+    if let Some(name) = row["name"].as_str() {
+        write!(out, " {name:?}")?;
+    }
+    for key in ["root", "route", "address"] {
+        if let Some(value) = row[key].as_str() {
+            write!(out, " {value}")?;
+        }
+    }
+    write!(out, " | {stage} {outcome}")?;
+    if let Some(ms) = row["ms"].as_u64() {
+        write!(out, " {ms}ms")?;
+    }
+    let ctx = &row["context"];
+    if let Some(timings) = row["timings"].as_array() {
+        write!(out, " |")?;
+        for pair in timings {
+            write!(out, " {}={}ms", pair[0].as_str().unwrap_or("-"), pair[1])?;
+        }
+    }
+    if let Some(budget) = ctx["serverDialTotalMs"].as_u64() {
+        write!(out, " server dial total budget={budget}ms")?;
+    }
+    if let Some(budget) = ctx["quicOpenBiMs"].as_u64()
+        && row["timings"]
+            .as_array()
+            .is_some_and(|t| t.iter().any(|pair| pair[0] == "channel"))
+    {
+        write!(out, " QUIC channel only={budget}ms")?;
+    }
+    if row["dial"] == true
+        && row["route"].is_null()
+        && row["outcome"] != "observed"
+        && let Some(candidates) = ctx["relayCandidates"].as_array()
+    {
+        for candidate in candidates {
+            write!(out, " candidate={}", candidate["address"])?;
+        }
+    }
+    if let Some(id) = ctx["directoryAttempt"].as_u64() {
+        write!(out, " directory=#{id}")?;
+    }
+    if ctx["recovered"] == true {
+        write!(out, " recovered")?;
+    }
+    for (key, value) in [
+        ("connectionSource", &ctx["connectionSource"]),
+        ("fromRoute", &ctx["fromRoute"]),
+        ("from", &ctx["fromAddress"]),
+        ("iroh", &row["iroh"]),
+        ("requests", &ctx["requests"]),
+        ("path", &row["systemPath"]),
+        ("causes", &row["errorChain"]),
+    ] {
+        if !value.is_null() {
+            write!(out, " {key}={value}")?;
+        }
+    }
+    writeln!(out)?;
+    if !matches!(outcome, "observed" | "ok" | "closed" | "-") {
+        let reason = match (stage, outcome) {
+            ("directory", _) => "Server directory/health; not a Host handshake",
+            ("waitConnected", "timedOut" | "io") => {
+                "Connect written locally; no Connected response read"
+            }
+            ("route", _) => "route not established",
+            ("channel", _) => "channel not opened",
+            ("lost", _) => "installed connection lost",
+            _ => "see timeline",
+        };
+        *failures
+            .entry(format!("{source} {stage} {outcome}: {reason}"))
+            .or_default() += 1;
+    }
+    Ok(())
+}
 
 // Each volume is independently viewable and exportable below the 1 MiB
 // text-sharing limit. A launch always starts a new volume on its first write.
@@ -306,12 +405,56 @@ impl Store {
         }
         // Inherit iOS protection and backup exclusion from the log directory.
         let dir = crate::attachments::export_directory(&self.dir, SHARE_PREFIX)?;
-        let mut out = fs::File::create(dir.path().join(DIAGNOSTICS_FILE))?;
+        let mut out = io::BufWriter::new(fs::File::create(dir.path().join(DIAGNOSTICS_FILE))?);
+        let environment = crate::platform::platform().diagnostic_environment();
+        if !environment.is_null() {
+            writeln!(out, "--- Export environment {environment}")?;
+        }
         if let Some(text) = filtered {
             out.write_all(text.as_bytes())?;
-            out.sync_data()?;
+            out.flush()?;
+            out.get_ref().sync_data()?;
             return Ok(dir);
         }
+        writeln!(
+            out,
+            "--- Maka Diagnostics | exported {} | at=Unix ms; timeline=UTC; dial timings=monotonic ms",
+            utc(now())?
+        )?;
+        writeln!(
+            out,
+            "--- Dial ms = elapsed since attempt start. Phase values are durations. Null budget = no explicit limit recorded at that scope."
+        )?;
+        writeln!(
+            out,
+            "--- Facts | observed = checkpoint, not completion. Dial path is a snapshot. System path is not a per-socket route."
+        )?;
+        writeln!(
+            out,
+            "--- Inference limits | A missing reply does not prove Host receipt, relay registration, or packet loss."
+        )?;
+        let mut failures = BTreeMap::new();
+        let mut launch = Value::Null;
+        for v in &self.volumes {
+            let text = fs::read_to_string(self.dir.join(&v.id))?;
+            for line in text.lines() {
+                let row: Value = serde_json::from_str(line)?;
+                if launch != row["launch"] {
+                    launch = row["launch"].clone();
+                    writeln!(out, "--- Launch {launch} | {}", row["environment"])?;
+                }
+                timeline(&mut out, &row, &mut failures)?;
+            }
+        }
+        writeln!(
+            out,
+            "--- Failures by source and stage | {} groups",
+            failures.len()
+        )?;
+        for (reason, count) in failures {
+            writeln!(out, "--- {count} × {reason}")?;
+        }
+        writeln!(out, "--- Raw JSONL")?;
         for (index, v) in self.volumes.iter().enumerate() {
             writeln!(out, "--- Volume {} | {} ---", index + 1, v.first)?;
             let mut source = fs::File::open(self.dir.join(&v.id))?;
@@ -319,7 +462,8 @@ impl Store {
                 return Err(io::Error::other("Incomplete diagnostic volume"));
             }
         }
-        out.sync_data()?;
+        out.flush()?;
+        out.get_ref().sync_data()?;
         Ok(dir)
     }
 
@@ -333,6 +477,10 @@ impl Store {
         for line in text.lines().rev() {
             let row: Value = serde_json::from_str(line)?;
             if let Some(id) = row["attempt"].as_u64()
+                && (row["dial"] == true
+                    || row["launch"].is_null()
+                    || row["stage"] == "directory"
+                    || row["stage"] == "enroll")
                 && !seen.insert(id)
             {
                 continue;
@@ -364,7 +512,7 @@ enum Message {
 
 #[derive(Clone)]
 pub(super) struct Recorder {
-    tx: SyncSender<Message>,
+    tx: Arc<SyncSender<Message>>,
     epoch: Arc<AtomicU64>,
 }
 
@@ -432,8 +580,29 @@ impl Worker {
         )
     }
 
-    fn run(mut self, rx: mpsc::Receiver<Message>) {
+    fn run(mut self, rx: mpsc::Receiver<Message>, tx: std::sync::Weak<SyncSender<Message>>) {
+        let launch = Uuid::new_v4().to_string();
+        let mut environment = Value::Null;
+        let mut monitor = None;
+        let mut monitored = 0;
         loop {
+            let ticket = self.epoch.load(Ordering::Acquire);
+            if ticket != monitored {
+                monitored = ticket;
+                monitor.take();
+                if ticket != 0 {
+                    environment = crate::platform::platform().diagnostic_environment();
+                    let sender = tx.clone();
+                    monitor = Some(crate::platform::platform().monitor_network(Box::new(move |snapshot| {
+                        if let Some(tx) = sender.upgrade() {
+                            let row = json!({"at":now(),"source":"host","stage":"path","outcome":"observed","ms":0,"systemPath":snapshot});
+                            if tx.try_send(Message::Record(ticket,row)).is_err() {
+                                log::warn!("Network path diagnostic queue unavailable");
+                            }
+                        }
+                    })));
+                }
+            }
             let command = if self.store.volumes.is_empty() {
                 rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
             } else {
@@ -449,10 +618,12 @@ impl Worker {
                         }
                     })
                 }
-                Ok(Message::Record(ticket, event)) => {
+                Ok(Message::Record(ticket, mut event)) => {
                     if ticket == 0 || ticket != self.epoch.load(Ordering::Acquire) {
                         continue;
                     }
+                    event["launch"] = json!(launch);
+                    event["environment"] = environment.clone();
                     let at = event["at"].as_u64().expect("record time");
                     self.store.append(&event, at).map(|_| {
                         // No identifying fields in the HostChannel inbox. Details
@@ -488,7 +659,7 @@ impl Recorder {
         let epoch = Arc::new(AtomicU64::new(u64::from(store.policy.enabled)));
         let (tx, rx) = mpsc::sync_channel(256);
         let recorder = Self {
-            tx,
+            tx: Arc::new(tx),
             epoch: epoch.clone(),
         };
         let worker = Worker {
@@ -498,9 +669,10 @@ impl Recorder {
             generation: 1,
             fault: false,
         };
+        let sender = Arc::downgrade(&recorder.tx);
         std::thread::Builder::new()
             .name("connection-log".into())
-            .spawn(move || worker.run(rx))?;
+            .spawn(move || worker.run(rx, sender))?;
         Ok(recorder)
     }
 
@@ -605,6 +777,78 @@ mod tests {
     }
 
     #[test]
+    fn export_distinguishes_slow_success_from_route_and_handshake_deadlines() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(temp.path().join("logs")).unwrap();
+        let at = now();
+        store
+            .configure(
+                Policy {
+                    enabled: true,
+                    ..Policy::default()
+                },
+                at,
+            )
+            .unwrap();
+        let cases = [
+            ("Mac", "automatic", 8457, 92, 267, 8096, 1),
+            ("Mac", "automatic", 8511, 35, 52, 8423, 0),
+            ("EQ12", "automatic", 8342, 42, 55, 8244, 0),
+            ("Mac", "server", 5000, 24, 66, 4910, 0),
+            ("Mac", "server", 5001, 27, 4974, 0, 0),
+        ];
+        for (id, (name, source, ms, endpoint, route, wait, validate)) in
+            cases.into_iter().enumerate()
+        {
+            let automatic = source == "automatic";
+            let mut timings = vec![("endpoint", endpoint), ("route", route)];
+            if wait != 0 {
+                timings.extend([("channel", 0), ("sendConnect", 0), ("waitConnected", wait)]);
+            }
+            if automatic {
+                timings.push(("validate", validate));
+            }
+            let mut row = json!({"attempt":id+1,"source":source,"name":name,"root":format!("test-{name}"),"stage":timings.last().unwrap().0,"timings":timings,"ms":ms,"outcome":if automatic{"ok"}else{"timedOut"},"context":{"quicOpenBiMs":15000}});
+            if !automatic {
+                row["context"]["serverDialTotalMs"] = json!(5000);
+            }
+            if wait != 0 {
+                row["route"] = json!("relay");
+                row["address"] = json!(if automatic {
+                    "192.0.2.1:19443"
+                } else {
+                    "192.0.2.2:3340"
+                });
+            }
+            append(&mut store, row, at + id as u64).unwrap();
+        }
+        append(
+            &mut store,
+            json!({"source":"server","stage":"directory","outcome":"timedOut","ms":15001}),
+            at + 5,
+        )
+        .unwrap();
+        append(&mut store, json!({"source":"saved","stage":"waitConnected","outcome":"observed","attempt":7,"ms":44}), at + 6).unwrap();
+        let dir = store.export(None).unwrap();
+        let text = fs::read_to_string(dir.path().join(DIAGNOSTICS_FILE)).unwrap();
+        let (timeline, raw) = text.split_once("--- Raw JSONL").unwrap();
+        let (facts, summary) = timeline.split_once("--- Failures").unwrap();
+        for wait in [8096, 8423, 8244] {
+            assert!(facts.lines().any(|line| line.contains("validate ok")
+                && line.contains(&format!("waitConnected={wait}ms"))
+                && !line.contains("server dial")));
+        }
+        assert!(facts.contains("route=4974ms server dial total budget=5000ms"));
+        assert!(facts.contains("waitConnected=4910ms server dial total budget=5000ms"));
+        assert!(summary.contains("server route timedOut: route not established"));
+        assert!(summary.contains("server waitConnected timedOut: Connect written locally"));
+        assert!(summary.contains("server directory timedOut: Server directory/health"));
+        assert!(!summary.contains("automatic") && !summary.contains("observed"));
+        assert_eq!(raw.lines().filter(|line| line.starts_with('{')).count(), 7);
+        println!("{timeline}");
+    }
+
+    #[test]
     fn export_preserves_every_volume_above_one_mib_and_rejects_short_reads() {
         let temp = tempfile::tempdir().unwrap();
         let mut store = Store::open(temp.path().join("logs")).unwrap();
@@ -666,7 +910,10 @@ mod tests {
         assert_eq!(rows.len(), 1);
         let exported = s.export(None).unwrap();
         let text = fs::read_to_string(exported.path().join(DIAGNOSTICS_FILE)).unwrap();
-        assert_eq!(text, format!("--- Volume 1 | {at} ---\n{}\n", rows[0]));
+        assert_eq!(
+            text.split_once("--- Raw JSONL\n").unwrap().1,
+            format!("--- Volume 1 | {at} ---\n{}\n", rows[0])
+        );
     }
 
     #[tokio::test]

@@ -36,6 +36,17 @@ use tokio_util::sync::CancellationToken;
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T>>>;
 
 pub trait MobilePlatform: Send + Sync + 'static {
+    fn diagnostic_environment(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+
+    fn monitor_network(
+        &self,
+        _report: Box<dyn Fn(serde_json::Value) + Send + Sync>,
+    ) -> Box<dyn std::any::Any> {
+        Box::new(())
+    }
+
     fn protect_diagnostics(&self, _directory: &Path) -> Result<(), String> {
         Err("Private diagnostics storage is unavailable".into())
     }

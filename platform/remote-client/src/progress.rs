@@ -37,7 +37,13 @@ pub enum DialStage {
 // The scope encloses the dial timeout, not vice versa. A timeout drops the
 // inner future but leaves the caller its progress, even across concurrent dials.
 struct Progress {
-    checkpoint: Box<dyn Fn(DialStage, Option<&maka_remote_transport::PathSummary>) + Send>,
+    checkpoint: Box<
+        dyn Fn(
+                DialStage,
+                Option<&maka_remote_transport::PathSummary>,
+                Option<&maka_remote_transport::PeerEndpoint>,
+            ) + Send,
+    >,
     current: DialStage,
     path: Option<maka_remote_transport::PathSummary>,
     since: Instant,
@@ -64,7 +70,7 @@ impl DialStage {
                 progress.finish(now);
                 progress.current = self;
                 progress.since = now;
-                (progress.checkpoint)(self, progress.path.as_ref());
+                (progress.checkpoint)(self, progress.path.as_ref(), None);
             }
         });
     }
@@ -74,7 +80,11 @@ impl DialStage {
             let mut progress = cell.borrow_mut();
             let path = link.path_summary();
             progress.path = path;
-            (progress.checkpoint)(progress.current, progress.path.as_ref());
+            let endpoint = match link {
+                crate::link::Link::Peer(peer) => Some(peer.endpoint.as_ref()),
+                crate::link::Link::WebSocket(_) => None,
+            };
+            (progress.checkpoint)(progress.current, progress.path.as_ref(), endpoint);
         });
     }
 
@@ -92,7 +102,25 @@ impl DialStage {
         Vec<(Self, u128)>,
         Option<maka_remote_transport::PathSummary>,
     ) {
-        checkpoint(self, None);
+        self.observe_network(dial, move |stage, path, _| checkpoint(stage, path))
+            .await
+    }
+
+    pub async fn observe_network<F: Future>(
+        self,
+        dial: F,
+        checkpoint: impl Fn(
+            DialStage,
+            Option<&maka_remote_transport::PathSummary>,
+            Option<&maka_remote_transport::PeerEndpoint>,
+        ) + Send
+        + 'static,
+    ) -> (
+        F::Output,
+        Vec<(Self, u128)>,
+        Option<maka_remote_transport::PathSummary>,
+    ) {
+        checkpoint(self, None, None);
         let start = Progress {
             checkpoint: Box::new(checkpoint),
             current: self,

@@ -1305,7 +1305,7 @@ function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubsc
   const target = logTarget(rootId);
   const firstWatchDelivery = firstCatalogDelivery((step) => {
     if (activeHostInfo(rootId)?.generation === sub.connectionGeneration)
-      recordStep({ ...target, ...step });
+      recordStep({ ...target, ...step, generation: sub.connectionGeneration });
   });
   sub.stopCatalog = watchHost<AgentSessionPage>(
     rootId,
