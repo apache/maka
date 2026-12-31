@@ -80,6 +80,10 @@ import { TranscriptSkeleton } from '../../ui/Skeleton';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
 import { BakaChoiceCard } from '../../ui/BakaChoiceCard';
 import { ApprovalDeck, type ApprovalReceipt, type PendingCardAnchor } from '../../ui/ApprovalDeck';
+import {
+  formatQuietRunSummary,
+  formatQuietTurnLabel,
+} from '../../../../workbench/app/bakaQuietRuns';
 import { formatDuration } from '../../../../workbench/app/duration';
 import { formatMessageTime } from '../../../../workbench/app/messageTimeCore';
 import {
@@ -226,6 +230,7 @@ import { TurnTocSheet } from './TurnTocSheet';
 import { summarizeComposerUsage } from '../../../../workbench/app/composerUsageSummary';
 import {
   groupHistoryTurns,
+  groupBakaActivity,
   workerReceipt,
   detailsKey,
   detailsVisible,
@@ -648,6 +653,7 @@ function CollapsibleActivity(props: {
   const visible = () => {
     const turn = props.history?.bakaTurn;
     if (!turn) return !!props.live || !!summary();
+    if (turn.quiet || turn.wake) return true;
     return !!(
       summary()?.tools ||
       turn.folded?.foldedWork?.messages ||
@@ -679,6 +685,31 @@ function CollapsibleActivity(props: {
       : [],
   );
   const summaryText = () => {
+    const turn = props.history?.bakaTurn;
+    if (turn?.quiet || turn?.wake) {
+      const labels = {
+        toolsCount: (count: number) => tr('turn.tools_count', { count }),
+        messagesCount: (count: number) => tr('turn.agent_messages_count', { count }),
+        thoughtsCount: (count: number) => tr('turn.thoughts_count', { count }),
+        formatDuration,
+      };
+      if (turn.quiet)
+        return formatQuietRunSummary(turn.quiet, {
+          ...labels,
+          backgroundWork: tr('Background work'),
+          updatesCount: (count) => tr('turn.updates_count', { count }),
+        });
+      const { index, metric } = turn.wake!;
+      return formatQuietTurnLabel(
+        { ...metric, index, replied: false, expanded: expanded() },
+        {
+          ...labels,
+          stepIndex: (index) => tr('turn.quiet_step_index', { index }),
+          replied: '',
+          working: tr('Working…'),
+        },
+      );
+    }
     if (props.live) {
       const status = props.live.workStatus;
       if (props.live.lightweight && !isPriorityWorkStatus(status)) return tr('Working…');
@@ -737,7 +768,13 @@ function CollapsibleActivity(props: {
           <If
             when={props.live}
             else={
-              <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
+              <Text
+                style={{
+                  ...type.footnote,
+                  color: token('muted-foreground'),
+                  flexShrink: props.history?.bakaTurn ? 1 : undefined,
+                }}
+              >
                 {summaryText()}
               </Text>
             }
@@ -816,6 +853,7 @@ function CollapsibleActivity(props: {
         <If
           when={
             expanded() &&
+            !props.history?.bakaTurn?.quiet &&
             (!props.history?.bakaTurn ||
               steps().length > 0 ||
               props.history.detail?.kind !== 'ready')
@@ -1398,7 +1436,15 @@ export function ChatScreen(
     const page = baka();
     return page && bakaRows(page.generation, page.outbox.messages);
   });
-  const turns = computed(() => groupHistoryTurns(historyRows(), replies()));
+  const expandedTurns = signal<ReadonlySet<string>>(new Set());
+  const historyTurns = computed(() => groupHistoryTurns(historyRows(), replies()));
+  let previousQuietKeys = new Set<string>();
+  const turns = computed(() => {
+    if (!isBaka()) return historyTurns();
+    const rows = groupBakaActivity(historyTurns(), expandedTurns(), previousQuietKeys);
+    previousQuietKeys = new Set(rows.filter((row) => row.quiet).map((row) => row.key));
+    return rows;
+  });
   const hasMoreBefore = ctrl.hasMoreBefore;
   const transcript = computed<readonly (DisplayTurn | RoomTranscriptRow)[]>(() =>
     ctrl.isRoom()
@@ -2520,7 +2566,6 @@ export function ChatScreen(
       if (!next.delete(key)) next.add(key);
       return next;
     });
-  const expandedTurns = signal<ReadonlySet<string>>(new Set());
   const footerExpanded = signal<string | undefined>(undefined);
   const liveSegment = () => {
     const run = ctrl.observation()?.run;
@@ -3432,7 +3477,7 @@ export function ChatScreen(
           >
             <ReplyActions
               sender={assistantName()}
-              bottomMenu={compactReply()}
+              bottomMenu={compactReply() || !!props.turn.quiet || !!props.turn.wake}
               preserveMenuSpace={strokeMode() === 'starting' && props.hasReply}
               senderInset={selection.active() && !editingLayout() ? spacing.rowMinHeight : 0}
               menuEnabled={canShowSenderMenu({
