@@ -135,18 +135,31 @@ export function dictationErrorKey(error: string | undefined, os: string): Dictat
 export interface HostPolishContext {
   connected: boolean;
   hasAgentEndpoint: boolean;
-  /** `false` when Host policy explicitly has polish disabled; `undefined` when unknown. */
+  /** Must be `true` (explicitly enabled on Host); `undefined` or `false` skips polish immediately. */
   hostPolishEnabled?: boolean;
-  /** `true` when this Host connection already rejected `agent.polishDictation`. */
+  /** `true` when this Host connection already reported `agent.polishDictation` unsupported. */
   unsupported?: boolean;
 }
 
 export function shouldAttemptHostPolish(rawText: string, context: HostPolishContext): boolean {
   if (!rawText.trim()) return false;
   if (!context.connected || !context.hasAgentEndpoint) return false;
-  if (context.hostPolishEnabled === false) return false;
+  if (context.hostPolishEnabled !== true) return false;
   if (context.unsupported) return false;
   return true;
+}
+
+const UNSUPPORTED_METHOD_RE =
+  /\b(?:unknown(?:[\s_-]+\w+)?[\s_-]+method|unsupported[\s_-]+method|method[\s_-]+not[\s_-]+found|not[\s_-]+implemented|unimplemented)\b/i;
+
+/**
+ * Returns true only when an error explicitly indicates the Host does not
+ * implement `agent.polishDictation`, avoiding permanent disablement on
+ * transient or policy rejections.
+ */
+export function isUnsupportedPolishRejection(cause: unknown): boolean {
+  const message = cause instanceof Error ? cause.message : typeof cause === 'string' ? cause : '';
+  return UNSUPPORTED_METHOD_RE.test(message);
 }
 
 export const MOBILE_DICTATION_POLISH_TIMEOUT_MS = 4500;

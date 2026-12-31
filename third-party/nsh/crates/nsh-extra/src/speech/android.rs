@@ -626,13 +626,14 @@ mod platform {
     }
 
     /// Ends `session`'s recognition with `how` (`cancel`, `stopListening`) and
-    /// releases its recognizer.
+    /// always releases its recognizer, even if stopping threw a Java exception.
     fn close(env: &mut JNIEnv<'_>, session: &Session, how: &str) {
-        let closed = env
-            .call_method(&session.recognizer, how, "()V", &[])
-            .and_then(|_| env.call_method(&session.recognizer, "destroy", "()V", &[]));
-        if let Err(error) = closed {
-            log::warn!("speech recognition: the recognizer did not close: {error}");
+        if let Err(error) = env.call_method(&session.recognizer, how, "()V", &[]) {
+            log::warn!("speech recognition: recognizer {how} failed: {error}");
+            let _ = env.exception_clear();
+        }
+        if let Err(error) = env.call_method(&session.recognizer, "destroy", "()V", &[]) {
+            log::warn!("speech recognition: recognizer destroy failed: {error}");
             let _ = env.exception_clear();
         }
     }

@@ -19,11 +19,12 @@
 
 import { platform } from 'nsh';
 import type { ServiceMethods } from '../../../../../packages/plugin-sdk/src/generated/methods';
-import { type DictationBasis, hostMutate, hostQuery, MutationRejected } from '../bridge';
+import { type DictationBasis, hostMutate, hostQuery, MutationNotSubmitted } from '../bridge';
 import { tr } from '../locale';
 import {
   type DictationPolishReply,
   type HostPolishContext,
+  isUnsupportedPolishRejection,
   runDictationPolish,
   shouldAttemptHostPolish,
   supportsCloudDictation,
@@ -148,7 +149,8 @@ export async function polishMobileDictation(
         },
       ),
     {
-      isRejected: (cause) => cause instanceof MutationRejected,
+      isRejected: (cause) =>
+        cause instanceof MutationNotSubmitted && isUnsupportedPolishRejection(cause),
     },
   );
   if (outcome.unsupported) {

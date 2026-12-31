@@ -23,6 +23,7 @@ import {
   buildSpeechStartOptions,
   dictationErrorKey,
   isDictationLanguagePreference,
+  isUnsupportedPolishRejection,
   normalizeSpeechLangTag,
   resolveDictationLang,
   runDictationPolish,
@@ -132,7 +133,7 @@ test('runDictationPolish returns polished text when paired Host supports polishD
   });
 });
 
-test('runDictationPolish skips RPC and returns raw text when offline, unpaired, disabled, or unsupported', async () => {
+test('runDictationPolish strictly opts in and skips RPC when policy is unknown, offline, unpaired, disabled, or unsupported', async () => {
   let called = 0;
   const call = async () => {
     called += 1;
@@ -140,11 +141,27 @@ test('runDictationPolish skips RPC and returns raw text when offline, unpaired, 
   };
 
   assert.equal(
-    shouldAttemptHostPolish('hello', { connected: false, hasAgentEndpoint: true }),
+    shouldAttemptHostPolish('hello', {
+      connected: true,
+      hasAgentEndpoint: true,
+      hostPolishEnabled: undefined,
+    }),
     false,
   );
   assert.equal(
-    shouldAttemptHostPolish('hello', { connected: true, hasAgentEndpoint: false }),
+    shouldAttemptHostPolish('hello', {
+      connected: false,
+      hasAgentEndpoint: true,
+      hostPolishEnabled: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAttemptHostPolish('hello', {
+      connected: true,
+      hasAgentEndpoint: false,
+      hostPolishEnabled: true,
+    }),
     false,
   );
   assert.equal(
@@ -159,14 +176,26 @@ test('runDictationPolish skips RPC and returns raw text when offline, unpaired, 
     shouldAttemptHostPolish('hello', {
       connected: true,
       hasAgentEndpoint: true,
+      hostPolishEnabled: true,
       unsupported: true,
     }),
     false,
   );
 
+  const unprimed = await runDictationPolish(
+    'raw unprimed text',
+    { connected: true, hasAgentEndpoint: true, hostPolishEnabled: undefined },
+    call,
+  );
+  assert.deepEqual(unprimed, {
+    text: 'raw unprimed text',
+    rawText: 'raw unprimed text',
+    polished: false,
+  });
+
   const offline = await runDictationPolish(
     'raw offline text',
-    { connected: false, hasAgentEndpoint: false },
+    { connected: false, hasAgentEndpoint: false, hostPolishEnabled: true },
     call,
   );
   assert.deepEqual(offline, {
@@ -177,10 +206,32 @@ test('runDictationPolish skips RPC and returns raw text when offline, unpaired, 
   assert.equal(called, 0);
 });
 
+test('isUnsupportedPolishRejection matches only explicit unknown/unsupported method errors', () => {
+  assert.equal(isUnsupportedPolishRejection(new Error('unknown method polishDictation')), true);
+  assert.equal(
+    isUnsupportedPolishRejection(new Error('unknown agent method: polishDictation')),
+    true,
+  );
+  assert.equal(isUnsupportedPolishRejection(new Error('Method not found')), true);
+  assert.equal(isUnsupportedPolishRejection(new Error('unsupported_method')), true);
+  assert.equal(isUnsupportedPolishRejection(new Error('not implemented')), true);
+
+  assert.equal(isUnsupportedPolishRejection(new Error('policy denied')), false);
+  assert.equal(isUnsupportedPolishRejection(new Error('rate limit exceeded')), false);
+  assert.equal(isUnsupportedPolishRejection(new Error('Computer is offline')), false);
+  assert.equal(isUnsupportedPolishRejection(new Error('upstream model timeout')), false);
+  assert.equal(isUnsupportedPolishRejection(null), false);
+});
+
 test('runDictationPolish fails open on timeout, blank response, or rejection without blocking', async () => {
+  const enabledContext = {
+    connected: true,
+    hasAgentEndpoint: true,
+    hostPolishEnabled: true,
+  };
   const timedOut = await runDictationPolish(
     'keep this text',
-    { connected: true, hasAgentEndpoint: true },
+    enabledContext,
     () => new Promise(() => {}),
     { timeoutMs: 15 },
   );
@@ -190,30 +241,46 @@ test('runDictationPolish fails open on timeout, blank response, or rejection wit
     polished: false,
   });
 
-  const blankReply = await runDictationPolish(
-    'keep this text',
-    { connected: true, hasAgentEndpoint: true },
-    async () => ({ text: '   ', rawText: 'keep this text', polished: true }),
-  );
+  const blankReply = await runDictationPolish('keep this text', enabledContext, async () => ({
+    text: '   ',
+    rawText: 'keep this text',
+    polished: true,
+  }));
   assert.deepEqual(blankReply, {
     text: 'keep this text',
     rawText: 'keep this text',
     polished: false,
   });
 
-  const rejectedErr = new Error('unknown method polishDictation');
-  const rejected = await runDictationPolish(
+  const unknownMethodErr = new Error('unknown method polishDictation');
+  const rejectedUnsupported = await runDictationPolish(
     'keep this text',
-    { connected: true, hasAgentEndpoint: true },
+    enabledContext,
     async () => {
-      throw rejectedErr;
+      throw unknownMethodErr;
     },
-    { isRejected: (cause) => cause === rejectedErr },
+    { isRejected: isUnsupportedPolishRejection },
   );
-  assert.deepEqual(rejected, {
+  assert.deepEqual(rejectedUnsupported, {
     text: 'keep this text',
     rawText: 'keep this text',
     polished: false,
     unsupported: true,
+  });
+
+  const transientPolicyErr = new Error('policy temporarily unavailable');
+  const rejectedTransient = await runDictationPolish(
+    'keep this text',
+    enabledContext,
+    async () => {
+      throw transientPolicyErr;
+    },
+    { isRejected: isUnsupportedPolishRejection },
+  );
+  assert.deepEqual(rejectedTransient, {
+    text: 'keep this text',
+    rawText: 'keep this text',
+    polished: false,
+    unsupported: false,
   });
 });
