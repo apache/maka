@@ -397,14 +397,14 @@ impl Owner {
                 );
             }
             let (pending, created_at, group) = members.entry(id).or_default();
-            *pending |= !watch.reviews.is_empty()
-                || !watch.reviewing.is_empty()
-                || watch.mode == WorkMode::Delegated
-                    && !member.archived
-                    && match finished {
-                        Some(run) => !watch.is_settled(run),
-                        None => started && !watch.adopted,
-                    };
+            *pending |= !member.archived
+                && (!watch.reviews.is_empty()
+                    || !watch.reviewing.is_empty()
+                    || watch.mode == WorkMode::Delegated
+                        && match finished {
+                            Some(run) => !watch.is_settled(run),
+                            None => started && !watch.adopted,
+                        });
             if let Some(ts) = member_created_at {
                 *created_at = Some(created_at.map_or(ts, |current| current.min(ts)));
             }
