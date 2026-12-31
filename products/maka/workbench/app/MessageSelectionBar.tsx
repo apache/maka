@@ -284,7 +284,7 @@ export function MessageSelectCheckbox(props: {
         disabled={props.disabled}
         selected={props.selected()}
         onPress={props.onToggle}
-        hoverStyle={{ backgroundColor: theme().states.hover }}
+        hoverStyle={{ backgroundColor: theme().states.quiet }}
         activeStyle={{ backgroundColor: theme().states.press }}
         focusVisibleStyle={resolveFocusRingStyle(theme())}
         disabledStyle={resolveDisabledStyle(theme())}
@@ -296,7 +296,7 @@ export function MessageSelectCheckbox(props: {
           bottom: 0,
           left: 0,
           zIndex: 1,
-          backgroundColor: props.selected() ? theme().states.selected : undefined,
+          backgroundColor: 'transparent',
           borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), 12),
         }}
       />

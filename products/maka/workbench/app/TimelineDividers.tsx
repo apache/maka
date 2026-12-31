@@ -157,17 +157,23 @@ export function NewDivider() {
     lineHeight: theme().terminal ? 16 : 20,
   });
   if (platform.idiom === 'terminal') {
-    const t = theme();
-    const accentFg = resolveReadableToneAcross(t.colors.accentText, [t.surfaces.panel.background], {
-      dark: t.dark,
-      highContrast: t.highContrast,
+    const accentFg = () => {
+      const t = theme();
+      return resolveReadableToneAcross(t.colors.accentText, [t.surfaces.panel.background], {
+        dark: t.dark,
+        highContrast: t.highContrast,
+      });
+    };
+    const lineStyle = () => ({
+      flex: 1,
+      borderTopWidth: 1,
+      borderTopColor: theme().colors.accent,
     });
-    const line = { flex: 1, borderTopWidth: 1, borderTopColor: t.colors.accent };
     return (
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 1, paddingVertical: 1 }}>
-        <View style={line} />
-        <Text style={{ ...captionStyle(), color: accentFg }}>{tr('New messages divider')}</Text>
-        <View style={line} />
+        <View style={lineStyle()} />
+        <Text style={{ ...captionStyle(), color: accentFg() }}>{tr('New messages divider')}</Text>
+        <View style={lineStyle()} />
       </View>
     );
   }

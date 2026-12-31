@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 use nsh_core::{
     Size,
@@ -130,20 +130,79 @@ fn pr10_wave6_migrated_message_tool_and_markdown_components_work_end_to_end_in_q
     app.wait_for("text:exp:0|sel:1|toc:h-cards|side:side-2|retry:1|dismiss:1|fwd:0")
         .unwrap();
 
-    // 7. MessageSelectionBar Forward + Clear selection + MessageSelectCheckbox toggle
-    app.press("label:Forward to conversation").unwrap();
-    app.wait_for("text:exp:0|sel:1|toc:h-cards|side:side-2|retry:1|dismiss:1|fwd:1")
-        .unwrap();
+    // 7. MessageSelectionBar Clear selection + MessageSelectCheckbox toggle
     app.press("label:Clear selection").unwrap();
-    app.wait_for("text:exp:0|sel:0|toc:h-cards|side:side-2|retry:1|dismiss:1|fwd:1")
+    app.wait_for("text:exp:0|sel:0|toc:h-cards|side:side-2|retry:1|dismiss:1|fwd:0")
         .unwrap();
     app.press("label:Select message").unwrap();
-    app.wait_for("text:exp:0|sel:1|toc:h-cards|side:side-2|retry:1|dismiss:1|fwd:1")
+    app.wait_for("text:exp:0|sel:1|toc:h-cards|side:side-2|retry:1|dismiss:1|fwd:0")
         .unwrap();
 
     // 8. VoiceCallCard expands and loads transcript lines
     app.press("label:Voice call").unwrap();
     app.wait_for("text:Verified across all 40 themes.").unwrap();
+}
+
+#[test]
+fn pr10_wave6_forward_dialog_saving_row_preserves_content_and_single_spinner() {
+    let mut app = start_pr10_migration_fixture(Idiom::Desktop);
+    app.wait_for("id:pr10-migration-root").unwrap();
+
+    // Open real ForwardMessagesDialog from ConversationSelectionBar
+    app.press("label:Forward to conversation").unwrap();
+    app.wait_for("text:Target Review Session").unwrap();
+
+    let row_selector = "label:Add to draft · Target Review Session";
+    let before_row = app.screen().layout(row_selector).unwrap().unwrap();
+    let before_label = app
+        .screen()
+        .layout("text:Target Review Session")
+        .unwrap()
+        .unwrap();
+    assert!(before_label.bounds.size.height > px(0.0));
+
+    // Trigger in-flight saving on the target row and wait past Button's 300ms delayed spinner window
+    app.press(row_selector).unwrap();
+    app.wait_for("text:exp:0|sel:1|toc:h-overview|side:side-1|retry:0|dismiss:0|fwd:1")
+        .unwrap();
+    app.wait(Duration::from_millis(450)).unwrap();
+
+    // 1. Row content must remain visible with stable height (no Button busy opacity:0 child-hiding)
+    let after_row = app.screen().layout(row_selector).unwrap().unwrap();
+    let after_label = app
+        .screen()
+        .layout("text:Target Review Session")
+        .unwrap()
+        .unwrap();
+    assert!(
+        (after_row.bounds.size.height - before_row.bounds.size.height).abs() <= px(2.0),
+        "Forward row height jumped while saving: before={:?}, after={:?}",
+        before_row.bounds,
+        after_row.bounds
+    );
+    assert!(
+        after_label.bounds.size.width > px(0.0) && after_label.bounds.size.height > px(0.0),
+        "Forward row label collapsed while saving: {:?}",
+        after_label.bounds
+    );
+    let row_style = app.screen().view_style(row_selector).unwrap().unwrap();
+    assert!(
+        row_style.opacity > 0.0,
+        "Forward row must not fade to opacity 0 while saving: {:?}",
+        row_style.opacity
+    );
+
+    // 2. Exactly one trailing LoadingIndicator spinner must render (no duplicate Button spinner)
+    assert_eq!(
+        app.screen().count("role:progressbar").unwrap(),
+        1,
+        "Saving forward row must render exactly one trailing LoadingIndicator spinner"
+    );
+
+    // 3. Accessibility state still reports busy + disabled
+    assert!(!app.screen().enabled(row_selector).unwrap());
+    let a11y = app.screen().accessibility_state(row_selector).unwrap();
+    assert!(a11y.busy);
 }
 
 #[test]
@@ -165,28 +224,77 @@ fn pr10_wave6_layout_and_translucent_selection_invariants_hold_in_desktop() {
         .next()
         .unwrap();
     let mut parts = probe.split('|');
-    let sel_hex = parts.next().unwrap().strip_prefix("sel:").unwrap();
+    let _sel_hex = parts.next().unwrap().strip_prefix("sel:").unwrap();
     let group_hex = parts.next().unwrap().strip_prefix("group:").unwrap();
     let canvas_hex = parts.next().unwrap().strip_prefix("canvas:").unwrap();
 
-    // 1. Selection overlay color must remain translucent (#rrggbbaa) so message text stays legible
-    assert_eq!(
-        sel_hex.len(),
-        9,
-        "Desktop selection overlay must carry an alpha channel (#rrggbbaa), got {sel_hex}"
-    );
-    let alpha = u8::from_str_radix(&sel_hex[7..9], 16).unwrap();
-    assert!(
-        alpha > 0 && alpha < 0xff,
-        "Desktop selection overlay must be translucent (0 < alpha < 255), got {sel_hex}"
-    );
-
-    // 2. Paper Light dark sidebar (#101010) must not leak into surfaces.group used by SideCardFrame
+    // 1. Paper Light dark sidebar (#101010) must not leak into surfaces.group used by SideCardFrame
     assert_eq!(canvas_hex.to_lowercase(), "#101010");
     assert_ne!(
         group_hex.to_lowercase(),
         "#101010",
         "SideCardFrame surfaces.group must remain panel-polarity rather than dark canvas #101010"
+    );
+
+    // 2. MessageSelectCheckbox zIndex:1 hit area must cover the full row AND stay completely
+    //    transparent at rest while selected so it never tints over message body/quote labels.
+    let row_layout = app
+        .screen()
+        .layout("id:pr10-selectable-row")
+        .unwrap()
+        .unwrap();
+    let hit_layout = app
+        .screen()
+        .layout("label:Deselect message")
+        .unwrap()
+        .unwrap();
+    assert!(
+        (hit_layout.bounds.size.width - row_layout.bounds.size.width).abs() <= px(2.0)
+            && (hit_layout.bounds.size.height - row_layout.bounds.size.height).abs() <= px(2.0),
+        "Selection hit area must cover the entire selectable row: row={:?}, hit={:?}",
+        row_layout.bounds,
+        hit_layout.bounds
+    );
+
+    let hit_style = app
+        .screen()
+        .view_style("label:Deselect message")
+        .unwrap()
+        .unwrap();
+    let hit_bg_alpha = hit_style.background_color.map_or(0, |c| c & 0xff);
+    assert_eq!(
+        hit_bg_alpha, 0,
+        "Top zIndex:1 selection hit area must stay transparent at rest so it never lowers quote/text contrast: {:?}",
+        hit_style.background_color
+    );
+
+    // Selected fill must be drawn on the underlying row container BELOW the message content.
+    let row_selected_style = app
+        .screen()
+        .view_style("id:pr10-selectable-row")
+        .unwrap()
+        .unwrap();
+    let row_selected_alpha = row_selected_style.background_color.map_or(0, |c| c & 0xff);
+    assert!(
+        row_selected_alpha > 0 && row_selected_alpha < 0xff,
+        "Underlying selectable row container must carry a translucent selected fill below content: {:?}",
+        row_selected_style.background_color
+    );
+
+    // Clicking the hit area toggles selection off and clears the underlying row fill
+    app.press("label:Deselect message").unwrap();
+    app.wait_for("label:Select message").unwrap();
+    let row_unselected_style = app
+        .screen()
+        .view_style("id:pr10-selectable-row")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row_unselected_style
+            .background_color
+            .map_or(0, |c| c & 0xff),
+        0,
+        "Deselected row container must clear its underlying selected fill"
     );
 
     // 3. CompactTocRail button must stack its tick bars vertically (height > width)
@@ -211,7 +319,7 @@ fn pr10_wave6_migrated_surfaces_render_cleanly_in_terminal_idiom() {
     app.wait_for("text:Voice call").unwrap();
     app.wait_for("text:Maka Design System RFC #9112").unwrap();
 
-    // Terminal composer field omits GUI boxShadow
+    // 1. Terminal composer field omits GUI boxShadow
     let probe = app
         .screen()
         .match_texts("id:pr10-style-probe")
@@ -222,5 +330,16 @@ fn pr10_wave6_migrated_surfaces_render_cleanly_in_terminal_idiom() {
     assert!(
         probe.ends_with("|shadow:0"),
         "Terminal resolveComposerFieldStyle must omit boxShadow, got {probe}"
+    );
+
+    // 2. NewDivider in terminal idiom must update its accent color reactively on live theme switch
+    let before_new_color = app.screen().span_style("text:New").unwrap().color;
+    app.press("id:theme-paper-mixed").unwrap();
+    app.wait_for("text:theme:paper-mixed|dark:1|hc:0|term:1")
+        .unwrap();
+    let after_new_color = app.screen().span_style("text:New").unwrap().color;
+    assert_ne!(
+        before_new_color, after_new_color,
+        "Terminal NewDivider must reactively update text color on live theme switch: before={before_new_color:?}, after={after_new_color:?}"
     );
 }

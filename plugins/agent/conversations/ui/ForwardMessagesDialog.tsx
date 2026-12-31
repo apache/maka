@@ -605,9 +605,9 @@ function ForwardSessionPicker(props: {
             emphasis="quiet"
             surface="sheet"
             accessibilityLabel={createLabel()}
+            accessibilityState={{ busy: creating() }}
             disabled={!!props.saving() || unavailable()}
             disabledStyle={resolveDisabledStyle(theme())}
-            busy={creating()}
             onPress={start}
             style={{ ...resolveMenuRowStyle(theme()), gap: 10, paddingVertical: 9 }}
           >
@@ -679,9 +679,9 @@ function ForwardSessionPicker(props: {
                   emphasis="quiet"
                   surface="sheet"
                   accessibilityLabel={`${tr('Add to draft')} · ${label(target())}`}
+                  accessibilityState={{ busy: savingTo(target().id) }}
                   tooltip={<Tooltip content={clipped() ? label(target()) : undefined} />}
                   disabled={!!props.saving()}
-                  busy={savingTo(target().id)}
                   onPress={() => props.submit(target())}
                   style={{
                     flexDirection: 'row',
