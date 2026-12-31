@@ -19,14 +19,9 @@
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]
 
-# Keep `packed`: `unpacked` leaves `.rcgu.o` objects in each build-dir `out/`
-# and every rebuild adds another crate-hash set, growing `target/` by tens of
-# GB. Packing a dSYM no longer conflicts with V8's duplicate archive member
-# names because external crates build without debug info.
 # Swift runtime dependencies are transitive; every final executable needs this rpath.
 [target.'cfg(target_os = "macos")']
 rustflags = [
-    "-C", "split-debuginfo=packed",
     "-C", "link-arg=-Wl,-rpath,/usr/lib/swift",
 ]
 
