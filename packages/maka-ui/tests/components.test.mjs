@@ -46,6 +46,7 @@ import {
   resolveReadableToneAcross,
   resolveReadableToneForeground,
   resolveSegmentedRecipe,
+  resolveSheetStyle,
   resolveStatusDotColor,
   resolveSurfaceStatusForeground,
   resolveSurfaceStyle,
@@ -1018,5 +1019,215 @@ test('PR 8 Wave 4 contrast matrix holds across all 36 themes + Paper Light dark 
       contrast(floatingBareIcon, floatingBg) >= minTextRatio,
       `${label} floating bare icon contrast < ${minTextRatio}`,
     );
+  }
+});
+
+test('PR 9 Wave 5 contrast matrix holds across all 36 themes + Paper Light dark sidebars (#101010 / #333333)', () => {
+  const themes = [];
+  for (const [id, look] of Object.entries(presetLooks)) {
+    for (const appearance of ['light', 'dark']) {
+      for (const highContrast of [false, true]) {
+        themes.push({
+          label: `${id} ${appearance}${highContrast ? ' HC' : ''}`,
+          theme: resolveTheme({
+            look,
+            environment: { systemColorScheme: appearance, os: 'macos', idiom: 'desktop' },
+            accessibility: { highContrast },
+          }),
+        });
+      }
+    }
+  }
+  for (const sidebarHex of ['#101010', '#333333']) {
+    const customPaper = {
+      ...presetLooks.paper,
+      cssVars: {
+        ...presetLooks.paper.cssVars,
+        light: { ...presetLooks.paper.cssVars.light, card: sidebarHex },
+      },
+    };
+    for (const highContrast of [false, true]) {
+      themes.push({
+        label: `Paper Light dark-sidebar ${sidebarHex}${highContrast ? ' HC' : ''}`,
+        theme: resolveTheme({
+          look: customPaper,
+          environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+          accessibility: { highContrast },
+        }),
+      });
+    }
+  }
+
+  for (const { label, theme } of themes) {
+    const minText = theme.highContrast ? 7.0 : 4.5;
+
+    // 1. resolveSheetStyle (NotesBubbleMenu, NotesStorageView)
+    const sheet = resolveSheetStyle(theme, { radius: 12 });
+    assert.equal(sheet.backgroundColor, theme.surfaces.sheet.background, label);
+    assert.ok(
+      contrast(theme.surfaces.sheet.foregrounds.text, sheet.backgroundColor) >= minText,
+      `${label}: sheet text contrast below ${minText}`,
+    );
+    assert.ok(
+      contrast(theme.surfaces.sheet.foregrounds.accentText, sheet.backgroundColor) >= minText,
+      `${label}: sheet accentText contrast below ${minText}`,
+    );
+
+    // 2. Selected quiet button recipes across all migrated surfaces (NotesSidebar, NotesBubbleMenu, NotesTasksView, NotesStageView, NotesStorageView, Live Blocks)
+    const canvasBg = theme.surfaces.canvas.background;
+    assert.ok(
+      contrast(theme.surfaces.canvas.foregrounds.text, canvasBg) >= minText,
+      `${label}: canvas text contrast below ${minText}`,
+    );
+    for (const surface of ['canvas', 'panel', 'group', 'sheet', 'floating']) {
+      const hostBg = theme.surfaces[surface].background;
+      const selectedQuiet = resolveButtonRecipe(theme, {
+        emphasis: 'quiet',
+        size: 'sm',
+        surface,
+        selected: true,
+      });
+      const selectedBg = resolveOpaqueLayer(selectedQuiet.backgroundColor, hostBg);
+      assert.ok(
+        contrast(selectedQuiet.foregroundColor, selectedBg) >= minText,
+        `${label}: ${surface} selected quiet button foreground contrast below ${minText}`,
+      );
+      assert.ok(
+        contrast(selectedQuiet.iconColor, selectedBg) >= minText,
+        `${label}: ${surface} selected quiet button icon contrast below ${minText}`,
+      );
+    }
+
+    // 3. web-nsh App compact Back button (subtle on canvas) & authError danger text on group
+    const backBtn = resolveButtonRecipe(theme, {
+      emphasis: 'subtle',
+      size: 'sm',
+      surface: 'canvas',
+    });
+    const backBg = resolveOpaqueLayer(backBtn.backgroundColor, canvasBg);
+    assert.ok(
+      contrast(backBtn.foregroundColor, backBg) >= minText,
+      `${label}: web-nsh canvas subtle button foreground contrast below ${minText}`,
+    );
+    assert.ok(
+      contrast(backBtn.iconColor, backBg) >= minText,
+      `${label}: web-nsh canvas subtle button icon contrast below ${minText}`,
+    );
+
+    // 4. NotesReviewBar Accept (primary on group) & NotesStageView Confirm Delete (danger on floating)
+    const acceptBtn = resolveButtonRecipe(theme, {
+      emphasis: 'primary',
+      size: 'sm',
+      surface: 'group',
+    });
+    assert.ok(
+      contrast(acceptBtn.foregroundColor, acceptBtn.backgroundColor) >= 4.5,
+      `${label}: NotesReviewBar Accept button contrast below 4.5`,
+    );
+    const deleteBtn = resolveButtonRecipe(theme, {
+      emphasis: 'primary',
+      tone: 'danger',
+      size: 'sm',
+      surface: 'floating',
+    });
+    assert.ok(
+      contrast(deleteBtn.foregroundColor, deleteBtn.backgroundColor) >= 4.5,
+      `${label}: NotesStageView Delete confirm button contrast below 4.5`,
+    );
+
+    // 5. Status foregrounds across all migrated surfaces (panel, group, sheet, floating, canvas)
+    for (const surface of ['panel', 'group', 'sheet', 'floating', 'canvas']) {
+      const bg = theme.surfaces[surface].background;
+      for (const tone of ['success', 'warning', 'danger']) {
+        const fg = resolveSurfaceStatusForeground(theme, surface, tone);
+        assert.ok(
+          contrast(fg, bg) >= minText,
+          `${label}: status ${tone} on ${surface} contrast below ${minText}`,
+        );
+      }
+    }
+
+    // 6. R2 contrast regressions (all 40 themes including Paper Light #101010/#333333, Default Light, Paper Dark, Morandi Dark)
+    // 6a. NotesSidebar selected high-priority note metadata (canvas & floating)
+    for (const surface of ['canvas', 'floating']) {
+      const selectedRowBg = resolveOpaqueLayer(
+        theme.surfaces[surface].states.selected,
+        theme.surfaces[surface].background,
+      );
+      for (const role of ['accentText', 'secondary', 'muted']) {
+        const solvedFg = resolveReadableToneForeground(
+          theme.surfaces[surface].foregrounds[role],
+          selectedRowBg,
+          theme,
+        );
+        assert.ok(
+          contrast(solvedFg, selectedRowBg) >= minText,
+          `${label}: NotesSidebar selected ${surface} ${role} contrast below ${minText}`,
+        );
+      }
+    }
+
+    // 6b. NotesTasksView in-progress & priority smallBadge foregrounds over group selected/hover layers
+    for (const [isSelected, role] of [
+      [true, 'accentText'],
+      [false, 'secondary'],
+    ]) {
+      const badgeBg = resolveOpaqueLayer(
+        isSelected ? theme.surfaces.group.states.selected : theme.surfaces.group.states.hover,
+        theme.surfaces.group.background,
+      );
+      const badgeFg = resolveReadableToneForeground(
+        theme.surfaces.group.foregrounds[role],
+        badgeBg,
+        theme,
+      );
+      assert.ok(
+        contrast(badgeFg, badgeBg) >= minText,
+        `${label}: NotesTasksView smallBadge (selected=${isSelected}) contrast below ${minText}`,
+      );
+    }
+
+    // 6c. NotesBubbleMenu selected Slash/Wiki row title & subtitle over sheet selected row fill
+    const sheetSelectedBtn = resolveButtonRecipe(theme, {
+      emphasis: 'quiet',
+      size: 'sm',
+      surface: 'sheet',
+      selected: true,
+    });
+    const sheetSelectedRowBg = resolveOpaqueLayer(
+      sheetSelectedBtn.backgroundColor,
+      theme.surfaces.sheet.background,
+    );
+    for (const role of ['text', 'muted']) {
+      const solvedRowFg = resolveReadableToneForeground(
+        theme.surfaces.sheet.foregrounds[role],
+        sheetSelectedRowBg,
+        theme,
+      );
+      assert.ok(
+        contrast(solvedRowFg, sheetSelectedRowBg) >= minText,
+        `${label}: NotesBubbleMenu selected row ${role} contrast below ${minText}`,
+      );
+    }
+
+    // 6d. NotesReviewBar Discard button (quiet danger on group) across rest, hover, and press backgrounds
+    const discardBtn = resolveButtonRecipe(theme, {
+      emphasis: 'quiet',
+      tone: 'danger',
+      size: 'sm',
+      surface: 'group',
+    });
+    const groupBg = theme.surfaces.group.background;
+    for (const [stateName, layer] of [
+      ['rest', discardBtn.backgroundColor],
+      ['hover', discardBtn.hoverBackgroundColor],
+      ['press', discardBtn.pressBackgroundColor],
+    ]) {
+      const effectiveBg = resolveOpaqueLayer(layer, groupBg);
+      assert.ok(
+        contrast(discardBtn.foregroundColor, effectiveBg) >= minText,
+        `${label}: NotesReviewBar Discard ${stateName} contrast below ${minText}`,
+      );
+    }
   }
 });

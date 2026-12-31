@@ -22,14 +22,13 @@ import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import {
   Button,
-  C,
-  captionTextStyle,
-  fontSizes,
-  fontWeights,
-  lineWidth,
-  radius,
-  stateLayer,
-} from '../../../../products/maka/workbench/app/ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
+  resolveButtonRecipe,
+  resolveDividerColor,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import type { OutlineHeading } from './markdownCodec';
 
 export interface NotesOutlinePanelProps {
@@ -40,14 +39,28 @@ export interface NotesOutlinePanelProps {
 }
 
 export function NotesOutlinePanel(props: NotesOutlinePanelProps) {
+  const theme = () => useResolvedTheme();
+  const r = (n: number) => (theme().terminal ? 0 : lookRadius(theme().look, n));
+  const caption = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const selectedCanvasBtn = () =>
+    resolveButtonRecipe(theme(), {
+      emphasis: 'quiet',
+      size: 'sm',
+      surface: 'canvas',
+      selected: true,
+    });
+
   return (
     <View
       style={{
         width: 210,
         flexShrink: 0,
-        borderLeftWidth: lineWidth(),
-        borderLeftColor: C.lineSoft,
-        backgroundColor: C.chrome,
+        borderLeftWidth: theme().geometry.lineWidth,
+        borderLeftColor: resolveDividerColor(theme(), { surface: 'canvas' }),
+        backgroundColor: theme().surfaces.canvas.background,
         paddingHorizontal: 10,
         paddingVertical: 10,
         gap: 8,
@@ -63,26 +76,32 @@ export function NotesOutlinePanel(props: NotesOutlinePanelProps) {
       >
         <Text
           style={{
-            fontSize: fontSizes.small,
+            fontSize: FONT_SIZES.small,
             lineHeight: 16,
-            fontWeight: fontWeights.semibold,
-            color: C.muted,
+            fontWeight: FONT_WEIGHTS.semibold,
+            color: theme().surfaces.canvas.foregrounds.muted,
           }}
         >
           {tr('Outline')}
         </Text>
         <Button
+          emphasis="quiet"
+          surface="canvas"
+          size="sm"
           accessibilityLabel={tr('Close')}
           onPress={props.onClose}
           style={{
+            minHeight: 0,
+            paddingHorizontal: 0,
+            paddingVertical: 0,
             width: 22,
             height: 22,
-            borderRadius: radius(5),
+            borderRadius: r(5),
             alignItems: 'center',
             justifyContent: 'center',
           }}
         >
-          <Icon name="close" size={12} color={C.muted} />
+          <Icon name="close" size={12} color={theme().surfaces.canvas.foregrounds.muted} />
         </Button>
       </View>
 
@@ -90,7 +109,15 @@ export function NotesOutlinePanel(props: NotesOutlinePanelProps) {
         <If
           when={props.outline().length > 0}
           else={
-            <Text style={{ ...captionTextStyle, color: C.muted, paddingHorizontal: 4 }}>—</Text>
+            <Text
+              style={{
+                ...caption(),
+                color: theme().surfaces.canvas.foregrounds.muted,
+                paddingHorizontal: 4,
+              }}
+            >
+              -
+            </Text>
           }
         >
           <View style={{ gap: 2 }}>
@@ -100,6 +127,10 @@ export function NotesOutlinePanel(props: NotesOutlinePanelProps) {
                 const indent = () => Math.max(0, Math.min(5, heading().level - 1)) * 10;
                 return (
                   <Button
+                    emphasis="quiet"
+                    surface="canvas"
+                    size="sm"
+                    selected={isActive()}
                     accessibilityLabel={heading().text}
                     onPress={() => props.onJumpToHeading(heading())}
                     style={{
@@ -107,24 +138,25 @@ export function NotesOutlinePanel(props: NotesOutlinePanelProps) {
                       paddingLeft: 8 + indent(),
                       paddingRight: 8,
                       paddingVertical: 4,
-                      borderRadius: radius(6),
-                      backgroundColor: isActive() ? stateLayer('selected') : 'transparent',
-                      justifyContent: 'center',
+                      borderRadius: r(6),
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'flex-start',
                     }}
                   >
                     <Text
                       style={[
                         {
-                          ...captionTextStyle,
+                          ...caption(),
                           color: isActive()
-                            ? C.accentText
+                            ? selectedCanvasBtn().foregroundColor
                             : heading().level <= 2
-                              ? C.text
-                              : C.secondary,
+                              ? theme().surfaces.canvas.foregrounds.text
+                              : theme().surfaces.canvas.foregrounds.secondary,
                           fontWeight:
                             isActive() || heading().level === 1
-                              ? fontWeights.medium
-                              : fontWeights.regular,
+                              ? FONT_WEIGHTS.medium
+                              : FONT_WEIGHTS.regular,
                         },
                         { numberOfLines: 1 },
                       ]}

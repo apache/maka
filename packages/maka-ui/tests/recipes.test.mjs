@@ -43,6 +43,7 @@ import {
   resolveMenuRowStyle,
   resolveSegmentedThumbStyle,
   resolveSelectedRowStyle,
+  resolveSheetStyle,
 } from '../src/components/recipes.ts';
 
 test('7-level surface hierarchy defines fills, borders, elevations, foregrounds, and state layers cleanly', () => {
@@ -218,4 +219,24 @@ test('shared focus, disabled, transition, floating, menu-row, and thumb recipes 
     gui.surfaces.inline.states.selected,
   );
   assert.equal(resolveSelectedRowStyle(term, 'panel').backgroundColor, term.colors.raised);
+
+  // Wave 5 shared sheet surface recipe (resolveSheetStyle)
+  const sheetGui = resolveSheetStyle(gui);
+  assert.equal(sheetGui.backgroundColor, gui.surfaces.sheet.background);
+  assert.equal(sheetGui.borderColor, gui.colors.lineSoft);
+  assert.equal(sheetGui.borderWidth, gui.geometry.lineWidth);
+  assert.equal(sheetGui.borderRadius, 12);
+  assert.equal(sheetGui.boxShadow, undefined);
+
+  const sheetCustomRadius = resolveSheetStyle(gui, { radius: 10 });
+  assert.equal(sheetCustomRadius.borderRadius, 10);
+
+  const sheetLifted = resolveSheetStyle(gui, { radius: 12, lifted: true });
+  assert.equal(typeof sheetLifted.boxShadow, 'string');
+  assert.ok(sheetLifted.boxShadow.length > 0);
+
+  const sheetTerm = resolveSheetStyle(term, { radius: 12, lifted: true });
+  assert.equal(sheetTerm.backgroundColor, term.surfaces.sheet.background);
+  assert.equal(sheetTerm.borderRadius, 0);
+  assert.equal(sheetTerm.boxShadow, undefined);
 });

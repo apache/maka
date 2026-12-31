@@ -31,7 +31,12 @@ import {
   SettingsSection,
   SettingsSegmented,
 } from '../../../workbench/app/SettingsPage';
-import { C, fontSizes, fontWeights } from '../../../workbench/app/ui';
+import {
+  FONT_SIZES,
+  resolveStatusDotColor,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import {
   ApiError,
   type IssuedInvite,
@@ -58,6 +63,7 @@ type RevokeTarget =
   | { kind: 'device'; peerId: string; name: string };
 
 export function FleetView(props: { onOpenComputer(rootId: string): void }) {
+  const theme = () => useResolvedTheme();
   const whoami = () => webHostRuntime.whoami();
   const directory = () => webHostRuntime.directory();
   const isAdmin = () => whoami()?.role === 'admin';
@@ -290,8 +296,8 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
                   <View selectable>
                     <Text
                       style={{
-                        fontSize: fontSizes.caption,
-                        color: C.secondary,
+                        fontSize: FONT_SIZES.caption,
+                        color: theme().surfaces.panel.foregrounds.secondary,
                       }}
                     >
                       {inviteLink()}
@@ -300,8 +306,8 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
                   <If when={inviteCopyState() === 'failed'}>
                     <Text
                       style={{
-                        fontSize: fontSizes.caption,
-                        color: C.danger,
+                        fontSize: FONT_SIZES.caption,
+                        color: resolveSurfaceStatusForeground(theme(), 'panel', 'danger'),
                       }}
                     >
                       {tr('Could not copy to the clipboard. Select the link manually.')}
@@ -354,7 +360,11 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
                         width: 8,
                         height: 8,
                         borderRadius: 4,
-                        backgroundColor: host().online ? C.success : C.muted,
+                        backgroundColor: resolveStatusDotColor(
+                          theme(),
+                          host().online ? 'success' : 'muted',
+                          'panel',
+                        ),
                       }}
                     />
                   }

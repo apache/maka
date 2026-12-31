@@ -80,6 +80,8 @@ mod maka_ui_pr6_migration;
 mod maka_ui_pr7_migration;
 #[path = "workbench_ui/maka_ui_pr8_migration.rs"]
 mod maka_ui_pr8_migration;
+#[path = "workbench_ui/maka_ui_pr9_migration.rs"]
+mod maka_ui_pr9_migration;
 #[path = "workbench_ui/maka_ui_provider.rs"]
 mod maka_ui_provider;
 #[path = "workbench_ui/markdown_file_editor_tables.rs"]

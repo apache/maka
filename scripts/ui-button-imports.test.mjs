@@ -255,6 +255,41 @@ test('Wave 4 ratchet guards viewers/**, floating/**, and all migrated Media/Term
   }
 });
 
+test('Wave 5 ratchet guards complete notes/**, web-nsh/**, and migrated Workbench leaf primitives', () => {
+  for (const guarded of [
+    'plugins/application/notes/ui/editorTheme.ts',
+    'plugins/application/notes/ui/NotesBubbleMenu.tsx',
+    'plugins/application/notes/ui/NotesOutlinePanel.tsx',
+    'plugins/application/notes/ui/NotesReviewBar.tsx',
+    'plugins/application/notes/ui/NotesSidebar.tsx',
+    'plugins/application/notes/ui/NotesStageView.tsx',
+    'plugins/application/notes/ui/NotesStorageView.tsx',
+    'plugins/application/notes/ui/NotesTasksView.tsx',
+    'plugins/application/notes/ui/NotesToolCard.tsx',
+    'plugins/application/notes/ui/blocks/CalloutBlockView.tsx',
+    'plugins/application/notes/ui/blocks/CanvasBlockView.tsx',
+    'plugins/application/notes/ui/blocks/CodeRefBlockView.tsx',
+    'plugins/application/notes/ui/blocks/MathBlockView.tsx',
+    'plugins/application/notes/ui/blocks/MermaidBlockView.tsx',
+    'plugins/application/notes/ui/blocks/SpecBlockView.tsx',
+    'plugins/application/notes/ui/blocks/VideoBlockView.tsx',
+    'plugins/application/notes/ui/blocks/WebEmbedBlockView.tsx',
+    'plugins/application/notes/ui/FutureNotesView.tsx',
+    'products/maka/web-nsh/App.tsx',
+    'products/maka/web-nsh/src/webComponents.tsx',
+    'products/maka/web-nsh/src/views/FleetView.tsx',
+    'products/maka/web-nsh/src/views/SignInView.tsx',
+    'products/maka/web-nsh/src/views/FutureConsoleView.tsx',
+    'products/maka/workbench/app/BrandIcon.tsx',
+    'products/maka/workbench/app/PluginIcon.tsx',
+    'products/maka/workbench/app/ProfileAvatar.tsx',
+    'products/maka/workbench/app/SourceText.tsx',
+    'products/maka/workbench/app/codeBlockLook.tsx',
+  ]) {
+    assert.equal(isLegacyUiGuardedFile(guarded), true, guarded);
+  }
+});
+
 test('repository contains no unapproved bare nsh/base Button or ratcheted legacy ui.tsx imports', () => {
   assert.equal(LEGACY_SETTINGS_UI_ALLOWED.size, 0);
   assert.deepEqual(findViolations(), []);

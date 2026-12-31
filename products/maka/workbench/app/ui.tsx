@@ -766,7 +766,7 @@ const TERMINAL_STATE = {
   selected: 'raised',
   press: 'pressed',
 } as const;
-export type State = StateOverlay;
+type State = StateOverlay;
 export const highContrast = () => {
   const value = platform.idiom === 'terminal' ? null : appearance.look();
   return !!value && lookChoice(value, 'contrast') === 'high';
