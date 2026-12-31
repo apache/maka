@@ -5503,5 +5503,14 @@
   "No models were discovered from this endpoint. You can add a model manually.": "このエンドポイントからモデルは自動取得されませんでした。手動でモデルを追加できます。",
   "Optional path or WebSocket URL": "任意のパスまたは WebSocket URL",
   "Realtime endpoint": "リアルタイムエンドポイント",
-  "Show all providers": "すべてのプロバイダーを表示"
+  "Show all providers": "すべてのプロバイダーを表示",
+  "Qwen3-ASR 1.7B (Q8_0)": "Qwen3-ASR 1.7B (Q8_0)",
+  "Qwen3-ASR 1.7B (Apple Silicon GPU · Highest accuracy)": "Qwen3-ASR 1.7B（Apple Silicon GPU · 最高精度）",
+  "Qwen3-ASR 1.7B (CPU · Highest accuracy, slower)": "Qwen3-ASR 1.7B（CPU · 最高精度・低速）",
+  "Flagship highest-accuracy offline recognition accelerated by Apple Silicon Metal GPU.": "Apple Silicon Metal GPU で高速化されるフラッグシップ最高精度のオフライン音声認識です。",
+  "Flagship highest-accuracy cross-platform CPU offline recognition. Much slower on CPU; 16 GB RAM recommended.": "クロスプラットフォーム CPU 向けのフラッグシップ最高精度オフライン音声認識です。CPU では大幅に低速になるため 16 GB 以上のメモリを推奨します。",
+  "Apple Silicon Metal GPU (~4.38 GB download, ~2.3 GB on disk)": "Apple Silicon Metal GPU（ダウンロード約 4.38 GB・ディスク占有約 2.3 GB）",
+  "Apple Silicon Metal GPU highest-accuracy recognition": "Apple Silicon Metal GPU 最高精度認識",
+  "Cross-platform CPU (~4.38 GB download, ~2.3 GB on disk · slower, 16 GB RAM recommended)": "クロスプラットフォーム CPU（ダウンロード約 4.38 GB・ディスク占有約 2.3 GB · 低速・16 GB メモリ推奨）",
+  "Cross-platform CPU highest-accuracy recognition (slower, 16 GB RAM recommended)": "クロスプラットフォーム CPU 最高精度認識（低速・16 GB メモリ推奨）"
 }

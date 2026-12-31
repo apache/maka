@@ -5503,5 +5503,14 @@
   "No models were discovered from this endpoint. You can add a model manually.": "未从此端点自动发现模型，可手动添加模型。",
   "Optional path or WebSocket URL": "可选路径或 WebSocket 地址",
   "Realtime endpoint": "实时端点",
-  "Show all providers": "显示全部提供商"
+  "Show all providers": "显示全部提供商",
+  "Qwen3-ASR 1.7B (Q8_0)": "Qwen3-ASR 1.7B (Q8_0)",
+  "Qwen3-ASR 1.7B (Apple Silicon GPU · Highest accuracy)": "Qwen3-ASR 1.7B（Apple Silicon GPU · 旗舰高精）",
+  "Qwen3-ASR 1.7B (CPU · Highest accuracy, slower)": "Qwen3-ASR 1.7B（CPU · 旗舰高精，速度较慢）",
+  "Flagship highest-accuracy offline recognition accelerated by Apple Silicon Metal GPU.": "由 Apple Silicon Metal GPU 加速的旗舰高精度离线语音识别。",
+  "Flagship highest-accuracy cross-platform CPU offline recognition. Much slower on CPU; 16 GB RAM recommended.": "跨平台 CPU 旗舰高精度离线语音识别。CPU 推理较慢，建议 16 GB 及以上内存。",
+  "Apple Silicon Metal GPU (~4.38 GB download, ~2.3 GB on disk)": "Apple Silicon Metal GPU（下载约 4.38 GB，量化后占盘约 2.3 GB）",
+  "Apple Silicon Metal GPU highest-accuracy recognition": "Apple Silicon Metal GPU 旗舰高精度识别",
+  "Cross-platform CPU (~4.38 GB download, ~2.3 GB on disk · slower, 16 GB RAM recommended)": "跨平台 CPU（下载约 4.38 GB，量化后占盘约 2.3 GB · 速度较慢，建议 16 GB 内存）",
+  "Cross-platform CPU highest-accuracy recognition (slower, 16 GB RAM recommended)": "跨平台 CPU 旗舰高精度识别（速度较慢，建议 16 GB 内存）"
 }

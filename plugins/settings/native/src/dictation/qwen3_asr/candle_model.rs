@@ -303,11 +303,8 @@ fn parse_safetensors_dtype(name: &str) -> Result<DType, VoiceError> {
     }
 }
 
-/// Stream-quantize `src_safetensors` one tensor at a time into an atomic Q8_0 GGUF cache.
-///
-/// Reads only the JSON header and one tensor slice at a time via cross-platform `read_exact_at`
-/// (never loading the entire 1.88 GB safetensors buffer into RAM), skipping `thinker.lm_head.weight`
-/// without reading its bytes from disk.
+/// Stream-quantize a single `src_safetensors` file into an atomic Q8_0 GGUF cache.
+#[cfg(test)]
 pub(crate) fn quantize_safetensors_to_q8_gguf(
     src_safetensors: &Path,
     out_gguf: &Path,
@@ -316,6 +313,31 @@ pub(crate) fn quantize_safetensors_to_q8_gguf(
     cancel: &CancellationToken,
     on_progress: Option<&dyn Fn(usize, usize)>,
 ) -> Result<(), VoiceError> {
+    quantize_safetensors_shards_to_q8_gguf(
+        &[src_safetensors],
+        out_gguf,
+        out_sha256,
+        source_sha256,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Stream-quantize one or more `src_shards` safetensors files one tensor at a time into
+/// an atomic Q8_0 GGUF cache without loading multi-GB safetensors buffers into RAM.
+pub(crate) fn quantize_safetensors_shards_to_q8_gguf<P: AsRef<Path>>(
+    src_shards: &[P],
+    out_gguf: &Path,
+    out_sha256: Option<&Path>,
+    source_sha256: Option<&str>,
+    cancel: &CancellationToken,
+    on_progress: Option<&dyn Fn(usize, usize)>,
+) -> Result<(), VoiceError> {
+    if src_shards.is_empty() {
+        return Err(VoiceError::Backend(
+            "At least one safetensors shard is required for Q8_0 quantization".into(),
+        ));
+    }
     if cancel.is_cancelled() {
         return Err(VoiceError::SessionCancelled);
     }
@@ -329,50 +351,79 @@ pub(crate) fn quantize_safetensors_to_q8_gguf(
     }
     let _ = super::cleanup_stale_qwen3_gguf_temps(out_gguf);
 
-    let file = File::open(src_safetensors).map_err(|err| {
-        VoiceError::Backend(format!(
-            "Failed opening safetensors '{}' for Q8_0 quantization: {err}",
-            src_safetensors.display()
-        ))
-    })?;
-    let file_len = file
-        .metadata()
-        .map_err(|err| VoiceError::Backend(format!("Failed reading safetensors metadata: {err}")))?
-        .len();
-    if file_len < 8 {
-        return Err(VoiceError::Backend("Safetensors file is truncated".into()));
+    struct OpenShard {
+        file: File,
+        file_len: u64,
+        data_base: u64,
     }
-    let mut len_bytes = [0u8; 8];
-    read_exact_at(&file, &mut len_bytes, 0).map_err(|err| {
-        VoiceError::Backend(format!("Failed reading safetensors header length: {err}"))
-    })?;
-    let header_len = u64::from_le_bytes(len_bytes);
-    if header_len == 0 || header_len > 64 * 1024 * 1024 {
-        return Err(VoiceError::Backend(format!(
-            "Invalid safetensors header length: {header_len}"
-        )));
-    }
-    let data_base = 8u64
-        .checked_add(header_len)
-        .filter(|&end| end <= file_len)
-        .ok_or_else(|| VoiceError::Backend("Safetensors header exceeds file length".into()))?;
-    let mut header_buf = vec![0u8; header_len as usize];
-    read_exact_at(&file, &mut header_buf, 8).map_err(|err| {
-        VoiceError::Backend(format!("Failed reading safetensors JSON header: {err}"))
-    })?;
-    let header_map: HashMap<String, serde_json::Value> = serde_json::from_slice(&header_buf)
-        .map_err(|err| VoiceError::Backend(format!("Invalid safetensors JSON header: {err}")))?;
-    drop(header_buf);
 
-    let mut entries: Vec<(String, SafetensorEntry)> = Vec::with_capacity(header_map.len());
-    for (key, val) in header_map {
-        if key == "__metadata__" || key == "thinker.lm_head.weight" {
-            continue;
+    let mut open_shards: Vec<OpenShard> = Vec::with_capacity(src_shards.len());
+    let mut entries: Vec<(String, usize, SafetensorEntry)> = Vec::new();
+    let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for (shard_idx, shard_path_ref) in src_shards.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(VoiceError::SessionCancelled);
         }
-        let entry: SafetensorEntry = serde_json::from_value(val).map_err(|err| {
-            VoiceError::Backend(format!("Invalid safetensors entry for '{key}': {err}"))
+        let shard_path = shard_path_ref.as_ref();
+        let file = File::open(shard_path).map_err(|err| {
+            VoiceError::Backend(format!(
+                "Failed opening safetensors '{}' for Q8_0 quantization: {err}",
+                shard_path.display()
+            ))
         })?;
-        entries.push((key, entry));
+        let file_len = file
+            .metadata()
+            .map_err(|err| {
+                VoiceError::Backend(format!("Failed reading safetensors metadata: {err}"))
+            })?
+            .len();
+        if file_len < 8 {
+            return Err(VoiceError::Backend("Safetensors file is truncated".into()));
+        }
+        let mut len_bytes = [0u8; 8];
+        read_exact_at(&file, &mut len_bytes, 0).map_err(|err| {
+            VoiceError::Backend(format!("Failed reading safetensors header length: {err}"))
+        })?;
+        let header_len = u64::from_le_bytes(len_bytes);
+        if header_len == 0 || header_len > 64 * 1024 * 1024 {
+            return Err(VoiceError::Backend(format!(
+                "Invalid safetensors header length: {header_len}"
+            )));
+        }
+        let data_base = 8u64
+            .checked_add(header_len)
+            .filter(|&end| end <= file_len)
+            .ok_or_else(|| VoiceError::Backend("Safetensors header exceeds file length".into()))?;
+        let mut header_buf = vec![0u8; header_len as usize];
+        read_exact_at(&file, &mut header_buf, 8).map_err(|err| {
+            VoiceError::Backend(format!("Failed reading safetensors JSON header: {err}"))
+        })?;
+        let header_map: HashMap<String, serde_json::Value> = serde_json::from_slice(&header_buf)
+            .map_err(|err| {
+                VoiceError::Backend(format!("Invalid safetensors JSON header: {err}"))
+            })?;
+        drop(header_buf);
+
+        for (key, val) in header_map {
+            if key == "__metadata__" || key == "thinker.lm_head.weight" {
+                continue;
+            }
+            if !seen_keys.insert(key.clone()) {
+                return Err(VoiceError::Backend(format!(
+                    "Duplicate safetensors tensor '{key}' across shards"
+                )));
+            }
+            let entry: SafetensorEntry = serde_json::from_value(val).map_err(|err| {
+                VoiceError::Backend(format!("Invalid safetensors entry for '{key}': {err}"))
+            })?;
+            entries.push((key, shard_idx, entry));
+        }
+        open_shards.push(OpenShard {
+            file,
+            file_len,
+            data_base,
+        });
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -380,10 +431,11 @@ pub(crate) fn quantize_safetensors_to_q8_gguf(
     let mut qtensors: Vec<(String, QTensor)> = Vec::with_capacity(total_tensors);
     let mut raw_buf: Vec<u8> = Vec::new();
 
-    for (idx, (key, entry)) in entries.into_iter().enumerate() {
+    for (idx, (key, shard_idx, entry)) in entries.into_iter().enumerate() {
         if cancel.is_cancelled() {
             return Err(VoiceError::SessionCancelled);
         }
+        let shard = &open_shards[shard_idx];
         let candle_dtype = parse_safetensors_dtype(&entry.dtype)?;
         let [start, end] = entry.data_offsets;
         if end < start {
@@ -392,13 +444,13 @@ pub(crate) fn quantize_safetensors_to_q8_gguf(
             )));
         }
         let byte_len_u64 = end - start;
-        let abs_start = data_base.checked_add(start).ok_or_else(|| {
+        let abs_start = shard.data_base.checked_add(start).ok_or_else(|| {
             VoiceError::Backend(format!("Safetensors offset overflow for '{key}'"))
         })?;
-        let abs_end = data_base.checked_add(end).ok_or_else(|| {
+        let abs_end = shard.data_base.checked_add(end).ok_or_else(|| {
             VoiceError::Backend(format!("Safetensors end offset overflow for '{key}'"))
         })?;
-        if abs_end > file_len {
+        if abs_end > shard.file_len {
             return Err(VoiceError::Backend(format!(
                 "Safetensors tensor '{key}' exceeds file length"
             )));
@@ -423,7 +475,7 @@ pub(crate) fn quantize_safetensors_to_q8_gguf(
 
         raw_buf.resize(expected_bytes, 0);
         if expected_bytes > 0 {
-            read_exact_at(&file, &mut raw_buf, abs_start).map_err(|err| {
+            read_exact_at(&shard.file, &mut raw_buf, abs_start).map_err(|err| {
                 VoiceError::Backend(format!("Failed reading safetensors tensor '{key}': {err}"))
             })?;
         }
@@ -450,7 +502,7 @@ pub(crate) fn quantize_safetensors_to_q8_gguf(
         }
     }
     drop(raw_buf);
-    drop(file);
+    drop(open_shards);
 
     let tmp_name = format!(
         ".{}.tmp.{}",

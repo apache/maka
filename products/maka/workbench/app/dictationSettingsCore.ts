@@ -60,6 +60,14 @@ export const QWEN3_ASR_BUNDLE_IDS = [
   'qwen3-asr-0.6b-merges',
   'qwen3-asr-0.6b-weights',
 ] as const;
+export const QWEN3_ASR_1_7B_LOCAL_VOICE_MODEL_ID = 'qwen3-asr-1.7b-q8';
+export const QWEN3_ASR_1_7B_BUNDLE_IDS = [
+  'qwen3-asr-1.7b-config',
+  'qwen3-asr-1.7b-vocab',
+  'qwen3-asr-1.7b-merges',
+  'qwen3-asr-1.7b-weights-1',
+  'qwen3-asr-1.7b-weights-2',
+] as const;
 export const MAX_DICTATION_POLISH_DICTIONARY_TERMS = 200;
 export const MAX_DICTATION_POLISH_TERM_CHARS = 64;
 export const POLISH_DEFAULT_MODEL_VALUE = '__default__';
@@ -311,9 +319,22 @@ export function isOnnxWhisperModelId(modelId?: string | null): boolean {
   );
 }
 
+export function isQwen3AsrModelId(modelId?: string | null): boolean {
+  const normalized = normalizeOptionalText(modelId);
+  return (
+    normalized === QWEN3_ASR_LOCAL_VOICE_MODEL_ID ||
+    normalized === QWEN3_ASR_1_7B_LOCAL_VOICE_MODEL_ID
+  );
+}
+
 export function hasQwen3AsrAssets(status?: VoiceAssetsStatus | null): boolean {
   const assets = status?.assets ?? [];
   return assets.some((item) => (QWEN3_ASR_BUNDLE_IDS as readonly string[]).includes(item.id));
+}
+
+export function hasQwen3Asr17bAssets(status?: VoiceAssetsStatus | null): boolean {
+  const assets = status?.assets ?? [];
+  return assets.some((item) => (QWEN3_ASR_1_7B_BUNDLE_IDS as readonly string[]).includes(item.id));
 }
 
 export type Qwen3Acceleration = 'metal' | 'cpu';
@@ -364,6 +385,50 @@ export function qwen3AssetDescriptionKey(
   return isNotInstalled
     ? 'Cross-platform CPU (~1.75 GB download, ~950 MB on disk · slower, 8+ cores recommended)'
     : 'Cross-platform CPU high-quality recognition (slower, 8+ cores recommended)';
+}
+
+export type Qwen3_1_7bModelOptionTitleKey =
+  | 'Qwen3-ASR 1.7B (Apple Silicon GPU · Highest accuracy)'
+  | 'Qwen3-ASR 1.7B (CPU · Highest accuracy, slower)';
+
+export function qwen3_1_7bModelOptionTitleKey(
+  acceleration: Qwen3Acceleration,
+): Qwen3_1_7bModelOptionTitleKey {
+  return acceleration === 'metal'
+    ? 'Qwen3-ASR 1.7B (Apple Silicon GPU · Highest accuracy)'
+    : 'Qwen3-ASR 1.7B (CPU · Highest accuracy, slower)';
+}
+
+export type Qwen3_1_7bModelDescriptionKey =
+  | 'Flagship highest-accuracy offline recognition accelerated by Apple Silicon Metal GPU.'
+  | 'Flagship highest-accuracy cross-platform CPU offline recognition. Much slower on CPU; 16 GB RAM recommended.';
+
+export function qwen3_1_7bModelDescriptionKey(
+  acceleration: Qwen3Acceleration,
+): Qwen3_1_7bModelDescriptionKey {
+  return acceleration === 'metal'
+    ? 'Flagship highest-accuracy offline recognition accelerated by Apple Silicon Metal GPU.'
+    : 'Flagship highest-accuracy cross-platform CPU offline recognition. Much slower on CPU; 16 GB RAM recommended.';
+}
+
+export type Qwen3_1_7bAssetDescriptionKey =
+  | 'Apple Silicon Metal GPU (~4.38 GB download, ~2.3 GB on disk)'
+  | 'Apple Silicon Metal GPU highest-accuracy recognition'
+  | 'Cross-platform CPU (~4.38 GB download, ~2.3 GB on disk · slower, 16 GB RAM recommended)'
+  | 'Cross-platform CPU highest-accuracy recognition (slower, 16 GB RAM recommended)';
+
+export function qwen3_1_7bAssetDescriptionKey(
+  acceleration: Qwen3Acceleration,
+  isNotInstalled: boolean,
+): Qwen3_1_7bAssetDescriptionKey {
+  if (acceleration === 'metal') {
+    return isNotInstalled
+      ? 'Apple Silicon Metal GPU (~4.38 GB download, ~2.3 GB on disk)'
+      : 'Apple Silicon Metal GPU highest-accuracy recognition';
+  }
+  return isNotInstalled
+    ? 'Cross-platform CPU (~4.38 GB download, ~2.3 GB on disk · slower, 16 GB RAM recommended)'
+    : 'Cross-platform CPU highest-accuracy recognition (slower, 16 GB RAM recommended)';
 }
 
 export function normalizeDictationPolicy(policy?: DictationPolicy | null): DictationPolicy {

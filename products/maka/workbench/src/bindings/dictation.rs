@@ -27,13 +27,14 @@ use maka_settings_native::dictation::{
     assets::{VoiceAssetManager, WHISPER_BASE_INT8_MODEL_ID, default_voice_assets_dir},
     local_asr::{
         LocalAsrBackendKind, LocalAsrRegistry, LocalWhisperEngine, WhisperAssetPaths,
-        inspect_local_asr_readiness, resolve_whisper_asset_paths_for_model,
-        resolve_whisper_asset_paths_for_model_checked, whisper_model_display_label,
+        inspect_local_asr_readiness, qwen3_asr_model_display_label,
+        resolve_whisper_asset_paths_for_model, resolve_whisper_asset_paths_for_model_checked,
+        whisper_model_display_label,
     },
     pipeline::StreamingPipelineConfig,
     qwen3_asr::{
-        Qwen3AsrAssetPaths, Qwen3AsrEngine, resolve_qwen3_asset_paths,
-        resolve_qwen3_asset_paths_checked,
+        Qwen3AsrAssetPaths, Qwen3AsrEngine, resolve_qwen3_asset_paths_for_model,
+        resolve_qwen3_asset_paths_for_model_checked,
     },
     silero_vad::VadSelectionPolicy,
     streaming::{
@@ -312,7 +313,7 @@ fn resolve_cached_local_engine_with_verifiers<VW, VQ>(
 ) -> Result<(VoiceAssetManager, CachedVoiceEngine), String>
 where
     VW: FnMut(&VoiceAssetManager, &str) -> Result<WhisperAssetPaths, String>,
-    VQ: FnMut(&VoiceAssetManager) -> Result<Qwen3AsrAssetPaths, String>,
+    VQ: FnMut(&VoiceAssetManager, &str) -> Result<Qwen3AsrAssetPaths, String>,
 {
     let registry = LocalAsrRegistry::builtin();
     let Some(descriptor) = registry.get(model_id) else {
@@ -320,7 +321,7 @@ where
     };
     let backend = descriptor.backend;
     let model_label = match backend {
-        LocalAsrBackendKind::CandleQwen3 => "Qwen3-ASR 0.6B",
+        LocalAsrBackendKind::CandleQwen3 => qwen3_asr_model_display_label(model_id),
         LocalAsrBackendKind::OnnxWhisper => whisper_model_display_label(model_id),
     };
 
@@ -396,7 +397,7 @@ where
         }
         LocalAsrBackendKind::CandleQwen3 => {
             // Fast path: stat-only metadata check (0 GGUF/tokenizer SHA-256 reads) against resident cache.
-            let fast_paths = resolve_qwen3_asset_paths_checked(&manager, false)
+            let fast_paths = resolve_qwen3_asset_paths_for_model_checked(&manager, model_id, false)
                 .map_err(|err| err.to_string())?;
             let fast_fingerprint = LocalEngineFingerprint::of_qwen3(model_id, &fast_paths)?;
             {
@@ -412,7 +413,7 @@ where
             }
 
             // Cold load or file change: verify SHA-256 digests once outside the cache lock.
-            let verified_paths = match verify_qwen3(&manager) {
+            let verified_paths = match verify_qwen3(&manager, model_id) {
                 Ok(paths) => paths,
                 Err(err) => {
                     evict_cache_if_not(cache, None);
@@ -421,7 +422,10 @@ where
             };
             let verified_fingerprint = LocalEngineFingerprint::of_qwen3(model_id, &verified_paths)?;
 
-            let engine = CachedVoiceEngine::CandleQwen3(Qwen3AsrEngine::from_paths(verified_paths));
+            let engine = CachedVoiceEngine::CandleQwen3(Qwen3AsrEngine::from_paths_for_model(
+                model_id,
+                verified_paths,
+            ));
             let replaced = {
                 let mut guard = cache
                     .lock()
@@ -449,8 +453,8 @@ fn resolve_cached_local_engine_with_verifier<V>(
 where
     V: FnMut(&VoiceAssetManager, &str) -> Result<WhisperAssetPaths, String>,
 {
-    resolve_cached_local_engine_with_verifiers(manager, model_id, cache, verify_paths, |mgr| {
-        resolve_qwen3_asset_paths(mgr).map_err(|err| err.to_string())
+    resolve_cached_local_engine_with_verifiers(manager, model_id, cache, verify_paths, |mgr, id| {
+        resolve_qwen3_asset_paths_for_model(mgr, id).map_err(|err| err.to_string())
     })
 }
 
@@ -470,7 +474,7 @@ async fn resolve_cached_local_engine(
             &model_id,
             local_engine_cache(),
             |mgr, id| resolve_whisper_asset_paths_for_model(mgr, id).map_err(|err| err.to_string()),
-            |mgr| resolve_qwen3_asset_paths(mgr).map_err(|err| err.to_string()),
+            |mgr, id| resolve_qwen3_asset_paths_for_model(mgr, id).map_err(|err| err.to_string()),
         )
     })
     .await
@@ -2268,9 +2272,9 @@ mod tests {
         let qwen_verify_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let qwen_verifier = |calls: &Arc<std::sync::atomic::AtomicUsize>| {
             let calls = Arc::clone(calls);
-            move |mgr: &VoiceAssetManager| {
+            move |mgr: &VoiceAssetManager, id: &str| {
                 calls.fetch_add(1, Ordering::SeqCst);
-                resolve_qwen3_asset_paths(mgr).map_err(|err| err.to_string())
+                resolve_qwen3_asset_paths_for_model(mgr, id).map_err(|err| err.to_string())
             }
         };
 
@@ -2495,5 +2499,195 @@ mod tests {
                     .any(|ev| ev["type"] == "final" && ev["text"] == "跨平台语音输入")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn qwen3_1_7b_missing_error_and_tier_switch_eviction_work() {
+        use maka_settings_native::dictation::assets::{
+            AssetError, AssetSource, QWEN3_ASR_0_6B_Q8_MODEL_ID, QWEN3_ASR_1_7B_CONFIG_ASSET_ID,
+            QWEN3_ASR_1_7B_CONFIG_RELATIVE_PATH, QWEN3_ASR_1_7B_MERGES_ASSET_ID,
+            QWEN3_ASR_1_7B_MERGES_RELATIVE_PATH, QWEN3_ASR_1_7B_Q8_GGUF_RELATIVE_PATH,
+            QWEN3_ASR_1_7B_Q8_GGUF_SHA256_RELATIVE_PATH, QWEN3_ASR_1_7B_Q8_MODEL_ID,
+            QWEN3_ASR_1_7B_VOCAB_ASSET_ID, QWEN3_ASR_1_7B_VOCAB_RELATIVE_PATH,
+            QWEN3_ASR_1_7B_WEIGHTS_1_ASSET_ID, QWEN3_ASR_1_7B_WEIGHTS_1_RELATIVE_PATH,
+            QWEN3_ASR_1_7B_WEIGHTS_2_ASSET_ID, QWEN3_ASR_1_7B_WEIGHTS_2_RELATIVE_PATH,
+            StagingWriter, VoiceAssetCatalog, VoiceAssetKind, VoiceAssetSpec,
+            qwen3_combined_source_sha256,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct NoopSource;
+        impl AssetSource for NoopSource {
+            fn fetch<'a>(
+                &'a self,
+                _: &'a VoiceAssetSpec,
+                _: StagingWriter,
+                _: tokio_util::sync::CancellationToken,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<StagingWriter, AssetError>> + Send + 'a,
+                >,
+            > {
+                Box::pin(async { Err(AssetError::DownloadFailed("unused".into())) })
+            }
+        }
+
+        let root = tempfile::TempDir::new().unwrap();
+        let write_file = |rel: &str, bytes: &[u8]| {
+            let full = root.path().join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, bytes).unwrap();
+        };
+
+        let empty_json = b"{}";
+        let empty_json_sha = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+        let newline = b"
+";
+        let newline_sha = "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b";
+        let s1_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+        let s2_sha = "2222222222222222222222222222222222222222222222222222222222222222";
+        let combined_sha = qwen3_combined_source_sha256(&[s1_sha, s2_sha]);
+
+        let make_spec = |id: &str, rel: &str, len: u64, sha: &str| VoiceAssetSpec {
+            id: id.into(),
+            kind: VoiceAssetKind::AsrModel,
+            display_name: id.into(),
+            version: "test".into(),
+            license: "Apache-2.0".into(),
+            relative_path: rel.into(),
+            download_url: format!("https://example.invalid/{id}"),
+            sha256: sha.into(),
+            expected_bytes: len,
+            platform: None,
+            archive_extract: None,
+        };
+
+        let catalog = VoiceAssetCatalog::from_specs([
+            make_spec(
+                QWEN3_ASR_1_7B_CONFIG_ASSET_ID,
+                QWEN3_ASR_1_7B_CONFIG_RELATIVE_PATH,
+                empty_json.len() as u64,
+                empty_json_sha,
+            ),
+            make_spec(
+                QWEN3_ASR_1_7B_VOCAB_ASSET_ID,
+                QWEN3_ASR_1_7B_VOCAB_RELATIVE_PATH,
+                empty_json.len() as u64,
+                empty_json_sha,
+            ),
+            make_spec(
+                QWEN3_ASR_1_7B_MERGES_ASSET_ID,
+                QWEN3_ASR_1_7B_MERGES_RELATIVE_PATH,
+                newline.len() as u64,
+                newline_sha,
+            ),
+            make_spec(
+                QWEN3_ASR_1_7B_WEIGHTS_1_ASSET_ID,
+                QWEN3_ASR_1_7B_WEIGHTS_1_RELATIVE_PATH,
+                128,
+                s1_sha,
+            ),
+            make_spec(
+                QWEN3_ASR_1_7B_WEIGHTS_2_ASSET_ID,
+                QWEN3_ASR_1_7B_WEIGHTS_2_RELATIVE_PATH,
+                64,
+                s2_sha,
+            ),
+        ])
+        .unwrap();
+
+        let make_manager = || {
+            VoiceAssetManager::new(
+                root.path().to_path_buf(),
+                catalog.clone(),
+                Arc::new(NoopSource),
+            )
+        };
+        let cache = Mutex::new(None);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let verifier = |c: &Arc<AtomicUsize>| {
+            let c = Arc::clone(c);
+            move |mgr: &VoiceAssetManager, id: &str| {
+                c.fetch_add(1, Ordering::SeqCst);
+                resolve_qwen3_asset_paths_for_model(mgr, id).map_err(|err| err.to_string())
+            }
+        };
+
+        let missing_err = resolve_cached_local_engine_with_verifiers(
+            make_manager(),
+            QWEN3_ASR_1_7B_Q8_MODEL_ID,
+            &cache,
+            |mgr, id| resolve_whisper_asset_paths_for_model(mgr, id).map_err(|e| e.to_string()),
+            verifier(&calls),
+        )
+        .err()
+        .expect("uninstalled 1.7B must fail fast");
+        assert!(
+            missing_err.contains("Qwen3-ASR 1.7B"),
+            "missing error must name 1.7B tier: {missing_err}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Build minimal valid GGUF header stamped with combined 1.7B source SHA-256.
+        let mut gguf = Vec::new();
+        gguf.extend_from_slice(b"GGUF");
+        gguf.extend_from_slice(&3u32.to_le_bytes());
+        gguf.extend_from_slice(&1u64.to_le_bytes());
+        gguf.extend_from_slice(&3u64.to_le_bytes());
+        let write_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        for (k, v) in [
+            ("general.architecture", "qwen3_asr"),
+            ("qwen3_asr.quant_preset", "q8_0"),
+            ("qwen3_asr.source_sha256", combined_sha.as_str()),
+        ] {
+            write_str(&mut gguf, k);
+            gguf.extend_from_slice(&8u32.to_le_bytes());
+            write_str(&mut gguf, v);
+        }
+        write_str(&mut gguf, "thinker.model.embed_tokens.weight");
+        gguf.extend_from_slice(&2u32.to_le_bytes());
+        gguf.extend_from_slice(&2u64.to_le_bytes());
+        gguf.extend_from_slice(&32u64.to_le_bytes());
+        gguf.extend_from_slice(&8u32.to_le_bytes());
+        gguf.extend_from_slice(&0u64.to_le_bytes());
+        while gguf.len() % 32 != 0 {
+            gguf.push(0);
+        }
+        gguf.extend_from_slice(&[0u8; 68]);
+
+        write_file(QWEN3_ASR_1_7B_CONFIG_RELATIVE_PATH, empty_json);
+        write_file(QWEN3_ASR_1_7B_VOCAB_RELATIVE_PATH, empty_json);
+        write_file(QWEN3_ASR_1_7B_MERGES_RELATIVE_PATH, newline);
+        write_file(QWEN3_ASR_1_7B_Q8_GGUF_RELATIVE_PATH, &gguf);
+        let gguf_sha = make_manager()
+            .verify(QWEN3_ASR_1_7B_WEIGHTS_1_ASSET_ID)
+            .unwrap()
+            .sha256;
+        write_file(
+            QWEN3_ASR_1_7B_Q8_GGUF_SHA256_RELATIVE_PATH,
+            format!(
+                "{gguf_sha}
+"
+            )
+            .as_bytes(),
+        );
+
+        let (_, eng1) = resolve_cached_local_engine_with_verifiers(
+            make_manager(),
+            QWEN3_ASR_1_7B_Q8_MODEL_ID,
+            &cache,
+            |mgr, id| resolve_whisper_asset_paths_for_model(mgr, id).map_err(|e| e.to_string()),
+            verifier(&calls),
+        )
+        .expect("1.7B engine resolution must succeed");
+        assert_eq!(eng1.engine_id(), QWEN3_ASR_1_7B_Q8_MODEL_ID);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Switching target back to 0.6B must evict cached 1.7B engine.
+        evict_cache_if_not(&cache, Some(QWEN3_ASR_0_6B_Q8_MODEL_ID));
+        assert!(cache.lock().unwrap().is_none());
     }
 }

@@ -515,6 +515,71 @@ impl DictationTestHost {
                         "error": null
                     },
                     {
+                        "id": "qwen3-asr-1.7b-config",
+                        "kind": "asr_model",
+                        "displayName": "Qwen3-ASR 1.7B Config",
+                        "version": "qwen3-asr-1.7b-7278e1e7",
+                        "license": "Apache-2.0",
+                        "expectedBytes": 6_194u64,
+                        "installedBytes": 0u64,
+                        "downloadedBytes": 0u64,
+                        "state": "not_installed",
+                        "verified": false,
+                        "error": null
+                    },
+                    {
+                        "id": "qwen3-asr-1.7b-vocab",
+                        "kind": "asr_model",
+                        "displayName": "Qwen3-ASR 1.7B Vocabulary",
+                        "version": "qwen3-asr-1.7b-7278e1e7",
+                        "license": "Apache-2.0",
+                        "expectedBytes": 2_776_833u64,
+                        "installedBytes": 0u64,
+                        "downloadedBytes": 0u64,
+                        "state": "not_installed",
+                        "verified": false,
+                        "error": null
+                    },
+                    {
+                        "id": "qwen3-asr-1.7b-merges",
+                        "kind": "asr_model",
+                        "displayName": "Qwen3-ASR 1.7B BPE Merges",
+                        "version": "qwen3-asr-1.7b-7278e1e7",
+                        "license": "Apache-2.0",
+                        "expectedBytes": 1_671_853u64,
+                        "installedBytes": 0u64,
+                        "downloadedBytes": 0u64,
+                        "state": "not_installed",
+                        "verified": false,
+                        "error": null
+                    },
+                    {
+                        "id": "qwen3-asr-1.7b-weights-1",
+                        "kind": "asr_model",
+                        "displayName": "Qwen3-ASR 1.7B Weights (Part 1)",
+                        "version": "qwen3-asr-1.7b-7278e1e7",
+                        "license": "Apache-2.0",
+                        "expectedBytes": 4_220_320_824u64,
+                        "installedBytes": 0u64,
+                        "downloadedBytes": 0u64,
+                        "state": "not_installed",
+                        "verified": false,
+                        "error": null
+                    },
+                    {
+                        "id": "qwen3-asr-1.7b-weights-2",
+                        "kind": "asr_model",
+                        "displayName": "Qwen3-ASR 1.7B Weights (Part 2)",
+                        "version": "qwen3-asr-1.7b-7278e1e7",
+                        "license": "Apache-2.0",
+                        "expectedBytes": 478_200_688u64,
+                        "installedBytes": 0u64,
+                        "downloadedBytes": 0u64,
+                        "state": "not_installed",
+                        "verified": false,
+                        "error": null
+                    },
+                    {
                         "id": "onnxruntime",
                         "kind": "onnx_runtime",
                         "displayName": "ONNX Runtime",
@@ -1918,5 +1983,71 @@ fn download_local_model_cta_navigates_to_connections_and_highlights_builtin_loca
     app.press("role:button[Download local model]").unwrap();
     app.wait_for("text:Built-in Local Models").unwrap();
     app.wait_for("id:settings-highlight-builtin-local-models")
+        .unwrap();
+}
+
+#[test]
+fn dictation_settings_qwen3_1_7b_flagship_tier_selects_and_distinguishes_metal_and_cpu() {
+    // 1. Apple Silicon Metal GPU view: switch from 0.6B to 1.7B flagship tier
+    let metal_state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("qwen3-17b-metal-ui:".into()),
+        revision: 1,
+        target_is_local: true,
+        target_local_model_id: Some("qwen3-asr-0.6b-q8".into()),
+        qwen3_acceleration: Some("metal".into()),
+        ..Default::default()
+    }));
+    let mut metal_app = dictation_settings_app(Arc::clone(&metal_state));
+    metal_app.wait_for("text:Enable dictation").unwrap();
+    metal_app.press("role:switch[Enable dictation]").unwrap();
+    metal_app.wait_for("text:Qwen3-ASR 0.6B (Q8_0)").unwrap();
+    metal_app.wait_for("text:Qwen3-ASR 1.7B (Q8_0)").unwrap();
+    metal_app
+        .wait_for(
+            "text:Apple Silicon Metal GPU (~4.38 GB download, ~2.3 GB on disk) · Not installed",
+        )
+        .unwrap();
+
+    metal_app.press("label:Local model").unwrap();
+    metal_app
+        .wait_for("text:Qwen3-ASR 1.7B (Apple Silicon GPU · Highest accuracy)")
+        .unwrap();
+    metal_app
+        .press("text:Qwen3-ASR 1.7B (Apple Silicon GPU · Highest accuracy)")
+        .unwrap();
+    metal_app
+        .wait_for(
+            "text:Flagship highest-accuracy offline recognition accelerated by Apple Silicon Metal GPU.",
+        )
+        .unwrap();
+    assert_eq!(
+        metal_state.lock().unwrap().target_local_model_id.as_deref(),
+        Some("qwen3-asr-1.7b-q8")
+    );
+
+    // 2. Cross-platform CPU view (Windows / Linux / Intel Mac)
+    let cpu_state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("qwen3-17b-cpu-ui:".into()),
+        revision: 1,
+        target_is_local: true,
+        target_local_model_id: Some("qwen3-asr-1.7b-q8".into()),
+        qwen3_acceleration: Some("cpu".into()),
+        ..Default::default()
+    }));
+    let mut cpu_app = dictation_settings_app_for_os(cpu_state, Os::Windows);
+    cpu_app.wait_for("text:Enable dictation").unwrap();
+    cpu_app.press("role:switch[Enable dictation]").unwrap();
+    cpu_app
+        .wait_for("text:Qwen3-ASR 1.7B (CPU · Highest accuracy, slower)")
+        .unwrap();
+    cpu_app
+        .wait_for(
+            "text:Flagship highest-accuracy cross-platform CPU offline recognition. Much slower on CPU; 16 GB RAM recommended.",
+        )
+        .unwrap();
+    cpu_app
+        .wait_for(
+            "text:Cross-platform CPU (~4.38 GB download, ~2.3 GB on disk · slower, 16 GB RAM recommended) · Not installed",
+        )
         .unwrap();
 }

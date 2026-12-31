@@ -39,10 +39,16 @@ import {
   decodePolishModelChoice,
   DEFAULT_LOCAL_VOICE_MODEL_ID,
   defaultLanguagePlaceholder,
+  hasQwen3Asr17bAssets,
   hasQwen3AsrAssets,
   isOnnxWhisperModelId,
+  QWEN3_ASR_1_7B_BUNDLE_IDS,
+  QWEN3_ASR_1_7B_LOCAL_VOICE_MODEL_ID,
   QWEN3_ASR_BUNDLE_IDS,
   QWEN3_ASR_LOCAL_VOICE_MODEL_ID,
+  qwen3_1_7bAssetDescriptionKey,
+  qwen3_1_7bModelDescriptionKey,
+  qwen3_1_7bModelOptionTitleKey,
   qwen3AssetDescriptionKey,
   qwen3ModelDescriptionKey,
   qwen3ModelOptionTitleKey,
@@ -460,6 +466,7 @@ export function DictationSettings(props: {
 
   const selectedLocalModelId = () => selectedLocalVoiceModelId(policy().target);
   const qwen3Supported = () => hasQwen3AsrAssets(voiceAssets());
+  const qwen3_1_7bSupported = () => hasQwen3Asr17bAssets(voiceAssets());
   const qwen3Acceleration = () => resolveQwen3Acceleration(voiceAssets());
 
   const localModelChoices = () => {
@@ -479,11 +486,20 @@ export function DictationSettings(props: {
         title: tr(qwen3ModelOptionTitleKey(qwen3Acceleration())),
       });
     }
+    if (qwen3_1_7bSupported() || selectedLocalModelId() === QWEN3_ASR_1_7B_LOCAL_VOICE_MODEL_ID) {
+      list.push({
+        value: QWEN3_ASR_1_7B_LOCAL_VOICE_MODEL_ID,
+        title: tr(qwen3_1_7bModelOptionTitleKey(qwen3Acceleration())),
+      });
+    }
     return list;
   };
 
   const localModelDescription = () => {
     const modelId = selectedLocalModelId();
+    if (modelId === QWEN3_ASR_1_7B_LOCAL_VOICE_MODEL_ID) {
+      return tr(qwen3_1_7bModelDescriptionKey(qwen3Acceleration()));
+    }
     if (modelId === QWEN3_ASR_LOCAL_VOICE_MODEL_ID) {
       return tr(qwen3ModelDescriptionKey(qwen3Acceleration()));
     }
@@ -534,6 +550,13 @@ export function DictationSettings(props: {
   const qwen3Group = (): SummarizedAssetGroup => {
     const items = (voiceAssets()?.assets ?? []).filter((item) =>
       (QWEN3_ASR_BUNDLE_IDS as readonly string[]).includes(item.id),
+    );
+    return summarizeVoiceAssetGroup(items);
+  };
+
+  const qwen3_1_7bGroup = (): SummarizedAssetGroup => {
+    const items = (voiceAssets()?.assets ?? []).filter((item) =>
+      (QWEN3_ASR_1_7B_BUNDLE_IDS as readonly string[]).includes(item.id),
     );
     return summarizeVoiceAssetGroup(items);
   };
@@ -1252,6 +1275,7 @@ export function DictationSettings(props: {
 
                 <SettingsRow
                   label={tr('Whisper Base (INT8)')}
+                  tabularNums
                   description={joinMeta(
                     whisperGroup().state === 'not_installed'
                       ? tr('Multilingual on-device recognition (~153 MB).')
@@ -1336,6 +1360,7 @@ export function DictationSettings(props: {
 
                 <SettingsRow
                   label={tr('Whisper Small (INT8)')}
+                  tabularNums
                   description={joinMeta(
                     whisperSmallGroup().state === 'not_installed'
                       ? tr('Balanced high-quality multilingual on-device recognition (~358 MB).')
@@ -1428,6 +1453,7 @@ export function DictationSettings(props: {
                 <If when={qwen3Supported()}>
                   <SettingsRow
                     label={tr('Qwen3-ASR 0.6B (Q8_0)')}
+                    tabularNums
                     description={joinMeta(
                       tr(
                         qwen3AssetDescriptionKey(
@@ -1521,9 +1547,114 @@ export function DictationSettings(props: {
                   />
                 </If>
 
+                <If when={qwen3_1_7bSupported()}>
+                  <SettingsRow
+                    label={tr('Qwen3-ASR 1.7B (Q8_0)')}
+                    tabularNums
+                    description={joinMeta(
+                      tr(
+                        qwen3_1_7bAssetDescriptionKey(
+                          qwen3Acceleration(),
+                          qwen3_1_7bGroup().state === 'not_installed',
+                        ),
+                      ),
+                      formatAssetStatus(qwen3_1_7bGroup()),
+                    )}
+                    trailing={
+                      <If
+                        when={
+                          qwen3_1_7bGroup().state === 'downloading' ||
+                          assetsController.installingId() === QWEN3_ASR_1_7B_LOCAL_VOICE_MODEL_ID
+                        }
+                        else={
+                          <If
+                            when={qwen3_1_7bGroup().state === 'installed'}
+                            else={
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  gap: 8,
+                                }}
+                              >
+                                <If
+                                  when={
+                                    qwen3_1_7bGroup().state === 'partial' ||
+                                    qwen3_1_7bGroup().installedBytes > 0
+                                  }
+                                >
+                                  <SettingsButton
+                                    label={tr('Remove')}
+                                    tone="danger"
+                                    disabled={busy()}
+                                    loading={
+                                      assetsController.removingId() ===
+                                      QWEN3_ASR_1_7B_LOCAL_VOICE_MODEL_ID
+                                    }
+                                    onPress={() =>
+                                      void assetsController.remove(
+                                        QWEN3_ASR_1_7B_LOCAL_VOICE_MODEL_ID,
+                                      )
+                                    }
+                                  />
+                                </If>
+                                <SettingsButton
+                                  label={
+                                    qwen3_1_7bGroup().state === 'corrupted'
+                                      ? tr('Reinstall')
+                                      : tr('Install')
+                                  }
+                                  tone={
+                                    selectedLocalModelId() === QWEN3_ASR_1_7B_LOCAL_VOICE_MODEL_ID
+                                      ? 'primary'
+                                      : undefined
+                                  }
+                                  disabled={busy()}
+                                  onPress={() =>
+                                    void assetsController.install(
+                                      QWEN3_ASR_1_7B_LOCAL_VOICE_MODEL_ID,
+                                    )
+                                  }
+                                />
+                              </View>
+                            }
+                          >
+                            <SettingsButton
+                              label={tr('Remove')}
+                              tone="danger"
+                              disabled={busy()}
+                              loading={
+                                assetsController.removingId() ===
+                                QWEN3_ASR_1_7B_LOCAL_VOICE_MODEL_ID
+                              }
+                              onPress={() =>
+                                void assetsController.remove(QWEN3_ASR_1_7B_LOCAL_VOICE_MODEL_ID)
+                              }
+                            />
+                          </If>
+                        }
+                      >
+                        <SettingsButton
+                          label={tr('Cancel')}
+                          disabled={
+                            !assetsController.canCancel(QWEN3_ASR_1_7B_LOCAL_VOICE_MODEL_ID)
+                          }
+                          loading={
+                            assetsController.cancellingId() === QWEN3_ASR_1_7B_LOCAL_VOICE_MODEL_ID
+                          }
+                          onPress={() =>
+                            void assetsController.cancel(QWEN3_ASR_1_7B_LOCAL_VOICE_MODEL_ID)
+                          }
+                        />
+                      </If>
+                    }
+                  />
+                </If>
+
                 <If when={showOrtRuntimeRow()}>
                   <SettingsRow
                     label={tr('ONNX Runtime')}
+                    tabularNums
                     description={ortRuntimeDescription()}
                     trailing={
                       <If
@@ -1602,6 +1733,7 @@ export function DictationSettings(props: {
 
                 <SettingsRow
                   label={tr('Disk usage')}
+                  tabularNums
                   description={joinMeta(
                     tr('Local voice storage used on this device.'),
                     formatBytes(voiceAssets()?.totalDiskBytes ?? 0),

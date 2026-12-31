@@ -5503,5 +5503,14 @@
   "No models were discovered from this endpoint. You can add a model manually.": "No se detectaron modelos automáticamente en este punto de conexión. Puedes añadir un modelo manualmente.",
   "Optional path or WebSocket URL": "Ruta opcional o URL de WebSocket",
   "Realtime endpoint": "Punto de conexión en tiempo real",
-  "Show all providers": "Mostrar todos los proveedores"
+  "Show all providers": "Mostrar todos los proveedores",
+  "Qwen3-ASR 1.7B (Q8_0)": "Qwen3-ASR 1.7B (Q8_0)",
+  "Qwen3-ASR 1.7B (Apple Silicon GPU · Highest accuracy)": "Qwen3-ASR 1.7B (GPU Apple Silicon · Máxima precisión)",
+  "Qwen3-ASR 1.7B (CPU · Highest accuracy, slower)": "Qwen3-ASR 1.7B (CPU · Máxima precisión, más lento)",
+  "Flagship highest-accuracy offline recognition accelerated by Apple Silicon Metal GPU.": "Reconocimiento sin conexión de máxima precisión acelerado por la GPU Metal de Apple Silicon.",
+  "Flagship highest-accuracy cross-platform CPU offline recognition. Much slower on CPU; 16 GB RAM recommended.": "Reconocimiento sin conexión multiplataforma de máxima precisión en CPU. Mucho más lento en CPU; se recomiendan 16 GB de RAM.",
+  "Apple Silicon Metal GPU (~4.38 GB download, ~2.3 GB on disk)": "GPU Metal de Apple Silicon (~4,38 GB de descarga, ~2,3 GB en disco)",
+  "Apple Silicon Metal GPU highest-accuracy recognition": "Reconocimiento de máxima precisión en GPU Metal de Apple Silicon",
+  "Cross-platform CPU (~4.38 GB download, ~2.3 GB on disk · slower, 16 GB RAM recommended)": "CPU multiplataforma (~4,38 GB de descarga, ~2,3 GB en disco · más lento, 16 GB de RAM recomendados)",
+  "Cross-platform CPU highest-accuracy recognition (slower, 16 GB RAM recommended)": "Reconocimiento de máxima precisión en CPU multiplataforma (más lento, 16 GB de RAM recomendados)"
 }
