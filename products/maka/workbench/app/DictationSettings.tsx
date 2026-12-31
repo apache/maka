@@ -791,11 +791,14 @@ export function DictationSettings(props: {
   } | null => {
     if (!isLocalMode() || !polishPolicy().enabled) return null;
     const target = polishTarget();
+    const isFollowingDefault =
+      polishPolicy().connectionId === null || polishPolicy().modelId === null;
     const localAction = resolveLocalDictationPolishAction({
       isLocalMode: isLocalMode(),
       polishEnabled: Boolean(polishPolicy().enabled),
       polishTarget: target,
       voiceAssetsStatus: assetsController.status(),
+      isFollowingDefault,
     });
     const resolvedAction =
       localAction?.kind === 'use_installed'
@@ -831,6 +834,7 @@ export function DictationSettings(props: {
         message: tr(
           'Audio and transcript polishing both run locally on this device. Nothing leaves your machine.',
         ),
+        action: resolvedAction,
       };
     }
     if (target.isLoopback) {

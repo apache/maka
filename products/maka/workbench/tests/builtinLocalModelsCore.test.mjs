@@ -473,6 +473,78 @@ test('pickRecommendedInstalledBuiltinModel and resolveLocalDictationPolishAction
     },
   );
 
+  // Following default when the active built-in local target is 4B on CPU-only must NOT
+  // short-circuit on isBuiltinLocal/isLoopback: offer switching to installed 0.6B Fast,
+  // or downloading 0.6B Fast when only 4B is installed; explicit 4B selection stays respected.
+  const builtin4bTarget = {
+    connectionId: 'conn-local-1',
+    connectionName: 'Built-in Local',
+    providerName: 'builtin-local',
+    modelId: QWEN3_4B_Q4KM_ASSET_ID,
+    isLoopback: true,
+    isBuiltinLocal: true,
+  };
+  assert.deepEqual(
+    resolveLocalDictationPolishAction({
+      isLocalMode: true,
+      polishEnabled: true,
+      polishTarget: builtin4bTarget,
+      voiceAssetsStatus: cpuWithFastInstalled,
+      isFollowingDefault: true,
+    }),
+    {
+      kind: 'use_installed',
+      connectionId: 'conn-local-1',
+      modelId: QWEN3_0_6B_Q4KM_ASSET_ID,
+      displayName: 'Qwen3 0.6B (Fast)',
+    },
+  );
+  assert.deepEqual(
+    resolveLocalDictationPolishAction({
+      isLocalMode: true,
+      polishEnabled: true,
+      polishTarget: builtin4bTarget,
+      voiceAssetsStatus: cpuOnlyWith4bAnd17b,
+      isFollowingDefault: true,
+    }),
+    { kind: 'download_local' },
+  );
+  assert.equal(
+    resolveLocalDictationPolishAction({
+      isLocalMode: true,
+      polishEnabled: true,
+      polishTarget: builtin4bTarget,
+      voiceAssetsStatus: cpuOnlyWith4bAnd17b,
+      isFollowingDefault: false,
+    }),
+    null,
+  );
+  // Metal GPU following default 4B is already suitable -> no extra CTA.
+  assert.equal(
+    resolveLocalDictationPolishAction({
+      isLocalMode: true,
+      polishEnabled: true,
+      polishTarget: builtin4bTarget,
+      voiceAssetsStatus: baseStatus,
+      isFollowingDefault: true,
+    }),
+    null,
+  );
+  // CPU-only following default 0.6B Fast is already suitable -> no extra CTA.
+  assert.equal(
+    resolveLocalDictationPolishAction({
+      isLocalMode: true,
+      polishEnabled: true,
+      polishTarget: {
+        ...builtin4bTarget,
+        modelId: QWEN3_0_6B_Q4KM_ASSET_ID,
+      },
+      voiceAssetsStatus: cpuWithFastInstalled,
+      isFollowingDefault: true,
+    }),
+    null,
+  );
+
   // Before status loads (null) or when outside local mode / polish off -> null (no flash).
   assert.equal(
     resolveLocalDictationPolishAction({

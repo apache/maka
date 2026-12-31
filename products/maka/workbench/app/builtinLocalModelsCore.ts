@@ -164,6 +164,13 @@ export type LocalDictationPolishAction =
  *   with custom dictionary prompts; larger tiers remain available for regular chats
  *   and offline Q&A without steering dictation polish into timeouts.
  */
+function inferBuiltinLocalModelTier(modelId: string): BuiltinLocalModelTier | null {
+  if (modelId === QWEN3_0_6B_Q4KM_ASSET_ID) return 'fast';
+  if (modelId === QWEN3_1_7B_Q4KM_ASSET_ID) return 'balanced';
+  if (modelId === QWEN3_4B_Q4KM_ASSET_ID) return 'quality';
+  return null;
+}
+
 export function isModelSuitableForDictationPolish(
   tierKey: BuiltinLocalModelTier | null,
   acceleration: LocalLlmAcceleration | null,
@@ -211,9 +218,28 @@ export function resolveLocalDictationPolishAction(input: {
   polishEnabled: boolean;
   polishTarget: DictationStatus['polishTarget'] | null;
   voiceAssetsStatus: VoiceAssetsStatus | null;
+  isFollowingDefault?: boolean;
 }): LocalDictationPolishAction | null {
   if (!input.isLocalMode || !input.polishEnabled) return null;
-  if (input.polishTarget?.isBuiltinLocal || input.polishTarget?.isLoopback) {
+  if (input.polishTarget?.isBuiltinLocal) {
+    if (!input.isFollowingDefault) {
+      return null;
+    }
+    const acceleration = resolveLocalLlmAcceleration(input.voiceAssetsStatus);
+    if (!acceleration) {
+      return null;
+    }
+    const targetView = extractBuiltinLocalModelViews(input.voiceAssetsStatus).find(
+      (item) => item.id === input.polishTarget?.modelId,
+    );
+    const targetTier =
+      targetView?.tierKey ?? inferBuiltinLocalModelTier(input.polishTarget.modelId);
+    if (targetTier === null || isModelSuitableForDictationPolish(targetTier, acceleration)) {
+      return null;
+    }
+    // Following default on an unsuitable built-in local tier (e.g., 4B on CPU-only):
+    // fall through so the notice offers switching to an installed fast tier or downloading one.
+  } else if (input.polishTarget?.isLoopback) {
     return null;
   }
   const installed = pickRecommendedInstalledBuiltinModel(input.voiceAssetsStatus);

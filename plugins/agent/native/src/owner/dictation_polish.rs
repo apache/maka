@@ -235,6 +235,39 @@ pub fn accept_sample_output(raw_text: &str, output: &SampleOutput) -> DictationP
     }
 }
 
+/// Resolves which model ID on the built-in local connection should be used when
+/// dictation polish follows the default chat model.
+///
+/// If the default chat tier is suitable for the detected hardware backend, keeps it.
+/// Otherwise (e.g. Qwen3-4B or 1.7B on CPU-only), routes to an already-enabled
+/// hardware-suitable tier (such as Qwen3-0.6B) on the same connection, or returns
+/// `None` to skip polishing immediately without burning the 12s timeout budget.
+fn resolve_default_builtin_local_polish_model(
+    default_model_id: &str,
+    enabled_model_ids: &[String],
+    gpu_accelerated: bool,
+) -> Option<String> {
+    let Some(entry) = maka_providers::builtin_local::builtin_local_model_entry(default_model_id)
+    else {
+        return Some(default_model_id.to_owned());
+    };
+    if maka_providers::builtin_local::is_recommended_for_dictation_polish(
+        entry.tier,
+        gpu_accelerated,
+    ) {
+        return Some(default_model_id.to_owned());
+    }
+    maka_providers::builtin_local::BUILTIN_LOCAL_MODELS
+        .iter()
+        .find(|candidate| {
+            maka_providers::builtin_local::is_recommended_for_dictation_polish(
+                candidate.tier,
+                gpu_accelerated,
+            ) && enabled_model_ids.iter().any(|id| id == candidate.id)
+        })
+        .map(|candidate| candidate.id.to_owned())
+}
+
 impl Owner {
     /// Resolves the explicit polish model target (or configured default chat model).
     /// Never silently falls back to an unrelated connection when no default is set.
@@ -242,6 +275,22 @@ impl Owner {
         &self,
         configured_connection_id: Option<&str>,
         configured_model_id: Option<&str>,
+    ) -> Option<ModelSelection> {
+        let gpu_accelerated = maka_model::local::detect_acceleration_mode()
+            == maka_model::local::LocalAccelerationMode::MetalGpu;
+        self.resolve_polish_model_selection_for_hardware(
+            configured_connection_id,
+            configured_model_id,
+            gpu_accelerated,
+        )
+        .await
+    }
+
+    async fn resolve_polish_model_selection_for_hardware(
+        &self,
+        configured_connection_id: Option<&str>,
+        configured_model_id: Option<&str>,
+        gpu_accelerated: bool,
     ) -> Option<ModelSelection> {
         if let (Some(connection_id), Some(model_id)) =
             (configured_connection_id, configured_model_id)
@@ -255,6 +304,42 @@ impl Owner {
         }
         let summaries = self.configuration.connection_summaries().await.ok()?;
         let default_target = summaries.default_target?;
+        if let Ok(Some(observation)) = self
+            .configuration
+            .observe_enabled_connection(default_target.connection_id.clone())
+            .await
+            && observation.connection.provider.package_id == maka_providers::builtin_local::ID
+            && observation.connection.provider.name == maka_providers::builtin_local::NAME
+        {
+            let Some(resolved_model_id) = resolve_default_builtin_local_polish_model(
+                &default_target.model_id,
+                &observation.connection.enabled_model_ids,
+                gpu_accelerated,
+            ) else {
+                tracing::info!(
+                    stage = "dictation_polish",
+                    default_model_id = %default_target.model_id,
+                    gpu_accelerated,
+                    "Default built-in local model is unsuitable for CPU dictation polish and no fast tier is installed; skipping polish"
+                );
+                return None;
+            };
+            if resolved_model_id != default_target.model_id {
+                tracing::info!(
+                    stage = "dictation_polish",
+                    default_model_id = %default_target.model_id,
+                    fallback_model_id = %resolved_model_id,
+                    gpu_accelerated,
+                    "Routing follow-default dictation polish from slow built-in local tier to installed fast tier"
+                );
+            }
+            return Some(ModelSelection {
+                host_root_id: None,
+                service_tier: None,
+                connection_id: default_target.connection_id,
+                model_id: resolved_model_id,
+            });
+        }
         Some(ModelSelection {
             host_root_id: None,
             service_tier: None,
@@ -606,6 +691,161 @@ mod tests {
             default_acc.into_text(),
             "Cleaning up the transcript... Draft note: 请帮我运行 Maka 测试。"
         );
+    }
+
+    #[tokio::test]
+    async fn cpu_default_4b_falls_back_to_installed_fast_skips_when_missing_and_respects_explicit_override()
+     {
+        use crate::owner::settings_test_support::Boundary;
+        use maka_agent_facts::configuration::{
+            CatalogMutationResult, ConnectionCatalogEntryDraft, CreateCatalogConnectionInput,
+            UpdateCatalogConnectionInput,
+        };
+        use maka_agent_facts::provider::Identity as ProviderIdentity;
+        use maka_mock_ai::MockAiBuilder;
+        use maka_plugin_core::scope::Scope as ProviderScope;
+
+        let model_0_6b = maka_providers::builtin_local::QWEN3_0_6B_MODEL_ID;
+        let model_4b = maka_providers::builtin_local::QWEN3_4B_MODEL_ID;
+
+        // Pure helper sanity assertions.
+        assert_eq!(
+            resolve_default_builtin_local_polish_model(
+                model_4b,
+                &[model_0_6b.into(), model_4b.into()],
+                false,
+            ),
+            Some(model_0_6b.into())
+        );
+        assert_eq!(
+            resolve_default_builtin_local_polish_model(model_4b, &[model_4b.into()], false),
+            None
+        );
+        assert_eq!(
+            resolve_default_builtin_local_polish_model(model_4b, &[model_4b.into()], true),
+            Some(model_4b.into())
+        );
+
+        let mock = MockAiBuilder::new().start().await.expect("start mock");
+        let boundary = Boundary::open(mock, false).await;
+        let snap = boundary.config.catalog().await.expect("catalog");
+        let created = boundary
+            .config
+            .create_connection(CreateCatalogConnectionInput {
+                expected_catalog_revision: snap.revision,
+                connection: ConnectionCatalogEntryDraft {
+                    slug: maka_providers::builtin_local::CONNECTION_SLUG.into(),
+                    name: maka_providers::builtin_local::CONNECTION_NAME.into(),
+                    provider: ProviderIdentity {
+                        scope: ProviderScope::Profile,
+                        package_id: maka_providers::builtin_local::ID.into(),
+                        entry_id: maka_providers::builtin_local::ID.into(),
+                        name: maka_providers::builtin_local::NAME.into(),
+                    },
+                    configuration: serde_json::json!({
+                        "baseUrl": maka_providers::builtin_local::BASE_URL,
+                    }),
+                    enabled: true,
+                    enabled_model_ids: vec![model_0_6b.into(), model_4b.into()],
+                    model_overrides: None,
+                    request_body_overlay: None,
+                },
+            })
+            .await
+            .expect("create builtin-local connection");
+        let (conn_basis, catalog_rev) = match created {
+            CatalogMutationResult::Committed {
+                catalog_revision,
+                connection: Some(basis),
+                ..
+            } => (basis, catalog_revision),
+            other => panic!("unexpected create_connection result: {other:?}"),
+        };
+
+        // Set Qwen3-4B as the default chat model.
+        assert!(matches!(
+            boundary
+                .config
+                .set_default_target(
+                    serde_json::from_value(serde_json::json!({
+                        "expectedCatalogRevision": catalog_rev,
+                        "target": {
+                            "connectionId": conn_basis.connection_id,
+                            "modelId": model_4b
+                        }
+                    }))
+                    .expect("default target input"),
+                )
+                .await
+                .expect("set default target"),
+            CatalogMutationResult::Committed { .. }
+        ));
+
+        // 1) CPU + follow-default (None, None) + both 0.6B and 4B installed -> routes to 0.6B
+        //    while leaving default chat model untouched at 4B.
+        let cpu_fallback = boundary
+            .owner
+            .resolve_polish_model_selection_for_hardware(None, None, false)
+            .await
+            .expect("should route to installed fast tier");
+        assert_eq!(cpu_fallback.connection_id, conn_basis.connection_id);
+        assert_eq!(cpu_fallback.model_id, model_0_6b);
+        let default_after = boundary
+            .config
+            .connection_summaries()
+            .await
+            .expect("summaries")
+            .default_target
+            .expect("default target");
+        assert_eq!(default_after.model_id, model_4b);
+
+        // Remove 0.6B from the builtin-local connection so only 4B remains installed.
+        let updated = boundary
+            .config
+            .update_connection(UpdateCatalogConnectionInput {
+                expected: conn_basis.clone(),
+                changes: serde_json::from_value(serde_json::json!({
+                    "enabledModelIds": [model_4b]
+                }))
+                .expect("connection update payload"),
+            })
+            .await
+            .expect("update builtin-local connection");
+        assert!(matches!(updated, CatalogMutationResult::Committed { .. }));
+
+        // 2) CPU + follow-default + only 4B installed -> returns None (skips immediately).
+        let cpu_skip = boundary
+            .owner
+            .resolve_polish_model_selection_for_hardware(None, None, false)
+            .await;
+        assert!(
+            cpu_skip.is_none(),
+            "CPU follow-default with only 4B installed must skip polish immediately"
+        );
+
+        // 3) CPU + explicit override to 4B -> still honors the user's explicit selection.
+        let cpu_explicit = boundary
+            .owner
+            .resolve_polish_model_selection_for_hardware(
+                Some(&conn_basis.connection_id),
+                Some(model_4b),
+                false,
+            )
+            .await
+            .expect("explicit polish override must be respected");
+        assert_eq!(cpu_explicit.connection_id, conn_basis.connection_id);
+        assert_eq!(cpu_explicit.model_id, model_4b);
+
+        // 4) Metal GPU + follow-default + only 4B installed -> keeps 4B directly.
+        let gpu_default = boundary
+            .owner
+            .resolve_polish_model_selection_for_hardware(None, None, true)
+            .await
+            .expect("GPU follow-default should allow 4B");
+        assert_eq!(gpu_default.connection_id, conn_basis.connection_id);
+        assert_eq!(gpu_default.model_id, model_4b);
+
+        boundary.shutdown().await;
     }
 
     #[tokio::test]
