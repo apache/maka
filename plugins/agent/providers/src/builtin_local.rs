@@ -102,8 +102,9 @@ pub const fn thinking_level_wire_str(level: ThinkingLevel) -> &'static str {
 }
 
 /// Soft upper bound on generated Qwen3 `<think>...</think>` reasoning tokens
-/// for each enabled thinking level so bounded local completions still leave
-/// headroom for the visible final answer.
+/// for each enabled thinking level. The local runtime further clamps this cap
+/// against each request's `max_new_tokens` so short completions still reserve
+/// headroom for closing and emitting the visible final answer.
 pub const fn max_thinking_tokens_for_level(level: ThinkingLevel) -> Option<u64> {
     match level {
         ThinkingLevel::Low => Some(256),

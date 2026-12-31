@@ -116,8 +116,28 @@ impl BoundedKvCache {
         self.hard_max_seq_len
     }
 
+    #[cfg(test)]
+    pub(crate) fn backing_k_storage_elems(&self) -> Option<usize> {
+        self.k.as_ref().map(|t| {
+            let (storage, _) = t.storage_and_layout();
+            match &*storage {
+                candle_core::Storage::Cpu(cpu) => match cpu {
+                    candle_core::CpuStorage::F32(v) => v.len(),
+                    candle_core::CpuStorage::F16(v) => v.len(),
+                    candle_core::CpuStorage::BF16(v) => v.len(),
+                    candle_core::CpuStorage::F64(v) => v.len(),
+                    _ => t.elem_count(),
+                },
+                _ => t.elem_count(),
+            }
+        })
+    }
+
     pub(crate) fn allocated_bytes(&self) -> usize {
-        let tensor_bytes = |t: &Tensor| t.elem_count().saturating_mul(t.dtype().size_in_bytes());
+        let tensor_bytes = |t: &Tensor| {
+            let logical = t.elem_count().saturating_mul(t.dtype().size_in_bytes());
+            retained_tensor_bytes(logical, t.device().is_metal())
+        };
         self.k
             .as_ref()
             .map_or(0, tensor_bytes)
@@ -125,8 +145,10 @@ impl BoundedKvCache {
     }
 
     /// Re-arm this KV cache for an incoming prompt that shares an exact
-    /// `reuse_len` token prefix, truncating any diverged tail in O(1) and
-    /// updating `hard_max_seq_len` for the new turn's budget.
+    /// `reuse_len` token prefix, truncating any diverged tail in O(1),
+    /// updating `hard_max_seq_len`, and pre-allocating once to the target
+    /// capacity when the incoming prompt exceeds existing capacity (eliminating
+    /// repeated O(N^2) chunk-by-chunk `Tensor::cat` copies during long prefill).
     pub(crate) fn prepare_for_reuse(
         &mut self,
         reuse_len: usize,
@@ -140,8 +162,19 @@ impl BoundedKvCache {
                 self.current_seq_len
             );
         }
+        let new_hard_max = prompt_len
+            .saturating_add(max_new_tokens)
+            .min(context_length)
+            .max(reuse_len)
+            .max(1);
+        let target_cap = prompt_len
+            .saturating_add(max_new_tokens.min(KV_CACHE_GROW_CHUNK))
+            .min(new_hard_max)
+            .max(reuse_len)
+            .max(1);
+
         if reuse_len > 0 {
-            let (Some(k_buf), Some(v_buf)) = (&self.k, &self.v) else {
+            let (Some(k_buf), Some(v_buf)) = (&mut self.k, &mut self.v) else {
                 candle_core::bail!("KV cache missing backing tensors for reuse_len={reuse_len}");
             };
             let k_cap = k_buf.dim(self.dim)?;
@@ -151,19 +184,31 @@ impl BoundedKvCache {
                     "KV cache backing capacity mismatch (k={k_cap}, v={v_cap}, reuse={reuse_len})"
                 );
             }
-            self.capacity = k_cap;
+            if k_cap < target_cap {
+                let add_slots = target_cap - reuse_len;
+                let prefix_k = k_buf.narrow(self.dim, 0, reuse_len)?;
+                let prefix_v = v_buf.narrow(self.dim, 0, reuse_len)?;
+                let mut ext_shape = k_buf.dims().to_vec();
+                ext_shape[self.dim] = add_slots;
+                let k_ext = Tensor::zeros(ext_shape.clone(), k_buf.dtype(), k_buf.device())?;
+                let v_ext = Tensor::zeros(ext_shape, v_buf.dtype(), v_buf.device())?;
+                *k_buf = Tensor::cat(&[&prefix_k, &k_ext], self.dim)?;
+                *v_buf = Tensor::cat(&[&prefix_v, &v_ext], self.dim)?;
+                self.capacity = target_cap;
+            } else {
+                self.capacity = k_cap;
+            }
         }
         self.current_seq_len = reuse_len;
-        self.hard_max_seq_len = prompt_len
-            .saturating_add(max_new_tokens)
-            .min(context_length)
-            .max(reuse_len)
-            .max(1);
+        self.hard_max_seq_len = new_hard_max;
         Ok(())
     }
 
-    /// Shrink the backing K/V storage to exact `retain_len` slots (releasing
-    /// excess capacity back to the allocator / Metal heap).
+    /// Shrink the backing K/V storage to exact `retain_len` slots by copying
+    /// into freshly allocated backing tensors so any previously oversized
+    /// storage buffer is genuinely detached and released (unlike
+    /// `narrow().contiguous()`, which returns a cloned view when the narrowed
+    /// slice is already contiguous).
     pub(crate) fn compact(&mut self, retain_len: usize) -> candle_core::Result<()> {
         if retain_len == 0 {
             self.k = None;
@@ -180,10 +225,18 @@ impl BoundedKvCache {
             );
         }
         if let (Some(k_buf), Some(v_buf)) = (&self.k, &self.v) {
-            let k_shrunk = k_buf.narrow(self.dim, 0, retain_len)?.contiguous()?;
-            let v_shrunk = v_buf.narrow(self.dim, 0, retain_len)?.contiguous()?;
-            self.k = Some(k_shrunk);
-            self.v = Some(v_shrunk);
+            let k_cap = k_buf.dim(self.dim)?;
+            let v_cap = v_buf.dim(self.dim)?;
+            if retain_len < k_cap || retain_len < v_cap {
+                let src_k = k_buf.narrow(self.dim, 0, retain_len)?.contiguous()?;
+                let src_v = v_buf.narrow(self.dim, 0, retain_len)?.contiguous()?;
+                let k_fresh = Tensor::zeros(src_k.dims(), src_k.dtype(), src_k.device())?;
+                k_fresh.slice_set(&src_k, self.dim, 0)?;
+                let v_fresh = Tensor::zeros(src_v.dims(), src_v.dtype(), src_v.device())?;
+                v_fresh.slice_set(&src_v, self.dim, 0)?;
+                self.k = Some(k_fresh);
+                self.v = Some(v_fresh);
+            }
             self.current_seq_len = retain_len;
             self.capacity = retain_len;
             self.hard_max_seq_len = retain_len.max(1);
@@ -358,6 +411,48 @@ impl PrefixKvCachePool {
             .map(PrefixKvCacheEntry::allocated_bytes)
             .sum()
     }
+}
+
+/// Minimum `max_new_tokens` required to enable Qwen3 `<think>...</think>`
+/// reasoning while still reserving enough tokens for the visible final answer.
+const MIN_NEW_TOKENS_FOR_THINKING: usize = 16;
+
+/// Estimate actual retained buffer bytes for a single K or V tensor.
+///
+/// Candle's Metal allocator rounds each buffer allocation up to the next power
+/// of two, so accounting for `next_power_of_two()` prevents 512 MiB logical
+/// caches from silently retaining ~896 MiB on Apple Silicon Metal heaps.
+pub(crate) fn retained_tensor_bytes(logical_bytes: usize, is_metal: bool) -> usize {
+    if logical_bytes == 0 {
+        return 0;
+    }
+    if is_metal {
+        logical_bytes
+            .checked_next_power_of_two()
+            .unwrap_or(usize::MAX)
+    } else {
+        logical_bytes
+    }
+}
+
+/// Resolve effective `(disable_thinking, max_thinking_tokens)` clamped against
+/// `max_new_tokens` so short completions never exhaust all output tokens inside
+/// `<think>...</think>` and return empty visible `Text`.
+pub(crate) fn resolve_effective_thinking(
+    disable_thinking: bool,
+    requested_budget: Option<usize>,
+    max_new_tokens: usize,
+) -> (bool, Option<usize>) {
+    if disable_thinking || max_new_tokens < MIN_NEW_TOKENS_FOR_THINKING {
+        return (true, None);
+    }
+    let answer_reserve = (max_new_tokens / 4).clamp(8, 128);
+    let max_allowed = max_new_tokens.saturating_sub(answer_reserve).max(1);
+    let clamped = match requested_budget {
+        Some(budget) if budget > 0 => Some(budget.min(max_allowed)),
+        _ => Some(max_allowed),
+    };
+    (false, clamped)
 }
 
 fn longest_common_prefix(a: &[u32], b: &[u32]) -> usize {
@@ -816,14 +911,28 @@ impl LoadedQwen3Model {
         drop(evicted);
     }
 
-    fn estimated_kv_bytes_per_token(&self) -> usize {
-        self.config
-            .num_layers
-            .saturating_mul(2)
-            .saturating_mul(self.config.num_kv_heads)
+    fn max_cached_tokens_for_budget(&self, max_bytes: usize) -> usize {
+        let total_tensors = self.config.num_layers.saturating_mul(2);
+        let single_tensor_bytes_per_token = self
+            .config
+            .num_kv_heads
             .saturating_mul(self.config.head_dim)
-            .saturating_mul(DType::F32.size_in_bytes())
-            .max(1)
+            .saturating_mul(DType::F32.size_in_bytes());
+        if total_tensors == 0 || single_tensor_bytes_per_token == 0 || max_bytes == 0 {
+            return 0;
+        }
+        let per_tensor_budget = max_bytes / total_tensors;
+        if per_tensor_budget == 0 {
+            return 0;
+        }
+        let usable_per_tensor = if self.device.is_metal() {
+            // Largest power-of-two buffer allocation <= per_tensor_budget so
+            // Metal's next_power_of_two() allocator stays within max_bytes.
+            1usize << (usize::BITS - 1 - per_tensor_budget.leading_zeros())
+        } else {
+            per_tensor_budget
+        };
+        usable_per_tensor / single_tensor_bytes_per_token
     }
 
     fn fresh_kv_caches(&self, prompt_len: usize, max_new_tokens: usize) -> Vec<BoundedKvCache> {
@@ -920,11 +1029,7 @@ impl LoadedQwen3Model {
 
         let mut entry_bytes: usize = kv_caches.iter().map(BoundedKvCache::allocated_bytes).sum();
         if entry_bytes > max_bytes {
-            let bytes_per_token = self.estimated_kv_bytes_per_token();
-            let max_tokens = max_bytes / bytes_per_token;
-            if max_tokens == 0 {
-                return;
-            }
+            let max_tokens = self.max_cached_tokens_for_budget(max_bytes);
             let retain_len = executed_tokens.len().min(max_tokens);
             if retain_len == 0 {
                 return;
@@ -1014,10 +1119,16 @@ impl LoadedQwen3Model {
             });
         }
 
+        let (effective_disable_thinking, effective_thinking_budget) = resolve_effective_thinking(
+            options.disable_thinking,
+            options.max_thinking_tokens,
+            options.max_new_tokens,
+        );
+
         let embed_file = self.embed_table.open_file()?;
         let encoded_segments = self
             .tokenizer
-            .encode_chat_prompt_segments(messages, options.disable_thinking);
+            .encode_chat_prompt_segments(messages, effective_disable_thinking);
         let max_prompt_tokens = self
             .config
             .context_length
@@ -1078,7 +1189,7 @@ impl LoadedQwen3Model {
         recent_tokens.reverse();
 
         let mut utf8 = Utf8StreamDecoder::default();
-        let mut think_parser = ThinkStreamParser::new(options.disable_thinking);
+        let mut think_parser = ThinkStreamParser::new(effective_disable_thinking);
         let mut output_tokens = 0u64;
         let mut reasoning_tokens = 0u64;
         let mut forced_think_close = false;
@@ -1117,30 +1228,38 @@ impl LoadedQwen3Model {
             }
 
             if think_open_id == Some(next_token) {
-                let flushed = utf8.finish();
-                if !flushed.is_empty() {
-                    for delta in think_parser.push(&flushed) {
+                // Only honor `<think>` control token at the leading boundary;
+                // drop duplicate/late control tokens so literal `<think>` never leaks.
+                if think_parser.can_enter_think() {
+                    let flushed = utf8.finish();
+                    if !flushed.is_empty() {
+                        for delta in think_parser.push(&flushed) {
+                            on_delta(delta)?;
+                        }
+                    }
+                    for delta in think_parser.push("<think>") {
                         on_delta(delta)?;
                     }
-                }
-                for delta in think_parser.push("<think>") {
-                    on_delta(delta)?;
-                }
-                if !options.disable_thinking {
-                    reasoning_tokens += 1;
+                    if !effective_disable_thinking && think_parser.is_inside_think() {
+                        reasoning_tokens += 1;
+                    }
                 }
             } else if think_close_id == Some(next_token) {
-                let flushed = utf8.finish();
-                if !flushed.is_empty() {
-                    for delta in think_parser.push(&flushed) {
+                // Only honor `</think>` control token while actually inside a think block;
+                // drop orphan `</think>` tokens without leaking literal text or miscounting.
+                if think_parser.is_inside_think() {
+                    let flushed = utf8.finish();
+                    if !flushed.is_empty() {
+                        for delta in think_parser.push(&flushed) {
+                            on_delta(delta)?;
+                        }
+                    }
+                    for delta in think_parser.push("</think>") {
                         on_delta(delta)?;
                     }
-                }
-                for delta in think_parser.push("</think>") {
-                    on_delta(delta)?;
-                }
-                if !options.disable_thinking {
-                    reasoning_tokens += 1;
+                    if !effective_disable_thinking {
+                        reasoning_tokens += 1;
+                    }
                 }
             } else {
                 let was_inside_think = think_parser.is_inside_think();
@@ -1150,7 +1269,8 @@ impl LoadedQwen3Model {
                         on_delta(delta)?;
                     }
                 }
-                if !options.disable_thinking && (was_inside_think || think_parser.is_inside_think())
+                if !effective_disable_thinking
+                    && (was_inside_think || think_parser.is_inside_think())
                 {
                     reasoning_tokens += 1;
                 }
@@ -1167,28 +1287,24 @@ impl LoadedQwen3Model {
             executed_tokens.push(next_token);
             offset += 1;
 
-            if !options.disable_thinking
+            if !effective_disable_thinking
                 && !forced_think_close
                 && think_parser.is_inside_think()
-                && options
-                    .max_thinking_tokens
+                && effective_thinking_budget
                     .is_some_and(|budget| reasoning_tokens as usize >= budget)
             {
-                forced_think_close = true;
-                let flushed = utf8.finish();
-                if !flushed.is_empty() {
-                    for delta in think_parser.push(&flushed) {
-                        on_delta(delta)?;
-                    }
-                }
-                for delta in think_parser.push("</think>") {
-                    on_delta(delta)?;
-                }
-                if let Some(close_id) = think_close_id
-                    && offset < kv_hard_limit
+                let mut close_tokens: Vec<u32> = if let Some(close_id) = think_close_id {
+                    vec![close_id]
+                } else {
+                    self.tokenizer.encode("</think>")
+                };
+                // Only transition `think_parser` out of InThink when closing tokens
+                // are actually injected into the KV cache; otherwise keep InThink so
+                // continued model monologue cannot leak into visible Text.
+                if !close_tokens.is_empty()
+                    && offset.saturating_add(close_tokens.len()) <= kv_hard_limit
                     && (output_tokens as usize) < options.max_new_tokens
                 {
-                    let mut close_tokens = vec![close_id];
                     for tok in self.tokenizer.encode("\n\n") {
                         if offset + close_tokens.len() < kv_hard_limit {
                             close_tokens.push(tok);
@@ -1199,6 +1315,17 @@ impl LoadedQwen3Model {
                         .map_err(|err| format!("Local model think-close failed: {err}"))?;
                     executed_tokens.extend_from_slice(&close_tokens);
                     offset += close_tokens.len();
+
+                    forced_think_close = true;
+                    let flushed = utf8.finish();
+                    if !flushed.is_empty() {
+                        for delta in think_parser.push(&flushed) {
+                            on_delta(delta)?;
+                        }
+                    }
+                    for delta in think_parser.push("</think>") {
+                        on_delta(delta)?;
+                    }
                 }
             }
         }

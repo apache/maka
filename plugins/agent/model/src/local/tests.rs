@@ -20,11 +20,12 @@
 use super::adapter::collect_chat_messages_with_budget;
 use super::qwen3_gguf::{
     BoundedKvCache, GenerationOptions, GenerationStopReason, LoadedQwen3Model,
-    budget_chat_prompt_tokens, sample_greedy_with_penalty,
+    budget_chat_prompt_tokens, resolve_effective_thinking, retained_tensor_bytes,
+    sample_greedy_with_penalty,
 };
 use super::tokenizer::{
-    ChatMessage, EncodedChatPrompt, GgufBpeTokenizer, LocalStreamDelta, ThinkBlockFilter,
-    ThinkStreamParser, Utf8StreamDecoder,
+    ChatMessage, EncodedChatPrompt, GgufBpeTokenizer, LocalStreamDelta, ThinkStreamParser,
+    Utf8StreamDecoder,
 };
 use super::{
     LocalAccelerationMode, LocalModelRuntime, detect_acceleration_mode,
@@ -287,23 +288,42 @@ fn utf8_stream_decoder_preserves_split_multibyte_cjk() {
 }
 
 #[test]
-fn think_block_filter_strips_leading_think_block_across_chunks() {
-    let mut filter = ThinkBlockFilter::new(true);
+fn think_stream_parser_strips_leading_think_block_when_disabled_and_keeps_body_tags() {
+    let mut parser = ThinkStreamParser::new(true);
     let mut out = String::new();
     for chunk in [
         "<thi",
         "nk>internal",
         " reasoning</th",
-        "ink>
-
-",
+        "ink>\n\n",
         "Cleaned ",
-        "text.",
+        "text mentioning <think> and </think>.",
     ] {
-        out.push_str(&filter.push(chunk));
+        for delta in parser.push(chunk) {
+            match delta {
+                LocalStreamDelta::Text(s) => out.push_str(&s),
+                LocalStreamDelta::Thinking(s) => {
+                    panic!("unexpected Thinking delta when disabled: {s:?}")
+                }
+            }
+        }
     }
-    out.push_str(&filter.finish());
-    assert_eq!(out, "Cleaned text.");
+    for delta in parser.finish() {
+        match delta {
+            LocalStreamDelta::Text(s) => out.push_str(&s),
+            LocalStreamDelta::Thinking(s) => {
+                panic!("unexpected Thinking delta on finish when disabled: {s:?}")
+            }
+        }
+    }
+    assert_eq!(out, "Cleaned text mentioning <think> and </think>.");
+
+    // Unclosed leading <think> at EOF must not leak scratchpad when disabled.
+    let mut unclosed = ThinkStreamParser::new(true);
+    let mut leaked = Vec::new();
+    leaked.extend(unclosed.push("<think>never closed"));
+    leaked.extend(unclosed.finish());
+    assert!(leaked.is_empty());
 }
 
 #[test]
@@ -2850,6 +2870,815 @@ fn qwen3_thinking_budget_forces_clean_close_into_visible_answer() {
     assert_eq!(summary.reasoning_tokens, 3);
     assert_eq!(thinking, "hellohello");
     assert_eq!(answer, "ok");
+}
+
+#[test]
+fn prepare_for_reuse_preallocates_target_capacity_once_and_matches_cold_prefill() {
+    // 1. Direct BoundedKvCache check: after compacting to 4 tokens, preparing for a
+    //    longer 60-token prompt pre-allocates full target_cap in one shot so subsequent
+    //    multi-chunk appends trigger zero further reallocations.
+    let mut kv = BoundedKvCache::new(2, 16, 16, 128);
+    let init_k = Tensor::arange(0f32, 16.0 * 4.0, &Device::Cpu)
+        .unwrap()
+        .reshape((1, 1, 16, 4))
+        .unwrap();
+    let init_v = (&init_k + 100.0).unwrap();
+    let _ = kv.append(&init_k, &init_v).expect("initial append");
+    kv.compact(4).expect("compact to 4");
+    assert_eq!(kv.capacity(), 4);
+    assert_eq!(kv.current_seq_len(), 4);
+
+    kv.prepare_for_reuse(4, 60, 16, 128)
+        .expect("prepare_for_reuse pre-allocates");
+    assert_eq!(kv.current_seq_len(), 4);
+    assert_eq!(kv.hard_max_seq_len(), 76);
+    assert_eq!(
+        kv.capacity(),
+        76,
+        "prepare_for_reuse must reserve target capacity up front to avoid O(N^2) chunk growth"
+    );
+
+    // Append remaining 56 tokens in 4 chunks; capacity stays exactly 76 with zero growth.
+    let mut full_k_parts = vec![init_k.narrow(2, 0, 4).unwrap().contiguous().unwrap()];
+    let mut full_v_parts = vec![init_v.narrow(2, 0, 4).unwrap().contiguous().unwrap()];
+    for chunk_idx in 0..4usize {
+        let base = (4 + chunk_idx * 14) as f32;
+        let ck = Tensor::arange(base * 4.0, (base + 14.0) * 4.0, &Device::Cpu)
+            .unwrap()
+            .reshape((1, 1, 14, 4))
+            .unwrap();
+        let cv = (&ck + 100.0).unwrap();
+        let (out_k, out_v) = kv.append(&ck, &cv).expect("chunk append");
+        assert_eq!(kv.capacity(), 76);
+        full_k_parts.push(ck);
+        full_v_parts.push(cv);
+        if chunk_idx == 3 {
+            let expected_k = Tensor::cat(&full_k_parts, 2).unwrap();
+            let expected_v = Tensor::cat(&full_v_parts, 2).unwrap();
+            let k_diff = (&out_k - &expected_k)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .max(0)
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap();
+            let v_diff = (&out_v - &expected_v)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .max(0)
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap();
+            assert!(k_diff < 1e-6 && v_diff < 1e-6);
+        }
+    }
+
+    // 2. End-to-end model check: compact short prefix then reuse with a much longer suffix.
+    let dir = TempDirGuard::new("maka-prefix-prealloc");
+    let gguf = dir.path().join("pos.gguf");
+    write_position_sensitive_qwen3_gguf(&gguf);
+    let warm = LoadedQwen3Model::load_from_gguf(&gguf, Device::Cpu, LocalAccelerationMode::Cpu)
+        .expect("load warm");
+    let cold = LoadedQwen3Model::load_from_gguf(&gguf, Device::Cpu, LocalAccelerationMode::Cpu)
+        .expect("load cold");
+    cold.set_prefix_cache_max_bytes(0);
+    warm.set_prefix_cache_max_bytes(128); // 4 tokens
+
+    let opts = GenerationOptions {
+        max_new_tokens: 6,
+        disable_thinking: true,
+        max_thinking_tokens: None,
+        repeat_penalty: 1.0,
+        repeat_last_n: 0,
+    };
+    let short_msgs = vec![
+        ChatMessage {
+            role: "system",
+            content: "ok hello world".into(),
+        },
+        ChatMessage {
+            role: "user",
+            content: "hello".into(),
+        },
+    ];
+    let _ = warm
+        .generate_chat_stream(&short_msgs, &opts, &CancellationToken::new(), |_| Ok(()))
+        .expect("seed compact prefix");
+    assert_eq!(warm.prefix_cache_stats().total_tokens, 4);
+
+    // Raise budget and send a much longer prompt sharing the 4-token compacted prefix.
+    warm.set_prefix_cache_max_bytes(64 * 1024);
+    let long_msgs = vec![
+        ChatMessage {
+            role: "system",
+            content: "ok hello world".into(),
+        },
+        ChatMessage {
+            role: "user",
+            content: "hello world! a b ok hello world! a b ok hello world! a b ok".into(),
+        },
+    ];
+    let mut warm_out = String::new();
+    let warm_sum = warm
+        .generate_chat_stream(&long_msgs, &opts, &CancellationToken::new(), |d| {
+            warm_out.push_str(d);
+            Ok(())
+        })
+        .expect("warm long suffix");
+    let mut cold_out = String::new();
+    let _ = cold
+        .generate_chat_stream(&long_msgs, &opts, &CancellationToken::new(), |d| {
+            cold_out.push_str(d);
+            Ok(())
+        })
+        .expect("cold long suffix");
+    assert_eq!(warm_sum.cached_input_tokens, 4);
+    assert_eq!(warm_out, cold_out);
+}
+
+#[test]
+fn metal_retained_bytes_accounting_and_compact_detaches_oversized_backing_storage() {
+    // Qwen3-0.6B: 28 layers * 2 tensors = 56 tensors; 8 kv_heads * 128 head_dim * 4B = 4096 B/tok/tensor.
+    // 2340 tokens -> 9,584,640 B (~9.14 MiB) logical -> 16 MiB Metal pow2 -> 896 MiB total (> 512 MiB).
+    let per_tensor_2340 = 2340usize * 8 * 128 * 4;
+    assert_eq!(
+        retained_tensor_bytes(per_tensor_2340, false) * 56,
+        per_tensor_2340 * 56
+    );
+    assert_eq!(
+        retained_tensor_bytes(per_tensor_2340, true),
+        16 * 1024 * 1024
+    );
+    assert_eq!(
+        retained_tensor_bytes(per_tensor_2340, true) * 56,
+        896 * 1024 * 1024
+    );
+    // 2048 tokens -> 8 MiB exact pow2 -> 448 MiB total (<= 512 MiB).
+    let per_tensor_2048 = 2048usize * 8 * 128 * 4;
+    assert_eq!(
+        retained_tensor_bytes(per_tensor_2048, true) * 56,
+        448 * 1024 * 1024
+    );
+
+    // Compacting a contiguous single-kv-head tensor (1, 1, 32, 4) to 4 slots MUST allocate a
+    // brand-new backing storage of 16 elems rather than holding a narrowed view over 128 elems.
+    let mut kv = BoundedKvCache::new(2, 32, 0, 64);
+    let k = Tensor::arange(0f32, 32.0 * 4.0, &Device::Cpu)
+        .unwrap()
+        .reshape((1, 1, 32, 4))
+        .unwrap();
+    let v = (&k + 50.0).unwrap();
+    let _ = kv.append(&k, &v).expect("append 32");
+    assert_eq!(kv.backing_k_storage_elems(), Some(32 * 4));
+
+    kv.compact(4).expect("compact 32 -> 4");
+    assert_eq!(kv.capacity(), 4);
+    assert_eq!(kv.current_seq_len(), 4);
+    assert_eq!(
+        kv.backing_k_storage_elems(),
+        Some(4 * 4),
+        "compact() must copy into a fresh backing tensor and release the 32-slot storage"
+    );
+
+    // Also verify real Metal GPU (when available) power-of-two accounting + compact copy.
+    let (pref_dev, _) = super::select_device();
+    if pref_dev.is_metal() {
+        let mut metal_kv = BoundedKvCache::new(2, 30, 0, 64);
+        let mk = Tensor::zeros((1, 8, 30, 128), candle_core::DType::F32, &pref_dev).unwrap();
+        let mv = Tensor::zeros((1, 8, 30, 128), candle_core::DType::F32, &pref_dev).unwrap();
+        let _ = metal_kv.append(&mk, &mv).expect("metal append");
+        // Logical per tensor: 8 * 30 * 128 * 4 = 122,880 B -> Metal pow2 = 131,072 B; K+V = 262,144 B.
+        assert_eq!(metal_kv.allocated_bytes(), 262_144);
+        metal_kv.compact(16).expect("metal compact 30 -> 16");
+        // Logical per tensor: 8 * 16 * 128 * 4 = 65,536 B (exact pow2); K+V = 131,072 B.
+        assert_eq!(metal_kv.allocated_bytes(), 131_072);
+    }
+
+    // If budget is smaller than a single token's retained bytes, check-in drops the slot.
+    let dir = TempDirGuard::new("maka-prefix-drop-tiny-budget");
+    let gguf = dir.path().join("pos.gguf");
+    write_position_sensitive_qwen3_gguf(&gguf);
+    let model = LoadedQwen3Model::load_from_gguf(&gguf, Device::Cpu, LocalAccelerationMode::Cpu)
+        .expect("load model");
+    model.set_prefix_cache_max_bytes(16); // < 32 bytes/token
+    let msgs = vec![
+        ChatMessage {
+            role: "system",
+            content: "ok".into(),
+        },
+        ChatMessage {
+            role: "user",
+            content: "hello".into(),
+        },
+    ];
+    let _ = model
+        .generate_chat_stream(
+            &msgs,
+            &GenerationOptions {
+                max_new_tokens: 4,
+                disable_thinking: true,
+                max_thinking_tokens: None,
+                repeat_penalty: 1.0,
+                repeat_last_n: 0,
+            },
+            &CancellationToken::new(),
+            |_| Ok(()),
+        )
+        .expect("run");
+    assert_eq!(model.prefix_cache_stats().entries, 0);
+}
+
+#[tokio::test]
+async fn thinking_budget_clamps_to_max_new_tokens_and_avoids_empty_text() {
+    assert_eq!(
+        resolve_effective_thinking(true, Some(1024), 128),
+        (true, None)
+    );
+    assert_eq!(
+        resolve_effective_thinking(false, Some(1024), 128),
+        (false, Some(96))
+    );
+    assert_eq!(
+        resolve_effective_thinking(false, Some(256), 128),
+        (false, Some(96))
+    );
+    assert_eq!(
+        resolve_effective_thinking(false, Some(1024), 4096),
+        (false, Some(1024))
+    );
+    assert_eq!(
+        resolve_effective_thinking(false, Some(1024), 8),
+        (true, None)
+    );
+    assert_eq!(
+        resolve_effective_thinking(false, Some(3), 16),
+        (false, Some(3))
+    );
+
+    // End-to-end on looping-think model with medium budget (1024) and small maxTokens (32):
+    // clamped budget forces </think> close before hitting 32 so final Text is non-empty!
+    let dir = TempDirGuard::new("maka-thinking-clamp-exec");
+    let model_id = "qwen3-0.6b-q4km";
+    let rel = relative_gguf_path_for_model(model_id).expect("rel path");
+    write_thinking_state_machine_qwen3_gguf(&dir.path().join(rel), true);
+
+    let runtime = LocalModelRuntime::with_root_and_ttl(dir.path(), Duration::from_secs(60), true);
+    let executor = ModelExecutor::new(Duration::from_secs(10))
+        .expect("executor")
+        .with_local_runtime(runtime);
+    let provider = ProviderConfig {
+        connection_id: Some(maka_providers::builtin_local::CONNECTION_ID.into()),
+        kind: ProviderKind::BuiltinLocal,
+        adapter: Some(maka_providers::builtin_local::ADAPTER.into()),
+        model: model_id.into(),
+        base_url: maka_providers::builtin_local::BASE_URL.into(),
+        auth: ProviderAuth::RequestHeaders(BTreeMap::new()),
+        remote: None,
+        capabilities: Default::default(),
+        input_modalities: Default::default(),
+        media_transport: Default::default(),
+        image_input: None,
+        network: Default::default(),
+        headers: BTreeMap::new(),
+        body_overlay: None,
+        request_compression: RequestCompression::None,
+    };
+    let prompt_msgs = prompt::Prompt::from_messages(vec![
+        prompt::Message::System {
+            content: "ok".into(),
+            provider_options: None,
+        },
+        prompt::Message::user("a"),
+    ]);
+
+    let req_medium_short = ModelRequest {
+        operation: ModelOperation::Inference,
+        language: Language::EN,
+        provider: provider.clone(),
+        prompt: prompt_msgs.clone(),
+        tools: Vec::new(),
+        tool_choice: ToolChoiceMode::Auto,
+        provider_options: json!({
+            "builtinLocal": {
+                "disableThinking": false,
+                "thinkingLevel": "medium",
+                "maxThinkingTokens": 1024
+            }
+        }),
+        max_output_tokens: Some(32),
+    };
+    let mut stream = executor
+        .stream(req_medium_short, CancellationToken::new())
+        .await
+        .expect("open clamped stream");
+    let mut thinking_text = String::new();
+    let mut visible_text = String::new();
+    let mut current_kind = None;
+    let mut usage_out = None;
+    while let Some(item) = stream.next().await {
+        match item.expect("event").event {
+            ModelEvent::PartStarted { text_kind, .. } => current_kind = Some(text_kind),
+            ModelEvent::PartDelta { text, .. } => match current_kind {
+                Some(maka_agent_facts::model::TextKind::Thinking) => thinking_text.push_str(&text),
+                Some(maka_agent_facts::model::TextKind::Text) => visible_text.push_str(&text),
+                None => panic!("delta without open part"),
+            },
+            ModelEvent::PartFinished { .. } => current_kind = None,
+            ModelEvent::Finished { usage, .. } => usage_out = Some(usage),
+            _ => {}
+        }
+    }
+    stream.cancel_and_wait().await.expect("cleanup");
+    assert!(
+        !thinking_text.is_empty(),
+        "expected Thinking part before clamp close"
+    );
+    assert_eq!(
+        visible_text, "ok",
+        "clamped thinking must leave room for visible Text"
+    );
+    assert_eq!(usage_out.expect("usage").reasoning_tokens, Some(24));
+
+    // Tiny maxTokens (8): auto-downgrades to disableThinking so Text is emitted directly.
+    let req_tiny = ModelRequest {
+        operation: ModelOperation::Inference,
+        language: Language::EN,
+        provider,
+        prompt: prompt_msgs,
+        tools: Vec::new(),
+        tool_choice: ToolChoiceMode::Auto,
+        provider_options: json!({
+            "builtinLocal": {
+                "disableThinking": false,
+                "thinkingLevel": "medium",
+                "maxThinkingTokens": 1024
+            }
+        }),
+        max_output_tokens: Some(8),
+    };
+    let mut tiny_stream = executor
+        .stream(req_tiny, CancellationToken::new())
+        .await
+        .expect("open tiny stream");
+    let mut tiny_text = String::new();
+    let mut tiny_thinking = false;
+    let mut tiny_usage = None;
+    while let Some(item) = tiny_stream.next().await {
+        match item.expect("event").event {
+            ModelEvent::PartStarted {
+                text_kind: maka_agent_facts::model::TextKind::Thinking,
+                ..
+            } => tiny_thinking = true,
+            ModelEvent::PartDelta { text, .. } => tiny_text.push_str(&text),
+            ModelEvent::Finished { usage, .. } => tiny_usage = Some(usage),
+            _ => {}
+        }
+    }
+    tiny_stream.cancel_and_wait().await.expect("cleanup tiny");
+    assert!(!tiny_thinking);
+    assert_eq!(tiny_text, "ok");
+    assert_eq!(tiny_usage.expect("tiny usage").reasoning_tokens, None);
+}
+
+#[test]
+fn think_stream_parser_three_state_preserves_literal_tags_in_body_with_zero_lag() {
+    // 1. Direct body text containing literal <think> and </think> never enters InThink
+    //    and streams every chunk immediately with zero 6-byte carry delay.
+    let mut direct = ThinkStreamParser::new(false);
+    assert!(direct.can_enter_think());
+    let first = direct.push("Explain ");
+    assert!(!direct.can_enter_think());
+    assert!(!direct.is_inside_think());
+    assert_eq!(first, vec![LocalStreamDelta::Text("Explain ".into())]);
+    assert_eq!(
+        direct.push("<think>"),
+        vec![LocalStreamDelta::Text("<think>".into())]
+    );
+    assert_eq!(
+        direct.push(" and </think>"),
+        vec![LocalStreamDelta::Text(" and </think>".into())]
+    );
+    assert!(
+        direct.finish().is_empty(),
+        "InText must hold zero buffered carry"
+    );
+
+    // 2. Leading <think>...</think> followed by body text mentioning <think> and </think>.
+    let mut with_lead = ThinkStreamParser::new(false);
+    let mut thinking = String::new();
+    let mut body = String::new();
+    for ch in "<think>\nplan\n</think>\n\nUse <think>tags</think> here.".chars() {
+        let mut buf = [0u8; 4];
+        for delta in with_lead.push(ch.encode_utf8(&mut buf)) {
+            match delta {
+                LocalStreamDelta::Thinking(s) => thinking.push_str(&s),
+                LocalStreamDelta::Text(s) => body.push_str(&s),
+            }
+        }
+    }
+    for delta in with_lead.finish() {
+        match delta {
+            LocalStreamDelta::Thinking(s) => thinking.push_str(&s),
+            LocalStreamDelta::Text(s) => body.push_str(&s),
+        }
+    }
+    assert_eq!(thinking, "plan");
+    assert_eq!(body, "Use <think>tags</think> here.");
+}
+
+/// Write a tiny deterministic GGUF v3 fixture from an explicit transition table
+/// (from_token -> next_token) and custom vocabulary/token_types so control-token
+/// edge cases (orphan </think>, duplicate <think>, and BPE-split </think> when
+/// think_close_id == None) can be verified end-to-end through Candle.
+fn write_custom_markov_qwen3_gguf(
+    path: &Path,
+    vocab: [&str; 16],
+    token_types: [u32; 16],
+    merges: &[&str],
+    transitions: &[(usize, usize)],
+) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create gguf parent");
+    }
+    const HIDDEN: usize = 16;
+    const FFN: usize = 16;
+    const Q_HEADS: usize = 2;
+    const KV_HEADS: usize = 1;
+    const HEAD_DIM: usize = 8;
+    const VOCAB: usize = 16;
+
+    let mut emb = vec![0.0f32; VOCAB * HIDDEN];
+    for r in 0..VOCAB {
+        emb[r * HIDDEN + r] = 1.0;
+    }
+    let mut out_w = vec![0.0f32; VOCAB * HIDDEN];
+    for &(from_tok, to_tok) in transitions {
+        out_w[to_tok * HIDDEN + from_tok] = 10.0;
+    }
+
+    let tensors: Vec<(&str, Vec<u64>, Vec<f32>)> = vec![
+        ("token_embd.weight", vec![HIDDEN as u64, VOCAB as u64], emb),
+        ("output_norm.weight", vec![HIDDEN as u64], vec![1.0; HIDDEN]),
+        ("output.weight", vec![HIDDEN as u64, VOCAB as u64], out_w),
+        (
+            "blk.0.attn_norm.weight",
+            vec![HIDDEN as u64],
+            vec![1.0; HIDDEN],
+        ),
+        (
+            "blk.0.attn_q.weight",
+            vec![HIDDEN as u64, (Q_HEADS * HEAD_DIM) as u64],
+            vec![0.0; HIDDEN * Q_HEADS * HEAD_DIM],
+        ),
+        (
+            "blk.0.attn_k.weight",
+            vec![HIDDEN as u64, (KV_HEADS * HEAD_DIM) as u64],
+            vec![0.0; HIDDEN * KV_HEADS * HEAD_DIM],
+        ),
+        (
+            "blk.0.attn_v.weight",
+            vec![HIDDEN as u64, (KV_HEADS * HEAD_DIM) as u64],
+            vec![0.0; HIDDEN * KV_HEADS * HEAD_DIM],
+        ),
+        (
+            "blk.0.attn_output.weight",
+            vec![(Q_HEADS * HEAD_DIM) as u64, HIDDEN as u64],
+            vec![0.0; Q_HEADS * HEAD_DIM * HIDDEN],
+        ),
+        (
+            "blk.0.attn_q_norm.weight",
+            vec![HEAD_DIM as u64],
+            vec![1.0; HEAD_DIM],
+        ),
+        (
+            "blk.0.attn_k_norm.weight",
+            vec![HEAD_DIM as u64],
+            vec![1.0; HEAD_DIM],
+        ),
+        (
+            "blk.0.ffn_norm.weight",
+            vec![HIDDEN as u64],
+            vec![1.0; HIDDEN],
+        ),
+        (
+            "blk.0.ffn_gate.weight",
+            vec![HIDDEN as u64, FFN as u64],
+            vec![0.0; HIDDEN * FFN],
+        ),
+        (
+            "blk.0.ffn_up.weight",
+            vec![HIDDEN as u64, FFN as u64],
+            vec![0.0; HIDDEN * FFN],
+        ),
+        (
+            "blk.0.ffn_down.weight",
+            vec![FFN as u64, HIDDEN as u64],
+            vec![0.0; FFN * HIDDEN],
+        ),
+    ];
+
+    let mut hdr = Vec::new();
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    let push_kv_str = |buf: &mut Vec<u8>, k: &str, v: &str| {
+        push_str(buf, k);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_str(buf, v);
+    };
+    let push_kv_u32 = |buf: &mut Vec<u8>, k: &str, v: u32| {
+        push_str(buf, k);
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    };
+    let push_kv_f32 = |buf: &mut Vec<u8>, k: &str, v: f32| {
+        push_str(buf, k);
+        buf.extend_from_slice(&6u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    };
+
+    hdr.extend_from_slice(b"GGUF");
+    hdr.extend_from_slice(&3u32.to_le_bytes());
+    hdr.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    hdr.extend_from_slice(&14u64.to_le_bytes());
+
+    push_kv_str(&mut hdr, "general.architecture", "qwen3");
+    push_kv_u32(&mut hdr, "qwen3.block_count", 1);
+    push_kv_u32(&mut hdr, "qwen3.embedding_length", HIDDEN as u32);
+    push_kv_u32(&mut hdr, "qwen3.attention.head_count", Q_HEADS as u32);
+    push_kv_u32(&mut hdr, "qwen3.attention.head_count_kv", KV_HEADS as u32);
+    push_kv_u32(&mut hdr, "qwen3.attention.key_length", HEAD_DIM as u32);
+    push_kv_u32(&mut hdr, "qwen3.context_length", 128);
+    push_kv_f32(&mut hdr, "qwen3.rope.freq_base", 10_000.0);
+    push_kv_f32(&mut hdr, "qwen3.attention.layer_norm_rms_epsilon", 1e-6);
+    push_kv_u32(&mut hdr, "tokenizer.ggml.eos_token_id", 11);
+
+    push_str(&mut hdr, "tokenizer.ggml.tokens");
+    hdr.extend_from_slice(&9u32.to_le_bytes());
+    hdr.extend_from_slice(&8u32.to_le_bytes());
+    hdr.extend_from_slice(&(VOCAB as u64).to_le_bytes());
+    for tok in vocab {
+        push_str(&mut hdr, tok);
+    }
+
+    push_str(&mut hdr, "tokenizer.ggml.token_type");
+    hdr.extend_from_slice(&9u32.to_le_bytes());
+    hdr.extend_from_slice(&4u32.to_le_bytes());
+    hdr.extend_from_slice(&(VOCAB as u64).to_le_bytes());
+    for ty in token_types {
+        hdr.extend_from_slice(&ty.to_le_bytes());
+    }
+
+    push_str(&mut hdr, "tokenizer.ggml.merges");
+    hdr.extend_from_slice(&9u32.to_le_bytes());
+    hdr.extend_from_slice(&8u32.to_le_bytes());
+    hdr.extend_from_slice(&(merges.len() as u64).to_le_bytes());
+    for m in merges {
+        push_str(&mut hdr, m);
+    }
+
+    push_kv_str(&mut hdr, "tokenizer.ggml.model", "gpt2");
+
+    let mut data = Vec::new();
+    let mut offsets = Vec::with_capacity(tensors.len());
+    for (_, _, values) in &tensors {
+        let align = 32usize;
+        let rem = data.len() % align;
+        if rem != 0 {
+            data.resize(data.len() + (align - rem), 0);
+        }
+        offsets.push(data.len() as u64);
+        for v in values {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for ((name, dims, _), offset) in tensors.iter().zip(offsets.iter()) {
+        push_str(&mut hdr, name);
+        hdr.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for d in dims {
+            hdr.extend_from_slice(&d.to_le_bytes());
+        }
+        hdr.extend_from_slice(&0u32.to_le_bytes());
+        hdr.extend_from_slice(&offset.to_le_bytes());
+    }
+    let align = 32usize;
+    let rem = hdr.len() % align;
+    if rem != 0 {
+        hdr.resize(hdr.len() + (align - rem), 0);
+    }
+    hdr.extend_from_slice(&data);
+    fs::write(path, hdr).expect("write custom markov gguf");
+}
+
+#[test]
+fn control_token_guards_drop_orphan_close_duplicate_open_and_bpe_split_close_fallback() {
+    let dir = TempDirGuard::new("maka-control-token-guards");
+    let std_vocab: [&str; 16] = [
+        "hello",
+        "world",
+        "!",
+        "Ċ",
+        "ĊĊ",
+        "a",
+        "b",
+        "user",
+        "system",
+        "assistant",
+        "ok",
+        "<|endoftext|>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<think>",
+        "</think>",
+    ];
+    let std_types: [u32; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3];
+    let msgs = vec![
+        ChatMessage {
+            role: "system",
+            content: "ok".into(),
+        },
+        ChatMessage {
+            role: "user",
+            content: "a".into(),
+        },
+    ];
+
+    // 1. Orphan </think> when not inside think (both disable_thinking=true and false):
+    //    "ĊĊ"(4) / "Ċ"(3) -> "</think>"(15) -> "ok"(10) -> EOS(11).
+    let orphan_gguf = dir.path().join("orphan_close.gguf");
+    write_custom_markov_qwen3_gguf(
+        &orphan_gguf,
+        std_vocab,
+        std_types,
+        &["Ċ Ċ"],
+        &[(4, 15), (3, 15), (15, 10), (10, 11)],
+    );
+    let orphan_model =
+        LoadedQwen3Model::load_from_gguf(&orphan_gguf, Device::Cpu, LocalAccelerationMode::Cpu)
+            .expect("load orphan gguf");
+    for disable_thinking in [true, false] {
+        let mut thinking = String::new();
+        let mut text = String::new();
+        let sum = orphan_model
+            .generate_chat_stream_events(
+                &msgs,
+                &GenerationOptions {
+                    max_new_tokens: 16,
+                    disable_thinking,
+                    max_thinking_tokens: Some(8),
+                    repeat_penalty: 1.0,
+                    repeat_last_n: 0,
+                },
+                &CancellationToken::new(),
+                |d| {
+                    match d {
+                        LocalStreamDelta::Thinking(s) => thinking.push_str(&s),
+                        LocalStreamDelta::Text(s) => text.push_str(&s),
+                    }
+                    Ok(())
+                },
+            )
+            .expect("orphan run");
+        assert!(
+            thinking.is_empty(),
+            "orphan </think> must not emit Thinking"
+        );
+        assert_eq!(
+            text, "ok",
+            "orphan </think> must never leak literal tag into Text"
+        );
+        assert_eq!(
+            sum.reasoning_tokens, 0,
+            "orphan </think> must not increment reasoning_tokens"
+        );
+    }
+
+    // 2. Duplicate <think> while already inside InThink:
+    //    3 -> <think>(14) -> "hello"(0) -> duplicate <think>(14) -> "hello"(0) ...
+    //    Soft-close injects </think>(15) + "ĊĊ"(4) -> "ok"(10) -> EOS(11).
+    let dup_gguf = dir.path().join("dup_open.gguf");
+    write_custom_markov_qwen3_gguf(
+        &dup_gguf,
+        std_vocab,
+        std_types,
+        &["Ċ Ċ"],
+        &[(3, 14), (14, 0), (0, 14), (15, 10), (4, 10), (10, 11)],
+    );
+    let dup_model =
+        LoadedQwen3Model::load_from_gguf(&dup_gguf, Device::Cpu, LocalAccelerationMode::Cpu)
+            .expect("load dup gguf");
+    let mut dup_thinking = String::new();
+    let mut dup_text = String::new();
+    let dup_sum = dup_model
+        .generate_chat_stream_events(
+            &msgs,
+            &GenerationOptions {
+                max_new_tokens: 20,
+                disable_thinking: false,
+                max_thinking_tokens: Some(4),
+                repeat_penalty: 1.0,
+                repeat_last_n: 0,
+            },
+            &CancellationToken::new(),
+            |d| {
+                match d {
+                    LocalStreamDelta::Thinking(s) => dup_thinking.push_str(&s),
+                    LocalStreamDelta::Text(s) => dup_text.push_str(&s),
+                }
+                Ok(())
+            },
+        )
+        .expect("dup open run");
+    assert!(
+        !dup_thinking.contains("<think>"),
+        "duplicate <think> control token must never leak into Thinking: {dup_thinking:?}"
+    );
+    assert_eq!(dup_thinking, "hellohellohello");
+    assert_eq!(dup_text, "ok");
+    assert_eq!(dup_sum.reasoning_tokens, 4);
+
+    // 3. BPE-split fallback when think_close_id == None:
+    //    Vocab has NO dedicated "<think>" or "</think>" special tokens—only BPE pieces
+    //    "<", "think", "</", ">". Soft-close encodes "</think>" via BPE and injects
+    //    into KV cache before closing ThinkStreamParser so the model transitions to "ok".
+    let bpe_vocab: [&str; 16] = [
+        "hello",
+        "<",
+        "!",
+        "Ċ",
+        "ĊĊ",
+        "think",
+        "b",
+        "user",
+        "system",
+        "assistant",
+        "ok",
+        "<|endoftext|>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "</",
+        ">",
+    ];
+    let bpe_types: [u32; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 1, 1];
+    let bpe_gguf = dir.path().join("bpe_split_close.gguf");
+    write_custom_markov_qwen3_gguf(
+        &bpe_gguf,
+        bpe_vocab,
+        bpe_types,
+        &["Ċ Ċ"],
+        &[
+            (3, 1),   // "Ċ" -> "<"
+            (1, 5),   // "<" -> "think"
+            (5, 15),  // "think" -> ">" (completes "<think>" via BPE)
+            (15, 0),  // ">" -> "hello" (reasoning)
+            (0, 0),   // "hello" -> "hello" (loops until thinking budget hits)
+            (4, 10),  // "ĊĊ" (after BPE-encoded "</think>\n\n") -> "ok"
+            (10, 11), // "ok" -> EOS
+        ],
+    );
+    let bpe_model =
+        LoadedQwen3Model::load_from_gguf(&bpe_gguf, Device::Cpu, LocalAccelerationMode::Cpu)
+            .expect("load bpe split gguf");
+    assert_eq!(bpe_model.tokenizer.think_open_id(), None);
+    assert_eq!(bpe_model.tokenizer.think_close_id(), None);
+    assert!(
+        !bpe_model.tokenizer.encode("</think>").is_empty(),
+        "BPE fallback must encode </think>"
+    );
+
+    let mut bpe_thinking = String::new();
+    let mut bpe_text = String::new();
+    let bpe_sum = bpe_model
+        .generate_chat_stream_events(
+            &msgs,
+            &GenerationOptions {
+                max_new_tokens: 20,
+                disable_thinking: false,
+                max_thinking_tokens: Some(3),
+                repeat_penalty: 1.0,
+                repeat_last_n: 0,
+            },
+            &CancellationToken::new(),
+            |d| {
+                match d {
+                    LocalStreamDelta::Thinking(s) => bpe_thinking.push_str(&s),
+                    LocalStreamDelta::Text(s) => bpe_text.push_str(&s),
+                }
+                Ok(())
+            },
+        )
+        .expect("bpe split close run");
+    assert_eq!(bpe_sum.stop_reason, GenerationStopReason::Stop);
+    assert_eq!(bpe_sum.reasoning_tokens, 3);
+    assert_eq!(bpe_thinking, "hellohello");
+    assert_eq!(bpe_text, "ok");
 }
 
 /// Real-weight E2E benchmark for multi-turn prefix KV cache TTFT speedup and
