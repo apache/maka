@@ -29,8 +29,10 @@ import {
   resourceSessions,
   glassFrame,
   interpolateFrame,
+  noticeForDictationTransition,
   parsePin,
   pinAt,
+  resolveFloatingCapsuleVisibility,
   solveOverlay,
 } from '../app/floating/FloatingOverlayController.ts';
 
@@ -219,4 +221,120 @@ test('a pinned quick reply panel keeps its frame when a call starts and ends', (
   const ended = solveOverlay({ ...base, pin, realtime: 'ready', previous: call });
   assert.deepEqual(glassFrame(call, 208), glassFrame(ready, 208));
   assert.deepEqual(glassFrame(ended, 208), glassFrame(ready, 208));
+});
+
+test('standby floating capsule temporary hide clears on call, dictation, ShowOnDesktop, and tray toggle', () => {
+  let hidden = false;
+  const apply = (input) => {
+    const next = resolveFloatingCapsuleVisibility(input, hidden);
+    if (next.shouldClearHidden) hidden = false;
+    return next;
+  };
+
+  // Realtime ready standby: visible and eligible for temporary hide.
+  const ready = { hasRequest: false, dictating: false, voice: 'ready' };
+  assert.deepEqual(apply(ready), {
+    canHide: true,
+    shouldClearHidden: false,
+    temporarilyHidden: false,
+    visible: true,
+  });
+
+  // Hide from capsule or tray: stays in ready standby without disabling realtime.
+  hidden = true;
+  assert.deepEqual(apply(ready), {
+    canHide: true,
+    shouldClearHidden: false,
+    temporarilyHidden: true,
+    visible: false,
+  });
+
+  // Tray toggle restores visibility immediately.
+  hidden = false;
+  assert.equal(apply(ready).visible, true);
+
+  // Starting a call while hidden auto-wakes and clears temporary hide; hanging up keeps capsule visible.
+  hidden = true;
+  const inCall = apply({ hasRequest: false, dictating: false, voice: 'call' });
+  assert.deepEqual(inCall, {
+    canHide: false,
+    shouldClearHidden: true,
+    temporarilyHidden: false,
+    visible: true,
+  });
+  assert.equal(hidden, false);
+  assert.deepEqual(apply(ready), {
+    canHide: true,
+    shouldClearHidden: false,
+    temporarilyHidden: false,
+    visible: true,
+  });
+
+  // Hold-to-dictate while hidden auto-wakes and clears temporary hide.
+  hidden = true;
+  const dictating = apply({ hasRequest: false, dictating: true, voice: 'ready' });
+  assert.equal(dictating.visible, true);
+  assert.equal(dictating.shouldClearHidden, true);
+  assert.equal(hidden, false);
+  assert.equal(apply(ready).visible, true);
+
+  // New ShowOnDesktop request while hidden auto-wakes and never drops notices.
+  hidden = true;
+  const shown = apply({ hasRequest: true, dictating: false, voice: 'ready' });
+  assert.equal(shown.visible, true);
+  assert.equal(shown.canHide, false);
+  assert.equal(shown.shouldClearHidden, true);
+  assert.equal(hidden, false);
+  assert.equal(apply(ready).visible, true);
+
+  // Turning realtime off while hidden clears stale temporary hide so re-enabling shows the capsule.
+  hidden = true;
+  const off = apply({ hasRequest: false, dictating: false, voice: undefined });
+  assert.equal(off.visible, false);
+  assert.equal(off.canHide, false);
+  assert.equal(off.shouldClearHidden, true);
+  assert.equal(hidden, false);
+  assert.equal(apply(ready).visible, true);
+});
+
+test('standby capsule reserves room for the hide action while staying slimmer than live call', () => {
+  const pin = pinAt({ x: 1050, y: 808 }, [screen]);
+  const withRequest = solveOverlay({ ...base, pin, realtime: 'ready', canHide: false });
+  const standby = solveOverlay({ ...base, pin, realtime: 'ready', canHide: true });
+  const call = solveOverlay({ ...base, pin, realtime: 'call', canHide: false, previous: standby });
+  assert.ok(standby.capsule.width > withRequest.capsule.width);
+  assert.ok(call.capsule.width > standby.capsule.width);
+  assert.ok(standby.capsule.x + standby.capsule.width <= screen.visibleBounds.size.width);
+});
+
+test('entering dictation clears stale glance notice without dropping new glance notices arriving mid-dictation', () => {
+  const stale = {
+    kind: 'shown',
+    target: { kind: 'session', sessionId: 's1' },
+    attention: 'glance',
+    placement: null,
+  };
+  const fresh = {
+    kind: 'shown',
+    target: { kind: 'message', sessionId: 's2', sequence: 4 },
+    attention: 'glance',
+    placement: null,
+  };
+
+  // Starting dictation clears any pre-existing stale glance notice.
+  let notice = stale;
+  let wasDictating = false;
+  notice = noticeForDictationTransition(notice, wasDictating, true);
+  wasDictating = true;
+  assert.equal(notice, null);
+
+  // A new glance notice arrives while dictation is still active and must survive layout re-runs.
+  notice = fresh;
+  notice = noticeForDictationTransition(notice, wasDictating, true);
+  assert.equal(notice, fresh);
+
+  // Ending dictation preserves the mid-dictation glance notice so the capsule can display it.
+  notice = noticeForDictationTransition(notice, wasDictating, false);
+  wasDictating = false;
+  assert.equal(notice, fresh);
 });

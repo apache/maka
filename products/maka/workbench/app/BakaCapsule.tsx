@@ -235,6 +235,8 @@ export function DesktopCapsule(props: {
   progress: number;
   notice: object | null;
   toggle?: (() => void) | undefined;
+  hide?: (() => void) | undefined;
+  onContextMenu?: (() => void) | undefined;
   open(): void;
 }) {
   const appearance = () => props.work.appearance(props.rootId);
@@ -257,6 +259,7 @@ export function DesktopCapsule(props: {
   return (
     <View
       desktop={{ windowDrag: true }}
+      onContextMenu={props.onContextMenu}
       style={{
         height: headerHeight - 2 * lineWidth(),
         flexDirection: 'row',
@@ -306,46 +309,68 @@ export function DesktopCapsule(props: {
       >
         <CallStatus />
       </If>
-      <If when={live.preferences().enabled || calling()}>
-        <CallControls />
-      </If>
-      <If when={props.toggle && props.progress > 0.35}>
+      <View focusable={false} style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+        <If when={live.preferences().enabled || calling()}>
+          <CallControls />
+        </If>
+        <If when={props.toggle && props.progress > 0.35}>
+          <Button
+            surface="bare"
+            desktop={{ windowDrag: false }}
+            accessibilityLabel={tr('Open Baka')}
+            tooltip={textTooltip(() => tr('Open Baka'))}
+            onPress={props.open}
+            style={{
+              opacity: props.progress,
+              width: 32,
+              height: 32,
+              alignItems: 'center',
+              justifyContent: 'center',
+              borderRadius: 12,
+            }}
+          >
+            <Icon name="expand" size={15} color={C.secondary} />
+          </Button>
+        </If>
         <Button
           surface="bare"
           desktop={{ windowDrag: false }}
-          accessibilityLabel={tr('Open Baka')}
-          onPress={props.open}
+          accessibilityLabel={props.toggle ? name() : tr('Open Baka')}
+          tooltip={props.toggle ? undefined : textTooltip(() => tr('Open Baka'))}
+          onPress={props.toggle ?? props.open}
           style={{
-            opacity: props.progress,
             width: 32,
             height: 32,
             alignItems: 'center',
             justifyContent: 'center',
-            borderRadius: 12,
+            borderRadius: 16,
           }}
         >
-          <Icon name="expand" size={15} color={C.secondary} />
+          <Icon
+            name={!props.toggle ? 'expand' : props.expanded ? 'up' : 'down'}
+            color={C.text}
+            size={16}
+          />
         </Button>
-      </If>
-      <Button
-        surface="bare"
-        desktop={{ windowDrag: false }}
-        accessibilityLabel={props.toggle ? name() : tr('Open Baka')}
-        onPress={props.toggle ?? props.open}
-        style={{
-          width: 32,
-          height: 32,
-          alignItems: 'center',
-          justifyContent: 'center',
-          borderRadius: 16,
-        }}
-      >
-        <Icon
-          name={!props.toggle ? 'expand' : props.expanded ? 'up' : 'down'}
-          color={C.text}
-          size={16}
-        />
-      </Button>
+        <If when={props.hide}>
+          <Button
+            surface="bare"
+            desktop={{ windowDrag: false }}
+            accessibilityLabel={tr('Hide floating Baka')}
+            tooltip={textTooltip(() => tr('Hide floating Baka'))}
+            onPress={props.hide}
+            style={{
+              width: 32,
+              height: 32,
+              alignItems: 'center',
+              justifyContent: 'center',
+              borderRadius: 16,
+            }}
+          >
+            <Icon name="minus" size={15} color={C.secondary} />
+          </Button>
+        </If>
+      </View>
     </View>
   );
 }

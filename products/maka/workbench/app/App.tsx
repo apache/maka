@@ -104,7 +104,11 @@ import {
   type QuickTools,
 } from './QuickTools';
 import { initializeInputSourcePreferences, inputSourcePreferences } from './inputSourcePreferences';
-import { registerTrayActions, type TrayLauncherToggleOptions } from './trayMenuPreferences';
+import {
+  registerTrayActions,
+  type TrayFloatingCapsuleControl,
+  type TrayLauncherToggleOptions,
+} from './trayMenuPreferences';
 import {
   headerInsets,
   createTopChromeSidebar,
@@ -2853,6 +2857,7 @@ function App(
     toggle(options?: TrayLauncherToggleOptions): void;
     launch(key: string): void;
   } | null = null;
+  const floatingCapsuleTray = signal<TrayFloatingCapsuleControl | null>(null);
   const runTrayActionLeavingSettings = (action: () => void) => {
     if (!alive || blocked()) return;
     if (!settingsOpened()) {
@@ -2908,6 +2913,7 @@ function App(
       launchQuickTool: (key) => {
         trayLauncherControls?.launch(key);
       },
+      floatingCapsule: () => floatingCapsuleTray(),
     }),
   );
   const workCatalog = createBakaWorkCatalog({
@@ -4459,6 +4465,7 @@ function App(
             <BakaCapsuleWindow
               work={work}
               visible={desktopCapsule.set}
+              tray={floatingCapsuleTray.set}
               conversation={(input) =>
                 runtime.renderView(configuration.session, conversationSessionView, input)
               }
