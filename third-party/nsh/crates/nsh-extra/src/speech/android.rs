@@ -38,6 +38,15 @@ enum RecognizerKind {
     Default,
 }
 
+/// Runs `setup` for a newly created resource and invokes `cleanup` before
+/// propagating any setup failure, preventing native recognizer leaks.
+fn finish_setup_or_cleanup<T, E>(setup: Result<T, E>, cleanup: impl FnOnce()) -> Result<T, E> {
+    if setup.is_err() {
+        cleanup();
+    }
+    setup
+}
+
 /// Chooses the offline-first recognizer strategy from Android SDK level and
 /// service availability without hiding unavailable states.
 fn select_recognizer(
@@ -69,8 +78,9 @@ fn speech_error(code: i32, stopping: bool, heard: bool) -> Option<SpeechError> {
         3 => Some(SpeechError::AudioCapture),
         // ERROR_INSUFFICIENT_PERMISSIONS.
         9 => Some(SpeechError::NotAllowed),
-        // ERROR_RECOGNIZER_BUSY, ERROR_TOO_MANY_REQUESTS.
-        8 | 10 => Some(SpeechError::Unavailable),
+        // ERROR_RECOGNIZER_BUSY, ERROR_TOO_MANY_REQUESTS: transient
+        // contention, not a missing recognition service.
+        8 | 10 => Some(SpeechError::Busy),
         // ERROR_LANGUAGE_NOT_SUPPORTED.
         12 => Some(SpeechError::LanguageNotSupported),
         // ERROR_LANGUAGE_UNAVAILABLE: supported language whose offline pack is
@@ -105,8 +115,8 @@ mod platform {
     };
 
     use super::{
-        API_ON_DEVICE_RECOGNITION, EXTRA_PREFER_OFFLINE, RecognizerKind, select_recognizer,
-        speech_error,
+        API_ON_DEVICE_RECOGNITION, EXTRA_PREFER_OFFLINE, RecognizerKind, finish_setup_or_cleanup,
+        select_recognizer, speech_error,
     };
     use crate::{
         android::{block_on, context, on_ui, on_ui_after, sdk},
@@ -396,23 +406,31 @@ mod platform {
             return Ok(None);
         };
         let recognizer = env.new_global_ref(recognizer)?;
-        let listener = proxy::implement(env, &[RECOGNITION_LISTENER], move |env, method, args| {
-            heard(env, id, method, args)?;
-            Ok(None)
+        let setup = (|| -> JniResult<Proxy> {
+            let listener =
+                proxy::implement(env, &[RECOGNITION_LISTENER], move |env, method, args| {
+                    heard(env, id, method, args)?;
+                    Ok(None)
+                })?;
+            env.call_method(
+                &recognizer,
+                "setRecognitionListener",
+                "(Landroid/speech/RecognitionListener;)V",
+                &[JValue::Object(listener.as_obj())],
+            )?;
+            let intent = intent(env, request)?;
+            env.call_method(
+                &recognizer,
+                "startListening",
+                "(Landroid/content/Intent;)V",
+                &[JValue::Object(&intent)],
+            )?;
+            Ok(listener)
+        })();
+        let listener = finish_setup_or_cleanup(setup, || {
+            let _ = env.exception_clear();
+            destroy_recognizer(env, &recognizer);
         })?;
-        env.call_method(
-            &recognizer,
-            "setRecognitionListener",
-            "(Landroid/speech/RecognitionListener;)V",
-            &[JValue::Object(listener.as_obj())],
-        )?;
-        let intent = intent(env, request)?;
-        env.call_method(
-            &recognizer,
-            "startListening",
-            "(Landroid/content/Intent;)V",
-            &[JValue::Object(&intent)],
-        )?;
         Ok(Some((recognizer, listener)))
     }
 
@@ -625,6 +643,13 @@ mod platform {
         })
     }
 
+    fn destroy_recognizer(env: &mut JNIEnv<'_>, recognizer: &GlobalRef) {
+        if let Err(error) = env.call_method(recognizer, "destroy", "()V", &[]) {
+            log::warn!("speech recognition: recognizer destroy failed: {error}");
+            let _ = env.exception_clear();
+        }
+    }
+
     /// Ends `session`'s recognition with `how` (`cancel`, `stopListening`) and
     /// always releases its recognizer, even if stopping threw a Java exception.
     fn close(env: &mut JNIEnv<'_>, session: &Session, how: &str) {
@@ -632,10 +657,7 @@ mod platform {
             log::warn!("speech recognition: recognizer {how} failed: {error}");
             let _ = env.exception_clear();
         }
-        if let Err(error) = env.call_method(&session.recognizer, "destroy", "()V", &[]) {
-            log::warn!("speech recognition: recognizer destroy failed: {error}");
-            let _ = env.exception_clear();
-        }
+        destroy_recognizer(env, &session.recognizer);
     }
 }
 
@@ -682,11 +704,26 @@ mod tests {
             speech_error(13, false, false),
             Some(SpeechError::ModelUnavailable)
         );
-        assert_eq!(
-            speech_error(8, false, false),
-            Some(SpeechError::Unavailable)
-        );
+        assert_eq!(speech_error(8, false, false), Some(SpeechError::Busy));
+        assert_eq!(speech_error(10, false, false), Some(SpeechError::Busy));
         assert_eq!(speech_error(99, false, false), Some(SpeechError::Failed));
         assert_eq!(speech_error(99, true, false), None);
+    }
+
+    #[test]
+    fn setup_failure_triggers_recognizer_cleanup_once() {
+        let mut destroyed = 0;
+        let err: Result<(), &str> = finish_setup_or_cleanup(Err("startListening failed"), || {
+            destroyed += 1;
+        });
+        assert_eq!(err, Err("startListening failed"));
+        assert_eq!(destroyed, 1);
+
+        let mut destroyed_ok = 0;
+        let ok: Result<&str, &str> = finish_setup_or_cleanup(Ok("listener"), || {
+            destroyed_ok += 1;
+        });
+        assert_eq!(ok, Ok("listener"));
+        assert_eq!(destroyed_ok, 0);
     }
 }

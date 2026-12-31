@@ -25,6 +25,7 @@ declare module 'nsh-extra' {
     | 'network'
     | 'language-not-supported'
     | 'model-unavailable'
+    | 'busy'
     | 'unavailable'
     | 'failed';
 

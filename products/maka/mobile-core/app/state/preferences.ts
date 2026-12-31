@@ -19,6 +19,7 @@
 
 import { effect, lifecycle, setColorScheme, signal, Storage } from 'nsh';
 import { Haptics } from 'nsh/mobile';
+import { SUPPORTED_LOCALES } from '../../../../../packages/plugin-sdk/src/index.js';
 import { type DictationLanguagePreference, isDictationLanguagePreference } from './dictationPolicy';
 import { createHapticFeedback } from './haptics';
 
@@ -69,7 +70,7 @@ export function installPreferences() {
 
   void Storage.getItem(DICTATION_LANGUAGE_KEY).then(
     (saved) => {
-      if (saved && isDictationLanguagePreference(saved)) {
+      if (saved && isDictationLanguagePreference(saved, SUPPORTED_LOCALES)) {
         dictationLanguage.set(saved);
       }
     },

@@ -1536,7 +1536,10 @@ export function ChatScreen(
   const dictation = createDictation(
     rootId,
     () =>
-      props.active() && !sideDraft && !ctrl.isRoom() && !ctrl.sending() ? generation() : undefined,
+      props.active() && !sideDraft && !ctrl.isRoom() && !ctrl.sending()
+        ? conversationKey(rootId, sessionId)
+        : undefined,
+    generation,
     (text) => {
       inputRef?.commitComposition();
       inputRef?.command('appendParagraph', text);
@@ -5124,7 +5127,7 @@ export function ChatScreen(
             id: 'dictate',
             label: tr('Dictate message'),
             icon: 'mic',
-            disabled: !hostOnline() || composing() || ctrl.sending(),
+            disabled: composing() || ctrl.sending(),
           });
         items.push({
           id: 'commands',
@@ -5213,14 +5216,14 @@ export function ChatScreen(
     );
 
     const primaryAction = computed(() => {
+      if (dictation.active())
+        return { kind: 'finish', enabled: dictation.recording()?.phase === 'listening' } as const;
       if (
         canReconnect() &&
         (props.bakaHome ? disconnected(props.bakaHome.feedback()) : manualHostConnection(rootId))
       )
         return { kind: 'reconnect' } as const;
       const run = ctrl.runTarget();
-      if (dictation.active())
-        return { kind: 'finish', enabled: dictation.recording()?.phase === 'listening' } as const;
       const stopping = ctrl.stoppingTarget();
       if (stopping) return { kind: 'stopping', run } as const;
       if (ctrl.continueRequestBusy()) return { kind: 'continuing' } as const;
@@ -5340,7 +5343,10 @@ export function ChatScreen(
       return (
         action.kind === 'stopping' ||
         action.kind === 'continuing' ||
-        (!hostOnline() && action.kind !== 'reconnect') ||
+        (!hostOnline() &&
+          action.kind !== 'reconnect' &&
+          action.kind !== 'dictate' &&
+          action.kind !== 'finish') ||
         ('enabled' in action && !action.enabled)
       );
     };

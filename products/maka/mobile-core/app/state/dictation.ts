@@ -19,10 +19,19 @@
 
 import { platform } from 'nsh';
 import type { ServiceMethods } from '../../../../../packages/plugin-sdk/src/generated/methods';
-import { type DictationBasis, hostMutate, hostQuery, MutationNotSubmitted } from '../bridge';
+import {
+  type DictationBasis,
+  hostMutate,
+  hostQuery,
+  MutationNotSubmitted,
+  onWatchAvailability,
+  watchHost,
+} from '../bridge';
 import { tr } from '../locale';
 import {
   type DictationPolishReply,
+  type HostDictationPolicySnapshot,
+  HostDictationPolicyStore,
   type HostPolishContext,
   isUnsupportedPolishRejection,
   runDictationPolish,
@@ -32,20 +41,10 @@ import {
 import { activeHostInfo } from './hostPool';
 
 type Connections = ServiceMethods['settings']['dictationConnections']['output'];
-type AssistantPreferences = ServiceMethods['settings']['assistantPreferences']['output'];
+type WatchedPreferences = ServiceMethods['settings']['watchAssistantPreferences']['output'];
 
-export interface CachedHostDictationPolicy {
-  language?: string | null;
-  polishEnabled?: boolean;
-}
-
-const hostPolicyCache = new Map<string, CachedHostDictationPolicy>();
-const hostPolicyInFlight = new Set<string>();
-const unsupportedPolishHosts = new Set<string>();
-
-function hostKey(rootId: string, generation: number): string {
-  return JSON.stringify([rootId, generation]);
-}
+const policyStore = new HostDictationPolicyStore();
+let watchSeq = 0;
 
 export function choiceId(basis: DictationBasis | null) {
   return basis ? JSON.stringify([basis.connectionId, basis.revision]) : 'local';
@@ -55,8 +54,8 @@ export function connections(rootId: string, generation: number) {
   return hostQuery<Connections>('settings', 'dictationConnections', {}, rootId, generation);
 }
 
-export async function dictationSource(rootId: string, generation: number) {
-  if (!supportsCloudDictation(platform.os)) return null;
+export async function dictationSource(rootId: string, generation: number | undefined) {
+  if (generation === undefined || !supportsCloudDictation(platform.os)) return null;
   const saved = activeHostInfo(rootId)?.dictation;
   if (!saved) return null;
   const options = await connections(rootId, generation);
@@ -75,66 +74,87 @@ export async function dictationSource(rootId: string, generation: number) {
 export function cachedHostDictationPolicy(
   rootId: string,
   generation: number | undefined,
-): CachedHostDictationPolicy | undefined {
-  if (generation === undefined) return undefined;
-  return hostPolicyCache.get(hostKey(rootId, generation));
+): HostDictationPolicySnapshot | undefined {
+  return policyStore.getPolicy(rootId, generation);
 }
 
 /**
- * Quietly fetches Host dictation policy (language & polish toggle) in the
- * background when connected so dictation start stays zero-latency and offline-safe.
+ * Subscribes to the Host's `settings.watchAssistantPreferences` stream so
+ * changes to dictation language or polish enablement on desktop sync to mobile
+ * immediately, without leaking older connection generations.
  */
-export function prefetchHostDictationPolicy(rootId: string, generation: number): void {
-  const key = hostKey(rootId, generation);
-  if (hostPolicyCache.has(key) || hostPolicyInFlight.has(key)) return;
+export function subscribeHostDictationPolicy(
+  rootId: string,
+  generation: number | undefined,
+): () => void {
+  if (generation === undefined) {
+    policyStore.deleteHost(rootId);
+    return () => {};
+  }
   const info = activeHostInfo(rootId);
-  if (!info || info.generation !== generation || !info.endpoints.includes('settings')) return;
-  hostPolicyInFlight.add(key);
-  void hostQuery<AssistantPreferences>('settings', 'assistantPreferences', {}, rootId, generation)
-    .then(
-      (prefs) => {
-        if (activeHostInfo(rootId)?.generation !== generation) return;
-        hostPolicyCache.set(key, {
-          language: prefs.dictation?.language ?? null,
-          polishEnabled: prefs.dictation?.polish?.enabled,
-        });
-      },
-      () => {
-        // Offline or older Host without dictation policy; fall back smoothly.
-      },
-    )
-    .finally(() => {
-      hostPolicyInFlight.delete(key);
-    });
+  if (!info || info.generation !== generation || !info.endpoints.includes('settings')) {
+    policyStore.clearPolicy(rootId, generation);
+    return () => {};
+  }
+  const stop = watchHost<WatchedPreferences>(
+    rootId,
+    generation,
+    'dictationPolicy:' + rootId + ':' + ++watchSeq,
+    'watchAssistantPreferences',
+    {},
+    (prefs) => {
+      if (activeHostInfo(rootId)?.generation !== generation) return;
+      policyStore.setPolicy(rootId, generation, {
+        language: prefs.dictation?.language ?? null,
+        polishEnabled: prefs.dictation?.polish?.enabled,
+      });
+    },
+    () => {
+      // Clear cached policy if the live stream ends or is unavailable so
+      // stale polish enablement never keeps uploading transcripts.
+      policyStore.clearPolicy(rootId, generation);
+    },
+    undefined,
+    'settings',
+  );
+  onWatchAvailability(stop.setAvailable);
+  return () => {
+    stop();
+    policyStore.clearPolicy(rootId, generation);
+  };
 }
 
 function polishContext(rootId: string, generation: number): HostPolishContext {
   const info = activeHostInfo(rootId);
   const connected = Boolean(info && info.generation === generation);
-  const policy = cachedHostDictationPolicy(rootId, generation);
+  const policy = policyStore.getPolicy(rootId, generation);
   return {
     connected,
     hasAgentEndpoint: Boolean(connected && info?.endpoints.includes('agent')),
     hostPolishEnabled: policy?.polishEnabled,
-    unsupported: unsupportedPolishHosts.has(hostKey(rootId, generation)),
+    unsupported: policyStore.isPolishUnsupported(rootId, generation),
   };
 }
 
-export function canAttemptHostPolish(rootId: string, generation: number, rawText: string): boolean {
+export function canAttemptHostPolish(
+  rootId: string,
+  generation: number | undefined,
+  rawText: string,
+): boolean {
+  if (generation === undefined) return false;
   return shouldAttemptHostPolish(rawText, polishContext(rootId, generation));
 }
 
 /**
- * Safely invokes `agent.polishDictation` on the paired Host when connected and
- * supported. Falls back smoothly to `rawText` when offline, unpaired, disabled,
- * timed out, or unsupported.
+ * Safely invokes `agent.polishDictation` on the paired Host when connected,
+ * explicitly enabled, and supported. Falls back smoothly to `rawText` when
+ * offline, unpaired, disabled, timed out, or unsupported.
  */
 export async function polishMobileDictation(
   rootId: string,
   generation: number,
   rawText: string,
 ): Promise<string> {
-  const key = hostKey(rootId, generation);
   const outcome = await runDictationPolish(
     rawText,
     polishContext(rootId, generation),
@@ -143,10 +163,7 @@ export async function polishMobileDictation(
         'agent',
         'polishDictation',
         { rawText: text },
-        {
-          rootId,
-          generation,
-        },
+        { rootId, generation },
       ),
     {
       isRejected: (cause) =>
@@ -154,7 +171,7 @@ export async function polishMobileDictation(
     },
   );
   if (outcome.unsupported) {
-    unsupportedPolishHosts.add(key);
+    policyStore.markPolishUnsupported(rootId, generation);
   }
   return outcome.text;
 }

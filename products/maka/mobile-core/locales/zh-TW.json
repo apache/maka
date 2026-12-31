@@ -1458,5 +1458,6 @@
   "Offline speech pack is not downloaded. Download this language in Android speech settings.": "尚未下載離線語音套件。請在 Android 語音設定中下載此語言。",
   "This language is not supported for on-device dictation. Try switching Dictation Language in Settings.": "此語言不支援裝置端聽寫，請嘗試在設定中切換聽寫語言。",
   "Network error during dictation. Check your connection or download the offline speech pack.": "聽寫時發生網路錯誤，請檢查連線或下載離線語音套件。",
-  "Speech recognition service is unavailable on this device. Install or enable a system speech service.": "此裝置上的語音辨識服務無法使用，請安裝或啟用系統語音服務。"
+  "Speech recognition service is unavailable on this device. Install or enable a system speech service.": "此裝置上的語音辨識服務無法使用，請安裝或啟用系統語音服務。",
+  "Speech recognition service is busy. Try again in a moment.": "語音辨識服務忙碌中，請稍後再試。"
 }

@@ -1458,5 +1458,6 @@
   "Offline speech pack is not downloaded. Download this language in Android speech settings.": "오프라인 음성 팩이 다운로드되지 않았습니다. Android 음성 설정에서 이 언어를 다운로드하세요.",
   "This language is not supported for on-device dictation. Try switching Dictation Language in Settings.": "이 언어는 기기 내 받아쓰기를 지원하지 않습니다. 설정에서 받아쓰기 언어를 변경해 보세요.",
   "Network error during dictation. Check your connection or download the offline speech pack.": "받아쓰기 중 네트워크 오류가 발생했습니다. 연결을 확인하거나 오프라인 음성 팩을 다운로드하세요.",
-  "Speech recognition service is unavailable on this device. Install or enable a system speech service.": "이 기기에서 음성 인식 서비스를 사용할 수 없습니다. 시스템 음성 서비스를 설치하거나 활성화하세요."
+  "Speech recognition service is unavailable on this device. Install or enable a system speech service.": "이 기기에서 음성 인식 서비스를 사용할 수 없습니다. 시스템 음성 서비스를 설치하거나 활성화하세요.",
+  "Speech recognition service is busy. Try again in a moment.": "음성 인식 서비스가 사용 중입니다. 잠시 후 다시 시도해 주세요."
 }

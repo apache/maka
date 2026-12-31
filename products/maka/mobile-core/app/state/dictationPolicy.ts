@@ -17,13 +17,17 @@
  * under the License.
  */
 
-export type DictationLanguagePreference = 'auto' | 'zh-CN' | 'en-US';
-
-export const DICTATION_LANGUAGE_OPTIONS = ['auto', 'zh-CN', 'en-US'] as const;
-
-export function isDictationLanguagePreference(value: string): value is DictationLanguagePreference {
-  return value === 'auto' || value === 'zh-CN' || value === 'en-US';
+export interface SupportedLocaleEntry {
+  readonly tag: string;
+  readonly autonym: string;
 }
+
+export interface DictationLanguageOption {
+  readonly id: string;
+  readonly label: string;
+}
+
+export type DictationLanguagePreference = 'auto' | string;
 
 /**
  * Host cloud dictation (DeepSeek recording transfer via `maka/ios`) is only
@@ -62,10 +66,39 @@ export function normalizeSpeechLangTag(raw: string | null | undefined): string |
   return mapped;
 }
 
+/**
+ * Derives deduplicated BCP 47 dictation language choices from the app's
+ * supported locale catalog.
+ */
+export function buildDictationLanguageOptions(
+  locales: readonly SupportedLocaleEntry[],
+): DictationLanguageOption[] {
+  const seen = new Set<string>();
+  const options: DictationLanguageOption[] = [];
+  for (const entry of locales) {
+    const normalized = normalizeSpeechLangTag(entry.tag);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    options.push({ id: normalized, label: entry.autonym });
+  }
+  return options;
+}
+
+export function isDictationLanguagePreference(
+  value: string,
+  locales?: readonly SupportedLocaleEntry[],
+): value is DictationLanguagePreference {
+  if (value === 'auto') return true;
+  if (locales) {
+    return buildDictationLanguageOptions(locales).some((option) => option.id === value);
+  }
+  return normalizeSpeechLangTag(value) === value;
+}
+
 export interface DictationLangInput {
   /** User's explicit mobile dictation language preference. */
   preference: DictationLanguagePreference;
-  /** Optional Host dictation language policy (e.g. from settings.assistantPreferences). */
+  /** Optional Host dictation language policy (e.g. from settings.watchAssistantPreferences). */
   hostLanguage?: string | null;
   /** Optional explicit app UI language preference ('auto' defers to system). */
   appLanguage?: string | null;
@@ -78,7 +111,7 @@ export interface DictationLangInput {
  */
 export function resolveDictationLang(input: DictationLangInput): string | undefined {
   if (input.preference !== 'auto') {
-    return input.preference;
+    return normalizeSpeechLangTag(input.preference);
   }
   return normalizeSpeechLangTag(input.hostLanguage) ?? normalizeSpeechLangTag(input.appLanguage);
 }
@@ -95,6 +128,7 @@ export type DictationErrorMessageKey =
   | 'Offline speech pack is not downloaded. Download this language in Android speech settings.'
   | 'This language is not supported for on-device dictation. Try switching Dictation Language in Settings.'
   | 'Network error during dictation. Check your connection or download the offline speech pack.'
+  | 'Speech recognition service is busy. Try again in a moment.'
   | 'Speech recognition service is unavailable on this device. Install or enable a system speech service.'
   | 'On-device dictation is unavailable. You can still type.'
   | 'Dictation stopped. Try again.';
@@ -123,6 +157,9 @@ export function dictationErrorKey(error: string | undefined, os: string): Dictat
   if (error === 'network') {
     return 'Network error during dictation. Check your connection or download the offline speech pack.';
   }
+  if (error === 'busy') {
+    return 'Speech recognition service is busy. Try again in a moment.';
+  }
   if (error === 'audio-capture' || error === 'failed') {
     return 'Dictation stopped. Try again.';
   }
@@ -130,6 +167,131 @@ export function dictationErrorKey(error: string | undefined, os: string): Dictat
     return 'Speech recognition service is unavailable on this device. Install or enable a system speech service.';
   }
   return 'On-device dictation is unavailable. You can still type.';
+}
+
+export interface HostDictationPolicySnapshot {
+  language?: string | null;
+  polishEnabled?: boolean;
+}
+
+interface HostPolicyRecord {
+  generation: number;
+  policy?: HostDictationPolicySnapshot;
+  unsupportedPolish: boolean;
+}
+
+/**
+ * Per-host dictation policy store keyed strictly by `rootId`.
+ * Replacing or clearing a `rootId` overwrites older generations so stale entries
+ * never accumulate across reconnects.
+ */
+export class HostDictationPolicyStore {
+  private readonly records = new Map<string, HostPolicyRecord>();
+
+  getPolicy(
+    rootId: string,
+    generation: number | undefined,
+  ): HostDictationPolicySnapshot | undefined {
+    if (generation === undefined) return undefined;
+    const record = this.records.get(rootId);
+    return record && record.generation === generation ? record.policy : undefined;
+  }
+
+  setPolicy(rootId: string, generation: number, policy: HostDictationPolicySnapshot): void {
+    const existing = this.records.get(rootId);
+    const unsupportedPolish =
+      existing && existing.generation === generation ? existing.unsupportedPolish : false;
+    this.records.set(rootId, { generation, policy, unsupportedPolish });
+  }
+
+  clearPolicy(rootId: string, generation?: number): void {
+    const existing = this.records.get(rootId);
+    if (!existing) return;
+    if (generation !== undefined && existing.generation !== generation) return;
+    if (existing.unsupportedPolish) {
+      this.records.set(rootId, {
+        generation: existing.generation,
+        policy: undefined,
+        unsupportedPolish: true,
+      });
+    } else {
+      this.records.delete(rootId);
+    }
+  }
+
+  markPolishUnsupported(rootId: string, generation: number): void {
+    const existing = this.records.get(rootId);
+    const policy = existing && existing.generation === generation ? existing.policy : undefined;
+    this.records.set(rootId, { generation, policy, unsupportedPolish: true });
+  }
+
+  isPolishUnsupported(rootId: string, generation: number | undefined): boolean {
+    if (generation === undefined) return false;
+    const record = this.records.get(rootId);
+    return Boolean(record && record.generation === generation && record.unsupportedPolish);
+  }
+
+  deleteHost(rootId: string, generation?: number): void {
+    if (generation === undefined) {
+      this.records.delete(rootId);
+      return;
+    }
+    const existing = this.records.get(rootId);
+    if (existing && existing.generation === generation) {
+      this.records.delete(rootId);
+    }
+  }
+
+  get size(): number {
+    return this.records.size;
+  }
+}
+
+export interface DictationTransitionState {
+  phase: 'starting' | 'listening' | 'finishing' | 'polishing';
+  cloud?: boolean;
+  generation?: number;
+}
+
+export type DictationGuardAction = 'keep' | 'cancel' | 'flush-raw';
+
+/**
+ * Decides how an active dictation responds to app lifecycle transitions:
+ * - `polishing` + `background`: fail-open immediately and insert recognized raw text.
+ * - active mic capture + `background` (or `listening` + `inactive`): cancel capture.
+ */
+export function dictationLifecycleAction(
+  current: DictationTransitionState | null,
+  lifecycleState: string,
+): DictationGuardAction {
+  if (!current) return 'keep';
+  if (lifecycleState === 'background') {
+    return current.phase === 'polishing' ? 'flush-raw' : 'cancel';
+  }
+  if (lifecycleState === 'inactive') {
+    return current.phase === 'listening' ? 'cancel' : 'keep';
+  }
+  return 'keep';
+}
+
+/**
+ * Decides how an active dictation responds to Host connection generation changes:
+ * - `polishing` when Host disconnects/changes: fail-open immediately with raw text.
+ * - iOS cloud recording when its Host generation disconnects/changes: cancel.
+ * - on-device local dictation (`cloud !== true`): keep running uninterrupted.
+ */
+export function dictationHostChangeAction(
+  current: DictationTransitionState | null,
+  nextGeneration: number | undefined,
+): DictationGuardAction {
+  if (!current) return 'keep';
+  if (current.phase === 'polishing') {
+    return current.generation !== nextGeneration ? 'flush-raw' : 'keep';
+  }
+  if (current.cloud && current.generation !== undefined && current.generation !== nextGeneration) {
+    return 'cancel';
+  }
+  return 'keep';
 }
 
 export interface HostPolishContext {
@@ -181,6 +343,7 @@ export interface DictationPolishOutcome {
  * Optionally polishes a dictation transcript via a paired Host's
  * `agent.polishDictation` mutation. Strictly fail-open and bounded by timeout
  * so offline, unpaired, slow, or older Hosts never block text insertion.
+ * Late rejections after timeout are absorbed so they never become unhandled.
  */
 export async function runDictationPolish(
   rawText: string,
@@ -197,15 +360,34 @@ export async function runDictationPolish(
   }
   const timeoutMs = options?.timeoutMs ?? MOBILE_DICTATION_POLISH_TIMEOUT_MS;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  type CallResult =
+    | { ok: true; value: Partial<DictationPolishReply> | null | undefined }
+    | { ok: false; cause: unknown };
+  const settledCall: Promise<CallResult> = Promise.resolve()
+    .then(() => callPolish(rawText))
+    .then(
+      (value) => ({ ok: true as const, value }),
+      (cause: unknown) => ({ ok: false as const, cause }),
+    );
   try {
     const timedOut = Symbol('timeout');
-    const result = await Promise.race([
-      callPolish(rawText),
+    const race = await Promise.race([
+      settledCall,
       new Promise<typeof timedOut>((resolve) => {
         timer = setTimeout(() => resolve(timedOut), timeoutMs);
       }),
     ]);
-    if (result === timedOut || !result || typeof result.text !== 'string') {
+    if (race === timedOut) {
+      return fallback;
+    }
+    if (!race.ok) {
+      return {
+        ...fallback,
+        unsupported: Boolean(options?.isRejected?.(race.cause)),
+      };
+    }
+    const result = race.value;
+    if (!result || typeof result.text !== 'string') {
       return fallback;
     }
     const nextText = result.text.trim();
@@ -216,11 +398,6 @@ export async function runDictationPolish(
       text: nextText,
       rawText: typeof result.rawText === 'string' ? result.rawText : rawText,
       polished: Boolean(result.polished),
-    };
-  } catch (cause) {
-    return {
-      ...fallback,
-      unsupported: Boolean(options?.isRejected?.(cause)),
     };
   } finally {
     if (timer !== undefined) clearTimeout(timer);

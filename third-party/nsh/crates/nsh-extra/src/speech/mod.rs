@@ -196,6 +196,9 @@ pub enum SpeechError {
     /// The language is supported on-device, but its offline speech model is
     /// not downloaded on the device yet (`model-unavailable`).
     ModelUnavailable,
+    /// The speech recognition service is temporarily busy or rate-limited
+    /// (`busy`).
+    Busy,
     /// The platform recognizes no speech, or not now (`unavailable`).
     Unavailable,
     /// The recognizer failed for another reason (`failed`).
@@ -211,6 +214,7 @@ impl SpeechError {
         SpeechError::Network,
         SpeechError::LanguageNotSupported,
         SpeechError::ModelUnavailable,
+        SpeechError::Busy,
         SpeechError::Unavailable,
         SpeechError::Failed,
     ];
@@ -224,6 +228,7 @@ impl SpeechError {
             SpeechError::Network => "network",
             SpeechError::LanguageNotSupported => "language-not-supported",
             SpeechError::ModelUnavailable => "model-unavailable",
+            SpeechError::Busy => "busy",
             SpeechError::Unavailable => "unavailable",
             SpeechError::Failed => "failed",
         }
@@ -776,6 +781,9 @@ pub(crate) enum SpeechErrorCode {
     /// The offline speech model for the language is not downloaded on the device.
     #[prop(rename = "model-unavailable")]
     ModelUnavailable,
+    /// The recognition service is temporarily busy or rate-limited.
+    #[prop(rename = "busy")]
+    Busy,
     /// The platform recognizes no speech, or not now.
     #[prop(rename = "unavailable")]
     Unavailable,
@@ -793,6 +801,7 @@ impl From<SpeechError> for SpeechErrorCode {
             SpeechError::Network => Self::Network,
             SpeechError::LanguageNotSupported => Self::LanguageNotSupported,
             SpeechError::ModelUnavailable => Self::ModelUnavailable,
+            SpeechError::Busy => Self::Busy,
             SpeechError::Unavailable => Self::Unavailable,
             SpeechError::Failed => Self::Failed,
         }
@@ -971,7 +980,7 @@ impl SpeechSession {
     /// far each time it changes (`isFinal` on the last one of a session
     /// that ends normally); `end` once, last, with the transcript and, when
     /// it failed, the `error` (`not-allowed`, `no-speech`, `audio-capture`,
-    /// `network`, `language-not-supported`, `model-unavailable`, `unavailable`, `failed`). An
+    /// `network`, `language-not-supported`, `model-unavailable`, `busy`, `unavailable`, `failed`). An
     /// `end` listener added after the end gets it too. Returns a function
     /// that stops it; it also stops when what called `on` goes (a
     /// component), and every listener goes with the end.

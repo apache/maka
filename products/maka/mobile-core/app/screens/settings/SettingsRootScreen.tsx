@@ -42,7 +42,11 @@ import {
   type AppearancePreference,
   type DictationLanguagePreference,
 } from '../../state/preferences';
-import { isDictationLanguagePreference } from '../../state/dictationPolicy';
+import { SUPPORTED_LOCALES } from '../../../../../../packages/plugin-sdk/src/index.js';
+import {
+  buildDictationLanguageOptions,
+  isDictationLanguagePreference,
+} from '../../state/dictationPolicy';
 import {
   connectionCatalog,
   modelConnectionLabels,
@@ -79,15 +83,11 @@ function appearanceLabel(pref: AppearancePreference): string {
   }
 }
 
+const DICTATION_LANGUAGE_OPTIONS = buildDictationLanguageOptions(SUPPORTED_LOCALES);
+
 function dictationLanguageLabel(pref: DictationLanguagePreference): string {
-  switch (pref) {
-    case 'zh-CN':
-      return '简体中文';
-    case 'en-US':
-      return 'English';
-    default:
-      return tr('Automatic');
-  }
+  if (pref === 'auto') return tr('Automatic');
+  return DICTATION_LANGUAGE_OPTIONS.find((option) => option.id === pref)?.label ?? tr('Automatic');
 }
 
 const DOMAIN_ORDER = [
@@ -181,12 +181,16 @@ export function SettingsRootScreen(props: {
     return [
       {
         id: 'auto',
-        label: tr('Automatic (System)'),
+        label: tr('Automatic'),
         checked: current === 'auto',
         singleSelection: true,
       },
-      { id: 'zh-CN', label: '简体中文', checked: current === 'zh-CN', singleSelection: true },
-      { id: 'en-US', label: 'English', checked: current === 'en-US', singleSelection: true },
+      ...DICTATION_LANGUAGE_OPTIONS.map((option) => ({
+        id: option.id,
+        label: option.label,
+        checked: current === option.id,
+        singleSelection: true,
+      })),
     ];
   };
 
@@ -294,7 +298,7 @@ export function SettingsRootScreen(props: {
               title={tr('Dictation Language')}
               items={dictationLanguageMenuItems()}
               onSelect={({ id }) => {
-                if (isDictationLanguagePreference(id)) {
+                if (isDictationLanguagePreference(id, SUPPORTED_LOCALES)) {
                   const previous = dictationLanguagePreference();
                   void saveDictationLanguagePreference(id).then(() => {
                     hapticSelection(previous, id);
@@ -304,7 +308,7 @@ export function SettingsRootScreen(props: {
             >
               <GroupRow
                 leading={
-                  <IconBadge name="mic" background={token('primary')} size={28} iconSize={16} />
+                  <IconBadge name="mic" background={token('warning')} size={28} iconSize={16} />
                 }
                 title={tr('Dictation Language')}
                 value={dictationLanguageLabel(dictationLanguagePreference())}

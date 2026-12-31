@@ -18,6 +18,7 @@
  */
 
 import {
+  cleanup,
   computed,
   createMotion,
   effect,
@@ -38,11 +39,13 @@ import {
   canAttemptHostPolish,
   dictationSource,
   polishMobileDictation,
-  prefetchHostDictationPolicy,
+  subscribeHostDictationPolicy,
 } from '../../state/dictation';
 import {
   buildSpeechStartOptions,
   dictationErrorKey,
+  dictationHostChangeAction,
+  dictationLifecycleAction,
   resolveDictationLang,
 } from '../../state/dictationPolicy';
 import { dictationLanguagePreference } from '../../state/preferences';
@@ -51,16 +54,18 @@ import { Icon } from '../../ui';
 
 type Session = Pick<SpeechSession, 'stop' | 'abort'>;
 type Recording =
-  | { phase: 'starting'; session?: Session }
+  | { phase: 'starting'; ownerKey: string; session?: Session; cloud?: boolean; generation?: number }
   | {
       phase: 'listening' | 'finishing';
+      ownerKey: string;
       session: Session;
-      generation: number;
+      generation?: number;
       text: string;
       cloud: boolean;
     }
   | {
       phase: 'polishing';
+      ownerKey: string;
       generation: number;
       text: string;
       cloud: boolean;
@@ -72,7 +77,8 @@ function isCurrentSession(current: Recording | null, session: Session): boolean 
 
 export function createDictation(
   rootId: string,
-  generation: () => number | undefined,
+  sessionOwner: () => string | undefined,
+  hostGeneration: () => number | undefined,
   append: (text: string) => void,
   report: (message: string) => void,
 ) {
@@ -82,55 +88,91 @@ export function createDictation(
     recording.set(null);
     if (current && 'session' in current) current.session?.abort();
   }
-  const owner = computed(() => (lifecycle() === 'background' ? undefined : generation()));
+
+  function flushPolishingRaw(target: Extract<Recording, { phase: 'polishing' }>) {
+    if (recording() !== target) return;
+    recording.set(null);
+    if (sessionOwner() !== target.ownerKey) return;
+    append(target.text);
+  }
+
+  // Recording cleanup is bound strictly to the active conversation owner
+  // (switching chats or disabling dictation), never to Host pool churn.
   effect(() => {
-    const id = owner();
-    if (id !== undefined) prefetchHostDictationPolicy(rootId, id);
+    sessionOwner();
     return cancel;
   });
 
-  // Only react to the transition: permission sheets may still be dismissing
-  // when Speech reports its first start.
+  // Live Host dictation policy subscription is completely decoupled from
+  // recording cleanup so Host connect/disconnect never aborts local capture.
   effect(() => {
-    if (lifecycle() === 'inactive' && untracked(recording)?.phase === 'listening') {
+    cleanup(subscribeHostDictationPolicy(rootId, hostGeneration()));
+  });
+
+  // App background/inactive transitions cancel active microphone capture,
+  // while polishing fails open immediately so recognized text is never lost.
+  effect(() => {
+    const state = lifecycle();
+    const current = untracked(recording);
+    const action = dictationLifecycleAction(current, state);
+    if (action === 'flush-raw' && current?.phase === 'polishing') {
+      untracked(() => flushPolishingRaw(current));
+    } else if (action === 'cancel') {
       untracked(cancel);
     }
   });
 
-  async function completeTranscript(id: number, rawText: string, cloud: boolean) {
+  // Host generation changes fail-open any in-flight polish and cancel only
+  // Host-bound cloud recordings; on-device offline dictation stays uninterrupted.
+  effect(() => {
+    const gen = hostGeneration();
+    const current = untracked(recording);
+    const action = dictationHostChangeAction(current, gen);
+    if (action === 'flush-raw' && current?.phase === 'polishing') {
+      untracked(() => flushPolishingRaw(current));
+    } else if (action === 'cancel') {
+      untracked(cancel);
+    }
+  });
+
+  async function completeTranscript(ownerKey: string, rawText: string, cloud: boolean) {
     const trimmed = rawText.trim();
     if (!trimmed) {
       recording.set(null);
       report(tr('No speech detected.'));
       return;
     }
-    if (!canAttemptHostPolish(rootId, id, trimmed)) {
+    const gen = hostGeneration();
+    if (gen === undefined || !canAttemptHostPolish(rootId, gen, trimmed)) {
       recording.set(null);
+      if (sessionOwner() !== ownerKey) return;
       append(trimmed);
       return;
     }
-    const polishing: Recording = {
+    const polishing: Extract<Recording, { phase: 'polishing' }> = {
       phase: 'polishing',
-      generation: id,
+      ownerKey,
+      generation: gen,
       text: trimmed,
       cloud,
     };
     recording.set(polishing);
-    const finalText = await polishMobileDictation(rootId, id, trimmed);
+    const finalText = await polishMobileDictation(rootId, gen, trimmed);
     if (recording() !== polishing) return;
     recording.set(null);
-    if (owner() !== id) return;
+    if (sessionOwner() !== ownerKey) return;
     append(finalText);
   }
 
   async function start() {
-    const id = owner();
-    if (recording() || id === undefined || lifecycle() !== 'active') return;
-    const pending = { phase: 'starting' } as const;
+    const ownerKey = sessionOwner();
+    if (recording() || ownerKey === undefined || lifecycle() !== 'active') return;
+    const pending: Recording = { phase: 'starting', ownerKey };
     recording.set(pending);
+    const initialGen = hostGeneration();
     let source: Awaited<ReturnType<typeof dictationSource>>;
     try {
-      source = await dictationSource(rootId, id);
+      source = await dictationSource(rootId, initialGen);
     } catch {
       if (recording() === pending) {
         recording.set(null);
@@ -139,28 +181,41 @@ export function createDictation(
       return;
     }
     if (recording() !== pending) return;
-    if (owner() !== id || lifecycle() !== 'active') return cancel();
+    if (sessionOwner() !== ownerKey || lifecycle() !== 'active') return cancel();
 
-    const listen = (session: Session, cloud: boolean) => {
+    const listen = (session: Session, cloud: boolean, gen?: number) => {
       const current = recording();
       if (current?.phase !== 'starting' || current.session !== session) return;
-      if (owner() !== id) return cancel();
-      recording.set({ session, phase: 'listening', generation: id, text: '', cloud });
+      if (sessionOwner() !== ownerKey) return cancel();
+      recording.set({
+        session,
+        ownerKey,
+        phase: 'listening',
+        generation: gen,
+        text: '',
+        cloud,
+      });
     };
-    if (source) {
+    if (source && initialGen !== undefined) {
       let session: ReturnType<typeof iosDictation.open> | undefined;
       let text: string;
       try {
-        const opened = iosDictation.open(rootId, id, source.connectionId, source.revision);
+        const opened = iosDictation.open(rootId, initialGen, source.connectionId, source.revision);
         session = opened;
-        recording.set({ session, phase: 'starting' });
-        text = (await opened.run(() => listen(opened, true))).trim();
+        recording.set({
+          session,
+          ownerKey,
+          phase: 'starting',
+          cloud: true,
+          generation: initialGen,
+        });
+        text = (await opened.run(() => listen(opened, true, initialGen))).trim();
       } catch (cause) {
         const current = recording();
         if (!current || (session ? !isCurrentSession(current, session) : current !== pending))
           return;
         recording.set(null);
-        if (owner() !== id) return;
+        if (sessionOwner() !== ownerKey) return;
         const error = cause instanceof Error ? cause.message : String(cause);
         if (error === 'not-allowed')
           report(tr('Allow microphone access in iOS Settings to dictate.'));
@@ -172,14 +227,14 @@ export function createDictation(
         return;
       }
       if (!isCurrentSession(recording(), session)) return;
-      if (owner() !== id) return cancel();
-      await completeTranscript(id, text, true);
+      if (sessionOwner() !== ownerKey) return cancel();
+      await completeTranscript(ownerKey, text, true);
       return;
     }
 
     const lang = resolveDictationLang({
       preference: dictationLanguagePreference(),
-      hostLanguage: cachedHostDictationPolicy(rootId, id)?.language,
+      hostLanguage: cachedHostDictationPolicy(rootId, hostGeneration())?.language,
       appLanguage: languagePreference(),
     });
     const startOptions = buildSpeechStartOptions(lang);
@@ -191,7 +246,7 @@ export function createDictation(
       report(tr(dictationErrorKey('unavailable', platform.os)));
       return;
     }
-    recording.set({ session, phase: 'starting' });
+    recording.set({ session, ownerKey, phase: 'starting', cloud: false });
     session.on('start', () => listen(session, false));
     session.on('result', ({ text }) => {
       const current = recording();
@@ -205,7 +260,7 @@ export function createDictation(
     });
     session.on('end', ({ text, error }) => {
       if (!isCurrentSession(recording(), session)) return;
-      if (owner() !== id) {
+      if (sessionOwner() !== ownerKey) {
         recording.set(null);
         return;
       }
@@ -213,7 +268,7 @@ export function createDictation(
         recording.set(null);
         report(tr(dictationErrorKey(error, platform.os)));
       } else {
-        void completeTranscript(id, text, false);
+        void completeTranscript(ownerKey, text, false);
       }
     });
   }
@@ -221,7 +276,7 @@ export function createDictation(
   function finish() {
     const current = recording();
     if (current?.phase !== 'listening') return;
-    if (current.generation !== owner() || lifecycle() !== 'active') return cancel();
+    if (current.ownerKey !== sessionOwner() || lifecycle() !== 'active') return cancel();
     recording.set({ ...current, phase: 'finishing' });
     current.session.stop();
   }

@@ -1458,5 +1458,6 @@
   "Offline speech pack is not downloaded. Download this language in Android speech settings.": "Das Offline-Sprachpaket wurde nicht heruntergeladen. Lade diese Sprache in den Android-Spracheinstellungen herunter.",
   "This language is not supported for on-device dictation. Try switching Dictation Language in Settings.": "Diese Sprache wird für das Diktieren auf dem Gerät nicht unterstützt. Wechsle die Diktiersprache in den Einstellungen.",
   "Network error during dictation. Check your connection or download the offline speech pack.": "Netzwerkfehler beim Diktieren. Prüfe deine Verbindung oder lade das Offline-Sprachpaket herunter.",
-  "Speech recognition service is unavailable on this device. Install or enable a system speech service.": "Der Spracherkennungsdienst ist auf diesem Gerät nicht verfügbar. Installiere oder aktiviere einen System-Sprachdienst."
+  "Speech recognition service is unavailable on this device. Install or enable a system speech service.": "Der Spracherkennungsdienst ist auf diesem Gerät nicht verfügbar. Installiere oder aktiviere einen System-Sprachdienst.",
+  "Speech recognition service is busy. Try again in a moment.": "Der Spracherkennungsdienst ist ausgelastet. Versuche es gleich noch einmal."
 }
