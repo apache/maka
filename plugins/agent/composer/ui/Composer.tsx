@@ -19,20 +19,31 @@
 
 import {
   Button,
-  composerColumnStyle,
-  composerFieldStyle,
-  composerTrayStyle,
   COMPOSER_CORNER,
   COMPOSER_TRAY_INSET,
-  displayTextStyle,
-  fontSizes,
-  fontWeights,
-  lineWidth,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  MenuItem,
   PILL,
-  radius,
-  controlShadow,
-  textTooltip,
-} from '../../../../products/maka/workbench/app/ui';
+  Tooltip,
+  dropdownMotionConfig,
+  floatingSurfaceStyle,
+  layeredColor,
+  resolveComposerFieldStyle,
+  resolveComposerIconSlotStyle,
+  resolveComposerToolbarControlStyle,
+  resolveComposerToolbarMetrics,
+  resolveComposerTrayStyle,
+  resolveControlShadowStyle,
+  resolveControlStyle,
+  resolveDisplayTextStyle,
+  resolveMenuDetailTextStyle,
+  resolveMenuRowStyle,
+  resolveOnSolidColor,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
 import { hasOpenModalSurface } from '../../../../products/maka/workbench/app/ModalDialog';
 import { insertPromptTemplateEdit } from '../../../../products/maka/workbench/app/promptTemplatesCore';
 import {
@@ -46,7 +57,7 @@ import { ProjectMcp } from '../../../../products/maka/workbench/app/ProjectMcpCo
 import { sendBlockNotice } from './sendBlockNotice';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import { cleanup, effect, Image, inputAction, signal, Text, untracked, View } from 'nsh';
-import { ContextMenu, Input, MenuItem } from 'nsh/base';
+import { ContextMenu, Input } from 'nsh/base';
 import type { JSX, ViewRef } from 'nsh';
 import { platform, windowSize } from 'nsh';
 import { keymap } from 'nsh';
@@ -69,26 +80,34 @@ import type {
   ComposerShelfStatus,
   ComposerViewInput,
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
-import {
-  C,
-  bodyTextStyle,
-  inputTextStyle,
-  isTouchIdiom,
-  captionTextStyle,
-  compact,
-  controlStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  layered,
-  menuDetailTextStyle,
-  menuRowHoverStyle,
-  menuRowStyle,
-  composerIconSlot,
-  composerToolbarChevronSize,
-  composerToolbarControlStyle,
-  composerToolbarIconSize,
-  stateLayer,
-} from '../../../../products/maka/workbench/app/ui';
+const isTouchIdiom = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+const compactWindow = () => windowSize().height < 480;
+const COMPOSER_COLUMN_STYLE = {
+  width: '100%' as const,
+  maxWidth: 800,
+  alignSelf: 'center' as const,
+  paddingHorizontal: 16,
+};
+const bodyStyleOf = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.body,
+  lineHeight: t.terminal ? 16 : 20,
+});
+const captionStyleOf = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: t.terminal ? 16 : 20,
+});
+const inputStyleOf = (t: ResolvedTheme) => ({
+  fontSize: isTouchIdiom() ? 16 : FONT_SIZES.body,
+  lineHeight: t.terminal ? 16 : isTouchIdiom() ? 22 : 20,
+});
+const renderTip = (get: () => string | undefined) => {
+  const v = get();
+  return v ? <Tooltip content={v} /> : undefined;
+};
+const iconSlotOf = (t: ResolvedTheme) => {
+  const s = resolveComposerIconSlotStyle(t, { touch: isTouchIdiom() });
+  return { ...s, minHeight: s.height, paddingHorizontal: 0, paddingVertical: 0 };
+};
 import { delayed } from '../../../../products/maka/workbench/app/delayed';
 import {
   LOADING_DELAY_MS,
@@ -134,6 +153,7 @@ import logo from '../../../../products/maka/workbench/app/assets/maka.png';
 let nextComposerToastOwner = 1;
 
 export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: string }) {
+  const theme = () => useResolvedTheme();
   const completion = createComposerCompletion({
     rootId: props.rootId,
     session: props.session,
@@ -352,7 +372,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
   // Focused composer highlights its ring via `composerFieldStyle`.
   const editorFocused = signal(false);
   const cardRadius = () =>
-    platform.idiom === 'terminal' && compact() ? 12 : radius(COMPOSER_CORNER);
+    platform.idiom === 'terminal' && compactWindow()
+      ? 12
+      : resolveThemeNominalRadius(theme(), COMPOSER_CORNER);
   // Desktop only: the terminal keeps its start pane as it is.
   const noConnections = () => platform.idiom !== 'terminal' && (props.needsConnection?.() ?? false);
   const pending = () => props.pending?.() ?? null;
@@ -471,11 +493,11 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
     platform.idiom !== 'terminal' &&
     (props.session() !== null || pending() !== null) &&
     (draggingOverEditor() || (props.fileDragging?.() ?? false));
-  const controlCClearsDraft = platform.idiom === 'terminal';
+  const controlCClearsDraft = () => platform.idiom === 'terminal';
   effect(() => {
     const owner = props.session();
     if (
-      controlCClearsDraft &&
+      controlCClearsDraft() &&
       cardFocused() &&
       props.active() &&
       !hasOpenModalSurface() &&
@@ -489,7 +511,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
     const owner = props.session();
     const current = predictionEditor();
     if (
-      controlCClearsDraft &&
+      controlCClearsDraft() &&
       owner &&
       current?.owner === owner &&
       props.active() &&
@@ -539,14 +561,17 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
   const workspaceControl = () =>
     props.workspacePicker || (
       <Button
+        emphasis="quiet"
         accessibilityLabel={tr('Choose composer workspace')}
-        tooltip={textTooltip(() => props.session()?.workspace() || tr('Choose workspace'))}
+        tooltip={renderTip(() => props.session()?.workspace() || tr('Choose workspace'))}
         onPress={props.chooseWorkspace}
         style={
           narrowToolbar()
-            ? { ...composerIconSlot, borderRadius: radius(8) }
+            ? { ...iconSlotOf(theme()), borderRadius: resolveThemeNominalRadius(theme(), 8) }
             : {
-                ...(platform.idiom === 'terminal' ? controlStyle() : composerToolbarControlStyle()),
+                ...(platform.idiom === 'terminal'
+                  ? resolveControlStyle(theme(), { touch: isTouchIdiom() })
+                  : resolveComposerToolbarControlStyle(theme(), { touch: isTouchIdiom() })),
                 flexDirection: 'row',
                 alignItems: 'center',
                 maxWidth: '100%',
@@ -556,21 +581,36 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
               }
         }
         hoverStyle={{
-          backgroundColor: platform.idiom === 'terminal' ? C.card : stateLayer('hover'),
+          backgroundColor:
+            platform.idiom === 'terminal'
+              ? theme().surfaces.group.background
+              : theme().surfaces.sheet.states.hover,
         }}
         activeStyle={{
-          backgroundColor: platform.idiom === 'terminal' ? C.pressed : stateLayer('press'),
+          backgroundColor:
+            platform.idiom === 'terminal'
+              ? theme().colors.pressed
+              : theme().surfaces.sheet.states.press,
         }}
       >
         <Icon
           name="folder"
-          size={composerToolbarIconSize}
-          color={platform.idiom === 'terminal' || !narrowToolbar() ? C.secondary : C.muted}
+          size={resolveComposerToolbarMetrics(theme(), { touch: isTouchIdiom() }).iconSize}
+          color={
+            platform.idiom === 'terminal' || !narrowToolbar()
+              ? theme().colors.secondary
+              : theme().colors.muted
+          }
         />
         <If when={!narrowToolbar()}>
           <Text
             style={[
-              { ...captionTextStyle, color: C.secondary, minWidth: 0, flexShrink: 1 },
+              {
+                ...captionStyleOf(theme()),
+                color: theme().colors.secondary,
+                minWidth: 0,
+                flexShrink: 1,
+              },
               { numberOfLines: 1, textOverflow: 'ellipsis' },
             ]}
           >
@@ -578,15 +618,15 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
           </Text>
           <Icon
             name="down"
-            size={composerToolbarChevronSize}
-            color={platform.idiom === 'terminal' ? C.secondary : C.muted}
+            size={resolveComposerToolbarMetrics(theme(), { touch: isTouchIdiom() }).chevronSize}
+            color={platform.idiom === 'terminal' ? theme().colors.secondary : theme().colors.muted}
           />
         </If>
       </Button>
     );
   const primaryButton = () => (
     <Button
-      surface="action"
+      emphasis="primary"
       pressScale="icon"
       accessibilityLabel={
         stopPrimary()
@@ -597,7 +637,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
             ? tr('Continue response')
             : tr('Send message')
       }
-      tooltip={textTooltip(() =>
+      tooltip={renderTip(() =>
         stopPrimary()
           ? `${tr('Stop response')} · Esc`
           : continuationSource() !== null
@@ -605,7 +645,6 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
             : `${tr('Send message')} · Enter`,
       )}
       disabled={primaryDisabled()}
-      busy={showPrimaryLoading()}
       onPress={
         stopPrimary()
           ? inputAction(props.session()!.stop, props.session()!.run())
@@ -633,25 +672,32 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                 : undefined
       }
       style={{
-        ...composerIconSlot,
-        backgroundColor: C.action,
-        borderRadius: radius(PILL),
-        ...controlShadow(),
+        ...iconSlotOf(theme()),
+        backgroundColor: theme().colors.action,
+        borderRadius: resolveThemeNominalRadius(theme(), PILL),
+        ...resolveControlShadowStyle(theme(), 0.5),
       }}
       // Disabled, Send drops to the hover layer with muted ink for contrast.
-      disabledStyle={{ backgroundColor: stateLayer('hover') }}
+      disabledStyle={{ backgroundColor: theme().surfaces.sheet.states.hover }}
     >
       <If
         when={showPrimaryLoading()}
         else={
           <Icon
             name={stopPrimary() ? 'stop' : continuationSource() !== null ? 'play' : 'send'}
-            size={composerToolbarIconSize}
-            color={primaryDisabled() ? C.muted : C.onAction}
+            size={resolveComposerToolbarMetrics(theme(), { touch: isTouchIdiom() }).iconSize}
+            color={
+              primaryDisabled()
+                ? theme().colors.muted
+                : resolveOnSolidColor(theme().colors.action, theme()).foreground
+            }
           />
         }
       >
-        <LoadingIndicator size={composerToolbarIconSize} color={C.muted} />
+        <LoadingIndicator
+          size={resolveComposerToolbarMetrics(theme(), { touch: isTouchIdiom() }).iconSize}
+          color={theme().colors.muted}
+        />
       </If>
     </Button>
   );
@@ -763,7 +809,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
         flexShrink: 1,
         minHeight: 0,
         justifyContent: 'center',
-        ...composerColumnStyle,
+        ...COMPOSER_COLUMN_STYLE,
         paddingTop: 0,
         paddingBottom: platform.idiom === 'terminal' ? (hero() ? 16 : 8) : hero() ? 16 : 13,
       }}
@@ -777,7 +823,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
           testID="composer-hero"
           style={{
             flexShrink: 0,
-            gap: compact() ? 8 : 16,
+            gap: compactWindow() ? 8 : 16,
             // The tray's band counts toward the space under the hero, so the field sits where
             // it would without one.
             paddingBottom:
@@ -799,25 +845,30 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
               alignItems: 'center',
               justifyContent: 'center',
               gap: platform.idiom === 'terminal' ? 12 : 4,
-              paddingTop: compact() ? 8 : 16,
-              paddingBottom: compact() ? 8 : 16,
+              paddingTop: compactWindow() ? 8 : 16,
+              paddingBottom: compactWindow() ? 8 : 16,
             }}
           >
             <If when={windowSize().height >= 336}>
               {platform.idiom === 'terminal' ? (
                 <Image src={logo} style={[{ width: 32, height: 32 }, { objectFit: 'contain' }]} />
               ) : (
-                <HeroMark testID="composer-hero-mark" size={compact() ? 36 : 56} />
+                <HeroMark testID="composer-hero-mark" size={compactWindow() ? 36 : 56} />
               )}
             </If>
             <Text
               style={
                 platform.idiom === 'terminal'
-                  ? { color: C.text, fontSize: 26, lineHeight: 32, fontWeight: fontWeights.medium }
+                  ? {
+                      color: theme().colors.text,
+                      fontSize: 26,
+                      lineHeight: 32,
+                      fontWeight: FONT_WEIGHTS.medium,
+                    }
                   : {
-                      ...displayTextStyle,
-                      ...(compact() ? { fontSize: fontSizes.heading, lineHeight: 28 } : {}),
-                      color: C.text,
+                      ...resolveDisplayTextStyle(theme()),
+                      ...(compactWindow() ? { fontSize: FONT_SIZES.heading, lineHeight: 28 } : {}),
+                      color: theme().colors.text,
                       textAlign: 'center',
                     }
               }
@@ -838,16 +889,17 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
             >
               <If when={!workspaceHidden()}>{workspaceControl()}</If>
               <Button
+                emphasis="quiet"
                 accessibilityLabel={tr('Connections & models')}
                 onPress={props.settings}
                 style={{
-                  ...controlStyle(),
+                  ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 8,
                 }}
               >
-                <Text style={{ color: C.muted, fontSize: fontSizes.secondary }}>
+                <Text style={{ color: theme().colors.muted, fontSize: FONT_SIZES.secondary }}>
                   {tr('Connections & models')}
                 </Text>
               </Button>
@@ -860,7 +912,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
         {(session) => <ProjectMcp owner={session().projectMcp} />}
       </Each>
       <If when={props.session() !== null}>{props.aboveTray}</If>
-      <View style={{ flexShrink: 0, ...composerTrayStyle(COMPOSER_CORNER, hasShelf()) }}>
+      <View
+        style={{ flexShrink: 0, ...resolveComposerTrayStyle(theme(), COMPOSER_CORNER, hasShelf()) }}
+      >
         <If when={props.session() === null && shelfStatuses().length > 0}>
           <ComposerShelf inset={COMPOSER_CORNER}>
             <Each of={shelfStatuses()} key="index">
@@ -908,10 +962,17 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
           style={{
             flexShrink: 0,
             ...(platform.idiom === 'terminal'
-              ? { backgroundColor: C.raised, borderWidth: lineWidth(), borderColor: C.line }
-              : composerFieldStyle(editorFocused(), !hasShelf())),
+              ? {
+                  backgroundColor: theme().colors.raised,
+                  borderWidth: theme().geometry.lineWidth,
+                  borderColor: theme().colors.line,
+                }
+              : resolveComposerFieldStyle(theme(), {
+                  focused: editorFocused(),
+                  standalone: !hasShelf(),
+                })),
             borderRadius: cardRadius(),
-            ...(fileDragging() ? { borderColor: C.accent } : {}),
+            ...(fileDragging() ? { borderColor: theme().colors.accent } : {}),
             ...(platform.idiom === 'terminal'
               ? {
                   paddingHorizontal: 16,
@@ -920,7 +981,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                   gap: 12,
                 }
               : { paddingHorizontal: 10, paddingTop: 11, paddingBottom: 10, gap: 8 }),
-            minHeight: hero() && !compact() ? 104 : undefined,
+            minHeight: hero() && !compactWindow() ? 104 : undefined,
           }}
         >
           <Each
@@ -1025,8 +1086,8 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                       bottom: 0,
                     }}
                     focusStyle={{
-                      borderWidth: lineWidth(),
-                      borderColor: C.accent,
+                      borderWidth: theme().geometry.lineWidth,
+                      borderColor: theme().colors.accent,
                       borderRadius: cardRadius(),
                     }}
                   />
@@ -1064,38 +1125,45 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                       <If when={local?.picking()}>
                         {(() => {
                           const pickerFocused = signal(false);
-                          const isTerminal = platform.idiom === 'terminal';
+                          const isTerminal = () => theme().terminal;
                           return (
                             <View
                               style={{
                                 flexDirection: 'row',
                                 flexWrap: 'wrap',
                                 alignItems: 'center',
-                                gap: isTerminal ? 8 : 6,
-                                paddingLeft: isTerminal ? 8 : 10,
+                                gap: isTerminal() ? 8 : 6,
+                                paddingLeft: isTerminal() ? 8 : 10,
                                 paddingRight: 4,
-                                paddingVertical: isTerminal ? 0 : 4,
-                                borderRadius: radius(isTerminal ? 4 : 10),
-                                backgroundColor: isTerminal ? C.background : C.card,
-                                borderWidth: lineWidth(),
-                                borderColor: pickerFocused() ? C.accent : C.lineSoft,
+                                paddingVertical: isTerminal() ? 0 : 4,
+                                borderRadius: resolveThemeNominalRadius(
+                                  theme(),
+                                  isTerminal() ? 4 : 10,
+                                ),
+                                backgroundColor: isTerminal()
+                                  ? theme().colors.background
+                                  : theme().surfaces.group.background,
+                                borderWidth: theme().geometry.lineWidth,
+                                borderColor: pickerFocused()
+                                  ? theme().colors.accent
+                                  : theme().colors.lineSoft,
                               }}
                             >
                               <View
                                 style={{
                                   flexDirection: 'row',
                                   alignItems: 'center',
-                                  gap: isTerminal ? 8 : 6,
+                                  gap: isTerminal() ? 8 : 6,
                                   flexGrow: 1,
                                   flexShrink: 1,
-                                  flexBasis: isTerminal ? 120 : 140,
+                                  flexBasis: isTerminal() ? 120 : 140,
                                   minWidth: 0,
                                 }}
                               >
                                 <Icon
                                   name="paperclip"
-                                  size={isTerminal ? 16 : 14}
-                                  color={C.muted}
+                                  size={isTerminal() ? 16 : 14}
+                                  color={theme().colors.muted}
                                 />
                                 <Input
                                   accessibilityLabel={tr('Attachment path')}
@@ -1103,13 +1171,15 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                                   onFocus={() => pickerFocused.set(true)}
                                   onBlur={() => pickerFocused.set(false)}
                                   style={{
-                                    ...captionTextStyle,
+                                    ...captionStyleOf(theme()),
                                     ...(isTouchIdiom() ? { fontSize: 16, lineHeight: 22 } : {}),
                                     flex: 1,
                                     minWidth: 0,
-                                    height: isTerminal ? 16 : isTouchIdiom() ? 32 : 26,
-                                    color: C.text,
-                                    placeholderColor: C.muted,
+                                    height: isTerminal() ? 16 : isTouchIdiom() ? 32 : 26,
+                                    minHeight: isTerminal() ? 16 : isTouchIdiom() ? 32 : 26,
+                                    paddingVertical: 0,
+                                    color: theme().colors.text,
+                                    placeholderColor: theme().colors.muted,
                                   }}
                                   autoFocus={!isTouchIdiom()}
                                   value={path()}
@@ -1132,20 +1202,27 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                                 }}
                               >
                                 <Button
-                                  surface="subtle"
+                                  emphasis="subtle"
                                   accessibilityLabel={tr('Upload selected file')}
-                                  tooltip={textTooltip(() => tr('Upload selected file'))}
+                                  tooltip={renderTip(() => tr('Upload selected file'))}
                                   disabled={!path().trim()}
                                   onPress={() => {
                                     if (path().trim())
                                       local?.intake({ kind: 'files', paths: [path().trim()] });
                                   }}
                                   style={{
-                                    height: isTerminal ? 16 : isTouchIdiom() ? 32 : 26,
-                                    paddingHorizontal: isTerminal ? 8 : 10,
-                                    borderRadius: radius(isTerminal ? 4 : PILL),
-                                    borderWidth: lineWidth(),
-                                    borderColor: path().trim() ? C.line : C.lineSoft,
+                                    height: isTerminal() ? 16 : isTouchIdiom() ? 32 : 26,
+                                    minHeight: isTerminal() ? 16 : isTouchIdiom() ? 32 : 26,
+                                    paddingVertical: 0,
+                                    paddingHorizontal: isTerminal() ? 8 : 10,
+                                    borderRadius: resolveThemeNominalRadius(
+                                      theme(),
+                                      isTerminal() ? 4 : PILL,
+                                    ),
+                                    borderWidth: theme().geometry.lineWidth,
+                                    borderColor: path().trim()
+                                      ? theme().colors.line
+                                      : theme().colors.lineSoft,
                                     alignItems: 'center',
                                     justifyContent: 'center',
                                     maxWidth: '100%',
@@ -1157,10 +1234,12 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                                   <Text
                                     style={[
                                       {
-                                        fontSize: fontSizes.small,
+                                        fontSize: FONT_SIZES.small,
                                         lineHeight: 16,
-                                        fontWeight: fontWeights.medium,
-                                        color: path().trim() ? C.text : C.muted,
+                                        fontWeight: FONT_WEIGHTS.medium,
+                                        color: path().trim()
+                                          ? theme().colors.text
+                                          : theme().colors.muted,
                                       },
                                       { numberOfLines: 1, textOverflow: 'ellipsis' },
                                     ]}
@@ -1169,19 +1248,30 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                                   </Text>
                                 </Button>
                                 <Button
+                                  emphasis="quiet"
                                   accessibilityLabel={tr('Close attachment picker')}
-                                  tooltip={textTooltip(() => tr('Close picker'))}
+                                  tooltip={renderTip(() => tr('Close picker'))}
                                   onPress={() => local?.openPicker(false)}
                                   style={{
-                                    width: isTerminal ? 24 : isTouchIdiom() ? 32 : 24,
-                                    height: isTerminal ? 16 : isTouchIdiom() ? 32 : 24,
-                                    borderRadius: radius(isTerminal ? 4 : PILL),
+                                    width: isTerminal() ? 24 : isTouchIdiom() ? 32 : 24,
+                                    minHeight: isTerminal() ? 16 : isTouchIdiom() ? 32 : 24,
+                                    height: isTerminal() ? 16 : isTouchIdiom() ? 32 : 24,
+                                    paddingHorizontal: 0,
+                                    paddingVertical: 0,
+                                    borderRadius: resolveThemeNominalRadius(
+                                      theme(),
+                                      isTerminal() ? 4 : PILL,
+                                    ),
                                     alignItems: 'center',
                                     justifyContent: 'center',
                                     flexShrink: 0,
                                   }}
                                 >
-                                  <Icon name="close" size={isTerminal ? 16 : 13} color={C.muted} />
+                                  <Icon
+                                    name="close"
+                                    size={isTerminal() ? 16 : 13}
+                                    color={theme().colors.muted}
+                                  />
                                 </Button>
                               </View>
                             </View>
@@ -1193,13 +1283,13 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                       style={{
                         minHeight:
                           platform.idiom === 'terminal'
-                            ? hero() && !compact()
+                            ? hero() && !compactWindow()
                               ? 40
                               : 24
-                            : hero() && !compact()
-                              ? 2 * bodyTextStyle.lineHeight
-                              : bodyTextStyle.lineHeight,
-                        maxHeight: compact() ? 64 : 144,
+                            : hero() && !compactWindow()
+                              ? 2 * bodyStyleOf(theme()).lineHeight
+                              : bodyStyleOf(theme()).lineHeight,
+                        maxHeight: compactWindow() ? 64 : 144,
                       }}
                     >
                       <RichInput
@@ -1378,8 +1468,8 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                             minHeight: 0,
                             flexGrow: 1,
                             flexShrink: 1,
-                            color: C.text,
-                            ...bodyTextStyle,
+                            color: theme().colors.text,
+                            ...bodyStyleOf(theme()),
                             ...((owner !== null || local !== null) && suggestedMessage() !== null
                               ? {
                                   position: 'absolute',
@@ -1435,24 +1525,31 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
               </If>
               <If when={!listening()}>
                 <Button
+                  emphasis="quiet"
                   ref={completion.addButton}
                   onPress={inputAction(completion.toggleAdd, {
                     owner: props.session()?.sessionId ?? pending()?.id ?? null,
                   })}
                   accessibilityLabel={tr('Add to message')}
-                  tooltip={textTooltip(() => tr('Add to message'))}
+                  tooltip={renderTip(() => tr('Add to message'))}
                   disabled={
                     completion.composing() ||
                     (pending() ? pending()!.sending() : !props.session()?.editable())
                   }
                   style={{
-                    ...composerIconSlot,
-                    borderRadius: radius(PILL),
+                    ...iconSlotOf(theme()),
+                    borderRadius: resolveThemeNominalRadius(theme(), PILL),
                   }}
-                  hoverStyle={{ backgroundColor: stateLayer('hover') }}
-                  activeStyle={{ backgroundColor: stateLayer('press') }}
+                  hoverStyle={{ backgroundColor: theme().surfaces.sheet.states.hover }}
+                  activeStyle={{ backgroundColor: theme().surfaces.sheet.states.press }}
                 >
-                  <Icon name="plus" size={composerToolbarIconSize} color={C.secondary} />
+                  <Icon
+                    name="plus"
+                    size={
+                      resolveComposerToolbarMetrics(theme(), { touch: isTouchIdiom() }).iconSize
+                    }
+                    color={theme().colors.secondary}
+                  />
                 </Button>
                 <If when={platform.idiom === 'terminal'}>
                   <If when={!externalAgent()}>
@@ -1554,8 +1651,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                 </If>
                 <If when={dictation() !== null && dictationPreferences.enabled()}>
                   <Button
+                    emphasis="quiet"
                     accessibilityLabel={tr('Dictate a message')}
-                    tooltip={textTooltip(() => tr('Dictate a message'))}
+                    tooltip={renderTip(() => tr('Dictate a message'))}
                     disabled={
                       completion.composing() ||
                       (pending() ? pending()!.sending() : !props.session()?.editable())
@@ -1565,19 +1663,31 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                       dictation()?.startFromComposer();
                     }}
                     style={{
-                      ...composerIconSlot,
-                      borderRadius: radius(PILL),
+                      ...iconSlotOf(theme()),
+                      borderRadius: resolveThemeNominalRadius(theme(), PILL),
                     }}
                   >
-                    <Icon name="mic" size={composerToolbarIconSize} color={C.secondary} />
+                    <Icon
+                      name="mic"
+                      size={
+                        resolveComposerToolbarMetrics(theme(), { touch: isTouchIdiom() }).iconSize
+                      }
+                      color={theme().colors.secondary}
+                    />
                   </Button>
                 </If>
                 <If when={running() && hasContent()} else={primaryButton()}>
                   <ContextMenu
                     offset={8}
                     margin={8}
-                    {...dropdownMotionProps('top', 'end')}
-                    popupStyle={floatingStyle()}
+                    popupStartingStyle={
+                      dropdownMotionConfig(theme(), 'top', 'end').popupStartingStyle
+                    }
+                    popupEndingStyle={dropdownMotionConfig(theme(), 'top', 'end').popupEndingStyle}
+                    popupStyle={[
+                      floatingSurfaceStyle(theme()),
+                      dropdownMotionConfig(theme(), 'top', 'end').popupTransitionStyle,
+                    ]}
                     trigger={primaryButton()}
                   >
                     <Each
@@ -1597,12 +1707,14 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                               quotes: owner().quotes(),
                               delivery: 'queue' as const,
                             })}
-                            style={menuRowStyle()}
-                            hoverStyle={menuRowHoverStyle()}
-                            focusStyle={menuRowHoverStyle()}
+                            style={resolveMenuRowStyle(theme())}
+                            hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+                            focusStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
                           >
-                            <Icon name="queue" color={C.secondary} />
-                            <Text style={{ ...captionTextStyle, color: C.text }}>
+                            <Icon name="queue" color={theme().colors.secondary} />
+                            <Text
+                              style={{ ...captionStyleOf(theme()), color: theme().colors.text }}
+                            >
                               {tr('Add to queue')}
                             </Text>
                           </MenuItem>
@@ -1612,15 +1724,28 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                             }
                             disabled={owner().stopping()}
                             onSelect={inputAction(owner().stop, owner().run())}
-                            style={menuRowStyle()}
-                            hoverStyle={menuRowHoverStyle()}
-                            focusStyle={menuRowHoverStyle()}
+                            style={resolveMenuRowStyle(theme())}
+                            hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+                            focusStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
                           >
-                            <Icon name="stop" color={C.secondary} />
-                            <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
+                            <Icon name="stop" color={theme().colors.secondary} />
+                            <Text
+                              style={{
+                                ...captionStyleOf(theme()),
+                                color: theme().colors.text,
+                                flex: 1,
+                              }}
+                            >
                               {tr('Stop response')}
                             </Text>
-                            <Text style={{ ...menuDetailTextStyle, color: C.muted }}>Esc</Text>
+                            <Text
+                              style={{
+                                ...resolveMenuDetailTextStyle(theme()),
+                                color: theme().colors.muted,
+                              }}
+                            >
+                              Esc
+                            </Text>
                           </MenuItem>
                         </>
                       )}
@@ -1638,14 +1763,18 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
         <If when={platform.idiom === 'terminal'}>
           <View style={{ minHeight: 24, paddingTop: 8 }}>
             <If when={props.session()?.connected() && warning()}>
-              <Text style={{ color: C.warning, ...menuDetailTextStyle }}>{warning()}</Text>
+              <Text
+                style={{ color: theme().colors.warning, ...resolveMenuDetailTextStyle(theme()) }}
+              >
+                {warning()}
+              </Text>
             </If>
           </View>
         </If>
         <If when={platform.idiom === 'terminal' && props.session()?.metrics()}>
           <Text
             style={[
-              { color: C.muted, fontSize: fontSizes.small, paddingTop: 4 },
+              { color: theme().colors.muted, fontSize: FONT_SIZES.small, paddingTop: 4 },
               { numberOfLines: 1, textOverflow: 'ellipsis' },
             ]}
           >
@@ -1661,7 +1790,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
             flexBasis: 0,
             // NSH defaults minHeight to 0 (Yoga semantics); keep the CTA floor independent of
             // noConnections() so delayed connection reads never shift the hero on 640x480 windows.
-            minHeight: compact() ? 100 : 112,
+            minHeight: compactWindow() ? 100 : 112,
             alignItems: 'center',
             justifyContent: 'flex-start',
           }}
@@ -1670,8 +1799,8 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
             <View
               style={{
                 alignItems: 'center',
-                gap: compact() ? 8 : 12,
-                paddingTop: compact() ? 16 : 20,
+                gap: compactWindow() ? 8 : 12,
+                paddingTop: compactWindow() ? 16 : 20,
                 opacity: completion.opened() === null ? 1 : 0,
                 pointerEvents: completion.opened() === null ? 'auto' : 'none',
                 transitionProperty: 'opacity',
@@ -1680,8 +1809,8 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
             >
               <Text
                 style={{
-                  color: C.muted,
-                  fontSize: fontSizes.secondary,
+                  color: theme().colors.muted,
+                  fontSize: FONT_SIZES.secondary,
                   textAlign: 'center',
                   maxWidth: 420,
                 }}
@@ -1694,20 +1823,20 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                 accessibilityLabel={tr('Add a model connection')}
                 onPress={props.settings}
                 style={{
-                  ...controlStyle(),
+                  ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
                   alignSelf: 'center',
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 8,
-                  backgroundColor: C.action,
+                  backgroundColor: theme().colors.action,
                 }}
-                surface="action"
+                emphasis="primary"
               >
                 <Text
                   style={{
-                    color: C.onAction,
-                    fontSize: fontSizes.secondary,
-                    fontWeight: fontWeights.medium,
+                    color: resolveOnSolidColor(theme().colors.action, theme()).foreground,
+                    fontSize: FONT_SIZES.secondary,
+                    fontWeight: FONT_WEIGHTS.medium,
                   }}
                 >
                   {tr('Add a model connection')}
@@ -1722,8 +1851,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
 }
 
 function SuggestedMessageRise(props: { text: () => string; onAccept: () => void }) {
+  const theme = () => useResolvedTheme();
   const rise = createRiseMotion({
-    distance: inputTextStyle.fontSize * STREAM_TOKENS.rise.distanceEm,
+    distance: inputStyleOf(theme()).fontSize * STREAM_TOKENS.rise.distanceEm,
     initialVisible: false,
   });
   let lastText = '';
@@ -1735,7 +1865,7 @@ function SuggestedMessageRise(props: { text: () => string; onAccept: () => void 
     rise.play();
   });
 
-  const terminal = platform.idiom === 'terminal';
+  const terminal = () => theme().terminal;
 
   return (
     <View
@@ -1746,10 +1876,10 @@ function SuggestedMessageRise(props: { text: () => string; onAccept: () => void 
           flexDirection: 'row',
           flexWrap: 'wrap',
           alignItems: 'center',
-          rowGap: terminal ? 0 : 4,
-          columnGap: terminal ? 8 : 6,
-          minHeight: inputTextStyle.lineHeight,
-          maxHeight: compact() ? 64 : 144,
+          rowGap: terminal() ? 0 : 4,
+          columnGap: terminal() ? 8 : 6,
+          minHeight: inputStyleOf(theme()).lineHeight,
+          maxHeight: compactWindow() ? 64 : 144,
           overflow: 'hidden',
         },
         { pointerEvents: 'box-none' },
@@ -1761,13 +1891,13 @@ function SuggestedMessageRise(props: { text: () => string; onAccept: () => void 
         })}
         style={[
           {
-            ...inputTextStyle,
-            paddingLeft: terminal ? 0 : 2,
-            color: `${C.muted}a6`,
+            ...inputStyleOf(theme()),
+            paddingLeft: terminal() ? 0 : 2,
+            color: `${theme().colors.muted}a6`,
             flexShrink: 1,
           },
           {
-            numberOfLines: compact() ? (isTouchIdiom() ? 1 : 2) : 5,
+            numberOfLines: compactWindow() ? (isTouchIdiom() ? 1 : 2) : 5,
             textOverflow: 'ellipsis',
             pointerEvents: 'none',
           },
@@ -1776,48 +1906,75 @@ function SuggestedMessageRise(props: { text: () => string; onAccept: () => void 
         {props.text()}
       </Text>
       <Button
+        emphasis="bare"
         accessibilityLabel={tr('Use suggested message')}
         tooltip={
-          terminal || isTouchIdiom() ? undefined : textTooltip(() => tr('Press Tab to accept'))
+          terminal() || isTouchIdiom() ? undefined : <Tooltip content={tr('Press Tab to accept')} />
         }
         onPress={props.onAccept}
         style={
-          terminal
+          terminal()
             ? {
+                minHeight: 16,
                 paddingHorizontal: 8,
                 paddingVertical: 0,
-                borderRadius: radius(4),
-                backgroundColor: C.raised,
+                borderRadius: resolveThemeNominalRadius(theme(), 4),
+                backgroundColor: theme().colors.raised,
                 justifyContent: 'center',
                 alignItems: 'center',
               }
             : {
                 height: isTouchIdiom() ? 32 : 19,
+                minHeight: isTouchIdiom() ? 32 : 19,
                 paddingHorizontal: isTouchIdiom() ? 10 : 6,
-                borderRadius: radius(5),
-                borderWidth: lineWidth(),
-                borderColor: C.lineSoft,
-                backgroundColor: C.card,
+                paddingVertical: 0,
+                borderRadius: resolveThemeNominalRadius(theme(), 5),
+                borderWidth: theme().geometry.lineWidth,
+                borderColor: theme().colors.lineSoft,
+                backgroundColor: theme().surfaces.group.background,
                 justifyContent: 'center',
                 alignItems: 'center',
               }
         }
         hoverStyle={
-          terminal ? undefined : { backgroundColor: layered(C.card, 'hover'), borderColor: C.line }
+          terminal()
+            ? undefined
+            : {
+                backgroundColor: layeredColor(
+                  theme().surfaces.group.background,
+                  theme().colors.text,
+                  'hover',
+                  theme().dark,
+                  theme().highContrast,
+                ),
+                borderColor: theme().colors.line,
+              }
         }
-        activeStyle={terminal ? undefined : { backgroundColor: layered(C.card, 'press') }}
-        focusVisibleStyle={terminal ? { backgroundColor: C.pressed } : undefined}
+        activeStyle={
+          terminal()
+            ? undefined
+            : {
+                backgroundColor: layeredColor(
+                  theme().surfaces.group.background,
+                  theme().colors.text,
+                  'press',
+                  theme().dark,
+                  theme().highContrast,
+                ),
+              }
+        }
+        focusVisibleStyle={terminal() ? { backgroundColor: theme().colors.pressed } : undefined}
       >
         <Text
           style={{
-            fontSize: terminal ? inputTextStyle.fontSize : fontSizes.caption,
-            lineHeight: terminal ? inputTextStyle.lineHeight : isTouchIdiom() ? 18 : 14,
-            fontWeight: fontWeights.medium,
-            ...(terminal ? {} : { letterSpacing: 0.2 }),
-            color: terminal ? C.secondary : C.muted,
+            fontSize: terminal() ? inputStyleOf(theme()).fontSize : FONT_SIZES.caption,
+            lineHeight: terminal() ? inputStyleOf(theme()).lineHeight : isTouchIdiom() ? 18 : 14,
+            fontWeight: FONT_WEIGHTS.medium,
+            ...(terminal() ? {} : { letterSpacing: 0.2 }),
+            color: terminal() ? theme().colors.secondary : theme().colors.muted,
           }}
         >
-          {terminal || isTouchIdiom() ? tr('Press Tab to accept') : 'Tab'}
+          {terminal() || isTouchIdiom() ? tr('Press Tab to accept') : 'Tab'}
         </Text>
       </Button>
     </View>

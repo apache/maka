@@ -20,13 +20,16 @@
 import {
   cleanup,
   effect,
+  Overlay,
   platform,
   signal,
   split,
   Text,
+  untracked,
   View,
   windowSize,
   type JSX,
+  type OverlayProps,
   type ViewStyle,
 } from 'nsh';
 import {
@@ -34,6 +37,7 @@ import {
   MenuItem as BaseMenuItem,
   MenuSeparator as BaseMenuSeparator,
   Popover as BasePopover,
+  Presence,
   type Align,
   type MenuItemProps as BaseMenuItemProps,
   type MenuProps as BaseMenuProps,
@@ -392,5 +396,106 @@ export function MenuSeparator(props: MenuSeparatorProps): JSX.Element {
         own.style,
       ]}
     />
+  );
+}
+
+export type AnimatedOverlayProps = {
+  open: boolean;
+  anchor: OverlayProps['anchor'] | null | undefined;
+  placement?: Placement;
+  align?: Align;
+  offset?: number;
+  margin?: number;
+  onPosition?: OverlayProps['onPosition'];
+  onPressOutside?: OverlayProps['onPressOutside'];
+  onCancel?: OverlayProps['onCancel'];
+  onClosed?: () => void;
+  accessibilityLabel?: string;
+  style?: ViewStyle;
+  children: JSX.Element;
+};
+
+/**
+ * Keeps an anchored `Overlay` mounted on its last valid anchor through exit,
+ * freezing pointer input while closing and degrading cleanly in terminal mode.
+ */
+export function AnimatedOverlay(props: AnimatedOverlayProps): JSX.Element {
+  const theme = () => useResolvedTheme();
+  const phase = signal<'open' | 'closing' | 'closed'>('closed');
+  const lastAnchor = signal<OverlayProps['anchor'] | null>(null);
+
+  effect(() => {
+    const t = theme();
+    if (props.open && props.anchor != null) {
+      lastAnchor.set(props.anchor);
+      phase.set('open');
+    } else if (untracked(phase) === 'open') {
+      if (t.terminal || t.reducedMotion) {
+        phase.set('closed');
+        lastAnchor.set(null);
+        props.onClosed?.();
+      } else {
+        phase.set('closing');
+      }
+    }
+  });
+
+  const motionCfg = () =>
+    overlayMotionConfig(theme(), props.placement ?? 'bottom', props.align ?? 'start');
+
+  return (
+    <If when={phase() !== 'closed' && lastAnchor() != null}>
+      <Overlay
+        anchor={props.anchor ?? lastAnchor()!}
+        closing={phase() === 'closing'}
+        placement={props.placement}
+        align={props.align}
+        offset={props.offset}
+        margin={props.margin}
+        onPosition={props.onPosition}
+        onPressOutside={
+          props.onPressOutside
+            ? (event) => {
+                if (untracked(phase) === 'open') props.onPressOutside?.(event);
+              }
+            : undefined
+        }
+        onCancel={
+          props.onCancel
+            ? () => {
+                if (untracked(phase) === 'open') props.onCancel?.();
+              }
+            : undefined
+        }
+        accessibilityLabel={props.accessibilityLabel}
+        style={
+          theme().terminal
+            ? props.style
+            : { backgroundColor: 'transparent', pointerEvents: 'box-none' }
+        }
+      >
+        <If when={!theme().terminal} else={props.children}>
+          <Presence
+            when={phase() === 'open'}
+            style={[
+              motionCfg().style,
+              props.style,
+              phase() === 'open' ? undefined : { pointerEvents: 'none' },
+            ]}
+            startingStyle={motionCfg().startingStyle}
+            endingStyle={motionCfg().endingStyle}
+            onClose={() => {
+              if (untracked(phase) === 'closing') {
+                phase.set('closed');
+                lastAnchor.set(null);
+                props.onClosed?.();
+              }
+            }}
+          >
+            {props.children}
+          </Presence>
+        </If>
+      </Overlay>
+    </If>
   );
 }

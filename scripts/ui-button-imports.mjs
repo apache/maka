@@ -81,6 +81,15 @@ const ALLOWED = new Set([
  * and Command Palette/Quick Surfaces (3), locking 6 complete plugin UI packages + 2 plugin
  * conversation UI files + complete `web-nsh/**` + 3 Workbench subdirectories + 131 Workbench
  * modules onto `@maka-agent/ui`.
+ * Wave 9 (PR 13) converged composer tray, raised control, control shadow, display text, rich
+ * tooltip, chart series, sidebar selected-row interactive, hover reveal, and inspector motion
+ * recipes plus `AnimatedOverlay` in `@maka-agent/ui`, extracted `WorkbenchHeader.tsx`, migrated
+ * 27 production files across all remaining `Room*.tsx` (6), complete `plugins/agent/composer/**`
+ * + Composer companions (8), complete `spec/**` + `SpecView` (3), complete `trajectory/**` +
+ * `TrajectoryLedger` (2), and Workbench leaf modules (8) (reducing remaining legacy `ui.tsx`
+ * production consumers from 50 to 23), locking 7 complete plugin UI packages + 4 plugin
+ * conversation UI files + complete `web-nsh/**` + 5 Workbench subdirectories + 151 Workbench
+ * modules onto `@maka-agent/ui`.
  */
 export const LEGACY_SETTINGS_UI_ALLOWED = new Set([]);
 
@@ -89,13 +98,15 @@ const PLUGIN_SETTINGS_RE =
   /^plugins\/(?:(?:.+\/)?(?:[^/]*[Ss]ettings[^/]*\.tsx?|ChannelSettingsKit\.tsx)|(?:.+\/)?settings\/.+\.tsx?)$/u;
 const WORKBENCH_SETTINGS_RE = /^products\/maka\/workbench\/app\/[^/]*Settings[^/]*\.tsx$/u;
 const MIGRATED_PLUGIN_PACKAGES_RE =
-  /^plugins\/(?:workspace\/workspace-files|application\/(?:quick-qa|quick-notes|screenshot|stage-browser|notes))\/.+\.tsx?$/u;
+  /^plugins\/(?:agent\/composer|workspace\/workspace-files|application\/(?:quick-qa|quick-notes|screenshot|stage-browser|notes))\/.+\.tsx?$/u;
 const MIGRATED_WEB_NSH_RE = /^products\/maka\/web-nsh\/.+\.tsx?$/u;
 const MIGRATED_WORKBENCH_SUBDIRS_RE =
-  /^products\/maka\/workbench\/app\/(?:viewers|floating|stage)\/.+\.tsx?$/u;
+  /^products\/maka\/workbench\/app\/(?:viewers|floating|stage|spec|trajectory)\/.+\.tsx?$/u;
 const MIGRATED_PLUGIN_UI_FILES = new Set([
+  'plugins/agent/conversations/ui/CompactComposer.tsx',
   'plugins/agent/conversations/ui/ComputerStage.tsx',
   'plugins/agent/conversations/ui/ForwardMessagesDialog.tsx',
+  'plugins/agent/conversations/ui/index.tsx',
 ]);
 const MIGRATED_WORKBENCH_UI_FILES = new Set([
   'products/maka/workbench/app/AnswerSources.tsx',
@@ -229,6 +240,26 @@ const MIGRATED_WORKBENCH_UI_FILES = new Set([
   'products/maka/workbench/app/codeBlockLook.tsx',
   'products/maka/workbench/app/composerSession.tsx',
   'products/maka/workbench/app/roomMotion.ts',
+  'products/maka/workbench/app/Attachments.tsx',
+  'products/maka/workbench/app/DiscoveryToolPicker.tsx',
+  'products/maka/workbench/app/Loading.tsx',
+  'products/maka/workbench/app/MessagesDock.tsx',
+  'products/maka/workbench/app/ModelSelect.tsx',
+  'products/maka/workbench/app/ReviewComposer.tsx',
+  'products/maka/workbench/app/RichInput.tsx',
+  'products/maka/workbench/app/RoomComposer.tsx',
+  'products/maka/workbench/app/RoomMessageRow.tsx',
+  'products/maka/workbench/app/RoomPanels.tsx',
+  'products/maka/workbench/app/RoomReactions.tsx',
+  'products/maka/workbench/app/RoomSpacePicker.tsx',
+  'products/maka/workbench/app/RoomWorkspace.tsx',
+  'products/maka/workbench/app/SpecView.tsx',
+  'products/maka/workbench/app/ToolReader.tsx',
+  'products/maka/workbench/app/TrajectoryLedger.tsx',
+  'products/maka/workbench/app/TurnNavigation.tsx',
+  'products/maka/workbench/app/WorkbenchHeader.tsx',
+  'products/maka/workbench/app/dragDrop.tsx',
+  'products/maka/workbench/app/uiRuntime.ts',
 ]);
 
 /** Returns true if `relPath` is inside a migrated/ratcheted domain forbidden from importing legacy `ui.tsx`. */

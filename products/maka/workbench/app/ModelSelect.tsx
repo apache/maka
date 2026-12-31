@@ -35,7 +35,7 @@ import {
   type JSX,
   type ListRef,
 } from 'nsh';
-import { Popover } from 'nsh/base';
+
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { AgentModelsPage } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { ConversationHandle } from '../../../../plugins/agent/conversations/ui/Conversation';
@@ -67,27 +67,33 @@ import { createText, errorText, UiError } from './text';
 import { useToolbarCompact } from './composerToolbar';
 import {
   Button,
-  C,
-  captionTextStyle,
-  composerToolbarChevronSize,
-  composerToolbarControlStyle,
-  controlDisabledStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  fontSizes,
-  fontWeights,
-  isTouchIdiom,
-  menuDetailTextStyle,
-  menuRowHoverStyle,
-  menuRowStyle,
-  menuSeparatorStyle,
-  radius,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  Popover,
   SearchClearButton,
-  shortcut,
-  singleLineText,
-  stateLayer,
-  textTooltip,
-} from './ui';
+  Tooltip,
+  floatingSurfaceStyle,
+  resolveComposerToolbarControlStyle,
+  resolveComposerToolbarMetrics,
+  resolveDisabledStyle,
+  resolveMenuDetailTextStyle,
+  resolveMenuRowStyle,
+  resolveMenuSeparatorStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
+const isTouchIdiom = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+const shortcutLabel = (label: string, keystroke: string) => `${label} · ${keymap.label(keystroke)}`;
+const SINGLE_LINE_TEXT = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
+const captionStyleOf = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: t.terminal ? 16 : 20,
+});
+const renderTip = (get: () => string | undefined) => {
+  const v = get();
+  return v ? <Tooltip content={v} /> : undefined;
+};
 
 type SelectionAction = {
   instance: number;
@@ -107,18 +113,24 @@ type ModelOwner = Pick<
 
 const rowHeight = () => (platform.idiom === 'terminal' ? 16 : isTouchIdiom() ? 36 : 32);
 const searchRowHeight = () => (platform.idiom === 'terminal' ? 32 : isTouchIdiom() ? 48 : 44);
-const metaTextStyle = () => ({
-  fontSize: fontSizes.small,
-  lineHeight: 16,
-  color: C.muted,
-});
-const noteStyle = () => ({
-  ...menuDetailTextStyle,
-  color: C.muted,
-  paddingHorizontal: 8,
-  paddingTop: 4,
-  paddingBottom: 8,
-});
+const metaTextStyle = () => {
+  const t = useResolvedTheme();
+  return {
+    fontSize: FONT_SIZES.small,
+    lineHeight: 16,
+    color: t.surfaces.floating.foregrounds.muted,
+  };
+};
+const noteStyle = () => {
+  const t = useResolvedTheme();
+  return {
+    ...resolveMenuDetailTextStyle(t),
+    color: t.surfaces.floating.foregrounds.muted,
+    paddingHorizontal: 8,
+    paddingTop: 4,
+    paddingBottom: 8,
+  };
+};
 
 export function ModelSelect(props: {
   owner: ModelOwner;
@@ -130,6 +142,7 @@ export function ModelSelect(props: {
   select(instance: number, backend: ModelBackend, label?: string | null): Promise<void>;
   manage(target: { sessionId: string; instance: number }): void;
 }) {
+  const theme = () => useResolvedTheme();
   const owner = props.owner;
   let menu: ModelMenuHandle | null = null;
   const mountedInstance = () => {
@@ -176,10 +189,9 @@ export function ModelSelect(props: {
       align="end"
       offset={8}
       margin={8}
-      {...dropdownMotionProps('top', 'end')}
       style={{ minWidth: 0, flexShrink: 1, maxWidth: '100%', alignItems: 'flex-end' }}
       popupStyle={{
-        ...floatingStyle(),
+        ...floatingSurfaceStyle(theme()),
         width: Math.min(
           platform.idiom === 'terminal' ? 420 : 312,
           Math.max(0, windowSize().width - 16),
@@ -188,16 +200,17 @@ export function ModelSelect(props: {
       }}
       trigger={
         <Button
+          emphasis="quiet"
           accessibilityLabel={tr(
             props.running?.() ? 'Model for queued and future messages' : 'Choose model and effort',
           )}
-          tooltip={textTooltip(() =>
+          tooltip={renderTip(() =>
             props.instance() !== null
               ? undefined
-              : `${tooltipLabel()} · ${shortcut(tr(props.running?.() ? 'Model for queued and future messages' : 'Choose model and effort'), 'mod+g')}`,
+              : `${tooltipLabel()} · ${shortcutLabel(tr(props.running?.() ? 'Model for queued and future messages' : 'Choose model and effort'), 'mod+g')}`,
           )}
           style={{
-            ...composerToolbarControlStyle(),
+            ...resolveComposerToolbarControlStyle(theme(), { touch: isTouchIdiom() }),
             maxWidth: '100%',
             minWidth: 0,
             flexDirection: 'row',
@@ -205,18 +218,18 @@ export function ModelSelect(props: {
             alignItems: 'center',
             gap: platform.idiom === 'terminal' ? 8 : 4,
           }}
-          hoverStyle={{ backgroundColor: stateLayer('hover') }}
-          activeStyle={{ backgroundColor: stateLayer('press') }}
+          hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+          activeStyle={{ backgroundColor: theme().surfaces.floating.states.press }}
         >
           <Text
             style={[
               {
-                ...captionTextStyle,
-                color: owner.backend() ? C.secondary : C.warning,
+                ...captionStyleOf(theme()),
+                color: owner.backend() ? theme().colors.secondary : theme().colors.warning,
                 minWidth: 0,
                 flexShrink: 1,
               },
-              singleLineText,
+              SINGLE_LINE_TEXT,
             ]}
           >
             {triggerLabel()}
@@ -225,8 +238,8 @@ export function ModelSelect(props: {
             <View
               style={{
                 paddingHorizontal: 5,
-                borderRadius: radius(4),
-                backgroundColor: C.card,
+                borderRadius: resolveThemeNominalRadius(theme(), 4),
+                backgroundColor: theme().surfaces.group.background,
                 maxWidth: 96,
                 flexShrink: 1,
                 minWidth: 0,
@@ -235,18 +248,22 @@ export function ModelSelect(props: {
               <Text
                 style={[
                   {
-                    fontSize: fontSizes.caption,
+                    fontSize: FONT_SIZES.caption,
                     lineHeight: 16,
-                    color: C.muted,
+                    color: theme().colors.muted,
                   },
-                  singleLineText,
+                  SINGLE_LINE_TEXT,
                 ]}
               >
                 {compactEffort()}
               </Text>
             </View>
           </If>
-          <Icon name="down" size={composerToolbarChevronSize} color={C.muted} />
+          <Icon
+            name="down"
+            size={resolveComposerToolbarMetrics(theme(), { touch: isTouchIdiom() }).chevronSize}
+            color={theme().colors.muted}
+          />
         </Button>
       }
     >
@@ -291,6 +308,7 @@ function ModelMenu(props: {
   attach(handle: ModelMenuHandle): void;
   detach(handle: ModelMenuHandle): void;
 }) {
+  const theme = () => useResolvedTheme();
   const host = useHost();
   const owner = props.owner;
   const query = signal('');
@@ -860,6 +878,7 @@ function ModelMenu(props: {
       choice().hostName ? `${choice().hostName} · ${choice().sourceName}` : choice().sourceName;
     return (
       <Button
+        emphasis="quiet"
         accessibilityLabel={tr('Use {model} · {connection}', {
           model: choice().label,
           connection: sourceLabel(),
@@ -875,15 +894,15 @@ function ModelMenu(props: {
         }}
         onPress={inputAction(submit, modelAction(choice()))}
         style={{
-          ...menuRowStyle(),
+          ...resolveMenuRowStyle(theme()),
           minHeight: itemHeight(),
           height: itemHeight(),
           paddingVertical: 0,
-          borderRadius: radius(8),
-          backgroundColor: highlighted() ? stateLayer('hover') : undefined,
+          borderRadius: resolveThemeNominalRadius(theme(), 8),
+          backgroundColor: highlighted() ? theme().surfaces.floating.states.hover : undefined,
         }}
-        focusVisibleStyle={menuRowHoverStyle()}
-        disabledStyle={saving() ? controlDisabledStyle : undefined}
+        focusVisibleStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+        disabledStyle={saving() ? resolveDisabledStyle(theme()) : undefined}
       >
         <If when={Boolean(options.showIcon?.())}>
           <ModelSourceIcon choice={choice()} size={15} />
@@ -895,13 +914,13 @@ function ModelMenu(props: {
               <Text
                 style={[
                   {
-                    ...captionTextStyle,
-                    fontWeight: checked() ? fontWeights.medium : fontWeights.regular,
-                    color: C.text,
+                    ...captionStyleOf(theme()),
+                    fontWeight: checked() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
+                    color: theme().colors.text,
                     flex: 1,
                     minWidth: 0,
                   },
-                  singleLineText,
+                  SINGLE_LINE_TEXT,
                 ]}
               >
                 {choice().label}
@@ -914,7 +933,7 @@ function ModelMenu(props: {
                       flexShrink: 1,
                       maxWidth: 108,
                     },
-                    singleLineText,
+                    SINGLE_LINE_TEXT,
                   ]}
                 >
                   {sourceLabel()}
@@ -927,12 +946,12 @@ function ModelMenu(props: {
             <Text
               style={[
                 {
-                  ...captionTextStyle,
+                  ...captionStyleOf(theme()),
                   lineHeight: 16,
-                  fontWeight: checked() ? fontWeights.medium : fontWeights.regular,
-                  color: C.text,
+                  fontWeight: checked() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
+                  color: theme().colors.text,
                 },
-                singleLineText,
+                SINGLE_LINE_TEXT,
               ]}
             >
               {choice().label}
@@ -940,11 +959,11 @@ function ModelMenu(props: {
             <Text
               style={[
                 {
-                  fontSize: fontSizes.caption,
+                  fontSize: FONT_SIZES.caption,
                   lineHeight: platform.idiom === 'terminal' ? 16 : 14,
-                  color: C.muted,
+                  color: theme().colors.muted,
                 },
-                singleLineText,
+                SINGLE_LINE_TEXT,
               ]}
             >
               {sourceLabel()}
@@ -958,7 +977,7 @@ function ModelMenu(props: {
           ]}
         >
           <If when={checked()}>
-            <Icon name="check" size={14} color={C.accentText} />
+            <Icon name="check" size={14} color={theme().colors.accentText} />
           </If>
         </View>
       </Button>
@@ -1025,6 +1044,7 @@ function ModelMenu(props: {
               const label = () => effortLabel(level());
               return (
                 <Button
+                  emphasis="quiet"
                   disabled={pending()}
                   accessibilityLabel={tr('Use effort {level}', { level: label() })}
                   selected={checked()}
@@ -1049,26 +1069,28 @@ function ModelMenu(props: {
                     },
                   )}
                   style={{
-                    ...menuRowStyle(),
+                    ...resolveMenuRowStyle(theme()),
                     minHeight: rowHeight(),
                     height: rowHeight(),
                     paddingVertical: 0,
-                    borderRadius: radius(8),
-                    backgroundColor: highlighted() ? stateLayer('hover') : undefined,
+                    borderRadius: resolveThemeNominalRadius(theme(), 8),
+                    backgroundColor: highlighted()
+                      ? theme().surfaces.floating.states.hover
+                      : undefined,
                   }}
-                  focusVisibleStyle={menuRowHoverStyle()}
-                  disabledStyle={saving() ? controlDisabledStyle : undefined}
+                  focusVisibleStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+                  disabledStyle={saving() ? resolveDisabledStyle(theme()) : undefined}
                 >
                   <Text
                     style={[
                       {
-                        ...captionTextStyle,
-                        fontWeight: checked() ? fontWeights.medium : fontWeights.regular,
-                        color: C.text,
+                        ...captionStyleOf(theme()),
+                        fontWeight: checked() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
+                        color: theme().colors.text,
                         flex: 1,
                         minWidth: 0,
                       },
-                      singleLineText,
+                      SINGLE_LINE_TEXT,
                     ]}
                   >
                     {label()}
@@ -1080,7 +1102,7 @@ function ModelMenu(props: {
                     ]}
                   >
                     <If when={checked()}>
-                      <Icon name="check" size={14} color={C.accentText} />
+                      <Icon name="check" size={14} color={theme().colors.accentText} />
                     </If>
                   </View>
                 </Button>
@@ -1093,8 +1115,9 @@ function ModelMenu(props: {
               thinkingLevel(selectionForChoice(owner.backend(), item())) != null
             }
           >
-            <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
+            <View style={[resolveMenuSeparatorStyle(theme()), { pointerEvents: 'none' }]} />
             <Button
+              emphasis="quiet"
               disabled={pending()}
               accessibilityLabel={tr('Use provider settings')}
               onMouseEnter={() => {
@@ -1115,25 +1138,30 @@ function ModelMenu(props: {
                 ),
               )}
               style={{
-                ...menuRowStyle(),
+                ...resolveMenuRowStyle(theme()),
                 minHeight: rowHeight(),
                 height: rowHeight(),
                 paddingVertical: 0,
-                borderRadius: radius(8),
+                borderRadius: resolveThemeNominalRadius(theme(), 8),
                 backgroundColor:
                   keyboardNav() &&
                   activeSub() === 'effort' &&
                   clampedSubmenuIndex() === item().thinkingLevels.length
-                    ? stateLayer('hover')
+                    ? theme().surfaces.floating.states.hover
                     : undefined,
               }}
-              focusVisibleStyle={menuRowHoverStyle()}
-              disabledStyle={saving() ? controlDisabledStyle : undefined}
+              focusVisibleStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+              disabledStyle={saving() ? resolveDisabledStyle(theme()) : undefined}
             >
               <Text
                 style={[
-                  { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
-                  singleLineText,
+                  {
+                    ...captionStyleOf(theme()),
+                    color: theme().colors.secondary,
+                    flex: 1,
+                    minWidth: 0,
+                  },
+                  SINGLE_LINE_TEXT,
                 ]}
               >
                 {tr('Use provider settings')}
@@ -1160,6 +1188,7 @@ function ModelMenu(props: {
             keyboardNav() && activeSub() === 'speed' && clampedSubmenuIndex() === idx();
           return (
             <Button
+              emphasis="quiet"
               disabled={pending()}
               selected={checked()}
               accessibilityLabel={choice().title}
@@ -1181,26 +1210,26 @@ function ModelMenu(props: {
                 })(),
               )}
               style={{
-                ...menuRowStyle(),
+                ...resolveMenuRowStyle(theme()),
                 minHeight: rowHeight(),
                 height: rowHeight(),
                 paddingVertical: 0,
-                borderRadius: radius(8),
-                backgroundColor: highlighted() ? stateLayer('hover') : undefined,
+                borderRadius: resolveThemeNominalRadius(theme(), 8),
+                backgroundColor: highlighted() ? theme().surfaces.floating.states.hover : undefined,
               }}
-              focusVisibleStyle={menuRowHoverStyle()}
-              disabledStyle={saving() ? controlDisabledStyle : undefined}
+              focusVisibleStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+              disabledStyle={saving() ? resolveDisabledStyle(theme()) : undefined}
             >
               <Text
                 style={[
                   {
-                    ...captionTextStyle,
-                    fontWeight: checked() ? fontWeights.medium : fontWeights.regular,
-                    color: C.text,
+                    ...captionStyleOf(theme()),
+                    fontWeight: checked() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
+                    color: theme().colors.text,
                     flex: 1,
                     minWidth: 0,
                   },
-                  singleLineText,
+                  SINGLE_LINE_TEXT,
                 ]}
               >
                 {choice().title}
@@ -1212,7 +1241,7 @@ function ModelMenu(props: {
                 ]}
               >
                 <If when={checked()}>
-                  <Icon name="check" size={14} color={C.accentText} />
+                  <Icon name="check" size={14} color={theme().colors.accentText} />
                 </If>
               </View>
             </Button>
@@ -1225,35 +1254,36 @@ function ModelMenu(props: {
   const renderDrillBack = (title: string, icon?: JSX.Element) => (
     <>
       <Button
+        emphasis="quiet"
         accessibilityLabel={tr('Back')}
         onPress={() => openDrill(null)}
         style={{
-          ...menuRowStyle(),
+          ...resolveMenuRowStyle(theme()),
           minHeight: rowHeight(),
           height: rowHeight(),
           paddingVertical: 0,
-          borderRadius: radius(8),
+          borderRadius: resolveThemeNominalRadius(theme(), 8),
         }}
-        focusVisibleStyle={menuRowHoverStyle()}
+        focusVisibleStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
       >
-        <Icon name="back" size={14} color={C.muted} />
+        <Icon name="back" size={14} color={theme().colors.muted} />
         <If when={Boolean(icon)}>{icon}</If>
         <Text
           style={[
             {
-              ...captionTextStyle,
-              fontWeight: fontWeights.medium,
-              color: C.text,
+              ...captionStyleOf(theme()),
+              fontWeight: FONT_WEIGHTS.medium,
+              color: theme().colors.text,
               flex: 1,
               minWidth: 0,
             },
-            singleLineText,
+            SINGLE_LINE_TEXT,
           ]}
         >
           {title}
         </Text>
       </Button>
-      <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
+      <View style={[resolveMenuSeparatorStyle(theme()), { pointerEvents: 'none' }]} />
     </>
   );
 
@@ -1301,14 +1331,14 @@ function ModelMenu(props: {
           onMouseEnter={() => scheduleCascade(null)}
           onMouseLeave={clearHoverTimer}
           style={{
-            ...menuRowStyle(),
+            ...resolveMenuRowStyle(theme()),
             minHeight: rowHeight(),
             height: rowHeight(),
             paddingVertical: 0,
             gap: 8,
           }}
         >
-          <Icon name="search" size={14} color={C.muted} />
+          <Icon name="search" size={14} color={theme().colors.muted} />
           <Input
             onFocus={() => searchFocused.set(true)}
             onBlur={() => searchFocused.set(false)}
@@ -1330,14 +1360,14 @@ function ModelMenu(props: {
             }}
             placeholder={tr('Search models and sources…')}
             style={{
-              ...captionTextStyle,
+              ...captionStyleOf(theme()),
               ...(platform.idiom === 'phone' || platform.idiom === 'pad'
                 ? { fontSize: 16, lineHeight: 22 }
                 : {}),
               flex: 1,
               minWidth: 0,
-              color: C.text,
-              placeholderColor: C.muted,
+              color: theme().colors.text,
+              placeholderColor: theme().colors.muted,
             }}
           />
           <SearchClearButton
@@ -1357,7 +1387,7 @@ function ModelMenu(props: {
             }}
           />
         </View>
-        <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
+        <View style={[resolveMenuSeparatorStyle(theme()), { pointerEvents: 'none' }]} />
         <If when={searching() || groups().length === 1}>
           <If when={flatChoices().length > 0}>
             <List
@@ -1441,6 +1471,7 @@ function ModelMenu(props: {
                     );
                   const triggerRow = () => (
                     <Button
+                      emphasis="quiet"
                       accessibilityLabel={group().title}
                       disabled={pending()}
                       onMouseEnter={() => {
@@ -1457,34 +1488,40 @@ function ModelMenu(props: {
                         }
                       }}
                       style={{
-                        ...menuRowStyle(),
+                        ...resolveMenuRowStyle(theme()),
                         minHeight: rowHeight(),
                         height: rowHeight(),
                         paddingVertical: 0,
-                        borderRadius: radius(8),
+                        borderRadius: resolveThemeNominalRadius(theme(), 8),
                         backgroundColor:
-                          isOpen() || highlighted() ? stateLayer('hover') : undefined,
+                          isOpen() || highlighted()
+                            ? theme().surfaces.floating.states.hover
+                            : undefined,
                       }}
-                      focusVisibleStyle={menuRowHoverStyle()}
-                      disabledStyle={saving() ? controlDisabledStyle : undefined}
+                      focusVisibleStyle={{
+                        backgroundColor: theme().surfaces.floating.states.hover,
+                      }}
+                      disabledStyle={saving() ? resolveDisabledStyle(theme()) : undefined}
                     >
                       <ModelSourceIcon choice={group().sample} size={15} />
                       <Text
                         style={[
                           {
-                            ...captionTextStyle,
-                            fontWeight: containsActive() ? fontWeights.medium : fontWeights.regular,
-                            color: C.text,
+                            ...captionStyleOf(theme()),
+                            fontWeight: containsActive()
+                              ? FONT_WEIGHTS.medium
+                              : FONT_WEIGHTS.regular,
+                            color: theme().colors.text,
                             flex: 1,
                             minWidth: 0,
                           },
-                          singleLineText,
+                          SINGLE_LINE_TEXT,
                         ]}
                       >
                         {group().title}
                       </Text>
                       <Text style={metaTextStyle()}>{String(group().choices.length)}</Text>
-                      <Icon name="right" size={13} color={C.muted} />
+                      <Icon name="right" size={13} color={theme().colors.muted} />
                     </Button>
                   );
                   return (
@@ -1508,9 +1545,8 @@ function ModelMenu(props: {
                           align="start"
                           offset={8}
                           margin={8}
-                          {...dropdownMotionProps('right', 'start')}
                           popupStyle={{
-                            ...floatingStyle(),
+                            ...floatingSurfaceStyle(theme()),
                             width: Math.min(276, Math.max(0, windowSize().width - 16)),
                             maxHeight: Math.min(320, Math.max(0, windowSize().height - 16)),
                           }}
@@ -1540,12 +1576,13 @@ function ModelMenu(props: {
         >
           <Text style={noteStyle()}>{tr('No models match this search.')}</Text>
         </If>
-        <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
+        <View style={[resolveMenuSeparatorStyle(theme()), { pointerEvents: 'none' }]} />
         <View accessibilityLabel={tr('Choose reasoning effort')}>
           {(() => {
             const isOpen = () => cascadeOpen() === 'effort';
             const effortRow = () => (
               <Button
+                emphasis="quiet"
                 accessibilityLabel={tr('Reasoning effort')}
                 disabled={pending() || !hasEffortControls()}
                 onMouseEnter={() => {
@@ -1560,28 +1597,33 @@ function ModelMenu(props: {
                   else openDrill('effort');
                 }}
                 style={{
-                  ...menuRowStyle(),
+                  ...resolveMenuRowStyle(theme()),
                   minHeight: rowHeight(),
                   height: rowHeight(),
                   paddingVertical: 0,
-                  borderRadius: radius(8),
-                  backgroundColor: isOpen() ? stateLayer('hover') : undefined,
+                  borderRadius: resolveThemeNominalRadius(theme(), 8),
+                  backgroundColor: isOpen() ? theme().surfaces.floating.states.hover : undefined,
                 }}
-                focusVisibleStyle={menuRowHoverStyle()}
-                disabledStyle={controlDisabledStyle}
+                focusVisibleStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+                disabledStyle={resolveDisabledStyle(theme())}
               >
-                <Icon name="thinking" size={15} color={C.secondary} />
+                <Icon name="thinking" size={15} color={theme().colors.secondary} />
                 <Text
                   style={[
-                    { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
-                    singleLineText,
+                    {
+                      ...captionStyleOf(theme()),
+                      color: theme().colors.text,
+                      flex: 1,
+                      minWidth: 0,
+                    },
+                    SINGLE_LINE_TEXT,
                   ]}
                 >
                   {tr('Reasoning effort')}
                 </Text>
-                <Text style={[metaTextStyle(), singleLineText]}>{effortValueText()}</Text>
+                <Text style={[metaTextStyle(), SINGLE_LINE_TEXT]}>{effortValueText()}</Text>
                 <If when={hasEffortControls()}>
-                  <Icon name="right" size={13} color={C.muted} />
+                  <Icon name="right" size={13} color={theme().colors.muted} />
                 </If>
               </Button>
             );
@@ -1597,9 +1639,8 @@ function ModelMenu(props: {
                   align="end"
                   offset={8}
                   margin={8}
-                  {...dropdownMotionProps('right', 'end')}
                   popupStyle={{
-                    ...floatingStyle(),
+                    ...floatingSurfaceStyle(theme()),
                     width: Math.min(204, Math.max(0, windowSize().width - 16)),
                     maxHeight: Math.min(320, Math.max(0, windowSize().height - 16)),
                   }}
@@ -1616,6 +1657,7 @@ function ModelMenu(props: {
             const isOpen = () => cascadeOpen() === 'speed';
             const speedRow = () => (
               <Button
+                emphasis="quiet"
                 accessibilityLabel={tr('Speed')}
                 disabled={pending()}
                 onMouseEnter={() => {
@@ -1628,26 +1670,31 @@ function ModelMenu(props: {
                   else openDrill('speed');
                 }}
                 style={{
-                  ...menuRowStyle(),
+                  ...resolveMenuRowStyle(theme()),
                   minHeight: rowHeight(),
                   height: rowHeight(),
                   paddingVertical: 0,
-                  borderRadius: radius(8),
-                  backgroundColor: isOpen() ? stateLayer('hover') : undefined,
+                  borderRadius: resolveThemeNominalRadius(theme(), 8),
+                  backgroundColor: isOpen() ? theme().surfaces.floating.states.hover : undefined,
                 }}
-                focusVisibleStyle={menuRowHoverStyle()}
-                disabledStyle={saving() ? controlDisabledStyle : undefined}
+                focusVisibleStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+                disabledStyle={saving() ? resolveDisabledStyle(theme()) : undefined}
               >
                 <Text
                   style={[
-                    { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
-                    singleLineText,
+                    {
+                      ...captionStyleOf(theme()),
+                      color: theme().colors.text,
+                      flex: 1,
+                      minWidth: 0,
+                    },
+                    SINGLE_LINE_TEXT,
                   ]}
                 >
                   {tr('Speed')}
                 </Text>
-                <Text style={[metaTextStyle(), singleLineText]}>{speedValueText()}</Text>
-                <Icon name="right" size={13} color={C.muted} />
+                <Text style={[metaTextStyle(), SINGLE_LINE_TEXT]}>{speedValueText()}</Text>
+                <Icon name="right" size={13} color={theme().colors.muted} />
               </Button>
             );
             return (
@@ -1662,9 +1709,8 @@ function ModelMenu(props: {
                   align="end"
                   offset={8}
                   margin={8}
-                  {...dropdownMotionProps('right', 'end')}
                   popupStyle={{
-                    ...floatingStyle(),
+                    ...floatingSurfaceStyle(theme()),
                     width: Math.min(196, Math.max(0, windowSize().width - 16)),
                     maxHeight: Math.min(260, Math.max(0, windowSize().height - 16)),
                   }}
@@ -1676,26 +1722,30 @@ function ModelMenu(props: {
             );
           })()}
         </If>
-        <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
+        <View style={[resolveMenuSeparatorStyle(theme()), { pointerEvents: 'none' }]} />
         <Button
+          emphasis="quiet"
           disabled={pending()}
           accessibilityLabel={tr('Manage models')}
           onMouseEnter={() => scheduleCascade(null)}
           onMouseLeave={clearHoverTimer}
           onPress={inputAction(props.manage, null)}
           style={{
-            ...menuRowStyle(),
+            ...resolveMenuRowStyle(theme()),
             minHeight: rowHeight(),
             height: rowHeight(),
             paddingVertical: 0,
-            borderRadius: radius(8),
+            borderRadius: resolveThemeNominalRadius(theme(), 8),
           }}
-          focusVisibleStyle={menuRowHoverStyle()}
-          disabledStyle={saving() ? controlDisabledStyle : undefined}
+          focusVisibleStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+          disabledStyle={saving() ? resolveDisabledStyle(theme()) : undefined}
         >
-          <Icon name="settings" size={15} color={C.secondary} />
+          <Icon name="settings" size={15} color={theme().colors.secondary} />
           <Text
-            style={[{ ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 }, singleLineText]}
+            style={[
+              { ...captionStyleOf(theme()), color: theme().colors.text, flex: 1, minWidth: 0 },
+              SINGLE_LINE_TEXT,
+            ]}
           >
             {tr('Manage models…')}
           </Text>
@@ -1706,14 +1756,17 @@ function ModelMenu(props: {
           {tr('The saved model policy is unavailable. Its selection is preserved.')}
         </Text>
         <Button
+          emphasis="quiet"
           disabled={pending()}
           onPress={retryPolicy}
           accessibilityLabel={tr('Retry model policy')}
-          style={menuRowStyle()}
-          focusVisibleStyle={menuRowHoverStyle()}
-          disabledStyle={saving() ? controlDisabledStyle : undefined}
+          style={resolveMenuRowStyle(theme())}
+          focusVisibleStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+          disabledStyle={saving() ? resolveDisabledStyle(theme()) : undefined}
         >
-          <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Retry')}</Text>
+          <Text style={{ ...captionStyleOf(theme()), color: theme().colors.accentText }}>
+            {tr('Retry')}
+          </Text>
         </Button>
       </If>
       <If when={error()}>
@@ -1721,19 +1774,22 @@ function ModelMenu(props: {
           accessibilityLabel={tr('Model selection error')}
           style={{ minHeight: 16, flexShrink: 1 }}
         >
-          <Text style={[{ ...noteStyle(), color: C.danger }, { userSelect: 'text' }]}>
+          <Text style={[{ ...noteStyle(), color: theme().colors.danger }, { userSelect: 'text' }]}>
             {error()}
           </Text>
         </Scroll>
         <Button
+          emphasis="quiet"
           disabled={pending()}
           onPress={retryCatalog}
           accessibilityLabel={tr('Retry model catalog')}
-          style={menuRowStyle()}
-          focusVisibleStyle={menuRowHoverStyle()}
-          disabledStyle={saving() ? controlDisabledStyle : undefined}
+          style={resolveMenuRowStyle(theme())}
+          focusVisibleStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+          disabledStyle={saving() ? resolveDisabledStyle(theme()) : undefined}
         >
-          <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Retry')}</Text>
+          <Text style={{ ...captionStyleOf(theme()), color: theme().colors.accentText }}>
+            {tr('Retry')}
+          </Text>
         </Button>
       </If>
       <If when={saving()}>

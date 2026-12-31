@@ -3314,6 +3314,7 @@ function App(
         >
           <If when={terminal}>
             <SidebarToggle
+              surface="panel"
               expanded={fallbackSidebarVisible()}
               toggle={toggleFallbackSidebar}
               hover={sidebarHover?.hover}
@@ -3751,6 +3752,7 @@ function App(
             sidebarButton = node;
           }}
           expanded={isCompactViewport() ? menuOpen() : topChromeSidebar.shown()}
+          peeking={Boolean(sidebarHover?.shown()) || menuOpen()}
           toggle={toggleSidebar}
           hover={sidebarHover ? topChromeSidebar.hover : undefined}
         />

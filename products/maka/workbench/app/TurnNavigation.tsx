@@ -20,16 +20,36 @@
 import type { TurnNavigationItem } from './turnNavigationCore';
 import {
   Button,
-  dropdownMotionProps,
-  durations,
-  easeOut,
-  lineWidth,
-  motion,
-  radius,
-  textTooltip,
-  tooltipMotionProps,
-  fontWeights,
-} from './ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  Tooltip,
+  dropdownMotionConfig,
+  layeredColor,
+  resolveControlStyle,
+  resolveFloatingElevation,
+  resolveFocusRingStyle,
+  resolveRichTooltipStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
+const theme = () => useResolvedTheme();
+const isTouchIdiom = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+const TURN_EASE_OUT = [0.16, 1, 0.3, 1] as const;
+const captionStyleOf = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: t.terminal ? 16 : 20,
+});
+const tooltipTextOf = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.small,
+  lineHeight: 16,
+  color: t.surfaces.floating.foregrounds.text,
+  numberOfLines: 4 as const,
+});
+const renderTip = (get: () => string | undefined) => {
+  const v = get();
+  return v ? <Tooltip content={v} /> : undefined;
+};
 import {
   Canvas,
   cleanup,
@@ -44,20 +64,10 @@ import {
   View,
 } from 'nsh';
 import type { ListRef, ViewRef } from 'nsh';
-import { Popover, Presence, Tooltip } from 'nsh/base';
+import { Popover, Presence } from 'nsh/base';
 import { pixelRatio, platform, windowSize } from 'nsh';
 import { host as nativeHost } from 'maka/host';
 
-import {
-  C,
-  controlStyle,
-  captionTextStyle,
-  floatingElevation,
-  layered,
-  quietFocusStyle,
-  richTooltipStyle,
-  tooltipTextStyle,
-} from './ui';
 import { Icon } from './Icon';
 import { SectionList, type TurnSections } from './MarkdownToc';
 import { tr } from './locale';
@@ -90,7 +100,7 @@ function TurnMark(props: { active: boolean; busy: boolean; distance: number }) {
             height: markPitch(),
             lineHeight: markPitch(),
             textAlign: 'center',
-            color: props.active ? C.text : C.pressed,
+            color: props.active ? theme().colors.text : theme().colors.pressed,
           },
           { pointerEvents: 'none' },
         ]}
@@ -106,7 +116,7 @@ function TurnMark(props: { active: boolean; busy: boolean; distance: number }) {
         draw={(cx) => {
           const end = railWidth() - 1;
           const y = markPitch() / 2;
-          cx.strokeStyle = props.active ? C.text : C.pressed;
+          cx.strokeStyle = props.active ? theme().colors.text : theme().colors.pressed;
           cx.lineWidth = 2;
           cx.lineCap = 'round';
           cx.beginPath();
@@ -140,12 +150,13 @@ function TurnMark(props: { active: boolean; busy: boolean; distance: number }) {
             class={
               reduceMotion()
                 ? undefined
-                : `transition-transform duration-${durations.fast} ease-[cubic-bezier(${easeOut.join(',')})]`
+                : `transition-transform duration-${150} ease-[cubic-bezier(${TURN_EASE_OUT.join(',')})]`
             }
             style={{
               width: 26,
               height: 2,
-              backgroundColor: props.distance === 0 || active() ? C.text : C.secondary,
+              backgroundColor:
+                props.distance === 0 || active() ? theme().colors.text : theme().colors.secondary,
               opacity: active() || props.distance === 0 ? 1 : props.distance <= 2 ? 0.5 : 0.24,
               transformOrigin: 'left',
               transform: [
@@ -161,7 +172,7 @@ function TurnMark(props: { active: boolean; busy: boolean; distance: number }) {
             height: 6,
             borderRadius: 3,
             borderWidth: 1,
-            borderColor: C.text,
+            borderColor: theme().colors.text,
           }}
         />
       </If>
@@ -186,8 +197,18 @@ function RailFade(props: { bottom: boolean; height: number }) {
       ]}
       draw={(cx) => {
         const fade = cx.createLinearGradient(0, 0, 0, props.height);
-        fade.addColorStop(0, props.bottom ? `${C.panel}00` : C.panel);
-        fade.addColorStop(1, props.bottom ? C.panel : `${C.panel}00`);
+        fade.addColorStop(
+          0,
+          props.bottom
+            ? `${theme().surfaces.panel.background}00`
+            : theme().surfaces.panel.background,
+        );
+        fade.addColorStop(
+          1,
+          props.bottom
+            ? theme().surfaces.panel.background
+            : `${theme().surfaces.panel.background}00`,
+        );
         cx.fillStyle = fade;
         cx.fillRect(0, 0, railWidth(), props.height);
       }}
@@ -272,41 +293,47 @@ function NavigationMark(props: {
   const content = () => (
     <View>
       <Text
-        style={[{ ...tooltipTextStyle(), fontWeight: fontWeights.medium }, { numberOfLines: 3 }]}
+        style={[
+          { ...tooltipTextOf(theme()), fontWeight: FONT_WEIGHTS.medium },
+          { numberOfLines: 3 },
+        ]}
       >
         {previewText() || props.item().label || tr('Recorded turn')}
       </Text>
       <If when={reply()}>
-        <Text style={[{ ...tooltipTextStyle(), color: C.muted }, { numberOfLines: 2 }]}>
+        <Text
+          style={[{ ...tooltipTextOf(theme()), color: theme().colors.muted }, { numberOfLines: 2 }]}
+        >
           {reply()}
         </Text>
       </If>
       <If when={props.busy}>
-        <Text style={{ ...tooltipTextStyle(), color: C.muted }}>{tr('Navigating…')}</Text>
+        <Text style={{ ...tooltipTextOf(theme()), color: theme().colors.muted }}>
+          {tr('Navigating…')}
+        </Text>
       </If>
     </View>
   );
   const tooltip = () => (
     <Tooltip
       placement={leftTurnRail() ? 'right' : 'left'}
-      {...tooltipMotionProps(leftTurnRail() ? 'right' : 'left')}
       delay={150}
       offset={8}
       margin={16}
       onOpenChange={({ open }) => tooltipOpen.set(open)}
       style={{
-        ...richTooltipStyle(),
+        ...resolveRichTooltipStyle(theme()),
         width: cardWidth(),
         maxWidth: cardWidth(),
         maxHeight: 140,
         pointerEvents: 'none',
       }}
-    >
-      {content()}
-    </Tooltip>
+      content={content()}
+    />
   );
   const button = () => (
     <Button
+      emphasis="quiet"
       ref={(node) => {
         trigger = node;
       }}
@@ -320,13 +347,16 @@ function NavigationMark(props: {
         props.select(props.item());
       }}
       style={{
+        minHeight: markPitch(),
         height: markPitch(),
         width: railWidth(),
-        borderRadius: radius(4),
+        paddingHorizontal: 0,
+        paddingVertical: 0,
+        borderRadius: resolveThemeNominalRadius(theme(), 4),
         alignItems: 'center',
         justifyContent: 'center',
       }}
-      focusVisibleStyle={quietFocusStyle()}
+      focusVisibleStyle={resolveFocusRingStyle(theme())}
     >
       <TurnMark active={props.active} busy={props.busy} distance={props.distance} />
     </Button>
@@ -361,7 +391,8 @@ function NavigationMark(props: {
           align="center"
           offset={6}
           margin={12}
-          {...dropdownMotionProps('right', 'center')}
+          popupStartingStyle={dropdownMotionConfig(theme(), 'right', 'center').popupStartingStyle}
+          popupEndingStyle={dropdownMotionConfig(theme(), 'right', 'center').popupEndingStyle}
           onOpenChange={({ open, reason }) => {
             if (!open && reason !== 'triggerPress') {
               close();
@@ -369,7 +400,7 @@ function NavigationMark(props: {
             }
           }}
           trigger={button()}
-          popupStyle={{ ...richTooltipStyle(), width: cardWidth() }}
+          popupStyle={{ ...resolveRichTooltipStyle(theme()), width: cardWidth() }}
         >
           <View
             onMouseEnter={keep}
@@ -556,7 +587,7 @@ export function TurnNavigation(props: {
         <If when={props.busy()}>
           <Button
             accessibilityLabel={tr('Cancel turn navigation')}
-            tooltip={textTooltip(() => tr('Cancel navigation'))}
+            tooltip={renderTip(() => tr('Cancel navigation'))}
             onPress={props.cancel}
             style={{
               position: 'absolute',
@@ -564,17 +595,20 @@ export function TurnNavigation(props: {
               top: '100%',
               marginTop: platform.idiom === 'terminal' ? 0 : 8,
               width: railWidth(),
+              minHeight: platform.idiom === 'terminal' ? 32 : markPitch(),
               height: platform.idiom === 'terminal' ? 32 : markPitch(),
-              borderRadius: radius(8),
+              paddingHorizontal: 0,
+              paddingVertical: 0,
+              borderRadius: resolveThemeNominalRadius(theme(), 8),
               alignItems: 'center',
               justifyContent: 'center',
-              backgroundColor: C.card,
+              backgroundColor: theme().surfaces.group.background,
             }}
-            surface="filled"
-            fill={C.card}
-            focusStyle={quietFocusStyle()}
+            emphasis="default"
+            fill={theme().surfaces.group.background}
+            focusStyle={resolveFocusRingStyle(theme())}
           >
-            <Icon name="close" color={C.secondary} />
+            <Icon name="close" color={theme().colors.secondary} />
           </Button>
         </If>
       </View>
@@ -597,14 +631,17 @@ export function ReturnToLatest(props: {
     activate(): void;
   };
 }) {
-  const terminal = platform.idiom === 'terminal';
-  const motionClass = terminal
-    ? undefined
-    : `transition-[opacity,transform] duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`;
-  const startingClass = terminal ? undefined : 'opacity-0 translate-y-[8px] scale-[0.96]';
-  const endingClass = terminal
-    ? undefined
-    : `opacity-0 translate-y-[6px] scale-[0.96] duration-${motion.overlayExit}`;
+  const isTerminal = () => theme().terminal;
+  const motionClass = () =>
+    isTerminal()
+      ? undefined
+      : `transition-[opacity,transform] duration-${theme().motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`;
+  const startingClass = () =>
+    isTerminal() ? undefined : 'opacity-0 translate-y-[8px] scale-[0.96]';
+  const endingClass = () =>
+    isTerminal()
+      ? undefined
+      : `opacity-0 translate-y-[6px] scale-[0.96] duration-${theme().motion.overlayExit}`;
   const anyVisible = () => props.visible || Boolean(props.returnPrevious?.visible);
   return (
     <View
@@ -626,9 +663,9 @@ export function ReturnToLatest(props: {
     >
       <Presence
         when={props.visible}
-        class={motionClass}
-        startingClass={startingClass}
-        endingClass={endingClass}
+        class={motionClass()}
+        startingClass={startingClass()}
+        endingClass={endingClass()}
         style={{ pointerEvents: props.visible ? 'box-none' : 'none' }}
       >
         <Button
@@ -638,22 +675,26 @@ export function ReturnToLatest(props: {
             if (props.visible) props.activate();
           }}
           style={{
-            ...controlStyle(),
+            ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
             flexDirection: 'row',
             alignItems: 'center',
             gap: 8,
-            backgroundColor: C.cardRaised,
-            ...(terminal
+            backgroundColor: theme().colors.raised,
+            ...(isTerminal()
               ? {}
-              : { borderWidth: 1, borderColor: C.line, boxShadow: floatingElevation() }),
+              : {
+                  borderWidth: 1,
+                  borderColor: theme().colors.line,
+                  boxShadow: resolveFloatingElevation(theme()) ?? '',
+                }),
           }}
-          surface="filled"
-          focusStyle={quietFocusStyle()}
+          emphasis="default"
+          focusStyle={resolveFocusRingStyle(theme())}
         >
           <If when={!props.paused}>
-            <Icon name="latest" color={C.secondary} />
+            <Icon name="latest" color={theme().colors.secondary} />
           </If>
-          <Text style={{ ...captionTextStyle, color: C.text }}>
+          <Text style={{ ...captionStyleOf(theme()), color: theme().colors.text }}>
             {props.paused ? tr('Resume following') : tr('Latest')}
           </Text>
         </Button>
@@ -661,9 +702,9 @@ export function ReturnToLatest(props: {
       <If when={props.returnPrevious !== undefined}>
         <Presence
           when={Boolean(props.returnPrevious?.visible)}
-          class={motionClass}
-          startingClass={startingClass}
-          endingClass={endingClass}
+          class={motionClass()}
+          startingClass={startingClass()}
+          endingClass={endingClass()}
           style={{ pointerEvents: props.returnPrevious?.visible ? 'box-none' : 'none' }}
         >
           <Button
@@ -673,21 +714,21 @@ export function ReturnToLatest(props: {
               if (props.returnPrevious?.visible) props.returnPrevious.activate();
             }}
             style={{
-              ...controlStyle(),
+              ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
               flexDirection: 'row',
               alignItems: 'center',
               gap: 6,
-              backgroundColor: C.cardRaised,
+              backgroundColor: theme().colors.raised,
             }}
-            surface="filled"
-            focusStyle={quietFocusStyle()}
+            emphasis="default"
+            focusStyle={resolveFocusRingStyle(theme())}
           >
             <Icon
               name={props.returnPrevious?.result ? 'conversation' : 'undo'}
               size={13}
-              color={C.secondary}
+              color={theme().colors.secondary}
             />
-            <Text style={{ ...captionTextStyle, color: C.text }}>
+            <Text style={{ ...captionStyleOf(theme()), color: theme().colors.text }}>
               {props.returnPrevious?.label ?? tr('Return to previous position')}
             </Text>
           </Button>
