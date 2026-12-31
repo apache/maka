@@ -837,12 +837,15 @@ fn sidebar_and_board_menus_switch_the_same_task_without_opening_it() {
     let take = "role:menuitem[Take over]";
     let hand_back = "role:menuitem[Hand back to Baka]";
     let task = "id:board >> role:button[Deploy staging, Needs you]";
+    let sidebar_manual = "id:navigation >> role:button[Deploy staging, Needs you] >> text:Manual";
     let manual = "id:board >> role:button[Deploy staging, Needs you] >> text:Manual";
     app.wait_for(WAITING).unwrap();
+    assert!(!app.screen().matches(sidebar_manual).unwrap());
     app.right_click(WAITING).unwrap();
     app.wait_for(take).unwrap();
     app.press(take).unwrap();
     app.wait_for_gone(take, Duration::from_secs(2)).unwrap();
+    app.wait_for(sidebar_manual).unwrap();
     assert!(app.screen().matches(INBOX).unwrap());
     assert!(!app.screen().selected(WAITING).unwrap());
 
@@ -853,10 +856,105 @@ fn sidebar_and_board_menus_switch_the_same_task_without_opening_it() {
     assert!(!app.screen().matches(take).unwrap());
     app.press(hand_back).unwrap();
     app.wait_for_gone(manual, Duration::from_secs(2)).unwrap();
+    assert!(!app.screen().matches(sidebar_manual).unwrap());
     assert!(app.screen().matches(INBOX).unwrap());
     assert!(!app.screen().selected(task).unwrap());
     app.press(WAITING).unwrap();
     app.wait_for(TAKE).unwrap();
+}
+
+#[test]
+fn direct_work_item_shows_manual_in_sidebar_and_tooltips() {
+    let mut app = fixture_app_with(
+        "tests/fixtures/baka-workbench.tsx",
+        Size::new(px(1280.0), px(800.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            reduce_motion: true,
+            ..Environment::default()
+        },
+        true,
+    );
+    let hand_to_baka = "role:menuitem[Hand to Baka]";
+    let take = "role:menuitem[Take over]";
+    let hand_back = "role:menuitem[Hand back to Baka]";
+    let build_row = "id:navigation >> role:button[Build package, In progress]";
+    let build_manual = "id:navigation >> role:button[Build package, In progress] >> text:Manual";
+
+    app.wait_for(CHAT).unwrap();
+    app.wait_for(build_row).unwrap();
+    app.send_host_event("status-dot-scenario", serde_json::json!(true))
+        .unwrap();
+    app.wait_for("id:navigation >> role:button[Fix migration, Needs you]")
+        .unwrap();
+
+    let height_before = app
+        .screen()
+        .layout(build_row)
+        .unwrap()
+        .unwrap()
+        .bounds
+        .size
+        .height;
+    assert!(!app.screen().matches(build_manual).unwrap());
+
+    app.right_click(build_row).unwrap();
+    app.wait_for(take).unwrap();
+    app.press(take).unwrap();
+    app.wait_for_gone(take, Duration::from_secs(2)).unwrap();
+    app.wait_for(build_manual).unwrap();
+    assert_eq!(
+        app.screen()
+            .layout(build_row)
+            .unwrap()
+            .unwrap()
+            .bounds
+            .size
+            .height,
+        height_before,
+    );
+
+    app.hover(build_row).unwrap();
+    app.run_for(Duration::from_millis(200)).unwrap();
+    app.wait_for("text:Manual · Running cargo test --workspace")
+        .unwrap();
+
+    app.hover("id:main").unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    app.right_click(CHAT).unwrap();
+    app.wait_for(hand_to_baka).unwrap();
+    app.press(hand_to_baka).unwrap();
+    app.wait_for_gone(hand_to_baka, Duration::from_secs(2))
+        .unwrap();
+
+    app.hover(CHAT).unwrap();
+    app.run_for(Duration::from_millis(200)).unwrap();
+    app.wait_for("text:/Managed by Baka/").unwrap();
+
+    app.right_click(CHAT).unwrap();
+    app.wait_for(take).unwrap();
+    app.press(take).unwrap();
+    app.wait_for_gone(take, Duration::from_secs(2)).unwrap();
+
+    app.hover("id:main").unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    app.hover(CHAT).unwrap();
+    app.run_for(Duration::from_millis(500)).unwrap();
+    app.wait_for("text:/Main task\nManual ·/").unwrap();
+    assert!(!app.screen().matches("text:/Managed by Baka/").unwrap());
+
+    app.right_click(CHAT).unwrap();
+    app.wait_for(hand_back).unwrap();
+    app.press(hand_back).unwrap();
+    app.wait_for_gone(hand_back, Duration::from_secs(2))
+        .unwrap();
+
+    app.hover("id:main").unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    app.hover(CHAT).unwrap();
+    app.run_for(Duration::from_millis(500)).unwrap();
+    app.wait_for("text:/Managed by Baka/").unwrap();
 }
 
 #[test]
