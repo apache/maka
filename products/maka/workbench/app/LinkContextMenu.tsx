@@ -23,6 +23,7 @@ import {
   signal,
   split,
   Text,
+  untracked,
   type JSX,
   type Point,
   type StyleProp,
@@ -190,6 +191,7 @@ export function openInlineLinkContextMenu(
 export function LinkContextMenu(props: {
   url(): string | null | undefined;
   openUrl?(): string | null | undefined;
+  targetKey?(): string | null | undefined;
   sessionId?: string;
   onOpen?(): void;
   onJump?(): void;
@@ -201,9 +203,15 @@ export function LinkContextMenu(props: {
   const open = signal(false);
   const itemsMounted = signal(false);
   const isDisabled = () => !isCopyableLinkUrl(props.url()) && !props.onOpen && !props.onJump;
+  const targetIdentity = () =>
+    props.targetKey ? props.targetKey() : (props.openUrl?.() ?? props.url());
+  let openedIdentity: string | null | undefined = undefined;
   effect(() => {
-    if (isDisabled() && open()) {
+    if (!open()) return;
+    const currentIdentity = targetIdentity();
+    if (isDisabled() || currentIdentity !== openedIdentity) {
       open.set(false);
+      itemsMounted.set(false);
     }
   });
   return (
@@ -214,7 +222,10 @@ export function LinkContextMenu(props: {
       popupStyle={floatingStyle()}
       open={open()}
       onOpenChange={(event) => {
-        if (event.open) itemsMounted.set(true);
+        if (event.open) {
+          openedIdentity = untracked(targetIdentity);
+          itemsMounted.set(true);
+        }
         open.set(event.open);
       }}
       onClose={() => {

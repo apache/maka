@@ -24,41 +24,46 @@ import { currentLocale } from '../../app/locale';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { SessionInspector } from '../../app/SessionInspector';
 import type { SessionLink } from '../../app/sessionLinksCore';
+import { Button } from '../../app/ui';
 
 const SESSION_ID = 'fixture-assets-session';
 const ASSET_COUNT = 120;
 
+function makeLink(index: number, customKey?: string, customLabel?: string): SessionLink {
+  const padded = String(index).padStart(3, '0');
+  const key = customKey ?? `asset-${padded}`;
+  const target = `https://example.org/${key}`;
+  const at = 1_700_000_000_000 + index * 1_000;
+  const anchor = {
+    anchorSessionId: SESSION_ID,
+    entryKey: `entry-${key}`,
+    sourceKey: `source-${key}`,
+    sourceKind: 'row' as const,
+    at,
+    order: index,
+  };
+  return {
+    key,
+    label: customLabel ?? `Asset ${padded}`,
+    target,
+    openTarget: target,
+    copyTarget: target,
+    kind: 'Web page',
+    targetSessionId: SESSION_ID,
+    sessionId: SESSION_ID,
+    at,
+    occurrenceCount: 1,
+    firstAnchor: anchor,
+    latestAnchor: anchor,
+    anchorSessionId: SESSION_ID,
+    actors: ['assistant'],
+  };
+}
+
 function buildLinks(): SessionLink[] {
   const items: SessionLink[] = [];
   for (let index = 0; index < ASSET_COUNT; index += 1) {
-    const padded = String(index).padStart(3, '0');
-    const key = `asset-${padded}`;
-    const target = `https://example.org/${key}`;
-    const at = 1_700_000_000_000 + index * 1_000;
-    const anchor = {
-      anchorSessionId: SESSION_ID,
-      entryKey: `entry-${padded}`,
-      sourceKey: `source-${padded}`,
-      sourceKind: 'row' as const,
-      at,
-      order: index,
-    };
-    items.push({
-      key,
-      label: `Asset ${padded}`,
-      target,
-      openTarget: target,
-      copyTarget: target,
-      kind: 'Web page',
-      targetSessionId: SESSION_ID,
-      sessionId: SESSION_ID,
-      at,
-      occurrenceCount: 1,
-      firstAnchor: anchor,
-      latestAnchor: anchor,
-      anchorSessionId: SESSION_ID,
-      actors: ['assistant'],
-    });
+    items.push(makeLink(index));
   }
   return items;
 }
@@ -87,32 +92,65 @@ function Fixture() {
     },
   } as unknown as UiHost);
 
-  const links = buildLinks();
-  const keyByTarget = new Map(links.map((link) => [link.openTarget, link.key]));
+  const links = signal<SessionLink[]>(buildLinks());
   const lastOpened = signal('');
   const lastJumped = signal('');
+  const replaced = signal(false);
+  const lastRestored = signal('');
+  let lastRestoreFocus: (() => boolean) | null = null;
+
+  const replaceHead = () => {
+    const rest = links().slice(1);
+    const replacement = makeLink(999, 'asset-999', 'Asset 999');
+    links.set([replacement, ...rest]);
+    replaced.set(true);
+  };
 
   return (
     <HostProvider value={host}>
       <View style={{ width: 900, height: 640, padding: 12, gap: 8 }}>
-        <View style={{ height: 520, minHeight: 0 }}>
+        <View style={{ height: 500, minHeight: 0 }}>
           <SessionInspector
             sessionId={SESSION_ID}
             floating={false}
             answerSources={() => []}
-            links={() => links}
+            links={() => links()}
             openLink={async () => {}}
-            openSessionLink={async (target) => {
-              lastOpened.set(keyByTarget.get(target) ?? target);
+            openSessionLink={async (target, restoreFocus) => {
+              lastRestoreFocus = restoreFocus;
+              const found = links().find((item) => item.openTarget === target);
+              lastOpened.set(found ? found.key : target);
             }}
             jumpToAsset={(link) => {
               lastJumped.set(link.key);
             }}
           />
         </View>
-        <View style={{ flexDirection: 'row', gap: 8 }}>
+        <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+          <Button
+            accessibilityLabel="Arm replace head"
+            onPress={() => {
+              setTimeout(replaceHead, 300);
+            }}
+          >
+            <Text>Arm replace head</Text>
+          </Button>
+          <Button accessibilityLabel="Replace head now" onPress={replaceHead}>
+            <Text>Replace head now</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Restore last focus"
+            onPress={() => {
+              const restored = lastRestoreFocus ? lastRestoreFocus() : false;
+              lastRestored.set(String(restored));
+            }}
+          >
+            <Text>Restore last focus</Text>
+          </Button>
+          <Text>{`replaced:${replaced()}`}</Text>
           <Text>{`opened:${lastOpened()}`}</Text>
           <Text>{`jumped:${lastJumped()}`}</Text>
+          <Text>{`restored:${lastRestored()}`}</Text>
         </View>
       </View>
     </HostProvider>

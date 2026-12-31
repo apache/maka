@@ -23,6 +23,7 @@ import {
   computed,
   effect,
   List,
+  platform,
   Scroll,
   signal,
   Text,
@@ -70,7 +71,6 @@ import {
   floatingStyle,
   fontSizes,
   fontWeights,
-  IconButton,
   ink,
   isTouchIdiom,
   layered,
@@ -119,6 +119,46 @@ function actorLabel(actor: SessionAssetActor): string {
   return tr('Attachment');
 }
 
+type HoveredAssetCell = {
+  readonly id: number;
+  readonly index: () => number;
+  readonly enteredIndex: number;
+};
+
+type FocusedAssetCell = {
+  readonly id: number;
+  readonly index: () => number;
+};
+
+function AssetRowActionButton(buttonProps: {
+  label: string;
+  tooltip: string;
+  showTooltip: () => boolean;
+  icon: IconName;
+  onPress: () => void;
+}) {
+  const compactIcon = () => platform.idiom !== 'terminal' && !isTouchIdiom();
+  return (
+    <Button
+      pressScale="icon"
+      accessibilityLabel={buttonProps.label}
+      tooltip={buttonProps.showTooltip() ? textTooltip(() => buttonProps.tooltip) : undefined}
+      onPress={buttonProps.onPress}
+      style={{
+        ...controlStyle(),
+        width: compactIcon() ? 24 : 32,
+        minHeight: compactIcon() ? 24 : 32,
+        paddingVertical: compactIcon() ? 4 : 8,
+        paddingHorizontal: compactIcon() ? 4 : 8,
+        alignItems: 'center',
+        flexShrink: 0,
+      }}
+    >
+      <Icon name={buttonProps.icon} size={compactIcon() ? 14 : 16} color={C.muted} />
+    </Button>
+  );
+}
+
 export function SessionInspector(props: {
   embedded?: boolean;
   sessionId: string;
@@ -161,8 +201,9 @@ export function SessionInspector(props: {
   const query = signal('');
   const searchFocused = signal(false);
   const assetFilter = signal<SessionAssetFilter>('all');
-  const hoveredAssetKey = signal<string | null>(null);
-  const focusedAssetKey = signal<string | null>(null);
+  let nextAssetCellId = 0;
+  const hoveredAssetCell = signal<HoveredAssetCell | null>(null);
+  const focusedAssetCell = signal<FocusedAssetCell | null>(null);
   const openTabsExpanded = signal(false);
   const scrollY = signal(0);
   const viewportHeight = signal(0);
@@ -199,8 +240,8 @@ export function SessionInspector(props: {
 
   const selectTab = (tab: InspectorTab) => {
     activeTab.set(tab);
-    hoveredAssetKey.set(null);
-    focusedAssetKey.set(null);
+    hoveredAssetCell.set(null);
+    focusedAssetCell.set(null);
     scrollY.set(0);
     bodyScroll?.scrollTo({ y: 0, animated: false });
   };
@@ -314,8 +355,8 @@ export function SessionInspector(props: {
   effect(() => {
     if (!isVisible()) {
       repoMenuOpen.set(false);
-      hoveredAssetKey.set(null);
-      focusedAssetKey.set(null);
+      hoveredAssetCell.set(null);
+      focusedAssetCell.set(null);
       return;
     }
     void props.workspacePath;
@@ -346,6 +387,25 @@ export function SessionInspector(props: {
       resolveKind: attachmentKind.resolve,
     }),
   );
+
+  effect(() => {
+    const hovered = hoveredAssetCell();
+    if (!hovered) return;
+    const len = filteredLinks().length;
+    const currentIndex = hovered.index();
+    if (currentIndex !== hovered.enteredIndex || currentIndex < 0 || currentIndex >= len) {
+      hoveredAssetCell.set(null);
+    }
+  });
+  effect(() => {
+    const focused = focusedAssetCell();
+    if (!focused) return;
+    const len = filteredLinks().length;
+    const currentIndex = focused.index();
+    if (currentIndex < 0 || currentIndex >= len) {
+      focusedAssetCell.set(null);
+    }
+  });
 
   const hasActiveFilter = () => query().trim().length > 0 || assetFilter() !== 'all';
 
@@ -431,8 +491,8 @@ export function SessionInspector(props: {
     let searchInput: { focus(): void } | null = null;
     cleanup(() => {
       searchFocused.set(false);
-      hoveredAssetKey.set(null);
-      focusedAssetKey.set(null);
+      hoveredAssetCell.set(null);
+      focusedAssetCell.set(null);
     });
     return (
       <View style={{ paddingBottom: 8 }}>
@@ -614,26 +674,45 @@ export function SessionInspector(props: {
               style={{ paddingHorizontal: 8 }}
               contentStyle={{ gap: 2 }}
             >
-              {(link) => {
+              {(link, index) => {
+                const cellId = ++nextAssetCellId;
                 let ref: ViewRef | undefined;
                 cleanup(() => {
                   ref = undefined;
+                  if (untracked(hoveredAssetCell)?.id === cellId) hoveredAssetCell.set(null);
+                  if (untracked(focusedAssetCell)?.id === cellId) focusedAssetCell.set(null);
                 });
                 const kind = attachmentKind(link);
                 const name = () => link().label || link().target;
                 const accessibleName = () => accessibleNames().get(link().key) || name();
                 const actorSummary = () => link().actors.map(actorLabel).join(' · ');
                 const canCopyLink = () => !link().historyAttachment;
-                const isHovered = () => hoveredAssetKey() === link().key;
-                const isFocused = () => focusedAssetKey() === link().key;
+                const isHovered = () => hoveredAssetCell()?.id === cellId;
+                const isFocused = () => focusedAssetCell()?.id === cellId;
+                const showTooltips = () => isHovered() || isFocused();
                 const rowHighlighted = () => !isTouchIdiom() && (isHovered() || isFocused());
                 const actionsVisible = () => isHovered() || isFocused() || isTouchIdiom();
                 const rowSurfaceColor = () =>
                   rowHighlighted() ? layered(panelColor(), 'hover') : panelColor();
-                const restoreFocus = () => {
-                  if (!ref) return false;
-                  ref.focus();
-                  return true;
+                const openCurrentAsset = () => {
+                  const current = link();
+                  const openedKey = current.key;
+                  openAsset(current, () => {
+                    if (!ref) return false;
+                    const currentIndex = untracked(index);
+                    if (currentIndex < 0 || currentIndex >= untracked(filteredLinks).length) {
+                      return false;
+                    }
+                    if (untracked(link).key !== openedKey) return false;
+                    ref.focus();
+                    return true;
+                  });
+                };
+                const markHovered = () => {
+                  const currentIndex = untracked(index);
+                  const current = untracked(hoveredAssetCell);
+                  if (current?.id === cellId && current.enteredIndex === currentIndex) return;
+                  hoveredAssetCell.set({ id: cellId, index, enteredIndex: currentIndex });
                 };
                 const copy = () => {
                   if (!canCopyLink()) return;
@@ -644,13 +723,18 @@ export function SessionInspector(props: {
                 };
                 return (
                   <View
-                    onMouseEnter={() => hoveredAssetKey.set(link().key)}
+                    onMouseEnter={markHovered}
+                    onMouseMove={markHovered}
                     onMouseLeave={() => {
-                      if (hoveredAssetKey() === link().key) hoveredAssetKey.set(null);
+                      if (untracked(hoveredAssetCell)?.id === cellId) hoveredAssetCell.set(null);
                     }}
-                    onFocusIn={() => focusedAssetKey.set(link().key)}
+                    onFocusIn={() => {
+                      if (untracked(focusedAssetCell)?.id !== cellId) {
+                        focusedAssetCell.set({ id: cellId, index });
+                      }
+                    }}
                     onFocusOut={() => {
-                      if (focusedAssetKey() === link().key) focusedAssetKey.set(null);
+                      if (untracked(focusedAssetCell)?.id === cellId) focusedAssetCell.set(null);
                     }}
                     style={{
                       position: 'relative',
@@ -665,8 +749,9 @@ export function SessionInspector(props: {
                       style={{ flex: 1, minWidth: 0 }}
                       url={() => (canCopyLink() ? link().copyTarget : undefined)}
                       openUrl={() => (canCopyLink() ? link().openTarget : undefined)}
+                      targetKey={() => link().key}
                       sessionId={canCopyLink() ? link().targetSessionId : undefined}
-                      onOpen={() => openAsset(link(), restoreFocus)}
+                      onOpen={openCurrentAsset}
                       onJump={props.jumpToAsset ? jump : undefined}
                       trigger={
                         <Button
@@ -680,8 +765,10 @@ export function SessionInspector(props: {
                             tr(kind()) +
                             (actorSummary() ? ', ' + actorSummary() : '')
                           }
-                          tooltip={textTooltip(() => link().copyTarget)}
-                          onPress={() => openAsset(link(), restoreFocus)}
+                          tooltip={
+                            showTooltips() ? textTooltip(() => link().copyTarget) : undefined
+                          }
+                          onPress={openCurrentAsset}
                           style={{
                             width: '100%',
                             minWidth: 0,
@@ -762,9 +849,10 @@ export function SessionInspector(props: {
                         </Button>
                       }
                     />
-                    <If when={actionsVisible()}>
-                      <View
-                        style={{
+                    <View
+                      testID={`session-asset-actions-${link().key}`}
+                      style={[
+                        {
                           position: 'absolute',
                           right: 4,
                           top: 0,
@@ -774,29 +862,31 @@ export function SessionInspector(props: {
                           gap: 2,
                           paddingLeft: 8,
                           borderRadius: radius(6),
-                          backgroundColor: rowSurfaceColor(),
-                        }}
-                      >
-                        <If when={canCopyLink()}>
-                          <IconButton
-                            compact
-                            label={tr('Copy link') + ' · ' + accessibleName()}
-                            tooltip={tr('Copy link')}
-                            icon="copy"
-                            onPress={copy}
-                          />
-                        </If>
-                        <If when={props.jumpToAsset !== undefined}>
-                          <IconButton
-                            compact
-                            label={tr('Jump to message') + ' · ' + accessibleName()}
-                            tooltip={tr('Jump to message')}
-                            icon="arrow"
-                            onPress={jump}
-                          />
-                        </If>
-                      </View>
-                    </If>
+                          backgroundColor: actionsVisible() ? rowSurfaceColor() : 'transparent',
+                          opacity: actionsVisible() ? 1 : 0,
+                        },
+                        { pointerEvents: actionsVisible() ? 'auto' : 'none' },
+                      ]}
+                    >
+                      <If when={canCopyLink()}>
+                        <AssetRowActionButton
+                          label={tr('Copy link') + ' · ' + accessibleName()}
+                          tooltip={tr('Copy link')}
+                          showTooltip={showTooltips}
+                          icon="copy"
+                          onPress={copy}
+                        />
+                      </If>
+                      <If when={props.jumpToAsset !== undefined}>
+                        <AssetRowActionButton
+                          label={tr('Jump to message') + ' · ' + accessibleName()}
+                          tooltip={tr('Jump to message')}
+                          showTooltip={showTooltips}
+                          icon="arrow"
+                          onPress={jump}
+                        />
+                      </If>
+                    </View>
                   </View>
                 );
               }}
@@ -1265,7 +1355,12 @@ export function SessionInspector(props: {
           ref={(node) => {
             bodyScroll = node;
           }}
-          onScroll={({ offset }) => scrollY.set(offset.y)}
+          onScroll={({ offset }) => {
+            if (offset.y !== untracked(scrollY)) {
+              scrollY.set(offset.y);
+              if (untracked(hoveredAssetCell) !== null) hoveredAssetCell.set(null);
+            }
+          }}
           style={{ flexShrink: 1, minHeight: 0 }}
         >
           <View onLayout={({ bounds }) => contentHeight.set(bounds.size.height)}>
