@@ -729,6 +729,7 @@
   "Could not save the automation: {reason}": "无法保存自动化：{reason}",
   "Unit seconds": "秒",
   "Unit minutes": "分钟",
+  "1 hour": "1 小时",
   "Unit hours": "小时",
   "Unit days": "天",
   "Schedule active": "已启用",

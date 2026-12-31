@@ -729,6 +729,7 @@
   "Could not save the automation: {reason}": "Impossibile salvare l’automazione: {reason}",
   "Unit seconds": "s",
   "Unit minutes": "min",
+  "1 hour": "1 ora",
   "Unit hours": "ore",
   "Unit days": "giorni",
   "Schedule active": "Attiva",

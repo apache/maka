@@ -729,6 +729,7 @@
   "Could not save the automation: {reason}": "자동화를 저장할 수 없습니다: {reason}",
   "Unit seconds": "초",
   "Unit minutes": "분",
+  "1 hour": "1 시간",
   "Unit hours": "시간",
   "Unit days": "일",
   "Schedule active": "활성",

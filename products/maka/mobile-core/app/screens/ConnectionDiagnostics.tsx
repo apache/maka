@@ -426,7 +426,8 @@ export function NetworkLogScreen(props: {
     if (result.action === 'clear') void save({ kind: 'clear' });
   };
   function Limit(p: { field: 'mb' | 'hours'; label: string; values: number[] }) {
-    const format = (n: number) => n + ' ' + (p.field === 'mb' ? 'MB' : tr('Unit hours'));
+    const format = (n: number) =>
+      p.field === 'mb' ? n + ' MB' : n === 1 ? tr('1 hour') : n + ' ' + tr('Unit hours');
     const current = () => index.data()!.policy[p.field];
     return (
       <MenuButton

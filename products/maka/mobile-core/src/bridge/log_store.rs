@@ -18,6 +18,7 @@
  */
 
 use super::*;
+use crate::attachments::DIAGNOSTICS_FILE;
 use std::{
     collections::VecDeque,
     fs::{self, OpenOptions},
@@ -90,8 +91,34 @@ fn timestamp(line: &[u8]) -> io::Result<u64> {
         .ok_or_else(|| io::Error::other("Missing diagnostic time"))
 }
 
+const SHARE_PREFIX: &str = ".diagnostic-share-";
+
+// Earlier iOS builds used the general share directory. Do not remove other
+// documents, follow symlinks or inspect the contents of exported files.
+#[cfg(any(target_os = "ios", test))]
+fn clean_previous_exports(tmp: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(tmp)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("maka-export-")
+            && entry.file_type()?.is_dir()
+        {
+            match fs::remove_file(entry.path().join(DIAGNOSTICS_FILE)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     fn open(dir: PathBuf) -> io::Result<Self> {
+        #[cfg(target_os = "ios")]
+        clean_previous_exports(&std::env::temp_dir())?;
         let mut store = Self {
             dir,
             policy: Policy::default(),
@@ -102,6 +129,7 @@ impl Store {
             return Ok(store);
         }
         store.prepare()?;
+        store.clean_exports()?;
         let settings = store.dir.join("policy.json");
         if settings.try_exists()? {
             store.policy = serde_json::from_slice::<Policy>(&fs::read(settings)?)?.validate()?;
@@ -142,6 +170,20 @@ impl Store {
         Ok(store)
     }
 
+    fn clean_exports(&self) -> io::Result<()> {
+        if self.dir.try_exists()? {
+            for item in fs::read_dir(&self.dir)? {
+                let item = item?;
+                if item.file_name().to_string_lossy().starts_with(SHARE_PREFIX)
+                    && item.file_type()?.is_dir()
+                {
+                    fs::remove_dir_all(item.path())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn prepare(&self) -> io::Result<()> {
         #[cfg(unix)]
         {
@@ -172,11 +214,7 @@ impl Store {
 
     fn remove_first(&mut self) -> io::Result<()> {
         let v = &self.volumes[0];
-        match fs::remove_file(self.dir.join(&v.id)) {
-            Ok(()) => {}
-            Err(e) if v.bytes == 0 && e.kind() == ErrorKind::NotFound => {} // failed first append
-            Err(e) => return Err(e),
-        }
+        fs::remove_file(self.dir.join(&v.id))?;
         self.bytes -= v.bytes;
         self.volumes.pop_front();
         Ok(())
@@ -229,44 +267,51 @@ impl Store {
             return Err(io::Error::other("Oversized diagnostic record"));
         }
         self.prune(now, line.len())?;
-        if !self
-            .volumes
-            .back()
-            .is_some_and(|v| v.current && v.bytes + line.len() <= VOLUME)
+        if let Some(v) = self.volumes.back_mut()
+            && v.current
+            && v.bytes + line.len() <= VOLUME
         {
+            let mut file = OpenOptions::new().append(true).open(self.dir.join(&v.id))?;
+            if let Err(err) = file.write_all(&line).and_then(|()| file.sync_data()) {
+                if let Err(rollback) = file.set_len(v.bytes as u64) {
+                    log::error!(
+                        "Failed to truncate incomplete diagnostic append: {}",
+                        rollback.kind()
+                    );
+                }
+                return Err(err);
+            }
+            v.bytes += line.len();
+        } else {
             let id = format!("{}.jsonl", Uuid::now_v7());
-
+            // Publish the first complete line atomically, then expose the volume.
+            replace(&self.dir.join(&id), &line)?;
             self.volumes.push_back(Volume {
                 id,
                 first: now,
-                bytes: 0,
+                bytes: line.len(),
                 current: true,
             });
         }
-        let v = self.volumes.back_mut().unwrap();
-        let mut options = OpenOptions::new();
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options
-            .create(true)
-            .append(true)
-            .open(self.dir.join(&v.id))?;
-        file.write_all(&line)?;
-        file.sync_data()?;
-        v.bytes += line.len();
         self.bytes += line.len();
         Ok(())
     }
 
     // Snapshot on the writer so retention and clear cannot change files mid-copy.
-    // No log payload or file path crosses the JS bridge.
-    fn export(&mut self) -> io::Result<tempfile::TempDir> {
+    // The full export never sends the archive or any file path through JS.
+    fn export(&mut self, filtered: Option<String>) -> io::Result<tempfile::TempDir> {
         self.prune(now(), 0)?;
         if self.volumes.is_empty() {
             return Err(io::Error::other("No connection logs"));
         }
-        let dir = crate::attachments::export_directory()?;
-        let mut out = fs::File::create(dir.path().join("Maka-Diagnostics.txt"))?;
+        // Inherit iOS protection and backup exclusion from the log directory.
+        let dir = crate::attachments::export_directory(&self.dir, SHARE_PREFIX)?;
+        let mut out = fs::File::create(dir.path().join(DIAGNOSTICS_FILE))?;
+        if let Some(text) = filtered {
+            out.write_all(text.as_bytes())?;
+            out.sync_data()?;
+            return Ok(dir);
+        }
         for (index, v) in self.volumes.iter().enumerate() {
             writeln!(out, "--- Volume {} | {} ---", index + 1, v.first)?;
             let mut source = fs::File::open(self.dir.join(&v.id))?;
@@ -309,7 +354,10 @@ enum Request {
 }
 
 enum Message {
-    Export(oneshot::Sender<io::Result<tempfile::TempDir>>),
+    Export(
+        Option<String>,
+        oneshot::Sender<io::Result<tempfile::TempDir>>,
+    ),
     Record(u64, Value),
     Request(Request, oneshot::Sender<Result<Value, String>>),
 }
@@ -343,6 +391,7 @@ impl Worker {
                 changed
             }
             Request::Clear => {
+                self.store.clean_exports()?;
                 while !self.store.volumes.is_empty() {
                     self.store.remove_first()?;
                 }
@@ -411,8 +460,8 @@ impl Worker {
                         self.notify(json!({"at":at,"stage":event["stage"],"source":event["source"],"outcome":event["outcome"]}));
                     })
                 }
-                Ok(Message::Export(reply)) => {
-                    let _ = reply.send(self.store.export());
+                Ok(Message::Export(filtered, reply)) => {
+                    let _ = reply.send(self.store.export(filtered));
                     continue;
                 }
                 Ok(Message::Request(request, reply)) => {
@@ -469,9 +518,14 @@ impl Recorder {
         }
     }
 
-    pub(super) async fn export(&self) -> Result<tempfile::TempDir, String> {
+    pub(super) async fn export(
+        &self,
+        filtered: Option<String>,
+    ) -> Result<tempfile::TempDir, String> {
         let (tx, rx) = oneshot::channel();
-        self.tx.try_send(Message::Export(tx)).map_err(error)?;
+        self.tx
+            .try_send(Message::Export(filtered, tx))
+            .map_err(error)?;
         rx.await.map_err(error)?.map_err(error)
     }
 
@@ -568,7 +622,7 @@ mod tests {
             append(&mut store, json!({"name":"x".repeat(100000),"n":n}), at + n).unwrap();
         }
         store.configure(Policy::default(), at + 12).unwrap();
-        let dir = store.export().unwrap();
+        let dir = store.export(None).unwrap();
         let text = fs::read_to_string(dir.path().join("Maka-Diagnostics.txt")).unwrap();
         assert!(text.len() > nsh_extra::share::MAX_TEXT_BYTES);
         let records: Vec<_> = text
@@ -584,7 +638,79 @@ mod tests {
             );
         }
         fs::write(store.dir.join(&store.volumes[1].id), b"short").unwrap();
-        assert!(store.export().is_err());
+        assert!(store.export(None).is_err());
+    }
+
+    #[test]
+    fn failed_new_volume_preserves_previous_launch_for_read_and_export() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("logs");
+        let at = now();
+        let mut s = Store::open(dir.clone()).unwrap();
+        s.configure(
+            Policy {
+                enabled: true,
+                ..Policy::default()
+            },
+            at,
+        )
+        .unwrap();
+        append(&mut s, event(), at).unwrap();
+        let mut s = Store::open(dir.clone()).unwrap();
+        let saved = temp.path().join("saved");
+        fs::rename(&dir, &saved).unwrap();
+        assert!(append(&mut s, event(), at + 1).is_err());
+        fs::rename(saved, dir).unwrap();
+        let id = &s.volumes[0].id;
+        let rows = s.read(id).unwrap();
+        assert_eq!(rows.len(), 1);
+        let exported = s.export(None).unwrap();
+        let text = fs::read_to_string(exported.path().join(DIAGNOSTICS_FILE)).unwrap();
+        assert_eq!(text, format!("--- Volume 1 | {at} ---\n{}\n", rows[0]));
+    }
+
+    #[tokio::test]
+    async fn restart_and_clear_sweep_interrupted_full_and_filtered_exports() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("logs");
+        let mut s = Store::open(dir.clone()).unwrap();
+        s.configure(
+            Policy {
+                enabled: true,
+                ..Policy::default()
+            },
+            now(),
+        )
+        .unwrap();
+        append(&mut s, event(), now()).unwrap();
+        let full = s.export(None).unwrap().keep();
+        let filtered = s.export(Some("filtered".into())).unwrap().keep();
+        assert_eq!(
+            fs::read_to_string(filtered.join(DIAGNOSTICS_FILE)).unwrap(),
+            "filtered"
+        );
+        drop(s);
+        let r = Recorder::open(dir.clone(), HostChannel::new()).unwrap();
+        assert!(!full.exists() && !filtered.exists());
+        let full = r.export(None).await.unwrap().keep();
+        let filtered = r.export(Some("filtered".into())).await.unwrap().keep();
+        r.request(json!({"kind":"clear"})).await.unwrap();
+        assert!(!full.exists() && !filtered.exists());
+        assert!(dir.join("policy.json").is_file());
+    }
+
+    #[test]
+    fn old_share_cleanup_only_removes_diagnostics() {
+        let temp = tempfile::tempdir().unwrap();
+        let old = temp.path().join("maka-export-fixture");
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join(DIAGNOSTICS_FILE), b"fixture").unwrap();
+        fs::write(old.join("message.txt"), b"other").unwrap();
+        fs::write(temp.path().join(DIAGNOSTICS_FILE), b"unrelated").unwrap();
+        clean_previous_exports(temp.path()).unwrap();
+        assert!(!old.join(DIAGNOSTICS_FILE).exists());
+        assert!(old.join("message.txt").exists());
+        assert!(temp.path().join(DIAGNOSTICS_FILE).exists());
     }
 
     #[test]

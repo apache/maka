@@ -575,14 +575,7 @@ impl IosAttachments {
                 "",
             ));
         }
-        let host = self
-            .host
-            .clone()
-            .ok_or_else(|| JsError::Error("Host unavailable".into()))?;
-        Ok(Later::new(async move {
-            let dir = host.export_diagnostics().await.map_err(JsError::Error)?;
-            share_export(dir, "Maka-Diagnostics.txt").await
-        }))
+        self.share_diagnostics(None)
     }
 
     pub fn export_text(
@@ -598,30 +591,51 @@ impl IosAttachments {
                 "",
             ));
         }
-        let name = match format.as_str() {
-            "md" => "message.md",
-            "txt" => "message.txt",
-            "diagnostics" => "Maka-Diagnostics.txt",
-            _ => return Err(JsError::Type("Expected md, txt or diagnostics".into())),
-        };
         if text.len() > share::MAX_TEXT_BYTES || text.trim().is_empty() {
             return Err(JsError::Range("Invalid export length".into()));
         }
+        let name = match format.as_str() {
+            "md" => "message.md",
+            "txt" => "message.txt",
+            "diagnostics" => return self.share_diagnostics(Some(text)),
+            _ => return Err(JsError::Type("Expected md, txt or diagnostics".into())),
+        };
         Ok(Later::new(
             attachment_platform().export_text_file(name, text),
         ))
     }
 }
 
-pub(crate) fn export_directory() -> std::io::Result<tempfile::TempDir> {
+impl IosAttachments {
+    fn share_diagnostics(&self, filtered: Option<String>) -> Result<Later<bool>, JsError> {
+        let host = self
+            .host
+            .clone()
+            .ok_or_else(|| JsError::Error("Host unavailable".into()))?;
+        Ok(Later::new(async move {
+            let dir = host
+                .export_diagnostics(filtered)
+                .await
+                .map_err(JsError::Error)?;
+            share_export(dir, DIAGNOSTICS_FILE).await
+        }))
+    }
+}
+
+pub(crate) const DIAGNOSTICS_FILE: &str = "Maka-Diagnostics.txt";
+
+pub(crate) fn export_directory(
+    parent: &std::path::Path,
+    prefix: &str,
+) -> std::io::Result<tempfile::TempDir> {
     let mut builder = tempfile::Builder::new();
-    builder.prefix("maka-export-");
+    builder.prefix(prefix);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    builder.tempdir()
+    builder.tempdir_in(parent)
 }
 
 pub(crate) async fn share_document_default(
@@ -630,7 +644,7 @@ pub(crate) async fn share_document_default(
 ) -> Result<bool, JsError> {
     // Only this newly written file can reach the sheet. JS never supplies or receives a path.
     let dir = blocking(move || {
-        let dir = export_directory()?;
+        let dir = export_directory(&std::env::temp_dir(), "maka-export-")?;
         let path = dir.path().join(name);
         std::fs::write(&path, text)?;
         Ok::<_, std::io::Error>(dir)

@@ -729,6 +729,7 @@
   "Could not save the automation: {reason}": "自動化を保存できませんでした：{reason}",
   "Unit seconds": "秒",
   "Unit minutes": "分",
+  "1 hour": "1 時間",
   "Unit hours": "時間",
   "Unit days": "日",
   "Schedule active": "有効",

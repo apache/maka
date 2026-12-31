@@ -729,6 +729,7 @@
   "Could not save the automation: {reason}": "Не удалось сохранить автоматизацию: {reason}",
   "Unit seconds": "с",
   "Unit minutes": "мин",
+  "1 hour": "1 ч",
   "Unit hours": "ч",
   "Unit days": "дн.",
   "Schedule active": "Активна",

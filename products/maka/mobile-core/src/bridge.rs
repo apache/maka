@@ -314,13 +314,16 @@ pub(crate) struct AttachmentConnection {
 }
 
 impl AttachmentHost {
-    pub(crate) async fn export_diagnostics(&self) -> Result<tempfile::TempDir, String> {
+    pub(crate) async fn export_diagnostics(
+        &self,
+        filtered: Option<String>,
+    ) -> Result<tempfile::TempDir, String> {
         let bridge = self.0.upgrade().ok_or("Host unavailable")?;
         bridge
             .logs
             .as_ref()
             .ok_or("Diagnostics unavailable")?
-            .export()
+            .export(filtered)
             .await
     }
 
