@@ -643,6 +643,7 @@ function RoleBackendSelect(props: { owner: RoleSettingsOwner; disabled: boolean 
         <Button
           emphasis="quiet"
           surface="group"
+          fullWidth
           accessibilityLabel={tr('Choose model')}
           disabled={props.disabled}
           style={{
@@ -854,6 +855,7 @@ function RoleSkillsSelect(props: { owner: RoleSettingsOwner; disabled: boolean }
                       <Button
                         emphasis="quiet"
                         surface="panel"
+                        fullWidth
                         accessibilityLabel={entry().name}
                         selected={selected()}
                         style={{

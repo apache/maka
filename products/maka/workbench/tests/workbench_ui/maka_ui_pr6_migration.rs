@@ -86,16 +86,20 @@ fn pr6_wave2_migrated_settings_and_plugin_surfaces_work_end_to_end_in_quickjs() 
     app.wait_for("id:pr6-migration-root").unwrap();
 
     // 1. Live theme switching under MakaUiProvider (Light -> Dark -> Paper Dark Sidebar -> High Contrast)
-    app.wait_for("text:theme:light|dark:0|hc:0").unwrap();
+    app.wait_for("text:theme:light|dark:0|hc:0|term:0|rad:8")
+        .unwrap();
     app.press("id:theme-dark").unwrap();
-    app.wait_for("text:theme:dark|dark:1|hc:0").unwrap();
+    app.wait_for("text:theme:dark|dark:1|hc:0|term:0|rad:8")
+        .unwrap();
     app.press("id:theme-paper-mixed").unwrap();
-    app.wait_for("text:theme:paper-mixed|dark:0|hc:0").unwrap();
+    app.wait_for("text:theme:paper-mixed|dark:0|hc:0|term:0|rad:2")
+        .unwrap();
     app.press("id:theme-high-contrast").unwrap();
-    app.wait_for("text:theme:high-contrast|dark:0|hc:1")
+    app.wait_for("text:theme:high-contrast|dark:0|hc:1|term:0|rad:8")
         .unwrap();
     app.press("id:theme-light").unwrap();
-    app.wait_for("text:theme:light|dark:0|hc:0").unwrap();
+    app.wait_for("text:theme:light|dark:0|hc:0|term:0|rad:8")
+        .unwrap();
 
     // 2. SettingsTabs + SettingsSwitch (UiSwitch) + SettingsSegmented (SegmentedControl) + SettingsStepper
     app.press("role:tab[Models]").unwrap();
@@ -191,12 +195,31 @@ fn pr6_wave2_migrated_settings_and_plugin_surfaces_work_end_to_end_in_quickjs() 
         "text:tab:models|upd:0|den:compact|ch:beta|step:5|q:|retry:1|sel:0|eff:0|confirm:confirmed|notes:1",
     )
     .unwrap();
+
+    // 8. iconOnly SettingsButton retains accessible name + press interaction
+    app.press("role:button[Refresh settings]").unwrap();
+    app.wait_for(
+        "text:tab:models|upd:0|den:compact|ch:beta|step:5|q:|retry:2|sel:0|eff:0|confirm:confirmed|notes:1",
+    )
+    .unwrap();
+
+    // 9. Migrated page layouts showcase (SettingsRow below, ModelSettings sidebar, ImportSettings, CatalogModelAssociation)
+    app.press("id:view-pages").unwrap();
+    app.wait_for("id:pr6-migrated-pages-view").unwrap();
+    app.wait_for("text:Below content stacked vertically beneath header row")
+        .unwrap();
+    assert!(app.shows("anthropic / claude-opus-4-6"));
+    assert!(app.shows("Migrate Settings domain to @maka-agent/ui"));
+    assert!(app.shows("All folders"));
 }
 
 #[test]
 fn pr6_wave2_migrated_surfaces_render_and_interact_cleanly_in_terminal_idiom() {
     let mut app = start_pr6_migration_fixture(Idiom::Terminal);
     app.wait_for("id:pr6-migration-root").unwrap();
+    // Real platform.idiom === 'terminal' sets theme.terminal === true (dark terminal) and flattens radii to 0.
+    app.wait_for("text:theme:light|dark:1|hc:0|term:1|rad:0")
+        .unwrap();
     app.wait_for("text:Core Workbench Settings").unwrap();
     app.wait_for("text:Sync probe timed out after 5s.").unwrap();
     app.wait_for("text:The tool reported an incomplete search result.")

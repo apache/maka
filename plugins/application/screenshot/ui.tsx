@@ -36,7 +36,6 @@ import {
   contrast,
   FONT_SIZES,
   FONT_WEIGHTS,
-  layeredColor,
   lookRadius,
   PILL,
   Tooltip,
@@ -178,6 +177,7 @@ function CardButton(props: { label: string; primary?: boolean; onPress(): void }
     <Button
       emphasis={props.primary ? 'primary' : 'default'}
       surface="panel"
+      fill={props.primary ? undefined : raisedFill()}
       accessibilityLabel={props.label}
       onPress={props.onPress}
       style={{
@@ -187,38 +187,7 @@ function CardButton(props: { label: string; primary?: boolean; onPress(): void }
         paddingVertical: 0,
         borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
         justifyContent: 'center',
-        backgroundColor: props.primary ? theme().colors.action : raisedFill(),
       }}
-      hoverStyle={
-        props.primary
-          ? undefined
-          : {
-              backgroundColor: theme().terminal
-                ? theme().colors.raised
-                : layeredColor(
-                    raisedFill(),
-                    theme().colors.text,
-                    'hover',
-                    theme().dark,
-                    theme().highContrast,
-                  ),
-            }
-      }
-      activeStyle={
-        props.primary
-          ? undefined
-          : {
-              backgroundColor: theme().terminal
-                ? theme().colors.pressed
-                : layeredColor(
-                    raisedFill(),
-                    theme().colors.text,
-                    'press',
-                    theme().dark,
-                    theme().highContrast,
-                  ),
-            }
-      }
       focusStyle={props.primary ? actionFocus() : quietFocus()}
     >
       <Text

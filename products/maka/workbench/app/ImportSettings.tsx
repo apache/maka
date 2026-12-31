@@ -374,8 +374,10 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
             accessibilityLabel={label}
             onPress={() => owner.togglePreviewIndex(item().index)}
             style={{
+              minHeight: 30,
               height: 30,
               paddingHorizontal: 10,
+              paddingVertical: 0,
               borderRadius: lookRadius(useResolvedTheme().look, 8),
               backgroundColor: useResolvedTheme().surfaces.group.background,
               flexDirection: 'row',
@@ -623,12 +625,16 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
           <Button
             emphasis="subtle"
             surface="panel"
+            size="sm"
             disabled={owner.actionBusy()}
             accessibilityLabel={tr('Clear search')}
             onPress={owner.clearSearch}
             style={{
               width: 22,
+              minHeight: 22,
               height: 22,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               borderRadius: lookRadius(useResolvedTheme().look, 6),
               alignItems: 'center',
               justifyContent: 'center',
@@ -722,6 +728,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
               <Button
                 emphasis="quiet"
                 surface="panel"
+                fullWidth
                 selected={owner.cwdFilter() === null}
                 accessibilityLabel={tr('All folders')}
                 onPress={owner.clearCwdFilter}
@@ -757,6 +764,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                     <Button
                       emphasis="quiet"
                       surface="panel"
+                      fullWidth
                       selected={active()}
                       accessibilityLabel={project().name}
                       onPress={() => owner.selectProjectCwd(project().path)}
@@ -866,6 +874,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
           <Button
             emphasis="default"
             surface="panel"
+            size="sm"
             hoverStyle={importCardButtonHover()}
             activeStyle={importCardButtonPress()}
             disabled={owner.actionBusy()}
@@ -873,8 +882,10 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
             tooltip={<Tooltip content={owner.cwdFilter() ?? ''} />}
             onPress={owner.clearCwdFilter}
             style={{
+              minHeight: 24,
               height: 24,
               paddingHorizontal: 8,
+              paddingVertical: 0,
               borderRadius: lookRadius(useResolvedTheme().look, PILL),
               backgroundColor: useResolvedTheme().surfaces.group.background,
               borderWidth: useResolvedTheme().geometry.lineWidth,
@@ -908,14 +919,17 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
           <Button
             emphasis="default"
             surface="panel"
+            size="sm"
             hoverStyle={importCardButtonHover()}
             activeStyle={importCardButtonPress()}
             disabled={owner.actionBusy()}
             accessibilityLabel={tr('Disable include archived')}
             onPress={() => owner.includeArchived.set(false)}
             style={{
+              minHeight: 24,
               height: 24,
               paddingHorizontal: 8,
+              paddingVertical: 0,
               borderRadius: lookRadius(useResolvedTheme().look, PILL),
               backgroundColor: useResolvedTheme().surfaces.group.background,
               borderWidth: useResolvedTheme().geometry.lineWidth,
@@ -943,12 +957,15 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
         <Button
           emphasis="subtle"
           surface="panel"
+          size="sm"
           disabled={owner.actionBusy()}
           accessibilityLabel={tr('Clear filters')}
           onPress={owner.clearAllFilters}
           style={{
+            minHeight: 24,
             height: 24,
             paddingHorizontal: 8,
+            paddingVertical: 0,
             borderRadius: lookRadius(useResolvedTheme().look, 6),
             alignItems: 'center',
             justifyContent: 'center',

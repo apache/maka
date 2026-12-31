@@ -694,3 +694,80 @@ test('PR 6 Wave 2 WCAG matrix: SettingsProblem (panel/group/modal) and QuickNote
     );
   }
 });
+
+test('PR 6 R1 Blocking 1-3: Button custom children skip wrapper View, undefined hoverStyle/activeStyle preserves recipe feedback, and SettingsButton iconOnly retains tooltip/pressScale/padding', () => {
+  const buttonSource = readFileSync(
+    fileURLToPath(new URL('../src/components/Button.tsx', import.meta.url)),
+    'utf8',
+  );
+  // Blocking 1: custom children are rendered directly without forcing an extra horizontal View.
+  assert.match(buttonSource, /own\.children !== undefined \? \(\s*spinnerVisible\(\) \?/);
+  // Blocking 2: undefined hoverStyle/activeStyle props must not suppress recipe hover/press styles.
+  assert.equal(/'hoverStyle' in props/.test(buttonSource), false);
+  assert.equal(/'activeStyle' in props/.test(buttonSource), false);
+  assert.match(buttonSource, /own\.hoverStyle !== undefined/);
+  assert.match(buttonSource, /own\.activeStyle !== undefined/);
+
+  // Blocking 2: SettingsButton & screenshot CardButton rely on recipe fill instead of conditional hoverStyle/activeStyle=undefined.
+  const settingsPageSource = readFileSync(
+    fileURLToPath(
+      new URL('../../../products/maka/workbench/app/SettingsPage.tsx', import.meta.url),
+    ),
+    'utf8',
+  );
+  const settingsBtnBlock = settingsPageSource.slice(
+    settingsPageSource.indexOf('export function SettingsButton('),
+    settingsPageSource.indexOf('export function SettingsFormFooter('),
+  );
+  assert.equal(/hoverStyle=/.test(settingsBtnBlock), false);
+  assert.equal(/activeStyle=/.test(settingsBtnBlock), false);
+  assert.match(settingsBtnBlock, /fill=\{fillColor\(\)\}/);
+  // Blocking 3: SettingsButton iconOnly restores tooltip fallback, pressScale="icon", and compact paddingHorizontal: 6.
+  assert.match(settingsBtnBlock, /props\.iconOnly \? 'icon' : undefined/);
+  assert.match(settingsBtnBlock, /props\.tooltip \?\? \(props\.iconOnly/);
+  assert.match(settingsBtnBlock, /props\.iconOnly \? \{ paddingHorizontal: 6 \} : \{\}/);
+
+  const screenshotUiSource = readFileSync(
+    fileURLToPath(new URL('../../../plugins/application/screenshot/ui.tsx', import.meta.url)),
+    'utf8',
+  );
+  const cardBtnBlock = screenshotUiSource.slice(
+    screenshotUiSource.indexOf('function CardButton('),
+    screenshotUiSource.indexOf('function ToolButton('),
+  );
+  assert.equal(/hoverStyle=/.test(cardBtnBlock), false);
+  assert.equal(/activeStyle=/.test(cardBtnBlock), false);
+  assert.match(cardBtnBlock, /fill=\{props\.primary \? undefined : raisedFill\(\)\}/);
+
+  // Recipe verification: primary, default (+ custom fill), quiet, selected, and terminal all produce live hover & press backgrounds.
+  const light = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+  });
+  const term = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'terminal' },
+  });
+  for (const [name, recipe] of [
+    ['primary', resolveButtonRecipe(light, { emphasis: 'primary', surface: 'group' })],
+    [
+      'default+fill',
+      resolveButtonRecipe(light, {
+        emphasis: 'default',
+        surface: 'group',
+        fill: light.surfaces.sheet.background,
+      }),
+    ],
+    ['quiet', resolveButtonRecipe(light, { emphasis: 'quiet', surface: 'group' })],
+    [
+      'selected-default',
+      resolveButtonRecipe(light, { emphasis: 'default', surface: 'group', selected: true }),
+    ],
+    ['terminal-primary', resolveButtonRecipe(term, { emphasis: 'primary', surface: 'group' })],
+    ['terminal-default', resolveButtonRecipe(term, { emphasis: 'default', surface: 'group' })],
+    ['terminal-quiet', resolveButtonRecipe(term, { emphasis: 'quiet', surface: 'group' })],
+  ]) {
+    assert.ok(recipe.hoverBackgroundColor, `${name} must have hoverBackgroundColor`);
+    assert.ok(recipe.pressBackgroundColor, `${name} must have pressBackgroundColor`);
+  }
+});

@@ -619,6 +619,7 @@ export function ModelSettings(props: {
                 <Button
                   emphasis="subtle"
                   surface="canvas"
+                  fullWidth
                   ref={(node) => {
                     const key = resultKey(row());
                     resultNodes.set(key, node);
@@ -628,6 +629,8 @@ export function ModelSettings(props: {
                   onPress={() => jump(row())}
                   style={{
                     minHeight: terminal ? 16 : sidebarRowHeight(),
+                    flexDirection: 'column',
+                    alignItems: 'stretch',
                     justifyContent: 'center',
                     paddingHorizontal: 8,
                     paddingVertical: terminal ? 0 : 4,
@@ -803,6 +806,7 @@ export function ModelSettings(props: {
     <Button
       emphasis="subtle"
       surface="canvas"
+      fullWidth={fullWidth}
       accessibilityLabel={tr('Back to app')}
       disabled={busy()}
       onPress={inputAction(close, null)}
@@ -850,6 +854,7 @@ export function ModelSettings(props: {
       <Button
         emphasis="subtle"
         surface="canvas"
+        fullWidth={rail()}
         accessibilityLabel={tr('Settings section {section}', {
           section: contributionTitle(item()),
         })}

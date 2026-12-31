@@ -2043,6 +2043,8 @@ export function SettingsButton(props: SettingsButtonProps) {
   const emphasis = () =>
     props.tone === 'primary' ? 'primary' : props.tone === 'quiet' ? 'quiet' : 'default';
   const buttonTone = () => (props.tone === 'danger' ? 'danger' : 'neutral');
+  const segment = () =>
+    !terminal && Boolean(props.selected) && props.tone !== 'primary' && props.tone !== 'quiet';
   return (
     <Button
       ref={props.ref}
@@ -2050,6 +2052,8 @@ export function SettingsButton(props: SettingsButtonProps) {
       tone={buttonTone()}
       surface="group"
       size="sm"
+      fill={fillColor()}
+      pressScale={segment() ? 'none' : props.iconOnly ? 'icon' : undefined}
       label={props.iconOnly ? undefined : props.label}
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       icon={props.icon}
@@ -2057,26 +2061,19 @@ export function SettingsButton(props: SettingsButtonProps) {
       selected={props.selected}
       disabled={props.disabled}
       autoFocus={props.autoFocus}
-      tooltip={props.tooltip}
+      tooltip={
+        props.tooltip ?? (props.iconOnly ? (props.accessibilityLabel ?? props.label) : undefined)
+      }
       onPressDown={props.onPressDown}
       onPressUp={props.onPressUp}
       onPress={props.onPress}
-      hoverStyle={
-        !terminal && fillColor()
-          ? { backgroundColor: themeLayered(fillColor()!, 'hover') }
-          : undefined
-      }
-      activeStyle={
-        !terminal && fillColor()
-          ? { backgroundColor: themeLayered(fillColor()!, 'press') }
-          : undefined
-      }
       style={
         terminal
           ? props.style
           : {
               ...(raisedSurface() ? settingsControlSurfaceStyle() : {}),
               ...(props.fill ? { backgroundColor: props.fill } : {}),
+              ...(props.iconOnly ? { paddingHorizontal: 6 } : {}),
               minHeight: touch ? 36 : 28,
               height: touch ? 36 : 28,
               paddingVertical: 0,
