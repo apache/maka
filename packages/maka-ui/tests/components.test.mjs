@@ -46,6 +46,7 @@ import {
   resolveReadableToneAcross,
   resolveReadableToneForeground,
   resolveSegmentedRecipe,
+  resolveStatusDotColor,
   resolveSurfaceStatusForeground,
   resolveSurfaceStyle,
   resolveSwitchRecipe,
@@ -911,5 +912,101 @@ test('PR 7 R1 Blocking 2 & P3: SidebarUpdateButton primary iconColor and Browser
         `${label} BrowserStageView close-tab ${surface} muted contrast ${ratio.toFixed(2)} < ${minIconRatio}`,
       );
     }
+  }
+});
+
+test('PR 8 Wave 4 contrast matrix holds across all 36 themes + Paper Light dark sidebars (#101010 / #333333)', () => {
+  const themes = [];
+  for (const look of Object.values(presetLooks)) {
+    for (const appearance of ['light', 'dark']) {
+      for (const highContrast of [false, true]) {
+        themes.push({
+          label: `${look.name} ${appearance}${highContrast ? ' HC' : ''}`,
+          theme: resolveTheme({
+            look,
+            environment: { systemColorScheme: appearance, os: 'macos', idiom: 'desktop' },
+            accessibility: { highContrast },
+          }),
+        });
+      }
+    }
+  }
+  for (const sidebarHex of ['#101010', '#333333']) {
+    const customPaper = {
+      ...presetLooks.paper,
+      cssVars: {
+        ...presetLooks.paper.cssVars,
+        light: { ...presetLooks.paper.cssVars.light, card: sidebarHex },
+      },
+    };
+    for (const highContrast of [false, true]) {
+      const theme = resolveTheme({
+        look: customPaper,
+        environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+        accessibility: { highContrast },
+      });
+      assert.equal(theme.surfaces.canvas.background, sidebarHex);
+      themes.push({
+        label: `Paper Light dark-sidebar ${sidebarHex}${highContrast ? ' HC' : ''}`,
+        theme,
+      });
+    }
+  }
+
+  for (const { label, theme } of themes) {
+    const minTextRatio = theme.highContrast ? 7.0 : 4.5;
+    const minUiRatio = theme.highContrast ? 4.5 : 3.0;
+
+    // 1. SidebarFoldRow & SidebarSectionChevron on canvas (including Paper Light dark sidebars)
+    const canvasBg = theme.surfaces.canvas.background;
+    for (const role of ['text', 'muted']) {
+      const ratio = contrast(theme.surfaces.canvas.foregrounds[role], canvasBg);
+      assert.ok(
+        ratio >= minTextRatio,
+        `${label} SidebarFoldRow canvas ${role} contrast ${ratio.toFixed(2)} < ${minTextRatio}`,
+      );
+    }
+    const canvasQuietIcon = resolveButtonRecipe(theme, {
+      emphasis: 'quiet',
+      surface: 'canvas',
+    }).iconColor;
+    assert.ok(
+      contrast(canvasQuietIcon, canvasBg) >= minTextRatio,
+      `${label} canvas quiet icon contrast < ${minTextRatio}`,
+    );
+
+    // 2. Floating surfaces (SelectionToolbar, TerminalFindBar, ConversationFindBar, RelayBar, SelectionAsk)
+    const floatingBg = theme.surfaces.floating.background;
+    for (const role of ['text', 'secondary', 'muted', 'accentText']) {
+      const ratio = contrast(theme.surfaces.floating.foregrounds[role], floatingBg);
+      assert.ok(
+        ratio >= minTextRatio,
+        `${label} floating ${role} contrast ${ratio.toFixed(2)} < ${minTextRatio}`,
+      );
+    }
+    const floatingDanger = resolveSurfaceStatusForeground(theme, 'floating', 'danger');
+    assert.ok(
+      contrast(floatingDanger, floatingBg) >= minTextRatio,
+      `${label} floating danger contrast < ${minTextRatio}`,
+    );
+
+    // 3. Viewers, Media, Startup & Terminal surfaces (panel, group, inline, sheet)
+    for (const surface of ['panel', 'group', 'inline', 'sheet']) {
+      const bg = theme.surfaces[surface].background;
+      for (const tone of ['danger', 'warning']) {
+        const fg = resolveSurfaceStatusForeground(theme, surface, tone);
+        assert.ok(
+          contrast(fg, bg) >= minTextRatio,
+          `${label} ${surface} ${tone} contrast < ${minTextRatio}`,
+        );
+      }
+    }
+
+    // 4. Terminal exit status dot on panel
+    const exitDot = resolveStatusDotColor(theme, 'danger', 'panel');
+    assert.ok(
+      contrast(exitDot, theme.surfaces.panel.background) >= minUiRatio,
+      `${label} Terminal exit dot contrast < ${minUiRatio}`,
+    );
   }
 });

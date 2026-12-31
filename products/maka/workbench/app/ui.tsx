@@ -148,8 +148,6 @@ export function textTooltip(
 // ink in light, 4% white in dark), and sheets, menus and fills step from the panel.
 const DARK = DEFAULT_PALETTE_DARK;
 const LIGHT = DEFAULT_PALETTE_LIGHT;
-/** The default palette's colors in one appearance. */
-export const defaultColors = defaultPaletteColors;
 /** Whether `look` (null for the default palette) is dark: the window's appearance in effect
  * (`setColorScheme`), or with a look, whether its background is; terminals keep the dark
  * colors. */
@@ -394,7 +392,7 @@ export function dropdownMotionProps(
   };
 }
 
-export function overlayMotionProps(
+function overlayMotionProps(
   placement: DropdownPlacement = 'bottom',
   align: DropdownAlign = 'start',
 ): {

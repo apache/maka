@@ -24,7 +24,7 @@ import { useHost, type Output } from '../host';
 import { tr } from '../locale';
 import { SpecView } from '../SpecView';
 import { ArtifactAttachments } from '../Attachments';
-import { bodyTextStyle, C } from '../ui';
+import { FONT_SIZES, useResolvedTheme } from '@maka-agent/ui';
 import { type Shown } from './FloatingOverlayController';
 import { watchFloating } from './watchFloating';
 
@@ -46,11 +46,12 @@ export function FloatingOutbox(
     (page) => message.set(page.messages[0]?.sequence === sequence ? page.messages[0] : null),
     () => message.set(null),
   );
+  const theme = () => useResolvedTheme();
   const text = () => message()?.text ?? '';
   return (
     <View style={{ gap: 12 }}>
       <If when={!message()}>
-        <Text style={{ color: C.text }}>
+        <Text style={{ color: theme().surfaces.floating.foregrounds.text }}>
           {message() === undefined ? tr('Loading…') : tr('Unavailable')}
         </Text>
       </If>
@@ -62,7 +63,15 @@ export function FloatingOutbox(
       </If>
       <If when={message() && kind === 'message'}>
         <If when={text()}>
-          <Text style={{ ...bodyTextStyle, color: C.text }}>{text()}</Text>
+          <Text
+            style={{
+              fontSize: FONT_SIZES.body,
+              lineHeight: theme().terminal ? 16 : 24,
+              color: theme().surfaces.floating.foregrounds.text,
+            }}
+          >
+            {text()}
+          </Text>
         </If>
         <If when={message()?.attachments?.length}>
           <ArtifactAttachments

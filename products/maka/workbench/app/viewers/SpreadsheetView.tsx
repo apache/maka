@@ -39,17 +39,15 @@ import { formatCount } from '../numberFormat';
 import { errorText, renderText } from '../text';
 import {
   Button,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  controlStyle,
-  fontWeights,
-  lineWidth,
-  quietFocusStyle,
-  radius,
-  selectedRowStyle,
-  textTooltip,
-} from '../ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
+  resolveControlStyle,
+  resolveFocusRingStyle,
+  resolveSelectedRowStyle,
+  Tooltip,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { PreviewTable } from './PreviewTable';
 import { createTableAsk } from './TableAsk';
 import type { SelectionAsk } from './SelectionAsk';
@@ -428,6 +426,12 @@ export function SpreadsheetView(props: {
     });
   };
 
+  const theme = () => useResolvedTheme();
+  const isTouch = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
   const loadingStatus = () => {
     const kind = loadingKind();
     if (kind === 'sheet') return tr('Loading sheet…');
@@ -457,21 +461,27 @@ export function SpreadsheetView(props: {
                       flexDirection: 'row',
                       alignItems: 'center',
                       gap: 5,
-                      paddingHorizontal: terminal ? 0 : 8,
-                      paddingVertical: terminal ? 0 : 4,
-                      borderRadius: terminal ? 0 : radius(6),
-                      backgroundColor: terminal ? undefined : C.surface,
-                      borderWidth: terminal ? 0 : lineWidth(),
-                      borderColor: C.line,
+                      paddingHorizontal: theme().terminal ? 0 : 8,
+                      paddingVertical: theme().terminal ? 0 : 4,
+                      borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 6),
+                      backgroundColor: theme().terminal
+                        ? undefined
+                        : theme().surfaces.group.background,
+                      borderWidth: theme().terminal ? 0 : theme().geometry.lineWidth,
+                      borderColor: theme().colors.line,
                     }}
                   >
-                    <Icon name="mosaic" size={13} color={C.secondary} />
+                    <Icon
+                      name="mosaic"
+                      size={13}
+                      color={theme().surfaces.group.foregrounds.secondary}
+                    />
                     <Text
                       style={[
                         {
-                          ...captionTextStyle,
-                          color: C.text,
-                          fontWeight: fontWeights.medium,
+                          ...captionStyle(),
+                          color: theme().surfaces.group.foregrounds.text,
+                          fontWeight: FONT_WEIGHTS.medium,
                           numberOfLines: 1,
                           textOverflow: 'ellipsis',
                         },
@@ -504,27 +514,30 @@ export function SpreadsheetView(props: {
                         : active().activeSheetIndex === item().index;
                     return (
                       <Button
+                        emphasis="quiet"
                         accessibilityLabel={name()}
-                        tooltip={textTooltip(name)}
+                        tooltip={<Tooltip content={name()} />}
                         selected={isSelected()}
                         onPress={inputAction(() => selectSheet(name()), null)}
                         style={{
-                          ...controlStyle(),
-                          minHeight: terminal ? undefined : 26,
-                          paddingHorizontal: terminal ? 1 : 9,
-                          paddingVertical: terminal ? 0 : 3,
+                          ...resolveControlStyle(theme(), { touch: isTouch() }),
+                          minHeight: theme().terminal ? undefined : 26,
+                          paddingHorizontal: theme().terminal ? 1 : 9,
+                          paddingVertical: theme().terminal ? 0 : 3,
                           flexDirection: 'row',
                           alignItems: 'center',
                           gap: 5,
                         }}
-                        selectedStyle={selectedRowStyle()}
-                        focusStyle={quietFocusStyle()}
+                        selectedStyle={resolveSelectedRowStyle(theme(), 'panel')}
+                        focusStyle={resolveFocusRingStyle(theme())}
                       >
                         <Text
                           style={{
-                            ...captionTextStyle,
-                            color: isSelected() ? C.text : C.secondary,
-                            fontWeight: isSelected() ? fontWeights.medium : fontWeights.regular,
+                            ...captionStyle(),
+                            color: isSelected()
+                              ? theme().surfaces.panel.foregrounds.text
+                              : theme().surfaces.panel.foregrounds.secondary,
+                            fontWeight: isSelected() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
                           }}
                         >
                           {name()}
@@ -537,8 +550,8 @@ export function SpreadsheetView(props: {
                   <Text
                     style={[
                       {
-                        ...captionTextStyle,
-                        color: C.muted,
+                        ...captionStyle(),
+                        color: theme().surfaces.panel.foregrounds.muted,
                         paddingHorizontal: 4,
                       },
                       { userSelect: 'none' },
@@ -587,10 +600,10 @@ export function SpreadsheetView(props: {
               gap: 12,
               justifyContent: 'center',
               alignItems: 'center',
-              borderRadius: terminal ? 0 : radius(8),
-              borderWidth: terminal ? 1 : lineWidth(),
-              borderColor: C.line,
-              backgroundColor: terminal ? undefined : C.card,
+              borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
+              borderWidth: theme().terminal ? 1 : theme().geometry.lineWidth,
+              borderColor: theme().colors.line,
+              backgroundColor: theme().terminal ? undefined : theme().surfaces.inline.background,
             }}
           >
             <View
@@ -599,21 +612,22 @@ export function SpreadsheetView(props: {
                 {
                   width: 32,
                   height: 32,
-                  borderRadius: radius(8),
-                  backgroundColor: C.surface,
+                  borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
+                  backgroundColor: theme().surfaces.group.background,
                   alignItems: 'center',
                   justifyContent: 'center',
                 },
                 { pointerEvents: 'none' },
               ]}
             >
-              <Icon name="mosaic" color={C.muted} />
+              <Icon name="mosaic" color={theme().surfaces.group.foregrounds.muted} />
             </View>
             <Text
               style={[
                 {
-                  ...bodyTextStyle,
-                  color: C.secondary,
+                  fontSize: FONT_SIZES.body,
+                  lineHeight: theme().terminal ? 16 : 24,
+                  color: theme().surfaces.inline.foregrounds.secondary,
                   textAlign: 'center',
                 },
                 { userSelect: 'none' },
@@ -642,15 +656,15 @@ export function SpreadsheetView(props: {
           alignItems: 'center',
           justifyContent: 'space-between',
           gap: 8,
-          paddingHorizontal: terminal ? 0 : 2,
-          minHeight: terminal ? undefined : 18,
+          paddingHorizontal: theme().terminal ? 0 : 2,
+          minHeight: theme().terminal ? undefined : 18,
         }}
       >
         <Text
           style={[
             {
-              ...captionTextStyle,
-              color: C.muted,
+              ...captionStyle(),
+              color: theme().surfaces.panel.foregrounds.muted,
               numberOfLines: 1,
               textOverflow: 'ellipsis',
             },
@@ -663,8 +677,8 @@ export function SpreadsheetView(props: {
           <Text
             style={[
               {
-                ...captionTextStyle,
-                color: C.muted,
+                ...captionStyle(),
+                color: theme().surfaces.panel.foregrounds.muted,
                 flexShrink: 0,
               },
               { userSelect: 'none' },

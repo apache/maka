@@ -26,7 +26,13 @@ import { useBodyImageGallery } from './bodyImageGallery';
 import { ImageViewer } from './ImageViewer';
 import { createText, errorText, UiError, type UiText } from './text';
 import { tr } from './locale';
-import { Button, C, captionTextStyle, quietFocusStyle } from './ui';
+import {
+  Button,
+  FONT_SIZES,
+  resolveFocusRingStyle,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import {
   createInitialMarkdownImageState,
   onMarkdownImageElementError,
@@ -378,14 +384,30 @@ export function MarkdownImageView(props: {
         }}
       </Each>
       <If when={error() || !dimensions()}>
-        <Text style={{ ...captionTextStyle, color: error() ? C.danger : C.muted }}>
+        <Text
+          style={{
+            fontSize: FONT_SIZES.secondary,
+            lineHeight: useResolvedTheme().terminal ? 16 : 20,
+            color: error()
+              ? resolveSurfaceStatusForeground(useResolvedTheme(), 'panel', 'danger')
+              : useResolvedTheme().surfaces.panel.foregrounds.muted,
+          }}
+        >
           {name()}
           {' · '}
           {error() ? error() : tr('Loading image…')}
         </Text>
       </If>
       <If when={error() && !props.linked}>
-        <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Retry image')}</Text>
+        <Text
+          style={{
+            fontSize: FONT_SIZES.secondary,
+            lineHeight: useResolvedTheme().terminal ? 16 : 20,
+            color: useResolvedTheme().surfaces.panel.foregrounds.accentText,
+          }}
+        >
+          {tr('Retry image')}
+        </Text>
       </If>
     </View>
   );
@@ -401,7 +423,7 @@ export function MarkdownImageView(props: {
           ref={(node) => {
             button = node;
           }}
-          surface="bare"
+          emphasis="bare"
           accessibilityLabel={tr(error() ? 'Retry image: {name}' : 'View full image: {name}', {
             name: name(),
           })}
@@ -413,7 +435,7 @@ export function MarkdownImageView(props: {
             alignItems: 'flex-start',
             backgroundColor: 'transparent',
           }}
-          focusStyle={quietFocusStyle()}
+          focusStyle={resolveFocusRingStyle(useResolvedTheme())}
         >
           {content()}
         </Button>

@@ -104,6 +104,28 @@ export function dropdownMotionConfig(
 }
 
 /**
+ * Shared enter/exit transition and transformOrigin styles for standalone `Overlay` popups.
+ * Derived directly from `dropdownMotionConfig` so popovers, menus, and anchored overlays
+ * share one motion contract and omit animations cleanly in terminal or reduced-motion modes.
+ */
+export function overlayMotionConfig(
+  theme: ResolvedTheme,
+  placement: Placement = 'bottom',
+  align: Align = 'start',
+): {
+  style: ViewStyle;
+  startingStyle?: ViewStyle;
+  endingStyle?: ViewStyle;
+} {
+  const m = dropdownMotionConfig(theme, placement, align);
+  return {
+    style: m.popupTransitionStyle,
+    ...(m.popupStartingStyle ? { startingStyle: m.popupStartingStyle } : {}),
+    ...(m.popupEndingStyle ? { endingStyle: m.popupEndingStyle } : {}),
+  };
+}
+
+/**
  * Shared floating surface container style for custom Select/Popover/Menu popups,
  * clamping width to the viewport on compact/web idioms and using `100%` on native desktop.
  */

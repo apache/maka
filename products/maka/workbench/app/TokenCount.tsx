@@ -21,7 +21,7 @@ import { signal, Text } from 'nsh';
 import type { TextStyle } from 'nsh';
 import { tr } from './locale';
 import { formatCompactCount, formatCount } from './numberFormat';
-import { Button, bodyTextStyle, C, quietHoverStyle, radius, textTooltip } from './ui';
+import { Button, FONT_SIZES, lookRadius, Tooltip, useResolvedTheme } from '@maka-agent/ui';
 
 export function TokenCount(props: {
   value: number;
@@ -30,6 +30,7 @@ export function TokenCount(props: {
   format?: (count: string) => string;
   style?: Pick<TextStyle, 'fontSize' | 'lineHeight' | 'fontWeight' | 'color'>;
 }) {
+  const theme = () => useResolvedTheme();
   const exact = signal(false);
   const interactive = () => formatCompactCount(props.value) !== formatCount(props.value);
   const text = () => {
@@ -37,12 +38,16 @@ export function TokenCount(props: {
       (props.prefix ?? '') + (exact() ? formatCount(props.value) : formatCompactCount(props.value));
     return props.format?.(count) ?? count;
   };
-  const textStyle = () => ({
-    ...bodyTextStyle,
-    color: C.text,
-    fontVariant: ['tabular-nums'] as TextStyle['fontVariant'],
-    ...props.style,
-  });
+  const textStyle = () => {
+    const t = theme();
+    return {
+      fontSize: FONT_SIZES.body,
+      lineHeight: t.terminal ? 16 : 24,
+      color: t.surfaces.panel.foregrounds.text,
+      fontVariant: ['tabular-nums'] as TextStyle['fontVariant'],
+      ...props.style,
+    };
+  };
   const name = () => (props.label ? `${props.label}: ${text()}` : text());
   const action = () => tr(exact() ? 'Show compact token count' : 'Show exact token count');
   return (
@@ -51,10 +56,18 @@ export function TokenCount(props: {
       else={<Text style={{ ...textStyle(), userSelect: 'text' }}>{text()}</Text>}
     >
       <Button
+        emphasis="bare"
         accessibilityLabel={`${name()} · ${action()}`}
-        tooltip={textTooltip(action)}
+        tooltip={<Tooltip content={action()} />}
         onPress={() => exact.set(!exact())}
-        style={{ borderRadius: radius(4), cursor: 'pointer' }}
+        style={{
+          alignSelf: 'flex-start',
+          minHeight: 0,
+          paddingHorizontal: 0,
+          paddingVertical: 0,
+          borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 4),
+          cursor: 'pointer',
+        }}
       >
         <Text style={textStyle()}>{text()}</Text>
       </Button>

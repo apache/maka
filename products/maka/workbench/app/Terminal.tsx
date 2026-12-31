@@ -56,42 +56,41 @@ import {
 import { terminalStatus, type TerminalModel } from './terminalState';
 import {
   Button,
-  C,
-  captionTextStyle,
-  codeTextStyle,
-  controlStyle,
-  floatingStyle,
-  focusRingColor,
-  fontWeights,
-  isDark,
+  floatingSurfaceStyle,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
   PILL,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  shortcut,
-  textTooltip,
-} from './ui';
+  resolveButtonRecipe,
+  resolveControlStyle,
+  resolveFocusRingStyle,
+  resolveStatusDotColor,
+  Tooltip,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 function terminalPalette(compact: boolean) {
-  const dark = isDark();
+  const t = useResolvedTheme();
+  const c = t.colors;
+  const dark = t.dark;
+  const surface = compact ? t.surfaces.panel : t.surfaces.group;
   return {
-    foreground: C.text,
-    background: compact ? C.panel : C.surface,
+    foreground: surface.foregrounds.text,
+    background: surface.background,
     ansi: [
-      dark ? C.pressed : C.text,
-      C.danger,
+      dark ? c.pressed : surface.foregrounds.text,
+      c.danger,
       dark ? '#a3d7a5' : '#126333',
-      C.warning,
-      C.accentText,
+      c.warning,
+      surface.foregrounds.accentText,
       dark ? '#cf9ee8' : '#803599',
       dark ? '#8dd7d2' : '#076865',
-      dark ? C.secondary : C.pressed,
-      C.muted,
+      dark ? surface.foregrounds.secondary : c.pressed,
+      surface.foregrounds.muted,
       ...(dark
         ? ['#ff9999', '#b3e5b0', '#f2cf86', '#9cbdff', '#dfb6f4', '#a6e8e3']
         : ['#a82031', '#087342', '#885400', '#125fc0', '#9b3280', '#006e79']),
-      dark ? C.text : C.surface,
+      dark ? surface.foregrounds.text : c.surface,
     ],
   };
 }
@@ -453,18 +452,31 @@ export function Terminal(props: {
       <If when={model.agentOwned()}>
         <View style={{ flexDirection: 'row', alignItems: 'center', flexShrink: 0, gap: 6 }}>
           <Button
+            emphasis="quiet"
             accessibilityLabel={tr('Back to Agent commands')}
-            tooltip={textTooltip(() => tr('Back to Agent commands'))}
+            tooltip={<Tooltip content={tr('Back to Agent commands')} />}
             onPress={props.back}
-            style={controlStyle()}
-            focusStyle={quietFocusStyle()}
+            style={resolveControlStyle(useResolvedTheme(), {
+              touch: platform.idiom === 'phone' || platform.idiom === 'pad',
+            })}
+            focusStyle={resolveFocusRingStyle(useResolvedTheme())}
           >
-            <Icon name="back" size={14} color={C.muted} />
+            <Icon
+              name="back"
+              size={14}
+              color={resolveButtonRecipe(useResolvedTheme(), { emphasis: 'quiet' }).iconColor}
+            />
           </Button>
           <Text
-            tooltip={textTooltip(() => result().cmd)}
+            tooltip={<Tooltip content={result().cmd} />}
             style={[
-              { ...captionTextStyle, flex: 1, minWidth: 0, color: C.secondary },
+              {
+                fontSize: FONT_SIZES.secondary,
+                lineHeight: useResolvedTheme().terminal ? 16 : 20,
+                flex: 1,
+                minWidth: 0,
+                color: useResolvedTheme().surfaces.panel.foregrounds.secondary,
+              },
               { numberOfLines: 1 },
             ]}
           >
@@ -489,10 +501,12 @@ export function Terminal(props: {
           minHeight: 0,
           position: 'relative',
           ...(!props.compact && {
-            borderRadius: radius(10),
+            borderRadius: useResolvedTheme().terminal ? 0 : lookRadius(useResolvedTheme().look, 10),
             borderWidth: 1,
-            borderColor: focused() ? C.line : C.lineSoft,
-            backgroundColor: C.surface,
+            borderColor: focused()
+              ? useResolvedTheme().colors.line
+              : useResolvedTheme().colors.lineSoft,
+            backgroundColor: useResolvedTheme().surfaces.group.background,
           }),
           overflow: 'hidden',
         }}
@@ -502,7 +516,18 @@ export function Terminal(props: {
           else={
             <Scroll style={{ flex: 1, minHeight: 0, paddingHorizontal: 10, paddingVertical: 6 }}>
               <View selectable>
-                <Text style={{ ...codeTextStyle, color: C.text, userSelect: 'text' }}>
+                <Text
+                  style={{
+                    fontFamily: 'monospace',
+                    fontSize: FONT_SIZES.secondary,
+                    lineHeight: useResolvedTheme().terminal ? 16 : 20,
+                    color: (props.compact
+                      ? useResolvedTheme().surfaces.panel
+                      : useResolvedTheme().surfaces.group
+                    ).foregrounds.text,
+                    userSelect: 'text',
+                  }}
+                >
                   {output()}
                 </Text>
               </View>
@@ -518,7 +543,7 @@ export function Terminal(props: {
             }}
             accessibilityLabel={tr('Terminal')}
             palette={palette()}
-            accent={C.accent}
+            accent={useResolvedTheme().colors.accent}
             fontSize={props.actions ? props.actions.fontSize() : 13}
             lineHeight={1.38}
             paddingX={10}
@@ -570,9 +595,11 @@ export function Terminal(props: {
                 right: 0,
                 bottom: 0,
                 left: 0,
-                borderRadius: radius(9),
+                borderRadius: useResolvedTheme().terminal
+                  ? 0
+                  : lookRadius(useResolvedTheme().look, 9),
                 borderWidth: 2,
-                borderColor: focusRingColor(),
+                borderColor: useResolvedTheme().states.focusRing,
               },
               { pointerEvents: 'none' },
             ]}
@@ -597,37 +624,42 @@ export function Terminal(props: {
         {/* Minimal Scroll-to-Bottom Pill when scrolled up into history */}
         <If when={scrollOffset() > 0}>
           <Button
+            emphasis="quiet"
             testID="terminal-scroll-bottom"
             accessibilityLabel={tr('Scroll to bottom')}
-            tooltip={textTooltip(() => tr('Scroll to bottom'), 'top')}
+            tooltip={<Tooltip content={tr('Scroll to bottom')} placement="top" />}
             onPress={() => {
               view?.scrollToBottom();
               view?.focus();
             }}
             style={{
-              ...floatingStyle(),
+              ...floatingSurfaceStyle(useResolvedTheme()),
               position: 'absolute',
               right: 12,
               bottom: 12,
               height: 28,
+              minHeight: 28,
               paddingHorizontal: 10,
+              paddingVertical: 0,
               borderRadius: PILL,
               flexDirection: 'row',
               alignItems: 'center',
               gap: 6,
             }}
-            hoverStyle={quietHoverStyle()}
-            activeStyle={quietActiveStyle()}
-            focusStyle={quietFocusStyle()}
+            focusStyle={resolveFocusRingStyle(useResolvedTheme())}
           >
-            <Icon name="latest" size={14} color={C.text} />
+            <Icon
+              name="latest"
+              size={14}
+              color={useResolvedTheme().surfaces.floating.foregrounds.text}
+            />
             <If when={scrollHasNew()}>
               <View
                 style={{
                   width: 6,
                   height: 6,
                   borderRadius: 3,
-                  backgroundColor: C.accent,
+                  backgroundColor: useResolvedTheme().colors.accent,
                 }}
               />
             </If>
@@ -645,8 +677,8 @@ export function Terminal(props: {
               paddingHorizontal: 10,
               paddingVertical: 6,
               borderTopWidth: 1,
-              borderTopColor: C.lineSoft,
-              backgroundColor: C.panel,
+              borderTopColor: useResolvedTheme().colors.lineSoft,
+              backgroundColor: useResolvedTheme().surfaces.panel.background,
               gap: 8,
             }}
           >
@@ -656,14 +688,15 @@ export function Terminal(props: {
                   width: 6,
                   height: 6,
                   borderRadius: 3,
-                  backgroundColor: C.danger,
+                  backgroundColor: resolveStatusDotColor(useResolvedTheme(), 'danger', 'panel'),
                 }}
               />
               <Text
                 style={{
-                  ...captionTextStyle,
-                  color: C.secondary,
-                  fontWeight: fontWeights.medium,
+                  fontSize: FONT_SIZES.secondary,
+                  lineHeight: useResolvedTheme().terminal ? 16 : 20,
+                  color: useResolvedTheme().surfaces.panel.foregrounds.secondary,
+                  fontWeight: FONT_WEIGHTS.medium,
                 }}
               >
                 {result().exitCode != null
@@ -674,27 +707,29 @@ export function Terminal(props: {
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
               <If when={Boolean(props.actions?.restartPane)}>
                 <Button
+                  emphasis="quiet"
                   accessibilityLabel={tr('Restart')}
                   onPress={() => props.actions?.restartPane?.()}
                   style={{
                     height: 24,
+                    minHeight: 24,
                     paddingHorizontal: 10,
+                    paddingVertical: 0,
                     borderRadius: PILL,
                     alignItems: 'center',
                     justifyContent: 'center',
                     borderWidth: 1,
-                    borderColor: C.lineSoft,
-                    backgroundColor: C.surface,
+                    borderColor: useResolvedTheme().colors.lineSoft,
+                    backgroundColor: useResolvedTheme().surfaces.group.background,
                   }}
-                  hoverStyle={quietHoverStyle()}
-                  activeStyle={quietActiveStyle()}
-                  focusStyle={quietFocusStyle()}
+                  focusStyle={resolveFocusRingStyle(useResolvedTheme())}
                 >
                   <Text
                     style={{
-                      ...captionTextStyle,
-                      color: C.text,
-                      fontWeight: fontWeights.medium,
+                      fontSize: FONT_SIZES.secondary,
+                      lineHeight: useResolvedTheme().terminal ? 16 : 20,
+                      color: useResolvedTheme().surfaces.group.foregrounds.text,
+                      fontWeight: FONT_WEIGHTS.medium,
                     }}
                   >
                     {tr('Restart')}
@@ -703,20 +738,29 @@ export function Terminal(props: {
               </If>
               <If when={Boolean(props.actions)}>
                 <Button
+                  emphasis="quiet"
                   accessibilityLabel={tr('Close')}
                   onPress={() => props.actions?.closePane()}
                   style={{
                     height: 24,
+                    minHeight: 24,
                     paddingHorizontal: 10,
+                    paddingVertical: 0,
                     borderRadius: PILL,
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
-                  hoverStyle={quietHoverStyle()}
-                  activeStyle={quietActiveStyle()}
-                  focusStyle={quietFocusStyle()}
+                  focusStyle={resolveFocusRingStyle(useResolvedTheme())}
                 >
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Close')}</Text>
+                  <Text
+                    style={{
+                      fontSize: FONT_SIZES.secondary,
+                      lineHeight: useResolvedTheme().terminal ? 16 : 20,
+                      color: useResolvedTheme().surfaces.panel.foregrounds.muted,
+                    }}
+                  >
+                    {tr('Close')}
+                  </Text>
                 </Button>
               </If>
             </View>
@@ -725,7 +769,14 @@ export function Terminal(props: {
       </View>
 
       <If when={model.agentOwned() && !model.running()}>
-        <Text style={{ ...captionTextStyle, flexShrink: 0, color: C.muted }}>
+        <Text
+          style={{
+            fontSize: FONT_SIZES.secondary,
+            lineHeight: useResolvedTheme().terminal ? 16 : 20,
+            flexShrink: 0,
+            color: useResolvedTheme().surfaces.panel.foregrounds.muted,
+          }}
+        >
           {terminalStatus(result().status)}
           {result().exitCode != null
             ? ` · ${tr('Exit {code}', { code: String(result().exitCode!) })}`
