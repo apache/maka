@@ -17,13 +17,20 @@
  * under the License.
  */
 
-import { PILL } from '@maka-agent/ui/tokens';
+import {
+  capsuleRadius,
+  FONT_WEIGHTS,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { cleanup, signal, Text, View, type JSX } from 'nsh';
 import {
+  BUILTIN_LOCAL_MODELS_ANCHOR_ID,
   extractBuiltinLocalModelViews,
   formatAccelerationLabelKey,
   formatModelBytes,
   isActiveBuiltinPolishModel,
+  isModelSuitableForDictationPolish,
   resolveLocalLlmAcceleration,
   type BuiltinLocalModelView,
 } from './builtinLocalModelsCore';
@@ -37,12 +44,6 @@ import { tr } from './locale';
 import { SettingsAnchor } from './SettingsAnchor';
 import { SettingsButton, SettingsRow, SettingsSection } from './SettingsPage';
 import { createSettingsOperations, type SettingsOperations } from './settingsOperations';
-import {
-  FONT_SIZES,
-  lookRadius,
-  resolveSurfaceStatusForeground,
-  useResolvedTheme,
-} from '@maka-agent/ui';
 
 export function BuiltinLocalModelsSection(props: {
   operations?: SettingsOperations;
@@ -52,6 +53,7 @@ export function BuiltinLocalModelsSection(props: {
   disabled?: () => boolean;
   onModelsChanged?: () => void;
 }): JSX.Element {
+  const theme = () => useResolvedTheme();
   const operations = props.operations ?? createSettingsOperations(createHost(uiHost));
   const assetsController = props.voiceAssets ?? getSharedVoiceAssetsController();
   const applyingPolishId = signal<string | null>(null);
@@ -144,7 +146,10 @@ export function BuiltinLocalModelsSection(props: {
       if (props.onSelectDictationPolish) {
         await props.onSelectDictationPolish(connectionId, modelId);
       } else {
-        const outcome = await dictation.enablePolishWithModel({ connectionId, modelId });
+        const outcome = await dictation.enablePolishWithModel({
+          connectionId,
+          modelId,
+        });
         if (!outcome) {
           localError.set(
             dictation.error() || tr('Could not set built-in local model for dictation polishing.'),
@@ -167,7 +172,9 @@ export function BuiltinLocalModelsSection(props: {
         ? tr('Fast offline dictation polish and lightweight tasks')
         : item.tierKey === 'balanced'
           ? tr('Higher-quality offline polishing and general local chat')
-          : '';
+          : item.tierKey === 'quality'
+            ? tr('Offline Q&A, private summarization, and high-accuracy polishing')
+            : '';
     const sizeText = formatModelBytes(
       item.installedBytes > 0 ? item.installedBytes : item.expectedBytes,
     );
@@ -180,7 +187,10 @@ export function BuiltinLocalModelsSection(props: {
       return tr('{note} · {meta} · Installed', { note: tierNote, meta });
     }
     if (item.state === 'corrupted') {
-      return tr('{note} · {meta} · Verification failed', { note: tierNote, meta });
+      return tr('{note} · {meta} · Verification failed', {
+        note: tierNote,
+        meta,
+      });
     }
     return `${tierNote} · ${meta}`;
   };
@@ -209,15 +219,15 @@ export function BuiltinLocalModelsSection(props: {
   };
 
   return (
-    <SettingsAnchor id="builtin-local-models">
+    <SettingsAnchor id={BUILTIN_LOCAL_MODELS_ANCHOR_ID}>
       <SettingsSection
         title={tr('Built-in Local Models')}
         titleTag={sectionTag()}
         description={
           <Text
             style={{
-              fontSize: FONT_SIZES.caption,
-              color: useResolvedTheme().surfaces.group.foregrounds.muted,
+              fontSize: theme().typography.fontSizes.caption,
+              color: theme().surfaces.panel.foregrounds.muted,
             }}
           >
             {sectionDescription()}
@@ -258,12 +268,8 @@ export function BuiltinLocalModelsSection(props: {
                           <If when={Boolean(item().error)}>
                             <Text
                               style={{
-                                fontSize: FONT_SIZES.caption,
-                                color: resolveSurfaceStatusForeground(
-                                  useResolvedTheme(),
-                                  'group',
-                                  'warning',
-                                ),
+                                fontSize: theme().typography.fontSizes.caption,
+                                color: resolveSurfaceStatusForeground(theme(), 'group', 'warning'),
                               }}
                             >
                               {item().error ?? ''}
@@ -273,8 +279,8 @@ export function BuiltinLocalModelsSection(props: {
                       >
                         <Text
                           style={{
-                            fontSize: FONT_SIZES.caption,
-                            color: useResolvedTheme().surfaces.group.foregrounds.secondary,
+                            fontSize: theme().typography.fontSizes.caption,
+                            color: theme().surfaces.group.foregrounds.secondary,
                             fontVariant: ['tabular-nums'],
                           }}
                         >
@@ -291,8 +297,8 @@ export function BuiltinLocalModelsSection(props: {
                         <View
                           style={{
                             height: 4,
-                            borderRadius: lookRadius(useResolvedTheme().look, PILL),
-                            backgroundColor: useResolvedTheme().colors.line,
+                            borderRadius: capsuleRadius(4),
+                            backgroundColor: theme().surfaces.group.border,
                             overflow: 'hidden',
                             marginTop: 6,
                           }}
@@ -302,8 +308,8 @@ export function BuiltinLocalModelsSection(props: {
                               style={{
                                 height: 4,
                                 width: `${item().progressPercent}%`,
-                                borderRadius: lookRadius(useResolvedTheme().look, PILL),
-                                backgroundColor: useResolvedTheme().colors.accent,
+                                borderRadius: capsuleRadius(4),
+                                backgroundColor: theme().colors.accent,
                               }}
                             />
                           </If>
@@ -331,7 +337,11 @@ export function BuiltinLocalModelsSection(props: {
                               when={isConfirmingDelete()}
                               else={
                                 <View
-                                  style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}
+                                  style={{
+                                    flexDirection: 'row',
+                                    alignItems: 'center',
+                                    gap: 10,
+                                  }}
                                 >
                                   <If when={isActivePolish()}>
                                     <View
@@ -344,20 +354,29 @@ export function BuiltinLocalModelsSection(props: {
                                       <Icon
                                         name="check"
                                         size={12}
-                                        color={useResolvedTheme().colors.accent}
+                                        color={theme().surfaces.group.foregrounds.accentText}
                                       />
                                       <Text
                                         style={{
-                                          fontSize: FONT_SIZES.caption,
-                                          fontWeight: '500',
-                                          color: useResolvedTheme().colors.accent,
+                                          fontSize: theme().typography.fontSizes.caption,
+                                          fontWeight: FONT_WEIGHTS.medium,
+                                          color: theme().surfaces.group.foregrounds.accentText,
                                         }}
                                       >
                                         {tr('Dictation polish')}
                                       </Text>
                                     </View>
                                   </If>
-                                  <If when={showDictationPolishAction() && !isActivePolish()}>
+                                  <If
+                                    when={
+                                      showDictationPolishAction() &&
+                                      !isActivePolish() &&
+                                      isModelSuitableForDictationPolish(
+                                        item().tierKey,
+                                        acceleration(),
+                                      )
+                                    }
+                                  >
                                     <SettingsButton
                                       label={tr('Use for dictation polish')}
                                       disabled={sectionBusy()}
@@ -375,15 +394,23 @@ export function BuiltinLocalModelsSection(props: {
                                 </View>
                               }
                             >
-                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  gap: 8,
+                                }}
+                              >
                                 <Text
                                   style={{
-                                    fontSize: FONT_SIZES.caption,
-                                    color: useResolvedTheme().surfaces.group.foregrounds.muted,
+                                    fontSize: theme().typography.fontSizes.caption,
+                                    color: theme().surfaces.group.foregrounds.muted,
                                     fontVariant: ['tabular-nums'],
                                   }}
                                 >
-                                  {tr('Remove {size}?', { size: modelSizeText() })}
+                                  {tr('Remove {size}?', {
+                                    size: modelSizeText(),
+                                  })}
                                 </Text>
                                 <SettingsButton
                                   label={tr('Cancel')}

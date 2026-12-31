@@ -82,6 +82,11 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['recommend-tools', 'Recommend tools', '推荐工具 decision model'],
     ['recommend-skills', 'Recommend skills', '推荐 Skill decision model'],
     ['connections', 'Connections', '模型连接 providers'],
+    [
+      'builtin-local-models',
+      'Built-in Local Models',
+      '内置本地模型 离线模型 开源模型 端侧大模型 qwen3 local llm gguf metal',
+    ],
     ['external-agents', 'External agents', '外部 Agent 外部代理 ACP'],
   ],
   memory: [['baka-memories', 'Baka memories', 'Baka 记忆 置顶 自动 提取 recall memory']],

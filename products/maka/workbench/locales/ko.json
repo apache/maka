@@ -5498,5 +5498,8 @@
   "Mute microphone": "마이크 음소거",
   "Unmute microphone": "마이크 음소거 해제",
   "Share screen": "화면 공유",
-  "Stop sharing screen": "화면 공유 중지"
+  "Stop sharing screen": "화면 공유 중지",
+  "Download local model": "로컬 모델 다운로드",
+  "Offline Q&A, private summarization, and high-accuracy polishing": "오프라인 Q&A, 프라이빗 요약 및 고정밀 다듬기",
+  "Use {model}": "{model} 사용"
 }

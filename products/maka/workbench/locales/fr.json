@@ -5498,5 +5498,8 @@
   "Mute microphone": "Couper le micro",
   "Unmute microphone": "Activer le micro",
   "Share screen": "Partager l’écran",
-  "Stop sharing screen": "Arrêter le partage"
+  "Stop sharing screen": "Arrêter le partage",
+  "Download local model": "Télécharger un modèle local",
+  "Offline Q&A, private summarization, and high-accuracy polishing": "Questions hors ligne, résumés privés et polissage haute précision",
+  "Use {model}": "Utiliser {model}"
 }

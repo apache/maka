@@ -33,7 +33,7 @@ use crate::{
     ModelError, ModelEvent, ModelExecutor, ModelRequest, ProviderAuth, ProviderConfig,
     ProviderKind, RequestCompression, StepBuilder, ToolChoiceMode, prompt,
 };
-use candle_core::Device;
+use candle_core::{Device, Tensor};
 use maka_agent_facts::context::ModelOperation;
 use maka_agent_facts::language::Language;
 use maka_agent_facts::model::ModelFinishReason;
@@ -41,6 +41,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -1104,6 +1105,450 @@ async fn streaming_cancel_with_full_bounded_channel_never_deadlocks_and_releases
 }
 
 #[test]
+fn grouped_gqa_attention_matches_reference_repeat_kv_for_prefill_and_decode() {
+    use super::qwen3_gguf::{BoundedKvCache, create_causal_mask, grouped_gqa_attention};
+
+    fn ref_attention(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        mask: Option<&Tensor>,
+    ) -> Tensor {
+        let n_rep = num_q_heads / num_kv_heads;
+        let repeat = |x: &Tensor| -> Tensor {
+            if n_rep == 1 {
+                return x.contiguous().unwrap();
+            }
+            let (b, kv_h, s, d) = x.dims4().unwrap();
+            x.unsqueeze(2)
+                .unwrap()
+                .expand((b, kv_h, n_rep, s, d))
+                .unwrap()
+                .contiguous()
+                .unwrap()
+                .reshape((b, kv_h * n_rep, s, d))
+                .unwrap()
+        };
+        let kr = repeat(k);
+        let vr = repeat(v);
+        let scale = 1.0 / (head_dim as f64).sqrt();
+        let mut scores = (q.matmul(&kr.transpose(2, 3).unwrap()).unwrap() * scale).unwrap();
+        if let Some(m) = mask {
+            scores = scores.broadcast_add(m).unwrap();
+        }
+        let probs = candle_nn::ops::softmax_last_dim(&scores).unwrap();
+        probs.matmul(&vr).unwrap()
+    }
+
+    let mut devices = vec![("cpu", Device::Cpu)];
+    let (pref_dev, pref_mode) = super::select_device();
+    if pref_mode == LocalAccelerationMode::MetalGpu {
+        devices.push(("metal", pref_dev));
+    }
+
+    for (dev_name, device) in devices {
+        // Test MHA (n_rep=1), Qwen3-0.6B/1.7B GQA (n_rep=2), and Qwen3-4B GQA (n_rep=4)
+        for &(num_q_heads, num_kv_heads) in &[(4usize, 4usize), (8, 4), (16, 4)] {
+            let head_dim = 8usize;
+            let prefill_len = 5usize;
+            let mut kv = BoundedKvCache::new(2, prefill_len, 8, 64);
+
+            let make_vals = |n: usize, seed: usize| -> Vec<f32> {
+                (0..n)
+                    .map(|i| (((i * 37 + seed * 13) % 97) as f32 - 48.0) * 0.02)
+                    .collect()
+            };
+
+            let q_pre = Tensor::from_vec(
+                make_vals(num_q_heads * prefill_len * head_dim, 1),
+                (1, num_q_heads, prefill_len, head_dim),
+                &device,
+            )
+            .unwrap();
+            let k_pre = Tensor::from_vec(
+                make_vals(num_kv_heads * prefill_len * head_dim, 2),
+                (1, num_kv_heads, prefill_len, head_dim),
+                &device,
+            )
+            .unwrap();
+            let v_pre = Tensor::from_vec(
+                make_vals(num_kv_heads * prefill_len * head_dim, 3),
+                (1, num_kv_heads, prefill_len, head_dim),
+                &device,
+            )
+            .unwrap();
+
+            let (k_cached, v_cached) = kv.append(&k_pre, &v_pre).unwrap();
+            let mut mask_vals = vec![0.0f32; prefill_len * prefill_len];
+            for r in 0..prefill_len {
+                for c in (r + 1)..prefill_len {
+                    mask_vals[r * prefill_len + c] = f32::NEG_INFINITY;
+                }
+            }
+            let mask =
+                Tensor::from_vec(mask_vals, (1, 1, prefill_len, prefill_len), &device).unwrap();
+
+            let actual_pre = grouped_gqa_attention(
+                &q_pre,
+                &k_cached,
+                &v_cached,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                Some(&mask),
+            )
+            .unwrap();
+            let expected_pre = ref_attention(
+                &q_pre,
+                &k_cached,
+                &v_cached,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                Some(&mask),
+            );
+            let diff_pre: f32 = (&actual_pre - &expected_pre)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .into_iter()
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff_pre < 1e-5,
+                "[{dev_name}] prefill GQA mismatch (q={num_q_heads}, kv={num_kv_heads}): max_diff={diff_pre}"
+            );
+
+            // Decode step (seq_len = 1 against narrowed multi-slot BoundedKvCache)
+            let q_dec = Tensor::from_vec(
+                make_vals(num_q_heads * head_dim, 4),
+                (1, num_q_heads, 1, head_dim),
+                &device,
+            )
+            .unwrap();
+            let k_dec = Tensor::from_vec(
+                make_vals(num_kv_heads * head_dim, 5),
+                (1, num_kv_heads, 1, head_dim),
+                &device,
+            )
+            .unwrap();
+            let v_dec = Tensor::from_vec(
+                make_vals(num_kv_heads * head_dim, 6),
+                (1, num_kv_heads, 1, head_dim),
+                &device,
+            )
+            .unwrap();
+            let (k_all, v_all) = kv.append(&k_dec, &v_dec).unwrap();
+
+            let actual_dec = grouped_gqa_attention(
+                &q_dec,
+                &k_all,
+                &v_all,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                None,
+            )
+            .unwrap();
+            let expected_dec = ref_attention(
+                &q_dec,
+                &k_all,
+                &v_all,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                None,
+            );
+            let diff_dec: f32 = (&actual_dec - &expected_dec)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .into_iter()
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff_dec < 1e-5,
+                "[{dev_name}] decode GQA mismatch (q={num_q_heads}, kv={num_kv_heads}): max_diff={diff_dec}"
+            );
+
+            // Chunked-prefill step (offset > 0 && seq_len > 1 using production create_causal_mask)
+            let chunk_len = 3usize;
+            let chunk_offset = prefill_len + 1;
+            let q_chunk = Tensor::from_vec(
+                make_vals(num_q_heads * chunk_len * head_dim, 7),
+                (1, num_q_heads, chunk_len, head_dim),
+                &device,
+            )
+            .unwrap();
+            let k_chunk = Tensor::from_vec(
+                make_vals(num_kv_heads * chunk_len * head_dim, 8),
+                (1, num_kv_heads, chunk_len, head_dim),
+                &device,
+            )
+            .unwrap();
+            let v_chunk = Tensor::from_vec(
+                make_vals(num_kv_heads * chunk_len * head_dim, 9),
+                (1, num_kv_heads, chunk_len, head_dim),
+                &device,
+            )
+            .unwrap();
+            let (k_chunk_all, v_chunk_all) = kv.append(&k_chunk, &v_chunk).unwrap();
+            let chunk_mask = create_causal_mask(chunk_len, chunk_offset, &device).unwrap();
+
+            let actual_chunk = grouped_gqa_attention(
+                &q_chunk,
+                &k_chunk_all,
+                &v_chunk_all,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                Some(&chunk_mask),
+            )
+            .unwrap();
+            let expected_chunk = ref_attention(
+                &q_chunk,
+                &k_chunk_all,
+                &v_chunk_all,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                Some(&chunk_mask),
+            );
+            let diff_chunk: f32 = (&actual_chunk - &expected_chunk)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .into_iter()
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff_chunk < 1e-5,
+                "[{dev_name}] chunked-prefill GQA mismatch (q={num_q_heads}, kv={num_kv_heads}, offset={chunk_offset}, seq_len={chunk_len}): max_diff={diff_chunk}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn switching_models_evicts_inactive_cached_model_while_preserving_active_lease() {
+    let dir = TempDirGuard::new("maka-local-switch");
+    for model_id in [
+        maka_providers::builtin_local::QWEN3_0_6B_MODEL_ID,
+        maka_providers::builtin_local::QWEN3_1_7B_MODEL_ID,
+        maka_providers::builtin_local::QWEN3_4B_MODEL_ID,
+    ] {
+        let rel = super::relative_gguf_path_for_model(model_id).expect("known built-in model");
+        let gguf_path = dir.path().join(rel);
+        std::fs::create_dir_all(gguf_path.parent().unwrap()).expect("mkdir");
+        write_synthetic_qwen3_gguf(&gguf_path);
+    }
+
+    let runtime = LocalModelRuntime::with_root_and_ttl(dir.path(), Duration::from_secs(300), true);
+
+    // 1. Load 0.6B and release lease -> remains cached as the single resident model.
+    let lease_06b = runtime
+        .acquire(maka_providers::builtin_local::QWEN3_0_6B_MODEL_ID)
+        .await
+        .expect("acquire 0.6b");
+    assert_eq!(runtime.cached_model_count(), 1);
+    drop(lease_06b);
+    assert_eq!(runtime.cached_model_count(), 1);
+
+    // 2. Switch to 1.7B -> inactive 0.6B is evicted immediately so only 1 model is resident.
+    let lease_17b = runtime
+        .acquire(maka_providers::builtin_local::QWEN3_1_7B_MODEL_ID)
+        .await
+        .expect("acquire 1.7b");
+    assert_eq!(
+        runtime.cached_model_count(),
+        1,
+        "switching to 1.7B must evict inactive 0.6B immediately"
+    );
+
+    // 3. While 1.7B STILL holds an active lease, acquire 4B -> 1.7B stays resident until idle.
+    let lease_4b = runtime
+        .acquire(maka_providers::builtin_local::QWEN3_4B_MODEL_ID)
+        .await
+        .expect("acquire 4b");
+    assert_eq!(
+        runtime.cached_model_count(),
+        2,
+        "actively leased 1.7B must not be evicted mid-inference"
+    );
+
+    // 4. Release 1.7B, then re-acquire 4B (cache hit) -> now-inactive 1.7B is evicted.
+    drop(lease_17b);
+    let lease_4b_hit = runtime
+        .acquire(maka_providers::builtin_local::QWEN3_4B_MODEL_ID)
+        .await
+        .expect("cache hit 4b");
+    assert_eq!(
+        runtime.cached_model_count(),
+        1,
+        "cache hit on 4B must evict inactive 1.7B"
+    );
+    drop(lease_4b_hit);
+    drop(lease_4b);
+}
+
+#[tokio::test]
+async fn waiter_acquire_evicts_inactive_other_cached_model() {
+    let dir = TempDirGuard::new("maka-local-waiter-evict");
+    let model_a = maka_providers::builtin_local::QWEN3_0_6B_MODEL_ID;
+    let model_b = maka_providers::builtin_local::QWEN3_1_7B_MODEL_ID;
+    for model_id in [model_a, model_b] {
+        let rel = super::relative_gguf_path_for_model(model_id).expect("known built-in model");
+        let gguf_path = dir.path().join(rel);
+        std::fs::create_dir_all(gguf_path.parent().unwrap()).expect("mkdir");
+        write_synthetic_qwen3_gguf(&gguf_path);
+    }
+
+    let runtime = LocalModelRuntime::with_root_and_ttl(dir.path(), Duration::from_secs(300), true);
+
+    // 1. Load model A and drop its lease so A stays cached as an inactive resident model.
+    let lease_a = runtime.acquire(model_a).await.expect("acquire model A");
+    let loaded_a = Arc::clone(lease_a.model());
+    drop(lease_a);
+    assert_eq!(runtime.cached_model_count(), 1);
+
+    // 2. Register an in-flight load for model B so the next acquire(B) enters AcquireAction::Wait.
+    let path_b = runtime.resolve_model_path(model_b).expect("resolve B");
+    let stamp_b = super::FileStamp::from_path(&path_b).expect("stamp B");
+    let flight = Arc::new(super::InFlightLoad::new(path_b.clone(), stamp_b.clone(), 0));
+    {
+        let mut state = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .in_flight_loads
+            .insert(model_b.to_owned(), Arc::clone(&flight));
+    }
+
+    let rt_waiter = Arc::clone(&runtime);
+    let waiter = tokio::spawn(async move { rt_waiter.acquire(model_b).await });
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // 3. Simulate leader completing model B into cache (leaving inactive A still in cache),
+    //    then wake the AcquireAction::Wait task and verify it evicts inactive A immediately.
+    {
+        let mut state = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight_loads.remove(model_b);
+        state.cached.insert(
+            model_b.to_owned(),
+            super::CachedModel {
+                path: path_b,
+                stamp: stamp_b,
+                model: Arc::clone(&loaded_a),
+                last_used: std::time::Instant::now(),
+            },
+        );
+        assert_eq!(
+            state.cached.len(),
+            2,
+            "both inactive A and newly inserted B are cached before waiter wakes"
+        );
+    }
+    flight.finish(Ok(loaded_a));
+
+    let lease_b = waiter
+        .await
+        .expect("waiter join")
+        .expect("waiter acquire B");
+    assert_eq!(
+        runtime.cached_model_count(),
+        1,
+        "AcquireAction::Wait must evict inactive model A upon acquiring B"
+    );
+    drop(lease_b);
+}
+
+#[tokio::test]
+async fn cold_load_evicts_and_drops_previous_model_before_loading_new_model_and_sweeps_post_load() {
+    let dir = TempDirGuard::new("maka-local-preload-evict");
+    let model_a = maka_providers::builtin_local::QWEN3_1_7B_MODEL_ID;
+    let model_b = maka_providers::builtin_local::QWEN3_4B_MODEL_ID;
+    for model_id in [model_a, model_b] {
+        let rel = super::relative_gguf_path_for_model(model_id).expect("known built-in model");
+        let gguf_path = dir.path().join(rel);
+        std::fs::create_dir_all(gguf_path.parent().unwrap()).expect("mkdir");
+        write_synthetic_qwen3_gguf(&gguf_path);
+    }
+
+    let runtime = LocalModelRuntime::with_root_ttl_and_delay(
+        dir.path(),
+        Duration::from_secs(300),
+        true,
+        Duration::from_millis(120),
+    );
+
+    // 1. Pre-load eviction: load A, release its lease so only the cache owns it.
+    let lease_a = runtime.acquire(model_a).await.expect("acquire A");
+    let weak_a = Arc::downgrade(lease_a.model());
+    drop(lease_a);
+    assert_eq!(runtime.cached_model_count(), 1);
+    assert!(weak_a.upgrade().is_some());
+
+    // Start cold-loading B; before B's load_delay finishes, A must ALREADY be removed
+    // from the cache and dropped inside spawn_blocking (freeing VRAM before load_from_gguf).
+    let rt_b = Arc::clone(&runtime);
+    let load_b = tokio::spawn(async move { rt_b.acquire(model_b).await });
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    assert_eq!(
+        runtime.cached_model_count(),
+        0,
+        "inactive model A must be removed from cache before B finishes loading"
+    );
+    assert!(
+        weak_a.upgrade().is_none(),
+        "inactive model A weights must be dropped before B loads"
+    );
+    let lease_b = load_b.await.expect("join B").expect("acquire B");
+    assert_eq!(runtime.cached_model_count(), 1);
+
+    // 2. Post-load sweep: keep B actively leased while A starts cold-loading, then drop
+    //    B's lease mid-load; post-load sweep must evict & drop B outside the lock.
+    let weak_b = Arc::downgrade(lease_b.model());
+    let rt_a = Arc::clone(&runtime);
+    let load_a = tokio::spawn(async move { rt_a.acquire(model_a).await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        runtime.cached_model_count(),
+        1,
+        "actively leased model B must remain cached while A starts loading"
+    );
+    drop(lease_b);
+    let lease_a2 = load_a.await.expect("join A2").expect("acquire A2");
+    assert_eq!(
+        runtime.cached_model_count(),
+        1,
+        "post-load sweep must evict B once its lease ended mid-load"
+    );
+    // Allow spawn_blocking off-executor drop of B to settle.
+    for _ in 0..20 {
+        if weak_b.upgrade().is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        weak_b.upgrade().is_none(),
+        "post-load evicted model B must be dropped off-executor"
+    );
+    drop(lease_a2);
+}
+
+#[test]
 #[ignore = "Requires locally downloaded Qwen3 GGUF weight set via MAKA_LOCAL_BENCH_GGUF"]
 fn real_qwen3_gguf_golden_tokenizer_and_metal_cpu_benchmark() {
     let path = std::env::var("MAKA_LOCAL_BENCH_GGUF")
@@ -1187,6 +1632,25 @@ fn real_qwen3_gguf_golden_tokenizer_and_metal_cpu_benchmark() {
                     ChatMessage {
                         role: "user",
                         content: "um so like lets ship the local model pull request tomorrow morning after all the benchmarks pass okay".into(),
+                    },
+                ],
+            ),
+            (
+                "dictation_polish_with_dictionary",
+                vec![
+                    ChatMessage {
+                        role: "system",
+                        content: "You are a speech-to-text transcript post-processor. Your ONLY job is to clean up raw dictated text wrapped inside <transcript>...</transcript>. Remove spoken filler words, resolve self-corrections, apply preferred spellings, add natural punctuation, and output ONLY the cleaned transcript text with no XML tags or commentary.
+
+Preferred custom dictionary spellings:
+- Maka
+- Qwen3-ASR
+- AppKit
+- TypeScript".into(),
+                    },
+                    ChatMessage {
+                        role: "user",
+                        content: "<transcript>呃那个我们今天把 maka 的本地 qwen3 asr 和 appkit 截图还有 typescript 检查都跑通一下嗯不对应该是全部门禁都验证完再提交</transcript>".into(),
                     },
                 ],
             ),

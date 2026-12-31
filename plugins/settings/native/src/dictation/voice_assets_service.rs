@@ -3270,7 +3270,10 @@ mod tests {
         // scan+sync critical section so an earlier snapshot never clobbers a newer install.
         let second_id = crate::dictation::assets::QWEN3_1_7B_Q4KM_ASSET_ID;
         let second_bytes = b"fake-qwen3-1-7b-gguf-payload-for-concurrent-sync";
-        let mut second_spec = VoiceAssetSpec::qwen3_1_7b_q4km();
+        let mut second_spec = VoiceAssetSpec::from_builtin_local_entry(
+            maka_providers::builtin_local::builtin_local_model_entry(second_id)
+                .expect("1.7B entry in BUILTIN_LOCAL_MODELS"),
+        );
         second_spec.expected_bytes = second_bytes.len() as u64;
         second_spec.sha256 = hex::encode(Sha256::digest(second_bytes));
         second_spec.download_url = "https://example.invalid/qwen3-1.7b.gguf".into();
@@ -3388,5 +3391,129 @@ mod tests {
             .unwrap();
         assert!(!conn_after.enabled);
         assert!(conn_after.enabled_model_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn builtin_local_catalog_exposes_all_tiers_and_syncs_4b_install_status_and_connection() {
+        use crate::dictation::assets::{QWEN3_4B_Q4KM_ASSET_ID, QWEN3_4B_Q4KM_RELATIVE_PATH};
+        use sha2::{Digest, Sha256};
+        use tempfile::TempDir;
+
+        let store_tmp = TempDir::new().unwrap();
+        let namespaces = maka_event_log::root::RootNamespaces {
+            ownership: store_tmp.path().join("owners"),
+            control: store_tmp.path().join("control"),
+        };
+        let owner = Arc::new(
+            maka_event_log::root::RootOwner::create(&store_tmp.path().join("root"), &namespaces)
+                .unwrap(),
+        );
+        let store = maka_config::ConfigurationStore::for_root(owner)
+            .await
+            .unwrap();
+
+        // 1. Verify production VoiceAssetCatalog::builtin() exposes every tier from BUILTIN_LOCAL_MODELS
+        //    through real status_for_model() and voice_assets_status() JSON.
+        let prod_assets_dir = TempDir::new().unwrap();
+        let prod_mirror = TempDir::new().unwrap();
+        let prod_coord = VoiceAssetsCoordinator::with_root_and_source(
+            prod_assets_dir.path().to_path_buf(),
+            VoiceAssetCatalog::builtin(),
+            Arc::new(LocalFileAssetSource::new(prod_mirror.path().to_path_buf())),
+        );
+        let prod_status = crate::connections::voice_assets_status(
+            &store,
+            &prod_coord,
+            serde_json::json!({ "verify": false }),
+        )
+        .await
+        .expect("production voice_assets_status must succeed");
+        let llm_items: Vec<&serde_json::Value> = prod_status["assets"]
+            .as_array()
+            .expect("assets array")
+            .iter()
+            .filter(|item| item["modality"].as_str() == Some("llm"))
+            .collect();
+        assert_eq!(
+            llm_items.len(),
+            maka_providers::builtin_local::BUILTIN_LOCAL_MODELS.len(),
+            "production voiceAssetsStatus must expose every tier in BUILTIN_LOCAL_MODELS"
+        );
+        for entry in maka_providers::builtin_local::BUILTIN_LOCAL_MODELS {
+            let item = llm_items
+                .iter()
+                .find(|v| v["id"].as_str() == Some(entry.id))
+                .unwrap_or_else(|| panic!("missing tier '{}' in voiceAssetsStatus", entry.id));
+            assert_eq!(item["tier"].as_str(), Some(entry.tier));
+            assert_eq!(item["license"].as_str(), Some(entry.license));
+            assert_eq!(item["expectedBytes"].as_u64(), Some(entry.expected_bytes));
+            assert!(prod_coord.is_llm_asset(entry.id));
+        }
+
+        // 2. Verify installing Qwen3-4B (Quality) updates status_for_model, installed_llm_model_ids,
+        //    and sync_builtin_local_connection cleanly.
+        let mirror = TempDir::new().unwrap();
+        let payload = b"fake-qwen3-4b-q4km-gguf-payload";
+        let sha256 = hex::encode(Sha256::digest(payload));
+        let mirror_file = mirror.path().join(QWEN3_4B_Q4KM_RELATIVE_PATH);
+        std::fs::create_dir_all(mirror_file.parent().unwrap()).unwrap();
+        std::fs::write(&mirror_file, payload).unwrap();
+
+        let mut specs: Vec<VoiceAssetSpec> = maka_providers::builtin_local::BUILTIN_LOCAL_MODELS
+            .iter()
+            .map(|entry| {
+                let mut spec = VoiceAssetSpec::from_builtin_local_entry(entry);
+                if entry.id == QWEN3_4B_Q4KM_ASSET_ID {
+                    spec.download_url = "https://example.invalid/qwen3-4b.gguf".into();
+                    spec.sha256 = sha256.clone();
+                    spec.expected_bytes = payload.len() as u64;
+                }
+                spec
+            })
+            .collect();
+        specs.push(VoiceAssetSpec::silero_vad_v5());
+        let catalog = VoiceAssetCatalog::from_specs(specs).unwrap();
+        let assets_dir = TempDir::new().unwrap();
+        let coordinator = VoiceAssetsCoordinator::with_root_and_source(
+            assets_dir.path().to_path_buf(),
+            catalog,
+            Arc::new(LocalFileAssetSource::new(mirror.path().to_path_buf())),
+        );
+
+        let install_res = coordinator
+            .install(
+                QWEN3_4B_Q4KM_ASSET_ID,
+                maka_network::Policy::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("installing Qwen3-4B tier must succeed");
+        assert_eq!(install_res.status, "installed");
+        assert_eq!(
+            coordinator.installed_llm_model_ids().await.unwrap(),
+            vec![QWEN3_4B_Q4KM_ASSET_ID]
+        );
+
+        let conn_id = crate::connections::sync_builtin_local_connection(&store, &coordinator)
+            .await
+            .expect("sync should succeed")
+            .expect("sync should create Built-in Local connection");
+        let snap = store.catalog().await.unwrap();
+        let conn = snap
+            .connections
+            .iter()
+            .find(|c| c.connection_id == conn_id)
+            .expect("Built-in Local connection present");
+        assert!(conn.enabled);
+        assert_eq!(conn.enabled_model_ids, vec![QWEN3_4B_Q4KM_ASSET_ID]);
+
+        let after_status = coordinator.status_for_model(None, false).await.unwrap();
+        let q4_item = after_status
+            .assets
+            .iter()
+            .find(|a| a.id == QWEN3_4B_Q4KM_ASSET_ID)
+            .expect("Qwen3-4B present in status_for_model");
+        assert_eq!(q4_item.state, VoiceAssetInstallState::Installed);
+        assert_eq!(q4_item.tier.as_deref(), Some("quality"));
     }
 }

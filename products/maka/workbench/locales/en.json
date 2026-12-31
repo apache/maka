@@ -5498,5 +5498,8 @@
   "Mute microphone": "Mute microphone",
   "Unmute microphone": "Unmute microphone",
   "Share screen": "Share screen",
-  "Stop sharing screen": "Stop sharing screen"
+  "Stop sharing screen": "Stop sharing screen",
+  "Download local model": "Download local model",
+  "Offline Q&A, private summarization, and high-accuracy polishing": "Offline Q&A, private summarization, and high-accuracy polishing",
+  "Use {model}": "Use {model}"
 }

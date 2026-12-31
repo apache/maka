@@ -169,6 +169,49 @@ impl InFlightLoad {
     }
 }
 
+/// Remove any other cached models that have no active inference leases and return
+/// them so the caller can drop GB-scale Metal/CPU buffers strictly outside the
+/// state mutex (and off async Tokio executor threads).
+fn evict_other_inactive_models(state: &mut RuntimeState, keep_model_id: &str) -> Vec<CachedModel> {
+    let RuntimeState {
+        cached,
+        active_inferences,
+        ..
+    } = state;
+    let evict_keys: Vec<String> = cached
+        .keys()
+        .filter(|cached_id| {
+            cached_id.as_str() != keep_model_id
+                && active_inferences
+                    .get(cached_id.as_str())
+                    .copied()
+                    .unwrap_or(0)
+                    == 0
+        })
+        .cloned()
+        .collect();
+    let mut evicted = Vec::with_capacity(evict_keys.len());
+    for key in evict_keys {
+        if let Some(entry) = cached.remove(&key) {
+            evicted.push(entry);
+        }
+    }
+    evicted
+}
+
+/// Drop evicted model weights outside any mutex and off async Tokio worker threads
+/// so freeing GB-scale Metal/CPU buffers never stalls the async runtime.
+fn drop_evicted_models_off_executor(evicted: Vec<CachedModel>) {
+    if evicted.is_empty() {
+        return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || drop(evicted));
+    } else {
+        drop(evicted);
+    }
+}
+
 #[derive(Default)]
 struct RuntimeState {
     cached: HashMap<String, CachedModel>,
@@ -366,11 +409,15 @@ impl LocalModelRuntime {
             .map_err(|err| format!("Built-in local model stat task failed: {err}"))??;
 
         enum AcquireAction {
-            Hit(ActiveModelLease),
+            Hit {
+                lease: ActiveModelLease,
+                evicted: Vec<CachedModel>,
+            },
             Wait(Arc<InFlightLoad>),
             Load {
                 flight: Arc<InFlightLoad>,
                 epoch: u64,
+                pre_evicted: Vec<CachedModel>,
             },
         }
 
@@ -392,11 +439,15 @@ impl LocalModelRuntime {
                         .active_inferences
                         .entry(model_id.to_owned())
                         .or_insert(0) += 1;
-                    AcquireAction::Hit(ActiveModelLease {
-                        runtime: Arc::clone(self),
-                        model_id: model_id.to_owned(),
-                        model,
-                    })
+                    let evicted = evict_other_inactive_models(&mut state, model_id);
+                    AcquireAction::Hit {
+                        lease: ActiveModelLease {
+                            runtime: Arc::clone(self),
+                            model_id: model_id.to_owned(),
+                            model,
+                        },
+                        evicted,
+                    }
                 } else if let Some(existing) = state.in_flight_loads.get(model_id).cloned() {
                     AcquireAction::Wait(existing)
                 } else {
@@ -405,41 +456,66 @@ impl LocalModelRuntime {
                     state
                         .in_flight_loads
                         .insert(model_id.to_owned(), Arc::clone(&flight));
-                    AcquireAction::Load { flight, epoch }
+                    // Extract inactive cached models BEFORE loading the new tier so their
+                    // Metal/CPU weight buffers are freed prior to load_from_gguf allocation.
+                    let pre_evicted = evict_other_inactive_models(&mut state, model_id);
+                    AcquireAction::Load {
+                        flight,
+                        epoch,
+                        pre_evicted,
+                    }
                 }
             };
 
             match action {
-                AcquireAction::Hit(lease) => return Ok(lease),
+                AcquireAction::Hit { lease, evicted } => {
+                    drop_evicted_models_off_executor(evicted);
+                    return Ok(lease);
+                }
                 AcquireAction::Wait(flight) => {
                     let loaded = flight.wait().await?;
                     // After the leader finishes, re-verify epoch/unloading and acquire a lease.
-                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if state.unloading.get(model_id).copied().unwrap_or(0) > 0
-                        || state.load_epochs.get(model_id).copied().unwrap_or(0) != flight.epoch
-                    {
-                        return Err(format!(
-                            "Built-in local model '{model_id}' was unloaded during load"
-                        ));
-                    }
-                    if flight.path == path && flight.stamp == stamp {
-                        if let Some(entry) = state.cached.get_mut(model_id) {
-                            entry.last_used = Instant::now();
+                    let outcome = {
+                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.unloading.get(model_id).copied().unwrap_or(0) > 0
+                            || state.load_epochs.get(model_id).copied().unwrap_or(0) != flight.epoch
+                        {
+                            Err(format!(
+                                "Built-in local model '{model_id}' was unloaded during load"
+                            ))
+                        } else if flight.path == path && flight.stamp == stamp {
+                            if let Some(entry) = state.cached.get_mut(model_id) {
+                                entry.last_used = Instant::now();
+                            }
+                            *state
+                                .active_inferences
+                                .entry(model_id.to_owned())
+                                .or_insert(0) += 1;
+                            let evicted = evict_other_inactive_models(&mut state, model_id);
+                            Ok(Some((
+                                ActiveModelLease {
+                                    runtime: Arc::clone(self),
+                                    model_id: model_id.to_owned(),
+                                    model: loaded,
+                                },
+                                evicted,
+                            )))
+                        } else {
+                            Ok(None)
                         }
-                        *state
-                            .active_inferences
-                            .entry(model_id.to_owned())
-                            .or_insert(0) += 1;
-                        return Ok(ActiveModelLease {
-                            runtime: Arc::clone(self),
-                            model_id: model_id.to_owned(),
-                            model: loaded,
-                        });
+                    };
+                    if let Some((lease, evicted)) = outcome? {
+                        drop_evicted_models_off_executor(evicted);
+                        return Ok(lease);
                     }
                     // Different stamp finished; loop to re-check cache or start fresh load.
                     continue;
                 }
-                AcquireAction::Load { flight, epoch } => {
+                AcquireAction::Load {
+                    flight,
+                    epoch,
+                    pre_evicted,
+                } => {
                     let mut leader_guard = InFlightLeaderGuard {
                         runtime: Arc::clone(self),
                         model_id: model_id.to_owned(),
@@ -454,6 +530,9 @@ impl LocalModelRuntime {
                     self.load_invocations.fetch_add(1, Ordering::SeqCst);
 
                     let load_result = tokio::task::spawn_blocking(move || {
+                        // Release evicted VRAM/RAM buffers on the blocking thread BEFORE
+                        // allocating the new GGUF weights so peak memory never holds both tiers.
+                        drop(pre_evicted);
                         #[cfg(test)]
                         if !load_delay.is_zero() {
                             std::thread::sleep(load_delay);
@@ -470,6 +549,7 @@ impl LocalModelRuntime {
                     .and_then(|res| res);
 
                     let should_spawn_reaper;
+                    let mut post_evicted = Vec::new();
                     let final_result = {
                         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                         if state
@@ -490,7 +570,10 @@ impl LocalModelRuntime {
                         } else {
                             match load_result {
                                 Ok(loaded) => {
-                                    state.cached.insert(
+                                    // Sweep any other model whose active lease ended mid-load.
+                                    post_evicted =
+                                        evict_other_inactive_models(&mut state, model_id);
+                                    if let Some(replaced) = state.cached.insert(
                                         model_id.to_owned(),
                                         CachedModel {
                                             path,
@@ -498,7 +581,9 @@ impl LocalModelRuntime {
                                             model: Arc::clone(&loaded),
                                             last_used: Instant::now(),
                                         },
-                                    );
+                                    ) {
+                                        post_evicted.push(replaced);
+                                    }
                                     *state
                                         .active_inferences
                                         .entry(model_id.to_owned())
@@ -516,6 +601,7 @@ impl LocalModelRuntime {
                             }
                         }
                     };
+                    drop_evicted_models_off_executor(post_evicted);
 
                     leader_guard.mark_settled();
                     flight.finish(final_result.clone());
@@ -539,19 +625,36 @@ impl LocalModelRuntime {
     /// Evict cached models whose idle duration has exceeded `idle_ttl` and that have
     /// no active inferences. Returns the number of evicted models.
     pub fn evict_idle(&self) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let RuntimeState {
-            cached,
-            active_inferences,
-            ..
-        } = &mut *state;
-        let idle_ttl = self.idle_ttl;
-        let before = cached.len();
-        cached.retain(|model_id, entry| {
-            let in_use = active_inferences.get(model_id).copied().unwrap_or(0) > 0;
-            in_use || entry.last_used.elapsed() < idle_ttl
-        });
-        before.saturating_sub(cached.len())
+        let evicted = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let RuntimeState {
+                cached,
+                active_inferences,
+                ..
+            } = &mut *state;
+            let idle_ttl = self.idle_ttl;
+            let expired_keys: Vec<String> = cached
+                .iter()
+                .filter_map(|(model_id, entry)| {
+                    let in_use = active_inferences.get(model_id).copied().unwrap_or(0) > 0;
+                    if !in_use && entry.last_used.elapsed() >= idle_ttl {
+                        Some(model_id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let mut out = Vec::with_capacity(expired_keys.len());
+            for key in expired_keys {
+                if let Some(entry) = cached.remove(&key) {
+                    out.push(entry);
+                }
+            }
+            out
+        };
+        let count = evicted.len();
+        drop_evicted_models_off_executor(evicted);
+        count
     }
 
     /// Return the number of currently cached models in memory.
@@ -569,12 +672,15 @@ impl LocalModelRuntime {
     /// an RAII `ModelMutationGuard` that keeps the unload barrier held until the
     /// caller finishes deleting or replacing the weight file on disk.
     pub async fn lock_model_for_mutation(self: &Arc<Self>, model_id: &str) -> ModelMutationGuard {
-        {
+        let removed = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             *state.unloading.entry(model_id.to_owned()).or_insert(0) += 1;
             let epoch = state.load_epochs.entry(model_id.to_owned()).or_insert(0);
             *epoch = epoch.saturating_add(1);
-            state.cached.remove(model_id);
+            state.cached.remove(model_id)
+        };
+        if let Some(entry) = removed {
+            drop_evicted_models_off_executor(vec![entry]);
         }
         let guard = ModelMutationGuard {
             runtime: Arc::clone(self),

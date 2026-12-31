@@ -72,6 +72,7 @@ pub struct BuiltinLocalModelEntry {
 
 pub const QWEN3_0_6B_MODEL_ID: &str = "qwen3-0.6b-q4km";
 pub const QWEN3_1_7B_MODEL_ID: &str = "qwen3-1.7b-q4km";
+pub const QWEN3_4B_MODEL_ID: &str = "qwen3-4b-q4km";
 
 pub const BUILTIN_LOCAL_MODELS: &[BuiltinLocalModelEntry] = &[
     BuiltinLocalModelEntry {
@@ -102,6 +103,20 @@ pub const BUILTIN_LOCAL_MODELS: &[BuiltinLocalModelEntry] = &[
         context_window: 40_960,
         max_output_tokens: 4_096,
     },
+    BuiltinLocalModelEntry {
+        id: QWEN3_4B_MODEL_ID,
+        display_name: "Qwen3 4B (Quality)",
+        description: "High-accuracy Apache-2.0 local Q4_K_M model for offline Q&A, private summarization, and complex dictation polishing.",
+        tier: "quality",
+        version: "qwen3-4b-q4km-22c9fc8a",
+        license: "Apache-2.0",
+        relative_path: "llm/qwen3-4b-q4km/Qwen3-4B-Q4_K_M.gguf",
+        download_url: "https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/22c9fc8a8c7700b76a1789366280a6a5a1ad1120/Qwen3-4B-Q4_K_M.gguf",
+        sha256: "f6f851777709861056efcdad3af01da38b31223a3ba26e61a4f8bf3a2195813a",
+        expected_bytes: 2_497_281_312,
+        context_window: 40_960,
+        max_output_tokens: 4_096,
+    },
 ];
 
 pub fn builtin_local_model_entry(model_id: &str) -> Option<&'static BuiltinLocalModelEntry> {
@@ -113,6 +128,23 @@ pub fn builtin_local_model_entry(model_id: &str) -> Option<&'static BuiltinLocal
 /// Relative GGUF weight path inside the unified local asset root for a built-in LLM ID.
 pub fn relative_gguf_path_for_model(model_id: &str) -> Option<&'static str> {
     builtin_local_model_entry(model_id).map(|entry| entry.relative_path)
+}
+
+/// Returns whether a built-in local LLM tier can reliably complete on-device
+/// dictation polishing within the local latency budget for the current hardware
+/// acceleration backend.
+///
+/// On GPU-accelerated devices (e.g., Apple Silicon Metal), all tiers finish well
+/// under the 12s dictation polish deadline (0.6B ~0.3s, 1.7B ~0.6s, 4B ~1.2-2.0s).
+/// On CPU-only devices, only the `fast` tier (0.6B) stays comfortably inside the
+/// 12s budget with custom dictionary prompts; larger tiers remain available for
+/// regular chats and offline Q&A.
+pub fn is_recommended_for_dictation_polish(tier: &str, gpu_accelerated: bool) -> bool {
+    if gpu_accelerated {
+        matches!(tier, "fast" | "balanced" | "quality")
+    } else {
+        tier == "fast"
+    }
 }
 
 /// Canonical root directory for Maka's unified local voice & LLM assets.
@@ -342,5 +374,23 @@ impl Provider for BuiltinLocal {
             .await
             .map(|_| ())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dictation_polish_recommendation_constrains_cpu_to_fast_tier_while_gpu_allows_all_tiers() {
+        assert!(is_recommended_for_dictation_polish("fast", true));
+        assert!(is_recommended_for_dictation_polish("balanced", true));
+        assert!(is_recommended_for_dictation_polish("quality", true));
+        assert!(!is_recommended_for_dictation_polish("unknown", true));
+
+        assert!(is_recommended_for_dictation_polish("fast", false));
+        assert!(!is_recommended_for_dictation_polish("balanced", false));
+        assert!(!is_recommended_for_dictation_polish("quality", false));
+        assert!(!is_recommended_for_dictation_polish("unknown", false));
     }
 }

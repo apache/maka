@@ -5498,5 +5498,8 @@
   "Mute microphone": "Silenciar micrófono",
   "Unmute microphone": "Activar micrófono",
   "Share screen": "Compartir pantalla",
-  "Stop sharing screen": "Dejar de compartir pantalla"
+  "Stop sharing screen": "Dejar de compartir pantalla",
+  "Download local model": "Descargar modelo local",
+  "Offline Q&A, private summarization, and high-accuracy polishing": "Preguntas sin conexión, resúmenes privados y pulido de alta precisión",
+  "Use {model}": "Usar {model}"
 }

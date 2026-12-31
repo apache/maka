@@ -5498,5 +5498,8 @@
   "Mute microphone": "マイクをミュート",
   "Unmute microphone": "マイクのミュートを解除",
   "Share screen": "画面を共有",
-  "Stop sharing screen": "画面共有を停止"
+  "Stop sharing screen": "画面共有を停止",
+  "Download local model": "ローカルモデルをダウンロード",
+  "Offline Q&A, private summarization, and high-accuracy polishing": "オフラインQ&A、プライベート要約、高精度な清書向け",
+  "Use {model}": "{model} を使用"
 }

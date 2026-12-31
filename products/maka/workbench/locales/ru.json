@@ -5498,5 +5498,8 @@
   "Mute microphone": "Выключить микрофон",
   "Unmute microphone": "Включить микрофон",
   "Share screen": "Показать экран",
-  "Stop sharing screen": "Прекратить показ экрана"
+  "Stop sharing screen": "Прекратить показ экрана",
+  "Download local model": "Скачать локальную модель",
+  "Offline Q&A, private summarization, and high-accuracy polishing": "Офлайн-вопросы, приватные сводки и точная обработка текста",
+  "Use {model}": "Использовать {model}"
 }
