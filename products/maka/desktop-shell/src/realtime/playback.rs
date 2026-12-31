@@ -17,11 +17,11 @@
  * under the License.
  */
 
-use super::send;
+use super::{fc::Duplex, send};
 use maka_audio_duplex::{OutputStreamId, Playout as Speaker, PlayoutCompletion};
 use maka_model::duplex::{
     ActivityHint, Audio, ContextSupport, Event, Input, Output, Playback, Playout,
-    RealtimeCapabilities,
+    RealtimeCapabilities, Vision,
 };
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
@@ -72,6 +72,8 @@ pub(super) struct PlaybackQueue {
     played: u64,
     session_ms: u64,
     closed: Option<Output>,
+    last_fc: Option<(u64, u64)>,
+    held: Option<(Output, Vec<i16>)>,
 }
 
 impl PlaybackQueue {
@@ -84,6 +86,8 @@ impl PlaybackQueue {
             played: 0,
             session_ms: 0,
             closed: None,
+            last_fc: None,
+            held: None,
         })
     }
 
@@ -91,7 +95,12 @@ impl PlaybackQueue {
         Speaker::start(OutputStreamId(0), rate, 0, rate as usize * 30)
     }
 
-    fn stale(&self, output: &Output) -> bool {
+    fn stale(&self, output: &Output, fc: Option<&Duplex>) -> bool {
+        if let Output::Fc { unit, .. } = output
+            && fc.unwrap().muted(*unit)
+        {
+            return true;
+        }
         match (&self.closed, output) {
             (Some(last @ Output::Fc { .. }), Output::Fc { .. }) => {
                 output <= last && !self.segments.iter().any(|s| &s.output == output)
@@ -122,33 +131,65 @@ impl PlaybackQueue {
         Ok(self.segments.len() - 1)
     }
 
+    pub(super) fn queued_ms(&self) -> u64 {
+        ((self.submitted - self.played) * 1000).div_ceil(u64::from(self.caps.output_hz))
+    }
+
+    fn append(&mut self, i: usize, pcm: &[i16]) -> Result<(), String> {
+        let segment = &mut self.segments[i];
+        if segment.start == segment.end {
+            segment.start = self.submitted;
+        }
+        self.speaker.push(pcm)?;
+        self.submitted += pcm.len() as u64;
+        segment.end = self.submitted;
+        segment.last_audio = Instant::now();
+        Ok(())
+    }
+
+    fn release_held(&mut self) -> Result<(), String> {
+        if let Some((output, pcm)) = self.held.take() {
+            let i = self.segment(output)?;
+            self.append(i, &pcm)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn event(
         &mut self,
         event: Event,
         input: &Sender<Input>,
         speaking: bool,
+        mut fc: Option<&mut Duplex>,
     ) -> Result<(), String> {
         match event {
+            Event::ActivityHint(ActivityHint::FcDecision { unit, listen }) => {
+                fc.unwrap().decision(unit, listen);
+                if listen {
+                    self.release_held()?;
+                }
+            }
             Event::StopAudio => {
                 self.interrupt(input)?;
             }
             Event::ActivityHint(ActivityHint::AwaitPlayout { id, output }) => {
-                if !self.stale(&output) {
+                if !self.stale(&output, fc.as_deref()) {
                     let i = self.segment(output)?;
                     self.segments[i].transcript = Some(id);
                 }
             }
             Event::BakaAudio { output, bytes } => {
-                if self.stale(&output) || bytes.is_empty() {
+                if self.stale(&output, fc.as_deref()) || bytes.is_empty() {
+                    return Ok(());
+                }
+                if let Some(d) = fc.as_deref_mut()
+                    && d.interrupt_talking(input, || self.interrupt(input).map(|_| ()))?
+                {
                     return Ok(());
                 }
                 let i = self.segment(output)?;
-                let segment = &mut self.segments[i];
-                if segment.start == segment.end {
-                    segment.start = self.submitted;
-                    segment.end = self.submitted;
-                }
-                if speaking || segment.end != self.submitted {
+                let segment = &self.segments[i];
+                if speaking || (segment.start != segment.end && segment.end != self.submitted) {
                     self.interrupt(input)?;
                     return Ok(());
                 }
@@ -166,10 +207,31 @@ impl PlaybackQueue {
                         .map(|&b| (f32::from_le_bytes(b) * 32768.0).round() as i16)
                         .collect(),
                 };
-                self.speaker.push(&pcm)?;
-                self.submitted += pcm.len() as u64;
-                segment.end = self.submitted;
-                segment.last_audio = Instant::now();
+                let mut samples = &pcm[..];
+                if let Output::Fc { generation, unit } = segment.output {
+                    fc.unwrap().received(unit);
+                    let first = self
+                        .last_fc
+                        .is_none_or(|(g, u)| g != generation || (unit != u && unit != u + 1));
+                    self.last_fc = Some((generation, unit));
+                    let continuation = self.held.is_some();
+                    self.release_held()?;
+                    if self.caps.vision == Vision::RequiredJpegPerUnit {
+                        if first {
+                            self.speaker.push(&[0; 60 * 24])?;
+                            self.submitted += 60 * 24;
+                        }
+                    } else if first || continuation {
+                        match onset(&pcm, continuation) {
+                            Onset::Hold(tail) => {
+                                self.held = Some((self.segments[i].output.clone(), tail.to_vec()));
+                                return Ok(());
+                            }
+                            Onset::Play(trimmed) => samples = trimmed,
+                        }
+                    }
+                }
+                self.append(i, samples)?;
             }
             _ => return Err("Unexpected realtime device event".into()),
         }
@@ -196,6 +258,10 @@ impl PlaybackQueue {
                 segment.report(played, self.caps.output_hz, Playback::Complete),
             )?;
         }
+        if let Some(last @ Output::Fc { .. }) = &self.closed {
+            self.segments
+                .retain(|s| s.start != s.end || &s.output > last);
+        }
         Ok(audible)
     }
 
@@ -215,6 +281,8 @@ impl PlaybackQueue {
         input: &Sender<Input>,
         shutdown: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<(), String> {
+        self.last_fc = None;
+        self.held = None;
         let cut = self.speaker.clear();
         if cut.completion == PlayoutCompletion::DeviceFailed {
             return Err("Audio output device failed".into());
@@ -232,6 +300,34 @@ impl PlaybackQueue {
         }
         Ok(())
     }
+}
+
+enum Onset<'a> {
+    Hold(&'a [i16]),
+    Play(&'a [i16]),
+}
+
+fn onset(pcm: &[i16], continuation: bool) -> Onset<'_> {
+    const WINDOW: usize = 240;
+    const PREROLL: usize = 5 * WINDOW;
+    let zeros = pcm.iter().take_while(|&&s| s == 0).count();
+    let mut pad = zeros;
+    if zeros >= WINDOW || continuation {
+        if !continuation && pcm[zeros..].iter().all(|s| s.unsigned_abs() < 328) {
+            return Onset::Hold(&pcm[pcm.len().saturating_sub(PREROLL)..]);
+        }
+        let mut previous = false;
+        for (i, block) in pcm[zeros..].chunks_exact(WINDOW).enumerate() {
+            let energy = block.iter().map(|&s| i64::from(s).pow(2)).sum::<i64>();
+            let loud = energy as f64 > WINDOW as f64 * (32768.0_f64 * 0.01).powi(2);
+            if loud && previous {
+                pad += ((i - 1) * WINDOW).saturating_sub(PREROLL);
+                break;
+            }
+            previous = loud;
+        }
+    }
+    Onset::Play(&pcm[pad.min(pcm.len().saturating_sub(340 * 24))..])
 }
 
 fn send_report(
@@ -268,4 +364,28 @@ fn only_discard_tail_reports_when_both_session_and_input_are_closed() {
     stop.cancel();
     send_report(&tx, report(), Some(&stop)).unwrap();
     assert!(send_report(&tx, report(), None).is_err());
+}
+
+#[test]
+fn fc_onset_preserves_soft_consonants_and_a_short_synthesis_margin() {
+    let pcm = [vec![0; 4800], vec![8; 7200], vec![1000; 12000]].concat();
+    let Onset::Play(tail) = onset(&pcm, false) else {
+        panic!()
+    };
+    assert_eq!(tail, &pcm[10800..]);
+    let short = [vec![0; 4800], vec![1024; 4800]].concat();
+    let Onset::Play(tail) = onset(&short, false) else {
+        panic!()
+    };
+    assert_eq!(tail, &short[1440..]);
+    let weak = [vec![0; 2400], vec![80; 1200]].concat();
+    let Onset::Hold(prefix) = onset(&weak, false) else {
+        panic!()
+    };
+    assert_eq!(prefix, &[80; 1200]);
+    let next = vec![800; 9600];
+    let Onset::Play(tail) = onset(&next, true) else {
+        panic!()
+    };
+    assert_eq!(tail, next);
 }
