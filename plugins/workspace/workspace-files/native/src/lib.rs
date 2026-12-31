@@ -923,6 +923,9 @@ async fn read_session_resource_page(
         .await?;
     let is_continuation = request.is_continuation();
     if !is_continuation {
+        if through.is_some() || before.is_some() {
+            request.mark_partial_slice();
+        }
         request
             .bind_resource(&maka_agent_facts::read::ResourceAddress::Session {
                 session_id: session_id.clone(),
@@ -1080,7 +1083,34 @@ mod tests {
         assert!(p.next.is_none());
         assert!(access.claimed.lock().unwrap().is_empty());
 
-        // Explicit historical through parameter (not a continuation) -> must not claim.
+        // Non-zero explicit offset across multiple continuation pages -> must not claim.
+        let p1 = run_read(
+            &access,
+            ReadInput {
+                path: "maka://session/w1".into(),
+                offset: Some(2),
+                limit: None,
+            },
+            80,
+        )
+        .await;
+        let mut cursor = p1
+            .next
+            .expect("offset multi-page read should paginate under small budget");
+        let mut offset_pages = 1usize;
+        loop {
+            let page = run_read(&access, cursor, 80).await;
+            offset_pages += 1;
+            if let Some(more) = page.next {
+                cursor = more;
+            } else {
+                break;
+            }
+        }
+        assert!(offset_pages >= 2);
+        assert!(access.claimed.lock().unwrap().is_empty());
+
+        // Explicit historical through parameter (single-page and multi-page) -> must not claim.
         let p = run_read(
             &access,
             ReadInput {
@@ -1094,7 +1124,30 @@ mod tests {
         assert!(p.next.is_none());
         assert!(access.claimed.lock().unwrap().is_empty());
 
-        // Multi-page read: page 1 (next.is_some) must not claim; final continuation page claims.
+        let p1 = run_read(
+            &access,
+            ReadInput {
+                path: "maka://session/w1?through=50".into(),
+                offset: None,
+                limit: None,
+            },
+            80,
+        )
+        .await;
+        let mut cursor = p1
+            .next
+            .expect("explicit through read should paginate under small budget");
+        loop {
+            let page = run_read(&access, cursor, 80).await;
+            if let Some(more) = page.next {
+                cursor = more;
+            } else {
+                break;
+            }
+        }
+        assert!(access.claimed.lock().unwrap().is_empty());
+
+        // Multi-page read from head: page 1 (next.is_some) must not claim; final continuation page claims.
         let p1 = run_read(
             &access,
             ReadInput {

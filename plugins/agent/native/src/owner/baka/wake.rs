@@ -6803,4 +6803,108 @@ mod tests {
         drop(gate);
         fx.close().await;
     }
+
+    #[tokio::test]
+    async fn active_observation_does_not_claim_run_that_finishes_before_render() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("active_obs_toctou");
+        fx.create_worker_from(&baka, &worker, "Active TOCTOU", Some(&baka))
+            .await;
+        fx.watch_worker(&worker, None).await;
+
+        let run = fx.admit_run(&worker, 100).await;
+
+        let claim = fx.claimed_run(&baka, 105).await;
+        let (_lease, scope) = fx.agent_scope(&baka, claim.run()).await;
+        let active_observed = crate::service::history_observation_for_tool(
+            &fx.owner,
+            &scope,
+            crate::contract::SessionRead {
+                session_id: worker.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            active_observed.run.as_ref().map(|active| active.run_id),
+            Some(run)
+        );
+        assert_eq!(active_observed.latest_run_id, Some(run));
+
+        // Finish the same worker run and fail its initial Baka reader after the active observation.
+        fx.finish_run(run, Terminal::Completed, 106).await;
+        let comp_id = finished_run_identity(&worker, run);
+        let runs = fx.owner.runs.state().await;
+        let reader = fx
+            .admit_queued_message(&baka, &comp_id, &format!("m_{comp_id}"), 107)
+            .await;
+        drop(runs);
+        fx.owner
+            .baka
+            .mark_completion(&worker, run, true, Some(Terminal::Completed))
+            .await
+            .unwrap();
+        fx.finish_run(reader, Terminal::Failed, 108).await;
+
+        // Admit a later Baka turn so the failed report is actively claimable, then render
+        // from the pre-completion observation: terminal_run must remain None even though the
+        // same worker run finished before the overview lookup and shares the tail entry turn_id.
+        let claim2 = fx.claimed_run(&baka, 120).await;
+        let (_lease2, scope2) = fx.agent_scope(&baka, claim2.run()).await;
+        let stale = fx
+            .owner
+            .render_session_markdown_for_observation(
+                &worker,
+                active_observed,
+                None,
+                None,
+                None,
+                &scope2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale.terminal_run, None);
+        assert!(
+            fx.owner
+                .durable
+                .queue()
+                .claimable_completion(
+                    baka.clone(),
+                    RequestId(comp_id),
+                    Some(wake_request_id(&worker, run)),
+                )
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::InProgress
+        );
+
+        // A fresh observation taken after completion yields terminal_run and settles cleanly.
+        let fresh = fx
+            .owner
+            .render_session_resource_snapshot(&worker, None, None, &scope2)
+            .await
+            .unwrap();
+        assert_eq!(fresh.terminal_run, Some(run));
+        fx.owner
+            .claim_completion_on_resource_read(&worker, run, &scope2)
+            .await
+            .unwrap();
+        fx.finish_run(claim.run(), Terminal::Completed, 121).await;
+        fx.finish_run(claim2.run(), Terminal::Completed, 122).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+
+        drop(gate);
+        fx.close().await;
+    }
 }

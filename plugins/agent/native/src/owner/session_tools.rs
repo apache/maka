@@ -601,17 +601,13 @@ impl Owner {
     async fn session_run_overview_with_terminal(
         &self,
         session_id: &str,
-        observed: Option<&crate::contract::Run>,
+        observed_run: Option<&crate::contract::Run>,
+        observed_latest_run_id: Option<RunId>,
         scope: &Scope,
     ) -> Result<Option<(SessionRunOverview, Option<(RunId, String)>)>, String> {
-        let latest = match observed {
+        let latest = match observed_run {
             Some(active) => Some(active.run_id),
-            None => self
-                .durable
-                .latest_run(session_id.to_owned())
-                .await
-                .ok()
-                .flatten(),
+            None => observed_latest_run_id,
         };
         let view = if let Some(id) = latest {
             self.session_run(session_id, id).await.ok().flatten()
@@ -620,7 +616,7 @@ impl Owner {
         };
         // The Run can finish between the observation and the detail read.
         if let Some(active) =
-            observed.filter(|_| view.as_ref().is_none_or(|v| v.terminal.is_none()))
+            observed_run.filter(|_| view.as_ref().is_none_or(|v| v.terminal.is_none()))
         {
             let blockers = view
                 .iter()
@@ -647,10 +643,14 @@ impl Owner {
         };
 
         let latest_id = view.run;
-        let terminal_run = view
-            .terminal
-            .as_ref()
-            .map(|_| (latest_id, view.spec.turn_id.clone()));
+        // Never treat a run that was still active in the original observation as claimable.
+        let terminal_run = (observed_run.is_none() && observed_latest_run_id == Some(latest_id))
+            .then(|| {
+                view.terminal
+                    .as_ref()
+                    .map(|_| (latest_id, view.spec.turn_id.clone()))
+            })
+            .flatten();
         let state = match &view.terminal {
             Some(term) => enum_snake(term),
             None if view.stopped => "stopped".into(),
@@ -997,6 +997,7 @@ impl Owner {
             if let Some((overview, terminal)) = Box::pin(self.session_run_overview_with_terminal(
                 &session_id,
                 observed.run.as_ref(),
+                observed.latest_run_id,
                 scope,
             ))
             .await?
@@ -1221,7 +1222,26 @@ impl Owner {
         )
         .await
         .map_err(humanize_agent_error)?;
+        self.render_session_markdown_for_observation(
+            session_id,
+            observed,
+            through,
+            before,
+            qualify_root,
+            scope,
+        )
+        .await
+    }
 
+    pub(super) async fn render_session_markdown_for_observation(
+        self: &Arc<Self>,
+        session_id: &str,
+        observed: crate::contract::Observation,
+        through: Option<u64>,
+        before: Option<&str>,
+        qualify_root: Option<&str>,
+        scope: &Scope,
+    ) -> Result<maka_agent_authority::computer::RenderedSessionResource, String> {
         let pinned_through = through.unwrap_or(observed.through);
         let summary = SessionSummary::from(observed.session);
         let mut terminal_run = None;
@@ -1463,6 +1483,7 @@ impl Owner {
                         Box::pin(self.session_run_overview_with_terminal(
                             session_id,
                             observed.run.as_ref(),
+                            observed.latest_run_id,
                             scope,
                         ))
                         .await?

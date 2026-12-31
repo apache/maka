@@ -91,6 +91,7 @@ pub struct ReadRequest {
     limit: Option<NonZeroUsize>,
     explicit_offset: bool,
     compact_body_bytes: Option<usize>,
+    complete_from_start: bool,
 }
 
 pub fn compact_event_digest(event_id: &str) -> String {
@@ -146,6 +147,8 @@ impl ReadInput {
                 limit: self.limit,
                 explicit_offset: self.offset.is_some(),
                 compact_body_bytes: None,
+                complete_from_start: self.offset.is_none_or(|line| line == 0)
+                    && self.limit.is_none(),
             });
         }
         let invalid = || ReadError::InvalidContinuation;
@@ -159,9 +162,11 @@ impl ReadInput {
         let mut position = None;
         let mut digest = None;
         let mut compact = false;
+        let mut head = false;
         for (key, value) in url.query_pairs() {
             match key.as_ref() {
                 "compact" if !compact && value == "1" => compact = true,
+                "head" if !head && value == "1" => head = true,
                 "at" if position.is_none()
                     && !value.is_empty()
                     && value.bytes().all(|c| c.is_ascii_digit()) =>
@@ -201,6 +206,7 @@ impl ReadInput {
             limit: self.limit,
             explicit_offset: false,
             compact_body_bytes: compact.then_some(page::DEFAULT_COMPACT_BODY_BYTES),
+            complete_from_start: head && self.limit.is_none(),
         })
     }
 }
@@ -234,6 +240,14 @@ impl ReadRequest {
 
     pub fn is_continuation(&self) -> bool {
         matches!(self.start, Start::Continuation { .. })
+    }
+
+    pub fn started_at_head(&self) -> bool {
+        self.complete_from_start
+    }
+
+    pub fn mark_partial_slice(&mut self) {
+        self.complete_from_start = false;
     }
 
     pub fn start_line(&self) -> Option<usize> {

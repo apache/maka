@@ -169,13 +169,11 @@ impl ReadPage {
         self.next.is_none()
             && self.returned_lines > 0
             && request.limit.is_none()
+            && request.started_at_head()
             && self
                 .total_lines
                 .is_some_and(|total| self.offset.saturating_add(self.returned_lines) == total)
-            && (request.is_continuation()
-                || (!self.content.is_empty()
-                    && request.start_line().is_none_or(|line| line == 0)
-                    && !self.partial_line))
+            && (request.is_continuation() || (!self.content.is_empty() && !self.partial_line))
     }
 }
 
@@ -361,9 +359,14 @@ pub struct TextPageScan<'a> {
 
 impl ReadRequest {
     fn cursor(&self, position: usize, digest: &str) -> String {
+        let head = if self.complete_from_start && self.compact_body_bytes.is_none() {
+            "&head=1"
+        } else {
+            ""
+        };
         let suffix = self.compact_body_bytes.map_or("", |_| "&compact=1");
         format!(
-            "{PREFIX}{}?at={position}&sha={digest}{suffix}",
+            "{PREFIX}{}?at={position}&sha={digest}{head}{suffix}",
             URL_SAFE_NO_PAD.encode(&self.path)
         )
     }
