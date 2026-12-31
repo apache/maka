@@ -21,7 +21,7 @@ use maka_agent_authority::permissions::Access;
 use maka_agent_facts::{
     durable::{CallSpeaker, CallUtterance, Fact, FactId, Terminal, Trigger, UnixMillis},
     input::RunInput,
-    tool_call::{ToolCallIdentity, ToolOrigin, ToolSettlement},
+    tool_call::{ToolCallIdentity, ToolOrigin, ToolSettlement, call_fact_id as fact_id},
     tools::{ToolCallContext, ToolError},
 };
 use maka_agent_state::{Change, DriverClaim, Head};
@@ -47,6 +47,7 @@ pub struct Call {
     head: Head,
     closed: bool,
     tools: maka_tools::ToolCatalog,
+    desktop: Option<(maka_event_log::root_store::SessionWorkLease, Arc<RunAccess>)>,
     parent: Scope,
     memory: Option<Arc<maka_agent_facts::memory::MemoryProjection>>,
     main: Option<crate::model::AcceptedModel>,
@@ -117,15 +118,6 @@ fn failure(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-fn fact_id(kind: &str, operation_id: &str) -> FactId {
-    FactId::try_from(Uuid::from_bytes(
-        Sha256::digest(format!("{kind}:{operation_id}"))[..16]
-            .try_into()
-            .expect("digest prefix"),
-    ))
-    .expect("operation identity")
-}
-
 impl Owner {
     pub(super) async fn finish_interrupted_calls(&self) -> Result<(), String> {
         for run in self
@@ -165,6 +157,9 @@ async fn abort_call(store: &maka_agent_state::Store, claim: &DriverClaim) -> Res
 
 impl Drop for Call {
     fn drop(&mut self) {
+        if let Some((lease, _)) = self.desktop.take() {
+            lease.finish();
+        }
         if self.closed {
             return;
         }
@@ -191,6 +186,16 @@ impl Host {
         provider: String,
         model: String,
     ) -> Result<Call, String> {
+        self.open_call(parent, provider, model, false).await
+    }
+
+    async fn open_call(
+        &self,
+        parent: &Scope,
+        provider: String,
+        model: String,
+        screen: bool,
+    ) -> Result<Call, String> {
         let owner = self.0.upgrade().ok_or("agent_closed")?;
         let session = owner.require_work_baka().await?;
         if !matches!(
@@ -200,13 +205,17 @@ impl Host {
         ) {
             return Err("call_user_action_required".into());
         }
-        let turn_id = format!("call:{}", Uuid::new_v4());
+        let turn_id = format!("call_{}", Uuid::new_v4());
         let basis = owner
             .capture_current_run(
                 &session,
                 None,
                 turn_id.clone(),
-                send::PinCapture::Realtime,
+                send::PinCapture::Realtime {
+                    desktop: screen
+                        && matches!(provider.as_str(), "mini" | "gemini")
+                        && owner.tool_catalog.has_desktop(),
+                },
                 parent,
             )
             .await
@@ -227,11 +236,10 @@ impl Host {
             )
             .await?;
         let frozen = owner.selected_tools(&session, &basis, None)?;
-        let tools = maka_tools::ToolCatalog::new(owner.baka.tools().into_iter().filter(|tool| {
-            let name = &tool.definition.name;
-            name != baka::SLEEP && frozen.definitions().any(|def| def.name == *name)
-        }))
-        .map_err(failure)?;
+        let tools = frozen.as_catalog().select(|name| {
+            (baka::TOOLS.contains(&name) && name != baka::SLEEP)
+                || (name == "Desktop" && spec.host_capabilities.desktop)
+        });
         let parent = parent.clone();
         let workers = owner.workers.clone();
         workers
@@ -254,6 +262,7 @@ impl Host {
                     claim,
                     head,
                     tools,
+                    desktop: None,
                     parent,
                     spec: snapshot,
                     actions,
@@ -538,15 +547,31 @@ impl Call {
                 _ => Ok((ToolSettlement::Unknown, Value::Null)),
             };
         }
-        let lease = self
-            .owner
-            .auxiliary_lease(&self.parent, &self.execution.session_id)
-            .await
-            .map_err(|e| failure(ToolError::from(e)))?;
+        let desktop = name == "Desktop" && self.tools.contains(&name);
+        let mut temporary = None;
         let result_value = async {
-            let access = self
-                .owner
-                .run_access(self.spec.clone(), self.claim.clone(), &lease)?;
+            let access = if let Some((_, access)) = &self.desktop {
+                access.clone()
+            } else {
+                let lease = temporary.insert(
+                    self.owner
+                        .auxiliary_lease(&self.parent, &self.execution.session_id)
+                        .await
+                        .map_err(|e| failure(ToolError::from(e)))?,
+                );
+                let access = self
+                    .owner
+                    .run_access(self.spec.clone(), self.claim.clone(), lease)?;
+                if desktop {
+                    self.tools = self
+                        .owner
+                        .tool_catalog
+                        .bind_services(&self.tools, access.clone())?;
+                    // The Computer service watches this Run between batches and retains window handles.
+                    self.desktop = Some((temporary.take().unwrap(), access.clone()));
+                }
+                access
+            };
             access.live_configuration().await.map_err(failure)?;
             let context = ToolCallContext {
                 execution: self.execution.clone(),
@@ -575,8 +600,14 @@ impl Call {
                         Ok(effect) => {
                             let (guard, work) = effect.execute();
                             custody = Some(guard);
-                            work.await
-                                .and_then(|s| s.into_json().map_err(ToolError::Failed))
+                            work.await.and_then(|s| {
+                                if desktop {
+                                    s.into_code_value()
+                                } else {
+                                    s.into_json()
+                                }
+                                .map_err(ToolError::Failed)
+                            })
                         }
                         Err(e) => Err(e),
                     };
@@ -609,7 +640,9 @@ impl Call {
             Ok((settlement, output))
         }
         .await;
-        lease.finish();
+        if let Some(lease) = temporary {
+            lease.finish();
+        }
         result_value
     }
 

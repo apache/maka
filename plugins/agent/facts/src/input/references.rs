@@ -154,9 +154,77 @@ pub fn extract_room_session_references(text: &str) -> Vec<SessionReference> {
     extract_references(text, true)
 }
 
+/// Rewrite explicit Room `@mention` link URIs using the shared reference parser,
+/// returning `text` unchanged without allocation when no URI changes.
+pub fn rewrite_room_explicit_mention_uris(
+    text: String,
+    mut rewrite: impl FnMut(&str) -> Option<String>,
+) -> String {
+    if !text.contains("maka://") {
+        return text;
+    }
+    let mut last_copied = 0;
+    let mut out: Option<String> = None;
+    visit_session_references(&text, true, |hit| {
+        if hit.kind != SessionReferenceKind::Conversation || !hit.explicit_mention {
+            return;
+        }
+        let Some(replacement) = rewrite(hit.candidate) else {
+            return;
+        };
+        if text[hit.uri_range.clone()] == replacement {
+            return;
+        }
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len() + 32));
+        buf.push_str(&text[last_copied..hit.uri_range.start]);
+        buf.push_str(&replacement);
+        last_copied = hit.uri_range.end;
+    });
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[last_copied..]);
+            buf
+        }
+        None => text,
+    }
+}
+
+struct ReferenceHit<'a> {
+    kind: SessionReferenceKind,
+    explicit_mention: bool,
+    label: String,
+    candidate: &'a str,
+    uri_range: std::ops::Range<usize>,
+}
+
 fn extract_references(text: &str, allow_qualified: bool) -> Vec<SessionReference> {
     let mut found: Vec<SessionReference> = Vec::new();
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    visit_session_references(text, allow_qualified, |hit| {
+        if let Some(&idx) = seen.get(hit.candidate) {
+            if hit.explicit_mention && !found[idx].explicit_mention {
+                found[idx].kind = hit.kind;
+                found[idx].explicit_mention = true;
+                found[idx].label = hit.label;
+            }
+        } else {
+            seen.insert(hit.candidate.to_owned(), found.len());
+            found.push(SessionReference {
+                kind: hit.kind,
+                label: hit.label,
+                session_id: hit.candidate.to_owned(),
+                explicit_mention: hit.explicit_mention,
+            });
+        }
+    });
+    found
+}
+
+fn visit_session_references<'a>(
+    text: &'a str,
+    allow_qualified: bool,
+    mut on_hit: impl FnMut(ReferenceHit<'a>),
+) {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -210,7 +278,8 @@ fn extract_references(text: &str, allow_qualified: bool) -> Vec<SessionReference
             i += 1;
             continue;
         };
-        let candidate = text[id_start..id_start + rel_end].trim_end_matches('/');
+        let uri_end = id_start + rel_end;
+        let candidate = text[id_start..uri_end].trim_end_matches('/');
         let qualified_session = || {
             use crate::read::ResourceAddress;
             let Ok(Some(ResourceAddress::RootSession(address))) = ResourceAddress::parse(candidate)
@@ -250,26 +319,16 @@ fn extract_references(text: &str, allow_qualified: bool) -> Vec<SessionReference
             } else {
                 clean_label
             };
-            if let Some(&idx) = seen.get(candidate) {
-                // Upgrade an earlier plain link if an explicit @mention for the same session appears later.
-                if explicit_mention && !found[idx].explicit_mention {
-                    found[idx].kind = kind;
-                    found[idx].explicit_mention = true;
-                    found[idx].label = label;
-                }
-            } else {
-                seen.insert(candidate.to_owned(), found.len());
-                found.push(SessionReference {
-                    kind,
-                    label,
-                    session_id: candidate.to_owned(),
-                    explicit_mention,
-                });
-            }
+            on_hit(ReferenceHit {
+                kind,
+                explicit_mention,
+                label,
+                candidate,
+                uri_range: (j + 1)..uri_end,
+            });
         }
-        i = id_start + rel_end + 1;
+        i = uri_end + 1;
     }
-    found
 }
 
 pub(super) fn escape_xml_json(json: &str, out: &mut String) {
@@ -856,5 +915,33 @@ mod note_ref_tests {
         // Multiple is_reply entries must be rejected.
         let err = super::super::validate_quotes(&[reply.clone(), reply]).unwrap_err();
         assert_eq!(err, "at most one reply target is allowed");
+    }
+
+    #[test]
+    fn rewrite_room_explicit_mention_uris_rewrites_only_explicit_mentions_and_avoids_noop_clone() {
+        let plain = String::from("no links at all");
+        let plain_ptr = plain.as_ptr();
+        let kept = rewrite_room_explicit_mention_uris(plain, |_| Some("maka://session/x".into()));
+        assert_eq!(kept.as_ptr(), plain_ptr);
+
+        let unchanged =
+            String::from("ping [@Guest](maka://session/guest_agent_1) [notes](maka://session/s1)");
+        let unchanged_ptr = unchanged.as_ptr();
+        let same = rewrite_room_explicit_mention_uris(unchanged, |candidate| {
+            (candidate == "guest_agent_1").then(|| "maka://session/guest_agent_1".into())
+        });
+        assert_eq!(same.as_ptr(), unchanged_ptr);
+
+        let root = "a".repeat(64);
+        let input = format!(
+            "ping [@Local](maka://session/s1) [@Qualified](maka://root/{root}/session/s1) [notes](maka://session/s1)"
+        );
+        let rewritten = rewrite_room_explicit_mention_uris(input, |_| {
+            Some("maka://session/agent_projected".into())
+        });
+        assert_eq!(
+            rewritten,
+            "ping [@Local](maka://session/agent_projected) [@Qualified](maka://session/agent_projected) [notes](maka://session/s1)"
+        );
     }
 }

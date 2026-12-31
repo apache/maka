@@ -91,6 +91,7 @@ import {
   C,
   captionTextStyle,
   controlStyle,
+  filledButtonAccentColor,
   floatingStyle,
   inputBorderRadius,
   inputTextStyle,
@@ -1127,6 +1128,89 @@ export function RoomDeliveryStrip(props: {
             </Text>
           </Button>
         </If>
+      </View>
+    </If>
+  );
+}
+
+export function RoomMentionStrip(props: {
+  mentions: readonly string[];
+  name(id: string): string;
+  align?: 'left' | 'right';
+  onOpenAgent(id: string): void;
+}) {
+  const pillFill = () => C.raised;
+  const accentLabel = () => filledButtonAccentColor(pillFill());
+  return (
+    <If when={props.mentions.length > 0}>
+      <View
+        style={{
+          flexDirection: 'row',
+          flexWrap: 'wrap',
+          justifyContent: props.align === 'right' ? 'flex-end' : 'flex-start',
+          gap: 6,
+          maxWidth: '100%',
+        }}
+      >
+        <Each of={props.mentions} key={(id) => id}>
+          {(mention) => {
+            const label = () => '@' + props.name(mention());
+            const human = () => isHumanRoomMember({ sessionId: mention() });
+            return (
+              <If
+                when={!human()}
+                else={
+                  <View
+                    style={{
+                      maxWidth: '100%',
+                      paddingHorizontal: 8,
+                      paddingVertical: 3,
+                      borderRadius: radius(PILL),
+                      backgroundColor: pillFill(),
+                      borderWidth: lineWidth(),
+                      borderColor: C.lineSoft,
+                    }}
+                  >
+                    <Text
+                      style={[
+                        { fontSize: fontSizes.small, color: C.secondary },
+                        { numberOfLines: 1 },
+                      ]}
+                    >
+                      {label()}
+                    </Text>
+                  </View>
+                }
+              >
+                <Button
+                  accessibilityLabel={label()}
+                  onPress={() => props.onOpenAgent(mention())}
+                  style={{
+                    maxWidth: '100%',
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: radius(PILL),
+                    backgroundColor: pillFill(),
+                    borderWidth: lineWidth(),
+                    borderColor: C.lineSoft,
+                  }}
+                  hoverStyle={{ backgroundColor: layered(pillFill(), 'hover') }}
+                  activeStyle={{ backgroundColor: layered(pillFill(), 'press') }}
+                  focusStyle={quietFocusStyle()}
+                >
+                  <Text
+                    style={[
+                      { fontSize: fontSizes.small, color: accentLabel() },
+                      { numberOfLines: 1 },
+                    ]}
+                  >
+                    {label()}
+                  </Text>
+                </Button>
+              </If>
+            );
+          }}
+        </Each>
       </View>
     </If>
   );

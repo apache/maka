@@ -273,6 +273,9 @@ pub struct ToolKey {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AuthorizationObligation {
+    Call {
+        operation_id: String,
+    },
     External {
         task: ExternalTaskId,
         operation: Uuid,
@@ -284,6 +287,17 @@ pub enum AuthorizationObligation {
         cell: crate::cells::CellId,
         operation: Uuid,
     },
+}
+impl AuthorizationObligation {
+    pub fn permission_tool_use_id(&self, run: RunId) -> Option<String> {
+        let operation = match self {
+            Self::Tool { tool } => format!("{}:{}", tool.attempt, tool.call),
+            Self::External { operation, .. } => operation.to_string(),
+            Self::Call { operation_id } => operation_id.clone(),
+            Self::Cell { .. } => return None,
+        };
+        Some(crate::tool_call::tool_use_id(run, &operation))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]

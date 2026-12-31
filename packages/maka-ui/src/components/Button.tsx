@@ -220,7 +220,7 @@ export function Button(props: ButtonProps): JSX.Element {
     if (loading()) return undefined;
     const r = recipe();
     const base =
-      'hoverStyle' in props
+      own.hoverStyle !== undefined
         ? own.hoverStyle
         : r.hoverBackgroundColor
           ? { backgroundColor: r.hoverBackgroundColor }
@@ -235,7 +235,7 @@ export function Button(props: ButtonProps): JSX.Element {
     if (loading()) return undefined;
     const r = recipe();
     const base =
-      'activeStyle' in props
+      own.activeStyle !== undefined
         ? own.activeStyle
         : r.pressBackgroundColor
           ? { backgroundColor: r.pressBackgroundColor }
@@ -331,56 +331,66 @@ export function Button(props: ButtonProps): JSX.Element {
       focusVisibleStyle={hasExplicitFocus() ? own.focusVisibleStyle : defaultFocusStyle()}
       disabledStyle={own.disabledStyle ?? (theme().terminal ? undefined : { opacity: 0.45 })}
     >
-      <View
-        style={{
-          flexDirection: 'row',
-          alignItems: 'center',
-          justifyContent: own.fullWidth ? 'flex-start' : 'center',
-          gap: 6,
-          flexShrink: 1,
-          minWidth: 0,
-          ...(own.fullWidth ? { flexGrow: 1, width: '100%' } : {}),
-          opacity: spinnerVisible() ? 0 : 1,
-          scale: spinnerVisible() && !theme().reducedMotion && !theme().terminal ? 0.6 : 1,
-          ...swapTransition(),
-        }}
-      >
-        {own.children !== undefined ? (
-          own.children
+      {own.children !== undefined ? (
+        spinnerVisible() ? (
+          <View
+            style={{
+              opacity: 0,
+              scale: !theme().reducedMotion && !theme().terminal ? 0.6 : 1,
+              ...swapTransition(),
+            }}
+          >
+            {own.children}
+          </View>
         ) : (
-          <>
-            <If when={Boolean(own.icon)}>
-              <UiIcon
-                name={own.icon!}
-                size={recipe().size === 'sm' ? 13 : 14}
-                color={() => recipe().iconColor}
-              />
-            </If>
-            <If when={own.label !== undefined}>
-              <Text
-                style={{
-                  fontSize: labelFontSize(),
-                  lineHeight: proportionalLineHeight(labelFontSize(), theme().terminal),
-                  fontWeight: recipe().fontWeight,
-                  color: recipe().foregroundColor,
-                  flexShrink: 1,
-                  minWidth: 0,
-                  ...own.textStyle,
-                }}
-              >
-                {own.label}
-              </Text>
-            </If>
-            <If when={Boolean(own.trailingIcon)}>
-              <UiIcon
-                name={own.trailingIcon!}
-                size={recipe().size === 'sm' ? 12 : 14}
-                color={() => recipe().iconColor}
-              />
-            </If>
-          </>
-        )}
-      </View>
+          own.children
+        )
+      ) : (
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: own.fullWidth ? 'flex-start' : 'center',
+            gap: 6,
+            flexShrink: 1,
+            minWidth: 0,
+            ...(own.fullWidth ? { flexGrow: 1, width: '100%' } : {}),
+            opacity: spinnerVisible() ? 0 : 1,
+            scale: spinnerVisible() && !theme().reducedMotion && !theme().terminal ? 0.6 : 1,
+            ...swapTransition(),
+          }}
+        >
+          <If when={Boolean(own.icon)}>
+            <UiIcon
+              name={own.icon!}
+              size={recipe().size === 'sm' ? 13 : 14}
+              color={() => recipe().iconColor}
+            />
+          </If>
+          <If when={own.label !== undefined}>
+            <Text
+              style={{
+                fontSize: labelFontSize(),
+                lineHeight: proportionalLineHeight(labelFontSize(), theme().terminal),
+                fontWeight: recipe().fontWeight,
+                color: recipe().foregroundColor,
+                flexShrink: 1,
+                minWidth: 0,
+                ...own.textStyle,
+              }}
+            >
+              {own.label}
+            </Text>
+          </If>
+          <If when={Boolean(own.trailingIcon)}>
+            <UiIcon
+              name={own.trailingIcon!}
+              size={recipe().size === 'sm' ? 12 : 14}
+              color={() => recipe().iconColor}
+            />
+          </If>
+        </View>
+      )}
       <Presence
         when={spinnerVisible()}
         accessibilityElementsHidden

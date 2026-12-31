@@ -341,7 +341,7 @@ pub(super) enum PinCapture {
     None,
     Queued,
     NewRun,
-    Realtime,
+    Realtime { desktop: bool },
     Continuation,
 }
 
@@ -353,7 +353,7 @@ impl PinCapture {
         match selected {
             Ok(source) => Ok(Some(source)),
             Err(RunError::ModelUnavailable | RunError::AuthenticationRequired)
-                if self == Self::Realtime =>
+                if matches!(self, Self::Realtime { .. }) =>
             {
                 Ok(None)
             }
@@ -410,7 +410,7 @@ impl Owner {
             };
         }
         let (model, executor, input_modalities) = match selection {
-            None if pins == PinCapture::Realtime => (None, None, None),
+            None if matches!(pins, PinCapture::Realtime { .. }) => (None, None, None),
             None => return Err(CaptureError::ModelUnavailable),
             Some(BackendPreference::Model {
                 host_root_id,
@@ -487,7 +487,13 @@ impl Owner {
         if external && !host_bridge && selected_catalog.revision.is_some() {
             return Err("agent_executor_cannot_use_session_mcp".into());
         }
-        let allowed_tools = self.admitted_tools(id, &session.configuration.tools);
+        let mut allowed_tools = self.admitted_tools(id, &session.configuration.tools);
+        if matches!(pins, PinCapture::Realtime { desktop: true })
+            && session.configuration.allows_tool("Desktop")
+            && let Some(tools) = &mut allowed_tools
+        {
+            tools.push("Desktop".into());
+        }
         let advertise_roles = allowed_tools
             .as_deref()
             .is_none_or(|names| names.iter().any(|name| name == "SessionCreate"));
@@ -498,7 +504,7 @@ impl Owner {
         let memory_admission = match pins {
             PinCapture::None => maka_agent_facts::memory::MemoryAdmission::Unknown,
             PinCapture::Queued => maka_agent_facts::memory::MemoryAdmission::Disabled,
-            PinCapture::NewRun | PinCapture::Realtime | PinCapture::Continuation => {
+            PinCapture::NewRun | PinCapture::Realtime { .. } | PinCapture::Continuation => {
                 if baka_memory_eligible {
                     maka_agent_facts::memory::MemoryAdmission::Enabled
                 } else {
@@ -539,7 +545,7 @@ impl Owner {
                 advertise_roles,
             )
             .await?;
-        let new_run = matches!(pins, PinCapture::NewRun | PinCapture::Realtime);
+        let new_run = matches!(pins, PinCapture::NewRun | PinCapture::Realtime { .. });
         let backend_changed = if baka_memory_eligible && new_run {
             self.latest_session_run(id).await?.is_some_and(|latest| {
                 match (&latest.spec.backend, &model, &executor) {
@@ -1184,7 +1190,7 @@ impl Owner {
 fn realtime_can_connect_without_a_usable_main_model_but_sends_still_require_one() {
     for error in [RunError::ModelUnavailable, RunError::AuthenticationRequired] {
         assert!(
-            PinCapture::Realtime
+            PinCapture::Realtime { desktop: false }
                 .main_model(Err(error))
                 .unwrap()
                 .is_none()

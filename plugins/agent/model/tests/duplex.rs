@@ -36,6 +36,7 @@ fn setup() -> Setup {
         })
         .collect();
     Setup {
+        interrupt: Default::default(),
         model: "live".into(),
         system: "voice".into(),
         tools,
@@ -100,6 +101,7 @@ fn fc_commit_barrier_late_audio_and_static_prefix() {
     assert_eq!(
         committed.events,
         [Event::Action(ActionRequest::ToolCall {
+            interrupt: 0,
             id: "tc_000001".into(),
             name: "add".into(),
             arguments: json!({"a":7,"b":8})
@@ -292,6 +294,7 @@ fn gemini_reconnect_and_results() {
     assert_eq!(
         call.events,
         [Event::Action(ActionRequest::ToolCall {
+            interrupt: 0,
             id: "one".into(),
             name: "add".into(),
             arguments: json!({})

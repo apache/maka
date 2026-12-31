@@ -13986,7 +13986,8 @@ export const contracts: {
                     default: [],
                   },
                   mentions: {
-                    description: 'Agent Session IDs to notify when posting in a Room.',
+                    description:
+                      'Agent member or Session IDs to wake when posting in a Room; plain-text `@Name` in `message` does not wake members.',
                     type: 'array',
                     items: {
                       type: 'string',
@@ -31191,6 +31192,20 @@ export const contracts: {
               },
               AuthorizationObligation: {
                 oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'call',
+                      },
+                      operation_id: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'operation_id'],
+                  },
                   {
                     type: 'object',
                     properties: {
@@ -49379,6 +49394,17 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'stopActions',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'hangup',
                       },
                     },
@@ -51590,6 +51616,20 @@ export const contracts: {
               },
               AuthorizationObligation: {
                 oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'call',
+                      },
+                      operation_id: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'operation_id'],
+                  },
                   {
                     type: 'object',
                     properties: {
@@ -70698,6 +70738,20 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'call',
+                      },
+                      operation_id: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'operation_id'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'external',
                       },
                       task: {
@@ -72416,7 +72470,8 @@ export const contracts: {
                 default: [],
               },
               mentions: {
-                description: 'Agent Session IDs to notify when posting in a Room.',
+                description:
+                  'Agent member or Session IDs to wake when posting in a Room; plain-text `@Name` in `message` does not wake members.',
                 type: 'array',
                 items: {
                   type: 'string',

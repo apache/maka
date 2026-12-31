@@ -93,21 +93,7 @@ pub async fn request(
         created_at: crate::now(),
         request: InteractionRequest::Permissions {
             target: target.clone(),
-            tool_use_id: match target {
-                maka_agent_facts::durable::AuthorizationObligation::Tool { tool } => {
-                    Some(maka_agent_facts::tool_call::tool_use_id(
-                        access.execution().run_id,
-                        &format!("{}:{}", tool.attempt, tool.call),
-                    ))
-                }
-                maka_agent_facts::durable::AuthorizationObligation::Cell { .. } => None,
-                maka_agent_facts::durable::AuthorizationObligation::External {
-                    operation, ..
-                } => Some(maka_agent_facts::tool_call::tool_use_id(
-                    access.execution().run_id,
-                    &operation.to_string(),
-                )),
-            },
+            tool_use_id: target.permission_tool_use_id(access.execution().run_id),
             basis: configuration.permission_basis(),
             request,
         },

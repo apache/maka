@@ -51,6 +51,7 @@ use std::{
 pub struct RoomStore {
     data: DataWriter,
     owner: RunOwner,
+    local_root: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,7 +95,16 @@ pub struct RenamedMember {
 
 impl RoomStore {
     pub fn new(data: DataWriter, owner: RunOwner) -> Self {
-        Self { data, owner }
+        Self {
+            data,
+            owner,
+            local_root: None,
+        }
+    }
+
+    pub fn with_local_root(mut self, local_root: impl Into<String>) -> Self {
+        self.local_root = Some(local_root.into());
+        self
     }
 
     pub fn create_statement(&self, session: String) -> CreateRoom {

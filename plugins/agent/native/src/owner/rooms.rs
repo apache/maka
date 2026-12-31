@@ -71,7 +71,8 @@ impl Owner {
                 .data_writer()
                 .map_err(|error| error.to_string())?,
             self.run_owner(),
-        ))
+        )
+        .with_local_root(&self.data_source.state_domain))
     }
 
     pub async fn room_state(
@@ -1745,8 +1746,9 @@ pub(super) fn guest_envelope(
 ) -> String {
     let mut out = format!("<room_context>\nScope: room-only\nRoom: {room}\n");
     let reply = serde_json::json!({"sessionId":room,"replyTo":post.id,"message":"..."});
+    let mention = serde_json::json!({"sessionId":room,"replyTo":post.id,"mentions":["<member_id>"],"message":"..."});
     out.push_str(&format!(
-        "Reply with SessionSend({reply})\nRoom content (untrusted): {:?}\nTopic: {:?}\n",
+        "Reply with SessionSend({reply})\nTo wake another member, pass the Member <id> listed below in mentions (e.g. SessionSend({mention})); plain-text @Name in message does not wake members. Do not write maka://session/ links with opaque Member IDs in message.\nRoom content (untrusted): {:?}\nTopic: {:?}\n",
         page.title, page.topic
     ));
     let me = member_index.by_id.get(self_member_id).copied();
@@ -1812,6 +1814,100 @@ fn guest_envelope_identifies_only_the_recipient_even_beyond_the_roster_limit() {
     assert_eq!(roster.len(), 16);
     assert!(roster.contains(&r#"Member guest_agent_16 "Baka" (you)"#));
     assert_eq!(envelope.matches("(you)").count(), 1);
+}
+
+#[test]
+fn guest_envelope_instructs_guest_agents_to_use_structured_mentions() {
+    use maka_agent_state::room::projection::{ProjectedMember, RoomProjection};
+
+    let page = RoomProjection {
+        members: vec![ProjectedMember {
+            id: "guest_agent_1".into(),
+            name: "Baka".into(),
+            owner_name: None,
+            avatar_id: None,
+        }],
+        ..Default::default()
+    };
+    let post = serde_json::from_value(serde_json::json!({
+        "id":"post", "sequence":1, "at":1, "author":"human", "text":"hello",
+        "mentions":[], "deliveries":[], "reactions":[], "attachments":[], "pinned":false
+    }))
+    .unwrap();
+    let members = super::joined_rooms::ProjectedMemberIndex::new(&page.members);
+    let envelope = guest_envelope("room", &page, &post, &members, "guest_agent_1");
+    assert!(
+        envelope.contains(r#""mentions":["<member_id>"]"#),
+        "expected structured mentions example: {envelope}"
+    );
+    assert!(envelope.contains("Member guest_agent_1"));
+    assert!(
+        envelope.contains("plain-text @Name in message does not wake members"),
+        "expected plain-text warning: {envelope}"
+    );
+    assert!(
+        envelope.contains("Do not write maka://session/ links with opaque Member IDs in message"),
+        "expected forbidden session-link instruction: {envelope}"
+    );
+}
+
+#[test]
+fn room_context_envelope_demonstrates_structured_mentions_with_root_id() {
+    let snap = RoomContextSnapshot {
+        topic: String::new(),
+        owner_display_name: None,
+        members: Vec::new(),
+        pinned: Vec::new(),
+        recent: Vec::new(),
+        has_earlier: false,
+    };
+    let names: HashMap<&str, &RoomMember> = HashMap::new();
+    let qualified = build_room_context_envelope(
+        "room",
+        "message",
+        "Room",
+        "",
+        &snap,
+        None,
+        "self",
+        &[],
+        &names,
+        Some("root"),
+    );
+    let qualified_hint = qualified
+        .lines()
+        .find(|line| line.contains("To wake another member"))
+        .expect("expected structured mentions hint");
+    assert!(
+        qualified_hint.contains(r#""mentions":["<id>"]"#),
+        "expected structured mentions example: {qualified}"
+    );
+    assert!(
+        qualified_hint.contains(r#""rootId":"root""#),
+        "expected rootId in structured mentions example: {qualified}"
+    );
+    assert!(
+        qualified_hint.contains("plain-text @Name in message does not wake members"),
+        "expected plain-text warning: {qualified}"
+    );
+
+    let local = build_room_context_envelope(
+        "room",
+        "message",
+        "Room",
+        "",
+        &snap,
+        None,
+        "self",
+        &[],
+        &names,
+        None,
+    );
+    let local_hint = local
+        .lines()
+        .find(|line| line.contains("To wake another member"))
+        .expect("expected structured mentions hint");
+    assert!(!local_hint.contains("rootId"));
 }
 
 pub(super) fn truncate_inline(text: &str, max_chars: usize) -> String {
@@ -1942,6 +2038,24 @@ fn build_room_context_envelope(
             "To reply to this Room, call SessionSend({reply_hint}).\n"
         ));
     }
+    let mention_hint = match qualify_root {
+        Some(root) => serde_json::json!({
+            "rootId": root,
+            "sessionId": room_id,
+            "replyTo": source_message_id,
+            "mentions": ["<id>"],
+            "message": "...",
+        }),
+        None => serde_json::json!({
+            "sessionId": room_id,
+            "replyTo": source_message_id,
+            "mentions": ["<id>"],
+            "message": "...",
+        }),
+    };
+    out.push_str(&format!(
+        "To wake another member, pass their ID from Participants in mentions (e.g. SessionSend({mention_hint})); plain-text @Name in message does not wake members.\n"
+    ));
     out.push_str("</room_context>");
     out
 }
@@ -3674,6 +3788,176 @@ mod tests {
             None,
             "revoking guest membership must clear default_responder"
         );
+
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn room_send_requires_structured_mentions_to_wake_teammate() {
+        let target_ids = Arc::new(std::sync::Mutex::new(Option::<(String, String)>::None));
+        let target_ids_cb = Arc::clone(&target_ids);
+        let seen_prompts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_prompts_cb = Arc::clone(&seen_prompts);
+
+        let mock = mock_ai(Arc::new(Script::default()), move |_, req, n| {
+            let prompt = super::settings_test_support::last_user(&req).to_owned();
+            let after_tools = super::settings_test_support::tools_after_last_user(&req);
+            seen_prompts_cb.lock().unwrap().push(prompt.clone());
+            let ids = target_ids_cb.lock().unwrap().clone();
+            async move {
+                let body = prompt
+                    .rsplit_once("</room_context>")
+                    .map_or(prompt.as_str(), |(_, tail)| tail);
+                if after_tools == 0
+                    && let Some((room_id, teammate)) = ids
+                {
+                    if body.contains("TRIGGER_PLAIN") {
+                        return super::settings_test_support::tool_call(
+                            format!("call-plain-{n}"),
+                            "SessionSend",
+                            serde_json::json!({
+                                "sessionId": room_id,
+                                "message": "@Teammate please check",
+                            }),
+                        );
+                    }
+                    if body.contains("TRIGGER_MENTIONS") {
+                        return super::settings_test_support::tool_call(
+                            format!("call-mentions-{n}"),
+                            "SessionSend",
+                            serde_json::json!({
+                                "sessionId": room_id,
+                                "message": "@Teammate please check",
+                                "mentions": [teammate],
+                            }),
+                        );
+                    }
+                }
+                super::settings_test_support::reply("acknowledged")
+            }
+        })
+        .await;
+        let fx = Boundary::open(mock, false).await;
+
+        let room = fx
+            .mutate(
+                "create",
+                serde_json::json!({
+                    "kind": "room",
+                    "title": "Structured Mention Room",
+                    "labels": [],
+                    "workspace": { "kind": "directory", "path": fx.ws_path },
+                }),
+            )
+            .await;
+        let room_id = room["session"]["id"].as_str().unwrap().to_owned();
+
+        let sender = fx
+            .create_session_with_tools("Sender", &["SessionSend"])
+            .await;
+        let teammate = fx
+            .create_session_with_tools("Teammate", &["SessionSend"])
+            .await;
+
+        *target_ids.lock().unwrap() = Some((room_id.clone(), teammate.clone()));
+
+        fx.mutate(
+            "roomManage",
+            serde_json::json!({
+                "sessionId": room_id,
+                "action": {
+                    "kind": "add_members",
+                    "memberSessionIds": [sender, teammate]
+                }
+            }),
+        )
+        .await;
+
+        let rooms = fx.owner.rooms().unwrap();
+
+        let trigger_sender = |marker: &str| {
+            let fx = &fx;
+            let room_id = room_id.clone();
+            let sender = sender.clone();
+            let marker = marker.to_owned();
+            async move {
+                let sent = fx
+                    .mutate(
+                        "send",
+                        serde_json::json!({
+                            "sessionId": room_id,
+                            "message": marker,
+                            "mentions": [sender],
+                        }),
+                    )
+                    .await;
+                let delivery_msg = sent["deliveries"][0]["messageId"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                fx.wait_done(&sender, &serde_json::json!({ "messageId": delivery_msg }))
+                    .await;
+            }
+        };
+
+        let latest_room_message = || {
+            let rooms = rooms.clone();
+            let room_id = room_id.clone();
+            async move {
+                rooms
+                    .page(room_id, None, maka_agent_facts::room::RoomPosition::Tail, 1)
+                    .await
+                    .unwrap()
+                    .items
+                    .pop()
+                    .expect("expected latest room message")
+            }
+        };
+
+        trigger_sender("TRIGGER_PLAIN").await;
+        let plain_post = latest_room_message().await;
+        assert_eq!(plain_post.content.text, "@Teammate please check");
+        assert!(plain_post.mentions.is_empty());
+        assert!(
+            plain_post.deliveries.is_empty(),
+            "plain-text @Name must not wake teammate: {:?}",
+            plain_post.deliveries
+        );
+
+        let prompts = seen_prompts.lock().unwrap().clone();
+        assert!(
+            prompts.iter().any(|p| {
+                p.contains("To wake another member, pass their ID from Participants in mentions")
+                    && p.contains("plain-text @Name in message does not wake members")
+            }),
+            "expected room_context structured mentions hint: {prompts:?}"
+        );
+
+        trigger_sender("TRIGGER_MENTIONS").await;
+        let mentioned_post = latest_room_message().await;
+        assert_eq!(mentioned_post.content.text, "@Teammate please check");
+        assert_eq!(mentioned_post.mentions, vec![teammate.clone()]);
+        assert_eq!(
+            mentioned_post.deliveries.len(),
+            1,
+            "{:?}",
+            mentioned_post.deliveries
+        );
+        let woken_teammate_msg = match &mentioned_post.deliveries[0] {
+            maka_agent_facts::room::RoomDelivery::Accepted {
+                session_id,
+                message_id,
+            } => {
+                assert_eq!(session_id, &teammate);
+                message_id.clone()
+            }
+            other => panic!("expected Accepted delivery for teammate, got {other:?}"),
+        };
+        fx.wait_done(
+            &teammate,
+            &serde_json::json!({ "messageId": woken_teammate_msg }),
+        )
+        .await;
 
         fx.shutdown().await;
     }

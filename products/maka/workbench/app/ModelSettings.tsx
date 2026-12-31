@@ -111,25 +111,79 @@ import {
   settingsWideColumnWidth,
 } from './SettingsPage';
 import {
+  alphaHex,
   Button,
-  C,
-  compact,
-  captionTextStyle,
-  controlStyle,
-  controlDisabledStyle,
-  layered,
-  insetPanelShadow,
-  motion,
-  radius,
-  sectionHeaderTextStyle,
-  sidebarLabelStyle,
-  sidebarSelectedRowStyle,
-  sidebarSelectedUsesSheet,
-  stateLayer,
-  textTooltip,
-  fontWeights,
-  pageTitleTextStyle,
-} from './ui';
+  contrast,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  layeredColor,
+  lookRadius,
+  PILL,
+  resolveSegmentedThumbShadow,
+  stateOverlayAlpha,
+  Tooltip,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
+
+const SIDEBAR_SHEET_MIN_CONTRAST = 1.07;
+
+const modelSidebarUsesSheet = () => {
+  const theme = useResolvedTheme();
+  return (
+    !theme.terminal &&
+    contrast(theme.surfaces.sheet.background, theme.surfaces.canvas.background) >=
+      SIDEBAR_SHEET_MIN_CONTRAST
+  );
+};
+
+const modelSidebarSelectedRowStyle = () => {
+  const theme = useResolvedTheme();
+  if (theme.terminal) return { backgroundColor: theme.colors.raised };
+  if (!modelSidebarUsesSheet()) {
+    const ink = (a: number) => `${theme.colors.text}${alphaHex(a)}`;
+    return {
+      backgroundColor: ink(stateOverlayAlpha('selected', theme.dark, theme.highContrast)),
+      boxShadow: `inset 0 0 0 1px ${theme.highContrast ? theme.colors.line : ink(theme.dark ? 0.06 : 0.055)}`,
+    };
+  }
+  const shadow = resolveSegmentedThumbShadow(theme);
+  return {
+    backgroundColor: theme.surfaces.sheet.background,
+    ...(shadow ? { boxShadow: shadow } : {}),
+    ...(theme.highContrast
+      ? { borderWidth: theme.geometry.lineWidth, borderColor: theme.colors.line }
+      : {}),
+  };
+};
+
+const modelSidebarLabelStyle = () => {
+  const theme = useResolvedTheme();
+  return theme.terminal
+    ? { fontSize: theme.typography.fontSizes.secondary, lineHeight: 16 }
+    : {
+        fontSize: theme.typography.fontSizes.secondary,
+        lineHeight: 18,
+        transform: [{ translateY: -0.5 }],
+      };
+};
+
+const modelControlStyle = () => {
+  const theme = useResolvedTheme();
+  const touch = useUiShared().isTouchIdiom();
+  return {
+    minHeight: touch ? 36 : 32,
+    paddingHorizontal: 10,
+    paddingVertical: theme.terminal ? 8 : 6,
+    borderRadius: theme.terminal ? lookRadius(theme.look, 8) : lookRadius(theme.look, PILL),
+    justifyContent: 'center' as const,
+  };
+};
+
+const modelDisabledStyle = () => {
+  const theme = useResolvedTheme();
+  return theme.terminal ? { backgroundColor: theme.colors.background } : { opacity: 0.5 };
+};
 
 const sectionGroupLabel = (id: SettingsSectionGroupId) => {
   switch (id) {
@@ -194,8 +248,8 @@ function SettingsPageTransition(props: {
     progress.stop();
     progress.set(0);
     void progress.timing(1, {
-      duration: motion.slide,
-      easing: Easing.bezier(...motion.easeCurve),
+      duration: useResolvedTheme().motion.slide,
+      easing: Easing.bezier(...useResolvedTheme().motion.easeCurve),
     });
   });
   cleanup(() => progress.stop());
@@ -233,7 +287,7 @@ export function ModelSettings(props: {
   const runtime = props.context.runtime;
   const operations = props.operations;
   const navigation = signal<Registration | null>(null);
-  const rail = () => windowSize().width >= 880 && !compact();
+  const rail = () => windowSize().width >= 880 && windowSize().height >= 480;
   // A quick tool's own page sits under Quick tools, beside its commands, as in the launcher; Quick
   // tools sits in the Application group right after General.
   const quickTool = (item: UiContributionRef) =>
@@ -505,19 +559,38 @@ export function ModelSettings(props: {
     const layout = insetLayout(usableWidth(), requested, 0, false);
     return Math.min(BROWSER_MAX, Math.max(BROWSER_MIN, layout.navigationWidth));
   };
+  const theme = () => useResolvedTheme();
   const sidebarRowHover = (selected: boolean) => ({
     backgroundColor: selected
       ? terminal
-        ? C.raised
-        : sidebarSelectedUsesSheet()
-          ? layered(C.sheet, 'hover')
-          : stateLayer('selected')
-      : stateLayer('quiet'),
+        ? theme().colors.raised
+        : modelSidebarUsesSheet()
+          ? layeredColor(
+              theme().surfaces.sheet.background,
+              theme().surfaces.sheet.foregrounds.text,
+              'hover',
+              theme().dark,
+              theme().highContrast,
+            )
+          : theme().surfaces.canvas.states.selected
+      : theme().surfaces.canvas.states.quiet,
   });
   const sidebarRowActive = (selected: boolean) => ({
     backgroundColor:
-      selected && sidebarSelectedUsesSheet() ? layered(C.sheet, 'press') : stateLayer('press'),
+      selected && modelSidebarUsesSheet()
+        ? layeredColor(
+            theme().surfaces.sheet.background,
+            theme().surfaces.sheet.foregrounds.text,
+            'press',
+            theme().dark,
+            theme().highContrast,
+          )
+        : theme().surfaces.canvas.states.press,
   });
+  const sidebarSelectedFg = () =>
+    modelSidebarUsesSheet()
+      ? theme().surfaces.sheet.foregrounds.text
+      : theme().surfaces.canvas.foregrounds.text;
   const searchBox = () => (
     <View style={{ paddingHorizontal: !rail() ? 8 : railPadding(), gap: 4 }}>
       <SettingsSearch
@@ -544,6 +617,9 @@ export function ModelSettings(props: {
               const selected = () => activeResult() === row();
               return (
                 <Button
+                  emphasis="subtle"
+                  surface="canvas"
+                  fullWidth
                   ref={(node) => {
                     const key = resultKey(row());
                     resultNodes.set(key, node);
@@ -553,12 +629,14 @@ export function ModelSettings(props: {
                   onPress={() => jump(row())}
                   style={{
                     minHeight: terminal ? 16 : sidebarRowHeight(),
+                    flexDirection: 'column',
+                    alignItems: 'stretch',
                     justifyContent: 'center',
                     paddingHorizontal: 8,
                     paddingVertical: terminal ? 0 : 4,
-                    borderRadius: terminal ? 0 : radius(CONTROL_RADIUS),
+                    borderRadius: terminal ? 0 : lookRadius(theme().look, CONTROL_RADIUS),
                     ...(selected()
-                      ? sidebarSelectedRowStyle()
+                      ? modelSidebarSelectedRowStyle()
                       : { backgroundColor: 'transparent' }),
                   }}
                   hoverStyle={sidebarRowHover(selected())}
@@ -566,7 +644,12 @@ export function ModelSettings(props: {
                 >
                   <Text
                     style={[
-                      { ...sidebarLabelStyle, color: C.text },
+                      {
+                        ...modelSidebarLabelStyle(),
+                        color: selected()
+                          ? sidebarSelectedFg()
+                          : theme().surfaces.canvas.foregrounds.text,
+                      },
                       { numberOfLines: 1, textOverflow: 'ellipsis' },
                     ]}
                   >
@@ -579,8 +662,9 @@ export function ModelSettings(props: {
           <If when={!results().length}>
             <Text
               style={{
-                ...captionTextStyle,
-                color: C.muted,
+                fontSize: FONT_SIZES.secondary,
+                lineHeight: terminal ? 16 : 20,
+                color: theme().surfaces.canvas.foregrounds.muted,
                 paddingHorizontal: 8,
                 paddingVertical: 6,
               }}
@@ -712,7 +796,7 @@ export function ModelSettings(props: {
   });
   const iconButton = () =>
     ({
-      ...controlStyle(),
+      ...modelControlStyle(),
       width: 32,
       ...(terminal ? { minHeight: 16, paddingVertical: 0, borderRadius: 0 } : {}),
       paddingHorizontal: 8,
@@ -720,12 +804,14 @@ export function ModelSettings(props: {
     }) as const;
   const backToApp = (fullWidth: boolean) => (
     <Button
-      surface="subtle"
+      emphasis="subtle"
+      surface="canvas"
+      fullWidth={fullWidth}
       accessibilityLabel={tr('Back to app')}
       disabled={busy()}
       onPress={inputAction(close, null)}
       style={{
-        ...controlStyle(),
+        ...modelControlStyle(),
         ...(terminal
           ? { minHeight: 16, paddingHorizontal: 8, paddingVertical: 0, borderRadius: 0 }
           : {
@@ -733,7 +819,7 @@ export function ModelSettings(props: {
               height: sidebarRowHeight(),
               paddingHorizontal: 8,
               paddingVertical: 0,
-              borderRadius: radius(CONTROL_RADIUS),
+              borderRadius: lookRadius(theme().look, CONTROL_RADIUS),
             }),
         flexDirection: 'row',
         alignItems: 'center',
@@ -741,14 +827,18 @@ export function ModelSettings(props: {
         gap: 8,
         ...(fullWidth ? { width: '100%' } : { flexShrink: 0 }),
       }}
-      disabledStyle={controlDisabledStyle}
+      disabledStyle={modelDisabledStyle()}
     >
-      <Icon name="back" size={sidebarIconSize()} color={C.secondary} />
+      <Icon
+        name="back"
+        size={sidebarIconSize()}
+        color={theme().surfaces.canvas.foregrounds.secondary}
+      />
       <Text
         style={[
           {
-            ...sidebarLabelStyle,
-            color: C.secondary,
+            ...modelSidebarLabelStyle(),
+            color: theme().surfaces.canvas.foregrounds.secondary,
             ...(fullWidth ? { flex: 1, minWidth: 0 } : {}),
           },
           { numberOfLines: 1, textOverflow: 'ellipsis' },
@@ -762,6 +852,9 @@ export function ModelSettings(props: {
     const selected = () => contributed()?.key === item().key;
     return (
       <Button
+        emphasis="subtle"
+        surface="canvas"
+        fullWidth={rail()}
         accessibilityLabel={tr('Settings section {section}', {
           section: contributionTitle(item()),
         })}
@@ -783,18 +876,18 @@ export function ModelSettings(props: {
                 height: sidebarRowHeight(),
                 paddingHorizontal: rail() ? 8 : 12,
                 paddingVertical: 0,
-                borderRadius: radius(CONTROL_RADIUS),
+                borderRadius: lookRadius(theme().look, CONTROL_RADIUS),
               }),
-          ...(selected() ? sidebarSelectedRowStyle() : { backgroundColor: 'transparent' }),
+          ...(selected() ? modelSidebarSelectedRowStyle() : { backgroundColor: 'transparent' }),
         }}
         hoverStyle={sidebarRowHover(selected())}
         activeStyle={sidebarRowActive(selected())}
-        disabledStyle={controlDisabledStyle}
+        disabledStyle={modelDisabledStyle()}
       >
         <Icon
           name={Object.hasOwn(sectionIcons, item().id) ? sectionIcons[item().id]! : 'settings'}
           size={sidebarIconSize()}
-          color={selected() ? C.text : C.secondary}
+          color={selected() ? sidebarSelectedFg() : theme().surfaces.canvas.foregrounds.secondary}
           filled={selected()}
         />
         <Text
@@ -802,9 +895,11 @@ export function ModelSettings(props: {
             {
               minWidth: 0,
               flexShrink: 1,
-              ...sidebarLabelStyle,
-              fontWeight: selected() ? fontWeights.medium : undefined,
-              color: selected() ? C.text : C.secondary,
+              ...modelSidebarLabelStyle(),
+              fontWeight: selected() ? FONT_WEIGHTS.medium : undefined,
+              color: selected()
+                ? sidebarSelectedFg()
+                : theme().surfaces.canvas.foregrounds.secondary,
             },
             { numberOfLines: 1, textOverflow: 'ellipsis' },
           ]}
@@ -826,7 +921,10 @@ export function ModelSettings(props: {
           <If when={!terminal}>
             <Text
               style={{
-                ...sectionHeaderTextStyle(),
+                fontSize: FONT_SIZES.small,
+                lineHeight: 20,
+                fontWeight: FONT_WEIGHTS.medium,
+                color: theme().surfaces.canvas.foregrounds.muted,
                 paddingHorizontal: 8,
                 paddingBottom: 2,
               }}
@@ -890,7 +988,7 @@ export function ModelSettings(props: {
         flex: 1,
         minHeight: 0,
         flexDirection: rail() ? 'row' : 'column',
-        backgroundColor: terminal ? C.background : C.chrome,
+        backgroundColor: terminal ? theme().colors.background : theme().surfaces.canvas.background,
         paddingTop: insets().top,
         paddingLeft: insets().left,
         paddingRight: insets().right,
@@ -903,8 +1001,10 @@ export function ModelSettings(props: {
           <View
             style={{
               flexShrink: 0,
-              backgroundColor: terminal ? C.background : C.chrome,
-              ...(terminal ? { borderBottomWidth: 1, borderBottomColor: C.line } : {}),
+              backgroundColor: terminal
+                ? theme().colors.background
+                : theme().surfaces.canvas.background,
+              ...(terminal ? { borderBottomWidth: 1, borderBottomColor: theme().colors.line } : {}),
             }}
           >
             {narrowBackBar()}
@@ -950,7 +1050,9 @@ export function ModelSettings(props: {
           style={{
             width: railWidth(),
             flexShrink: 0,
-            backgroundColor: terminal ? C.background : C.chrome,
+            backgroundColor: terminal
+              ? theme().colors.background
+              : theme().surfaces.canvas.background,
             paddingTop: terminal
               ? 0
               : useInlineTitleBar() || topChromeBar
@@ -959,7 +1061,7 @@ export function ModelSettings(props: {
                   ? PANEL_INSET
                   : panelTopInset(),
             gap: terminal ? 0 : 8,
-            ...(terminal ? { borderRightWidth: 1, borderRightColor: C.line } : {}),
+            ...(terminal ? { borderRightWidth: 1, borderRightColor: theme().colors.line } : {}),
           }}
         >
           <If when={useInlineTitleBar()}>
@@ -1009,11 +1111,13 @@ export function ModelSettings(props: {
           ...(terminal
             ? {}
             : {
-                backgroundColor: C.panel,
-                borderRadius: radius(PAGE_RADIUS),
+                backgroundColor: theme().surfaces.panel.background,
+                borderRadius: lookRadius(theme().look, PAGE_RADIUS),
                 borderWidth: 1,
-                boxShadow: insetPanelShadow(),
-                borderColor: C.lineSoft,
+                boxShadow: theme().dark
+                  ? 'inset 0 1px 0 #ffffff0d, 0 2px 8px #00000038'
+                  : '0 1px 2px #0c121c0e',
+                borderColor: theme().colors.lineSoft,
               }),
           overflow: 'hidden',
         }}
@@ -1035,16 +1139,18 @@ export function ModelSettings(props: {
           >
             <If when={page()?.nested() ?? false}>
               <Button
+                emphasis="quiet"
+                surface="panel"
                 disabled={busy()}
                 accessibilityLabel={page()?.backLabel?.() ?? tr('Back')}
-                tooltip={textTooltip(() => tr('Back'))}
+                tooltip={<Tooltip content={tr('Back')} />}
                 onPress={inputAction(back, backAction())}
                 style={{
                   ...iconButton(),
                   marginStart: terminal ? 0 : -8,
                 }}
               >
-                <Icon name="back" color={C.secondary} />
+                <Icon name="back" color={theme().surfaces.panel.foregrounds.secondary} />
               </Button>
             </If>
             {page()?.titleIcon?.()}
@@ -1054,8 +1160,11 @@ export function ModelSettings(props: {
                 {
                   flex: 1,
                   minWidth: 0,
-                  color: C.text,
-                  ...pageTitleTextStyle,
+                  color: theme().surfaces.panel.foregrounds.text,
+                  fontSize: theme().typography.fontSizes.heading,
+                  lineHeight: terminal ? 16 : 28,
+                  ...(terminal ? {} : { letterSpacing: -0.35 }),
+                  fontWeight: FONT_WEIGHTS.semibold,
                 },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}

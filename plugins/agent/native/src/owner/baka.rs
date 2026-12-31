@@ -3718,6 +3718,8 @@ pub(super) fn prompt_settings() -> Configuration {
 
 #[cfg(test)]
 mod delivery_tests;
+#[cfg(test)]
+pub(in crate::owner) mod realtime_desktop;
 
 #[cfg(test)]
 mod prompt_tests {
@@ -6602,9 +6604,16 @@ mod prompt_tests {
         let sent = send_baka(&fx, &session, "initial").await;
         fx.wait_done(&session, &sent).await;
         let request = fx.request();
-        let (call, setup) = driver::open(&fx.owner, &request, "openai".into(), "live".into())
-            .await
-            .unwrap();
+        let (call, setup) = driver::open(
+            &fx.owner,
+            &request,
+            "openai".into(),
+            "live".into(),
+            false,
+            Default::default(),
+        )
+        .await
+        .unwrap();
         let mut live = OpenAiLive::default();
         live.open(setup).unwrap();
         live.receive(json!({"type":"session.started"})).unwrap();
@@ -6627,9 +6636,12 @@ mod prompt_tests {
         driver::drive(call, &request, events, input, watch::channel(0).1, started)
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(20), fx.wait_idle(&session))
-            .await
-            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            script.wait_for("帮我查一下").await;
+            fx.wait_idle(&session).await;
+        })
+        .await
+        .unwrap();
         let messages = script.all().await;
         fx.shutdown().await;
         assert_eq!(

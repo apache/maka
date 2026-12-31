@@ -44,15 +44,7 @@ import {
   SettingsSwitch,
   settingsInset,
 } from './SettingsPage';
-import {
-  Button,
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  quietFocusStyle,
-  radius,
-  stateLayer,
-} from './ui';
+import { Button, FONT_SIZES, lookRadius, useResolvedTheme } from '@maka-agent/ui';
 
 const tools = [
   { key: 'codeMode', label: 'Code Mode' },
@@ -252,6 +244,8 @@ export function ConnectionModel(props: { settings: ModelSettingsOwner }) {
             <Each of={thinkingLevels} key={(level) => level}>
               {(level) => (
                 <Button
+                  emphasis="quiet"
+                  surface="group"
                   disabled={disabled()}
                   selected={supported().includes(level())}
                   accessibilityLabel={tr('Support effort {level}', { level: effortLabel(level()) })}
@@ -265,12 +259,29 @@ export function ConnectionModel(props: { settings: ModelSettingsOwner }) {
                     gap: 6,
                     minHeight: platform.idiom === 'terminal' ? 16 : 28,
                     paddingHorizontal: platform.idiom === 'terminal' ? 0 : 8,
-                    borderRadius: radius(8),
+                    paddingVertical: 0,
+                    backgroundColor: 'transparent',
+                    borderRadius: useResolvedTheme().terminal
+                      ? 0
+                      : lookRadius(useResolvedTheme().look, 8),
                   }}
-                  hoverStyle={{ backgroundColor: stateLayer('hover') }}
-                  focusStyle={quietFocusStyle()}
-                  activeStyle={{ backgroundColor: stateLayer('press') }}
-                  disabledStyle={controlDisabledStyle}
+                  hoverStyle={{ backgroundColor: useResolvedTheme().states.hover }}
+                  focusStyle={
+                    useResolvedTheme().terminal
+                      ? { backgroundColor: useResolvedTheme().colors.raised }
+                      : {
+                          outlineStyle: 'solid',
+                          outlineWidth: 2,
+                          outlineColor: useResolvedTheme().states.focusRing,
+                          outlineOffset: -2,
+                        }
+                  }
+                  activeStyle={{ backgroundColor: useResolvedTheme().states.press }}
+                  disabledStyle={
+                    useResolvedTheme().terminal
+                      ? { backgroundColor: useResolvedTheme().colors.background }
+                      : { opacity: 0.5 }
+                  }
                 >
                   <ChoiceIndicator
                     kind="checkbox"
@@ -279,8 +290,9 @@ export function ConnectionModel(props: { settings: ModelSettingsOwner }) {
                   />
                   <Text
                     style={{
-                      ...captionTextStyle,
-                      color: C.text,
+                      fontSize: FONT_SIZES.secondary,
+                      lineHeight: platform.idiom === 'terminal' ? 16 : 20,
+                      color: useResolvedTheme().surfaces.group.foregrounds.text,
                     }}
                   >
                     {effortLabel(level())}

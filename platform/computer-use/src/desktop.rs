@@ -182,6 +182,8 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 #[cfg(all(feature = "native-desktop", any(windows, target_os = "macos")))]
 mod physical_stop;
+#[cfg(all(feature = "native-desktop", target_os = "macos"))]
+pub use physical_stop::CUA_TAG;
 #[cfg(all(feature = "native-desktop", any(windows, target_os = "macos")))]
 pub use physical_stop::PhysicalStopMonitor;
 #[cfg(all(feature = "native-desktop", target_os = "macos"))]

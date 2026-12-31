@@ -316,6 +316,7 @@ mod tests {
         let mut adapter = OpenAiLive::default();
         adapter
             .open(Setup {
+                interrupt: Default::default(),
                 model: "live".into(),
                 system: String::new(),
                 tools: vec![],

@@ -29,6 +29,7 @@ pub(in crate::owner) struct Link {
     id: Uuid,
     input: mpsc::Sender<Input>,
     interrupt: watch::Sender<u64>,
+    actions: tokio_util::sync::CancellationToken,
 }
 
 fn desktop(context: &Context) -> Result<(), String> {
@@ -47,6 +48,10 @@ pub(crate) async fn push(
     context: &Context,
 ) -> Result<(), String> {
     desktop(context)?;
+    send(owner, packet).await
+}
+
+async fn send(owner: &Owner, packet: RealtimePush) -> Result<(), String> {
     let tx = {
         let active = owner.baka.realtime.lock().unwrap();
         let link = active
@@ -56,6 +61,15 @@ pub(crate) async fn push(
         if matches!(packet.command, RealtimeCommand::Interrupt) {
             link.interrupt.send_modify(|v| *v += 1);
             return Ok(());
+        }
+        if matches!(
+            packet.command,
+            RealtimeCommand::StopActions | RealtimeCommand::Hangup
+        ) {
+            link.actions.cancel();
+            if matches!(packet.command, RealtimeCommand::StopActions) {
+                return Ok(());
+            }
         }
         link.input.clone()
     };
@@ -75,7 +89,7 @@ pub(crate) async fn push(
             Input::Context(maka_model::duplex::Context::UserEndpoint { through_ms })
         }
         RealtimeCommand::Hangup => Input::Close,
-        RealtimeCommand::Interrupt => unreachable!(),
+        RealtimeCommand::Interrupt | RealtimeCommand::StopActions => unreachable!(),
     };
     tx.send(command)
         .await
@@ -101,6 +115,8 @@ pub(crate) async fn call(
     let (input, rx) = mpsc::channel(16);
     let (events, mut output) = mpsc::channel(32);
     let (interrupt, interrupted) = watch::channel(0);
+    let stop = context.scope().cancellation.child_token();
+    let actions = stop.child_token();
     {
         let mut active = owner.baka.realtime.lock().unwrap();
         if active.is_some() {
@@ -109,19 +125,20 @@ pub(crate) async fn call(
         *active = Some(Link {
             id,
             input: input.clone(),
-            interrupt,
+            interrupt: interrupt.clone(),
+            actions: actions.clone(),
         });
     }
     let _active = Active(&owner);
-    let stop = context.scope().cancellation.child_token();
     let request = owner
         .services
-        .request(context.scope().identity.clone(), stop.child_token())?;
+        .request(context.scope().identity.clone(), actions)?;
     let result: Result<RealtimeUpdate, String> = async {
         let (call, setup) = if config.test {
             (
                 None,
                 Setup {
+                    interrupt,
                     model,
                     system: "Streaming Duplex Conversation!".into(),
                     bootstrap: Default::default(),
@@ -132,8 +149,15 @@ pub(crate) async fn call(
                 },
             )
         } else {
-            let (call, setup) =
-                driver::open(&owner, &request, config.backend.clone(), model).await?;
+            let (call, setup) = driver::open(
+                &owner,
+                &request,
+                config.backend.clone(),
+                model,
+                config.screen,
+                interrupt,
+            )
+            .await?;
             (Some(call), setup)
         };
         let (actions, queue) = mpsc::channel(32);
@@ -177,6 +201,7 @@ pub(crate) async fn call(
                     }
                     Event::ActivityHint(ActivityHint::Rejected(reason)) => return Err(reason),
                     Event::Closed(reason) => {
+                        request.scope().cancellation.cancel();
                         tracing::debug!(%reason,"Realtime socket closed");
                         continue;
                     }
@@ -229,4 +254,77 @@ pub(crate) async fn call(
     let update = result?;
     finished?;
     Ok(update)
+}
+
+#[tokio::test]
+async fn realtime_stop_actions_cancels_host_desktop_while_media_is_still_open() {
+    use crate::owner::baka::realtime_desktop::fixture;
+    use serde_json::json;
+    let (fx, _, mut calls) = fixture().await;
+    let request = fx.request();
+    let id = Uuid::new_v4();
+    let (input, mut media) = mpsc::channel(1);
+    let interrupt = watch::Sender::default();
+    let (mut call, _) = driver::open(
+        &fx.owner,
+        &request,
+        "mini".into(),
+        "live".into(),
+        true,
+        interrupt.clone(),
+    )
+    .await
+    .unwrap();
+    *fx.owner.baka.realtime.lock().unwrap() = Some(Link {
+        id,
+        input,
+        interrupt,
+        actions: request.scope().cancellation.clone(),
+    });
+    let press = call.tool(
+        "key",
+        "Desktop".into(),
+        json!({"steps":[{"op":"press","keys":"a"}]}),
+    );
+    let hangup = async {
+        let (_, stop, _) = calls.recv().await.unwrap();
+        assert!(!stop.is_cancelled());
+        send(
+            &fx.owner,
+            RealtimePush {
+                id,
+                command: RealtimeCommand::StopActions,
+            },
+        )
+        .await
+        .unwrap();
+        stop.cancelled().await;
+        assert!(matches!(
+            media.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        send(
+            &fx.owner,
+            RealtimePush {
+                id,
+                command: RealtimeCommand::Hangup,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(media.recv().await, Some(Input::Close)));
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(press, hangup)
+    })
+    .await
+    .unwrap();
+    assert_ne!(
+        result.unwrap().0,
+        maka_agent_facts::tool_call::ToolSettlement::Returned
+    );
+    fx.owner.baka.realtime.lock().unwrap().take();
+    call.close().await.unwrap();
+    request.finish().await.unwrap();
+    fx.shutdown().await;
 }

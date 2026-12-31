@@ -1980,6 +1980,20 @@ fn tool_write_after_model_cleanup(
     ))
 }
 
+pub(crate) fn pending_call_tool(
+    c: &Connection,
+    run: RunId,
+    operation_id: &str,
+) -> Result<Option<Fact>, StoreError> {
+    use maka_agent_facts::tool_call::call_fact_id;
+    if fact(c, run, call_fact_id("settle", operation_id))?.is_some() {
+        return Ok(None);
+    }
+    Ok(fact(c, run, call_fact_id("admit", operation_id))?
+        .map(|record| record.fact)
+        .filter(|fact| matches!(fact, Fact::CallToolAdmitted { .. })))
+}
+
 pub(crate) fn fact(
     c: &Connection,
     run: RunId,

@@ -35,6 +35,7 @@ struct Speech {
 
 #[derive(Default)]
 pub struct MiniCpmOmniFc {
+    interrupt: tokio::sync::watch::Sender<u64>,
     mode: InputMode,
     ready: bool,
     initial: String,
@@ -117,6 +118,7 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
         *self = Self {
             mode: self.mode,
             initial: setup.context(),
+            interrupt: setup.interrupt,
             ..Self::default()
         };
         setup.tools.sort_by(|a, b| a.name.cmp(&b.name));
@@ -328,6 +330,7 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
                         .entry(unit)
                         .or_default()
                         .push(ActionRequest::ToolCall {
+                            interrupt: *self.interrupt.borrow(),
                             id,
                             name: field(call, "name")?.into(),
                             arguments: call["arguments"].clone(),
@@ -352,6 +355,7 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
                 }
                 for call in self.pending.remove(&unit).into_iter().flatten() {
                     if let ActionRequest::ToolCall {
+                        interrupt,
                         id,
                         name,
                         arguments,
@@ -365,6 +369,7 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
                         };
                         if self.outstanding.insert(scoped.clone(), id).is_none() {
                             out.events.push(Event::Action(ActionRequest::ToolCall {
+                                interrupt,
                                 id: scoped,
                                 name,
                                 arguments,
@@ -379,6 +384,7 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
                     static_head: std::mem::take(&mut self.static_head),
                     initial: std::mem::take(&mut self.initial),
                     generation: self.generation + 1,
+                    interrupt: self.interrupt.clone(),
                     ..Default::default()
                 };
                 out.wait_for_eof = true;

@@ -24,6 +24,7 @@ import {
   effect,
   platform,
   reduceMotion,
+  resource,
   signal,
   Text,
   untracked,
@@ -31,9 +32,20 @@ import {
   type Signal,
 } from 'nsh';
 import type { SettingsPageInput } from '../../../../packages/plugin-sdk/src/workbench-views.js';
-import { backends, capabilities, miniUrl, realtime as live, type Backend } from './bakaRealtime';
+import {
+  backends,
+  capabilities,
+  desktopControl,
+  miniUrl,
+  realtime as live,
+  type Backend,
+} from './bakaRealtime';
 import { dictationPreferences } from './dictationPreferences';
+import { createHost, uiHost } from './host';
 import { Icon } from './Icon';
+import { createSessionPermissions, type SessionPermissions } from './sessionPermissions';
+import { settingsValue } from './settingsReply';
+import { errorText, renderText, UiError } from './text';
 import { tr } from './locale';
 import { LauncherShortcutRow, realtimeFieldTitle, ShortcutRecorder } from './QuickCommands';
 import {
@@ -70,6 +82,7 @@ export const realtimeSearch = () => [
       'Gemini Live',
       tr('Test connection and microphone'),
       tr('See screen'),
+      tr('Allow desktop control during live calls'),
     ],
   },
   {
@@ -155,6 +168,71 @@ function RealtimeShortcut(props: {
           clear={() => record(null)}
         />
       }
+    />
+  );
+}
+
+function DesktopControl() {
+  const local = createHost(uiHost);
+  const owner = signal<SessionPermissions | null>(null);
+  const screen = computed(() => prefs().screen);
+  const sessionId = resource(
+    () => live.ready() && (screen() ? 'open' : 'read'),
+    async (mode) => {
+      // Viewing a disabled switch must not create a Baka conversation.
+      if (mode === 'read')
+        return (await local.query('agent', 'bakaOutbox', { limit: 0 })).activeSessionId;
+      const id = await live.ensureSession();
+      if (!id) throw new UiError('Baka could not be opened');
+      return id;
+    },
+  );
+  effect(() => {
+    const id = sessionId.state() === 'ready' && sessionId();
+    if (!id) return;
+    const permissions = createSessionPermissions(local, id, async (method, input) =>
+      settingsValue((await local.control(method, input)).reply),
+    );
+    owner.set(permissions);
+    cleanup(() => owner.set(null));
+    void local.query('agent', 'observe', { sessionId: id }).then(
+      ({ session }) => permissions.observe(session),
+      (reason) => permissions.error.set(errorText(reason, 'Could not update permissions.')),
+    );
+  });
+  const state = computed(() => desktopControl(screen(), owner()?.snapshot() ?? null));
+  const toggle = async () => {
+    const permissions = owner();
+    const session = permissions?.snapshot();
+    if (!permissions || !session || state().disabled) return;
+    const value = !state().checked;
+    await permissions.select({
+      session,
+      settings: session.permissions,
+      capability: { name: 'desktop', value },
+    });
+    if (
+      permissions.snapshot()?.hostCapabilities?.desktop === value &&
+      !permissions.error() &&
+      live.session() === 'call' &&
+      !live.stopping()
+    )
+      await live.stop(true);
+  };
+  return (
+    <SettingsSwitch
+      label={tr('Allow desktop control during live calls')}
+      description={state().reason ?? tr('Press Esc to interrupt an action.')}
+      checked={state().checked}
+      disabled={
+        state().disabled || owner()?.pending() || live.stopping() || live.session() === 'test'
+      }
+      status={
+        sessionId.state() === 'errored'
+          ? renderText(errorText(sessionId.error(), 'Could not update permissions.'))
+          : owner()?.error()
+      }
+      onPress={() => void toggle()}
     />
   );
 }
@@ -405,6 +483,7 @@ export function BakaRealtimeSettings(props: {
               disabled={live.stopping() || live.session() === 'test'}
               onPress={() => live.change({ screen: !prefs().screen })}
             />
+            <DesktopControl />
           </If>
         </If>
         <If when={live.ready()}>
@@ -443,7 +522,7 @@ export function BakaRealtimeSettings(props: {
           />
         </If>
         <If when={error()}>
-          <SettingsProblem message={error()} />
+          <SettingsProblem message={error()} surface="group" />
         </If>
       </SettingsSection>
     </SettingsBody>
