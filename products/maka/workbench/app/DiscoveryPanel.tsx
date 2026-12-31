@@ -798,7 +798,8 @@ export function DiscoveryDialog(
         }
         throw new Error(result.reason);
       }
-      // Without the watch stream no newer revision arrives to release the switch.      if (alive && !watching()) void watch();
+      // Without the watch stream no newer revision arrives to release the switch.
+      if (alive && !watching()) void watch();
     } catch (reason) {
       if (!alive || !releaseSwitch(plan)) return;
       error.set(errorText(reason, 'Could not update the discovery plan.'));
@@ -1178,9 +1179,12 @@ export function DiscoveryDialog(
                   hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
                   focusStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
                 >
-                  <Icon name="trash" size={14} color={theme().colors.danger} />
+                  <Icon name="trash" size={14} color={floatingText().danger} />
                   <Text
-                    style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.danger }}
+                    style={{
+                      ...resolveSecondaryTextStyle(theme()),
+                      color: floatingText().danger,
+                    }}
                   >
                     {tr('Delete')}
                   </Text>

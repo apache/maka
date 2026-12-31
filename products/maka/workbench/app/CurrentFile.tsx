@@ -1841,6 +1841,8 @@ function SourceEditorView(props: {
   const theme = () => useResolvedTheme();
   const panelText = () =>
     resolveInteractiveSurfaceTextColors(theme(), 'panel', { includeSelected: true });
+  const floatingText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'floating', { includeSelected: true });
   const floatingBtnFg = () =>
     resolveButtonRecipe(theme(), { emphasis: 'default', surface: 'floating' }).foregroundColor;
   const model = props.model;
@@ -2690,17 +2692,17 @@ function SourceEditorView(props: {
               hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
               focusStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
             >
-              <Icon name="arrow" size={14} color={theme().colors.accentText} />
+              <Icon name="arrow" size={14} color={floatingText().accent} />
               <Text
                 style={{
                   ...resolveSecondaryTextStyle(theme()),
                   flex: 1,
-                  color: theme().colors.text,
+                  color: floatingText().text,
                 }}
               >
                 {tr('Go to definition')}
               </Text>
-              <Text style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.muted }}>
+              <Text style={{ ...resolveSecondaryTextStyle(theme()), color: floatingText().muted }}>
                 F12
               </Text>
             </MenuItem>
@@ -2715,17 +2717,17 @@ function SourceEditorView(props: {
               hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
               focusStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
             >
-              <Icon name="symbol" size={14} color={theme().colors.secondary} />
+              <Icon name="symbol" size={14} color={floatingText().secondary} />
               <Text
                 style={{
                   ...resolveSecondaryTextStyle(theme()),
                   flex: 1,
-                  color: theme().colors.text,
+                  color: floatingText().text,
                 }}
               >
                 {tr('Find references')}
               </Text>
-              <Text style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.muted }}>
+              <Text style={{ ...resolveSecondaryTextStyle(theme()), color: floatingText().muted }}>
                 {keymap.label('shift+f12')}
               </Text>
             </MenuItem>
@@ -2740,12 +2742,12 @@ function SourceEditorView(props: {
               hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
               focusStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
             >
-              <Icon name="plus" size={14} color={theme().colors.accentText} />
+              <Icon name="plus" size={14} color={floatingText().accent} />
               <Text
                 style={{
                   ...resolveSecondaryTextStyle(theme()),
                   flex: 1,
-                  color: theme().colors.text,
+                  color: floatingText().text,
                 }}
               >
                 {tr('Add review note')}
@@ -2768,9 +2770,9 @@ function SourceEditorView(props: {
             hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
             focusStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
           >
-            <Icon name="copy" size={14} color={theme().colors.secondary} />
+            <Icon name="copy" size={14} color={floatingText().secondary} />
             <Text
-              style={{ ...resolveSecondaryTextStyle(theme()), flex: 1, color: theme().colors.text }}
+              style={{ ...resolveSecondaryTextStyle(theme()), flex: 1, color: floatingText().text }}
             >
               {tr('Copy captured file')}
             </Text>

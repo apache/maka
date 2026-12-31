@@ -42,6 +42,7 @@ import {
   SearchClearButton,
   SegmentedControl,
   StatusDot as MakaStatusDot,
+  darkBackground,
   dropdownMotionConfig,
   layeredColor,
   resolveControlStyle,
@@ -2799,8 +2800,15 @@ export function SessionAutomationsBadge(props: { sessionId: string; open(): void
 
 export function Automations(props: AutomationsProps) {
   const theme = () => useResolvedTheme();
-  const panelText = () =>
-    resolveInteractiveSurfaceTextColors(theme(), 'panel', { includeSelected: true });
+  const leftColumnBg = () =>
+    darkBackground(theme().surfaces.canvas.background) !== theme().dark
+      ? theme().surfaces.group.background
+      : theme().surfaces.canvas.background;
+  const leftColumnText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'panel', {
+      includeSelected: true,
+      backdrop: leftColumnBg(),
+    });
   const host = useHost();
   const localTz = localTimeZone();
   const tasks = signal<AgentScheduledSummary[]>([]);
@@ -3520,7 +3528,7 @@ export function Automations(props: AutomationsProps) {
               minHeight: 0,
               borderRightWidth: split() ? theme().geometry.lineWidth : 0,
               borderRightColor: theme().colors.lineSoft,
-              backgroundColor: theme().surfaces.canvas.background,
+              backgroundColor: leftColumnBg(),
             }}
           >
             <View style={{ padding: 12, gap: 10 }}>
@@ -3838,6 +3846,7 @@ export function Automations(props: AutomationsProps) {
                         }
                         emphasis={active() ? 'bare' : 'subtle'}
                         surface="panel"
+                        backdrop={leftColumnBg()}
                         style={{
                           flex: 1,
                           minWidth: 0,
@@ -3866,7 +3875,9 @@ export function Automations(props: AutomationsProps) {
                             style={[
                               {
                                 ...resolveReadingTextStyle(theme()),
-                                color: finished() ? panelText().secondary : panelText().text,
+                                color: finished()
+                                  ? leftColumnText().secondary
+                                  : leftColumnText().text,
                                 fontWeight: active() ? FONT_WEIGHTS.medium : undefined,
                                 flex: 1,
                                 minWidth: 0,
@@ -3882,7 +3893,7 @@ export function Automations(props: AutomationsProps) {
                           style={[
                             {
                               ...resolveSecondaryTextStyle(theme()),
-                              color: panelText().secondary,
+                              color: leftColumnText().secondary,
                               paddingLeft: 15,
                             },
                             { numberOfLines: 1, textOverflow: 'ellipsis' },
@@ -3897,10 +3908,10 @@ export function Automations(props: AutomationsProps) {
                               paddingLeft: 15,
                               color:
                                 statusLine().tone === 'danger'
-                                  ? panelText().danger
+                                  ? leftColumnText().danger
                                   : statusLine().tone === 'accent'
-                                    ? panelText().accent
-                                    : panelText().muted,
+                                    ? leftColumnText().accent
+                                    : leftColumnText().muted,
                             },
                             { numberOfLines: 1, textOverflow: 'ellipsis' },
                           ]}
@@ -4031,6 +4042,7 @@ export function Automations(props: AutomationsProps) {
                           onPress={() => guardDirty(() => props.openConversation(task().sessionId))}
                           emphasis="subtle"
                           surface="panel"
+                          backdrop={leftColumnBg()}
                           style={{
                             minHeight: 0,
                             flexDirection: 'row',
@@ -4056,8 +4068,8 @@ export function Automations(props: AutomationsProps) {
                                 {
                                   ...resolveReadingTextStyle(theme()),
                                   color: isFinishedStatus(task().status)
-                                    ? panelText().secondary
-                                    : panelText().text,
+                                    ? leftColumnText().secondary
+                                    : leftColumnText().text,
                                   flex: 1,
                                   minWidth: 0,
                                 },
@@ -4070,7 +4082,7 @@ export function Automations(props: AutomationsProps) {
                               style={[
                                 {
                                   ...resolveSecondaryTextStyle(theme()),
-                                  color: panelText().secondary,
+                                  color: leftColumnText().secondary,
                                 },
                                 { numberOfLines: 1, textOverflow: 'ellipsis' },
                               ]}
@@ -4083,10 +4095,10 @@ export function Automations(props: AutomationsProps) {
                                   ...resolveSecondaryTextStyle(theme()),
                                   color:
                                     statusLine().tone === 'danger'
-                                      ? panelText().danger
+                                      ? leftColumnText().danger
                                       : statusLine().tone === 'accent'
-                                        ? panelText().accent
-                                        : panelText().muted,
+                                        ? leftColumnText().accent
+                                        : leftColumnText().muted,
                                 },
                                 { numberOfLines: 2, textOverflow: 'ellipsis' },
                               ]}

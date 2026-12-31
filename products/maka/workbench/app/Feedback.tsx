@@ -982,6 +982,8 @@ export function RegionEmptyError(props: {
                   borderColor: fb().oppositePolarity ? fb().borderColor : theme().colors.line,
                   backgroundColor: fb().containerBg,
                 }}
+                hoverStyle={{ backgroundColor: fb().hoverBackgroundColor }}
+                activeStyle={{ backgroundColor: fb().pressBackgroundColor }}
                 focusStyle={resolveFocusRingStyle(theme())}
                 disabledStyle={resolveDisabledStyle(theme())}
               >

@@ -969,7 +969,11 @@ export function PullRequestTab(props: {
               />
             }
           >
-            <Scroll style={{ flex: 1, minHeight: 0 }}>
+            <Scroll
+              contentOffset={place.start()}
+              onScroll={({ offset }) => place.keep(offset)}
+              style={{ flex: 1, minHeight: 0 }}
+            >
               <View
                 style={{
                   width: '100%',

@@ -63,6 +63,8 @@ import { installWorkbenchLocaleCatalog } from '../../../app/localeCatalog';
 installWorkbenchLocaleCatalog();
 
 import { StatusDot as AutomationStatusDot } from '../../../app/Automations';
+import { DiscoveryDialog } from '../../../app/DiscoveryPanel';
+import type { Host } from '../../../app/host';
 import { CurrentDiff, type CurrentDiffModel } from '../../../app/CurrentDiff';
 import { workspacePathFromUtf8 } from '../../../app/currentDiffState';
 import {
@@ -686,7 +688,219 @@ function Pr14Wave10Harness() {
   );
 }
 
-const windowed = Boolean((host.params as Record<string, unknown> | undefined)?.windowed);
+function DiscoveryWatchDisconnectHarness() {
+  const theme = computed(() =>
+    resolveTheme({
+      look: presetLooks.default,
+      environment: { systemColorScheme: 'light', os: platform.os, idiom: platform.idiom },
+    }),
+  );
+  const runtime = makeRuntime(theme);
+  const watchCount = signal(0);
+  const controlLog = signal<string[]>([]);
+  let currentRevision = 1;
+  let currentStatus: 'active' | 'paused' = 'active';
+  let liveStreamNotify: (() => void) | null = null;
+
+  let deleted = false;
+  const buildSummary = () => ({
+    id: 'plan-1',
+    revision: currentRevision,
+    title: 'Nightly Discovery',
+    sessionId: 'sess-disc',
+    workspacePath: '/workspace',
+    schedule: { kind: 'interval', everySeconds: 1800, cadence: 'fixed' },
+    timezone: 'UTC',
+    startsNewSession: true,
+    script: false,
+    approved: true,
+    status: currentStatus,
+    backgroundFollowup: false,
+    nextFireAt: null,
+    lastFireAt: null,
+    lastOutcome: null,
+    fireCount: 0,
+    createdAt: 1000,
+    updatedAt: 1000,
+    pendingFire: null,
+    lastError: null,
+  });
+
+  const buildDetail = () => ({
+    revision: currentRevision,
+    timezone: 'UTC',
+    misfire: 'skip',
+    approved: true,
+    pendingFire: null,
+    task: {
+      id: 'plan-1',
+      title: 'Nightly Discovery',
+      intent: { kind: 'text', body: 'Scan build regressions' },
+      schedule: { kind: 'interval', everySeconds: 1800, startAt: 1000, cadence: 'fixed' },
+      effect: {
+        kind: 'discovery',
+        target: {
+          sessionId: 'sess-disc',
+          workspace: '/workspace',
+          permissions: { access: 'workspace' },
+          boundaryRevision: 1,
+          binding: null,
+        },
+        model: { connectionId: 'conn-1', modelId: 'claude-sonnet' },
+        thinkingLevel: null,
+        workerTools: 'read_only',
+      },
+      status: currentStatus,
+      nextFireAt: null,
+      lastFireAt: null,
+      fireCount: 0,
+      createdBy: { kind: 'user' },
+      createdAt: 1000,
+      updatedAt: 1000,
+      runs: [],
+      lastError: null,
+    },
+  });
+
+  const buildPage = () => ({
+    kind: 'page',
+    revision: currentRevision,
+    tasks: deleted ? [] : [buildSummary()],
+    nextCursor: null,
+    counts: {
+      active: !deleted && currentStatus === 'active' ? 1 : 0,
+      paused: !deleted && currentStatus === 'paused' ? 1 : 0,
+      finished: 0,
+      clearableFinished: 0,
+      total: deleted ? 0 : 1,
+    },
+  });
+
+  const stubHost = {
+    rootId: 'local',
+    subscribe: async (_domain: string, method: string) => {
+      if (method !== 'watchSchedules') {
+        return { next: async () => null, close: async () => {} };
+      }
+      const attempt = watchCount() + 1;
+      watchCount.set(attempt);
+      let step = 0;
+      let closed = false;
+      return {
+        next: async () => {
+          if (closed) return null;
+          if (attempt === 1) {
+            // First stream delivers initial revision 1 and immediately disconnects on next poll.
+            if (step === 0) {
+              step = 1;
+              return buildPage();
+            }
+            return null;
+          }
+          // Restarted watch stream delivers current revision immediately and waits for future updates.
+          if (step === 0) {
+            step = 1;
+            return buildPage();
+          }
+          await new Promise<void>((resolve) => {
+            liveStreamNotify = resolve;
+          });
+          if (closed) return null;
+          return buildPage();
+        },
+        close: async () => {
+          closed = true;
+          liveStreamNotify?.();
+        },
+      };
+    },
+    query: async (_domain: string, method: string, input?: Record<string, unknown>) => {
+      if (method === 'schedules' && input?.kind === 'get') {
+        return { kind: 'task', detail: deleted ? null : buildDetail() };
+      }
+      if (method === 'schedules' && input?.kind === 'preview_discovery') {
+        return { kind: 'discovery_tools', names: [], groups: {}, approvedNames: [] };
+      }
+      if (method === 'schedules') {
+        return buildPage();
+      }
+      if (method === 'model') {
+        return {
+          kind: 'ready',
+          choice: {
+            label: 'Claude Sonnet',
+            providerId: 'anthropic',
+            sourceName: 'Direct',
+            selection: { connectionId: 'conn-1', modelId: 'claude-sonnet' },
+            thinkingLevels: [],
+          },
+        };
+      }
+      return {};
+    },
+    control: async (_kind: string, input?: Record<string, unknown>) => {
+      const action = String(input?.kind ?? '');
+      controlLog.set([...controlLog(), action]);
+      if (action === 'pause') {
+        currentStatus = 'paused';
+        currentRevision += 1;
+      } else if (action === 'resume') {
+        currentStatus = 'active';
+        currentRevision += 1;
+      } else if (action === 'delete') {
+        deleted = true;
+        currentRevision += 1;
+      }
+      liveStreamNotify?.();
+      liveStreamNotify = null;
+      return {
+        operationId: 'op-' + currentRevision,
+        reply: {
+          receipt: {
+            kind: 'recorded',
+            outcome: {
+              kind: 'returned',
+              result: { kind: 'success', value: { kind: 'ok' } },
+            },
+          },
+        },
+      };
+    },
+  } as unknown as Host;
+
+  return (
+    <MakaUiProvider runtime={runtime}>
+      <View
+        testID="discovery-watch-root"
+        style={{
+          flex: 1,
+          minHeight: 0,
+          padding: 12,
+          gap: 8,
+          backgroundColor: theme().surfaces.panel.background,
+        }}
+      >
+        <Text testID="discovery-watch-probe">
+          {`watches:${watchCount()}|controls:${controlLog().join(',') || 'none'}`}
+        </Text>
+        <DiscoveryDialog
+          host={stubHost}
+          sessionId="sess-disc"
+          openWorker={() => {}}
+          chooseModel={() => {}}
+          close={() => {}}
+          attach={() => {}}
+          header={(action) => <View style={{ flexDirection: 'row' }}>{action}</View>}
+          workspace
+        />
+      </View>
+    </MakaUiProvider>
+  );
+}
+
+const params = (host.params as Record<string, unknown> | undefined) ?? {};
+const windowed = Boolean(params.windowed);
+const scenario = params.scenario;
 
 mount(() => (
   <ErrorBoundary
@@ -696,15 +910,22 @@ mount(() => (
       </View>
     )}
   >
-    <If when={windowed} else={<Pr14Wave10Harness />}>
-      <Window
-        id="main"
-        title="Maka Wave 10 Migration Harness"
-        defaultSize={{ width: 1360, height: 900 }}
-        defaultPosition="center"
-      >
-        <Pr14Wave10Harness />
-      </Window>
+    <If
+      when={scenario === 'discovery-watch'}
+      else={
+        <If when={windowed} else={<Pr14Wave10Harness />}>
+          <Window
+            id="main"
+            title="Maka Wave 10 Migration Harness"
+            defaultSize={{ width: 1360, height: 900 }}
+            defaultPosition="center"
+          >
+            <Pr14Wave10Harness />
+          </Window>
+        </If>
+      }
+    >
+      <DiscoveryWatchDisconnectHarness />
     </If>
   </ErrorBoundary>
 ));

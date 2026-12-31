@@ -2773,5 +2773,65 @@ test('PR 14 Wave 10 WCAG matrix: Feedback surfaces, QuickLauncher/Discovery/Auto
         }
       }
     }
+
+    // 5. Wave 10 R1 P1: Automations left column polarity isolation + normal/Room task rows across 40 themes
+    const autoLeftBg =
+      darkBackground(theme.surfaces.canvas.background) !== theme.dark
+        ? theme.surfaces.group.background
+        : theme.surfaces.canvas.background;
+    if (expectedCanvas) {
+      assert.equal(
+        darkBackground(autoLeftBg),
+        false,
+        `${label}: Automations left column must stay light on Paper Light dark sidebar`,
+      );
+    }
+    const autoLeftText = resolveInteractiveSurfaceTextColors(theme, 'panel', {
+      includeSelected: true,
+      backdrop: autoLeftBg,
+    });
+    for (const [st, bg] of [
+      ['rest', autoLeftText.restBg],
+      ['hover', autoLeftText.hoverBg],
+      ['press', autoLeftText.pressBg],
+      ['selected', autoLeftText.selectedBg],
+    ]) {
+      for (const [role, fg] of [
+        ['text', autoLeftText.text],
+        ['secondary', autoLeftText.secondary],
+        ['muted', autoLeftText.muted],
+        ['accent', autoLeftText.accent],
+        ['danger', autoLeftText.danger],
+      ]) {
+        assert.ok(
+          contrast(fg, bg) >= minText,
+          `${label}: Automations left-column ${role} on ${st} (${contrast(fg, bg).toFixed(2)} < ${minText})`,
+        );
+      }
+    }
+
+    // 6. Wave 10 R1 P1: RegionEmptyError Button explicit rest/hover/press contrast on panel & chrome
+    for (const surface of ['panel', 'chrome']) {
+      for (const tone of ['info', 'warning', 'danger']) {
+        const fb = resolveFeedbackSurfaceRecipe(theme, surface, tone);
+        const restBg = fb.containerBg;
+        const hoverBg = resolveOpaqueLayer(fb.hoverBackgroundColor, restBg);
+        const pressBg = resolveOpaqueLayer(fb.pressBackgroundColor, restBg);
+        for (const [st, bg] of [
+          ['rest', restBg],
+          ['hover', hoverBg],
+          ['press', pressBg],
+        ]) {
+          assert.ok(
+            contrast(fb.actionPrimaryColor, bg) >= minText,
+            `${label}: RegionEmptyError(${surface},${tone}) primary button on ${st} (${contrast(fb.actionPrimaryColor, bg).toFixed(2)} < ${minText})`,
+          );
+          assert.ok(
+            contrast(fb.actionSecondaryColor, bg) >= minText,
+            `${label}: RegionEmptyError(${surface},${tone}) secondary button on ${st} (${contrast(fb.actionSecondaryColor, bg).toFixed(2)} < ${minText})`,
+          );
+        }
+      }
+    }
   }
 });

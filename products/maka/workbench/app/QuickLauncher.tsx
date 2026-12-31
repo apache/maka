@@ -1746,16 +1746,16 @@ export function Launcher(props: {
                               filled={active()}
                               color={
                                 destructive()
-                                  ? theme().colors.danger
+                                  ? floatingText().danger
                                   : active()
-                                    ? theme().colors.text
-                                    : theme().colors.secondary
+                                    ? floatingText().text
+                                    : floatingText().secondary
                               }
                             />
                             <Text
                               style={{
                                 ...resolveMenuDetailTextStyle(theme()),
-                                color: destructive() ? theme().colors.danger : theme().colors.text,
+                                color: destructive() ? floatingText().danger : floatingText().text,
                                 flex: 1,
                                 minWidth: 0,
                               }}

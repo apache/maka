@@ -47,6 +47,13 @@ impl Pr14MigrationTestHost {
 }
 
 fn start_pr14_migration_fixture(idiom: Idiom) -> nsh_testing::Headless {
+    start_pr14_migration_fixture_with_scenario(idiom, None)
+}
+
+fn start_pr14_migration_fixture_with_scenario(
+    idiom: Idiom,
+    scenario: Option<&str>,
+) -> nsh_testing::Headless {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut registry = maka_workbench::bindings::ui_registry();
     registry.value("host", || Instance::new(Pr14MigrationTestHost));
@@ -77,6 +84,14 @@ fn start_pr14_migration_fixture(idiom: Idiom) -> nsh_testing::Headless {
         ui_sets: sets,
         ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
     };
+    if let Some(name) = scenario {
+        let mut params = serde_json::Map::new();
+        params.insert(
+            "scenario".into(),
+            nsh_engine::JsonValue::String(name.into()),
+        );
+        config.host.set_params(params);
+    }
     nsh_testing::Headless::start(config).unwrap()
 }
 
@@ -273,4 +288,45 @@ fn pr14_wave10_terminal_idiom_renders_and_live_rethemes_without_shadows() {
         probe.contains("topHighlight:none"),
         "Terminal mode must strip top highlight shadows: {probe}"
     );
+}
+
+#[test]
+fn pr14_wave10_discovery_switch_restarts_disconnected_watch_and_releases_lock() {
+    let mut app =
+        start_pr14_migration_fixture_with_scenario(Idiom::Desktop, Some("discovery-watch"));
+    app.wait_for("id:discovery-watch-root").unwrap();
+
+    // 1. Initial watch stream delivers plan at rev 1 and disconnects
+    app.wait_for("text:Nightly Discovery").unwrap();
+    app.wait_for("text:Status updates disconnected. Refresh to reconnect.")
+        .unwrap();
+    app.wait_for("text:watches:1|controls:none").unwrap();
+
+    // 2. Toggle switch while disconnected -> must restart watch(), receive rev 2, and release pressedSwitch
+    app.press("label:Pause").unwrap();
+    app.wait_for("text:watches:2|controls:pause").unwrap();
+    app.wait_for("label:Resume").unwrap();
+
+    // 3. Follow-up switch toggle, Check now, Edit, and Delete all succeed without being stuck by pressedSwitch
+    app.press("label:Resume").unwrap();
+    app.wait_for("text:watches:2|controls:pause,resume")
+        .unwrap();
+    app.wait_for("label:Pause").unwrap();
+
+    app.press("label:Check now").unwrap();
+    app.wait_for("text:watches:2|controls:pause,resume,trigger_now")
+        .unwrap();
+
+    app.press("label:Edit plan").unwrap();
+    app.wait_for("text:Investigation direction").unwrap();
+    app.press("label:Cancel").unwrap();
+    app.wait_for("label:Edit plan").unwrap();
+
+    app.press("label:More").unwrap();
+    app.wait_for("label:Delete").unwrap();
+    app.press("label:Delete").unwrap();
+    app.wait_for("text:Delete this plan?").unwrap();
+    app.press("label:Delete").unwrap();
+    app.wait_for("text:watches:2|controls:pause,resume,trigger_now,delete")
+        .unwrap();
 }
