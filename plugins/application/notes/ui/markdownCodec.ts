@@ -677,7 +677,7 @@ function serializeTable(node: RichDocNode): string {
   const matrix = rows.map((row) =>
     (row.content ?? []).map((cell) =>
       (cell.content ?? [])
-        .map((p) => serializeInline(p.content))
+        .map((block) => serializeInline(block.type === 'image' ? [block] : block.content))
         .join(' ')
         .replace(/\\?\|/g, '\\|')
         .trim(),
