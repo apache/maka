@@ -2415,3 +2415,38 @@ fn role_select_refreshes_roles_and_clears_project_role_on_workspace_switch() {
     app.wait_for("text:workspace:/tmp/project-a").unwrap();
     app.wait_for("text:selected:maka-regular").unwrap();
 }
+
+#[test]
+fn sidebar_project_folded_from_its_covering_name_keeps_that_name_in_place() {
+    const OPEN: &str = "role:button[Collapse Maka]";
+    const FOLDED: &str = "role:button[Expand Maka]";
+    let top = |app: &nsh_testing::Headless, row: &str| {
+        app.screen().layout(row).unwrap().unwrap().bounds.origin.y
+    };
+
+    let mut app = fixture_app("tests/fixtures/sidebar-row-stability.tsx");
+    app.wait_for("text:Alpha review").unwrap();
+    app.send_host_event("long-projects", serde_json::Value::Null)
+        .unwrap();
+    app.wait_for("text:Maka 5").unwrap();
+    app.wheel("text:Maka 5", point(px(0.0), px(500.0))).unwrap();
+    assert!(app.settle());
+    app.wait_for("text:Maka 12").unwrap();
+    let covering = top(&app, OPEN);
+    let scrolled = top(&app, "text:Maka 12");
+    assert!(covering < scrolled && scrolled < covering + px(200.0));
+
+    app.press(OPEN).unwrap();
+    app.wait_for(FOLDED).unwrap();
+    assert!(app.settle());
+    assert_eq!(top(&app, FOLDED), covering);
+    let next = top(&app, "role:button[Collapse Website]");
+    assert!(covering < next && next < covering + px(100.0));
+
+    app.press(FOLDED).unwrap();
+    app.wait_for(OPEN).unwrap();
+    assert!(app.settle());
+    assert_eq!(top(&app, OPEN), covering);
+    let first = top(&app, "text:Maka 0");
+    assert!(covering < first && first < covering + px(100.0));
+}

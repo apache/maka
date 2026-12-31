@@ -1452,11 +1452,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     const next = new Set(collapsed());
     const folds = !next.delete(key);
     if (folds) next.add(key);
-    const covering = folds && untracked(coveringGroup) === key;
+    const heading = `group:${key}`;
+    const covering = folds && untracked(coveringGroup) === heading;
     collapsed.set(next);
     // Its rows above the view are gone: keep the pressed name where it is.
     if (covering)
-      list?.scrollToIndex({ index: untracked(rowIds).indexOf(`group:${key}`), animated: false });
+      list?.scrollToIndex({ index: untracked(rowIds).indexOf(heading), animated: false });
   };
   const showLoadingMore = delayed(() => browser.loading() && rowIds().length > 0, LOADING_DELAY_MS);
   let selectSequence = 0;
