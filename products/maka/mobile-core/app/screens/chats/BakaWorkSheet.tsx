@@ -66,6 +66,7 @@ import {
   Icon,
   InsetGroup,
   StatusDot,
+  glassContentPressStyle,
   glassSurfaceStyle,
   useLiquidGlass,
 } from '../../ui';
@@ -198,6 +199,7 @@ export function BakaTaskButton(props: { groups: BakaWorkGroups; onPress: () => v
     <Button
       testID="baka-tasks"
       accessibilityLabel={[tr('Tasks'), fullSummary(), lead()?.title].filter(Boolean).join(' · ')}
+      activeStyle={glassContentPressStyle()}
       onPress={props.onPress}
       style={{
         ...glassSurfaceStyle(spacing.pillRadius, { interactive: true }),

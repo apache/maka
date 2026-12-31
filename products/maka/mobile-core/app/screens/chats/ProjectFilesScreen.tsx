@@ -325,8 +325,8 @@ export function ProjectFilesScreen(props: {
       title={workspaceName ?? tr('Workspace')}
       headerBackTitle={tr('Changes')}
       hidesBottomBarWhenPushed
-      headerTransparent
-      headerBackgroundOnScroll
+      headerTransparent={platform.os !== 'android'}
+      headerBackgroundOnScroll={platform.os !== 'android'}
       headerShadowVisible={false}
       header={
         <ScreenHeader

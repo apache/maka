@@ -17,7 +17,17 @@
  * under the License.
  */
 
-import { platform, cleanup, computed, effect, Scroll, signal, View, token } from 'nsh';
+import {
+  platform,
+  cleanup,
+  computed,
+  effect,
+  safeAreaInsets,
+  Scroll,
+  signal,
+  View,
+  token,
+} from 'nsh';
 import { MenuButton, NavPage, type MenuButtonItem } from 'nsh/base';
 import { pathLabel, type SavedHostItem } from '../../bridge';
 import { languagePreferenceBusy, languagePreferenceError, tr } from '../../locale';
@@ -111,6 +121,7 @@ export function SettingsRootScreen(props: {
   onOpenServer(): void;
   onOpenComputer: (rootId: string) => void;
 }) {
+  const insets = safeAreaInsets();
   const defaultModels = signal<Record<string, string>>({});
   const connectionKey = computed(() =>
     JSON.stringify(
@@ -199,8 +210,8 @@ export function SettingsRootScreen(props: {
       style={{ flex: 1 }}
       title={platform.os === 'ios' ? tr('Me') : tr('Settings')}
       headerLargeTitle
-      headerTransparent
-      headerBackgroundOnScroll
+      headerTransparent={platform.os !== 'android'}
+      headerBackgroundOnScroll={platform.os !== 'android'}
       headerShadowVisible={false}
       header={<ScreenHeader title={tr('Settings')} large />}
     >
@@ -209,6 +220,8 @@ export function SettingsRootScreen(props: {
           style={{ flex: 1 }}
           contentStyle={{
             paddingTop: 12,
+            paddingLeft: platform.os === 'android' ? insets().left : undefined,
+            paddingRight: platform.os === 'android' ? insets().right : undefined,
             paddingBottom: props.bottomPadding,
           }}
         >

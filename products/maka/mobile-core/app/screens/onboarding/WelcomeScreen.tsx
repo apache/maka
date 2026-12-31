@@ -61,7 +61,7 @@ export function WelcomeScreen(props: {
     <NavPage
       style={{ flex: 1 }}
       title={props.onCloseModal ? tr('Add Computer') : ''}
-      headerTransparent
+      headerTransparent={platform.os !== 'android'}
       headerShadowVisible={false}
       headerLeft={isAvailable ? closeButton() : undefined}
       headerRight={isAvailable && !props.onCloseModal ? <LanguageHeaderButton /> : undefined}
@@ -80,7 +80,7 @@ export function WelcomeScreen(props: {
         style={{ flex: 1, backgroundColor: token('canvas') }}
         contentStyle={{
           flexGrow: 1,
-          paddingTop: isAvailable ? insets().top + 52 : 16,
+          paddingTop: isAvailable && platform.os !== 'android' ? insets().top + 52 : 16,
           paddingBottom: Math.max(insets().bottom, 20) + 12,
           paddingLeft: Math.max(insets().left, spacing.pageX + 4),
           paddingRight: Math.max(insets().right, spacing.pageX + 4),

@@ -1926,7 +1926,8 @@ export function ChatListScreen(props: {
     setSessionSearchQuery('');
   };
   const compactEmpty = () =>
-    (platform.os === 'ios' && hasFilters()) || (searchAvailable() && keyboardFrame().height > 0);
+    (platform.os === 'ios' && hasFilters()) ||
+    ((platform.os === 'android' || searchAvailable()) && keyboardFrame().height > 0);
   const emptyAction = () => {
     if (unreadView() && !sessionSearchQuery().trim() && !projects.selected()) return;
     if (hasFilters()) return { title: tr('Clear'), run: clearFilters };
@@ -2182,8 +2183,8 @@ export function ChatListScreen(props: {
       style={{ flex: 1 }}
       title={title()}
       headerLargeTitle={!selection.editingLayout()}
-      headerTransparent
-      headerBackgroundOnScroll
+      headerTransparent={platform.os !== 'android'}
+      headerBackgroundOnScroll={platform.os !== 'android'}
       headerShadowVisible={false}
       ios={{
         headerLeftItems: headerLeftItems(),
@@ -2354,6 +2355,8 @@ export function ChatListScreen(props: {
           contentStyle={{
             flexGrow: hasAnySessions() ? 0 : 1,
             paddingTop: 8,
+            paddingLeft: platform.os === 'android' ? insets().left : undefined,
+            paddingRight: platform.os === 'android' ? insets().right : undefined,
             paddingBottom: bottomPadding(),
           }}
         >

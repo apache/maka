@@ -5502,6 +5502,7 @@ export function ChatScreen(
     const footerHeight = signal(0);
     const contentHeight = signal(0);
     const scrollY = signal(0);
+    const pastStart = signal(false);
     const firstPending = () => (choices().length ? choiceAnchor() : deckAnchor());
     // Footer children report positions relative to the footer, not to the List.
     const footerTop = () => contentHeight() - transcriptBottom() - tailGap() - footerHeight();
@@ -5573,6 +5574,19 @@ export function ChatScreen(
             pointerEvents: 'box-none',
           }}
         >
+          <If when={platform.os === 'android'}>
+            <View
+              style={{
+                position: 'absolute',
+                top: 0,
+                left: 0,
+                right: 0,
+                bottom: keyboardHeight() > 0 ? 0 : -insets().bottom,
+                pointerEvents: 'none',
+                backgroundColor: token('canvas'),
+              }}
+            />
+          </If>
           <If when={!selection.active()} else={<MessageSelectionBar selection={selection} />}>
             {dock.children}
           </If>
@@ -5713,7 +5727,8 @@ export function ChatScreen(
             transcriptOffset = offset.y;
             stroke?.scroll(offset.y);
             if (ctrl.isRoom() && !openedTranscript) return;
-            if (props.bakaHome || fontScale() >= 2) scrollY.set(offset.y);
+            if (props.bakaHome) scrollY.set(offset.y);
+            if (platform.os === 'android' || fontScale() >= 2) pastStart.set(offset.y > 1);
             const end = contentSize.height - size.height;
             folded.set(reading.move(folded(), delta.y, offset.y, contentSize.height, size.height));
             const nearEnd = end - offset.y <= 64;
@@ -6266,12 +6281,12 @@ export function ChatScreen(
                         !ctrl.forking() &&
                         (folded() ||
                           !subtitleLine() ||
-                          (fontScale() >= 2 &&
+                          ((platform.os === 'android' || fontScale() >= 2) &&
                             !props.bakaHome &&
                             !ctrl.isRoom() &&
                             !pending &&
                             !side() &&
-                            scrollY() > 1))
+                            pastStart()))
                           ? 0
                           : 1,
                       ...glassSurfaceStyle(spacing.pillRadius),
@@ -6433,6 +6448,7 @@ export function ChatScreen(
                   {(target) => (
                     <Button
                       testID="chat-unread-worker"
+                      activeStyle={glassContentPressStyle()}
                       accessibilityLabel={
                         tr('Agent') + ' · ' + tr('New messages: {count}', { count: target().count })
                       }
@@ -6684,7 +6700,13 @@ export function ChatScreen(
                     title={tr('Model')}
                     items={modelMenuItems()}
                     onSelect={({ id }) => handleSelectModel(id)}
-                    style={{ maxWidth: 220, flexShrink: 1 }}
+                    style={{
+                      maxWidth: 220,
+                      minHeight: spacing.rowMinHeight,
+                      justifyContent: 'center',
+                      flexShrink: 1,
+                      opacity: modelLocked() ? 0.5 : 1,
+                    }}
                   >
                     <View
                       style={{
@@ -6708,6 +6730,7 @@ export function ChatScreen(
                       >
                         {currentModelLabel()}
                       </Text>
+                      <Icon name="chevronDown" size={12} color={token('glass-muted')} />
                     </View>
                   </MenuButton>
                 </View>

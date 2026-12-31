@@ -32,6 +32,7 @@ import {
   computed,
   createMotion,
   effect,
+  fontScale,
   keyboardFrame,
   lifecycle,
   nativeComponent,
@@ -190,7 +191,7 @@ import {
 } from './state/sessions';
 import { motion, spacing, type } from './theme/tokens';
 import { replaceMemberRoutes } from './state/bakaWorkItems';
-import { ActionButton, BannerNotice, ScreenHeader } from './ui';
+import { ActionButton, BannerNotice, Button, ScreenHeader } from './ui';
 
 type OnboardingRoute =
   | { name: 'networkLog'; volume?: string }
@@ -489,9 +490,14 @@ function MainTabShell() {
 
   const insets = safeAreaInsets();
 
-  // Large-title scroll views already adjust for the bar and its accessory.
+  const tabHeight = () =>
+    Math.max(spacing.tabBarHeight, type.footnote.lineHeight * fontScale() + 16);
   const rootBottomPadding = () =>
-    nativeTabs ? 16 : insets().bottom + (selectingChats() ? 16 : spacing.tabBarClearance);
+    nativeTabs
+      ? 16
+      : insets().bottom +
+        (selectingChats() || keyboardFrame().height ? 0 : tabHeight()) +
+        spacing.pageX;
 
   const tabItems = (): TabBarItem[] => {
     const pending = nativeTabs ? 0 : totalPendingCount();
@@ -1743,7 +1749,11 @@ function MainTabShell() {
       <NavStack state={settingsNav} style={tabStyle(2)}>
         {settingsPage}
       </NavStack>
-      <If when={!selectingChats() && stacks[activeTab()].routes().length === 1}>
+      <If
+        when={
+          !selectingChats() && !keyboardFrame().height && stacks[activeTab()].routes().length === 1
+        }
+      >
         <View
           testID="main-tab-bar"
           style={{
@@ -1751,7 +1761,10 @@ function MainTabShell() {
             left: 0,
             right: 0,
             bottom: 0,
-            height: 54,
+            height: tabHeight() + insets().bottom,
+            paddingBottom: insets().bottom,
+            paddingLeft: insets().left,
+            paddingRight: insets().right,
             backgroundColor: token('surface'),
             borderTopWidth: 0.5,
             borderTopColor: token('separator'),
@@ -1762,13 +1775,13 @@ function MainTabShell() {
         >
           <Each of={tabItems()} key={(item) => item.title}>
             {(item, index) => (
-              <View
-                role="button"
-                accessibilityLabel={item().title}
+              <Button
+                accessibilityState={{ selected: activeTab() === index() }}
+                accessibilityLabel={[item().title, item().badge].filter(Boolean).join(', ')}
                 onPress={() => handleTabChange(index())}
                 style={{
                   flex: 1,
-                  minHeight: 44,
+                  height: tabHeight(),
                   alignItems: 'center',
                   justifyContent: 'center',
                   flexDirection: 'row',
@@ -1779,7 +1792,8 @@ function MainTabShell() {
                   style={{
                     ...type.footnote,
                     fontWeight: activeTab() === index() ? '600' : '400',
-                    color: activeTab() === index() ? token('primary') : token('muted-foreground'),
+                    color:
+                      activeTab() === index() ? token('glass-accent') : token('muted-foreground'),
                   }}
                 >
                   {item().title}
@@ -1789,13 +1803,13 @@ function MainTabShell() {
                     style={{
                       ...type.caption,
                       fontWeight: '700',
-                      color: token('primary'),
+                      color: token('glass-accent'),
                     }}
                   >
                     {item().badge}
                   </Text>
                 </If>
-              </View>
+              </Button>
             )}
           </Each>
         </View>
@@ -1965,10 +1979,12 @@ function ToastOverlay() {
         top: 0,
         alignItems: 'center',
         paddingTop: insets().top + 8,
+        paddingLeft: Math.max(insets().left, spacing.pageX),
+        paddingRight: Math.max(insets().right, spacing.pageX),
         pointerEvents: 'box-none',
       }}
     >
-      <ToastStack placement="topCenter" style={{ width: 320 }}>
+      <ToastStack placement="topCenter" style={{ width: 320, maxWidth: '100%' }}>
         <If when={currentToastMessage()}>
           <Toast
             onDismissRequest={dismissToast}
