@@ -17,9 +17,30 @@
  * under the License.
  */
 
+use crate::durable::FactId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use uuid::Uuid;
+
+pub fn operation_uuid(execution: &crate::durable::ExecutionIdentity, operation_id: &str) -> Uuid {
+    let bytes = serde_json::to_vec(&(execution, operation_id)).expect("Host tool identity");
+    let digest = Sha256::digest(bytes);
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    // A deterministic nonnil UUID in the native Agent's actual caller namespace.
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+pub fn call_fact_id(kind: &str, operation_id: &str) -> FactId {
+    FactId::try_from(Uuid::from_bytes(
+        Sha256::digest(format!("{kind}:{operation_id}"))[..16]
+            .try_into()
+            .expect("digest prefix"),
+    ))
+    .expect("operation identity")
+}
 
 /// Stable Host tool-use identity shared by client callbacks and presentation.
 /// Provider IDs remain step-scoped model evidence and may not be wire-safe.

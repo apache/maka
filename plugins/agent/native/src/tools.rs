@@ -46,6 +46,7 @@ use maka_capabilities::call::Attachments;
 use maka_capabilities::call::Identity;
 use maka_host_runtime::application::{NativeServices, ServiceTarget};
 
+pub(crate) use maka_agent_facts::tool_call::operation_uuid;
 use maka_plugin_core::operation::OperationResult;
 use maka_plugin_core::{
     contract::{Interface, MethodMode},
@@ -55,9 +56,9 @@ use maka_tool_catalog::input::Projection;
 use maka_tools::ToolCatalog;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{panic::AssertUnwindSafe, sync::Arc};
 use tokio_util::sync::CancellationToken;
+#[cfg(test)]
 use uuid::Uuid;
 
 #[derive(Clone, PartialEq)]
@@ -533,6 +534,35 @@ impl PreparedServiceTool {
 }
 
 impl PreparedCatalog {
+    pub(crate) fn has_desktop(&self) -> bool {
+        self.services
+            .iter()
+            .any(|service| service.computer && service.selected.name() == "Desktop")
+    }
+
+    pub(crate) fn bind_services(
+        &self,
+        catalog: &ToolCatalog,
+        access: Arc<RunAccess>,
+    ) -> Result<ToolCatalog, String> {
+        let handlers = self
+            .services
+            .iter()
+            .filter(|service| catalog.contains(service.selected.name()))
+            .map(|service| {
+                (
+                    service.selected.name().to_owned(),
+                    ToolHandler::Prepared(Arc::new(
+                        service.bind(access.clone(), self.tool_names.clone()),
+                    )),
+                )
+            });
+        catalog
+            .clone()
+            .with_rebound_handlers(handlers)
+            .map_err(|e| e.to_string())
+    }
+
     pub(crate) fn services(
         &self,
         catalog: &ToolCatalog,
@@ -1822,19 +1852,6 @@ async fn execute_read_only_query(
     Ok(ToolSuccess::from(value))
 }
 
-pub(crate) fn operation_uuid(
-    execution: &maka_agent_facts::durable::ExecutionIdentity,
-    operation_id: &str,
-) -> Uuid {
-    let bytes = serde_json::to_vec(&(execution, operation_id)).expect("Host tool identity");
-    let digest = Sha256::digest(bytes);
-    let mut bytes = [0; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    // A deterministic nonnil UUID in the native Agent's actual caller namespace.
-    bytes[6] = (bytes[6] & 0x0f) | 0x80;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Uuid::from_bytes(bytes)
-}
 fn mutation_result(
     reply: OperationReply,
     is_error: impl FnOnce(&Value) -> bool,

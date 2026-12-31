@@ -2159,6 +2159,9 @@ export type AgentRealtimePushInput_RealtimeCommand =
       kind: 'interrupt';
     }
   | {
+      kind: 'stopActions';
+    }
+  | {
       kind: 'hangup';
     };
 export type AgentRealtimePushInput_Output =
@@ -4198,6 +4201,10 @@ export type AgentSessionReadOutput_Network =
  */
 export type AgentSessionReadOutput_PermissionScope = 'once' | 'run' | 'session';
 export type AgentSessionReadOutput_AuthorizationObligation =
+  | {
+      kind: 'call';
+      operation_id: string;
+    }
   | {
       kind: 'external';
       task: AgentSessionReadOutput_ExternalTaskId;

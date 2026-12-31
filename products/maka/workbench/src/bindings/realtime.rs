@@ -431,9 +431,8 @@ async fn run(
             }
         }
     };
+    let post = |command| client.query(AGENT, "realtimePush", json!(RealtimePush { id, command }));
     let transmit = async {
-        let post =
-            |command| client.query(AGENT, "realtimePush", json!(RealtimePush { id, command }));
         loop {
             let command = tokio::select! {
                 biased;
@@ -459,10 +458,19 @@ async fn run(
         Ok::<_, String>(())
     };
     let network = async {
-        let result = drain_on_stop(&stop, async {
-            tokio::try_join!(transmit, receive)?;
-            Ok(())
-        })
+        let result = drain_on_stop(
+            &stop,
+            async {
+                tokio::try_join!(transmit, receive)?;
+                Ok(())
+            },
+            async {
+                if !config.test {
+                    post(Command::StopActions).await?;
+                }
+                Ok(())
+            },
+        )
         .await;
         stop.cancel();
         if result.is_err() {
@@ -480,11 +488,15 @@ async fn run(
 async fn drain_on_stop(
     stop: &CancellationToken,
     network: impl Future<Output = Result<(), String>>,
+    stop_actions: impl Future<Output = Result<(), String>>,
 ) -> Result<(), String> {
     tokio::pin!(network);
     tokio::select! {
         result = &mut network => result,
-        _ = stop.cancelled() => tokio::time::timeout(CLOSE_LIMIT, network).await
+        _ = stop.cancelled() => tokio::time::timeout(CLOSE_LIMIT, async {
+            tokio::try_join!(biased; stop_actions, network)?;
+            Ok(())
+        }).await
             .map_err(|_| "Realtime hangup timed out")?,
     }
 }
@@ -545,6 +557,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hangup_stops_actions_before_device_cleanup_releases_playout() {
+        let controller = Controller::default();
+        let stop = CancellationToken::new();
+        let mut task = controller
+            .begin(stop.clone(), watch::channel(false).0)
+            .unwrap();
+        let (input, mut tail) = mpsc::channel(1);
+        let (sent, cancelled) = tokio::sync::oneshot::channel();
+        let network = drain_on_stop(
+            &stop,
+            async {
+                assert_eq!(tail.recv().await, Some("final playout"));
+                Ok(())
+            },
+            async {
+                sent.send(()).unwrap();
+                Ok(())
+            },
+        );
+        let cleanup = async {
+            cancelled.await.unwrap();
+            input.send("final playout").await.unwrap();
+            task.result = Some(Ok(()));
+            drop(task);
+        };
+        let ((), result, ()) = tokio::join!(controller.stop(), network, cleanup);
+        result.unwrap();
+    }
+
+    #[tokio::test]
     async fn hangup_drains_pending_reports_but_a_stuck_peer_cannot_hold_the_slot() {
         let stop = CancellationToken::new();
         stop.cancel();
@@ -552,8 +594,10 @@ mod tests {
             tokio::task::yield_now().await;
             Ok(())
         };
-        drain_on_stop(&stop, delivered).await.unwrap();
-        let stuck = drain_on_stop(&stop, std::future::pending());
+        drain_on_stop(&stop, delivered, async { Ok(()) })
+            .await
+            .unwrap();
+        let stuck = drain_on_stop(&stop, std::future::pending(), async { Ok(()) });
         assert!(
             tokio::time::timeout(Duration::from_secs(6), stuck)
                 .await

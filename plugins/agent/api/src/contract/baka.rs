@@ -655,6 +655,7 @@ pub enum RealtimeCommand {
         through_ms: u64,
     },
     Interrupt,
+    StopActions,
     Hangup,
 }
 

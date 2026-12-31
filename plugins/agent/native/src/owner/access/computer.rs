@@ -98,6 +98,7 @@ impl BoundCall {
     }
     async fn original(&self, reference: &RecoveryRef) -> Result<(), ToolError> {
         let operation_id = match &self.target {
+            AuthorizationObligation::Call { operation_id } => operation_id.clone(),
             AuthorizationObligation::Tool { tool } => format!("{}:{}", tool.attempt, tool.call),
             AuthorizationObligation::Cell { cell, operation } => format!("cell:{cell}:{operation}"),
             AuthorizationObligation::External { task, operation } => {
@@ -329,42 +330,47 @@ impl NativeCallAccess for BoundCall {
             }
             self.original(&reference).await?;
             let fact = match &self.target {
-                AuthorizationObligation::Tool { tool } => Fact::ToolOriginalBound {
+                AuthorizationObligation::Call { .. } => None,
+                AuthorizationObligation::Tool { tool } => Some(Fact::ToolOriginalBound {
                     tool: tool.clone(),
                     reference: reference.clone(),
-                },
-                AuthorizationObligation::Cell { cell, operation } => Fact::Cell {
+                }),
+                AuthorizationObligation::Cell { cell, operation } => Some(Fact::Cell {
                     event: maka_agent_facts::cells::CellEvent::ChildBound {
                         cell: *cell,
                         operation: *operation,
                         reference: reference.clone(),
                     },
-                },
-                AuthorizationObligation::External { task, operation } => Fact::ExternalEffect {
-                    event: maka_agent_facts::external_effects::ExternalEffectEvent::Bound {
-                        key: maka_agent_facts::external_effects::ExternalEffectKey {
-                            task: *task,
-                            operation: *operation,
+                }),
+                AuthorizationObligation::External { task, operation } => {
+                    Some(Fact::ExternalEffect {
+                        event: maka_agent_facts::external_effects::ExternalEffectEvent::Bound {
+                            key: maka_agent_facts::external_effects::ExternalEffectKey {
+                                task: *task,
+                                operation: *operation,
+                            },
+                            reference: reference.clone(),
                         },
-                        reference: reference.clone(),
-                    },
-                },
+                    })
+                }
             };
-            self.access
-                .owner()
-                .map_err(ToolError::Failed)?
-                .durable
-                .observe(
-                    self.call.execution.run_id,
-                    vec![maka_agent_state::Change {
-                        id: self.id("native_original", &self.call.operation_id),
-                        at: Self::time(),
-                        fact,
-                    }],
-                    vec![],
-                )
-                .await
-                .map_err(|e| ToolError::Persistence(e.to_string()))?;
+            if let Some(fact) = fact {
+                self.access
+                    .owner()
+                    .map_err(ToolError::Failed)?
+                    .durable
+                    .observe(
+                        self.call.execution.run_id,
+                        vec![maka_agent_state::Change {
+                            id: self.id("native_original", &self.call.operation_id),
+                            at: Self::time(),
+                            fact,
+                        }],
+                        vec![],
+                    )
+                    .await
+                    .map_err(|e| ToolError::Persistence(e.to_string()))?;
+            }
             if self.host_original.get_or_init(|| reference.clone()) != &reference {
                 return Err(ToolError::Failed(
                     "Native Host source changed its original reference".into(),

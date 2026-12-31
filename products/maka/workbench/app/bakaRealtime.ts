@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
 import { host } from 'maka/host';
 import { batch, platform, signal, Storage } from 'nsh';
 import {
@@ -120,6 +121,21 @@ const report = (reason: unknown) => {
   toast.show({ tone: 'danger', message });
   return message;
 };
+
+export function desktopControl(screen: boolean, session: AgentSession | null) {
+  const reason = !screen
+    ? tr('Turn on screen access first.')
+    : session?.permissions.access === 'read_only'
+      ? tr('Desktop control is unavailable in read-only mode.')
+      : session?.hostCapabilityCeiling?.desktop === false
+        ? tr('This session does not allow desktop control.')
+        : undefined;
+  return {
+    checked: session?.hostCapabilities?.desktop === true,
+    disabled: !session || !!reason,
+    reason,
+  };
+}
 
 function createRealtime() {
   const preferences = signal(defaults);
@@ -297,6 +313,7 @@ function createRealtime() {
   };
   return {
     initialize,
+    ensureSession: () => openBaka(),
     preferences,
     ready,
     state,

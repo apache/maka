@@ -507,7 +507,7 @@ impl Boundary {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn open_full_with_options(
+    pub(super) async fn open_full_with_options(
         mock: MockAiServer,
         baka: bool,
         access: &str,

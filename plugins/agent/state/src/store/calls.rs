@@ -21,7 +21,24 @@ use super::*;
 use maka_agent_facts::durable::{CallSpeaker, CallSummary, CallUtterance};
 use rusqlite::{OptionalExtension, params};
 
+struct PendingTool(RunId, String);
+
+impl Query for PendingTool {
+    type Output = Option<Fact>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::pending_call_tool(c, self.0, &self.1)
+    }
+}
+
 impl Store {
+    pub async fn pending_call_tool(
+        &self,
+        run: RunId,
+        operation_id: String,
+    ) -> Result<Option<Fact>, StoreError> {
+        self.data.query(PendingTool(run, operation_id)).await
+    }
+
     pub async fn call_summaries(
         &self,
         owner: RunOwner,

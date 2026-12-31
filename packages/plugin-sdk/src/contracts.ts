@@ -31196,6 +31196,20 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'call',
+                      },
+                      operation_id: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'operation_id'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'external',
                       },
                       task: {
@@ -49379,6 +49393,17 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'stopActions',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'hangup',
                       },
                     },
@@ -51590,6 +51615,20 @@ export const contracts: {
               },
               AuthorizationObligation: {
                 oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'call',
+                      },
+                      operation_id: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'operation_id'],
+                  },
                   {
                     type: 'object',
                     properties: {
@@ -70693,6 +70732,20 @@ export const contracts: {
               },
               AuthorizationObligation: {
                 oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'call',
+                      },
+                      operation_id: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'operation_id'],
+                  },
                   {
                     type: 'object',
                     properties: {
