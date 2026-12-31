@@ -22,6 +22,7 @@ import {
   batch,
   cleanup,
   computed,
+  createAnimatedValue,
   effect,
   fontScale,
   keyboardFrame,
@@ -130,12 +131,15 @@ import {
   savedHosts,
   showToast,
 } from '../../state/hostPool';
+import { workbenchAvatar } from '../../../../workbench/app/bakaAvatarState';
+import { connecting, disconnected, type Feedback } from './bakaFeedback';
 import { BakaTitle, chatsButton, pendingButton } from './BakaHome';
 import { hapticSelection } from '../../state/preferences';
 import { roomPlacement, roomVisitDestination } from '../../state/roomVisit';
 import { createTextCopy } from '../../copyText';
 import {
   changeHostBakaWorkItem,
+  hostBakaAvatar,
   hostBakaWorkError,
   hostBakaWorkItemForSession,
   hostBakaWorkItems,
@@ -196,6 +200,7 @@ import {
   formatInlineMention,
   isHumanRoomMember,
   roomMemberId,
+  roomSeatId,
   roomMentionAt,
   formatGuestAgentName,
   resolveGuestAgentOwner,
@@ -965,6 +970,7 @@ export function ChatScreen(
     item: ScopedSession;
     backToChat?: boolean;
     bakaHome?: {
+      feedback: Accessor<Feedback>;
       settings: () => void;
       switchComputer: (rootId: string) => void;
       pending: () => void;
@@ -1139,6 +1145,18 @@ export function ChatScreen(
     const snapshot = hostBakaWorkItems(rootId);
     return snapshot?.sessionId === sessionId ? snapshot.items : [];
   });
+  // UIKit rebuilds the title on disconnect. Keep this portrait with its chat instead.
+  const portrait = signal<ReturnType<typeof hostBakaAvatar>>();
+  if (props.bakaHome) {
+    const { feedback } = props.bakaHome;
+    effect(() => {
+      const avatar = hostBakaAvatar(rootId);
+      if (avatar || disconnected(feedback())) portrait.set(avatar);
+    });
+  }
+  const avatarState = computed(() =>
+    workbenchAvatar(bakaWork(), session(), false, choices().length),
+  );
   const workGroups = computed(() => groupBakaWorkItems(bakaWork()));
   const workMatch = computed(() =>
     !pending && !isBaka() && !ctrl.isRoom()
@@ -1240,13 +1258,15 @@ export function ChatScreen(
     });
   };
   const assistantName = () => (isBaka() ? 'Baka' : 'Maka');
+  // A disconnect invalidates the live Baka head, not the home route.
+  const bakaChrome = () => !!props.bakaHome || isBaka();
   const subtitleLine = () =>
     resolveChatSubtitleLine({
       forking: ctrl.forking(),
       pendingMainTitle: pending?.request.main.session.title,
       mainChatTitle: props.mainChat?.session.title,
       side: side(),
-      isBaka: isBaka(),
+      isBaka: bakaChrome(),
       manualLabel: manualWorkMode() ? tr('Manual') : undefined,
       hostName: hostName(),
       workspacePath: session().workspace?.path,
@@ -1389,7 +1409,9 @@ export function ChatScreen(
   let reconnecting = false;
   effect(() => {
     if (!props.active() || lifecycle() !== 'active') return;
-    const retrying = hostConnectionProgress(rootId) === 'reconnecting';
+    const retrying =
+      (props.bakaHome ? props.bakaHome.feedback() : hostConnectionProgress(rootId)) ===
+      'reconnecting';
     if (retrying === reconnecting) return;
     if (retrying) announce(tr('Reconnecting…'));
     else if (hostOnline()) announce(tr('Connected'));
@@ -1520,6 +1542,12 @@ export function ChatScreen(
       ctrl.roomParticipants().map((member) => [roomMemberId(member), member]),
     );
     for (const [id, member] of members()) combined.set(id, member);
+    // An earlier check of a plan goes by the name and the picture of the plan's place in the Room.
+    const seats = new Map([...members().values()].map((member) => [roomSeatId(member), member]));
+    for (const [id, member] of combined) {
+      const seat = member.plan && seats.get(roomSeatId(member));
+      if (seat) combined.set(id, { ...member, title: seat.title, avatarId: seat.avatarId });
+    }
     return combined;
   });
   const roomPins = computed(
@@ -1580,7 +1608,7 @@ export function ChatScreen(
     inputRef?.blur();
   };
   const composerCommands = () => [
-    ...(showChatFilesEntry({ isRoom: ctrl.isRoom(), isBaka: isBaka() }).composerCommand
+    ...(showChatFilesEntry({ isRoom: ctrl.isRoom(), isBaka: bakaChrome() }).composerCommand
       ? [{ trigger: navigationTriggers.files, title: tr('Files'), run: openFiles }]
       : []),
     {
@@ -2448,7 +2476,7 @@ export function ChatScreen(
     clearSections();
     followLatest.set(true);
     transcriptRef()?.scrollToEnd({ animated });
-    awaySince.set(null);
+    if (!animated) awaySince.set(null);
   };
 
   const startEarlier = (retry = false) => {
@@ -2936,6 +2964,8 @@ export function ChatScreen(
   ) => ({
     artifact: (url: string) =>
       replyAttachment(url, sessionId, typeof turn === 'function' ? turn() : turn, reports),
+    canPreview: () =>
+      props.active() && generation() !== undefined && !codeBlockOpen() && !selection.active(),
     inlineImage: attachmentPreview.inlineImage,
     onPreviewImage: openPreview,
     imageActions(id: string, url: string) {
@@ -3681,12 +3711,11 @@ export function ChatScreen(
           icon: 'magnifyingglass',
           disabled: dictation.active(),
         },
-        ...(showChatFilesEntry({ isRoom: ctrl.isRoom(), isBaka: isBaka() }).menuItem
+        ...(showChatFilesEntry({ isRoom: ctrl.isRoom(), isBaka: bakaChrome() }).menuItem
           ? [{ id: 'files', label: tr('Files & Changes'), icon: 'folder' }]
           : []),
         ...(previewAction ? [previewAction] : []),
         ...(!pending &&
-        platform.os === 'ios' &&
         props.onOpenAutomations &&
         hasAgentEndpoint(activeHostInfo(rootId)) &&
         (!ctrl.isRoom() || ctrl.roomState())
@@ -3852,8 +3881,7 @@ export function ChatScreen(
       return;
     }
     if (id === 'automations') {
-      if (!props.active() || platform.os !== 'ios' || !hasAgentEndpoint(activeHostInfo(rootId)))
-        return;
+      if (!props.active() || !hasAgentEndpoint(activeHostInfo(rootId))) return;
       const state = ctrl.roomState();
       if (ctrl.isRoom()) {
         if (!state) return;
@@ -3979,7 +4007,7 @@ export function ChatScreen(
     }
   };
   const titleStatus = computed(() => {
-    if (!hostOnline()) return hostStatusText(rootId);
+    if (!hostOnline()) return props.bakaHome ? null : hostStatusText(rootId);
     if (props.bakaHome && (choices().length || inlineInteractions().length))
       return tr('Waiting for your response');
     const run = ctrl.runTarget();
@@ -3991,6 +4019,11 @@ export function ChatScreen(
   const fitsTitleStatus = () =>
     windowSize().height >= windowSize().width &&
     (type.headline.lineHeight + type.caption.lineHeight) * fontScale() <= spacing.rowMinHeight;
+
+  const barInsets = safeAreaInsets();
+  const barWidth = () => windowSize().width - barInsets().left - barInsets().right;
+  // Keep the member picker on compact bars, but put its counter in the menu.
+  const compactMembers = () => barWidth() < 640;
 
   // NavPage reapplies platform props by object identity, even when only the title was read again.
   const nativeHeader = computed(() => ({
@@ -4013,7 +4046,7 @@ export function ChatScreen(
                     onPress: () => openDetails(),
                   },
                 ]
-              : showChatFilesEntry({ isRoom: false, isBaka: isBaka() }).headerButton
+              : showChatFilesEntry({ isRoom: false, isBaka: bakaChrome() }).headerButton
                 ? [
                     {
                       key: 'files',
@@ -4028,10 +4061,13 @@ export function ChatScreen(
                   {
                     key: 'work-members',
                     symbol: 'person.2',
-                    title: workMemberBadge(),
-                    label: tr('Switch conversation'),
+                    title: compactMembers() ? undefined : workMemberBadge(),
+                    label: tr('Switch conversation') + ' · ' + workMemberBadge(),
                     menu: workMemberItems().map((entry) => ({
-                      label: entry.label,
+                      label:
+                        entry.checked && compactMembers()
+                          ? workMemberBadge() + ' · ' + entry.label
+                          : entry.label,
                       checked: entry.checked,
                       disabled: entry.disabled,
                       onSelect: () => switchWorkMember(entry),
@@ -4064,6 +4100,23 @@ export function ChatScreen(
             },
           ],
   }));
+  const titleDetail = () => {
+    if (dropHint() || !fitsTitleStatus()) return null;
+    return (
+      titleStatus() ||
+      (platform.os === 'ios' && !pending && !ctrl.isRoom() && !bakaChrome() && !selection.active()
+        ? subtitleLine()
+        : null)
+    );
+  };
+  const titleWidth = () => {
+    // Reserve the back button, both margins and the trailing glass group before NSH measures text.
+    const button = Math.min(62, 55 + Math.max(0, fontScale() - 1) * 32);
+    const items = nativeHeader().headerRightItems;
+    const counter = !compactMembers() && items.some((item) => item.key === 'work-members');
+    const reserved = 2 * (spacing.pageX + 12) + (1 + items.length + Number(counter)) * button;
+    return Math.max(44, Math.min(320, barWidth() - reserved));
+  };
   const composerKeyScope = (focused: boolean) =>
     chatSearchKeyScope({
       unobstructed:
@@ -4109,7 +4162,7 @@ export function ChatScreen(
 
   const headerActions = () => (
     <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-      <If when={showChatFilesEntry({ isRoom: ctrl.isRoom(), isBaka: isBaka() }).menuItem}>
+      <If when={showChatFilesEntry({ isRoom: ctrl.isRoom(), isBaka: bakaChrome() }).menuItem}>
         <Button
           accessibilityLabel={tr('Files & Changes')}
           style={{
@@ -4202,18 +4255,26 @@ export function ChatScreen(
       headerTitle={
         props.bakaHome && !dropHint() && !selection.active() ? (
           <BakaTitle
+            feedback={props.bakaHome.feedback()}
+            rightItems={nativeHeader().headerRightItems.length}
+            avatarState={avatarState()}
+            portrait={portrait()}
             rootId={rootId}
             choose={props.bakaHome.switchComputer}
             settings={props.bakaHome.settings}
             onOpenAutomations={(id) => props.onOpenAutomations?.({ rootId: id })}
             status={fitsTitleStatus() ? titleStatus() : null}
           />
-        ) : !dropHint() && fitsTitleStatus() && titleStatus() ? (
+        ) : titleDetail() ? (
           <View
             accessible
             role="header"
-            accessibilityLabel={headerTitle() + ' · ' + titleStatus()}
-            style={{ flexShrink: 1, minWidth: 0 }}
+            accessibilityLabel={headerTitle() + ' · ' + titleDetail()}
+            style={{
+              width: platform.os === 'ios' ? titleWidth() : undefined,
+              flexShrink: 1,
+              minWidth: 0,
+            }}
           >
             <Text
               style={{
@@ -4232,10 +4293,10 @@ export function ChatScreen(
                 color: token('glass-muted'),
                 textAlign: 'center',
                 numberOfLines: 1,
-                textOverflow: 'ellipsis',
+                textOverflow: 'ellipsis-middle',
               }}
             >
-              {titleStatus()}
+              {titleDetail()}
             </Text>
           </View>
         ) : undefined
@@ -4247,10 +4308,11 @@ export function ChatScreen(
       statusBar={roomSpace.fullscreen() ? { hidden: true } : undefined}
       animation={props.bakaHome ? 'none' : undefined}
       hidesBottomBarWhenPushed
-      headerTransparent={useLiquidGlass() && !props.bakaHome}
-      headerBackgroundOnScroll={useLiquidGlass() && !props.bakaHome}
+      headerTransparent={useLiquidGlass()}
+      headerBackgroundOnScroll={useLiquidGlass()}
       headerShadowVisible={false}
       ios={nativeHeader()}
+      headerRight={sideDraft || selection.active() ? undefined : headerActions()}
       header={
         <ScreenHeader
           compact
@@ -4270,6 +4332,15 @@ export function ChatScreen(
   function ChatContent() {
     // The page scope includes a transparent UIKit bar, but not the in-flow fallback header.
     const insets = safeAreaInsets();
+    const arrival = props.bakaHome?.feedback();
+    const transcriptOpacity =
+      arrival && (connecting(arrival) || arrival === 'confirmed') && !reduceMotion()
+        ? createAnimatedValue(0)
+        : undefined;
+    if (transcriptOpacity) {
+      void transcriptOpacity.timing(1, { duration: motion.connectionFade, easing: 'easeOut' });
+      cleanup(() => transcriptOpacity.stop());
+    }
     const composerLayout = signal<{ compact: boolean; height: number } | undefined>(undefined);
     const selectedPin = signal<ContextPin['id']>();
     const contextPins = computed(() => {
@@ -4281,12 +4352,13 @@ export function ChatScreen(
         platform.os === 'ios' && isBaka() && groups.activeCount && groups.leadItem
           ? {
               id: 'baka-work',
-              title:
-                tr('Tasks') +
-                ' · ' +
-                (groups.needsYou
+              title: tr('Tasks'),
+              work: {
+                label: groups.needsYou
                   ? tr('{count} needs you', { count: formatCount(groups.needsYou) })
-                  : tr('{count} in progress', { count: formatCount(groups.inProgress) })),
+                  : tr('{count} in progress', { count: formatCount(groups.inProgress) }),
+                needsYou: groups.needsYou > 0,
+              },
               detail: groups.leadItem.title,
               subtitle: hostName(),
             }
@@ -4370,15 +4442,31 @@ export function ChatScreen(
         contextPins().items.findIndex((pin) => pin.id === resolvedPin()),
       );
     const contextSource = (id: ContextPin['id']) => {
-      if (!showContext() || dropHint()) return;
+      if (!showContext() || tuckedPin() || dropHint()) return;
       const pin = contextPins().items[contextPage()];
       return pin?.id === id ? pin.zoomSource : undefined;
     };
     const openContextSide = (session: AgentSession) => openSide(session, contextSource('sides'));
     const folded = signal(false);
     const pillHeight = signal(26);
+    const glassHeader = () => useLiquidGlass() && !ctrl.isRoom() && !pending;
+    const showLatest = () => !ctrl.roomWindow() && awaySince() !== null;
+    const tuckedPin = () => {
+      if (!glassHeader() || !showLatest() || dropHint()) return false;
+      const id = contextPins().items[contextPage()]?.id;
+      return id === 'baka-work' || id === 'goal';
+    };
+    const headerEdge = () =>
+      showContext() && !tuckedPin() && !dropHint() && contextPins().items.length
+        ? transcriptLayout().overlayTop + contextPageHeight(folded())
+        : insets().top;
+    const titleOwnsContext = () => !contextPins().items.length && !titleStatus() && !!titleDetail();
     const contextHeight = () =>
-      contextPins().items.length ? contextPageHeight(false) + 2 * spacing.hairline : pillHeight();
+      titleOwnsContext()
+        ? 0
+        : contextPins().items.length
+          ? contextPageHeight(false) + 2 * spacing.hairline
+          : pillHeight();
     const transcriptGap = 16;
     const keyboardHeight = () => keyboardFrame().height;
     // The keyboard frame already covers the home indicator; the page's safe area doesn't change.
@@ -4391,8 +4479,6 @@ export function ChatScreen(
       folded() && !ctrl.forking() && !fitsTitleStatus() ? titleStatus() : null;
     const pageHeight = signal(windowSize().height);
     effect(() => availableHeight.set(pageHeight() - insets().top - bottomInset()));
-    const pinnedHome = () =>
-      platform.os === 'ios' && !!props.bakaHome && contextPins().items.length > 0;
     const left = () => Math.max(spacing.pageX, insets().left);
     const right = () => Math.max(spacing.pageX, insets().right);
     effect(() => {
@@ -4409,7 +4495,6 @@ export function ChatScreen(
       const target = pendingWorkerReply(page.generation, page.outbox);
       if (target && !visibleRows().some(({ key }) => key === target.workerKey)) return target;
     });
-    const showLatest = () => !ctrl.roomWindow() && awaySince() !== null;
     const workerJump = () =>
       !compact() && !showPending() && !ctrl.roomWindow() ? unreadWorker() : undefined;
     const newMessages = computed(() => {
@@ -4472,7 +4557,11 @@ export function ChatScreen(
           (ctrl.isRoom() && roomSpace.escapedFromPlugin()),
       }),
     );
-    const transcriptTop = () => transcriptLayout().listTop;
+    // Reclaim the reading viewport, never the list's start padding or scroll anchor.
+    const transcriptTop = () =>
+      tuckedPin() && showContext() && transcriptLayout().headerTop === null
+        ? transcriptLayout().listTop - contextHeight()
+        : transcriptLayout().listTop;
     const firstUnread = signal<string>();
     const roomForeground = () =>
       props.active() && lifecycle() === 'active' && !isPairingModalOpen();
@@ -5070,7 +5159,11 @@ export function ChatScreen(
     );
 
     const primaryAction = computed(() => {
-      if (canReconnect() && manualHostConnection(rootId)) return { kind: 'reconnect' } as const;
+      if (
+        canReconnect() &&
+        (props.bakaHome ? disconnected(props.bakaHome.feedback()) : manualHostConnection(rootId))
+      )
+        return { kind: 'reconnect' } as const;
       const run = ctrl.runTarget();
       if (dictation.active())
         return { kind: 'finish', enabled: dictation.recording()?.phase === 'listening' } as const;
@@ -5211,9 +5304,13 @@ export function ChatScreen(
           : []),
       ];
     };
+    const quietPrimary = () => glyph() === 'mic' || (!!props.bakaHome && glyph() === 'refresh');
+    const dimPrimary = () =>
+      disabled() && (hostOnline() || props.bakaHome?.feedback() !== 'online');
     const primaryButton = () => (
       <Button
         testID="chat-primary-action"
+        disabledStyle={{ opacity: dimPrimary() ? 0.45 : 1 }}
         hitSlop={4}
         ios={{
           largeContentSymbol: primarySymbols[glyph()],
@@ -5231,7 +5328,7 @@ export function ChatScreen(
         }}
         onPress={pressPrimary}
         activeStyle={
-          glyph() === 'mic'
+          quietPrimary()
             ? glassContentPressStyle()
             : {
                 backgroundColor: token(
@@ -5246,30 +5343,29 @@ export function ChatScreen(
           alignItems: 'center',
           justifyContent: 'center',
           flexShrink: 0,
-          backgroundColor:
-            glyph() === 'mic'
-              ? 'transparent'
-              : token(
-                  disabled()
-                    ? 'surface-muted'
-                    : glyph() === 'stop'
-                      ? 'surface-elevated'
-                      : 'glass-accent',
-                ),
+          backgroundColor: quietPrimary()
+            ? 'transparent'
+            : token(
+                dimPrimary()
+                  ? 'surface-muted'
+                  : glyph() === 'stop'
+                    ? 'surface-elevated'
+                    : 'glass-accent',
+              ),
         }}
       >
         <Icon
           name={glyph()}
           color={token(
-            disabled()
+            dimPrimary()
               ? 'glass-muted'
-              : glyph() === 'mic'
+              : quietPrimary()
                 ? 'glass-foreground'
                 : glyph() === 'stop'
                   ? 'glass-destructive'
                   : 'glass-primary-fg',
           )}
-          size={glyph() === 'mic' ? 20 : 18}
+          size={quietPrimary() ? 20 : 18}
           strokeWidth={2.3}
         />
       </Button>
@@ -5322,10 +5418,22 @@ export function ChatScreen(
       canSendTemplate() &&
       canUsePinnedPrompts(ctrl.settledObservation()) &&
       !hasInteractions() &&
-      !showLatest() &&
       (platform.os === 'ios' || !workGroups().activeCount) &&
       !hasContent() &&
       !predictionVisible();
+    const PinnedPrompts = () => (
+      <BakaPrompts
+        rootId={rootId}
+        generation={generation()}
+        visible={showPins()}
+        onInsert={(text) => {
+          if (!inputRef || pickerBlocked() || composerText()) return;
+          inputRef.focus();
+          insertComposer({ start: 0, end: 0 }, text);
+        }}
+        onSend={(text) => deliverTemplate('bakaPin', text)}
+      />
+    );
     const pendingCount = () => choices().length + inlineInteractions().length;
     const choiceAnchor = signal<PendingCardAnchor>();
     const deckAnchor = signal<PendingCardAnchor>();
@@ -5503,7 +5611,7 @@ export function ChatScreen(
           each={transcript()}
           keyExtractor={(item) => item.key}
           estimatedItemSize={100}
-          style={{ flex: 1 }}
+          style={{ flex: 1, opacity: transcriptOpacity }}
           keyboardDismissMode="on-drag"
           keyboardShouldPersistTaps="handled"
           maintainVisibleContentPosition={
@@ -5568,7 +5676,7 @@ export function ChatScreen(
             paddingLeft: left(),
             paddingRight: right(),
             // Keep the start gutter stable when the pill hides so reading position doesn't move.
-            paddingTop: transcriptTop(),
+            paddingTop: transcriptLayout().listTop,
             paddingBottom: transcriptBottom() + tailGap(),
             gap: transcriptGap,
           }}
@@ -5816,6 +5924,11 @@ export function ChatScreen(
                   }
                 }}
               />
+              {/* Scroll pins with the last reply. Toggling a dock row at the tail
+                  threshold would change the padding used to measure that distance. */}
+              <If when={props.bakaHome && hasChatSettings() && transcript().length > 0}>
+                <PinnedPrompts />
+              </If>
             </View>
           }
         >
@@ -5994,6 +6107,26 @@ export function ChatScreen(
           }}
         </List>
 
+        {/* UIKit's own fade can stop above the title when the context pager is mounted. */}
+        <If when={glassHeader()}>
+          <View
+            ios={{
+              scrollEdgeElement: transcriptRef()
+                ? { scrollView: transcriptRef()!, edge: 'top' }
+                : undefined,
+            }}
+            style={{
+              position: 'absolute',
+              top: 0,
+              left: 0,
+              right: 0,
+              height: headerEdge() + 12,
+              pointerEvents: 'none',
+              backdropFilter: 'blur(20px)',
+              maskImage: `linear-gradient(black ${headerEdge() - 4}px, transparent)`,
+            }}
+          />
+        </If>
         <If when={searching()}>
           <View
             onLayout={({ bounds }) => {
@@ -6029,7 +6162,7 @@ export function ChatScreen(
             />
           </View>
         </If>
-        <If when={showContext()}>
+        <If when={showContext() && !titleOwnsContext() && !tuckedPin()}>
           <View
             style={{
               position: 'absolute',
@@ -6039,7 +6172,6 @@ export function ChatScreen(
               paddingTop: transcriptLayout().overlayTop,
               paddingLeft: left(),
               paddingRight: right(),
-              backgroundColor: pinnedHome() ? token('canvas') : undefined,
               alignItems: 'center',
               pointerEvents: 'box-none',
             }}
@@ -6063,7 +6195,7 @@ export function ChatScreen(
                       opacity:
                         !dropHint() &&
                         !foldedStatus() &&
-                        hostOnline() &&
+                        (props.bakaHome || hostOnline()) &&
                         !ctrl.forking() &&
                         (folded() ||
                           !subtitleLine() ||
@@ -6105,6 +6237,7 @@ export function ChatScreen(
                 }
               >
                 <ChatContext
+                  inline={glassHeader()}
                   pins={contextPins().items}
                   working={contextPins().working}
                   active={props.active() && lifecycle() === 'active'}
@@ -6360,18 +6493,8 @@ export function ChatScreen(
             <BakaTaskButton groups={workGroups()} onPress={() => workSheetOpen.set(true)} />
           </If>
           <If when={hasChatSettings()}>
-            <If when={props.bakaHome}>
-              <BakaPrompts
-                rootId={rootId}
-                generation={generation()}
-                visible={showPins()}
-                onInsert={(text) => {
-                  if (!inputRef || pickerBlocked() || composerText()) return;
-                  inputRef.focus();
-                  insertComposer({ start: 0, end: 0 }, text);
-                }}
-                onSend={(text) => deliverTemplate('bakaPin', text)}
-              />
+            <If when={props.bakaHome && !transcript().length}>
+              <PinnedPrompts />
             </If>
             <PredictionRow
               onVisible={props.bakaHome ? predictionVisible.set : undefined}
@@ -6523,7 +6646,13 @@ export function ChatScreen(
                 </View>
               </If>
               <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 6 }}>
-                <If when={!showContext() && !hostOnline()}>
+                <If
+                  when={
+                    !props.bakaHome &&
+                    !hostOnline() &&
+                    (!showContext() || (tuckedPin() && !fitsTitleStatus()))
+                  }
+                >
                   <View
                     accessible
                     accessibilityLabel={hostStatusText(rootId)}
@@ -6797,7 +6926,7 @@ export function ChatScreen(
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <If
                   when={
-                    showChatFilesEntry({ isRoom: ctrl.isRoom(), isBaka: isBaka() })
+                    showChatFilesEntry({ isRoom: ctrl.isRoom(), isBaka: bakaChrome() })
                       .keyboardAccessory
                   }
                 >

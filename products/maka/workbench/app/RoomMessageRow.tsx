@@ -58,7 +58,7 @@ import { createMessageSelection } from './messageSelection';
 import { isQuickQaSelectionAvailable } from './quickQaAvailability';
 import { quickQaSelection } from './quickQaSelection';
 import { RoomAvatar } from './RoomAvatar';
-import { RoomDeliveryStrip, roomAuthorName } from './RoomPanels';
+import { RoomDeliveryStrip, RoomMentionStrip, roomAuthorName } from './RoomPanels';
 import {
   defaultDoubleClickReaction,
   quickReactionChoices,
@@ -74,6 +74,7 @@ import {
   roomAuthorMember,
   roomInlineSegments,
   roomStoppableDeliveries,
+  visibleRoomMessageMentions,
 } from './roomMessage';
 import { createJumpHighlightValue, motionEnabled, runJumpHighlight } from './roomMotion';
 import {
@@ -244,6 +245,14 @@ export function RoomMessageRow(props: {
     return kind === 'human' || kind === 'guest_human' || kind === 'remote_human';
   };
   const isDeleted = () => Boolean(props.message().deletedAt);
+  const structuredMentions = computed(() =>
+    isDeleted()
+      ? []
+      : visibleRoomMessageMentions({
+          text: props.message().content.text,
+          mentions: props.message().mentions,
+        }),
+  );
   const hasStoppableDeliveries = () =>
     !props.guest &&
     !isDeleted() &&
@@ -329,6 +338,17 @@ export function RoomMessageRow(props: {
             tr('View replied message')}
         </Text>
       </Button>
+    </If>
+  );
+
+  const mentionStrip = () => (
+    <If when={!isDeleted() && !props.isEditing() && structuredMentions().length > 0}>
+      <RoomMentionStrip
+        mentions={structuredMentions()}
+        name={props.name}
+        align="left"
+        onOpenAgent={props.onOpenAgent}
+      />
     </If>
   );
 
@@ -910,6 +930,7 @@ export function RoomMessageRow(props: {
                         <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 4 }}>
                           <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
                             {replyQuoteBlock()}
+                            {mentionStrip()}
                             {bodySection()}
                           </View>
                           <If when={isTouchIdiom() && !isDeleted()}>
@@ -1039,6 +1060,7 @@ export function RoomMessageRow(props: {
                         }}
                       >
                         {replyQuoteBlock()}
+                        {mentionStrip()}
                         {bodySection()}
                       </View>
                       <If when={!props.isEditing()}>

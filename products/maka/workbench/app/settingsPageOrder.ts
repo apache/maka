@@ -84,10 +84,10 @@ export function groupSettingsPages<T extends SettingsPageRef>(
   const buckets = new Map<SettingsSectionGroupId, T[]>(
     SETTINGS_SECTION_GROUPS.map((group) => [group.id, []]),
   );
-  const quickTools: T[] = [];
+  const workbenchPages: T[] = [];
   for (const page of ordered) {
-    if (quickToolsId !== undefined && page.id === quickToolsId) {
-      quickTools.push(page);
+    if (quickToolsId !== undefined && (page.id === quickToolsId || page.id === 'bakaRealtime')) {
+      workbenchPages.push(page);
       continue;
     }
     const assigned = sameValue(page.instance.instance, owner)
@@ -95,12 +95,13 @@ export function groupSettingsPages<T extends SettingsPageRef>(
       : undefined;
     buckets.get(assigned ?? 'connections')!.push(page);
   }
-  if (quickTools.length > 0) {
+  if (workbenchPages.length > 0) {
     const appItems = buckets.get('application')!;
     const generalIndex = appItems.findIndex(
       (item) => item.id === 'general' && sameValue(item.instance.instance, owner),
     );
-    appItems.splice(generalIndex === -1 ? 0 : generalIndex + 1, 0, ...quickTools);
+    workbenchPages.sort((a, b) => Number(b.id === quickToolsId) - Number(a.id === quickToolsId));
+    appItems.splice(generalIndex === -1 ? 0 : generalIndex + 1, 0, ...workbenchPages);
   }
   return SETTINGS_SECTION_GROUPS.map((group) => ({
     id: group.id,

@@ -381,6 +381,9 @@ async fn upgrade_binds_and_observes_pending_cua_repl_from_original_intent()
         },
         Fact::ToolAdmitted { tool: tool.clone() },
     ];
+    let db = owner.canonical_path().join(ROOT_DATABASE);
+    Connection::open(&db)?
+        .execute_batch("ALTER TABLE agent_runs ADD COLUMN realtime INTEGER NOT NULL DEFAULT 0")?;
     let head = {
         let data = old.data_writer()?;
         let store = Store::new(data.clone(), DriverDomain::new(data)?)?;
@@ -402,6 +405,10 @@ async fn upgrade_binds_and_observes_pending_cua_repl_from_original_intent()
     old.shutdown().await?;
     drop(old);
 
+    {
+        let connection = Connection::open(&db)?;
+        crate::restore_legacy_run_schema(&connection)?;
+    }
     let operation_id = format!("{attempt}:call-cua");
     let target = json!({"kind":"import","name":"computer"});
     let recovery = json!({

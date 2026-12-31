@@ -59,8 +59,9 @@ import { hostSourceLabels } from './hostDisplay';
 export function DeviceDetailScreen(props: {
   rootId: string;
   onBack: () => void;
+  onOpenLog(): void;
   onOpenNotes: (rootId: string) => void;
-  onOpenAutomations?: (rootId: string) => void;
+  onOpenAutomations: (rootId: string) => void;
   settings?: JSX.Element;
 }) {
   const insets = safeAreaInsets();
@@ -330,12 +331,12 @@ export function DeviceDetailScreen(props: {
                 />
               </InsetGroup>
             </If>
-            <If when={platform.os === 'ios' && props.onOpenAutomations && hasAgentEndpoint(conn())}>
+            <If when={hasAgentEndpoint(conn())}>
               <InsetGroup>
                 <GroupRow
                   title={tr('Automations')}
                   chevron
-                  onPress={() => props.onOpenAutomations?.(props.rootId)}
+                  onPress={() => props.onOpenAutomations(props.rootId)}
                 />
               </InsetGroup>
             </If>
@@ -401,6 +402,14 @@ export function DeviceDetailScreen(props: {
               </InsetGroup>
             </If>
             <InsetGroup header={tr('Diagnostics')}>
+              <If when={platform.os === 'ios'}>
+                <GroupRow
+                  title={tr('All connection records')}
+                  chevron
+                  divider
+                  onPress={props.onOpenLog}
+                />
+              </If>
               <GroupRow
                 title={tr('Connection details')}
                 value={showDiagnostics() ? tr('Hide') : tr('Show')}

@@ -26,20 +26,15 @@ import { settingsValue } from '../../../../products/maka/workbench/app/settingsO
 import { getToastStore } from '../../../../products/maka/workbench/app/toastStore';
 import { WorkbenchInput as Input } from '../../../../products/maka/workbench/app/WorkbenchInput';
 import {
-  ActionButton,
-  bodyTextStyle,
   Button,
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  fontSizes,
-  fontWeights,
+  compositeOver,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   IconButton,
-  lineWidth,
-  radius,
-  secondaryTextStyle,
-  stateLayer,
-} from '../../../../products/maka/workbench/app/ui';
+  lookRadius,
+  resolveReadableToneAcross,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import {
   buildCapturedNotePayload,
   type CaptureDraftState,
@@ -188,22 +183,35 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
 
   const suggestedFolders = () => props.folders();
 
-  const fieldLabelStyle = {
-    ...captionTextStyle,
-    color: C.muted,
-    fontWeight: fontWeights.medium,
-  };
-
-  const fieldBoxStyle = {
-    backgroundColor: C.panel,
-    borderWidth: lineWidth(),
-    borderColor: C.lineSoft,
-    borderRadius: radius(8),
+  const theme = () => useResolvedTheme();
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const bodyStyle = () => ({
+    fontSize: FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : 24,
+  });
+  const secondaryStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const fieldLabelStyle = () => ({
+    ...captionStyle(),
+    color: theme().surfaces.sheet.foregrounds.muted,
+    fontWeight: FONT_WEIGHTS.medium,
+  });
+  const fieldBoxStyle = () => ({
+    backgroundColor: theme().surfaces.panel.background,
+    borderWidth: theme().geometry.lineWidth,
+    borderColor: theme().colors.lineSoft,
+    borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
     paddingHorizontal: 10,
-    color: C.text,
-  };
-
-  const inputFocusStyle = { borderColor: C.accent };
+    color: theme().surfaces.panel.foregrounds.text,
+  });
+  const inputFocusStyle = () => ({ borderColor: theme().colors.accent });
+  const disabledStyle = () =>
+    theme().terminal ? { backgroundColor: theme().colors.background } : { opacity: 0.5 };
 
   return (
     <View
@@ -213,7 +221,7 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
         flexDirection: 'column',
         flexShrink: 1,
         minHeight: 0,
-        backgroundColor: C.sheet,
+        backgroundColor: theme().surfaces.sheet.background,
       }}
     >
       {/* Header */}
@@ -225,25 +233,27 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
           alignItems: 'center',
           gap: 8,
           flexShrink: 0,
-          borderBottomWidth: lineWidth(),
-          borderColor: C.lineSoft,
+          borderBottomWidth: theme().geometry.lineWidth,
+          borderColor: theme().colors.lineSoft,
         }}
       >
         <IconButton
-          compact
+          size="sm"
+          surface="panel"
           icon="back"
           label={tr('Back')}
           disabled={saving()}
           onPress={() => {
             if (!saving()) props.back();
           }}
+          style={theme().terminal ? { width: 32, minHeight: 16, height: 16 } : undefined}
         />
-        <Icon name="note" size={15} color={C.accentText} />
+        <Icon name="note" size={15} color={theme().surfaces.sheet.foregrounds.accentText} />
         <Text
           style={{
-            ...secondaryTextStyle,
-            fontWeight: fontWeights.semibold,
-            color: C.text,
+            ...secondaryStyle(),
+            fontWeight: FONT_WEIGHTS.semibold,
+            color: theme().surfaces.sheet.foregrounds.text,
             flex: 1,
           }}
         >
@@ -255,7 +265,7 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
       <Scroll testID="quick-capture-scroll" style={{ flexShrink: 1, minHeight: 0 }}>
         <View style={{ padding: 14, gap: 10 }}>
           <View style={{ gap: 4 }}>
-            <Text style={fieldLabelStyle}>{tr('Title')}</Text>
+            <Text style={fieldLabelStyle()}>{tr('Title')}</Text>
             <Input
               testID="quick-capture-title"
               value={title()}
@@ -267,10 +277,10 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
               }}
               placeholder={tr('Note title')}
               autoFocus
-              focusStyle={inputFocusStyle}
+              focusStyle={inputFocusStyle()}
               style={{
-                ...fieldBoxStyle,
-                ...bodyTextStyle,
+                ...fieldBoxStyle(),
+                ...bodyStyle(),
                 height: 34,
                 paddingVertical: 6,
               }}
@@ -278,7 +288,7 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
           </View>
 
           <View style={{ gap: 4 }}>
-            <Text style={fieldLabelStyle}>{tr('Content')}</Text>
+            <Text style={fieldLabelStyle()}>{tr('Content')}</Text>
             <Input
               testID="quick-capture-body"
               value={body()}
@@ -289,10 +299,10 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
               }}
               placeholder={tr('Write note content in Markdown…')}
               multiline
-              focusStyle={inputFocusStyle}
+              focusStyle={inputFocusStyle()}
               style={{
-                ...fieldBoxStyle,
-                ...secondaryTextStyle,
+                ...fieldBoxStyle(),
+                ...secondaryStyle(),
                 height: 132,
                 paddingVertical: 8,
               }}
@@ -301,7 +311,7 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
 
           <View style={{ flexDirection: 'row', gap: 10 }}>
             <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-              <Text style={fieldLabelStyle}>{tr('Folder')}</Text>
+              <Text style={fieldLabelStyle()}>{tr('Folder')}</Text>
               <Input
                 testID="quick-capture-folder"
                 value={folder()}
@@ -312,10 +322,10 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
                   if (errorMessage()) errorMessage.set(null);
                 }}
                 placeholder={tr('Default: inbox (e.g. projects/wiki)')}
-                focusStyle={inputFocusStyle}
+                focusStyle={inputFocusStyle()}
                 style={{
-                  ...fieldBoxStyle,
-                  ...captionTextStyle,
+                  ...fieldBoxStyle(),
+                  ...captionStyle(),
                   height: 30,
                   paddingVertical: 5,
                 }}
@@ -323,7 +333,7 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
             </View>
 
             <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-              <Text style={fieldLabelStyle}>{tr('Tags')}</Text>
+              <Text style={fieldLabelStyle()}>{tr('Tags')}</Text>
               <Input
                 testID="quick-capture-tags"
                 value={tags()}
@@ -333,10 +343,10 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
                   patchDraft({ tags: value });
                 }}
                 placeholder={tr('Optional tags (comma-separated)')}
-                focusStyle={inputFocusStyle}
+                focusStyle={inputFocusStyle()}
                 style={{
-                  ...fieldBoxStyle,
-                  ...captionTextStyle,
+                  ...fieldBoxStyle(),
+                  ...captionStyle(),
                   height: 30,
                   paddingVertical: 5,
                 }}
@@ -357,6 +367,8 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
                   };
                   return (
                     <Button
+                      emphasis="bare"
+                      surface="panel"
                       accessibilityLabel={item()}
                       disabled={saving()}
                       onPress={() => {
@@ -366,22 +378,41 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
                       }}
                       style={[
                         {
+                          minHeight: 22,
                           height: 22,
                           paddingHorizontal: 8,
-                          borderRadius: radius(6),
-                          backgroundColor: selected() ? stateLayer('selected') : C.panel,
-                          borderWidth: lineWidth(),
-                          borderColor: selected() ? C.accent : C.lineSoft,
+                          paddingVertical: 0,
+                          borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 6),
+                          backgroundColor: selected()
+                            ? theme().states.selected
+                            : theme().surfaces.panel.background,
+                          borderWidth: theme().geometry.lineWidth,
+                          borderColor: selected() ? theme().colors.accent : theme().colors.lineSoft,
                           alignItems: 'center',
                           justifyContent: 'center',
                         },
-                        saving() ? controlDisabledStyle : undefined,
+                        saving() ? disabledStyle() : undefined,
                       ]}
                     >
                       <Text
                         style={{
-                          fontSize: fontSizes.small,
-                          color: selected() ? C.accentText : C.secondary,
+                          fontSize: FONT_SIZES.small,
+                          color: selected()
+                            ? resolveReadableToneAcross(
+                                theme().colors.accent,
+                                [
+                                  compositeOver(
+                                    theme().states.selected,
+                                    theme().surfaces.sheet.background,
+                                  ),
+                                  compositeOver(
+                                    theme().states.selected,
+                                    theme().surfaces.panel.background,
+                                  ),
+                                ],
+                                theme(),
+                              )
+                            : theme().surfaces.panel.foregrounds.secondary,
                         }}
                       >
                         {item()}
@@ -413,15 +444,17 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
           justifyContent: 'space-between',
           gap: 8,
           flexShrink: 0,
-          borderTopWidth: lineWidth(),
-          borderColor: C.lineSoft,
+          borderTopWidth: theme().geometry.lineWidth,
+          borderColor: theme().colors.lineSoft,
         }}
       >
         <View style={{ flexDirection: 'row', alignItems: 'center' }}>
           <If when={hasCaptureDraftContent(props.draft())}>
-            <ActionButton
+            <Button
+              emphasis="quiet"
+              surface="panel"
+              size="sm"
               label={tr('Clear')}
-              tone="quiet"
               disabled={!canClear()}
               onPress={discardDraft}
             />
@@ -429,22 +462,33 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
         </View>
 
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-          <ActionButton
+          <Button
+            emphasis="default"
+            surface="panel"
+            size="sm"
             label={tr('Save')}
-            tone="default"
             disabled={!canSave()}
             loading={savingAction() === 'save'}
             onPress={() => void submit(false)}
           />
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-            <ActionButton
+            <Button
+              emphasis="primary"
+              surface="panel"
+              size="sm"
               label={tr('Save and open')}
-              tone="primary"
               disabled={!canSave()}
               loading={savingAction() === 'open'}
               onPress={() => void submit(true)}
             />
-            <Text style={{ ...captionTextStyle, color: C.muted }}>{keymap.label('mod+enter')}</Text>
+            <Text
+              style={{
+                ...captionStyle(),
+                color: theme().surfaces.sheet.foregrounds.muted,
+              }}
+            >
+              {keymap.label('mod+enter')}
+            </Text>
           </View>
         </View>
       </View>

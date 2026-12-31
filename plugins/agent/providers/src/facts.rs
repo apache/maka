@@ -75,6 +75,8 @@ pub struct ProviderFacts {
     pub models: BTreeMap<String, ModelFacts>,
     #[serde(default)]
     pub audio_transcription: Option<AudioTranscriptionFacts>,
+    #[serde(default)]
+    pub realtime: Vec<maka_agent_facts::duplex::RealtimeProtocol>,
 }
 
 pub(crate) struct SelectedAdapter<'a> {

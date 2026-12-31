@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { ConnectionDiagnostics } from './ConnectionDiagnostics';
 import {
   computed,
   cleanup,
@@ -177,6 +178,7 @@ export function ServerSettingsScreen(props: { back(): void; replace(): void }) {
             </Each>
           </InsetGroup>
         </If>
+        <ConnectionDiagnostics />
         <InsetGroup>
           <GroupRow
             title={joinedServer() ? tr('Use a new invitation') : tr('Join Maka Server')}
@@ -285,6 +287,7 @@ export function ServerEnrollmentScreen(props: {
                 disabled={action.disabled}
                 onPress={action.submit}
               />
+              <ConnectionDiagnostics />
               <If when={entry.invitation}>
                 <ActionButton
                   title={tr('Use a new invitation')}

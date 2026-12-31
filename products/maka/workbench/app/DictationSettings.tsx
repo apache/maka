@@ -97,7 +97,7 @@ import {
   SettingsSwitch,
   SettingsTextArea,
 } from './SettingsPage';
-import { C, fontSizes } from './ui';
+import { resolveSurfaceStatusForeground, useResolvedTheme } from '@maka-agent/ui';
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -283,7 +283,7 @@ export type DictationDraft = ReturnType<typeof createDictationDraft>;
 
 const voiceAssetsRegistrySymbol = Symbol.for('maka.dictation.voiceAssets');
 
-function getSharedVoiceAssetsController(): VoiceAssetsController {
+export function getSharedVoiceAssetsController(): VoiceAssetsController {
   const globals = globalThis as Record<symbol, Map<string, VoiceAssetsController> | undefined>;
   const registry = (globals[voiceAssetsRegistrySymbol] ??= new Map());
   const rootKey = host.rootId || 'local';
@@ -311,6 +311,7 @@ export function DictationSettings(props: {
   addConnection?: () => void;
   managedLifecycle?: boolean;
 }): JSX.Element {
+  const theme = () => useResolvedTheme();
   const draft = props.draft ?? createDictationDraft();
   const operations = props.operations ?? createSettingsOperations(createHost(uiHost));
   const advancedOpen = signal(false);
@@ -776,6 +777,14 @@ export function DictationSettings(props: {
         message: tr('No polish model is available yet. Raw transcripts will be kept as-is.'),
       };
     }
+    if (target.isBuiltinLocal) {
+      return {
+        tone: 'info',
+        message: tr(
+          'Audio and transcript polishing both run locally on this device. Nothing leaves your machine.',
+        ),
+      };
+    }
     if (target.isLoopback) {
       return {
         tone: 'info',
@@ -1111,8 +1120,11 @@ export function DictationSettings(props: {
                     trailing={
                       <Text
                         style={{
-                          fontSize: fontSizes.caption,
-                          color: draft.dictionaryError() ? C.danger : C.muted,
+                          fontSize: theme().typography.fontSizes.caption,
+                          color: draft.dictionaryError()
+                            ? resolveSurfaceStatusForeground(theme(), 'group', 'danger')
+                            : theme().surfaces.group.foregrounds.muted,
+                          fontVariant: ['tabular-nums'],
                           alignSelf: 'flex-start',
                         }}
                       >

@@ -272,6 +272,11 @@ export const exclusionRules = [
       'Bundled skills and runtime API documentation are embedded verbatim and delivered to the model as instructions or tool output. Skill bytes also participate in catalog and installation digests. A header would become agent prompt text and change those digests. Each payload is listed, so new content is reviewed rather than inheriting this reason from its directory.',
     matches: isOneOf(
       'plugins/agent/tools/src/cell/python.md',
+      'skills/maka-design/SKILL.md',
+      'skills/maka-design/references/anti-patterns-and-verification.md',
+      'skills/maka-design/references/components-and-runtime.md',
+      'skills/maka-design/references/foundations-and-recipes.md',
+      'skills/maka-design/references/task-patterns.md',
       'skills/maka-generative-ui/SKILL.md',
       'skills/maka-generative-ui/references/charts-and-overlays.md',
       'skills/maka-generative-ui/references/forms-and-actions.md',

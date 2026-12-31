@@ -1302,63 +1302,42 @@ fn external_header(task: &fold::ExternalTask) -> Result<String, serde_json::Erro
         steering: &task.steering,
     })
 }
+fn add_utterances(c: &Connection, run: RunId, count: usize) -> Result<(), StoreError> {
+    if count > 0 {
+        c.prepare_cached("UPDATE agent_runs SET utterance_count=utterance_count+? WHERE run=?")?
+            .execute(params![count, run.to_string()])?;
+    }
+    Ok(())
+}
+
 fn persist(c: &Connection, view: &RunView) -> Result<(), StoreError> {
     let admission_sequence: u64 = c
         .prepare_cached("SELECT sequence FROM agent_facts WHERE run=? AND revision=1")?
         .query_row([view.run.to_string()], |r| column_u64(r, 0))?;
     let owner_json = serde_json::to_string(&view.spec.owner)?;
-    persist_known(c, view, admission_sequence, &owner_json)
+    persist_known(c, view, Some((admission_sequence, &owner_json)))
 }
 
 fn persist_known(
     c: &Connection,
     view: &RunView,
-    admission_sequence: u64,
-    owner_json: &str,
+    admission: Option<(u64, &str)>,
 ) -> Result<(), StoreError> {
     let run_str = view.run.to_string();
     let retry_phase = match view.retry_phase {
         maka_agent_facts::model::retry_transport::RetryTransportPhase::Primary => "primary",
         maka_agent_facts::model::retry_transport::RetryTransportPhase::Fallback => "fallback",
     };
-    c.prepare_cached(
-        "INSERT INTO agent_runs(run,schema_version,owner,session,admission_sequence,local,revision,control_version,stopped,terminal,tokens,retries,retry_due_at,retry_pending,current_step,current_attempt,cancelled_by_risk,replans,baseline,external,stop_request,stop_assessed,retry_phase,finish_requested,proactive_summary,output_limit_continuations,retry_streak)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-         ON CONFLICT(run) DO UPDATE SET
-           schema_version=excluded.schema_version,
-           revision=excluded.revision,
-           control_version=excluded.control_version,
-           stopped=excluded.stopped,
-           terminal=excluded.terminal,
-           tokens=excluded.tokens,
-           retries=excluded.retries,
-           retry_due_at=excluded.retry_due_at,
-           retry_pending=excluded.retry_pending,
-           current_step=excluded.current_step,
-           current_attempt=excluded.current_attempt,
-           cancelled_by_risk=excluded.cancelled_by_risk,
-           replans=excluded.replans,
-           baseline=excluded.baseline,
-           external=excluded.external,
-           stop_request=excluded.stop_request,
-           stop_assessed=excluded.stop_assessed,
-           retry_phase=excluded.retry_phase,
-           finish_requested=excluded.finish_requested,
-           proactive_summary=excluded.proactive_summary,
-           output_limit_continuations=excluded.output_limit_continuations,
-           retry_streak=excluded.retry_streak",
-    )?
-    .execute(params![
+    let values = params![
         run_str,
         HEADER_SCHEMA_VERSION,
-        owner_json,
-        view.spec.session_id,
-        signed(admission_sequence)?,
-        matches!(view.spec.origin, RunOrigin::Local),
         signed(view.revision)?,
         signed(view.control_version)?,
         view.stopped,
-        view.terminal.as_ref().map(serde_json::to_string).transpose()?,
+        view.terminal
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?,
         signed(view.tokens)?,
         view.retries,
         view.retry_due_at.map(|t| t.0),
@@ -1367,7 +1346,10 @@ fn persist_known(
         view.current_attempt.map(|v| v.to_string()),
         view.cancelled_by_risk,
         serde_json::to_string(&view.replans)?,
-        view.baseline.as_ref().map(serde_json::to_string).transpose()?,
+        view.baseline
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?,
         view.external.as_ref().map(external_header).transpose()?,
         view.stop_request.map(|id| id.to_string()),
         view.stop_assessed.map(|id| id.to_string()),
@@ -1376,7 +1358,20 @@ fn persist_known(
         view.proactive_summary.map(|attempt| attempt.to_string()),
         view.output_limit_continuations,
         serde_json::to_string(&view.retry_streak)?,
-    ])?;
+    ];
+    if let Some((admission_sequence, owner_json)) = admission {
+        let identity = params![
+            owner_json,
+            view.spec.session_id,
+            signed(admission_sequence)?,
+            matches!(view.spec.origin, RunOrigin::Local),
+            matches!(view.spec.backend, BackendSpec::Realtime { .. })
+        ];
+        c.prepare_cached("INSERT INTO agent_runs(run,schema_version,revision,control_version,stopped,terminal,tokens,retries,retry_due_at,retry_pending,current_step,current_attempt,cancelled_by_risk,replans,baseline,external,stop_request,stop_assessed,retry_phase,finish_requested,proactive_summary,output_limit_continuations,retry_streak,owner,session,admission_sequence,local,realtime)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?.execute(rusqlite::params_from_iter(values.iter().chain(identity).copied()))?;
+    } else {
+        c.prepare_cached("UPDATE agent_runs SET schema_version=?2, revision=?3, control_version=?4, stopped=?5, terminal=?6, tokens=?7, retries=?8, retry_due_at=?9, retry_pending=?10, current_step=?11, current_attempt=?12, cancelled_by_risk=?13, replans=?14, baseline=?15, external=?16, stop_request=?17, stop_assessed=?18, retry_phase=?19, finish_requested=?20, proactive_summary=?21, output_limit_continuations=?22, retry_streak=?23 WHERE run=?1")?.execute(values)?;
+    }
     for (key, value) in &view.steps {
         upsert(c, "agent_steps", view.run, key, false, value)?;
     }
@@ -1985,6 +1980,20 @@ fn tool_write_after_model_cleanup(
     ))
 }
 
+pub(crate) fn pending_call_tool(
+    c: &Connection,
+    run: RunId,
+    operation_id: &str,
+) -> Result<Option<Fact>, StoreError> {
+    use maka_agent_facts::tool_call::call_fact_id;
+    if fact(c, run, call_fact_id("settle", operation_id))?.is_some() {
+        return Ok(None);
+    }
+    Ok(fact(c, run, call_fact_id("admit", operation_id))?
+        .map(|record| record.fact)
+        .filter(|fact| matches!(fact, Fact::CallToolAdmitted { .. })))
+}
+
 pub(crate) fn fact(
     c: &Connection,
     run: RunId,
@@ -2066,7 +2075,7 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
         }
         // Late receipts and a successor admission share the same Root transaction.
         let prior: Option<String> = c.prepare_cached(
-            "SELECT run FROM (SELECT run,terminal,cancelled_by_risk FROM agent_runs WHERE session=? ORDER BY admission_sequence DESC LIMIT 1)
+            "SELECT run FROM (SELECT run,terminal,cancelled_by_risk FROM agent_runs WHERE session=? AND realtime=0 ORDER BY admission_sequence DESC LIMIT 1)
              WHERE terminal=json_quote('failed') OR cancelled_by_risk=1",
         )?.query_row([&view.spec.session_id], |row| row.get(0)).optional()?;
         if let Some(prior) = prior
@@ -2134,7 +2143,7 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
         sequence,
         &[(&recorded, sequence)],
     )?;
-    persist_known(c, &view, sequence, &owner_json)?;
+    persist_known(c, &view, Some((sequence, &owner_json)))?;
 
     crate::usage::index_fact(c, &view.spec, &recorded, sequence)?;
     // A compaction or handoff continues earlier work; what waits after a user
@@ -2868,7 +2877,17 @@ fn commit_changes(
         admission_sequence,
         &catalog_items,
     )?;
-    persist_known(c, &view, admission_sequence, &owner_json)?;
+    persist_known(c, &view, None)?;
+    if matches!(view.spec.backend, BackendSpec::Realtime { .. }) {
+        add_utterances(
+            c,
+            run,
+            facts
+                .iter()
+                .filter(|f| matches!(f.fact, Fact::CallUtterance(_)))
+                .count(),
+        )?;
+    }
     for ((fact, &sequence), external) in facts
         .iter()
         .zip(sequences.iter())
@@ -3099,6 +3118,7 @@ pub(crate) fn rebuild(c: &Connection, run: RunId) -> Result<Head, StoreError> {
         )?;
     }
     crate::cells::clear_run(c, run)?;
+    let mut utterances = 0;
     let mut view = RunView::admitted(run, spec)?;
     let mut cursor = 0;
     loop {
@@ -3149,6 +3169,7 @@ pub(crate) fn rebuild(c: &Connection, run: RunId) -> Result<Head, StoreError> {
             if matches!(recorded.fact, Fact::ExternalSteering { .. }) {
                 crate::external_steering::replay(c, run, &recorded)?;
             }
+            utterances += usize::from(matches!(recorded.fact, Fact::CallUtterance(_)));
             cursor = recorded.revision;
         }
     }
@@ -3171,6 +3192,7 @@ pub(crate) fn rebuild(c: &Connection, run: RunId) -> Result<Head, StoreError> {
         }
     }
     persist(c, &view)?;
+    add_utterances(c, run, utterances)?;
     crate::usage::rebuild_run(c, run)?;
     Ok(Head::from(&view))
 }
@@ -3214,7 +3236,7 @@ fn answer_part(c: &Connection, fact: &RecordedFact) -> Result<(), StoreError> {
 pub(crate) fn latest(c: &Connection, session: String) -> Result<Option<RunId>, StoreError> {
     let run: Option<String> = c
         .prepare_cached(
-            "SELECT run FROM agent_runs WHERE session=? ORDER BY admission_sequence DESC LIMIT 1",
+            "SELECT run FROM agent_runs WHERE session=? AND realtime=0 ORDER BY admission_sequence DESC LIMIT 1",
         )?
         .query_row([session], |r| r.get(0))
         .optional()?;
@@ -3225,7 +3247,7 @@ pub(crate) fn latest_runs(
     sessions: Vec<String>,
 ) -> Result<std::collections::BTreeMap<String, crate::store::LatestRun>, StoreError> {
     let mut query = c.prepare_cached(
-        "SELECT run, terminal FROM agent_runs WHERE session=? ORDER BY admission_sequence DESC LIMIT 1",
+        "SELECT run, terminal FROM agent_runs WHERE session=? AND realtime=0 ORDER BY admission_sequence DESC LIMIT 1",
     )?;
     let mut found = std::collections::BTreeMap::new();
     for session in sessions {
@@ -3245,7 +3267,7 @@ pub(crate) fn latest_runs(
 pub(crate) fn latest_is_active(c: &Connection, session: String) -> Result<bool, StoreError> {
     let active: Option<bool> = c
         .prepare_cached(
-            "SELECT terminal IS NULL FROM agent_runs WHERE session=? ORDER BY admission_sequence DESC LIMIT 1",
+            "SELECT terminal IS NULL FROM agent_runs WHERE session=? AND realtime=0 ORDER BY admission_sequence DESC LIMIT 1",
         )?
         .query_row([session], |r| r.get(0))
         .optional()?;
@@ -3261,7 +3283,7 @@ pub(crate) fn ready(
 ) -> Result<Vec<crate::store::ReadyRun>, StoreError> {
     let mut statement = c.prepare_cached(&format!("WITH business AS (
         SELECT r.run,r.admission_sequence,r.session FROM agent_runs r
-        WHERE r.owner=?1 AND r.terminal IS NULL AND r.local=1 AND r.admission_sequence>?2
+        WHERE r.owner=?1 AND r.terminal IS NULL AND r.local=1 AND r.realtime=0 AND r.admission_sequence>?2
         AND (?5=1 OR NOT {AUTHORITY_BLOCKED} OR r.cancelled_by_risk=1 OR (r.stopped=1 AND r.stop_request IS NOT NULL AND r.stop_assessed IS NOT r.stop_request))
         AND (EXISTS (SELECT 1 FROM agent_blockers b WHERE b.run=r.run AND b.pending=1 AND json_extract(b.body,'$.decision') IS NULL AND json_extract(b.body,'$.resolvedBy') IS NULL AND json_extract(b.body,'$.reason.kind') IS NOT 'current_authority_unavailable')
         OR r.replans != '{{}}'

@@ -227,3 +227,81 @@ fn assert_text_fits(app: &Headless, label: &str, single_line: bool) {
         "{label} needs {needed:?}, got {size:?}"
     );
 }
+
+#[test]
+fn diagnostics_before_pairing_shows_localized_failure_without_raw_details() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let channel = HostChannel::new();
+    channel.handle("ios.bootstrap", |call| {
+        call.reply(Ok(
+            json!({"revision":1,"devicePeerId":"fixture","hosts":[],"connections":{}}),
+        ));
+    });
+    let mut app = start_form("tests/forms.tsx", channel.clone(), &runtime);
+    app.wait_for("role:button[Scan QR code to connect computer]")
+        .unwrap();
+    let entry = "role:button[Diagnostics]";
+    assert!(!app.screen().matches(entry).unwrap());
+    channel
+        .send(
+            "ios.connectionDiagnostic",
+            json!({
+                "source":"pair","stage":"endpoint","outcome":"localAccessBlocked","ms":20,
+                "error":"sensitive detail"
+            }),
+        )
+        .unwrap();
+    app.wait_for(entry).unwrap();
+    app.press(entry).unwrap();
+    app.wait_for("text:Blocked by computer · Local endpoint")
+        .unwrap();
+    let text = app.screen().texts().join(" ");
+    assert!(!text.contains("localAccessBlocked"));
+    assert!(!text.contains("sensitive detail"));
+}
+
+// Integration tests link the production bridge, without the desktop unit-test
+// opt-in for observing iOS events.
+#[cfg(not(target_os = "ios"))]
+#[tokio::test]
+async fn non_ios_pairing_and_enrollment_do_not_queue_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let channel = HostChannel::new();
+    let bridge = maka_mobile_core::bridge::HostBridge::attach(
+        channel.clone(),
+        dir.path().into(),
+        tokio::runtime::Handle::current(),
+    )
+    .await
+    .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    channel.handle("test.result", move |mut call| {
+        tx.send(call.take_data()).unwrap()
+    });
+    let bundle = nsh_engine::Bundle::source(
+        r#"
+        import { host } from 'nsh';
+        host.on('ios.connectionDiagnostic', event => host.post('test.result', event));
+        async function run() {
+            const results = await Promise.allSettled([
+                host.call('ios.beginPairing', {uri: 'invalid'}),
+                host.call('ios.enrollServer', {serverUrl: 'invalid', inviteToken: 'fixture', deviceName: 'test'}),
+            ]);
+            host.post('test.result', results.map(r => r.status));
+        }
+        run();
+    "#
+        .to_owned(),
+    )
+    .with_capabilities_json(Some(r#"{"host":true}"#))
+    .unwrap();
+    let mut config = nsh_engine::EngineConfig::new(bundle);
+    config.host = channel;
+    let _app = Headless::start(config).unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result, json!(["rejected", "rejected"]));
+    bridge.close().await.unwrap();
+}

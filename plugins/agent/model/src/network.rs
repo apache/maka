@@ -37,14 +37,14 @@ use tokio_util::sync::CancellationToken;
 /// The pool owns connections; this handle admits I/O only while its call lives.
 pub(super) struct Call {
     pub transport: Arc<Network>,
-    pub events: Arc<dyn maka_agent_ports::model::Events>,
+    pub events: Option<Arc<dyn maka_agent_ports::model::Events>>,
     pub cancellation: CancellationToken,
     pub source: Option<maka_agent_ports::model::RequestSource>,
     pub authorize: Option<crate::SendAuthorization>,
 }
 
 impl Call {
-    async fn authorize_send(&self, stop: &CancellationToken) -> Result<(), Error> {
+    pub(super) async fn authorize_send(&self, stop: &CancellationToken) -> Result<(), Error> {
         if let Some(source) = &self.source {
             source.frozen.authorize(stop.clone()).await?;
         }
@@ -94,7 +94,9 @@ impl Transport for Call {
                     .map_err(|_| cleanup_unconfirmed())?;
                 return Err(Error::Cancelled);
             }
-            self.events.progress();
+            if let Some(events) = &self.events {
+                events.progress()
+            }
             Ok(http::Response {
                 head: response.head,
                 body: Arc::new(CallBody {
@@ -116,7 +118,9 @@ impl Transport for Call {
                 _ = self.cancellation.cancelled() => return Err(Error::Cancelled),
                 socket = self.transport.connect(request) => socket?,
             };
-            self.events.progress();
+            if let Some(events) = &self.events {
+                events.progress()
+            }
             // Accepted sockets belong to the adapter session and may outlive
             // this request. Each new call supplies its own cancellation context.
             Ok(socket)
@@ -138,7 +142,7 @@ impl Transport for Call {
 }
 struct CallBody {
     body: Arc<dyn http::Body>,
-    events: Arc<dyn maka_agent_ports::model::Events>,
+    events: Option<Arc<dyn maka_agent_ports::model::Events>>,
     cancellation: CancellationToken,
     request_cancellation: CancellationToken,
 }
@@ -159,7 +163,9 @@ impl http::Body for CallBody {
                 },
                 result = self.body.next() => result?,
             };
-            self.events.progress();
+            if let Some(events) = &self.events {
+                events.progress()
+            }
             Ok(result)
         })
     }

@@ -136,3 +136,33 @@ test('isActiveBakaOutboxHead identifies only the current active Baka and treats 
   assert.equal(isActiveBakaOutboxHead({ sessionId: null }, 'baka-former'), false);
   assert.equal(isActiveBakaOutboxHead({ sessionId: 'baka-current' }, 'ordinary-1'), false);
 });
+
+test('a Windows workspace keeps its host and leaf without exposing parent directories', () => {
+  assert.equal(
+    resolveChatSubtitleLine({
+      forking: false,
+      side: false,
+      isBaka: false,
+      hostName: 'Win',
+      workspacePath: 'C:\\Users\\Demo\\Projects\\ServerTools\\',
+      multiHost: true,
+      labels,
+    }),
+    'Win · ServerTools',
+  );
+});
+
+test('workspace subtitles distinguish a literal POSIX backslash from a UNC separator', () => {
+  const subtitle = (workspacePath: string) =>
+    resolveChatSubtitleLine({
+      forking: false,
+      side: false,
+      isBaka: false,
+      hostName: 'Lab',
+      workspacePath,
+      multiHost: true,
+      labels,
+    });
+  assert.equal(subtitle('/home/demo/release\\weekly'), 'Lab · release\\weekly');
+  assert.equal(subtitle('\\\\server\\share\\weekly'), 'Lab · weekly');
+});

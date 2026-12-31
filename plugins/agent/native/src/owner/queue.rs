@@ -1230,7 +1230,7 @@ impl Owner {
                     .map_err(|error| AdmissionError::Permanent(error.to_string()))?;
                 Ok(accepted.editing_tools())
             }
-            BackendSpec::Historical {} => Ok(None),
+            BackendSpec::Realtime { .. } | BackendSpec::Historical {} => Ok(None),
         }
     }
 

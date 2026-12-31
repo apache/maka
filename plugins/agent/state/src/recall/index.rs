@@ -3079,6 +3079,7 @@ fn project(
                 RunInput::Continuation { .. }
                 | RunInput::CheckpointHandoff { .. }
                 | RunInput::ContextCompact { .. }
+                | RunInput::Realtime { .. }
                 | RunInput::HistorySource { .. } => {}
             }
             if let Some(reference) = &spec.work_facts_delta {

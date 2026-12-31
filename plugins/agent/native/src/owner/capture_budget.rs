@@ -126,7 +126,7 @@ impl Owner {
         let observed = match (&basis.background_kind, trigger) {
             (
                 BackgroundKind::Interactive,
-                Trigger::Continuation { .. } | Trigger::ContextCompact,
+                Trigger::Realtime | Trigger::Continuation { .. } | Trigger::ContextCompact,
             ) if basis.background.is_none() => BudgetBasis::Interactive,
             (BackgroundKind::Interactive, Trigger::Message { message_id: source })
                 if basis.background.is_none() && source == message_id =>

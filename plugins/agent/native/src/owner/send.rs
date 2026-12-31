@@ -341,7 +341,27 @@ pub(super) enum PinCapture {
     None,
     Queued,
     NewRun,
+    Realtime { desktop: bool },
     Continuation,
+}
+
+impl PinCapture {
+    fn main_model(
+        self,
+        selected: Result<crate::model::Source, RunError>,
+    ) -> Result<Option<crate::model::Source>, CaptureError> {
+        match selected {
+            Ok(source) => Ok(Some(source)),
+            Err(RunError::ModelUnavailable | RunError::AuthenticationRequired)
+                if matches!(self, Self::Realtime { .. }) =>
+            {
+                Ok(None)
+            }
+            Err(RunError::ModelUnavailable) => Err(CaptureError::ModelUnavailable),
+            Err(RunError::AuthenticationRequired) => Err(CaptureError::AuthenticationRequired),
+            Err(error) => Err(CaptureError::Other(public_error(error))),
+        }
+    }
 }
 
 impl Owner {
@@ -389,15 +409,16 @@ impl Owner {
                     .map(|route| route.backend.preference())
             };
         }
-        let selection = selection.ok_or(CaptureError::ModelUnavailable)?;
         let (model, executor, input_modalities) = match selection {
-            BackendPreference::Model {
+            None if matches!(pins, PinCapture::Realtime { .. }) => (None, None, None),
+            None => return Err(CaptureError::ModelUnavailable),
+            Some(BackendPreference::Model {
                 host_root_id,
                 connection_id,
                 model_id,
                 service_tier,
                 thinking_level,
-            } => {
+            }) => {
                 let source = crate::model::Source::select(
                     self.configuration.clone(),
                     self.catalog.clone(),
@@ -412,15 +433,13 @@ impl Owner {
                     id.to_owned(),
                     self.revision.clone(),
                 )
-                .await
-                .map_err(|error| match error {
-                    RunError::ModelUnavailable => CaptureError::ModelUnavailable,
-                    RunError::AuthenticationRequired => CaptureError::AuthenticationRequired,
-                    error => CaptureError::Other(public_error(error)),
-                })?;
-                (Some(source.accepted), None, source.input_modalities)
+                .await;
+                match pins.main_model(source)? {
+                    Some(source) => (Some(source.accepted), None, source.input_modalities),
+                    None => (None, None, None),
+                }
             }
-            BackendPreference::Executor { selection } => {
+            Some(BackendPreference::Executor { selection }) => {
                 if self.store.checkpoint_execution().is_some() {
                     return Err("execution_grant_requires_native_model_backend".into());
                 }
@@ -468,7 +487,13 @@ impl Owner {
         if external && !host_bridge && selected_catalog.revision.is_some() {
             return Err("agent_executor_cannot_use_session_mcp".into());
         }
-        let allowed_tools = self.admitted_tools(id, &session.configuration.tools);
+        let mut allowed_tools = self.admitted_tools(id, &session.configuration.tools);
+        if matches!(pins, PinCapture::Realtime { desktop: true })
+            && session.configuration.allows_tool("Desktop")
+            && let Some(tools) = &mut allowed_tools
+        {
+            tools.push("Desktop".into());
+        }
         let advertise_roles = allowed_tools
             .as_deref()
             .is_none_or(|names| names.iter().any(|name| name == "SessionCreate"));
@@ -479,7 +504,7 @@ impl Owner {
         let memory_admission = match pins {
             PinCapture::None => maka_agent_facts::memory::MemoryAdmission::Unknown,
             PinCapture::Queued => maka_agent_facts::memory::MemoryAdmission::Disabled,
-            PinCapture::NewRun | PinCapture::Continuation => {
+            PinCapture::NewRun | PinCapture::Realtime { .. } | PinCapture::Continuation => {
                 if baka_memory_eligible {
                     maka_agent_facts::memory::MemoryAdmission::Enabled
                 } else {
@@ -520,7 +545,8 @@ impl Owner {
                 advertise_roles,
             )
             .await?;
-        let backend_changed = if baka_memory_eligible && matches!(pins, PinCapture::NewRun) {
+        let new_run = matches!(pins, PinCapture::NewRun | PinCapture::Realtime { .. });
+        let backend_changed = if baka_memory_eligible && new_run {
             self.latest_session_run(id).await?.is_some_and(|latest| {
                 match (&latest.spec.backend, &model, &executor) {
                     (BackendSpec::Model { binding: prev, .. }, Some(curr), None) => {
@@ -542,9 +568,7 @@ impl Owner {
         } else {
             false
         };
-        let memory = if baka_memory_eligible
-            && matches!(pins, PinCapture::NewRun | PinCapture::Continuation)
-        {
+        let memory = if baka_memory_eligible && (new_run || pins == PinCapture::Continuation) {
             let is_continuation = matches!(pins, PinCapture::Continuation);
             self.capture_baka_memory_projection(
                 id,
@@ -770,6 +794,9 @@ impl Owner {
         let from_channel = is_baka && channel_origin.is_some();
         let delivery = if is_baka {
             match origin {
+                Some(MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. }) => {
+                    SendDelivery::Queue
+                }
                 Some(MessageOrigin::Session { .. }) => delivery.unwrap_or(SendDelivery::Queue),
                 _ => delivery.unwrap_or(SendDelivery::Steer),
             }
@@ -1157,4 +1184,24 @@ impl Owner {
             statement: Box::new(statement),
         })
     }
+}
+
+#[test]
+fn realtime_can_connect_without_a_usable_main_model_but_sends_still_require_one() {
+    for error in [RunError::ModelUnavailable, RunError::AuthenticationRequired] {
+        assert!(
+            PinCapture::Realtime { desktop: false }
+                .main_model(Err(error))
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(matches!(
+        PinCapture::NewRun.main_model(Err(RunError::AuthenticationRequired)),
+        Err(CaptureError::AuthenticationRequired)
+    ));
+    assert!(matches!(
+        PinCapture::NewRun.main_model(Err(RunError::ModelUnavailable)),
+        Err(CaptureError::ModelUnavailable)
+    ));
 }

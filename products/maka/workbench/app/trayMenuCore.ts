@@ -22,6 +22,8 @@ export const TRAY_MENU_STORAGE_KEY = 'tray-menu-preferences';
 export const MAX_INLINE_TRAY_TOOLS = 5;
 export const MORE_TRAY_TOOLS_SYMBOL = 'ellipsis.circle';
 export const DEFAULT_TRAY_TOOL_SYMBOL = 'bolt';
+export const FLOATING_CAPSULE_HIDE_SYMBOL = 'eye.slash';
+export const FLOATING_CAPSULE_SHOW_SYMBOL = 'eye';
 
 export type TrayClickMode = 'menu' | 'focus' | 'quick-launcher';
 
@@ -128,6 +130,11 @@ interface TrayMenuBuildContext {
   readonly updateLabel: (state: Exclude<TrayUpdateMenuState, 'hidden'>) => string;
   readonly moreToolsLabel?: string;
   readonly maxInlineTools?: number;
+  readonly floatingCapsule?: {
+    readonly hidden: boolean;
+    readonly label: string;
+    readonly toggle: () => void;
+  } | null;
   readonly runSystem: (id: TraySystemActionId) => void;
   readonly runTool: (key: string) => void;
 }
@@ -746,6 +753,8 @@ export function buildNativeTrayMenu(
   let inlineToolCount = 0;
   let firstToolInsertIndex = -1;
   let lastInlineToolIndex = -1;
+  let makaBakaItem: NativeTrayMenuItem | null = null;
+  let topSystemEndItem: NativeTrayMenuItem | null = null;
   let hasQuit = false;
 
   for (const entry of items) {
@@ -786,12 +795,22 @@ export function buildNativeTrayMenu(
             ? context.launcherShortcut
             : undefined;
       const shortcut = sanitizeTrayMenuShortcut(rawShortcut, os);
-      raw.push({
+      const item: NativeTrayMenuItem = {
         label: context.systemLabel(entry.id),
         ...(symbol ? { symbol } : {}),
         ...(shortcut ? { shortcut } : {}),
         onSelect: () => context.runSystem(entry.id),
-      });
+      };
+      raw.push(item);
+      if (entry.id === 'maka-baka') {
+        makaBakaItem = item;
+      } else if (
+        entry.id === 'open-maka' ||
+        entry.id === 'new-conversation' ||
+        entry.id === 'quick-launcher'
+      ) {
+        topSystemEndItem = item;
+      }
       continue;
     }
     if (!context.appReady || !context.quickToolsEnabled) continue;
@@ -830,6 +849,23 @@ export function buildNativeTrayMenu(
     } else {
       raw.push(moreItem);
     }
+  }
+
+  if (context.appReady && context.floatingCapsule) {
+    const capsuleItem: NativeTrayMenuItem = {
+      label: context.floatingCapsule.label,
+      ...(os === 'macos'
+        ? {
+            symbol: context.floatingCapsule.hidden
+              ? FLOATING_CAPSULE_SHOW_SYMBOL
+              : FLOATING_CAPSULE_HIDE_SYMBOL,
+          }
+        : {}),
+      onSelect: context.floatingCapsule.toggle,
+    };
+    const anchor = makaBakaItem ?? topSystemEndItem;
+    const anchorIndex = anchor ? raw.indexOf(anchor) : -1;
+    raw.splice(anchorIndex >= 0 ? anchorIndex + 1 : 0, 0, capsuleItem);
   }
 
   if (!hasQuit) {

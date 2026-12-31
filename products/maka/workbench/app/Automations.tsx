@@ -34,6 +34,7 @@ import {
   type ViewStyle,
 } from 'nsh';
 import { Popover, Tab } from 'nsh/base';
+import { StatusDot as MakaStatusDot, type StatusDotTone } from '@maka-agent/ui';
 import { RoomHomeLabel } from './RoomAgentLabels';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { ServiceMethods } from '../../../../packages/plugin-sdk/src/generated/methods';
@@ -64,15 +65,19 @@ import {
   deriveAutomationTitle,
   filterAutomations,
   formatDateValue,
+  formatDateTimeLocalized,
+  formatIntervalTextLocalized,
+  formatScheduleCaptionLocalized,
   formatTimeValue,
   hasActiveAutomationSearch,
-  intervalToUnit,
   isAutomationTargetSession,
   isDraftDirty,
   isFinishedStatus,
   isValidTimeZone,
   localTimeZone,
   msToWallClock,
+  scheduleOutcomeLabelKey,
+  scheduleStatusLabelKey,
   shouldResetClearFinishedConfirmation,
   supportedTimeZones,
   validateAndBuildInput,
@@ -197,13 +202,6 @@ const WEEKDAY_KEYS: readonly MessageKey[] = [
   'Weekday Sun short',
 ];
 
-const INTERVAL_UNIT_KEYS: Record<IntervalUnit, MessageKey> = {
-  seconds: 'Unit seconds',
-  minutes: 'Unit minutes',
-  hours: 'Unit hours',
-  days: 'Unit days',
-};
-
 const CRON_PRESETS: readonly (readonly [string, MessageKey])[] = [
   ['0 9 * * 1-5', 'Cron preset weekdays 9am'],
   ['0 * * * *', 'Cron preset hourly'],
@@ -211,28 +209,11 @@ const CRON_PRESETS: readonly (readonly [string, MessageKey])[] = [
 ];
 
 export function formatDateTime(at: number, timeZone?: string) {
-  const effectiveTz = timeZone && isValidTimeZone(timeZone) ? timeZone : undefined;
-  try {
-    return new Date(at).toLocaleString(currentLocale(), {
-      month: 'short',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-      hourCycle: 'h23',
-      ...(effectiveTz ? { timeZone: effectiveTz } : {}),
-    });
-  } catch {
-    return new Date(at).toLocaleString(currentLocale(), {
-      dateStyle: 'medium',
-      timeStyle: 'short',
-    });
-  }
+  return formatDateTimeLocalized(at, currentLocale(), timeZone);
 }
 
 function formatIntervalText(everySeconds: number): string {
-  const { amount, unit } = intervalToUnit(everySeconds);
-  const unitLabel = tr(INTERVAL_UNIT_KEYS[unit]);
-  return tr('Every {amount} {unit}', { amount, unit: unitLabel });
+  return formatIntervalTextLocalized(everySeconds, (key, values) => tr(key as MessageKey, values));
 }
 
 export function formatScheduleCaption(
@@ -240,82 +221,17 @@ export function formatScheduleCaption(
   timeZone: string,
   localTz: string,
 ): string {
-  const tzSupported = isValidTimeZone(timeZone);
-  let base: string;
-  let showZoneTag = Boolean(timeZone && timeZone !== localTz);
-  switch (schedule.kind) {
-    case 'once':
-      if (tzSupported) {
-        base = tr('Once · {time}', { time: formatDateTime(schedule.runAt, timeZone) });
-      } else {
-        // Never stamp a foreign timezone label onto a locally formatted timestamp.
-        base = tr('Once · {time}', { time: formatDateTime(schedule.runAt) });
-        showZoneTag = false;
-      }
-      break;
-    case 'interval':
-      base =
-        schedule.cadence === 'after_completion'
-          ? `${formatIntervalText(schedule.everySeconds)} · ${tr('After completion')}`
-          : formatIntervalText(schedule.everySeconds);
-      break;
-    case 'calendar': {
-      const clock = msToWallClock(schedule.anchorAt, timeZone);
-      if (!clock) {
-        base =
-          schedule.recurrence === 'daily'
-            ? tr('Daily schedule')
-            : schedule.recurrence === 'weekly'
-              ? tr('Weekly schedule')
-              : tr('Monthly schedule');
-        break;
-      }
-      const time = formatTimeValue(clock);
-      if (schedule.recurrence === 'daily') {
-        base = tr('Daily at {time}', { time });
-      } else if (schedule.recurrence === 'weekly') {
-        const day = tr(WEEKDAY_KEYS[Math.max(0, Math.min(6, clock.weekday - 1))]);
-        base = tr('Weekly on {day} at {time}', { day, time });
-      } else {
-        base = tr('Monthly on day {day} at {time}', { day: clock.day, time });
-      }
-      break;
-    }
-    case 'cron':
-      base = `Cron · ${schedule.expression}`;
-      break;
-    case 'script':
-      base = tr('Script · {interval}', {
-        interval: formatIntervalText(schedule.everySeconds ?? 60),
-      });
-      break;
-  }
-  return showZoneTag ? `${base} (${timeZone})` : base;
+  return formatScheduleCaptionLocalized(
+    schedule,
+    timeZone,
+    localTz,
+    currentLocale(),
+    (key, values) => tr(key as MessageKey, values),
+  );
 }
 
-export function statusLabelKey(status: AgentScheduledSummary['status']): MessageKey {
-  switch (status) {
-    case 'paused':
-      return 'Schedule paused';
-    case 'expired':
-      return 'Schedule expired';
-    case 'completed':
-      return 'Completed';
-    default:
-      return 'Schedule active';
-  }
-}
-
-export function outcomeLabelKey(outcome: Outcome): MessageKey {
-  switch (outcome) {
-    case 'failed':
-      return 'Run failed';
-    case 'blocked':
-      return 'Run blocked';
-    default:
-      return 'Run succeeded';
-  }
-}
+export const statusLabelKey = scheduleStatusLabelKey;
+export const outcomeLabelKey = scheduleOutcomeLabelKey;
 
 function outcomeIcon(outcome: Outcome): { name: IconName; color: string } {
   switch (outcome) {
@@ -334,25 +250,13 @@ export function StatusDot(props: {
   pending?: boolean;
 }) {
   const finished = () => isFinishedStatus(props.status);
-  const color = () => {
-    if (props.hasError) return C.danger;
-    if (props.pending) return C.accent;
-    if (props.status === 'active') return C.accent;
-    return C.muted;
+  const tone = (): StatusDotTone => {
+    if (props.hasError) return 'danger';
+    if (finished()) return 'muted';
+    if (props.pending || props.status === 'active') return 'accent';
+    return 'muted';
   };
-  return (
-    <View
-      style={{
-        width: 8,
-        height: 8,
-        borderRadius: 4,
-        flexShrink: 0,
-        backgroundColor: finished() ? 'transparent' : color(),
-        borderWidth: finished() ? 1.5 : 0,
-        borderColor: finished() ? (props.hasError ? C.danger : C.muted) : 'transparent',
-      }}
-    />
-  );
+  return <MakaStatusDot tone={tone()} ring={finished()} />;
 }
 
 function SegmentedBar<T extends string>(props: {
@@ -3884,7 +3788,7 @@ export function Automations(props: AutomationsProps) {
                           surface="subtle"
                           focusStyle={quietFocusStyle()}
                         >
-                          <View style={{ paddingTop: 3 }}>
+                          <View style={{ paddingTop: 4 }}>
                             <StatusDot
                               status={task().status}
                               hasError={Boolean(task().lastError)}

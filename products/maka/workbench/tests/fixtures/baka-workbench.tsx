@@ -468,6 +468,7 @@ function Fixture() {
     selection.set(typeof id === 'string' ? { rootId: 'local', sessionId: id, kind: 'agent' } : id);
   };
   const work: BakaWorkbench = {
+    desktopCapsule: () => false,
     ...workCatalog,
     panel,
     visualState: () => visualState(work.avatar()),

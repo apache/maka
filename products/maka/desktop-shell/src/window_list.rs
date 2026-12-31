@@ -19,37 +19,69 @@
 
 //! WindowServer geometry in global display points. Reading bounds requires no TCC grant.
 
+#[cfg(target_os = "macos")]
 use nsh_platform_macos::{
-    objc2::{rc::Retained, runtime::AnyObject},
+    objc2::{Message, rc::Retained, runtime::AnyObject},
     objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString},
 };
+#[cfg(target_os = "macos")]
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
+#[cfg(target_os = "macos")]
 use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
 
+#[cfg(target_os = "macos")]
 /// A window as the window server lists it, in global points.
 #[derive(Clone, Copy)]
-pub(crate) struct Window {
+pub struct Window {
     pub pid: i32,
     pub bounds: CGRect,
 }
 
-/// The on-screen windows of the normal level, front to back.
-pub(crate) fn on_screen(owner: Option<i32>) -> Vec<Window> {
-    let Some(list) = CGWindowListCopyWindowInfo(
+#[cfg(target_os = "macos")]
+type Info = NSDictionary<NSString, AnyObject>;
+
+#[cfg(target_os = "macos")]
+fn windows() -> Option<Retained<NSArray<Info>>> {
+    let list = CGWindowListCopyWindowInfo(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
         0,
-    ) else {
-        return Vec::new();
-    };
+    )?;
     // SAFETY: CFArray is toll-free bridged to NSArray, and the window server's entries are
     // dictionaries with string keys; `list` outlives the borrow.
-    let list: &NSArray<NSDictionary<NSString, AnyObject>> =
-        unsafe { &*CFRetained::as_ptr(&list).as_ptr().cast() };
-    let number = |info: &NSDictionary<NSString, AnyObject>, key: &str| {
-        info.objectForKey(&NSString::from_str(key))?
-            .downcast::<NSNumber>()
-            .ok()
-            .map(|number| number.doubleValue())
+    let list: &NSArray<Info> = unsafe { &*CFRetained::as_ptr(&list).as_ptr().cast() };
+    Some(list.retain())
+}
+
+#[cfg(target_os = "macos")]
+fn number(info: &Info, key: &str) -> Option<f64> {
+    info.objectForKey(&NSString::from_str(key))?
+        .downcast::<NSNumber>()
+        .ok()
+        .map(|number| number.doubleValue())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn shareable(pid: i32) -> Result<Vec<u32>, String> {
+    let list = windows().ok_or("WindowServer did not return window sharing state")?;
+    Ok(list
+        .iter()
+        .filter_map(|info| {
+            if number(&info, "kCGWindowOwnerPID")? as i32 != pid
+                || number(&info, "kCGWindowLayer")? != 0.0
+                || number(&info, "kCGWindowSharingState")? == 0.0
+            {
+                return None;
+            }
+            Some(number(&info, "kCGWindowNumber")? as u32)
+        })
+        .collect())
+}
+
+#[cfg(target_os = "macos")]
+/// The on-screen windows of the normal level, front to back.
+pub fn on_screen(owner: Option<i32>) -> Vec<Window> {
+    let Some(list) = windows() else {
+        return Vec::new();
     };
     list.iter()
         .filter_map(|info| {
@@ -76,4 +108,36 @@ pub(crate) fn on_screen(owner: Option<i32>) -> Vec<Window> {
             })
         })
         .collect()
+}
+
+pub fn register(host: &nsh_engine::HostChannel, runtime: Option<tokio::runtime::Handle>) {
+    host.handle("desktop.windowBounds", move |call| {
+        #[cfg(target_os = "macos")]
+        {
+            let Some(runtime) = &runtime else {
+                call.reject("desktop.windowBounds requires an active runtime");
+                return;
+            };
+            runtime.spawn_blocking(move || {
+                let bounds = nsh_platform_macos::objc2::rc::autoreleasepool(|_| {
+                    on_screen(None)
+                        .into_iter()
+                        .map(|window| {
+                            let CGRect { origin, size } = window.bounds;
+                            serde_json::json!({
+                                "x": origin.x, "y": origin.y,
+                                "width": size.width, "height": size.height,
+                            })
+                        })
+                        .collect()
+                });
+                call.resolve(nsh_engine::JsonValue::Array(bounds));
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = &runtime;
+            call.resolve(nsh_engine::JsonValue::Null);
+        }
+    });
 }

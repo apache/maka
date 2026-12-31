@@ -600,6 +600,7 @@ fn root_filter() -> Filter {
         side: SideQuestions::Hidden,
         exclude_incognito: false,
         grouped_only: false,
+        exclude_scheduled: false,
     }
 }
 

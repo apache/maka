@@ -285,6 +285,67 @@ impl VoiceAssetsCoordinator {
         }
     }
 
+    fn llm_asset_ids_in(&self, asset_ids: &[String]) -> Vec<String> {
+        asset_ids
+            .iter()
+            .filter(|id| {
+                self.catalog
+                    .get(id)
+                    .is_some_and(|spec| spec.kind == VoiceAssetKind::LlmModel)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Evict cached built-in local Candle LLM weights, drain active inferences/loads,
+    /// and return RAII mutation guards that keep the per-model unload barrier active
+    /// until disk delete/replace commits finish.
+    pub async fn lock_local_llm_assets_for_mutation(
+        &self,
+        asset_ids: &[String],
+    ) -> Vec<maka_model::local::ModelMutationGuard> {
+        let mut guards = Vec::new();
+        for id in self.llm_asset_ids_in(asset_ids) {
+            guards.push(maka_model::local::lock_model_for_mutation(&id).await);
+        }
+        guards
+    }
+
+    /// Returns whether `target_id` refers to a built-in local LLM asset in the catalog.
+    pub fn is_llm_asset(&self, target_id: &str) -> bool {
+        self.catalog
+            .get(target_id.trim())
+            .is_some_and(|spec| spec.kind == VoiceAssetKind::LlmModel)
+    }
+
+    /// Return the IDs of all currently installed built-in local LLM models in catalog order.
+    ///
+    /// Fails closed (returns `Err`) on asset directory or filesystem inspection errors so
+    /// callers never mistake a transient I/O error for "no models installed".
+    pub async fn installed_llm_model_ids(&self) -> Result<Vec<String>, String> {
+        let manager = self.build_manager(maka_network::Policy::default())?;
+        let catalog = self.catalog.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
+            let mut ids = Vec::new();
+            for spec in catalog.by_kind(VoiceAssetKind::LlmModel) {
+                match manager.status(&spec.id, false) {
+                    Ok(AssetInstallStatus::Installed { .. }) => ids.push(spec.id.clone()),
+                    Ok(AssetInstallStatus::NotInstalled | AssetInstallStatus::Corrupted { .. }) => {
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "Failed to inspect local LLM asset '{}': {err}",
+                            spec.id
+                        ));
+                    }
+                }
+            }
+            Ok(ids)
+        })
+        .await
+        .map_err(|err| format!("Local LLM asset inspection task failed: {err}"))?
+    }
+
     fn touches_qwen3_assets(target_id: &str, asset_ids: &[String]) -> bool {
         let registry = LocalAsrRegistry::builtin();
         if registry
@@ -366,9 +427,18 @@ impl VoiceAssetsCoordinator {
         }
     }
 
-    fn invalidate_engine_cache(&self) {
-        self.unload_whisper_engine();
-        self.unload_qwen3_engine();
+    /// Invalidate only the ASR engine cache family affected by `target_id` / `asset_ids`.
+    /// Installing or removing a built-in LLM never evicts loaded Whisper or Qwen3-ASR engines.
+    fn invalidate_engine_cache_for_assets(&self, target_id: &str, asset_ids: &[String]) {
+        let touches_qwen3 = Self::touches_qwen3_assets(target_id, asset_ids);
+        let llm_ids = self.llm_asset_ids_in(asset_ids);
+        let llm_only = !llm_ids.is_empty() && llm_ids.len() == asset_ids.len();
+        if touches_qwen3 {
+            self.unload_qwen3_engine();
+        }
+        if !touches_qwen3 && !llm_only {
+            self.unload_whisper_engine();
+        }
     }
 
     /// Inspect local ASR readiness (used by `dictationStatus`).
@@ -539,17 +609,17 @@ impl VoiceAssetsCoordinator {
 
             let mut assets = Vec::new();
             for spec in platform_specs {
-                let kind = match spec.kind {
-                    VoiceAssetKind::VadModel => "vad_model",
-                    VoiceAssetKind::OnnxRuntime => "onnx_runtime",
-                    VoiceAssetKind::AsrModel => "asr_model",
-                }
-                .to_owned();
+                let kind = spec.kind.as_str().to_owned();
+                let modality = spec.kind.modality().map(|m| m.as_str().to_owned());
 
                 if let Some(&(downloaded_bytes, total_bytes)) = active_snapshot.get(&spec.id) {
+                    let tier = maka_providers::builtin_local::builtin_local_model_entry(&spec.id)
+                        .map(|entry| entry.tier.to_owned());
                     assets.push(VoiceAssetItemSummary {
                         id: spec.id.clone(),
                         kind,
+                        modality,
+                        tier,
                         display_name: spec.display_name.clone(),
                         version: spec.version.clone(),
                         license: spec.license.clone(),
@@ -601,9 +671,13 @@ impl VoiceAssetsCoordinator {
                         ),
                     };
 
+                let tier = maka_providers::builtin_local::builtin_local_model_entry(&spec.id)
+                    .map(|entry| entry.tier.to_owned());
                 assets.push(VoiceAssetItemSummary {
                     id: spec.id.clone(),
                     kind,
+                    modality,
+                    tier,
                     display_name: spec.display_name.clone(),
                     version: spec.version.clone(),
                     license: spec.license.clone(),
@@ -620,6 +694,13 @@ impl VoiceAssetsCoordinator {
                 Qwen3DeviceMode::Metal => Qwen3AccelerationKind::Metal,
                 Qwen3DeviceMode::Cpu => Qwen3AccelerationKind::Cpu,
             });
+            let local_llm_acceleration =
+                Some(match maka_model::local::detect_acceleration_mode() {
+                    maka_model::local::LocalAccelerationMode::MetalGpu => {
+                        Qwen3AccelerationKind::Metal
+                    }
+                    maka_model::local::LocalAccelerationMode::Cpu => Qwen3AccelerationKind::Cpu,
+                });
 
             Ok(VoiceAssetsStatus {
                 assets_dir: assets_dir_display,
@@ -629,6 +710,8 @@ impl VoiceAssetsCoordinator {
                 ort_runtime,
                 local_asr,
                 qwen3_acceleration,
+                local_llm_acceleration,
+                builtin_local_connection_id: None,
                 assets,
             })
         })
@@ -721,6 +804,25 @@ impl VoiceAssetsCoordinator {
                 _ = self.unload_qwen3_engine_and_wait() => {}
             }
         }
+        // Hold per-model LLM mutation guards across the entire install/replace commit
+        // so concurrent `acquire(model_id)` calls fail closed until weights are committed.
+        let _llm_install_guards = if !self.llm_asset_ids_in(&asset_ids).is_empty() {
+            tokio::select! {
+                biased;
+                _ = download_cancel.cancelled() => {
+                    drop(cleanup);
+                    return Ok(VoiceAssetActionResult {
+                        asset_id: target_id.trim().to_owned(),
+                        status: "cancelled".into(),
+                        freed_bytes: 0,
+                        message: Some("Download cancelled".into()),
+                    });
+                }
+                guards = self.lock_local_llm_assets_for_mutation(&asset_ids) => guards
+            }
+        } else {
+            Vec::new()
+        };
 
         let mut installed_any = false;
         let mut outcome: Result<VoiceAssetActionResult, String> = Ok(VoiceAssetActionResult {
@@ -934,9 +1036,10 @@ impl VoiceAssetsCoordinator {
             }
         }
 
+        drop(_llm_install_guards);
         drop(cleanup);
         if installed_any {
-            self.invalidate_engine_cache();
+            self.invalidate_engine_cache_for_assets(target_id, &asset_ids);
         }
         outcome
     }
@@ -982,7 +1085,16 @@ impl VoiceAssetsCoordinator {
         if remove_qwen3_gguf || Self::touches_qwen3_assets(target_id, &ids_for_task) {
             self.unload_qwen3_engine_and_wait().await;
         }
-        if !remove_qwen3_gguf {
+        let llm_ids = self.llm_asset_ids_in(&ids_for_task);
+        let llm_only = !llm_ids.is_empty() && llm_ids.len() == ids_for_task.len();
+        // Hold per-model LLM mutation guards across the entire spawn_blocking file removal
+        // so concurrent acquire() cannot open weight files being deleted on disk.
+        let _llm_remove_guards = if !llm_ids.is_empty() {
+            self.lock_local_llm_assets_for_mutation(&ids_for_task).await
+        } else {
+            Vec::new()
+        };
+        if !remove_qwen3_gguf && !llm_only {
             self.unload_whisper_engine();
         }
         let freed_bytes = tokio::task::spawn_blocking(move || -> Result<u64, String> {
@@ -1031,7 +1143,8 @@ impl VoiceAssetsCoordinator {
         .await
         .map_err(|_| "Voice asset removal task panicked".to_owned())??;
 
-        self.invalidate_engine_cache();
+        drop(_llm_remove_guards);
+        self.invalidate_engine_cache_for_assets(target_id, &asset_ids);
 
         Ok(VoiceAssetActionResult {
             asset_id: target_id.trim().to_owned(),
@@ -3011,5 +3124,269 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, VoiceError::Backend(msg) if msg.contains("shut down")));
         assert_eq!(loads.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn builtin_local_llm_install_syncs_connection_and_dictation_polish_loopback_target() {
+        use crate::dictation::assets::{QWEN3_0_6B_Q4KM_ASSET_ID, QWEN3_0_6B_Q4KM_RELATIVE_PATH};
+        use sha2::{Digest, Sha256};
+        use tempfile::TempDir;
+
+        let root = TempDir::new().unwrap();
+        let mirror = TempDir::new().unwrap();
+        let payload = b"synthetic-local-gguf-payload-for-sync-test";
+        let sha = hex::encode(Sha256::digest(payload));
+
+        let llm_spec = VoiceAssetSpec {
+            id: QWEN3_0_6B_Q4KM_ASSET_ID.into(),
+            kind: VoiceAssetKind::LlmModel,
+            display_name: "Qwen3 0.6B (Fast)".into(),
+            version: "test".into(),
+            license: "Apache-2.0".into(),
+            relative_path: QWEN3_0_6B_Q4KM_RELATIVE_PATH.into(),
+            download_url: "https://example.invalid/qwen3-0.6b.gguf".into(),
+            sha256: sha,
+            expected_bytes: payload.len() as u64,
+            platform: None,
+            archive_extract: None,
+        };
+        let mirror_file = mirror.path().join(&llm_spec.relative_path);
+        std::fs::create_dir_all(mirror_file.parent().unwrap()).unwrap();
+        std::fs::write(&mirror_file, payload).unwrap();
+
+        let catalog = VoiceAssetCatalog::from_specs([llm_spec.clone()]).unwrap();
+        let coordinator = VoiceAssetsCoordinator::with_root_and_source(
+            root.path().to_path_buf(),
+            catalog,
+            Arc::new(LocalFileAssetSource::new(mirror.path().to_path_buf())),
+        );
+
+        let store_tmp = TempDir::new().unwrap();
+        let namespaces = maka_event_log::root::RootNamespaces {
+            ownership: store_tmp.path().join("owners"),
+            control: store_tmp.path().join("control"),
+        };
+        let owner = Arc::new(
+            maka_event_log::root::RootOwner::create(&store_tmp.path().join("root"), &namespaces)
+                .unwrap(),
+        );
+        let store = maka_config::ConfigurationStore::for_root(owner)
+            .await
+            .unwrap();
+
+        // Install LLM asset and sync Built-in Local connection
+        let res = coordinator
+            .install(
+                QWEN3_0_6B_Q4KM_ASSET_ID,
+                maka_network::Policy::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status, "installed");
+
+        let conn_id = crate::connections::sync_builtin_local_connection(&store, &coordinator)
+            .await
+            .expect("sync should succeed")
+            .expect("sync should create Built-in Local connection");
+
+        let catalog_snap = store.catalog().await.unwrap();
+        let conn = catalog_snap
+            .connections
+            .iter()
+            .find(|c| c.connection_id == conn_id)
+            .expect("Built-in Local connection present");
+        assert!(conn.enabled);
+        assert_eq!(conn.enabled_model_ids, vec![QWEN3_0_6B_Q4KM_ASSET_ID]);
+        assert_eq!(conn.provider.package_id, maka_providers::builtin_local::ID);
+
+        // Point dictation polish at Built-in Local and confirm pure-offline loopback summary
+        let rp = store.runtime_policy().await.unwrap();
+        let mut policy = rp.policy;
+        policy.dictation.polish.enabled = true;
+        policy.dictation.polish.connection_id = Some(conn_id.clone());
+        policy.dictation.polish.model_id = Some(QWEN3_0_6B_Q4KM_ASSET_ID.into());
+        store
+            .replace_runtime_policy(rp.revision, policy)
+            .await
+            .unwrap();
+
+        let d_status = crate::dictation::dictation_status_with_assets(&store, Some(&coordinator))
+            .await
+            .unwrap();
+        let polish_target = d_status.polish_target.expect("polish target resolved");
+        assert_eq!(polish_target.connection_id, conn_id);
+        assert_eq!(polish_target.model_id, QWEN3_0_6B_Q4KM_ASSET_ID);
+        assert!(polish_target.is_loopback);
+        assert!(polish_target.is_builtin_local);
+
+        // Read-only voice_assets_status must never mutate catalog revision or connection state.
+        let rev_before_status = store.catalog().await.unwrap().revision;
+        let status_json = crate::connections::voice_assets_status(
+            &store,
+            &coordinator,
+            serde_json::json!({ "verify": false }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            status_json["builtinLocalConnectionId"].as_str(),
+            Some(conn_id.as_str())
+        );
+        assert_eq!(store.catalog().await.unwrap().revision, rev_before_status);
+
+        // Transient asset inspection errors (e.g., unreadable/non-dir root) must fail closed
+        // and NEVER silently disable an existing Built-in Local connection.
+        let broken_dir = TempDir::new().unwrap();
+        let broken_file = broken_dir.path().join("not-a-dir");
+        std::fs::write(&broken_file, b"file").unwrap();
+        let broken_coord = VoiceAssetsCoordinator::with_root_and_source(
+            broken_file,
+            VoiceAssetCatalog::builtin(),
+            Arc::new(LocalFileAssetSource::new(mirror.path().to_path_buf())),
+        );
+        let err = crate::connections::sync_builtin_local_connection(&store, &broken_coord)
+            .await
+            .expect_err("transient inspection error must fail closed");
+        assert!(!err.is_empty());
+        let still_enabled = store
+            .catalog()
+            .await
+            .unwrap()
+            .connections
+            .into_iter()
+            .find(|c| c.connection_id == conn_id)
+            .unwrap();
+        assert!(
+            still_enabled.enabled,
+            "transient error must not disable Built-in Local connection"
+        );
+        assert_eq!(
+            still_enabled.enabled_model_ids,
+            vec![QWEN3_0_6B_Q4KM_ASSET_ID]
+        );
+
+        // Concurrent install + sync_builtin_local_connection calls must serialize the
+        // scan+sync critical section so an earlier snapshot never clobbers a newer install.
+        let second_id = crate::dictation::assets::QWEN3_1_7B_Q4KM_ASSET_ID;
+        let second_bytes = b"fake-qwen3-1-7b-gguf-payload-for-concurrent-sync";
+        let mut second_spec = VoiceAssetSpec::qwen3_1_7b_q4km();
+        second_spec.expected_bytes = second_bytes.len() as u64;
+        second_spec.sha256 = hex::encode(Sha256::digest(second_bytes));
+        second_spec.download_url = "https://example.invalid/qwen3-1.7b.gguf".into();
+        let second_mirror = mirror.path().join(&second_spec.relative_path);
+        std::fs::create_dir_all(second_mirror.parent().unwrap()).unwrap();
+        std::fs::write(&second_mirror, second_bytes).unwrap();
+        let two_model_catalog =
+            VoiceAssetCatalog::from_specs([llm_spec.clone(), second_spec]).unwrap();
+        let coord2 = VoiceAssetsCoordinator::with_root_and_source(
+            root.path().to_path_buf(),
+            two_model_catalog,
+            Arc::new(LocalFileAssetSource::new(mirror.path().to_path_buf())),
+        );
+        let (r1, r2, r3) = tokio::join!(
+            async {
+                coord2
+                    .install(
+                        second_id,
+                        maka_network::Policy::default(),
+                        CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap();
+                crate::connections::sync_builtin_local_connection(&store, &coord2).await
+            },
+            crate::connections::sync_builtin_local_connection(&store, &coord2),
+            crate::connections::sync_builtin_local_connection(&store, &coord2),
+        );
+        r3.expect("concurrent sync 3 should succeed");
+        r1.expect("concurrent sync 1 should succeed");
+        r2.expect("concurrent sync 2 should succeed");
+        let after_both = store
+            .catalog()
+            .await
+            .unwrap()
+            .connections
+            .into_iter()
+            .find(|c| c.connection_id == conn_id)
+            .unwrap();
+        assert!(after_both.enabled);
+        assert_eq!(
+            after_both.enabled_model_ids,
+            vec![QWEN3_0_6B_Q4KM_ASSET_ID, second_id]
+        );
+        coord2.remove(second_id).await.unwrap();
+        crate::connections::sync_builtin_local_connection(&store, &coord2)
+            .await
+            .expect("sync after removing 1.7B should succeed");
+
+        // User-defined non-managed connection occupying slug "builtin-local" must fail
+        // explicitly without blind retries or overwriting the user's connection.
+        let conflict_store_tmp = TempDir::new().unwrap();
+        let conflict_ns = maka_event_log::root::RootNamespaces {
+            ownership: conflict_store_tmp.path().join("owners"),
+            control: conflict_store_tmp.path().join("control"),
+        };
+        let conflict_owner = Arc::new(
+            maka_event_log::root::RootOwner::create(
+                &conflict_store_tmp.path().join("root"),
+                &conflict_ns,
+            )
+            .unwrap(),
+        );
+        let conflict_store = maka_config::ConfigurationStore::for_root(conflict_owner)
+            .await
+            .unwrap();
+        let initial_rev = conflict_store.catalog().await.unwrap().revision;
+        let user_conn = conflict_store
+            .create_connection(maka_agent_facts::configuration::CreateCatalogConnectionInput {
+                expected_catalog_revision: initial_rev,
+                connection: maka_agent_facts::configuration::ConnectionCatalogEntryDraft {
+                    slug: maka_providers::builtin_local::CONNECTION_SLUG.to_owned(),
+                    name: "My Custom Local Endpoint".to_owned(),
+                    provider: maka_agent_facts::provider::Identity {
+                        scope: maka_plugin_core::scope::Scope::Profile,
+                        package_id: "maka.api".to_owned(),
+                        entry_id: "maka.api".to_owned(),
+                        name: "openai".to_owned(),
+                    },
+                    configuration: serde_json::json!({ "baseUrl": "http://127.0.0.1:11434/v1" }),
+                    enabled: true,
+                    enabled_model_ids: vec!["custom-model".to_owned()],
+                    model_overrides: None,
+                    request_body_overlay: None,
+                },
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            user_conn,
+            maka_agent_facts::configuration::CatalogMutationResult::Committed { .. }
+        ));
+        let conflict_err =
+            crate::connections::sync_builtin_local_connection(&conflict_store, &coordinator)
+                .await
+                .expect_err("user-occupied builtin-local slug must fail explicitly");
+        assert!(
+            conflict_err.contains("builtin-local"),
+            "unexpected slug conflict error: {conflict_err}"
+        );
+        let preserved = conflict_store.catalog().await.unwrap().connections;
+        assert_eq!(preserved.len(), 1);
+        assert_eq!(preserved[0].name, "My Custom Local Endpoint");
+
+        // Removing the LLM asset disables Built-in Local connection cleanly
+        coordinator.remove(QWEN3_0_6B_Q4KM_ASSET_ID).await.unwrap();
+        crate::connections::sync_builtin_local_connection(&store, &coordinator)
+            .await
+            .expect("sync after remove should succeed");
+        let after = store.catalog().await.unwrap();
+        let conn_after = after
+            .connections
+            .iter()
+            .find(|c| c.connection_id == conn_id)
+            .unwrap();
+        assert!(!conn_after.enabled);
+        assert!(conn_after.enabled_model_ids.is_empty());
     }
 }

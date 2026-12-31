@@ -156,7 +156,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
                   return (
                     <ImageViewer
                       images={current.gallery ? current.gallery.images : [current.image]}
-                      start={current.gallery?.start}
+                      selection={current.selection}
                       close={inputAction(current.close, {
                         sessionId: current.tab.sessionId,
                         instance: current.tab.instance,

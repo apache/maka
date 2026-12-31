@@ -89,18 +89,21 @@ test('history participants merge by full Room identity and newest data wins', ()
   assert.deepEqual(mergeRoomParticipants([former, remote], [updated]), [updated, remote]);
 });
 
-test('page cache retains only historical senders and delivery recipients', () => {
+test('page cache retains only historical senders, mentions, and delivery recipients', () => {
   const member = (sessionId: string) =>
     ({ sessionId, title: sessionId }) as Parameters<typeof mergeRoomParticipants>[0][number];
   const sender = member('sender');
+  const mentioned = member('mentioned');
   const recipient = member('recipient');
   const unrelated = member('unrelated');
   const message = {
     author: { kind: 'session', execution: { sessionId: 'sender' } },
+    mentions: ['mentioned'],
     deliveryStates: [{ kind: 'failed', sessionId: 'recipient' }],
   } as Parameters<typeof historyRoomParticipants>[0][number];
-  assert.deepEqual(historyRoomParticipants([message], [sender, recipient, unrelated]), [
+  assert.deepEqual(historyRoomParticipants([message], [sender, mentioned, recipient, unrelated]), [
     sender,
+    mentioned,
     recipient,
   ]);
 });
