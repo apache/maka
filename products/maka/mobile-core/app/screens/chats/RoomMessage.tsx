@@ -28,6 +28,7 @@ import {
   isOwnRoomMessage,
   roomAuthorMember,
   guestMember,
+  isHumanRoomMember,
   roomMemberId,
   roomOwnerLabel,
   visibleRoomMessageMentions,
@@ -615,33 +616,43 @@ export function RoomTranscriptItem(
                 <Each of={structuredMentions()} key={(id) => id}>
                   {(mention) => {
                     const label = () => '@' + recipient(mention());
+                    const human = () => isHumanRoomMember({ sessionId: mention() });
+                    const nonJumpable = () =>
+                      Boolean(props.membershipId) || human() || mention().startsWith('guest_');
                     const pillStyle = {
+                      maxWidth: '100%' as const,
                       borderRadius: spacing.pillRadius,
                       backgroundColor: token('inline-card'),
                       paddingHorizontal: 8,
                       paddingVertical: 2,
                     };
                     const pillText = () => (
-                      <Text style={{ ...type.footnote, ...oneLine, color: token('glass-accent') }}>
+                      <Text
+                        style={{
+                          ...type.footnote,
+                          ...oneLine,
+                          color: token(human() ? 'glass-muted' : 'glass-accent'),
+                        }}
+                      >
                         {label()}
                       </Text>
                     );
-                    return props.membershipId || mention().startsWith('guest_') ? (
-                      <View style={pillStyle}>{pillText()}</View>
-                    ) : (
-                      <Button
-                        accessibilityLabel={label()}
-                        onPress={() =>
-                          props.onLink(
-                            mention().startsWith('maka://')
-                              ? mention()
-                              : 'maka://session/' + mention(),
-                          )
-                        }
-                        style={pillStyle}
-                      >
-                        {pillText()}
-                      </Button>
+                    return (
+                      <If when={!nonJumpable()} else={<View style={pillStyle}>{pillText()}</View>}>
+                        <Button
+                          accessibilityLabel={label()}
+                          onPress={() =>
+                            props.onLink(
+                              mention().startsWith('maka://')
+                                ? mention()
+                                : 'maka://session/' + mention(),
+                            )
+                          }
+                          style={pillStyle}
+                        >
+                          {pillText()}
+                        </Button>
+                      </If>
                     );
                   }}
                 </Each>
