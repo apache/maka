@@ -20,6 +20,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import {
+  collectHydratedRowTailPages,
+  hasCompleteBody,
+  mergeHistoryPage,
+  sameHistoryRow,
+} from '../app/history.ts';
 import { skillTokenVisibleText, splitSkillTokenSegments } from '../app/skillTokenText.ts';
 import {
   BoundedPlainTextCache,
@@ -651,4 +657,156 @@ test('resolveRemoteRevealOutcome keeps unavailable/partial loads retryable and r
     }),
     { kind: 'located', index: 1 },
   );
+});
+
+test('mergeHistoryPage batches many chunks for one row into a single merged Row with preserved metadata', () => {
+  const position = { kind: 'live', sequence: 42, itemIndex: 0 };
+  const order = { section: 0, sequence: 42, itemIndex: 0 };
+  const pageCount = 40;
+  const chunkSize = 32 * 1024;
+  const totalBytes = pageCount * chunkSize;
+  const makeChunk = (i) => {
+    const label = `chunk_${String(i).padStart(2, '0')}_`;
+    const body = label + 'a'.repeat(chunkSize - label.length);
+    return {
+      messageId: 'm_large',
+      turnId: 't_large',
+      timestamp: 1_700_000_000_000,
+      position,
+      order,
+      field: 'body',
+      role: 'assistant',
+      offset: i * chunkSize,
+      text: body,
+      totalBytes,
+      ...(i === 0 ? { attachments: [{ id: 'att_1', name: 'spec.md' }], hasReferences: true } : {}),
+    };
+  };
+
+  const prefixChunk = makeChunk(0);
+  const [baseline] = mergeHistoryPage([prefixChunk], () => undefined, false, 100);
+  assert.equal(hasCompleteBody(baseline), false);
+  assert.equal(baseline.attachments?.length, 1);
+
+  const tailChunks = [];
+  for (let i = 1; i < pageCount; i += 1) tailChunks.push(makeChunk(i));
+
+  const mergedRows = mergeHistoryPage(
+    tailChunks,
+    (key) => (key === baseline.key ? baseline : undefined),
+    false,
+    100,
+  );
+  assert.equal(mergedRows.length, 1);
+  const merged = mergedRows[0];
+  assert.equal(hasCompleteBody(merged), true);
+  assert.equal(merged.fragments.length, pageCount);
+  assert.equal(merged.text.length, totalBytes);
+  assert.equal(merged.attachments?.length, 1);
+  assert.equal(merged.hasReferences, true);
+  assert.ok(merged.text.startsWith('chunk_00_'));
+  assert.ok(merged.text.includes('chunk_39_'));
+
+  // Re-merging identical prefix/tail chunks produces no redundant change entry.
+  assert.deepEqual(
+    mergeHistoryPage([prefixChunk], (key) => (key === merged.key ? merged : undefined), false, 100),
+    [],
+  );
+});
+
+test('collectHydratedRowTailPages accumulates multi-page tail chunks for a single publish and respects cap/cancel', async () => {
+  const targetPos = { kind: 'live', sequence: 99, itemIndex: 0 };
+  const nextPos = { kind: 'live', sequence: 100, itemIndex: 0 };
+  const chunkSize = 32 * 1024;
+  const pageCount = 36;
+  const totalBytes = pageCount * chunkSize;
+
+  const fetchCalls = [];
+  const hydrated = await collectHydratedRowTailPages({
+    initialCursor: { position: targetPos, field: 'body', offset: chunkSize },
+    initialThrough: 100,
+    targetPosition: targetPos,
+    targetField: 'body',
+    maxBytes: 16 * 1024 * 1024,
+    isCurrent: () => true,
+    sameRow: sameHistoryRow,
+    fetchPage: async (cursor) => {
+      fetchCalls.push(cursor.offset);
+      const nextOffset = cursor.offset + chunkSize;
+      const doneWithTarget = nextOffset >= totalBytes;
+      return {
+        chunks: [
+          {
+            messageId: 'm_99',
+            turnId: 't_99',
+            timestamp: 1_700_000_000_000,
+            position: targetPos,
+            order: { section: 0, sequence: 99, itemIndex: 0 },
+            field: 'body',
+            role: 'assistant',
+            offset: cursor.offset,
+            text: 'x'.repeat(chunkSize),
+            totalBytes,
+          },
+        ],
+        after: doneWithTarget
+          ? { position: nextPos, field: 'body', offset: 0 }
+          : { ...cursor, offset: nextOffset },
+        through: 101,
+      };
+    },
+  });
+
+  assert.equal(hydrated.kind, 'ok');
+  assert.equal(hydrated.pagesFetched, pageCount - 1);
+  assert.equal(fetchCalls.length, pageCount - 1);
+  assert.equal(hydrated.chunks.length, pageCount - 1);
+  assert.deepEqual(hydrated.after, { position: nextPos, field: 'body', offset: 0 });
+  assert.equal(hydrated.through, 101);
+
+  // Mid-hydration cancellation aborts cleanly without returning partial publish payload.
+  let alive = true;
+  let cancelFetches = 0;
+  const cancelled = await collectHydratedRowTailPages({
+    initialCursor: { position: targetPos, field: 'body', offset: chunkSize },
+    initialThrough: 100,
+    targetPosition: targetPos,
+    targetField: 'body',
+    maxBytes: 16 * 1024 * 1024,
+    isCurrent: () => alive,
+    sameRow: sameHistoryRow,
+    fetchPage: async (cursor) => {
+      cancelFetches += 1;
+      if (cancelFetches === 2) alive = false;
+      return {
+        chunks: [],
+        after: { ...cursor, offset: cursor.offset + chunkSize },
+        through: 100,
+      };
+    },
+  });
+  assert.deepEqual(cancelled, { kind: 'cancelled' });
+  assert.equal(cancelFetches, 2);
+
+  // maxBytes stops hydration monotonically without infinite looping.
+  let capFetches = 0;
+  const capped = await collectHydratedRowTailPages({
+    initialCursor: { position: targetPos, field: 'body', offset: chunkSize },
+    initialThrough: 100,
+    targetPosition: targetPos,
+    targetField: 'body',
+    maxBytes: chunkSize * 3,
+    isCurrent: () => true,
+    sameRow: sameHistoryRow,
+    fetchPage: async (cursor) => {
+      capFetches += 1;
+      return {
+        chunks: [],
+        after: { ...cursor, offset: cursor.offset + chunkSize },
+        through: 100,
+      };
+    },
+  });
+  assert.equal(capped.kind, 'ok');
+  assert.equal(capFetches, 2);
 });

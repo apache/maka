@@ -168,12 +168,6 @@ pub(crate) fn find_index(
     let has_room = filter_transcript
         && c.prepare_cached(ROOM_USER_SQL)?
             .exists(params![ns_id, through_seq])?;
-    let allowed_turns: std::collections::HashSet<&str> = match &input.transcript_filter {
-        TranscriptFilter::BakaChat { send_user_turns } if has_room => {
-            send_user_turns.iter().map(String::as_str).collect()
-        }
-        _ => std::collections::HashSet::new(),
-    };
     let headers = {
         let visible = if input.include_internal {
             ""
@@ -273,7 +267,11 @@ pub(crate) fn find_index(
                 size,
                 turn,
             } => {
-                if has_room && !allowed_turns.contains(turn.as_str()) {
+                if has_room
+                    && !input
+                        .transcript_filter
+                        .contains_send_user_turn(turn.as_str())
+                {
                     let hidden = if let Some(&cached) = turn_room_only.get(&turn) {
                         cached
                     } else {
@@ -359,7 +357,11 @@ pub(crate) fn find_index(
                 }
             }
             FindEntry::Unsealed(seg) => {
-                if has_room && !allowed_turns.contains(seg.turn_id.as_str()) {
+                if has_room
+                    && !input
+                        .transcript_filter
+                        .contains_send_user_turn(seg.turn_id.as_str())
+                {
                     let hidden = if let Some(&cached) = run_room_only.get(&seg.run) {
                         cached
                     } else {
@@ -781,7 +783,6 @@ pub(crate) fn landmark_ranks(total: u64, limit: u32) -> Vec<u64> {
 mod tests {
     use super::*;
     use crate::session_history::source_tree::{ROOM_ONLY_TURN_SQL, TranscriptFilter};
-    use std::sync::Arc;
 
     fn migrated_memory_db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
@@ -1040,11 +1041,113 @@ mod tests {
 
         // TranscriptFilter::BakaChat re-includes send_user_turns while still hiding cell row (2,0).
         assert_eq!(
-            run_find(TranscriptFilter::BakaChat {
-                send_user_turns: Arc::from(["turn_room_only".to_owned()]),
-            }),
+            run_find(TranscriptFilter::baka_chat(vec![
+                "turn_room_only".to_owned(),
+            ])),
             vec![(3, 0), (4, 1), (5, 0), (7, 0), (10, 0)]
         );
+    }
+
+    #[test]
+    fn baka_chat_multi_batch_paging_filters_with_sorted_send_user_turns() {
+        let db = migrated_memory_db();
+        db.execute(
+            "INSERT INTO agent_namespaces(id,owner,session) VALUES(1,'owner','sess')",
+            [],
+        )
+        .unwrap();
+
+        // Populate 80 turns (160 rows, > 2x FIND_BATCH=64) of Room-only turns so find_index
+        // must advance across multiple 64-doc batches before reaching late hits.
+        let mut seq = 1i64;
+        for t in 0..80 {
+            let turn = format!("turn_{t:03}");
+            let body = if t == 10 || t == 75 || t == 78 {
+                "target needle"
+            } else {
+                "filler"
+            };
+            insert_row(
+                &db,
+                1,
+                seq,
+                0,
+                &turn,
+                r#""user""#,
+                "room wake",
+                Some(r#"{"kind":"room"}"#),
+                "model_observed",
+                None,
+                1,
+            );
+            seq += 1;
+            insert_row(
+                &db,
+                1,
+                seq,
+                0,
+                &turn,
+                r#""assistant""#,
+                body,
+                None,
+                "model_observed",
+                None,
+                1,
+            );
+            seq += 1;
+        }
+        let through = (seq - 1) as u64;
+        // Pass unsorted + duplicate turns to confirm SortedTurnIds enforces binary-search order.
+        let filter = TranscriptFilter::baka_chat(vec![
+            "turn_078".to_owned(),
+            "turn_010".to_owned(),
+            "turn_078".to_owned(),
+        ]);
+        let cut = HistoryCut {
+            owner: maka_agent_facts::durable::RunOwner {
+                deployment: uuid::Uuid::nil(),
+                namespace: maka_plugin_core::composition::InstanceId(vec![uuid::Uuid::nil()]),
+            },
+            session: "sess".into(),
+            through_sequence: through,
+            digest: String::new(),
+        };
+        let stop = CancellationToken::new();
+        let mut after = None;
+        let mut found = Vec::new();
+        let mut batches = 0usize;
+        loop {
+            batches += 1;
+            let mut work = FindWork::default();
+            let (page, _) = find_index(
+                &db,
+                "owner",
+                &cut,
+                Find {
+                    after,
+                    query: "needle".to_owned(),
+                    case_sensitive: false,
+                    whole_word: false,
+                    include_internal: false,
+                    fields: Some(vec![Field::Body]),
+                    transcript_filter: filter.clone(),
+                },
+                &stop,
+                0,
+                &mut work,
+            )
+            .unwrap();
+            for m in page.matches {
+                found.push(m.position.source_sequence);
+            }
+            match page.next_after {
+                Some(cursor) => after = Some(cursor),
+                None => break,
+            }
+        }
+        assert!(batches >= 3, "expected at least 3 batches, got {batches}");
+        // turn_010 assistant is seq 22; turn_075 is hidden; turn_078 assistant is seq 158.
+        assert_eq!(found, vec![22, 158]);
     }
 
     #[test]

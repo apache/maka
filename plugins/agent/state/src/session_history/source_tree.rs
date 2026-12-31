@@ -67,6 +67,30 @@ pub enum RunRows {
         anchor_step: Option<(u64, u64)>,
     },
 }
+/// Sorted, deduplicated turn IDs allowed through a Baka Chat transcript filter.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SortedTurnIds(Arc<[String]>);
+
+impl SortedTurnIds {
+    pub fn from_vec(mut turns: Vec<String>) -> Self {
+        turns.sort();
+        turns.dedup();
+        Self(turns.into())
+    }
+
+    pub fn as_slice(&self) -> &[String] {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn contains(&self, turn: &str) -> bool {
+        self.0.binary_search_by(|t| t.as_str().cmp(turn)).is_ok()
+    }
+}
+
 /// Transcript-level filter applied to live positions in `view="chat"`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum TranscriptFilter {
@@ -75,7 +99,22 @@ pub enum TranscriptFilter {
     /// Ordinary Chat skips turns driven solely by Room messages or Room Space wakes.
     Chat,
     /// Baka Chat view: skips Room-only turns unless their turn ID is in `send_user_turns`.
-    BakaChat { send_user_turns: Arc<[String]> },
+    BakaChat { send_user_turns: SortedTurnIds },
+}
+
+impl TranscriptFilter {
+    pub fn baka_chat(send_user_turns: Vec<String>) -> Self {
+        Self::BakaChat {
+            send_user_turns: SortedTurnIds::from_vec(send_user_turns),
+        }
+    }
+
+    pub fn contains_send_user_turn(&self, turn: &str) -> bool {
+        match self {
+            Self::BakaChat { send_user_turns } => send_user_turns.contains(turn),
+            Self::All | Self::Chat => false,
+        }
+    }
 }
 #[derive(Clone)]
 pub(crate) enum PositionFilter {

@@ -206,7 +206,7 @@ impl Query for LivePositions {
             TranscriptFilter::BakaChat { send_user_turns }
                 if has_room && !send_user_turns.is_empty() =>
             {
-                Some(send_user_turns.as_ref())
+                Some(send_user_turns.as_slice())
             }
             _ => None,
         };
@@ -303,7 +303,7 @@ impl Query for LivePositions {
                     continue;
                 }
                 if hidden_runs.contains(&delta.run)
-                    && !allowed_turns.is_some_and(|turns| turns.contains(&delta.turn_id))
+                    && !transcript.contains_send_user_turn(&delta.turn_id)
                 {
                     continue;
                 }

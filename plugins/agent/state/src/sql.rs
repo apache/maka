@@ -4157,9 +4157,7 @@ mod external_steering_index {
                 let filter = PositionFilter::Transcript {
                     run,
                     transcript: if turns.is_some() {
-                        TranscriptFilter::BakaChat {
-                            send_user_turns: ["t1".to_string()].into(),
-                        }
+                        TranscriptFilter::baka_chat(vec!["t1".to_string()])
                     } else {
                         TranscriptFilter::Chat
                     },

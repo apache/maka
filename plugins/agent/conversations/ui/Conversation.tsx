@@ -235,6 +235,7 @@ import {
   isReplyWithActions,
   recentReplyTarget,
   stableRowId,
+  collectHydratedRowTailPages,
   replaceHistoryMetadata,
   pruneConversationWindowStates,
 } from '../../../../products/maka/workbench/app/history';
@@ -5536,6 +5537,54 @@ export function Conversation(props: ConversationProps) {
   };
   const loadOlder = () => extendHistory('before');
   const loadNewer = () => extendHistory('after');
+  const hydrateHistoryRowTail = async (
+    targetPosition: HistoryRowAddress,
+    targetField: 'body' | 'thinking',
+    isCurrent: () => boolean,
+  ): Promise<boolean> => {
+    if (newerTask) {
+      const settled = await newerTask;
+      if (!settled || !isCurrent()) return false;
+      const afterWait = historyRows().byKey.get(historyRowKey(targetPosition, targetField));
+      if (!afterWait || afterWait.work || hasCompleteBody(afterWait)) return true;
+    }
+    const owner = historyWindow();
+    const edge = owner?.after;
+    if (!owner || !edge || !ownsWindow(owner.identity)) return true;
+    const task = (async () => {
+      const result = await collectHydratedRowTailPages({
+        initialCursor: edge,
+        initialThrough: owner.through,
+        targetPosition,
+        targetField,
+        maxBytes: MAX_LARGE_ROW_HYDRATE_BYTES,
+        isCurrent: () => isCurrent() && ownsWindow(owner.identity),
+        sameRow: sameHistoryRow,
+        fetchPage: (cursor) => history(owner.through, { kind: 'after', cursor }, owner.view),
+      });
+      if (result.kind !== 'ok' || !ownsWindow(owner.identity) || !isCurrent()) return false;
+      if (result.pagesFetched === 0) return true;
+      const current = historyWindow()!;
+      batch(() => {
+        historyWindow.set({ ...current, after: result.after });
+        publishHistory(result.chunks, result.through, false);
+      });
+      if (historyWindow()?.after === null && latestKnown > result.through) {
+        if (result.after === null) reconcilePendingOnTail = true;
+        void follow().catch(report);
+      }
+      return true;
+    })()
+      .catch((reason) => {
+        if (ownsWindow(owner.identity)) report(reason);
+        return false;
+      })
+      .finally(() => {
+        if (newerTask === task) newerTask = null;
+      });
+    newerTask = task;
+    return task;
+  };
   const pagingOwner = (edge: 'before' | 'after') => {
     const owner = historyWindow();
     // A side question's card hides inherited snapshot turns; stop paging back
@@ -10050,23 +10099,9 @@ export function Conversation(props: ConversationProps) {
         if (!opened || !isCurrent()) return { kind: 'unavailable' };
         row = historyRows().byKey.get(targetKey);
       }
-      // Hydrate unloaded tail chunks for messages larger than the 32 KiB page prefix,
-      // advancing monotonically up to the backend's 16 MiB document budget.
-      let previousOffset = -1;
-      while (isCurrent() && row && !row.work && !hasCompleteBody(row)) {
-        const nextCursor = historyWindow()?.after;
-        if (
-          !nextCursor ||
-          nextCursor.field !== targetField ||
-          !sameHistoryRow(nextCursor.position, target.position) ||
-          nextCursor.offset <= previousOffset ||
-          nextCursor.offset >= MAX_LARGE_ROW_HYDRATE_BYTES
-        ) {
-          break;
-        }
-        previousOffset = nextCursor.offset;
-        const loadedMore = await loadNewer();
-        if (!loadedMore || !isCurrent()) return { kind: 'unavailable' };
+      if (isCurrent() && row && !row.work && !hasCompleteBody(row)) {
+        const hydrated = await hydrateHistoryRowTail(target.position, targetField, isCurrent);
+        if (!hydrated || !isCurrent()) return { kind: 'unavailable' };
         row = historyRows().byKey.get(targetKey);
       }
       if (!isCurrent()) return { kind: 'unavailable' };
