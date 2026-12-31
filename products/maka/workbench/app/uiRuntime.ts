@@ -19,7 +19,9 @@
 
 import { colorScheme, computed, platform, reduceMotion, type JSX } from 'nsh';
 import {
+  lookChoice,
   resolveTheme,
+  resolveThemeNominalRadius,
   UI_RUNTIME_CONTRACT_VERSION,
   type ResolvedTheme,
   type UiRuntimeContract,
@@ -30,8 +32,14 @@ import { Icon, isIconName } from './Icon';
 import { currentLocale, isRtlLayout } from './locale';
 import { hasOpenModalSurface, trackOpenModalSurface } from './ModalDialog';
 import { getToastStore } from './toastStore';
-import { C, highContrast, isDark, isTouchIdiom, lineWidth, radius } from './ui';
 import { acquireSidebarHoverHold } from './sidebarHoverHold';
+
+const isHighContrast = (): boolean => {
+  const value = platform.idiom === 'terminal' ? null : appearance.look();
+  return !!value && lookChoice(value, 'contrast') === 'high';
+};
+
+const isTouchIdiom = (): boolean => platform.idiom === 'phone' || platform.idiom === 'pad';
 
 /**
  * Reactive `ResolvedTheme` snapshot derived from the active Workbench appearance,
@@ -47,13 +55,27 @@ export const workbenchResolvedTheme = computed<ResolvedTheme>(() =>
       idiom: platform.idiom,
     },
     accessibility: {
-      highContrast: highContrast(),
+      highContrast: isHighContrast(),
       reducedMotion: reduceMotion(),
       uiScale: appearance.textSize(),
       fontWeight: appearance.fontWeight(),
     },
   }),
 );
+
+const liveColors = new Proxy({} as UiToolkit<JSX.Element>['theme']['colors'], {
+  get(_target, prop: string) {
+    const t = workbenchResolvedTheme();
+    if (prop === 'chrome') return t.surfaces.canvas.background;
+    if (prop === 'panel') return t.surfaces.panel.background;
+    if (prop === 'sheet') return t.surfaces.sheet.background;
+    if (prop === 'card') return t.surfaces.group.background;
+    if (prop === 'cardRaised') return t.colors.raised;
+    if (prop === 'floating') return t.surfaces.floating.background;
+    if (prop === 'floatingRaised') return t.colors.raised;
+    return (t.colors as unknown as Record<string, string>)[prop];
+  },
+});
 
 /**
  * Creates the live runtime UI contract (`UiContext.ui`) exposed by the Workbench UI root
@@ -73,10 +95,10 @@ export function createWorkbenchUiRuntime(): UiToolkit<JSX.Element> &
   return {
     contractVersion: UI_RUNTIME_CONTRACT_VERSION,
     theme: {
-      isDark,
-      colors: C,
-      radius,
-      lineWidth,
+      isDark: () => workbenchResolvedTheme().dark,
+      colors: liveColors,
+      radius: (n: number) => resolveThemeNominalRadius(workbenchResolvedTheme(), n),
+      lineWidth: () => workbenchResolvedTheme().geometry.lineWidth,
       resolved: workbenchResolvedTheme,
     },
     icon(name, props) {
@@ -92,7 +114,7 @@ export function createWorkbenchUiRuntime(): UiToolkit<JSX.Element> &
         get color() {
           const color = props?.color;
           const value = typeof color === 'function' ? color() : color;
-          return value || C.secondary;
+          return value || workbenchResolvedTheme().colors.secondary;
         },
       });
     },
@@ -106,7 +128,7 @@ export function createWorkbenchUiRuntime(): UiToolkit<JSX.Element> &
     shared: {
       locale: currentLocale,
       isRtl: isRtlLayout,
-      highContrast,
+      highContrast: isHighContrast,
       reducedMotion: reduceMotion,
       uiScale: appearance.textSize,
       isTouchIdiom,

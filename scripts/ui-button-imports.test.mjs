@@ -393,6 +393,44 @@ test('Wave 8 ratchet guards remaining Baka, Computer, File/Workspace/Session men
   }
 });
 
+test('Wave 9 ratchet guards complete Room*, composer/**, spec/**, trajectory/**, WorkbenchHeader, and leaf modules', () => {
+  for (const guarded of [
+    'plugins/agent/composer/ui/Composer.tsx',
+    'plugins/agent/composer/ui/ComposerCompletion.tsx',
+    'plugins/agent/composer/ui/DraftQuotes.tsx',
+    'plugins/agent/composer/ui/FutureComposerHelper.tsx',
+    'plugins/agent/conversations/ui/CompactComposer.tsx',
+    'plugins/agent/conversations/ui/index.tsx',
+    'products/maka/workbench/app/Attachments.tsx',
+    'products/maka/workbench/app/DiscoveryToolPicker.tsx',
+    'products/maka/workbench/app/Loading.tsx',
+    'products/maka/workbench/app/MessagesDock.tsx',
+    'products/maka/workbench/app/ModelSelect.tsx',
+    'products/maka/workbench/app/ReviewComposer.tsx',
+    'products/maka/workbench/app/RichInput.tsx',
+    'products/maka/workbench/app/RoomComposer.tsx',
+    'products/maka/workbench/app/RoomMessageRow.tsx',
+    'products/maka/workbench/app/RoomPanels.tsx',
+    'products/maka/workbench/app/RoomReactions.tsx',
+    'products/maka/workbench/app/RoomSpacePicker.tsx',
+    'products/maka/workbench/app/RoomWorkspace.tsx',
+    'products/maka/workbench/app/SpecView.tsx',
+    'products/maka/workbench/app/ToolReader.tsx',
+    'products/maka/workbench/app/TrajectoryLedger.tsx',
+    'products/maka/workbench/app/TurnNavigation.tsx',
+    'products/maka/workbench/app/WorkbenchHeader.tsx',
+    'products/maka/workbench/app/dragDrop.tsx',
+    'products/maka/workbench/app/uiRuntime.ts',
+    'products/maka/workbench/app/spec/SpecProblem.tsx',
+    'products/maka/workbench/app/spec/components.tsx',
+    'products/maka/workbench/app/spec/FutureSpecCard.tsx',
+    'products/maka/workbench/app/trajectory/RequestContextView.tsx',
+    'products/maka/workbench/app/trajectory/FutureTrajectoryPane.tsx',
+  ]) {
+    assert.equal(isLegacyUiGuardedFile(guarded), true, guarded);
+  }
+});
+
 test('repository contains no unapproved bare nsh/base Button or ratcheted legacy ui.tsx imports', () => {
   assert.equal(LEGACY_SETTINGS_UI_ALLOWED.size, 0);
   assert.deepEqual(findViolations(), []);

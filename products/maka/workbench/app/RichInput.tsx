@@ -18,13 +18,15 @@
  */
 
 import { ComposerInput, type ComposerInputRef, type ComposerInputState } from 'maka/host';
-import { cleanup, computed, effect, keymap, signal, Text, untracked, View } from 'nsh';
+import { cleanup, computed, effect, keymap, platform, signal, Text, untracked, View } from 'nsh';
 import type { CaretEvent, StyleProp, TextStyle } from 'nsh';
 import type { ComposerEditor, EditorKeyOptions } from './ComposerEditor';
 import type { ComposerPaste } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { bindHoldDictationTarget, isHoldDictationListeningEnabled } from './holdDictation';
 import { Icon } from './Icon';
-import { C, inputTextStyle, isTouchIdiom } from './ui';
+import { FONT_SIZES, useResolvedTheme, withAlpha } from '@maka-agent/ui';
+
+const isTouchIdiom = () => platform.idiom === 'phone' || platform.idiom === 'pad';
 
 type Selection = { start: number; end: number };
 type Props = {
@@ -79,7 +81,12 @@ export function RichInput(props: Props) {
   const composition = signal(false);
   const liveSelection = signal<Selection>({ start: 0, end: 0 });
   const valueCount = signal(0);
-  const height = signal(inputTextStyle.lineHeight);
+  const theme = () => useResolvedTheme();
+  const inputStyle = () => ({
+    fontSize: isTouchIdiom() ? 16 : FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : isTouchIdiom() ? 22 : 20,
+  });
+  const height = signal(inputStyle().lineHeight);
   let alive = true;
   let frame: ReturnType<typeof requestAnimationFrame> | undefined;
   const focused = signal(false);
@@ -261,8 +268,8 @@ export function RichInput(props: Props) {
       style={[
         props.style,
         props.fill
-          ? { minHeight: inputTextStyle.lineHeight }
-          : { height: boxHeight(), minHeight: inputTextStyle.lineHeight },
+          ? { minHeight: inputStyle().lineHeight }
+          : { height: boxHeight(), minHeight: inputStyle().lineHeight },
       ]}
       onFileDrop={props.onFileDrop}
       onFileDragEnter={props.onFileDragEnter}
@@ -297,7 +304,7 @@ export function RichInput(props: Props) {
         readOnly={props.readonly}
         pasteFiles={props.onPaste !== undefined}
         placeholder={props.placeholder}
-        linkColor={C.accentText}
+        linkColor={theme().colors.accentText}
         renderReference={({ name, session }) => {
           const open = computed(() => {
             const handler = props.onOpenSessionReference;
@@ -315,26 +322,28 @@ export function RichInput(props: Props) {
                 gap: 4,
                 paddingHorizontal: props.readonly ? 0 : 4,
                 borderRadius: 4,
-                backgroundColor: props.readonly ? 'transparent' : `${C.accent}20`,
+                backgroundColor: props.readonly
+                  ? 'transparent'
+                  : withAlpha(theme().colors.accent, 0.13),
                 cursor: open() ? 'pointer' : undefined,
                 pointerEvents: open() ? 'auto' : 'none',
               }}
             >
               <If when={!session}>
-                <Icon name="book" size={13} color={C.accentText} />
+                <Icon name="book" size={13} color={theme().colors.accentText} />
               </If>
-              <Text style={{ color: C.accentText, lineHeight: 16 }}>{name}</Text>
+              <Text style={{ color: theme().colors.accentText, lineHeight: 16 }}>{name}</Text>
             </View>
           );
         }}
         captureKeys={captureKeys()}
         styles={{
-          root: { ...inputTextStyle, color: C.text },
+          root: { ...inputStyle(), color: theme().colors.text },
           content: { padding: 0, paddingRight: props.contentPaddingRight ?? 0 },
-          caret: { backgroundColor: C.text },
-          placeholder: { color: C.muted },
+          caret: { backgroundColor: theme().colors.text },
+          placeholder: { color: theme().colors.muted },
           nodes: {
-            paragraph: inputTextStyle,
+            paragraph: inputStyle(),
             skill: { verticalAlign: 'text-bottom' },
             session: { verticalAlign: 'text-bottom' },
           },

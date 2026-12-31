@@ -55,9 +55,21 @@ import {
   resolveSectionHeaderStyle,
   resolveSelectedRowStyle,
   resolveSheetStyle,
+  COMPOSER_CORNER,
+  COMPOSER_TRAY_INSET,
   resolveActionFocusStyle,
+  resolveChartSeriesColors,
   resolveComposerIconSlotStyle,
   resolveComposerToolbarMetrics,
+  resolveComposerTrayStyle,
+  resolveControlShadowStyle,
+  resolveDisplayTextStyle,
+  resolveHoverRevealClass,
+  resolveInspectorLayoutTransition,
+  resolveInspectorPanelMotion,
+  resolveRaisedControlStyle,
+  resolveRichTooltipStyle,
+  resolveSidebarSelectedRowInteractiveColors,
   resolveInputBorderRadius,
   resolveSecondaryTextStyle,
   resolveSidebarLabelStyle,
@@ -429,4 +441,115 @@ test('Wave 8 pure recipes handle desktop, touch, high-contrast, and terminal deg
     chevronSize: 12,
   });
   assert.deepEqual(resolveComposerToolbarMetrics(term), { iconSize: 16, chevronSize: 16 });
+});
+
+test('Wave 9 pure recipes support terminal flat fallback, HC borders, reduced motion, and Paper Light dark sidebar isolation', () => {
+  const gui = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+  });
+  const dark = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'desktop' },
+  });
+  const hc = resolveTheme({
+    look: presetLooks.paper,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+    accessibility: { highContrast: true },
+  });
+  const reduced = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+    accessibility: { reducedMotion: true },
+  });
+  const paperDarkSidebar = resolveTheme({
+    look: {
+      ...presetLooks.paper,
+      cssVars: {
+        ...presetLooks.paper.cssVars,
+        light: { ...presetLooks.paper.cssVars.light, card: '#101010' },
+      },
+    },
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+  });
+  const term = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'terminal' },
+  });
+
+  // Composer tray
+  assert.equal(COMPOSER_CORNER, 18);
+  assert.equal(COMPOSER_TRAY_INSET, 4);
+  const trayGui = resolveComposerTrayStyle(gui);
+  assert.equal(trayGui.backgroundColor, gui.surfaces.canvas.background);
+  assert.ok((trayGui.borderRadius ?? 0) > COMPOSER_TRAY_INSET);
+  assert.deepEqual(resolveComposerTrayStyle(gui, COMPOSER_CORNER, false), {});
+  assert.deepEqual(resolveComposerTrayStyle(term), {});
+  const trayPaperDark = resolveComposerTrayStyle(paperDarkSidebar);
+  assert.equal(trayPaperDark.backgroundColor, paperDarkSidebar.surfaces.group.background);
+  assert.notEqual(trayPaperDark.backgroundColor?.toLowerCase(), '#101010');
+  const trayHc = resolveComposerTrayStyle(hc);
+  assert.equal(trayHc.borderColor, hc.colors.line);
+
+  // Raised control & control shadow
+  const raisedGui = resolveRaisedControlStyle(gui);
+  assert.equal(raisedGui.backgroundColor, gui.surfaces.sheet.background);
+  assert.ok(raisedGui.boxShadow);
+  const raisedDark = resolveRaisedControlStyle(dark);
+  assert.equal(raisedDark.backgroundColor, dark.surfaces.sheet.background);
+  assert.ok(raisedDark.boxShadow);
+  const raisedHc = resolveRaisedControlStyle(hc);
+  assert.equal(raisedHc.borderWidth, hc.geometry.lineWidth);
+  assert.equal(raisedHc.borderColor, hc.colors.line);
+  const raisedTerm = resolveRaisedControlStyle(term);
+  assert.deepEqual(raisedTerm, { backgroundColor: term.colors.raised });
+  assert.equal(raisedTerm.boxShadow, undefined);
+
+  assert.deepEqual(resolveControlShadowStyle(gui), {});
+  assert.deepEqual(resolveControlShadowStyle(term), {});
+
+  // Display text & rich tooltip
+  assert.equal(resolveDisplayTextStyle(gui).lineHeight, 28);
+  assert.equal(resolveDisplayTextStyle(term).lineHeight, 16);
+
+  const richGui = resolveRichTooltipStyle(gui);
+  assert.equal(richGui.padding, 10);
+  assert.equal(richGui.gap, 8);
+  assert.ok(richGui.borderRadius > 0);
+  const richTerm = resolveRichTooltipStyle(term);
+  assert.equal(richTerm.borderRadius, 0);
+  assert.equal(richTerm.boxShadow, undefined);
+
+  // Chart series colors
+  const series = resolveChartSeriesColors(gui, 'sheet');
+  assert.equal(series.length, 6);
+  for (const hex of series) assert.ok(hex.startsWith('#'));
+
+  // Sidebar selected row interactive colors
+  const sbPaper = resolveSidebarSelectedRowInteractiveColors(paperDarkSidebar);
+  assert.equal(sbPaper.usesSheet, true);
+  assert.equal(sbPaper.restBg, paperDarkSidebar.surfaces.sheet.background);
+  assert.notEqual(sbPaper.hoverBg.toLowerCase(), '#101010');
+  assert.notEqual(sbPaper.pressBg.toLowerCase(), '#101010');
+  const sbTerm = resolveSidebarSelectedRowInteractiveColors(term);
+  assert.equal(sbTerm.usesSheet, false);
+  assert.equal(sbTerm.restBg, term.colors.raised);
+
+  // Hover reveal & inspector motion
+  assert.ok(resolveHoverRevealClass(gui)?.includes('group-hover:opacity-100'));
+  assert.ok(resolveHoverRevealClass(gui, { keepVisible: true })?.startsWith('opacity-100'));
+  assert.equal(resolveHoverRevealClass(reduced)?.includes('transition-opacity'), false);
+  assert.equal(resolveHoverRevealClass(gui, { touch: true }), undefined);
+  assert.equal(resolveHoverRevealClass(term), undefined);
+
+  assert.ok(resolveInspectorPanelMotion(gui, 'docked').class);
+  assert.ok(resolveInspectorPanelMotion(gui, 'floating').startingClass?.includes('scale-'));
+  assert.deepEqual(resolveInspectorPanelMotion(term, 'docked'), {});
+  assert.deepEqual(resolveInspectorPanelMotion(reduced, 'floating'), {});
+
+  const openTx = resolveInspectorLayoutTransition(gui, true);
+  const closeTx = resolveInspectorLayoutTransition(gui, false);
+  assert.equal(openTx.type, 'bezier');
+  assert.equal(openTx.duration, gui.motion.panelEnter);
+  assert.equal(closeTx.duration, gui.motion.panelExit);
 });

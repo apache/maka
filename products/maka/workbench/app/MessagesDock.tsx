@@ -17,7 +17,6 @@
  * under the License.
  */
 
-import { Button, textTooltip } from './ui';
 import { errorText, message as uiMessage, renderText, type UiText } from './text';
 import { tr } from './locale';
 import { cleanup, computed, effect, inputAction, Scroll, signal, Text, View } from 'nsh';
@@ -37,15 +36,30 @@ import type {
 import { queueOrder, visibleQueuedEntries, type QueueMove } from './queueOrder';
 import { PendingMessage } from './PendingMessage';
 import {
-  C,
-  bodyTextStyle,
-  captionTextStyle,
-  controlStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
+  Button,
+  FONT_SIZES,
   PILL,
-} from './ui';
+  Tooltip,
+  resolveControlStyle,
+  resolveFocusRingStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
+const theme = () => useResolvedTheme();
+const isTouchIdiom = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+const bodyStyleOf = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.body,
+  lineHeight: t.terminal ? 16 : 20,
+});
+const captionStyleOf = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: t.terminal ? 16 : 20,
+});
+const renderTip = (get: () => string | undefined) => {
+  const v = get();
+  return v ? <Tooltip content={v} /> : undefined;
+};
 import { Icon } from './Icon';
 
 type RowAction = {
@@ -77,13 +91,13 @@ function quotePreview(quotes: Review['quotes']): string {
 }
 const actionStyle = () =>
   ({
-    ...controlStyle(),
+    ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
     width: 32,
     height: 32,
     paddingHorizontal: 8,
     alignItems: 'center',
     justifyContent: 'center',
-    borderRadius: radius(PILL),
+    borderRadius: resolveThemeNominalRadius(theme(), PILL),
   }) as const;
 
 // Queue content belongs to the existing Host watch. Only an uncommitted inline
@@ -290,7 +304,7 @@ export function createMessagesDock(
       }
     }
   };
-  const rowHeight = platform.idiom === 'terminal' ? 32 : 40;
+  const rowHeight = () => (theme().terminal ? 32 : 40);
   const readerHeight = height;
   const clearError = () => {
     if (alive) setError('');
@@ -314,24 +328,32 @@ export function createMessagesDock(
   const feedback = () => (
     <>
       <If when={busy()}>
-        <Text style={{ ...captionTextStyle, paddingHorizontal: 12, color: C.muted }}>
+        <Text
+          style={{ ...captionStyleOf(theme()), paddingHorizontal: 12, color: theme().colors.muted }}
+        >
           {tr('Updating queue…')}
         </Text>
       </If>
       <If when={connected() && error()}>
         <View style={{ padding: 12, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-          <Text style={[{ ...captionTextStyle, flex: 1, color: C.danger }, { userSelect: 'text' }]}>
+          <Text
+            style={[
+              { ...captionStyleOf(theme()), flex: 1, color: theme().colors.danger },
+              { userSelect: 'text' },
+            ]}
+          >
             {error()}
           </Text>
           <If when={editing() === null}>
             <Button
+              emphasis="quiet"
               accessibilityLabel={tr('Dismiss error')}
-              tooltip={textTooltip(() => tr('Dismiss error'))}
+              tooltip={renderTip(() => tr('Dismiss error'))}
               onPress={inputAction(clearError, null)}
               style={actionStyle()}
-              focusStyle={quietFocusStyle()}
+              focusStyle={resolveFocusRingStyle(theme())}
             >
-              <Icon name="close" color={C.muted} />
+              <Icon name="close" color={theme().colors.muted} />
             </Button>
           </If>
         </View>
@@ -376,12 +398,13 @@ export function createMessagesDock(
                     items().findIndex((item) => item.messageId === row().messageId) + 1;
                   const moveButton = (direction: -1 | 1) => (
                     <Button
+                      emphasis="quiet"
                       accessibilityLabel={
                         direction < 0
                           ? tr('Move {name} up', { name: row().preview || number() })
                           : tr('Move {name} down', { name: row().preview || number() })
                       }
-                      tooltip={textTooltip(() => (direction < 0 ? tr('Move up') : tr('Move down')))}
+                      tooltip={renderTip(() => (direction < 0 ? tr('Move up') : tr('Move down')))}
                       disabled={
                         !connected() ||
                         busy() !== null ||
@@ -395,9 +418,9 @@ export function createMessagesDock(
                         revision: revision(),
                       })}
                       style={actionStyle()}
-                      focusStyle={quietFocusStyle()}
+                      focusStyle={resolveFocusRingStyle(theme())}
                     >
-                      <Icon name={direction < 0 ? 'up' : 'down'} color={C.muted} />
+                      <Icon name={direction < 0 ? 'up' : 'down'} color={theme().colors.muted} />
                     </Button>
                   );
                   const request = (kind: RowAction['kind']): RowAction => ({
@@ -409,17 +432,17 @@ export function createMessagesDock(
                   return (
                     <View
                       style={{
-                        height: rowHeight,
+                        height: rowHeight(),
                         paddingHorizontal: 8,
                         flexDirection: 'row',
                         alignItems: 'center',
                         gap: 8,
                       }}
                     >
-                      <Icon name="queue" color={C.secondary} />
+                      <Icon name="queue" color={theme().colors.secondary} />
                       <Text
                         style={[
-                          { ...captionTextStyle, color: C.secondary, flex: 1 },
+                          { ...captionStyleOf(theme()), color: theme().colors.secondary, flex: 1 },
                           { numberOfLines: 1 },
                         ]}
                       >
@@ -435,40 +458,43 @@ export function createMessagesDock(
                         {moveButton(1)}
                       </If>
                       <Button
+                        emphasis="quiet"
                         accessibilityLabel={tr('Edit queued message {number}', {
                           number: number(),
                         })}
-                        tooltip={textTooltip(() => tr('Edit message'))}
+                        tooltip={renderTip(() => tr('Edit message'))}
                         disabled={!connected() || busy() !== null || editing() !== null}
                         onPress={inputAction(act, request('edit'))}
                         style={actionStyle()}
-                        focusStyle={quietFocusStyle()}
+                        focusStyle={resolveFocusRingStyle(theme())}
                       >
-                        <Icon name="edit" color={C.muted} />
+                        <Icon name="edit" color={theme().colors.muted} />
                       </Button>
                       <Button
+                        emphasis="quiet"
                         accessibilityLabel={tr('Remove queued message {number}', {
                           number: number(),
                         })}
-                        tooltip={textTooltip(() => tr('Remove message'))}
+                        tooltip={renderTip(() => tr('Remove message'))}
                         disabled={!connected() || busy() !== null || editing() !== null}
                         onPress={inputAction(act, request('retract'))}
                         style={actionStyle()}
-                        focusStyle={quietFocusStyle()}
+                        focusStyle={resolveFocusRingStyle(theme())}
                       >
-                        <Icon name="close" color={C.muted} />
+                        <Icon name="close" color={theme().colors.muted} />
                       </Button>
                       <Button
+                        emphasis="quiet"
                         accessibilityLabel={tr('Steer queued message {number} now', {
                           number: number(),
                         })}
-                        tooltip={textTooltip(() => tr('Steer now · use in the current turn'))}
+                        tooltip={renderTip(() => tr('Steer now · use in the current turn'))}
                         disabled={!connected() || busy() !== null || editing() !== null}
                         onPress={inputAction(act, request('promote'))}
                         style={actionStyle()}
-                        focusStyle={quietFocusStyle()}
+                        focusStyle={resolveFocusRingStyle(theme())}
                       >
-                        <Icon name="send" color={C.muted} />
+                        <Icon name="send" color={theme().colors.muted} />
                       </Button>
                     </View>
                   );
@@ -498,14 +524,20 @@ export function createMessagesDock(
                 style={{ maxHeight: height(), minHeight: 0, flexShrink: 1, flexGrow: 0 }}
               >
                 <View style={{ padding: 12, gap: 8 }}>
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>
+                  <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
                     {entry(edit().messageId)
                       ? tr('Edit queued message')
                       : tr('Message no longer queued · your edit is kept')}
                     {edit().hasAttachments ? ' · attachments kept' : ''}
                   </Text>
                   <If when={edit().quotes.length > 0}>
-                    <Text style={{ ...captionTextStyle, color: C.secondary, marginLeft: 6 }}>
+                    <Text
+                      style={{
+                        ...captionStyleOf(theme()),
+                        color: theme().colors.secondary,
+                        marginLeft: 6,
+                      }}
+                    >
                       {quotePreview(edit().quotes)}
                     </Text>
                   </If>
@@ -524,19 +556,22 @@ export function createMessagesDock(
                       void save();
                     }}
                     style={{
-                      ...bodyTextStyle,
-                      color: C.text,
+                      ...bodyStyleOf(theme()),
+                      color: theme().colors.text,
                       minHeight: 32,
                       maxHeight: readerHeight(),
                     }}
                   />
                   <If when={review()}>
-                    <Text style={{ ...captionTextStyle, color: C.muted }}>
+                    <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
                       {tr('Current queued message')}
                     </Text>
                     <Scroll style={{ maxHeight: readerHeight(), flexGrow: 0 }}>
                       <Text
-                        style={[{ ...bodyTextStyle, color: C.secondary }, { userSelect: 'text' }]}
+                        style={[
+                          { ...bodyStyleOf(theme()), color: theme().colors.secondary },
+                          { userSelect: 'text' },
+                        ]}
                       >
                         {review()!.message}
                         {review()!.quotes.length > 0 ? '\n\n' + quotePreview(review()!.quotes) : ''}
@@ -544,25 +579,32 @@ export function createMessagesDock(
                     </Scroll>
                     <View style={{ flexDirection: 'row', gap: 8 }}>
                       <Button
+                        emphasis="quiet"
                         accessibilityLabel={tr('Keep my queued message edit')}
                         disabled={busy() !== null}
                         onPress={inputAction(resolveReview, false)}
-                        style={controlStyle()}
+                        style={resolveControlStyle(theme(), { touch: isTouchIdiom() })}
                       >
-                        <Text style={{ color: C.secondary }}>{tr('Keep my edit')}</Text>
+                        <Text style={{ color: theme().colors.secondary }}>
+                          {tr('Keep my edit')}
+                        </Text>
                       </Button>
                       <Button
+                        emphasis="quiet"
                         accessibilityLabel={tr('Use current queued message')}
                         disabled={busy() !== null}
                         onPress={inputAction(resolveReview, true)}
-                        style={controlStyle()}
+                        style={resolveControlStyle(theme(), { touch: isTouchIdiom() })}
                       >
-                        <Text style={{ color: C.secondary }}>{tr('Use current message')}</Text>
+                        <Text style={{ color: theme().colors.secondary }}>
+                          {tr('Use current message')}
+                        </Text>
                       </Button>
                     </View>
                   </If>
                   <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
                     <Button
+                      emphasis="quiet"
                       accessibilityLabel={tr('Save queued message')}
                       disabled={
                         !connected() ||
@@ -573,39 +615,44 @@ export function createMessagesDock(
                         !hasContent(edit())
                       }
                       onPress={inputAction(save, null)}
-                      style={controlStyle()}
-                      focusStyle={quietFocusStyle()}
+                      style={resolveControlStyle(theme(), { touch: isTouchIdiom() })}
+                      focusStyle={resolveFocusRingStyle(theme())}
                     >
-                      <Text style={{ color: C.accentText }}>{tr('Save')}</Text>
+                      <Text style={{ color: theme().colors.accentText }}>{tr('Save')}</Text>
                     </Button>
                     <If when={entry(edit().messageId) && edit().revision !== revision()}>
                       <Button
+                        emphasis="quiet"
                         accessibilityLabel={tr('Review current queued message')}
                         disabled={!connected() || busy() !== null}
                         onPress={inputAction(reviewLatest, null)}
-                        style={controlStyle()}
+                        style={resolveControlStyle(theme(), { touch: isTouchIdiom() })}
                       >
-                        <Text style={{ color: C.secondary }}>{tr('Review current message')}</Text>
+                        <Text style={{ color: theme().colors.secondary }}>
+                          {tr('Review current message')}
+                        </Text>
                       </Button>
                     </If>
                     <If when={!entry(edit().messageId)}>
                       <Button
+                        emphasis="quiet"
                         accessibilityLabel={tr('Copy queued message edit')}
                         onPress={inputAction(copyEdit, null)}
-                        style={controlStyle()}
+                        style={resolveControlStyle(theme(), { touch: isTouchIdiom() })}
                       >
-                        <Text style={{ color: C.secondary }}>
+                        <Text style={{ color: theme().colors.secondary }}>
                           {copied() === edit().text ? tr('Edit copied') : tr('Copy edit')}
                         </Text>
                       </Button>
                     </If>
                     <Button
+                      emphasis="quiet"
                       accessibilityLabel={tr('Cancel queued message edit')}
                       disabled={busy() !== null}
                       onPress={inputAction(cancel, null)}
-                      style={controlStyle()}
+                      style={resolveControlStyle(theme(), { touch: isTouchIdiom() })}
                     >
-                      <Text style={{ color: C.muted }}>{tr('Cancel')}</Text>
+                      <Text style={{ color: theme().colors.muted }}>{tr('Cancel')}</Text>
                     </Button>
                   </View>
                   {feedback()}

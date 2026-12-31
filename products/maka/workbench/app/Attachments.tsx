@@ -57,20 +57,27 @@ import { ImageThumbnail, type ImagePreview } from './ImageThumbnail';
 import { ImageViewer } from './ImageViewer';
 import {
   Button,
-  C,
-  captionTextStyle,
-  controlShadow,
-  controlStyle,
-  fontSizes,
-  fontWeights,
-  isTouchIdiom,
-  lineWidth,
-  motion,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   PILL,
-  quietFocusStyle,
-  radius,
-  textTooltip,
-} from './ui';
+  Tooltip,
+  layeredColor,
+  resolveControlShadowStyle,
+  resolveControlStyle,
+  resolveFocusRingStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
+const isTouchIdiom = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+const captionStyleOf = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: t.terminal ? 16 : 20,
+});
+const renderTip = (get: () => string | undefined) => {
+  const v = get();
+  return v ? <Tooltip content={v} /> : undefined;
+};
 import { Icon } from './Icon';
 import { useHost } from './host';
 import { immutableAsset } from './immutableAsset';
@@ -104,40 +111,43 @@ const size = (bytes: number) =>
     : bytes < 1024 * 1024
       ? `${Math.ceil(bytes / 1024)} KB`
       : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-const tileHeight = () => (platform.idiom === 'terminal' ? 48 : isTouchIdiom() ? 56 : 52);
-const thumbBox = () => ({ width: tileHeight(), height: tileHeight() });
-const thumbBadgeSize = () => (platform.idiom === 'terminal' ? 24 : isTouchIdiom() ? 24 : 18);
-const thumbCornerInset = () => (platform.idiom === 'terminal' ? 0 : 5);
-const fileTileStyle = (hasRemove: boolean) =>
+const tileHeight = (t: ResolvedTheme) => (t.terminal ? 48 : isTouchIdiom() ? 56 : 52);
+const thumbBox = (t: ResolvedTheme) => ({ width: tileHeight(t), height: tileHeight(t) });
+const thumbBadgeSize = (t: ResolvedTheme) => (t.terminal ? 24 : isTouchIdiom() ? 24 : 18);
+const thumbCornerInset = (t: ResolvedTheme) => (t.terminal ? 0 : 5);
+const fileTileStyle = (t: ResolvedTheme, hasRemove: boolean) =>
   ({
     minWidth: 160,
     maxWidth: 236,
-    height: tileHeight(),
+    height: tileHeight(t),
     flexShrink: 0,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
     paddingLeft: 8,
     paddingRight: hasRemove ? 6 : 10,
-    borderWidth: lineWidth(),
-    borderColor: C.lineSoft,
-    borderRadius: radius(10),
-    backgroundColor: C.card,
+    borderWidth: t.geometry.lineWidth,
+    borderColor: t.colors.lineSoft,
+    borderRadius: resolveThemeNominalRadius(t, 10),
+    backgroundColor: t.surfaces.group.background,
   }) as const;
-const thumbRemoveStyle = () =>
+const thumbRemoveStyle = (t: ResolvedTheme) =>
   ({
     position: 'absolute',
     top: 0,
     right: 0,
-    width: thumbBadgeSize(),
-    height: thumbBadgeSize(),
+    width: thumbBadgeSize(t),
+    height: thumbBadgeSize(t),
+    minHeight: thumbBadgeSize(t),
+    paddingHorizontal: 0,
+    paddingVertical: 0,
     alignItems: 'center',
     justifyContent: 'center',
-    borderRadius: radius(PILL),
-    backgroundColor: C.floating,
-    borderWidth: lineWidth(),
-    borderColor: C.line,
-    ...(platform.idiom === 'terminal' ? {} : controlShadow()),
+    borderRadius: resolveThemeNominalRadius(t, PILL),
+    backgroundColor: t.surfaces.floating.background,
+    borderWidth: t.geometry.lineWidth,
+    borderColor: t.colors.line,
+    ...resolveControlShadowStyle(t, 0.5),
   }) as const;
 
 function FileTile(props: {
@@ -150,6 +160,7 @@ function FileTile(props: {
   onOpen?(restoreFocus: () => boolean): void;
   onRemove?(): void;
 }) {
+  const theme = () => useResolvedTheme();
   let opener: ViewRef | undefined;
   const detail = () => {
     if (props.subtitle) return props.subtitle;
@@ -158,23 +169,27 @@ function FileTile(props: {
   };
   const body = () => (
     <>
-      {platform.idiom === 'terminal' ? (
-        <Icon name={mediaIcon(props.mimeType, props.kind)} color={C.secondary} />
+      {theme().terminal ? (
+        <Icon name={mediaIcon(props.mimeType, props.kind)} color={theme().colors.secondary} />
       ) : (
         <View
           style={{
             width: 32,
             height: 32,
-            borderRadius: radius(5),
-            backgroundColor: C.sheet,
-            borderWidth: lineWidth(),
-            borderColor: C.lineSoft,
+            borderRadius: resolveThemeNominalRadius(theme(), 5),
+            backgroundColor: theme().surfaces.sheet.background,
+            borderWidth: theme().geometry.lineWidth,
+            borderColor: theme().colors.lineSoft,
             alignItems: 'center',
             justifyContent: 'center',
             flexShrink: 0,
           }}
         >
-          <Icon name={mediaIcon(props.mimeType, props.kind)} size={15} color={C.secondary} />
+          <Icon
+            name={mediaIcon(props.mimeType, props.kind)}
+            size={15}
+            color={theme().colors.secondary}
+          />
         </View>
       )}
       <View
@@ -182,16 +197,16 @@ function FileTile(props: {
           flexGrow: 1,
           flexShrink: 1,
           minWidth: 0,
-          gap: platform.idiom === 'terminal' ? 0 : 1,
+          gap: theme().terminal ? 0 : 1,
         }}
       >
         <Text
           style={[
             {
-              fontSize: fontSizes.small,
+              fontSize: FONT_SIZES.small,
               lineHeight: 16,
-              fontWeight: fontWeights.medium,
-              color: C.text,
+              fontWeight: FONT_WEIGHTS.medium,
+              color: theme().colors.text,
             },
             { numberOfLines: 1, textOverflow: 'ellipsis' },
           ]}
@@ -201,9 +216,9 @@ function FileTile(props: {
         <Text
           style={[
             {
-              fontSize: fontSizes.caption,
-              lineHeight: platform.idiom === 'terminal' ? 16 : 14,
-              color: C.muted,
+              fontSize: FONT_SIZES.caption,
+              lineHeight: theme().terminal ? 16 : 14,
+              color: theme().colors.muted,
             },
             { numberOfLines: 1, textOverflow: 'ellipsis' },
           ]}
@@ -216,20 +231,24 @@ function FileTile(props: {
   const removeBtn = () =>
     props.onRemove ? (
       <Button
+        emphasis="quiet"
         accessibilityLabel={tr('Remove attachment {name}', { name: props.name })}
-        tooltip={textTooltip(() => tr('Remove {name}', { name: props.name }))}
+        tooltip={renderTip(() => tr('Remove {name}', { name: props.name }))}
         onPress={props.onRemove}
         style={{
-          width: platform.idiom === 'terminal' ? 24 : isTouchIdiom() ? 28 : 22,
-          height: platform.idiom === 'terminal' ? 16 : isTouchIdiom() ? 28 : 22,
-          borderRadius: radius(PILL),
+          width: theme().terminal ? 24 : isTouchIdiom() ? 28 : 22,
+          height: theme().terminal ? 16 : isTouchIdiom() ? 28 : 22,
+          minHeight: theme().terminal ? 16 : isTouchIdiom() ? 28 : 22,
+          paddingHorizontal: 0,
+          paddingVertical: 0,
+          borderRadius: resolveThemeNominalRadius(theme(), PILL),
           alignItems: 'center',
           justifyContent: 'center',
           flexShrink: 0,
         }}
-        focusVisibleStyle={quietFocusStyle()}
+        focusVisibleStyle={resolveFocusRingStyle(theme())}
       >
-        <Icon name="close" size={platform.idiom === 'terminal' ? 16 : 12} color={C.muted} />
+        <Icon name="close" size={theme().terminal ? 16 : 12} color={theme().colors.muted} />
       </Button>
     ) : null;
   if (props.onRemove && (props.media || props.onOpen)) {
@@ -239,15 +258,15 @@ function FileTile(props: {
         }, props.media)
       : inputAction(() => props.onOpen!(() => opener?.focus() ?? false), null);
     return (
-      <View style={fileTileStyle(true)}>
+      <View style={fileTileStyle(theme(), true)}>
         <Button
           ref={(node) => {
             opener = node;
           }}
           accessibilityLabel={tr('Open attachment {name}', { name: props.name })}
-          tooltip={textTooltip(() => `${props.name}\n${detail()}`)}
+          tooltip={renderTip(() => `${props.name}\n${detail()}`)}
           onPress={activate}
-          surface="bare"
+          emphasis="bare"
           style={{
             flex: 1,
             minWidth: 0,
@@ -255,11 +274,11 @@ function FileTile(props: {
             alignItems: 'center',
             gap: 8,
             height: '100%',
-            borderRadius: radius(6),
+            borderRadius: resolveThemeNominalRadius(theme(), 6),
           }}
           hoverStyle={{ opacity: 0.85 }}
           activeStyle={{ opacity: 0.72 }}
-          focusVisibleStyle={quietFocusStyle()}
+          focusVisibleStyle={resolveFocusRingStyle(theme())}
         >
           {body()}
         </Button>
@@ -269,18 +288,19 @@ function FileTile(props: {
   }
   if (props.media) {
     const target = props.media;
-    const windowId = isAvailable && platform.idiom !== 'terminal' ? currentWindow().id : undefined;
+    const windowId = isAvailable && !theme().terminal ? currentWindow().id : undefined;
     return (
       <Button
+        emphasis="quiet"
         accessibilityLabel={tr('Open attachment {name}', { name: props.name })}
-        tooltip={textTooltip(() => `${props.name}\n${detail()}`)}
+        tooltip={renderTip(() => `${props.name}\n${detail()}`)}
         onPress={inputAction(() => {
           openMediaInStage(target, windowId);
         }, target)}
-        style={fileTileStyle(false)}
-        hoverStyle={{ borderColor: C.line }}
-        activeStyle={{ borderColor: C.secondary, opacity: 0.92 }}
-        focusVisibleStyle={{ borderColor: C.accent }}
+        style={fileTileStyle(theme(), false)}
+        hoverStyle={{ borderColor: theme().colors.line }}
+        activeStyle={{ borderColor: theme().colors.secondary, opacity: 0.92 }}
+        focusVisibleStyle={{ borderColor: theme().colors.accent }}
       >
         {body()}
       </Button>
@@ -289,16 +309,17 @@ function FileTile(props: {
   if (props.onOpen) {
     return (
       <Button
+        emphasis="quiet"
         ref={(node) => {
           opener = node;
         }}
         accessibilityLabel={tr('Open attachment {name}', { name: props.name })}
-        tooltip={textTooltip(() => `${props.name}\n${detail()}`)}
+        tooltip={renderTip(() => `${props.name}\n${detail()}`)}
         onPress={inputAction(() => props.onOpen!(() => opener?.focus() ?? false), null)}
-        style={fileTileStyle(false)}
-        hoverStyle={{ borderColor: C.line }}
-        activeStyle={{ borderColor: C.secondary, opacity: 0.92 }}
-        focusVisibleStyle={{ borderColor: C.accent }}
+        style={fileTileStyle(theme(), false)}
+        hoverStyle={{ borderColor: theme().colors.line }}
+        activeStyle={{ borderColor: theme().colors.secondary, opacity: 0.92 }}
+        focusVisibleStyle={{ borderColor: theme().colors.accent }}
       >
         {body()}
       </Button>
@@ -306,8 +327,8 @@ function FileTile(props: {
   }
   return (
     <View
-      tooltip={textTooltip(() => `${props.name}\n${detail()}`)}
-      style={fileTileStyle(Boolean(props.onRemove))}
+      tooltip={renderTip(() => `${props.name}\n${detail()}`)}
+      style={fileTileStyle(theme(), Boolean(props.onRemove))}
     >
       {body()}
       {removeBtn()}
@@ -317,14 +338,15 @@ function FileTile(props: {
 
 /** Subtle scale/fade enter for chips added after strip mount (silent on initial/restored rows). */
 function DraftChipEnter(props: { animate: boolean; children: JSX.Element }) {
-  const terminal = platform.idiom === 'terminal';
-  if (!props.animate || terminal || reduceMotion()) {
+  const theme = () => useResolvedTheme();
+  const terminal = () => theme().terminal;
+  if (!props.animate || terminal() || reduceMotion()) {
     return <View style={{ flexShrink: 0 }}>{props.children}</View>;
   }
   const p = createAnimatedValue(0);
   void p.timing(1, {
-    duration: motion.listEnter,
-    easing: Easing.bezier(...motion.easeCurve),
+    duration: theme().motion.listEnter,
+    easing: Easing.bezier(...theme().motion.easeCurve),
   });
   cleanup(() => p.stop());
   return (
@@ -344,7 +366,7 @@ function DraftChipEnter(props: { animate: boolean; children: JSX.Element }) {
  * Coordinates strip Presence with per-chip entrance:
  * - Retains the last snapshot through exit so deleting the final chip does not collapse to 0px.
  * - Skips entrance motion when mounting an already-populated draft strip (e.g. session switch).
- * - Animates only chips added while the strip is already open, avoiding double-stacked motion.
+ * - Animates only chips added while the strip is already open, avoiding double-stacked theme().motion.
  */
 function useAttachmentStripMotion<T extends { id: string }>(files: () => readonly T[]) {
   const initial = untracked(files);
@@ -393,19 +415,24 @@ export function StagedAttachments(props: {
   files: { id: string; name: string; bytes: number; imageUri: string | null }[];
   remove(id: string): void;
 }) {
-  const terminal = platform.idiom === 'terminal';
+  const theme = () => useResolvedTheme();
+  const terminal = () => theme().terminal;
   const strip = useAttachmentStripMotion(() => props.files);
   return (
     <Presence
       when={strip.open()}
       onClose={strip.onClose}
       class={
-        terminal
+        terminal()
           ? undefined
-          : `transition-[opacity,transform] duration-${motion.listEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
+          : `transition-[opacity,transform] duration-${theme().motion.listEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
       }
-      startingClass={terminal || !strip.animateStripEntry() ? undefined : 'opacity-0 scale-[0.98]'}
-      endingClass={terminal ? undefined : `opacity-0 scale-[0.98] duration-${motion.listExit}`}
+      startingClass={
+        terminal() || !strip.animateStripEntry() ? undefined : 'opacity-0 scale-[0.98]'
+      }
+      endingClass={
+        terminal() ? undefined : `opacity-0 scale-[0.98] duration-${theme().motion.listExit}`
+      }
       style={[{ flexShrink: 0 }, { pointerEvents: strip.open() ? 'auto' : 'none' }]}
     >
       <Scroll horizontal accessibilityLabel={tr('Draft attachments')} style={{ flexShrink: 0 }}>
@@ -427,7 +454,7 @@ export function StagedAttachments(props: {
                   <If
                     when={thumbnail()}
                     else={
-                      <View style={{ paddingTop: thumbCornerInset() }}>
+                      <View style={{ paddingTop: thumbCornerInset(theme()) }}>
                         <FileTile
                           name={original.name}
                           bytes={original.bytes}
@@ -438,49 +465,67 @@ export function StagedAttachments(props: {
                   >
                     <View
                       style={{
-                        paddingTop: thumbCornerInset(),
-                        paddingRight: thumbCornerInset(),
+                        paddingTop: thumbCornerInset(theme()),
+                        paddingRight: thumbCornerInset(theme()),
                       }}
                     >
                       <Button
+                        emphasis="quiet"
                         ref={(node) => {
                           opener = node;
                         }}
                         accessibilityLabel={tr('Open attachment {name}', { name: original.name })}
-                        tooltip={textTooltip(() => `${original.name}\n${size(original.bytes)}`)}
+                        tooltip={renderTip(() => `${original.name}\n${size(original.bytes)}`)}
                         onPress={inputAction(view, original.id)}
                         style={{
-                          ...thumbBox(),
-                          backgroundColor: C.surface,
-                          borderWidth: lineWidth(),
-                          borderColor: C.lineSoft,
-                          borderRadius: radius(10),
+                          ...thumbBox(theme()),
+                          backgroundColor: theme().colors.surface,
+                          borderWidth: theme().geometry.lineWidth,
+                          borderColor: theme().colors.lineSoft,
+                          borderRadius: resolveThemeNominalRadius(theme(), 10),
                           overflow: 'hidden',
                         }}
-                        hoverStyle={{ borderColor: C.secondary }}
-                        activeStyle={{ borderColor: C.text, opacity: 0.9 }}
-                        focusVisibleStyle={{ borderColor: C.accent }}
+                        hoverStyle={{ borderColor: theme().colors.secondary }}
+                        activeStyle={{ borderColor: theme().colors.text, opacity: 0.9 }}
+                        focusVisibleStyle={{ borderColor: theme().colors.accent }}
                       >
                         <Image
                           src={original.imageUri!}
                           onLoad={({ size: dimensions }) => loaded.set(dimensions)}
                           onError={() => undecodable.set(true)}
-                          style={[thumbBox(), { objectFit: 'cover' }]}
+                          style={[thumbBox(theme()), { objectFit: 'cover' }]}
                         />
                       </Button>
                       <Button
                         accessibilityLabel={tr('Remove attachment {name}', { name: original.name })}
-                        tooltip={textTooltip(() => tr('Remove {name}', { name: original.name }))}
+                        tooltip={renderTip(() => tr('Remove {name}', { name: original.name }))}
                         onPress={inputAction(props.remove, original.id)}
-                        style={thumbRemoveStyle()}
-                        surface="filled"
-                        fill={C.floating}
-                        focusVisibleStyle={{ borderColor: C.accent }}
+                        style={thumbRemoveStyle(theme())}
+                        emphasis="bare"
+                        hoverStyle={{
+                          backgroundColor: layeredColor(
+                            theme().surfaces.floating.background,
+                            theme().colors.text,
+                            'hover',
+                            theme().dark,
+                            theme().highContrast,
+                          ),
+                        }}
+                        activeStyle={{
+                          backgroundColor: layeredColor(
+                            theme().surfaces.floating.background,
+                            theme().colors.text,
+                            'press',
+                            theme().dark,
+                            theme().highContrast,
+                          ),
+                        }}
+                        focusVisibleStyle={{ borderColor: theme().colors.accent }}
                       >
                         <Icon
                           name="close"
-                          size={platform.idiom === 'terminal' ? 16 : 10}
-                          color={C.secondary}
+                          size={theme().terminal ? 16 : 10}
+                          color={theme().colors.secondary}
                         />
                       </Button>
                     </View>
@@ -509,12 +554,13 @@ export function DraftAttachments(props: {
   preview(image: ImagePreview): void;
   openAttachment?(attachment: AttachmentFilePreview): void;
 }) {
+  const theme = () => useResolvedTheme();
   const owner = props.draft;
   const Picker = owner.renderPicker;
   const strip = useAttachmentStripMotion(owner.files);
   const pickerFocused = signal(false);
   const isWeb = platform.os === 'web';
-  const isTerminal = platform.idiom === 'terminal';
+  const isTerminal = () => theme().terminal;
   const offersPermissions = (row: ComposerUploadRow) =>
     offersSystemPermissions(row, platform, desktopLeaseHost.canOpenSystemPermissions());
   const hasFooter = () =>
@@ -540,21 +586,23 @@ export function DraftAttachments(props: {
                   flexDirection: 'row',
                   flexWrap: 'wrap',
                   alignItems: 'center',
-                  gap: isTerminal ? 8 : 6,
-                  paddingLeft: isTerminal ? 8 : 10,
+                  gap: isTerminal() ? 8 : 6,
+                  paddingLeft: isTerminal() ? 8 : 10,
                   paddingRight: 4,
-                  paddingVertical: isTerminal ? 0 : 4,
-                  borderRadius: radius(isTerminal ? 4 : 10),
-                  backgroundColor: isTerminal ? C.background : C.card,
-                  borderWidth: lineWidth(),
-                  borderColor: pickerFocused() ? C.accent : C.lineSoft,
+                  paddingVertical: isTerminal() ? 0 : 4,
+                  borderRadius: resolveThemeNominalRadius(theme(), isTerminal() ? 4 : 10),
+                  backgroundColor: isTerminal()
+                    ? theme().colors.background
+                    : theme().surfaces.group.background,
+                  borderWidth: theme().geometry.lineWidth,
+                  borderColor: pickerFocused() ? theme().colors.accent : theme().colors.lineSoft,
                   marginBottom: strip.open() || hasFooter() ? 6 : 0,
                 }
             : {}
         }
       >
         <If when={owner.picker() && !isWeb}>
-          <Icon name="paperclip" size={isTerminal ? 16 : 14} color={C.muted} />
+          <Icon name="paperclip" size={isTerminal() ? 16 : 14} color={theme().colors.muted} />
         </If>
         <View
           style={
@@ -562,7 +610,7 @@ export function DraftAttachments(props: {
               ? {
                   flexGrow: 1,
                   flexShrink: 1,
-                  flexBasis: isTerminal ? 120 : 180,
+                  flexBasis: isTerminal() ? 120 : 180,
                   minWidth: 0,
                 }
               : {}
@@ -579,20 +627,24 @@ export function DraftAttachments(props: {
         </View>
         <If when={owner.picker()}>
           <Button
+            emphasis="quiet"
             accessibilityLabel={tr('Close attachment picker')}
-            tooltip={textTooltip(() => tr('Close picker'))}
+            tooltip={renderTip(() => tr('Close picker'))}
             onPress={inputAction(owner.open, { owner: owner.sessionId, value: false })}
             style={{
-              width: isTerminal ? 24 : isTouchIdiom() ? 32 : 24,
-              height: isTerminal ? 16 : isTouchIdiom() ? 32 : 24,
-              borderRadius: radius(isTerminal ? 4 : PILL),
+              width: isTerminal() ? 24 : isTouchIdiom() ? 32 : 24,
+              minHeight: isTerminal() ? 16 : isTouchIdiom() ? 32 : 24,
+              height: isTerminal() ? 16 : isTouchIdiom() ? 32 : 24,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
+              borderRadius: resolveThemeNominalRadius(theme(), isTerminal() ? 4 : PILL),
               alignItems: 'center',
               justifyContent: 'center',
               marginLeft: isWeb ? 0 : 'auto',
               flexShrink: 0,
             }}
           >
-            <Icon name="close" size={isTerminal ? 16 : 13} color={C.muted} />
+            <Icon name="close" size={isTerminal() ? 16 : 13} color={theme().colors.muted} />
           </Button>
         </If>
       </View>
@@ -600,19 +652,17 @@ export function DraftAttachments(props: {
         when={strip.open()}
         onClose={strip.onClose}
         class={
-          platform.idiom === 'terminal'
+          theme().terminal
             ? undefined
-            : `transition-[opacity,transform] duration-${motion.listEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
+            : `transition-[opacity,transform] duration-${theme().motion.listEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
         }
         startingClass={
-          platform.idiom === 'terminal' || !strip.animateStripEntry()
-            ? undefined
-            : 'opacity-0 scale-[0.98]'
+          theme().terminal || !strip.animateStripEntry() ? undefined : 'opacity-0 scale-[0.98]'
         }
         endingClass={
-          platform.idiom === 'terminal'
+          theme().terminal
             ? undefined
-            : `opacity-0 scale-[0.98] duration-${motion.listExit}`
+            : `opacity-0 scale-[0.98] duration-${theme().motion.listExit}`
         }
         style={[
           {
@@ -642,7 +692,7 @@ export function DraftAttachments(props: {
                     <If
                       when={image(original.mimeType)}
                       else={
-                        <View style={{ paddingTop: thumbCornerInset() }}>
+                        <View style={{ paddingTop: thumbCornerInset(theme()) }}>
                           <FileTile
                             name={original.name}
                             bytes={original.bytes}
@@ -677,13 +727,13 @@ export function DraftAttachments(props: {
                     >
                       <View
                         style={{
-                          paddingTop: thumbCornerInset(),
-                          paddingRight: thumbCornerInset(),
+                          paddingTop: thumbCornerInset(theme()),
+                          paddingRight: thumbCornerInset(theme()),
                         }}
                       >
                         <ImageThumbnail
                           compact
-                          box={thumbBox()}
+                          box={thumbBox(theme())}
                           source={{ kind: 'attachment-image', read }}
                           uri={owner.imageUri(read)}
                           title={original.name}
@@ -695,17 +745,34 @@ export function DraftAttachments(props: {
                           accessibilityLabel={tr('Remove attachment {name}', {
                             name: original.name,
                           })}
-                          tooltip={textTooltip(() => tr('Remove {name}', { name: original.name }))}
+                          tooltip={renderTip(() => tr('Remove {name}', { name: original.name }))}
                           onPress={removeAction}
-                          style={thumbRemoveStyle()}
-                          surface="filled"
-                          fill={C.floating}
-                          focusVisibleStyle={{ borderColor: C.accent }}
+                          style={thumbRemoveStyle(theme())}
+                          emphasis="bare"
+                          hoverStyle={{
+                            backgroundColor: layeredColor(
+                              theme().surfaces.floating.background,
+                              theme().colors.text,
+                              'hover',
+                              theme().dark,
+                              theme().highContrast,
+                            ),
+                          }}
+                          activeStyle={{
+                            backgroundColor: layeredColor(
+                              theme().surfaces.floating.background,
+                              theme().colors.text,
+                              'press',
+                              theme().dark,
+                              theme().highContrast,
+                            ),
+                          }}
+                          focusVisibleStyle={{ borderColor: theme().colors.accent }}
                         >
                           <Icon
                             name="close"
-                            size={platform.idiom === 'terminal' ? 16 : 10}
-                            color={C.secondary}
+                            size={theme().terminal ? 16 : 10}
+                            color={theme().colors.secondary}
                           />
                         </Button>
                       </View>
@@ -723,10 +790,10 @@ export function DraftAttachments(props: {
             {(row) => (
               <View
                 style={{
-                  backgroundColor: C.card,
-                  borderWidth: lineWidth(),
-                  borderColor: C.lineSoft,
-                  borderRadius: radius(8),
+                  backgroundColor: theme().surfaces.group.background,
+                  borderWidth: theme().geometry.lineWidth,
+                  borderColor: theme().colors.lineSoft,
+                  borderRadius: resolveThemeNominalRadius(theme(), 8),
                   paddingHorizontal: 10,
                   paddingVertical: 6,
                   gap: 4,
@@ -744,10 +811,10 @@ export function DraftAttachments(props: {
                   <Text
                     style={[
                       {
-                        fontSize: fontSizes.small,
+                        fontSize: FONT_SIZES.small,
                         lineHeight: 16,
-                        fontWeight: fontWeights.medium,
-                        color: C.text,
+                        fontWeight: FONT_WEIGHTS.medium,
+                        color: theme().colors.text,
                         flexGrow: 1,
                         flexShrink: 1,
                         minWidth: 120,
@@ -759,15 +826,15 @@ export function DraftAttachments(props: {
                   </Text>
                   <Text
                     style={{
-                      fontSize: fontSizes.caption,
+                      fontSize: FONT_SIZES.caption,
                       lineHeight: 16,
                       flexShrink: 0,
                       color:
                         row().kind === 'failed'
-                          ? C.danger
+                          ? theme().colors.danger
                           : row().kind === 'unknown'
-                            ? C.warning
-                            : C.muted,
+                            ? theme().colors.warning
+                            : theme().colors.muted,
                     }}
                   >
                     {row().kind === 'reading'
@@ -782,7 +849,11 @@ export function DraftAttachments(props: {
                 <If when={row().error}>
                   <Text
                     style={[
-                      { fontSize: fontSizes.caption, lineHeight: 16, color: C.danger },
+                      {
+                        fontSize: FONT_SIZES.caption,
+                        lineHeight: 16,
+                        color: theme().colors.danger,
+                      },
                       { userSelect: 'text' },
                     ]}
                   >
@@ -793,16 +864,18 @@ export function DraftAttachments(props: {
                   <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
                     <If when={offersPermissions(row())}>
                       <Button
+                        emphasis="quiet"
                         accessibilityLabel={tr('desktopLeases.openSystemPermissions')}
                         onPress={openDesktopLeaseSystemPermissions}
-                        style={controlStyle()}
+                        style={resolveControlStyle(theme(), { touch: isTouchIdiom() })}
                       >
-                        <Text style={{ color: C.text }}>
+                        <Text style={{ color: theme().colors.text }}>
                           {tr('desktopLeases.openSystemPermissions')}
                         </Text>
                       </Button>
                     </If>
                     <Button
+                      emphasis="quiet"
                       accessibilityLabel={tr('Remove failed attachment {name}', {
                         name: row().name,
                       })}
@@ -810,9 +883,9 @@ export function DraftAttachments(props: {
                         owner: owner.sessionId,
                         id: row().id,
                       })}
-                      style={controlStyle()}
+                      style={resolveControlStyle(theme(), { touch: isTouchIdiom() })}
                     >
-                      <Text style={{ color: C.muted }}>{tr('Remove')}</Text>
+                      <Text style={{ color: theme().colors.muted }}>{tr('Remove')}</Text>
                     </Button>
                   </View>
                 </If>
@@ -820,10 +893,14 @@ export function DraftAttachments(props: {
             )}
           </Each>
           <If when={owner.notice()}>
-            <Text style={{ ...captionTextStyle, color: C.warning }}>{owner.notice()}</Text>
+            <Text style={{ ...captionStyleOf(theme()), color: theme().colors.warning }}>
+              {owner.notice()}
+            </Text>
           </If>
           <If when={owner.error()}>
-            <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>{owner.error()}</Text>
+            <Text style={[{ color: theme().colors.danger }, { userSelect: 'text' }]}>
+              {owner.error()}
+            </Text>
           </If>
         </View>
       </If>
@@ -843,6 +920,7 @@ export function HistoryAttachments(props: {
   openAttachment?(attachment: AttachmentFilePreview): void;
   userScroll(): void;
 }) {
+  const theme = () => useResolvedTheme();
   const host = useHost();
   const gallery = useBodyImageGallery();
   const resolveGalleryOwner = () =>
@@ -1008,6 +1086,7 @@ export function ArtifactAttachments(props: {
   openAttachment?(attachment: AttachmentFilePreview): void;
   userScroll(): void;
 }) {
+  const theme = () => useResolvedTheme();
   const host = useHost();
   const gallery = useBodyImageGallery();
   const resolveGalleryOwner = () =>
@@ -1086,7 +1165,7 @@ export function ArtifactAttachments(props: {
               return (
                 <ImageThumbnail
                   compact
-                  box={thumbBox()}
+                  box={thumbBox(theme())}
                   source={{ kind: 'attachment-image', read }}
                   uri={host.assetUri(immutableAsset('attachment-image', read))}
                   title={original.name}

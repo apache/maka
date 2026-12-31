@@ -53,8 +53,11 @@ import {
   resolveSegmentedRecipe,
   resolveMenuLabelStyle,
   resolveSectionHeaderStyle,
+  resolveChartSeriesColors,
+  resolveComposerTrayStyle,
   resolveSelectedRowStyle,
   resolveSheetStyle,
+  resolveSidebarSelectedRowInteractiveColors,
   resolveSidebarSelectedRowStyle,
   resolveStatusDotColor,
   sidebarSelectedUsesSheet,
@@ -2300,5 +2303,175 @@ test('Wave 8 (PR 12) migrated Baka, Computer, Room, Palette & Quick surfaces mee
       contrast(sheetMuted, sheetSel) >= minText,
       `${label}: Palette selected row muted text below ${minText}`,
     );
+  }
+});
+
+test('PR 13 Wave 9 contrast matrix holds across all 40 themes (36 built-in + 4 Paper Light dark sidebars)', () => {
+  const themes = [];
+  for (const [id, look] of Object.entries(presetLooks)) {
+    for (const appearance of ['light', 'dark']) {
+      for (const highContrast of [false, true]) {
+        themes.push({
+          label: `${id} ${appearance}${highContrast ? ' HC' : ''}`,
+          expectedCanvas: null,
+          theme: resolveTheme({
+            look,
+            environment: { systemColorScheme: appearance, os: 'macos', idiom: 'desktop' },
+            accessibility: { highContrast },
+          }),
+        });
+      }
+    }
+  }
+  for (const sidebarHex of ['#101010', '#333333']) {
+    const customPaper = {
+      ...presetLooks.paper,
+      cssVars: {
+        ...presetLooks.paper.cssVars,
+        light: { ...presetLooks.paper.cssVars.light, card: sidebarHex },
+      },
+    };
+    for (const highContrast of [false, true]) {
+      themes.push({
+        label: `Paper Light dark-sidebar ${sidebarHex}${highContrast ? ' HC' : ''}`,
+        expectedCanvas: sidebarHex,
+        theme: resolveTheme({
+          look: customPaper,
+          environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+          accessibility: { highContrast },
+        }),
+      });
+    }
+  }
+
+  assert.equal(themes.length, 40);
+
+  for (const { label, expectedCanvas, theme } of themes) {
+    const minText = theme.highContrast ? 7.0 : 4.5;
+    const minGraphic = 3.0;
+    const canvas = theme.surfaces.canvas;
+    const panel = theme.surfaces.panel;
+    const group = theme.surfaces.group;
+    const sheet = theme.surfaces.sheet;
+
+    // 1. RoomWorkspace selected sidebar row across rest / hover / press (opaque light sheet on dark sidebars)
+    const sbSel = resolveSidebarSelectedRowInteractiveColors(theme);
+    const sbStates = [
+      ['rest', sbSel.restBg],
+      ['hover', sbSel.hoverBg],
+      ['press', sbSel.pressBg],
+    ];
+    if (expectedCanvas) {
+      assert.equal(sbSel.usesSheet, true, `${label}: dark sidebar selected row must use sheet`);
+      for (const [stateName, bg] of sbStates) {
+        assert.equal(
+          darkBackground(bg),
+          false,
+          `${label}: Paper Light dark sidebar selected row ${stateName} fell back to dark background (${bg})`,
+        );
+      }
+    }
+    for (const [stateName, bg] of sbStates) {
+      for (const [role, fg] of [
+        ['text', sbSel.textColor],
+        ['secondary', sbSel.secondaryColor],
+        ['muted', sbSel.mutedColor],
+        ['accent', sbSel.accentColor],
+      ]) {
+        assert.ok(
+          contrast(fg, bg) >= minText,
+          `${label}: RoomWorkspace selected row ${role} on ${stateName} (${contrast(fg, bg).toFixed(2)} < ${minText})`,
+        );
+      }
+    }
+
+    // 2. RoomWorkspace unselected sidebar row (canvas rest/quiet/press) & Rooms section header
+    const canvasQuiet = resolveOpaqueLayer(canvas.states.quiet, canvas.background);
+    const canvasPress = resolveOpaqueLayer(canvas.states.press, canvas.background);
+    const canvasBgs = [canvas.background, canvasQuiet, canvasPress];
+    const canvasCtx = { dark: darkBackground(canvas.background), highContrast: theme.highContrast };
+    for (const [role, raw] of [
+      ['text', canvas.foregrounds.text],
+      ['muted', canvas.foregrounds.muted],
+    ]) {
+      const solved = resolveReadableToneAcross(raw, canvasBgs, canvasCtx);
+      for (const bg of canvasBgs) {
+        assert.ok(
+          contrast(solved, bg) >= minText,
+          `${label}: RoomWorkspace unselected sidebar ${role} contrast < ${minText}`,
+        );
+      }
+    }
+    const sectionHeader = resolveSectionHeaderStyle(theme, 'canvas');
+    assert.ok(
+      contrast(sectionHeader.color, canvas.background) >= minText,
+      `${label}: Rooms section header on canvas contrast < ${minText}`,
+    );
+
+    // 3. WorkbenchHeader SidebarToggle on both canvas (expanded) and panel (collapsed)
+    for (const hostName of ['canvas', 'panel']) {
+      const surf = theme.surfaces[hostName];
+      const bgs = [
+        surf.background,
+        resolveOpaqueLayer(surf.states.hover, surf.background),
+        resolveOpaqueLayer(surf.states.press, surf.background),
+      ];
+      const iconFg = resolveReadableToneAcross(surf.foregrounds.muted, bgs, {
+        dark: darkBackground(surf.background),
+        highContrast: theme.highContrast,
+      });
+      for (const bg of bgs) {
+        assert.ok(
+          contrast(iconFg, bg) >= minText,
+          `${label}: SidebarToggle icon on ${hostName} contrast < ${minText}`,
+        );
+      }
+    }
+
+    // 4. Composer / RoomComposer tray isolation on opposite-polarity dark sidebars + Send button
+    const tray = resolveComposerTrayStyle(theme);
+    assert.ok(tray.backgroundColor, `${label}: composer tray missing backgroundColor`);
+    if (expectedCanvas) {
+      assert.notEqual(
+        tray.backgroundColor.toLowerCase(),
+        expectedCanvas.toLowerCase(),
+        `${label}: composer tray must not inherit dark sidebar fill`,
+      );
+      assert.equal(
+        darkBackground(tray.backgroundColor),
+        false,
+        `${label}: composer tray must stay light`,
+      );
+    }
+    const onAccent = resolveOnSolidColor(theme.colors.accent, theme);
+    assert.ok(
+      contrast(onAccent.foreground, onAccent.fill) >= 4.5,
+      `${label}: Composer Send button accent contrast < 4.5`,
+    );
+    const onAction = resolveOnSolidColor(theme.colors.action, theme);
+    assert.ok(
+      contrast(onAction.foreground, onAction.fill) >= 4.5,
+      `${label}: Primary action button contrast < 4.5`,
+    );
+
+    // 5. SpecProblem danger foreground on group/panel + resolveChartSeriesColors (6 series >= 3.0:1)
+    for (const surface of ['panel', 'group']) {
+      const dangerFg = resolveSurfaceStatusForeground(theme, surface, 'danger');
+      assert.ok(
+        contrast(dangerFg, theme.surfaces[surface].background) >= minText,
+        `${label}: SpecProblem danger on ${surface} contrast < ${minText}`,
+      );
+    }
+    for (const surface of ['sheet', 'panel']) {
+      const bg = theme.surfaces[surface].background;
+      const series = resolveChartSeriesColors(theme, surface);
+      assert.equal(series.length, 6);
+      for (let i = 0; i < series.length; i++) {
+        assert.ok(
+          contrast(series[i], bg) >= minGraphic,
+          `${label}: chart series[${i}] on ${surface} contrast ${contrast(series[i], bg).toFixed(2)} < ${minGraphic}`,
+        );
+      }
+    }
   }
 });

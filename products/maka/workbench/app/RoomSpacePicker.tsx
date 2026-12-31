@@ -74,23 +74,22 @@ import {
 import { formatVersionLabel, formatVersionTransition } from './pluginLifecycle';
 import { communityProblem, searchCommunity, type CommunityPluginRepo } from './community';
 import {
-  ActionButton,
   Button,
-  C,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  IconButton,
   PILL,
-  bodyTextStyle,
-  captionTextStyle,
-  fontSizes,
-  fontWeights,
-  lineWidth,
-  motion,
-  quietFocusStyle,
-  radius,
-  selectedRowStyle,
-  stateLayer,
-  ViewSegment,
-  ViewSegmentGroup,
-} from './ui';
+  SegmentedControl,
+  darkBackground,
+  resolveFocusRingStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadableToneForeground,
+  resolveSelectedRowStyle,
+  resolveSurfaceStatusForeground,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 export function CreateRoomSpaceSelector(props: {
   installed: () => readonly InstalledRoomSpaceOption[];
@@ -99,52 +98,81 @@ export function CreateRoomSpaceSelector(props: {
   onSelect(option: InstalledRoomSpaceOption | null): void;
   onIncludeChatChange(next: boolean): void;
 }): JSX.Element {
+  const theme = () => useResolvedTheme();
   const options = () => props.installed();
   const isSelected = (option: InstalledRoomSpaceOption | null) => {
     const cur = props.selected();
     if (option === null) return cur === null;
     return cur !== null && cur.packageId === option.packageId && cur.spaceId === option.spaceId;
   };
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const chipFg = (active: boolean) => {
+    const t = theme();
+    const modal = t.surfaces.modal;
+    const baseBg = active
+      ? resolveOpaqueLayer(modal.states.selected, modal.background)
+      : t.colors.raised;
+    const hoverBg = resolveOpaqueLayer(modal.states.hover, baseBg);
+    const pressBg = resolveOpaqueLayer(modal.states.press, baseBg);
+    const ctx = { dark: darkBackground(baseBg), highContrast: t.highContrast };
+    return {
+      icon: resolveReadableToneAcross(
+        active ? t.colors.accentText : t.colors.secondary,
+        [baseBg, hoverBg, pressBg],
+        ctx,
+      ),
+      label: resolveReadableToneAcross(
+        active ? t.colors.accentText : t.colors.text,
+        [baseBg, hoverBg, pressBg],
+        ctx,
+      ),
+    };
+  };
 
   return (
     <View style={{ gap: 8 }}>
       <Text
         style={{
-          fontSize: fontSizes.small,
-          fontWeight: fontWeights.medium,
-          color: C.secondary,
+          fontSize: FONT_SIZES.small,
+          fontWeight: FONT_WEIGHTS.medium,
+          color: theme().surfaces.modal.foregrounds.secondary,
         }}
       >
         {tr('Initial space')}
       </Text>
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
         <Button
+          emphasis="quiet"
           testID="create-room-space-chat"
           accessibilityLabel={tr('Chat')}
+          selected={isSelected(null)}
           onPress={() => props.onSelect(null)}
           style={{
             flexDirection: 'row',
             alignItems: 'center',
             gap: 6,
             height: 30,
+            minHeight: 30,
             paddingHorizontal: 10,
-            borderRadius: radius(8),
-            borderWidth: lineWidth(),
-            borderColor: isSelected(null) ? C.accent : C.line,
-            backgroundColor: isSelected(null) ? stateLayer('selected') : C.raised,
+            paddingVertical: 0,
+            borderRadius: resolveThemeNominalRadius(theme(), 8),
+            borderWidth: theme().geometry.lineWidth,
+            borderColor: isSelected(null) ? theme().colors.accent : theme().colors.line,
+            backgroundColor: isSelected(null)
+              ? theme().surfaces.modal.states.selected
+              : theme().colors.raised,
           }}
-          focusStyle={quietFocusStyle()}
+          focusStyle={resolveFocusRingStyle(theme())}
         >
-          <Icon
-            name="conversation"
-            size={13}
-            color={isSelected(null) ? C.accentText : C.secondary}
-          />
+          <Icon name="conversation" size={13} color={chipFg(isSelected(null)).icon} />
           <Text
             style={{
-              ...captionTextStyle,
-              color: isSelected(null) ? C.accentText : C.text,
-              fontWeight: isSelected(null) ? fontWeights.semibold : fontWeights.regular,
+              ...captionStyle(),
+              color: chipFg(isSelected(null)).label,
+              fontWeight: isSelected(null) ? FONT_WEIGHTS.semibold : FONT_WEIGHTS.regular,
             }}
           >
             {tr('Chat')}
@@ -156,28 +184,34 @@ export function CreateRoomSpaceSelector(props: {
             const active = () => isSelected(item());
             return (
               <Button
+                emphasis="quiet"
                 testID={`create-room-space-${item().spaceId}`}
                 accessibilityLabel={item().displayName}
+                selected={active()}
                 onPress={() => props.onSelect(item())}
                 style={{
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 6,
                   height: 30,
+                  minHeight: 30,
                   paddingHorizontal: 10,
-                  borderRadius: radius(8),
-                  borderWidth: lineWidth(),
-                  borderColor: active() ? C.accent : C.line,
-                  backgroundColor: active() ? stateLayer('selected') : C.raised,
+                  paddingVertical: 0,
+                  borderRadius: resolveThemeNominalRadius(theme(), 8),
+                  borderWidth: theme().geometry.lineWidth,
+                  borderColor: active() ? theme().colors.accent : theme().colors.line,
+                  backgroundColor: active()
+                    ? theme().surfaces.modal.states.selected
+                    : theme().colors.raised,
                 }}
-                focusStyle={quietFocusStyle()}
+                focusStyle={resolveFocusRingStyle(theme())}
               >
-                <Icon name="mosaic" size={13} color={active() ? C.accentText : C.secondary} />
+                <Icon name="mosaic" size={13} color={chipFg(active()).icon} />
                 <Text
                   style={{
-                    ...captionTextStyle,
-                    color: active() ? C.accentText : C.text,
-                    fontWeight: active() ? fontWeights.semibold : fontWeights.regular,
+                    ...captionStyle(),
+                    color: chipFg(active()).label,
+                    fontWeight: active() ? FONT_WEIGHTS.semibold : FONT_WEIGHTS.regular,
                   }}
                 >
                   {item().displayName}
@@ -190,22 +224,26 @@ export function CreateRoomSpaceSelector(props: {
 
       <If when={props.selected() !== null}>
         <Button
+          emphasis="quiet"
           testID="create-room-include-chat"
           accessibilityLabel={tr('Include chat drawer')}
           onPress={() => props.onIncludeChatChange(!props.includeChat())}
           style={{
             flexDirection: 'row',
             alignItems: 'center',
+            justifyContent: 'flex-start',
             gap: 8,
             paddingVertical: 4,
           }}
-          focusStyle={quietFocusStyle()}
+          focusStyle={resolveFocusRingStyle(theme())}
         >
           <Checkbox
             checked={props.includeChat()}
             onChange={(next) => props.onIncludeChatChange(Boolean(next))}
           />
-          <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Include chat drawer')}</Text>
+          <Text style={{ ...captionStyle(), color: theme().colors.text }}>
+            {tr('Include chat drawer')}
+          </Text>
         </Button>
       </If>
     </View>
@@ -549,9 +587,10 @@ export function RoomSpaceStage(props: {
         escapeLabel={props.hasChatDrawer ? tr('Back to chat') : tr('Close')}
         capsuleActions={
           props.hasChatDrawer ? (
-            <ActionButton
+            <Button
+              size="sm"
               label={tr('Chat')}
-              tone={props.chatDrawerOpen() ? 'default' : 'quiet'}
+              emphasis={props.chatDrawerOpen() ? 'default' : 'quiet'}
               selected={props.chatDrawerOpen()}
               onPress={props.onToggleChatDrawer}
             />
@@ -561,8 +600,18 @@ export function RoomSpaceStage(props: {
     );
   };
 
+  const theme = () => useResolvedTheme();
+  const bodyStyle = () => ({
+    fontSize: FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+
   return (
-    <View style={{ flex: 1, minHeight: 0, backgroundColor: C.background }}>
+    <View style={{ flex: 1, minHeight: 0, backgroundColor: theme().colors.background }}>
       <If
         when={connectError() === null ? token() : null}
         else={
@@ -580,7 +629,7 @@ export function RoomSpaceStage(props: {
               else={
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                   <LoadingIndicator />
-                  <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                  <Text style={{ ...captionStyle(), color: theme().colors.secondary }}>
                     {tr('Loading room space…')}
                   </Text>
                 </View>
@@ -592,29 +641,42 @@ export function RoomSpaceStage(props: {
                     maxWidth: 420,
                     padding: 16,
                     gap: 10,
-                    borderRadius: radius(10),
-                    backgroundColor: C.surface,
-                    borderWidth: lineWidth(),
-                    borderColor: C.line,
+                    borderRadius: resolveThemeNominalRadius(theme(), 10),
+                    backgroundColor: theme().colors.surface,
+                    borderWidth: theme().geometry.lineWidth,
+                    borderColor: theme().colors.line,
                   }}
                 >
                   <Text
-                    style={{ ...bodyTextStyle, color: C.text, fontWeight: fontWeights.semibold }}
+                    style={{
+                      ...bodyStyle(),
+                      color: theme().colors.text,
+                      fontWeight: FONT_WEIGHTS.semibold,
+                    }}
                   >
                     {props.title}
                   </Text>
-                  <Text style={{ ...captionTextStyle, color: C.danger }}>{err()}</Text>
+                  <Text
+                    style={{
+                      ...captionStyle(),
+                      color: resolveSurfaceStatusForeground(theme(), 'group', 'danger'),
+                    }}
+                  >
+                    {err()}
+                  </Text>
                   <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8 }}>
-                    <ActionButton
+                    <Button
+                      size="sm"
                       label={tr('Retry')}
-                      tone="primary"
+                      emphasis="primary"
                       onPress={() => {
                         retrySeq.update((n) => n + 1);
                       }}
                     />
-                    <ActionButton
+                    <Button
+                      size="sm"
                       label={tr('Back to chat')}
-                      tone="default"
+                      emphasis="default"
                       onPress={props.onEscape}
                     />
                   </View>
@@ -653,14 +715,16 @@ export function RoomSpaceStage(props: {
               )}
             </If>
             <DialogFooter>
-              <ActionButton
+              <Button
+                size="sm"
                 label={tr('Deny')}
-                tone="quiet"
+                emphasis="quiet"
                 onPress={() => prompt().finish(false)}
               />
-              <ActionButton
+              <Button
+                size="sm"
                 label={tr('Allow once')}
-                tone="primary"
+                emphasis="primary"
                 onPress={() => prompt().finish(true)}
               />
             </DialogFooter>
@@ -782,27 +846,45 @@ export function RoomSpacesModal(props: {
     return installedById().get(`${pkg}:${entry}`)?.displayName ?? id;
   };
 
+  const theme = () => useResolvedTheme();
+  const bodyStyle = () => ({
+    fontSize: FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const activeBadgeFg = () => {
+    const t = theme();
+    const bg = resolveOpaqueLayer(t.surfaces.modal.states.selected, t.surfaces.modal.background);
+    return resolveReadableToneForeground(t.colors.accentText, bg, {
+      dark: darkBackground(bg),
+      highContrast: t.highContrast,
+    });
+  };
+  const modalDanger = () => resolveSurfaceStatusForeground(theme(), 'modal', 'danger');
+  const tabOptions = () =>
+    (props.guest
+      ? [{ value: 'room' as const, label: tr('This room'), testID: 'room-spaces-tab-room' }]
+      : [
+          { value: 'room' as const, label: tr('This room'), testID: 'room-spaces-tab-room' },
+          { value: 'discover' as const, label: tr('Discover'), testID: 'room-spaces-tab-discover' },
+        ]) as readonly { value: 'room' | 'discover'; label: string; testID: string }[];
+
   return (
     <ModalDialog open={props.open()} size="editor" onCancel={props.onClose}>
       <DialogHeader
         title={tr('Room spaces')}
         trailing={
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-            <ViewSegmentGroup accessibilityLabel={tr('Room spaces')}>
-              <Each
-                of={props.guest ? (['room'] as const) : (['room', 'discover'] as const)}
-                key={(id) => id}
-              >
-                {(id) => (
-                  <ViewSegment
-                    testID={`room-spaces-tab-${id()}`}
-                    label={id() === 'room' ? tr('This room') : tr('Discover')}
-                    selected={tab() === id()}
-                    onPress={() => tab.set(id())}
-                  />
-                )}
-              </Each>
-            </ViewSegmentGroup>
+            <SegmentedControl
+              size="sm"
+              accessibilityLabel={tr('Room spaces')}
+              options={tabOptions()}
+              value={tab()}
+              onChange={(next) => tab.set(next)}
+            />
             <DialogClose onPress={props.onClose} />
           </View>
         }
@@ -820,9 +902,9 @@ export function RoomSpacesModal(props: {
             <View style={{ gap: 6 }}>
               <Text
                 style={{
-                  fontSize: fontSizes.small,
-                  fontWeight: fontWeights.medium,
-                  color: C.secondary,
+                  fontSize: FONT_SIZES.small,
+                  fontWeight: FONT_WEIGHTS.medium,
+                  color: theme().surfaces.modal.foregrounds.secondary,
                 }}
               >
                 {tr('Mounted spaces')}
@@ -840,28 +922,30 @@ export function RoomSpacesModal(props: {
                         gap: 10,
                         paddingHorizontal: 12,
                         paddingVertical: 9,
-                        borderRadius: radius(10),
-                        borderWidth: lineWidth(),
-                        borderColor: isPrimary() ? C.accent : C.line,
-                        ...(isPrimary() ? selectedRowStyle() : { backgroundColor: C.surface }),
+                        borderRadius: resolveThemeNominalRadius(theme(), 10),
+                        borderWidth: theme().geometry.lineWidth,
+                        borderColor: isPrimary() ? theme().colors.accent : theme().colors.line,
+                        ...(isPrimary()
+                          ? resolveSelectedRowStyle(theme(), 'modal')
+                          : { backgroundColor: theme().surfaces.group.background }),
                       }}
                     >
                       <Icon
                         name={space().package === CHAT_PACKAGE ? 'conversation' : 'mosaic'}
                         size={15}
-                        color={isPrimary() ? C.accentText : C.secondary}
+                        color={isPrimary() ? activeBadgeFg() : theme().colors.secondary}
                       />
                       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                         <Text
                           style={{
-                            ...bodyTextStyle,
-                            color: C.text,
-                            fontWeight: fontWeights.medium,
+                            ...bodyStyle(),
+                            color: theme().colors.text,
+                            fontWeight: FONT_WEIGHTS.medium,
                           }}
                         >
                           {labelForSpace(space().package, space().entry, space().id)}
                         </Text>
-                        <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                        <Text style={{ ...captionStyle(), color: theme().colors.secondary }}>
                           {space().package}
                         </Text>
                       </View>
@@ -870,9 +954,10 @@ export function RoomSpacesModal(props: {
                         else={
                           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                             <If when={!props.guest}>
-                              <ActionButton
+                              <Button
+                                size="sm"
                                 label={tr('Switch')}
-                                tone="default"
+                                emphasis="default"
                                 disabled={busy()}
                                 onPress={() =>
                                   void applyLayout(
@@ -882,11 +967,11 @@ export function RoomSpacesModal(props: {
                               />
                             </If>
                             <If when={canRemove()}>
-                              <ActionButton
-                                label={tr('Remove')}
+                              <IconButton
+                                size="sm"
                                 icon="trash"
-                                iconOnly
-                                tone="quiet"
+                                label={tr('Remove')}
+                                emphasis="quiet"
                                 disabled={busy()}
                                 onPress={() =>
                                   void applyLayout(
@@ -900,9 +985,10 @@ export function RoomSpacesModal(props: {
                       >
                         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                           <If when={Boolean(props.escapedFromSpace?.() && props.onReturnToSpace)}>
-                            <ActionButton
+                            <Button
+                              size="sm"
                               label={tr('Return')}
-                              tone="primary"
+                              emphasis="primary"
                               onPress={() => {
                                 props.onReturnToSpace?.();
                                 props.onClose();
@@ -913,15 +999,15 @@ export function RoomSpacesModal(props: {
                             style={{
                               paddingHorizontal: 8,
                               paddingVertical: 2,
-                              borderRadius: radius(PILL),
-                              backgroundColor: stateLayer('selected'),
+                              borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                              backgroundColor: theme().surfaces.modal.states.selected,
                             }}
                           >
                             <Text
                               style={{
-                                fontSize: fontSizes.small,
-                                fontWeight: fontWeights.medium,
-                                color: C.accentText,
+                                fontSize: FONT_SIZES.small,
+                                fontWeight: FONT_WEIGHTS.medium,
+                                color: activeBadgeFg(),
                               }}
                             >
                               {tr('Active')}
@@ -943,21 +1029,24 @@ export function RoomSpacesModal(props: {
                   justifyContent: 'space-between',
                   paddingHorizontal: 12,
                   paddingVertical: 9,
-                  borderRadius: radius(10),
-                  borderWidth: lineWidth(),
-                  borderColor: C.lineSoft,
-                  backgroundColor: C.surface,
+                  borderRadius: resolveThemeNominalRadius(theme(), 10),
+                  borderWidth: theme().geometry.lineWidth,
+                  borderColor: theme().colors.lineSoft,
+                  backgroundColor: theme().surfaces.group.background,
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Chat drawer')}</Text>
+                <Text style={{ ...captionStyle(), color: theme().colors.text }}>
+                  {tr('Chat drawer')}
+                </Text>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                   <If
                     when={hasChatSpace(normalizedLayout())}
                     else={
                       <If when={!props.guest}>
-                        <ActionButton
+                        <Button
+                          size="sm"
                           label={tr('Add chat')}
-                          tone="default"
+                          emphasis="default"
                           disabled={busy()}
                           onPress={() =>
                             void applyLayout(toggleCompanionChatInLayout(normalizedLayout(), true))
@@ -966,9 +1055,10 @@ export function RoomSpacesModal(props: {
                       </If>
                     }
                   >
-                    <ActionButton
+                    <Button
+                      size="sm"
                       label={props.chatDrawerOpen() ? tr('Hide') : tr('Show')}
-                      tone="default"
+                      emphasis="default"
                       onPress={props.onToggleChatDrawer}
                     />
                   </If>
@@ -987,16 +1077,17 @@ export function RoomSpacesModal(props: {
                 >
                   <Text
                     style={{
-                      fontSize: fontSizes.small,
-                      fontWeight: fontWeights.medium,
-                      color: C.secondary,
+                      fontSize: FONT_SIZES.small,
+                      fontWeight: FONT_WEIGHTS.medium,
+                      color: theme().surfaces.modal.foregrounds.secondary,
                     }}
                   >
                     {tr('Installed room plugins')}
                   </Text>
-                  <ActionButton
+                  <Button
+                    size="sm"
                     label={tr('Browse community')}
-                    tone="quiet"
+                    emphasis="quiet"
                     onPress={() => tab.set('discover')}
                   />
                 </View>
@@ -1004,7 +1095,7 @@ export function RoomSpacesModal(props: {
                 <If
                   when={unmountedInstalled().length > 0}
                   else={
-                    <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                    <Text style={{ ...captionStyle(), color: theme().colors.secondary }}>
                       {props.installed().length === 0
                         ? tr('No room plugins installed yet.')
                         : tr('All installed room plugins are mounted in this room.')}
@@ -1020,32 +1111,33 @@ export function RoomSpacesModal(props: {
                           gap: 10,
                           paddingHorizontal: 12,
                           paddingVertical: 9,
-                          borderRadius: radius(10),
-                          borderWidth: lineWidth(),
-                          borderColor: C.lineSoft,
-                          backgroundColor: C.card,
+                          borderRadius: resolveThemeNominalRadius(theme(), 10),
+                          borderWidth: theme().geometry.lineWidth,
+                          borderColor: theme().colors.lineSoft,
+                          backgroundColor: theme().surfaces.group.background,
                         }}
                       >
-                        <Icon name="mosaic" size={15} color={C.secondary} />
+                        <Icon name="mosaic" size={15} color={theme().colors.secondary} />
                         <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                           <Text
                             style={{
-                              ...bodyTextStyle,
-                              color: C.text,
-                              fontWeight: fontWeights.medium,
+                              ...bodyStyle(),
+                              color: theme().colors.text,
+                              fontWeight: FONT_WEIGHTS.medium,
                             }}
                           >
                             {opt().displayName}
                           </Text>
                           <If when={opt().description}>
-                            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                            <Text style={{ ...captionStyle(), color: theme().colors.secondary }}>
                               {opt().description}
                             </Text>
                           </If>
                         </View>
-                        <ActionButton
+                        <Button
+                          size="sm"
                           label={tr('Add to room')}
-                          tone="primary"
+                          emphasis="primary"
                           disabled={busy()}
                           onPress={() =>
                             void applyLayout(mountSpaceInLayout(normalizedLayout(), opt(), true))
@@ -1059,7 +1151,7 @@ export function RoomSpacesModal(props: {
             </If>
 
             <If when={error()}>
-              <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
+              <Text style={{ ...captionStyle(), color: modalDanger() }}>{error()}</Text>
             </If>
           </View>
         </Scroll>
@@ -1073,7 +1165,7 @@ export function RoomSpacesModal(props: {
             change={(value) => search.set(value)}
           />
           <If when={discoverError()}>
-            <Text style={{ ...captionTextStyle, color: C.danger }}>{discoverError()}</Text>
+            <Text style={{ ...captionStyle(), color: modalDanger() }}>{discoverError()}</Text>
           </If>
           <Scroll style={{ maxHeight: 350 }}>
             <If
@@ -1084,14 +1176,26 @@ export function RoomSpacesModal(props: {
                     gap: 8,
                     paddingVertical: 12,
                     animationName: reduceMotion() ? 'none' : 'pulse',
-                    animationDuration: motion.pulse,
+                    animationDuration: theme().motion.pulse,
                     animationTimingFunction: 'ease-in-out',
                     animationIterationCount: 'infinite',
                     animationFrameRate: 30,
                   }}
                 >
-                  <View style={{ height: 48, borderRadius: radius(10), backgroundColor: C.card }} />
-                  <View style={{ height: 48, borderRadius: radius(10), backgroundColor: C.card }} />
+                  <View
+                    style={{
+                      height: 48,
+                      borderRadius: resolveThemeNominalRadius(theme(), 10),
+                      backgroundColor: theme().surfaces.group.background,
+                    }}
+                  />
+                  <View
+                    style={{
+                      height: 48,
+                      borderRadius: resolveThemeNominalRadius(theme(), 10),
+                      backgroundColor: theme().surfaces.group.background,
+                    }}
+                  />
                 </View>
               }
             >
@@ -1099,7 +1203,13 @@ export function RoomSpacesModal(props: {
                 <If
                   when={discoverRows().length > 0}
                   else={
-                    <Text style={{ ...captionTextStyle, color: C.secondary, paddingVertical: 12 }}>
+                    <Text
+                      style={{
+                        ...captionStyle(),
+                        color: theme().colors.secondary,
+                        paddingVertical: 12,
+                      }}
+                    >
                       {tr('No room plugins found.')}
                     </Text>
                   }
@@ -1129,39 +1239,42 @@ export function RoomSpacesModal(props: {
                             gap: 10,
                             paddingHorizontal: 12,
                             paddingVertical: 10,
-                            borderRadius: radius(10),
-                            borderWidth: lineWidth(),
-                            borderColor: C.lineSoft,
-                            backgroundColor: C.card,
+                            borderRadius: resolveThemeNominalRadius(theme(), 10),
+                            borderWidth: theme().geometry.lineWidth,
+                            borderColor: theme().colors.lineSoft,
+                            backgroundColor: theme().surfaces.group.background,
                           }}
                         >
-                          <Icon name="mosaic" size={16} color={C.accentText} />
+                          <Icon name="mosaic" size={16} color={theme().colors.accentText} />
                           <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
                             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                               <Text
                                 style={{
-                                  ...bodyTextStyle,
-                                  color: C.text,
-                                  fontWeight: fontWeights.medium,
+                                  ...bodyStyle(),
+                                  color: theme().colors.text,
+                                  fontWeight: FONT_WEIGHTS.medium,
                                 }}
                               >
                                 {repo().title || repo().name}
                               </Text>
                               <If when={version()}>
-                                <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                                <Text
+                                  style={{ ...captionStyle(), color: theme().colors.secondary }}
+                                >
                                   {version()!}
                                 </Text>
                               </If>
                             </View>
                             <If when={repo().description}>
-                              <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                              <Text style={{ ...captionStyle(), color: theme().colors.secondary }}>
                                 {repo().description}
                               </Text>
                             </If>
                           </View>
-                          <ActionButton
+                          <Button
+                            size="sm"
                             label={label()}
-                            tone={action() === 'installed' ? 'default' : 'primary'}
+                            emphasis={action() === 'installed' ? 'default' : 'primary'}
                             loading={isInstalling()}
                             disabled={
                               !repo().installable ||
@@ -1182,7 +1295,7 @@ export function RoomSpacesModal(props: {
       </If>
 
       <DialogFooter>
-        <ActionButton label={tr('Done')} tone="primary" onPress={props.onClose} />
+        <Button size="sm" label={tr('Done')} emphasis="primary" onPress={props.onClose} />
       </DialogFooter>
     </ModalDialog>
   );

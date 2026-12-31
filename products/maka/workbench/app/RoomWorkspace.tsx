@@ -43,7 +43,7 @@ import {
   type Signal,
   type ViewRef,
 } from 'nsh';
-import { Checkbox, Menu, MenuItem, MenuSeparator, Presence, TextView } from 'nsh/base';
+import { Checkbox, Presence, TextView } from 'nsh/base';
 import { ConversationFindBar } from './ConversationFindBar';
 import { createConversationFindController } from './conversationFindController';
 import {
@@ -112,46 +112,85 @@ import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import { tr } from './locale';
 import { isObservationCancelled } from './text';
 import {
-  animateDisclosure,
   Button,
-  durations,
-  easeOut,
-  ActionButton,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  controlStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  Header,
-  inspectorLayoutTransition,
-  inspectorPanelMotionProps,
-  inputBorderRadius,
-  inputTextStyle,
-  isTouchIdiom,
-  layered,
-  lineWidth,
-  menuDetailTextStyle,
-  menuRowHoverStyle,
-  menuRowStyle,
-  menuSeparatorStyle,
-  motion,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  Menu,
+  MenuItem,
+  MenuSeparator,
   PILL,
-  quietFocusStyle,
-  radius,
-  roomComposerColumnStyle,
-  sectionHeaderTextStyle,
-  sidebarLabelStyle,
-  sidebarSelectedRowStyle,
-  sidebarSelectedUsesSheet,
-  singleLineText,
-  stateLayer,
-  SubtleNumber,
-  textTooltip,
-  type BrowserHeader,
-  fontWeights,
-  fontSizes,
-} from './ui';
+  Tooltip,
+  animateDisclosure,
+  darkBackground,
+  floatingSurfaceStyle,
+  layeredColor,
+  resolveControlStyle,
+  resolveFocusRingStyle,
+  resolveInputBorderRadius,
+  resolveInspectorLayoutTransition,
+  resolveInspectorPanelMotion,
+  resolveOnSolidColor,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveSectionHeaderStyle,
+  resolveSidebarLabelStyle,
+  resolveSidebarSelectedRowInteractiveColors,
+  resolveSidebarSelectedRowStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
+import { Header, type BrowserHeader } from './WorkbenchHeader';
+
+const isTouchIdiom = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+const ROOM_EASE_OUT = [0.16, 1, 0.3, 1] as const;
+const SINGLE_LINE_TEXT = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
+const ROOM_COMPOSER_COLUMN_STYLE = {
+  width: '100%' as const,
+  maxWidth: 960,
+  alignSelf: 'center' as const,
+  paddingHorizontal: 24,
+};
+const bodyStyleOf = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.body,
+  lineHeight: t.terminal ? 16 : 20,
+});
+const captionStyleOf = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: t.terminal ? 16 : 20,
+});
+const inputStyleOf = (t: ResolvedTheme) => ({
+  fontSize: isTouchIdiom() ? 16 : FONT_SIZES.body,
+  lineHeight: t.terminal ? 16 : isTouchIdiom() ? 22 : 20,
+});
+const pal = () => useResolvedTheme().colors;
+const rad = (n: number) => resolveThemeNominalRadius(useResolvedTheme(), n);
+const ctrlStyle = () => resolveControlStyle(useResolvedTheme(), { touch: isTouchIdiom() });
+const focusRing = () => resolveFocusRingStyle(useResolvedTheme());
+const bodyText = () => bodyStyleOf(useResolvedTheme());
+const captionText = () => captionStyleOf(useResolvedTheme());
+const sbSel = () => resolveSidebarSelectedRowInteractiveColors(useResolvedTheme());
+const sidebarCanvasFg = (role: 'text' | 'muted') => {
+  const t = useResolvedTheme();
+  const c = t.surfaces.canvas;
+  return resolveReadableToneAcross(
+    c.foregrounds[role],
+    [
+      c.background,
+      resolveOpaqueLayer(c.states.quiet, c.background),
+      resolveOpaqueLayer(c.states.press, c.background),
+    ],
+    { dark: darkBackground(c.background), highContrast: t.highContrast },
+  );
+};
+const filledStateStyles = (t: ResolvedTheme, fill: string) => ({
+  hoverStyle: {
+    backgroundColor: layeredColor(fill, t.colors.text, 'hover', t.dark, t.highContrast),
+  },
+  activeStyle: {
+    backgroundColor: layeredColor(fill, t.colors.text, 'press', t.dark, t.highContrast),
+  },
+});
 import { CONTROL_RADIUS } from './sideCardLayout';
 import { sidebarRowHeight } from './chrome';
 import { WorkspacePicker } from './WorkspacePicker';
@@ -199,9 +238,12 @@ import { resolveRoomVisit, type RoomVisitMessage } from './timelineMarksCore';
 import {
   RoomEmptySeating,
   RoomHeaderControls,
+  RoomInfo,
   RoomInspectorPane,
   RoomMembersModal,
+  RoomMenuItem,
   RoomWorkingFooter,
+  SubtleNumber,
   type RoomInspectorTab,
 } from './RoomPanels';
 import {
@@ -471,6 +513,7 @@ export function createRoomWorkspace(options: {
   openLink(sessionId: string, target: string, restoreFocus: () => boolean): Promise<void>;
   openAttachment?(attachment: AttachmentFilePreview): void;
 }) {
+  const theme = () => useResolvedTheme();
   const host = options.host;
   const browser = createBrowsing(host, 'room', { onRevision: () => loadJoined() });
   const showRoomsLoading = delayed(browser.loading, LOADING_DELAY_MS);
@@ -1123,7 +1166,7 @@ export function createRoomWorkspace(options: {
           void togglePinRoom(session);
         }}
       />
-      <MenuSeparator style={menuSeparatorStyle()} />
+      <MenuSeparator />
       <RoomMenuItem
         label={session.archived ? tr('Restore room') : tr('Archive room')}
         select={() => {
@@ -1168,7 +1211,7 @@ export function createRoomWorkspace(options: {
       return (
         <>
           {common}
-          <MenuSeparator style={menuSeparatorStyle()} />
+          <MenuSeparator />
           {leaveAction(room)}
         </>
       );
@@ -1229,17 +1272,18 @@ export function createRoomWorkspace(options: {
       <ContextMenu
         offset={4}
         margin={8}
-        popupStyle={floatingStyle()}
+        popupStyle={floatingSurfaceStyle(theme())}
         trigger={
           <View
             role="button"
             focusable
             accessibilityLabel={unread() ? tr('{title}, unread', { title: label() }) : label()}
             accessibilityState={{ selected: active(), current: active() ? 'page' : undefined }}
-            tooltip={textTooltip(
-              () => (clipped() || label() !== room().title ? label() : undefined),
-              'right',
-            )}
+            tooltip={
+              clipped() || label() !== room().title ? (
+                <Tooltip placement="right" content={label()} />
+              ) : undefined
+            }
             onMouseEnter={() => schedulePrefetchRoom(roomId(room()))}
             onMouseLeave={cancelHoverPrefetch}
             onPressDown={() => prefetchRoomNow(roomId(room()))}
@@ -1256,26 +1300,21 @@ export function createRoomWorkspace(options: {
               alignItems: 'center',
               gap: 8,
               paddingHorizontal: 8,
+              paddingVertical: 0,
+              minHeight: sidebarRowHeight(),
               height: sidebarRowHeight(),
-              borderRadius: radius(CONTROL_RADIUS),
-              ...(active() ? sidebarSelectedRowStyle() : { backgroundColor: 'transparent' }),
+              borderRadius: rad(CONTROL_RADIUS),
+              ...(active()
+                ? resolveSidebarSelectedRowStyle(theme())
+                : { backgroundColor: 'transparent' }),
             }}
             hoverStyle={{
-              backgroundColor: active()
-                ? platform.idiom === 'terminal'
-                  ? C.raised
-                  : sidebarSelectedUsesSheet()
-                    ? layered(C.sheet, 'hover')
-                    : stateLayer('selected')
-                : stateLayer('quiet'),
+              backgroundColor: active() ? sbSel().hoverBg : theme().surfaces.canvas.states.quiet,
             }}
             activeStyle={{
-              backgroundColor:
-                active() && sidebarSelectedUsesSheet()
-                  ? layered(C.sheet, 'press')
-                  : stateLayer('press'),
+              backgroundColor: active() ? sbSel().pressBg : theme().surfaces.canvas.states.press,
             }}
-            focusStyle={quietFocusStyle()}
+            focusStyle={focusRing()}
           >
             <SidebarRoomTile
               agents={() => {
@@ -1293,26 +1332,34 @@ export function createRoomWorkspace(options: {
                 clipped.set(lines.length > 1 || lines[0]?.text.trimEnd() !== room().title.trimEnd())
               }
               style={{
-                ...sidebarLabelStyle,
+                ...resolveSidebarLabelStyle(theme()),
                 flex: 1,
                 minWidth: 0,
-                ...singleLineText,
-                color: C.text,
+                ...SINGLE_LINE_TEXT,
+                color: active() ? sbSel().textColor : sidebarCanvasFg('text'),
                 fontWeight:
                   unread() || waiting()
-                    ? fontWeights.semibold
+                    ? FONT_WEIGHTS.semibold
                     : active()
-                      ? fontWeights.medium
-                      : fontWeights.regular,
+                      ? FONT_WEIGHTS.medium
+                      : FONT_WEIGHTS.regular,
               }}
             >
               {room().title}
             </Text>
             <If when={pinned()}>
-              <Icon name="pin" size={12} color={C.muted} />
+              <Icon
+                name="pin"
+                size={12}
+                color={active() ? sbSel().mutedColor : sidebarCanvasFg('muted')}
+              />
             </If>
             <If when={muted()}>
-              <Icon name="mute" size={12} color={C.muted} />
+              <Icon
+                name="mute"
+                size={12}
+                color={active() ? sbSel().mutedColor : sidebarCanvasFg('muted')}
+              />
             </If>
             <View style={{ minWidth: SIDEBAR_STATUS_SLOT, alignItems: 'center' }}>
               <If
@@ -1327,7 +1374,7 @@ export function createRoomWorkspace(options: {
                             width: 8,
                             height: 8,
                             borderRadius: 4,
-                            backgroundColor: muted() ? C.danger : C.accent,
+                            backgroundColor: muted() ? pal().danger : pal().accent,
                           }}
                         />
                       }
@@ -1338,17 +1385,17 @@ export function createRoomWorkspace(options: {
                           height: 16,
                           paddingHorizontal: 4,
                           borderRadius: 8,
-                          backgroundColor: C.accent,
+                          backgroundColor: resolveOnSolidColor(pal().accent, theme()).fill,
                           alignItems: 'center',
                           justifyContent: 'center',
                         }}
                       >
                         <Text
                           style={{
-                            ...captionTextStyle,
+                            ...captionText(),
                             fontSize: 10,
                             lineHeight: 12,
-                            color: C.onAccent,
+                            color: resolveOnSolidColor(pal().accent, theme()).foreground,
                             fontVariant: ['tabular-nums'],
                           }}
                         >
@@ -1373,7 +1420,7 @@ export function createRoomWorkspace(options: {
             })}
             select={() => options.openBeside!(roomId(room()))}
           />
-          <MenuSeparator style={menuSeparatorStyle()} />
+          <MenuSeparator />
         </If>
         {rowMenu(room())}
       </ContextMenu>
@@ -1547,22 +1594,30 @@ export function createRoomWorkspace(options: {
                 animateDisclosure();
                 expanded.set(!expanded());
               }}
+              surface="canvas"
+              emphasis="subtle"
               style={{
                 flex: 1,
                 minWidth: 0,
                 height: sidebarRowHeight(),
+                minHeight: sidebarRowHeight(),
                 flexDirection: 'row',
                 alignItems: 'center',
+                justifyContent: 'flex-start',
                 paddingHorizontal: 8,
+                paddingVertical: 0,
                 gap: 6,
-                borderRadius: radius(CONTROL_RADIUS),
+                borderRadius: rad(CONTROL_RADIUS),
               }}
-              surface="subtle"
-              focusStyle={quietFocusStyle()}
+              focusStyle={focusRing()}
             >
               <Text
                 role="header"
-                style={{ ...sectionHeaderTextStyle(), ...singleLineText, flexShrink: 1 }}
+                style={{
+                  ...resolveSectionHeaderStyle(theme(), 'canvas'),
+                  ...SINGLE_LINE_TEXT,
+                  flexShrink: 1,
+                }}
               >
                 {tr('Rooms')}
               </Text>
@@ -1576,24 +1631,27 @@ export function createRoomWorkspace(options: {
             <Menu
               align="end"
               offset={4}
-              {...dropdownMotionProps('bottom', 'end')}
-              popupStyle={floatingStyle()}
               trigger={
                 <Button
+                  surface="canvas"
+                  emphasis="quiet"
                   pressScale="icon"
                   accessibilityLabel={tr('Create or join a room')}
-                  tooltip={textTooltip(() => tr('Create or join a room'))}
+                  tooltip={<Tooltip content={tr('Create or join a room')} />}
                   style={{
                     width: isTouchIdiom() ? sidebarRowHeight() : 26,
                     height: isTouchIdiom() ? sidebarRowHeight() : 26,
-                    borderRadius: radius(CONTROL_RADIUS),
+                    minHeight: isTouchIdiom() ? sidebarRowHeight() : 26,
+                    paddingHorizontal: 0,
+                    paddingVertical: 0,
+                    borderRadius: rad(CONTROL_RADIUS),
                     alignItems: 'center',
                     justifyContent: 'center',
                     flexShrink: 0,
                   }}
-                  focusStyle={quietFocusStyle()}
+                  focusStyle={focusRing()}
                 >
-                  <Icon name="plus" size={14} color={C.muted} />
+                  <Icon name="plus" size={14} color={theme().surfaces.canvas.foregrounds.muted} />
                 </Button>
               }
             >
@@ -1653,15 +1711,19 @@ export function createRoomWorkspace(options: {
         <If when={selected() === null}>
           <Header title={title()} browser={options.browser()} commands={() => {}} />
           <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 16 }}>
-            <Icon name="rooms" size={32} color={C.muted} />
+            <Icon name="rooms" size={32} color={pal().muted} />
             <Button
               accessibilityLabel={tr('New room')}
               onPress={newRoom}
-              style={{ ...controlStyle(), paddingHorizontal: 16, backgroundColor: C.surface }}
-              surface="filled"
-              fill={C.surface}
+              style={{
+                ...ctrlStyle(),
+                paddingHorizontal: 16,
+                backgroundColor: pal().surface,
+              }}
+              emphasis="bare"
+              {...filledStateStyles(theme(), pal().surface)}
             >
-              <Text style={{ ...bodyTextStyle, color: C.text }}>{tr('New room')}</Text>
+              <Text style={{ ...bodyText(), color: pal().text }}>{tr('New room')}</Text>
             </Button>
           </View>
         </If>
@@ -1787,7 +1849,26 @@ export function createRoomWorkspace(options: {
   const overlays = () => (
     <HostProvider value={host}>
       <If when={info()}>
-        <RoomInfo host={host} room={info()!} close={() => info.set(null)} />
+        {(() => {
+          const item = info()!;
+          return (
+            <RoomInfo
+              host={host}
+              room={{
+                id: roomId(item),
+                title: item.title,
+                detail:
+                  'hostName' in item
+                    ? tr('Hosted by {name}', { name: item.hostName })
+                    : item.workspace.path,
+                guest: 'membershipId' in item,
+                muted: 'muted' in item ? item.muted === true : false,
+              }}
+              setMuted={(id, next) => setRoomMuted(host, id, next)}
+              close={() => info.set(null)}
+            />
+          );
+        })()}
       </If>
       <ModalDialog
         open={creating() && !choosingWorkspace()}
@@ -1809,15 +1890,15 @@ export function createRoomWorkspace(options: {
             onChange={({ value }) => createTitle.set(value)}
             onSubmit={() => void submitCreate()}
             style={{
-              ...inputTextStyle,
-              color: C.text,
-              backgroundColor: C.raised,
-              borderWidth: lineWidth(),
-              borderColor: C.line,
-              borderRadius: inputBorderRadius(),
+              ...inputStyleOf(theme()),
+              color: pal().text,
+              backgroundColor: pal().raised,
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: pal().line,
+              borderRadius: resolveInputBorderRadius(theme()),
               padding: 10,
             }}
-            focusStyle={{ borderColor: C.accent }}
+            focusStyle={{ borderColor: pal().accent }}
           />
           <Input
             accessibilityLabel={tr('Room topic')}
@@ -1826,27 +1907,28 @@ export function createRoomWorkspace(options: {
             onChange={({ value }) => createTopic.set(value)}
             onSubmit={() => void submitCreate()}
             style={{
-              ...captionTextStyle,
-              color: C.text,
-              backgroundColor: C.raised,
-              borderWidth: lineWidth(),
-              borderColor: C.line,
-              borderRadius: inputBorderRadius(),
+              ...captionText(),
+              color: pal().text,
+              backgroundColor: pal().raised,
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: pal().line,
+              borderRadius: resolveInputBorderRadius(theme()),
               padding: 10,
             }}
-            focusStyle={{ borderColor: C.accent }}
+            focusStyle={{ borderColor: pal().accent }}
           />
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-            <Icon name="folder" size={14} color={C.secondary} />
-            <Text style={{ ...captionTextStyle, color: C.secondary, flex: 1 }}>
+            <Icon name="folder" size={14} color={pal().secondary} />
+            <Text style={{ ...captionText(), color: pal().secondary, flex: 1 }}>
               {createWorkspaceLabel() || tr('Choose workspace')}
             </Text>
             <Button
+              emphasis="quiet"
               accessibilityLabel={tr('Change workspace')}
               onPress={() => choosingWorkspace.set(true)}
-              style={controlStyle()}
+              style={ctrlStyle()}
             >
-              <Text style={{ ...captionTextStyle, color: C.accentText }}>
+              <Text style={{ ...captionText(), color: pal().accentText }}>
                 {createWorkspace() ? tr('Change workspace') : tr('Choose workspace')}
               </Text>
             </Button>
@@ -1870,18 +1952,20 @@ export function createRoomWorkspace(options: {
           </If>
         </View>
         <If when={error()}>
-          <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
+          <Text style={{ ...captionText(), color: pal().danger }}>{error()}</Text>
         </If>
         <DialogFooter>
-          <ActionButton
+          <Button
+            size="sm"
             label={tr('Cancel')}
-            tone="quiet"
+            emphasis="quiet"
             onPress={() => creating.set(false)}
             disabled={createBusy()}
           />
-          <ActionButton
+          <Button
+            size="sm"
             label={tr('New room')}
-            tone="primary"
+            emphasis="primary"
             onPress={() => void submitCreate()}
             disabled={createBusy() || !createTitle().trim()}
           />
@@ -1925,29 +2009,31 @@ export function createRoomWorkspace(options: {
           onChange={({ value }) => renameTitle.set(value)}
           onSubmit={() => void rename()}
           style={{
-            ...inputTextStyle,
-            color: C.text,
-            backgroundColor: C.raised,
-            borderWidth: lineWidth(),
-            borderColor: C.line,
-            borderRadius: inputBorderRadius(),
+            ...inputStyleOf(theme()),
+            color: pal().text,
+            backgroundColor: pal().raised,
+            borderWidth: theme().geometry.lineWidth,
+            borderColor: pal().line,
+            borderRadius: resolveInputBorderRadius(theme()),
             padding: 10,
           }}
-          focusStyle={{ borderColor: C.accent }}
+          focusStyle={{ borderColor: pal().accent }}
         />
         <If when={error()}>
-          <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
+          <Text style={{ ...captionText(), color: pal().danger }}>{error()}</Text>
         </If>
         <DialogFooter>
-          <ActionButton
+          <Button
+            size="sm"
             label={tr('Cancel')}
-            tone="quiet"
+            emphasis="quiet"
             onPress={() => renaming.set(null)}
             disabled={createBusy()}
           />
-          <ActionButton
+          <Button
+            size="sm"
             label={tr('Save')}
-            tone="primary"
+            emphasis="primary"
             onPress={() => void rename()}
             disabled={createBusy() || !renameTitle().trim()}
           />
@@ -1975,24 +2061,27 @@ export function createRoomWorkspace(options: {
               onChange={() => archive.set(!archive())}
               style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}
             >
-              <Text style={{ ...bodyTextStyle, flex: 1, color: C.text }}>
+              <Text style={{ ...bodyText(), flex: 1, color: pal().text }}>
                 {tr('Also archive this agent')}
               </Text>
             </Checkbox>
           </If>
           <If when={error()}>
-            <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
+            <Text style={{ ...captionText(), color: pal().danger }}>{error()}</Text>
           </If>
           <DialogFooter>
-            <ActionButton
+            <Button
+              size="sm"
               label={tr('Cancel')}
-              tone="quiet"
+              emphasis="quiet"
               autoFocus
               onPress={() => leaving.set(null)}
               disabled={createBusy()}
             />
-            <ActionButton
+            <Button
+              size="sm"
               label={tr('Leave room')}
+              emphasis="default"
               tone="danger"
               onPress={() => void leave()}
               disabled={createBusy()}
@@ -2136,6 +2225,7 @@ export function RoomTimeline(props: {
   attach(handle: RoomComposerHandle | null): void;
   attachFind?(handler: () => boolean): () => void;
 }) {
+  const theme = () => useResolvedTheme();
   const guest = props.guest;
   const canManageSchedules = () => !guest && Boolean(props.localOwner);
   const scheduleEditor = signal<{ taskId: string | null } | null>(null);
@@ -2395,7 +2485,7 @@ export function RoomTimeline(props: {
   const fade = createAnimatedValue(motionEnabled() ? 0.92 : 1);
   if (motionEnabled()) {
     void rise.spring(0, ROOM_SPRING.roomSwitch);
-    void fade.timing(1, { duration: durations.fast, easing: Easing.bezier(...easeOut) });
+    void fade.timing(1, { duration: 150, easing: Easing.bezier(...ROOM_EASE_OUT) });
   }
 
   const liveAddedIds = new Set<string>();
@@ -4233,7 +4323,7 @@ export function RoomTimeline(props: {
   );
 
   const ROOM_INSPECTOR_WIDTH = 264;
-  const roomInspectorMotion = inspectorPanelMotionProps('docked');
+  const roomInspectorMotion = () => resolveInspectorPanelMotion(theme(), 'docked');
   const inspectorEntryAnimated = signal(false);
   const setInspectorOpen = (next: boolean) => {
     inspectorEntryAnimated.set(true);
@@ -4263,7 +4353,7 @@ export function RoomTimeline(props: {
     ) {
       return;
     }
-    inspectorSlot?.animateLayout(inspectorLayoutTransition(next.shown));
+    inspectorSlot?.animateLayout(resolveInspectorLayoutTransition(theme(), next.shown));
   });
 
   return (
@@ -4367,8 +4457,8 @@ export function RoomTimeline(props: {
                   !pluginSpaceActive() || (hasChatSpace(roomLayout()) && chatDrawerOpen())
                     ? 'flex'
                     : 'none',
-                borderLeftWidth: pluginSpaceActive() ? lineWidth() : 0,
-                borderLeftColor: C.line,
+                borderLeftWidth: pluginSpaceActive() ? theme().geometry.lineWidth : 0,
+                borderLeftColor: pal().line,
               }}
             >
               <If when={streamBroken() && messages().length > 0 && !appUpdater.isInstalling()}>
@@ -4380,9 +4470,9 @@ export function RoomTimeline(props: {
                     gap: 8,
                     paddingHorizontal: 16,
                     paddingVertical: 8,
-                    backgroundColor: C.surface,
-                    borderBottomWidth: lineWidth(),
-                    borderBottomColor: C.lineSoft,
+                    backgroundColor: pal().surface,
+                    borderBottomWidth: theme().geometry.lineWidth,
+                    borderBottomColor: pal().lineSoft,
                   }}
                 >
                   <View
@@ -4399,12 +4489,12 @@ export function RoomTimeline(props: {
                         width: 6,
                         height: 6,
                         borderRadius: 3,
-                        backgroundColor: C.warning,
+                        backgroundColor: pal().warning,
                       }}
                     />
                     <Text
                       style={[
-                        { ...captionTextStyle, color: C.text, flex: 1 },
+                        { ...captionText(), color: pal().text, flex: 1 },
                         { numberOfLines: 1 },
                       ]}
                     >
@@ -4412,24 +4502,27 @@ export function RoomTimeline(props: {
                     </Text>
                   </View>
                   <Button
+                    emphasis="quiet"
                     accessibilityLabel={tr('Retry')}
                     disabled={connecting()}
                     onPress={() => void start(true)}
                     style={{
                       height: 24,
+                      minHeight: 24,
+                      paddingVertical: 0,
                       paddingHorizontal: 8,
-                      borderRadius: radius(6),
-                      borderWidth: lineWidth(),
-                      borderColor: C.line,
+                      borderRadius: rad(6),
+                      borderWidth: theme().geometry.lineWidth,
+                      borderColor: pal().line,
                       justifyContent: 'center',
                     }}
-                    focusStyle={quietFocusStyle()}
+                    focusStyle={focusRing()}
                   >
                     <Text
                       style={{
-                        ...captionTextStyle,
-                        fontWeight: fontWeights.medium,
-                        color: C.text,
+                        ...captionText(),
+                        fontWeight: FONT_WEIGHTS.medium,
+                        color: pal().text,
                       }}
                     >
                       {tr('Retry')}
@@ -4520,12 +4613,17 @@ export function RoomTimeline(props: {
                     <View style={{ width: '100%', maxWidth: 912, alignSelf: 'center' }}>
                       <If when={before()}>
                         <Button
+                          emphasis="quiet"
                           accessibilityLabel={tr('Earlier messages')}
                           disabled={loadingEarlier()}
                           onPress={() => void earlier()}
-                          style={{ ...controlStyle(), alignSelf: 'center', marginBottom: 12 }}
+                          style={{
+                            ...ctrlStyle(),
+                            alignSelf: 'center',
+                            marginBottom: 12,
+                          }}
                         >
-                          <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                          <Text style={{ ...captionText(), color: pal().secondary }}>
                             {tr('Earlier messages')}
                           </Text>
                         </Button>
@@ -4537,8 +4635,8 @@ export function RoomTimeline(props: {
                       <If when={initialSurface().kind === 'loading'}>
                         <View style={{ paddingVertical: 40, gap: 18 }}>
                           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-                            <LoadingIndicator size={14} color={C.muted} />
-                            <Text style={{ ...captionTextStyle, color: C.muted }}>
+                            <LoadingIndicator size={14} color={pal().muted} />
+                            <Text style={{ ...captionText(), color: pal().muted }}>
                               {guest && streamBroken() ? tr('Reconnecting…') : tr('Connecting…')}
                             </Text>
                           </View>
@@ -4551,7 +4649,7 @@ export function RoomTimeline(props: {
                                   width: 28,
                                   height: 28,
                                   borderRadius: 14,
-                                  backgroundColor: C.raised,
+                                  backgroundColor: pal().raised,
                                 }}
                               />
                               <View style={{ flex: 1, gap: 6 }}>
@@ -4559,16 +4657,16 @@ export function RoomTimeline(props: {
                                   style={{
                                     width: 96,
                                     height: 11,
-                                    borderRadius: radius(4),
-                                    backgroundColor: C.raised,
+                                    borderRadius: rad(4),
+                                    backgroundColor: pal().raised,
                                   }}
                                 />
                                 <View
                                   style={{
                                     width: '68%',
                                     height: 14,
-                                    borderRadius: radius(4),
-                                    backgroundColor: C.surface,
+                                    borderRadius: rad(4),
+                                    backgroundColor: pal().surface,
                                   }}
                                 />
                               </View>
@@ -4581,7 +4679,7 @@ export function RoomTimeline(props: {
                                   width: 28,
                                   height: 28,
                                   borderRadius: 14,
-                                  backgroundColor: C.raised,
+                                  backgroundColor: pal().raised,
                                 }}
                               />
                               <View style={{ flex: 1, gap: 6 }}>
@@ -4589,16 +4687,16 @@ export function RoomTimeline(props: {
                                   style={{
                                     width: 120,
                                     height: 11,
-                                    borderRadius: radius(4),
-                                    backgroundColor: C.raised,
+                                    borderRadius: rad(4),
+                                    backgroundColor: pal().raised,
                                   }}
                                 />
                                 <View
                                   style={{
                                     width: '52%',
                                     height: 14,
-                                    borderRadius: radius(4),
-                                    backgroundColor: C.surface,
+                                    borderRadius: rad(4),
+                                    backgroundColor: pal().surface,
                                   }}
                                 />
                               </View>
@@ -4694,12 +4792,17 @@ export function RoomTimeline(props: {
 
                       <If when={after()}>
                         <Button
+                          emphasis="quiet"
                           accessibilityLabel={tr('Newer messages')}
                           disabled={loadingNewer()}
                           onPress={() => void newer()}
-                          style={{ ...controlStyle(), alignSelf: 'center', marginTop: 12 }}
+                          style={{
+                            ...ctrlStyle(),
+                            alignSelf: 'center',
+                            marginTop: 12,
+                          }}
                         >
-                          <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                          <Text style={{ ...captionText(), color: pal().secondary }}>
                             {tr('Newer messages')}
                           </Text>
                         </Button>
@@ -4823,7 +4926,7 @@ export function RoomTimeline(props: {
                   class={
                     platform.idiom === 'terminal'
                       ? undefined
-                      : `transition-[opacity,transform] duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
+                      : `transition-[opacity,transform] duration-${theme().motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
                   }
                   startingClass={
                     platform.idiom === 'terminal'
@@ -4833,7 +4936,7 @@ export function RoomTimeline(props: {
                   endingClass={
                     platform.idiom === 'terminal'
                       ? undefined
-                      : `opacity-0 translate-y-[6px] scale-[0.94] duration-${motion.overlayExit}`
+                      : `opacity-0 translate-y-[6px] scale-[0.94] duration-${theme().motion.overlayExit}`
                   }
                   style={[
                     {
@@ -4857,31 +4960,31 @@ export function RoomTimeline(props: {
                       minWidth: 34,
                       height: 34,
                       paddingHorizontal: unseenCount() > 0 ? 10 : 0,
-                      borderRadius: radius(PILL),
-                      backgroundColor: C.floating,
-                      borderWidth: lineWidth(),
-                      borderColor: C.line,
+                      borderRadius: rad(PILL),
+                      backgroundColor: theme().surfaces.floating.background,
+                      borderWidth: theme().geometry.lineWidth,
+                      borderColor: pal().line,
                       flexDirection: 'row',
                       alignItems: 'center',
                       justifyContent: 'center',
                       gap: 4,
                     }}
-                    surface="filled"
-                    fill={C.floating}
-                    focusStyle={quietFocusStyle()}
+                    emphasis="bare"
+                    {...filledStateStyles(theme(), theme().surfaces.floating.background)}
+                    focusStyle={focusRing()}
                   >
                     <Icon
                       name="latest"
                       size={14}
-                      color={unseenCount() > 0 ? C.accentText : C.secondary}
+                      color={unseenCount() > 0 ? pal().accentText : pal().secondary}
                     />
                     <If when={unseenCount() > 0}>
                       <SubtleNumber
                         value={unseenCount()}
                         style={{
-                          fontSize: fontSizes.small,
-                          fontWeight: fontWeights.medium,
-                          color: C.accentText,
+                          fontSize: FONT_SIZES.small,
+                          fontWeight: FONT_WEIGHTS.medium,
+                          color: pal().accentText,
                         }}
                       />
                     </If>
@@ -4889,7 +4992,7 @@ export function RoomTimeline(props: {
                 </Presence>
               </View>
 
-              <MessageSelectionBar controller={batchExport} style={roomComposerColumnStyle} />
+              <MessageSelectionBar controller={batchExport} style={ROOM_COMPOSER_COLUMN_STYLE} />
 
               <RoomComposer
                 title={props.title}
@@ -4994,11 +5097,11 @@ export function RoomTimeline(props: {
               >
                 <Presence
                   when={showInspector()}
-                  class={roomInspectorMotion.class}
+                  class={roomInspectorMotion().class}
                   startingClass={
-                    inspectorEntryAnimated() ? roomInspectorMotion.startingClass : undefined
+                    inspectorEntryAnimated() ? roomInspectorMotion().startingClass : undefined
                   }
-                  endingClass={roomInspectorMotion.endingClass}
+                  endingClass={roomInspectorMotion().endingClass}
                   style={[
                     {
                       position: 'absolute',
@@ -5127,23 +5230,29 @@ export function RoomTimeline(props: {
               onChange={({ value }) => topicDraft.set(value)}
               onSubmit={() => void saveTopic()}
               style={{
-                ...inputTextStyle,
-                color: C.text,
-                backgroundColor: C.raised,
-                borderWidth: lineWidth(),
-                borderColor: C.line,
-                borderRadius: inputBorderRadius(),
+                ...inputStyleOf(theme()),
+                color: pal().text,
+                backgroundColor: pal().raised,
+                borderWidth: theme().geometry.lineWidth,
+                borderColor: pal().line,
+                borderRadius: resolveInputBorderRadius(theme()),
                 padding: 10,
               }}
-              focusStyle={{ borderColor: C.accent }}
+              focusStyle={{ borderColor: pal().accent }}
             />
             <DialogFooter>
-              <ActionButton
+              <Button
+                size="sm"
                 label={tr('Cancel')}
-                tone="quiet"
+                emphasis="quiet"
                 onPress={() => editingTopic.set(false)}
               />
-              <ActionButton label={tr('Save')} tone="primary" onPress={() => void saveTopic()} />
+              <Button
+                size="sm"
+                label={tr('Save')}
+                emphasis="primary"
+                onPress={() => void saveTopic()}
+              />
             </DialogFooter>
           </ModalDialog>
 
@@ -5168,122 +5277,5 @@ export function RoomTimeline(props: {
         </View>
       </RoomSeats.Provider>
     </BodyImageGalleryProvider>
-  );
-}
-
-function RoomInfo(props: { host: Host; room: RoomRow; close(): void }) {
-  const room = props.room;
-  const state = signal<Output<'agent', 'roomState'> | null>(null);
-  const members = computed(() =>
-    state()
-      ?.members.filter((member) => !member.unavailable && !member.archived)
-      .map((member) =>
-        member.sessionId === 'human'
-          ? roomOwnerLabel(member.title, tr('Room owner'))
-          : member.title,
-      )
-      .join(' · '),
-  );
-  const error = signal('');
-  const mutedBusy = signal(false);
-  const muted = () => state()?.muted ?? ('muted' in room ? room.muted === true : false);
-  const load = async () => {
-    error.set('');
-    try {
-      state.set(await props.host.query('agent', 'roomState', { sessionId: roomId(room) }));
-    } catch (reason) {
-      error.set(reasonText(reason));
-    }
-  };
-  const toggleMuted = async () => {
-    if (mutedBusy() || !state()) return;
-    mutedBusy.set(true);
-    error.set('');
-    try {
-      const next = await setRoomMuted(props.host, roomId(room), !muted());
-      const current = state();
-      if (current) state.set({ ...current, muted: next });
-    } catch (reason) {
-      error.set(reasonText(reason));
-    } finally {
-      mutedBusy.set(false);
-    }
-  };
-  void load();
-  return (
-    <ModalDialog
-      size="form"
-      accessibilityLabel={tr('Room info')}
-      dismissOnBackdrop
-      onCancel={props.close}
-    >
-      <DialogHeader
-        title={room.title}
-        wrapTitle
-        detail={
-          'hostName' in room ? tr('Hosted by {name}', { name: room.hostName }) : room.workspace.path
-        }
-      />
-      <If when={error()}>
-        <InlineCallout
-          tone="danger"
-          message={error()}
-          action={{ label: tr('Retry'), onPress: () => void load() }}
-        />
-      </If>
-      <If when={!error() && !state()}>
-        <LoadingIndicator />
-      </If>
-      <If when={state()?.topic}>
-        <Text style={{ ...bodyTextStyle, color: C.text, numberOfLines: 4 }}>{state()?.topic}</Text>
-      </If>
-      <If when={!('membershipId' in room) && Boolean(state())}>
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 12,
-          }}
-        >
-          <Text style={{ ...bodyTextStyle, color: C.text }}>{tr('Mute notifications')}</Text>
-          <SettingsSwitchControl
-            accessibilityLabel={tr('Mute notifications')}
-            checked={muted()}
-            disabled={mutedBusy()}
-            onChange={() => void toggleMuted()}
-          />
-        </View>
-      </If>
-      <If when={members()}>
-        <View style={{ gap: 4 }}>
-          <Text style={sectionHeaderTextStyle()}>{tr('Room members')}</Text>
-          <Text style={{ ...bodyTextStyle, color: C.text, numberOfLines: 4 }}>{members()}</Text>
-        </View>
-      </If>
-      <DialogFooter>
-        <ActionButton tone="quiet" label={tr('Close')} onPress={props.close} />
-      </DialogFooter>
-    </ModalDialog>
-  );
-}
-
-function RoomMenuItem(props: { label: string; hint?: string; danger?: boolean; select(): void }) {
-  return (
-    <MenuItem
-      accessibilityLabel={props.label}
-      onSelect={props.select}
-      style={{ ...menuRowStyle(), minWidth: 160 }}
-      hoverStyle={menuRowHoverStyle()}
-      focusStyle={menuRowHoverStyle()}
-    >
-      <Text style={{ ...captionTextStyle, color: props.danger ? C.danger : C.text }}>
-        {props.label}
-      </Text>
-      <If when={props.hint}>
-        <View style={{ flex: 1 }} />
-        <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{props.hint}</Text>
-      </If>
-    </MenuItem>
   );
 }

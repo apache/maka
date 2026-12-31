@@ -22,14 +22,22 @@ import { ChoiceIndicator } from './ChoiceIndicator';
 import { SettingsButton } from './SettingsPage';
 import { tr, type MessageKey } from './locale';
 import {
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  controlFocusStyle,
-  radius,
-  stateLayer,
-} from './ui';
+  FONT_SIZES,
+  resolveControlFocusStyle,
+  resolveDisabledStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
+const theme = () => useResolvedTheme();
+const bodyStyleOf = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.body,
+  lineHeight: t.terminal ? 16 : 20,
+});
+const captionStyleOf = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: t.terminal ? 16 : 20,
+});
 import {
   approvedDiscoveryNames,
   type DiscoveryToolPreview,
@@ -137,24 +145,28 @@ export function DiscoveryToolPicker(props: {
                 disabled={props.disabled}
                 onChange={() => toggle(group())}
                 style={{
-                  width: windowSize().width < 480 || platform.idiom === 'terminal' ? '100%' : '49%',
-                  minHeight: platform.idiom === 'terminal' ? 16 : 32,
+                  width: windowSize().width < 480 || theme().terminal ? '100%' : '49%',
+                  minHeight: theme().terminal ? 16 : 32,
                   paddingHorizontal: 4,
                   paddingVertical: 2,
-                  borderRadius: radius(6),
+                  borderRadius: resolveThemeNominalRadius(theme(), 6),
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 8,
                 }}
-                hoverStyle={{ backgroundColor: stateLayer('hover') }}
-                focusStyle={controlFocusStyle()}
-                disabledStyle={controlDisabledStyle}
+                hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+                focusStyle={resolveControlFocusStyle(theme())}
+                disabledStyle={resolveDisabledStyle(theme())}
               >
                 <View style={{ minWidth: 0, flexShrink: 1 }}>
-                  <Text style={{ ...bodyTextStyle, color: C.text }}>{label()}</Text>
+                  <Text style={{ ...bodyStyleOf(theme()), color: theme().colors.text }}>
+                    {label()}
+                  </Text>
                   <If when={partial()}>
                     {(status) => (
-                      <Text style={{ ...captionTextStyle, color: C.secondary }}>{status()}</Text>
+                      <Text style={{ ...captionStyleOf(theme()), color: theme().colors.secondary }}>
+                        {status()}
+                      </Text>
                     )}
                   </If>
                 </View>
@@ -171,7 +183,7 @@ export function DiscoveryToolPicker(props: {
           gap: 8,
         }}
       >
-        <Text style={{ ...captionTextStyle, color: C.muted, flexShrink: 1 }}>
+        <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted, flexShrink: 1 }}>
           {enabledCount()
             ? tr('Discovery selected groups', { selected: enabledCount(), total: groups().length })
             : tr('Only investigation completion')}
@@ -183,7 +195,13 @@ export function DiscoveryToolPicker(props: {
         />
       </View>
       <If when={details()}>
-        <Text style={{ ...captionTextStyle, color: C.secondary, userSelect: 'text' }}>
+        <Text
+          style={{
+            ...captionStyleOf(theme()),
+            color: theme().colors.secondary,
+            userSelect: 'text',
+          }}
+        >
           {approvedDiscoveryNames(props.preview, props.selection).join(' · ')}
         </Text>
       </If>

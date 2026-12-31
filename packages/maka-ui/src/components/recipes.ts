@@ -33,6 +33,7 @@ import {
   layeredColor,
   lookChoice,
   lookRadius,
+  lookShadow,
   mix,
   outerConcentricRadius,
   resolveElevationShadow,
@@ -2139,6 +2140,306 @@ export function resolveComposerToolbarMetrics(
   return {
     iconSize: theme.terminal ? 16 : options.touch ? 16 : 14,
     chevronSize: theme.terminal ? 16 : 12,
+  };
+}
+
+/** Nominal corner radius for the chat/room composer sheet field. */
+export const COMPOSER_CORNER = 18;
+
+/** Concentric tray inset framing the composer shelf and field. */
+export const COMPOSER_TRAY_INSET = 4;
+
+/**
+ * Pure composer tray outer band recipe framing the composer shelf and field.
+ * Returns an empty style in terminal mode or when no shelf is docked.
+ */
+export function resolveComposerTrayStyle(
+  theme: ResolvedTheme,
+  corner: number = COMPOSER_CORNER,
+  hasShelf = true,
+): {
+  readonly backgroundColor?: string;
+  readonly borderWidth?: number;
+  readonly borderColor?: string;
+  readonly borderRadius?: number;
+  readonly padding?: number;
+  readonly boxShadow?: string;
+} {
+  if (theme.terminal || !hasShelf) return {};
+  const lineW = theme.geometry.lineWidth;
+  const shadow = resolveElevationShadow(1, theme.look, theme.colors, theme.dark, false);
+  const trayBg =
+    darkBackground(theme.surfaces.canvas.background) !== theme.dark
+      ? theme.surfaces.group.background
+      : theme.surfaces.canvas.background;
+  return {
+    backgroundColor: trayBg,
+    borderWidth: lineW,
+    borderColor: theme.highContrast ? theme.colors.line : theme.colors.lineSoft,
+    borderRadius: resolveThemeNominalRadius(theme, corner) + COMPOSER_TRAY_INSET,
+    padding: Math.max(0, COMPOSER_TRAY_INSET - lineW),
+    ...(shadow ? { boxShadow: shadow } : {}),
+  };
+}
+
+/**
+ * Pure raised pill/control recipe (sheet fill, subtle ink ring or high-contrast border,
+ * and optional level-1 lift). Falls back to a flat raised fill in terminal mode.
+ */
+export function resolveRaisedControlStyle(theme: ResolvedTheme): {
+  readonly backgroundColor: string;
+  readonly boxShadow?: string;
+  readonly borderWidth?: number;
+  readonly borderColor?: string;
+} {
+  if (theme.terminal) {
+    return { backgroundColor: theme.colors.raised };
+  }
+  const high = theme.highContrast || lookChoice(theme.look, 'contrast') === 'high';
+  const sheetBg = theme.surfaces.sheet.background;
+  const sheetDark = darkBackground(sheetBg);
+  const ring = `inset 0 0 0 1px ${high ? theme.colors.line : withAlpha(theme.colors.text, 0.07)}`;
+  const ownShadow = theme.look ? lookShadow(theme.look, theme.dark, 0.5) : null;
+  const lifted = theme.geometry.elevation === 'lifted';
+  const level1 =
+    lifted && !high
+      ? resolveElevationShadow(1, theme.look, theme.colors, theme.dark, false)
+      : undefined;
+  let boxShadow: string;
+  if (ownShadow) {
+    boxShadow = `${ring}, ${ownShadow}`;
+  } else if (lifted && sheetDark && !high) {
+    boxShadow = `inset 0 1px 0 ${theme.colors.highlight}, ${ring}${level1 ? `, ${level1}` : ''}`;
+  } else if (level1) {
+    boxShadow = `${ring}, ${level1}`;
+  } else {
+    boxShadow = ring;
+  }
+  return {
+    backgroundColor: sheetBg,
+    ...(high ? { borderWidth: theme.geometry.lineWidth, borderColor: theme.colors.line } : {}),
+    boxShadow,
+  };
+}
+
+/**
+ * Pure look-owned shadow style for buttons/controls (scale 0.5) or raised cards (scale 1).
+ * Always empty in terminal mode.
+ */
+export function resolveControlShadowStyle(
+  theme: Pick<ResolvedTheme, 'terminal' | 'look' | 'dark'>,
+  scale = 0.5,
+): { readonly boxShadow?: string } {
+  if (theme.terminal || !theme.look) return {};
+  const shadow = lookShadow(theme.look, theme.dark, scale);
+  return shadow ? { boxShadow: shadow } : {};
+}
+
+/**
+ * Canonical display headline text geometry (16pt cell line height in terminal mode).
+ */
+export function resolveDisplayTextStyle(theme: Pick<ResolvedTheme, 'terminal'>): {
+  readonly fontSize: number;
+  readonly lineHeight: number;
+  readonly fontWeight?: '600';
+  readonly letterSpacing?: number;
+} {
+  if (theme.terminal) {
+    return { fontSize: FONT_SIZES.body, lineHeight: 16 };
+  }
+  return {
+    fontSize: FONT_SIZES.display,
+    lineHeight: 28,
+    fontWeight: FONT_WEIGHTS.semibold,
+    letterSpacing: -0.2,
+  };
+}
+
+/**
+ * Pure rich tooltip bubble style (10pt padding, 8pt gap, level-2 elevation on desktop,
+ * flat zero-radius in terminal mode).
+ */
+export function resolveRichTooltipStyle(
+  theme: ResolvedTheme,
+  options: { readonly padding?: number; readonly maxWidth?: number } = {},
+): {
+  readonly borderRadius: number;
+  readonly padding: number;
+  readonly gap: number;
+  readonly backgroundColor: string;
+  readonly borderWidth: number;
+  readonly borderColor: string;
+  readonly maxWidth: number;
+  readonly boxShadow?: string;
+} {
+  const floating = resolveFloatingSurfaceStyle(theme, {
+    padding: options.padding ?? 10,
+    maxWidth: options.maxWidth ?? 280,
+  });
+  return {
+    borderRadius: theme.terminal ? 0 : resolveThemeNominalRadius(theme, 8),
+    padding: floating.padding,
+    gap: 8,
+    backgroundColor: floating.backgroundColor,
+    borderWidth: floating.borderWidth,
+    borderColor: theme.colors.line,
+    maxWidth: options.maxWidth ?? 280,
+    ...(floating.boxShadow ? { boxShadow: floating.boxShadow } : {}),
+  };
+}
+
+/**
+ * Semantic 6-series categorical chart palette derived purely from theme tokens (zero hex
+ * literals) and solved to at least 3:1 graphical contrast on the target surface.
+ */
+export function resolveChartSeriesColors(
+  theme: ResolvedTheme,
+  surface: SurfaceLevel = 'sheet',
+): readonly [string, string, string, string, string, string] {
+  const backdrop = theme.surfaces[surface].background;
+  const surfaceDark = darkBackground(backdrop);
+  const ctx = { dark: surfaceDark, highContrast: theme.highContrast };
+  const c = theme.colors;
+  const raw: readonly [string, string, string, string, string, string] = [
+    c.accent,
+    c.success,
+    mix(c.accent, c.danger, 0.48),
+    c.warning,
+    c.danger,
+    c.secondary,
+  ];
+  return [
+    resolveReadableToneForeground(raw[0], backdrop, ctx, 3.0),
+    resolveReadableToneForeground(raw[1], backdrop, ctx, 3.0),
+    resolveReadableToneForeground(raw[2], backdrop, ctx, 3.0),
+    resolveReadableToneForeground(raw[3], backdrop, ctx, 3.0),
+    resolveReadableToneForeground(raw[4], backdrop, ctx, 3.0),
+    resolveReadableToneForeground(raw[5], backdrop, ctx, 3.0),
+  ];
+}
+
+export type SidebarSelectedRowInteractiveColors = {
+  readonly usesSheet: boolean;
+  readonly restBg: string;
+  readonly hoverBg: string;
+  readonly pressBg: string;
+  readonly textColor: string;
+  readonly secondaryColor: string;
+  readonly mutedColor: string;
+  readonly accentColor: string;
+};
+
+/**
+ * Solves opaque rest/hover/press backgrounds and WCAG-verified foregrounds for a selected row
+ * resting on the sidebar chrome. On mixed-polarity dark sidebars (e.g. Paper Light #101010),
+ * hover and press stay opaque light layers derived from `surfaces.sheet` rather than falling back
+ * to dark `canvas.states` overlays.
+ */
+export function resolveSidebarSelectedRowInteractiveColors(
+  theme: ResolvedTheme,
+): SidebarSelectedRowInteractiveColors {
+  const usesSheet = sidebarSelectedUsesSheet(theme);
+  if (usesSheet) {
+    const sheet = theme.surfaces.sheet;
+    const restBg = sheet.background;
+    const hoverBg = resolveOpaqueLayer(sheet.states.hover, restBg);
+    const pressBg = resolveOpaqueLayer(sheet.states.press, restBg);
+    const bgs = [restBg, hoverBg, pressBg];
+    const ctx = { dark: darkBackground(restBg), highContrast: theme.highContrast };
+    return {
+      usesSheet: true,
+      restBg,
+      hoverBg,
+      pressBg,
+      textColor: resolveReadableToneAcross(sheet.foregrounds.text, bgs, ctx),
+      secondaryColor: resolveReadableToneAcross(sheet.foregrounds.secondary, bgs, ctx),
+      mutedColor: resolveReadableToneAcross(sheet.foregrounds.muted, bgs, ctx),
+      accentColor: resolveReadableToneAcross(sheet.foregrounds.accentText, bgs, ctx),
+    };
+  }
+  const canvas = theme.surfaces.canvas;
+  const restBg = theme.terminal
+    ? theme.colors.raised
+    : resolveOpaqueLayer(canvas.states.selected, canvas.background);
+  const hoverBg = theme.terminal
+    ? theme.colors.pressed
+    : resolveOpaqueLayer(canvas.states.hover, restBg);
+  const pressBg = theme.terminal
+    ? theme.colors.pressed
+    : resolveOpaqueLayer(canvas.states.press, restBg);
+  const bgs = [restBg, hoverBg, pressBg];
+  const ctx = { dark: darkBackground(restBg), highContrast: theme.highContrast };
+  return {
+    usesSheet: false,
+    restBg,
+    hoverBg,
+    pressBg,
+    textColor: resolveReadableToneAcross(canvas.foregrounds.text, bgs, ctx),
+    secondaryColor: resolveReadableToneAcross(canvas.foregrounds.secondary, bgs, ctx),
+    mutedColor: resolveReadableToneAcross(canvas.foregrounds.muted, bgs, ctx),
+    accentColor: resolveReadableToneAcross(canvas.foregrounds.accentText, bgs, ctx),
+  };
+}
+
+/**
+ * Shared desktop hover/focus reveal utility classes for message action bars.
+ * Always visible on terminal or touch idioms; animates opacity unless reducedMotion is enabled.
+ */
+export function resolveHoverRevealClass(
+  theme: Pick<ResolvedTheme, 'terminal' | 'reducedMotion'>,
+  options: { readonly keepVisible?: boolean; readonly touch?: boolean } = {},
+): string | undefined {
+  if (theme.terminal || options.touch) return undefined;
+  const transition = theme.reducedMotion
+    ? ''
+    : ' transition-opacity duration-200 ease-[cubic-bezier(0,0,0.2,1)]';
+  if (options.keepVisible) return `opacity-100${transition}`;
+  return `opacity-0 group-hover:opacity-100 group-focus-within:opacity-100${transition}`;
+}
+
+/**
+ * Shared inspector slide/scale Presence classes (omitted in terminal or reducedMotion mode).
+ */
+export function resolveInspectorPanelMotion(
+  theme: Pick<ResolvedTheme, 'terminal' | 'reducedMotion' | 'motion'>,
+  variant: 'docked' | 'floating' = 'docked',
+): {
+  readonly class?: string;
+  readonly startingClass?: string;
+  readonly endingClass?: string;
+} {
+  if (theme.terminal || theme.reducedMotion) return {};
+  const m = theme.motion;
+  const easeTw = 'ease-[cubic-bezier(0.2,0,0,1)]';
+  if (variant === 'floating') {
+    return {
+      class: `transition-[opacity,transform] duration-${m.overlayEnter} ${easeTw}`,
+      startingClass: `opacity-0 translate-x-[16px] scale-[${m.scaleTooltip}]`,
+      endingClass: `opacity-0 translate-x-[10px] scale-[${m.scaleDropdownOut}] duration-${m.overlayExit}`,
+    };
+  }
+  return {
+    class: `transition-[opacity,transform] duration-${m.panelEnter} ${easeTw}`,
+    startingClass: 'opacity-0 translate-x-[12px]',
+    endingClass: `opacity-0 translate-x-[8px] duration-${m.panelExit}`,
+  };
+}
+
+/**
+ * Shared LayoutAnimation bezier descriptor for docked inspector open/close transitions.
+ */
+export function resolveInspectorLayoutTransition(
+  theme: Pick<ResolvedTheme, 'motion'>,
+  opening: boolean,
+): {
+  readonly type: 'bezier';
+  readonly bezier: [number, number, number, number];
+  readonly duration: number;
+} {
+  return {
+    type: 'bezier',
+    bezier: [...theme.motion.easeCurve] as [number, number, number, number],
+    duration: opening ? theme.motion.panelEnter : theme.motion.panelExit,
   };
 }
 
