@@ -254,6 +254,9 @@ pub const QWEN3_0_6B_Q4KM_RELATIVE_PATH: &str =
 pub const QWEN3_1_7B_Q4KM_ASSET_ID: &str = maka_providers::builtin_local::QWEN3_1_7B_MODEL_ID;
 pub const QWEN3_1_7B_Q4KM_RELATIVE_PATH: &str =
     maka_providers::builtin_local::BUILTIN_LOCAL_MODELS[1].relative_path;
+pub const QWEN3_4B_Q4KM_ASSET_ID: &str = maka_providers::builtin_local::QWEN3_4B_MODEL_ID;
+pub const QWEN3_4B_Q4KM_RELATIVE_PATH: &str =
+    maka_providers::builtin_local::BUILTIN_LOCAL_MODELS[2].relative_path;
 
 pub const STAGING_DIR_NAME: &str = ".staging";
 pub const MAX_ASSET_ID_CHARS: usize = 64;
@@ -848,16 +851,6 @@ impl VoiceAssetSpec {
         }
     }
 
-    /// Curated built-in Apache-2.0 Qwen3-0.6B Q4_K_M GGUF model (Fast tier).
-    pub fn qwen3_0_6b_q4km() -> Self {
-        Self::from_builtin_local_entry(&maka_providers::builtin_local::BUILTIN_LOCAL_MODELS[0])
-    }
-
-    /// Curated built-in Apache-2.0 Qwen3-1.7B Q4_K_M GGUF model (Balanced tier).
-    pub fn qwen3_1_7b_q4km() -> Self {
-        Self::from_builtin_local_entry(&maka_providers::builtin_local::BUILTIN_LOCAL_MODELS[1])
-    }
-
     /// Built-in official MIT ONNX Runtime descriptor for the current build target, if supported.
     pub fn onnx_runtime_current_platform() -> Option<Self> {
         AssetPlatform::current().map(Self::onnx_runtime)
@@ -991,12 +984,16 @@ impl VoiceAssetCatalog {
             VoiceAssetSpec::qwen3_asr_0_6b_vocab(),
             VoiceAssetSpec::qwen3_asr_0_6b_merges(),
             VoiceAssetSpec::qwen3_asr_0_6b_weights(),
-            VoiceAssetSpec::qwen3_0_6b_q4km(),
-            VoiceAssetSpec::qwen3_1_7b_q4km(),
         ] {
             catalog
                 .register(spec)
                 .expect("built-in voice asset spec must be valid");
+        }
+        // Single source of truth: register every curated built-in local LLM from maka_providers.
+        for entry in maka_providers::builtin_local::BUILTIN_LOCAL_MODELS {
+            catalog
+                .register(VoiceAssetSpec::from_builtin_local_entry(entry))
+                .expect("built-in local LLM asset spec must be valid");
         }
         if let Some(ort_spec) = VoiceAssetSpec::onnx_runtime_current_platform() {
             catalog
@@ -4485,10 +4482,25 @@ mod tests {
     fn multimodal_catalog_registers_verified_apache2_qwen3_llm_models_and_tracks_modality_usage() {
         let catalog = VoiceAssetCatalog::builtin();
         let llm_specs = catalog.by_modality(LocalModelModality::Llm);
-        assert_eq!(llm_specs.len(), 2);
+        assert_eq!(
+            llm_specs.len(),
+            maka_providers::builtin_local::BUILTIN_LOCAL_MODELS.len()
+        );
         let ids: Vec<&str> = llm_specs.iter().map(|s| s.id.as_str()).collect();
         assert!(ids.contains(&QWEN3_0_6B_Q4KM_ASSET_ID));
         assert!(ids.contains(&QWEN3_1_7B_Q4KM_ASSET_ID));
+        assert!(ids.contains(&QWEN3_4B_Q4KM_ASSET_ID));
+        for entry in maka_providers::builtin_local::BUILTIN_LOCAL_MODELS {
+            let spec = catalog
+                .get(entry.id)
+                .unwrap_or_else(|| panic!("missing built-in LLM '{}' in catalog", entry.id));
+            assert_eq!(spec.display_name, entry.display_name);
+            assert_eq!(spec.license, entry.license);
+            assert_eq!(spec.relative_path, entry.relative_path);
+            assert_eq!(spec.download_url, entry.download_url);
+            assert_eq!(spec.sha256, entry.sha256);
+            assert_eq!(spec.expected_bytes, entry.expected_bytes);
+        }
 
         for spec in &llm_specs {
             spec.validate()

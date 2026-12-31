@@ -607,4 +607,149 @@ mod tests {
             "Cleaning up the transcript... Draft note: 请帮我运行 Maka 测试。"
         );
     }
+
+    #[tokio::test]
+    #[ignore = "Requires locally downloaded Qwen3-0.6B GGUF set via MAKA_LOCAL_BENCH_GGUF"]
+    async fn real_cpu_polish_dictation_completes_within_local_timeout_budget() {
+        use crate::owner::settings_test_support::Boundary;
+        use maka_agent_facts::configuration::{
+            CatalogMutationResult, ConnectionCatalogEntryDraft, CreateCatalogConnectionInput,
+        };
+        use maka_agent_facts::provider::Identity as ProviderIdentity;
+        use maka_mock_ai::MockAiBuilder;
+        use maka_plugin_core::scope::Scope as ProviderScope;
+        use std::path::PathBuf;
+
+        let src_gguf = PathBuf::from(
+            std::env::var("MAKA_LOCAL_BENCH_GGUF")
+                .expect("set MAKA_LOCAL_BENCH_GGUF to Qwen3-0.6B-Q4_K_M.gguf"),
+        );
+        assert!(src_gguf.is_file(), "GGUF not found: {}", src_gguf.display());
+
+        let model_id = maka_providers::builtin_local::QWEN3_0_6B_MODEL_ID;
+        let rel = maka_providers::builtin_local::relative_gguf_path_for_model(model_id)
+            .expect("known built-in model");
+        let assets_root = tempfile::tempdir().expect("assets tempdir");
+        let dst_gguf = assets_root.path().join(rel);
+        std::fs::create_dir_all(dst_gguf.parent().unwrap()).expect("mkdir");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&src_gguf, &dst_gguf).expect("symlink gguf");
+        #[cfg(not(unix))]
+        std::fs::copy(&src_gguf, &dst_gguf).expect("copy gguf");
+
+        // Force pure-CPU Candle inference and point Built-in Local assets at the isolated tempdir.
+        // SAFETY: Ignored single-test benchmark process run with --test-threads=1.
+        unsafe {
+            std::env::set_var("MAKA_BUILTIN_LOCAL_FORCE_CPU", "1");
+            std::env::set_var("MAKA_VOICE_ASSETS_DIR", assets_root.path());
+        }
+
+        let mock = MockAiBuilder::new().start().await.expect("start mock");
+        let boundary = Boundary::open(mock, false).await;
+        let snap = boundary.config.catalog().await.expect("catalog");
+        let created = boundary
+            .config
+            .create_connection(CreateCatalogConnectionInput {
+                expected_catalog_revision: snap.revision,
+                connection: ConnectionCatalogEntryDraft {
+                    slug: maka_providers::builtin_local::CONNECTION_SLUG.into(),
+                    name: maka_providers::builtin_local::CONNECTION_NAME.into(),
+                    provider: ProviderIdentity {
+                        scope: ProviderScope::Profile,
+                        package_id: maka_providers::builtin_local::ID.into(),
+                        entry_id: maka_providers::builtin_local::ID.into(),
+                        name: maka_providers::builtin_local::NAME.into(),
+                    },
+                    configuration: serde_json::json!({
+                        "baseUrl": maka_providers::builtin_local::BASE_URL,
+                    }),
+                    enabled: true,
+                    enabled_model_ids: vec![model_id.into()],
+                    model_overrides: None,
+                    request_body_overlay: None,
+                },
+            })
+            .await
+            .expect("create builtin-local connection");
+        let conn_id = match created {
+            CatalogMutationResult::Committed {
+                connection: Some(basis),
+                ..
+            } => basis.connection_id,
+            other => panic!("unexpected create_connection result: {other:?}"),
+        };
+
+        let rp = boundary
+            .config
+            .runtime_policy()
+            .await
+            .expect("runtime policy");
+        let mut policy = rp.policy;
+        policy.dictation.polish.enabled = true;
+        policy.dictation.polish.connection_id = Some(conn_id);
+        policy.dictation.polish.model_id = Some(model_id.into());
+        policy.dictation.polish.dictionary_terms = vec![
+            "Maka".into(),
+            "Qwen3-ASR".into(),
+            "AppKit".into(),
+            "TypeScript".into(),
+        ];
+        boundary
+            .config
+            .replace_runtime_policy(rp.revision, policy)
+            .await
+            .expect("save dictation polish policy");
+
+        // Cold CPU polishDictation RPC (includes GGUF weight load + full production
+        // build_polish_system_prompt + custom dictionary + accept_sample_output).
+        let raw_zh = "呃那个今天下午三点咱们开个会啊主要讨论一下 maka 本地 qwen3 asr 的进度";
+        let t0 = std::time::Instant::now();
+        let res_zh: DictationPolishResult = serde_json::from_value(
+            boundary
+                .mutate("polishDictation", serde_json::json!({ "rawText": raw_zh }))
+                .await,
+        )
+        .expect("decode polishDictation result");
+        let elapsed_zh = t0.elapsed();
+        println!(
+            "[polishDictation CPU cold zh] elapsed={:.2}s polished={} text={:?}",
+            elapsed_zh.as_secs_f64(),
+            res_zh.polished,
+            res_zh.text
+        );
+        assert!(
+            res_zh.polished,
+            "CPU polishDictation with Qwen3-0.6B must succeed within {:?} (elapsed={:?})",
+            BUILTIN_LOCAL_POLISH_TIMEOUT, elapsed_zh
+        );
+        assert!(
+            elapsed_zh < BUILTIN_LOCAL_POLISH_TIMEOUT,
+            "CPU polishDictation exceeded 12s local timeout: {elapsed_zh:?}"
+        );
+
+        // Warm CPU polishDictation RPC (English transcript).
+        let raw_en = "um so like lets ship the maka typescript pull request tomorrow morning after the appkit tests pass okay";
+        let t1 = std::time::Instant::now();
+        let res_en: DictationPolishResult = serde_json::from_value(
+            boundary
+                .mutate("polishDictation", serde_json::json!({ "rawText": raw_en }))
+                .await,
+        )
+        .expect("decode polishDictation result");
+        let elapsed_en = t1.elapsed();
+        println!(
+            "[polishDictation CPU warm en] elapsed={:.2}s polished={} text={:?}",
+            elapsed_en.as_secs_f64(),
+            res_en.polished,
+            res_en.text
+        );
+        assert!(
+            res_en.polished,
+            "Warm CPU polishDictation with Qwen3-0.6B must succeed within {:?} (elapsed={:?})",
+            BUILTIN_LOCAL_POLISH_TIMEOUT, elapsed_en
+        );
+        assert!(elapsed_en < BUILTIN_LOCAL_POLISH_TIMEOUT);
+
+        boundary.shutdown().await;
+    }
 }

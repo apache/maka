@@ -27,6 +27,7 @@ import {
   formatModelBytes,
   isActiveBuiltinPolishModel,
   isBuiltinLocalConnectionEntry,
+  isModelSuitableForDictationPolish,
   pickRecommendedInstalledBuiltinModel,
   QWEN3_0_6B_Q4KM_ASSET_ID,
   QWEN3_1_7B_Q4KM_ASSET_ID,
@@ -406,6 +407,70 @@ test('pickRecommendedInstalledBuiltinModel and resolveLocalDictationPolishAction
       },
     }),
     null,
+  );
+
+  // CPU-only hardware suitability: only fast tier (0.6B) is recommended for dictation polish;
+  // installing 4B or 1.7B alone on CPU must NOT steer dictation polish to timeout-prone tiers,
+  // and instead prompts downloading a fast local model while keeping 4B usable for chat.
+  assert.equal(isModelSuitableForDictationPolish('fast', 'metal'), true);
+  assert.equal(isModelSuitableForDictationPolish('balanced', 'metal'), true);
+  assert.equal(isModelSuitableForDictationPolish('quality', 'metal'), true);
+  assert.equal(isModelSuitableForDictationPolish('fast', 'cpu'), true);
+  assert.equal(isModelSuitableForDictationPolish('balanced', 'cpu'), false);
+  assert.equal(isModelSuitableForDictationPolish('quality', 'cpu'), false);
+  assert.equal(isModelSuitableForDictationPolish('fast', null), false);
+
+  const cpuOnlyWith4bAnd17b = {
+    ...baseStatus,
+    localLlmAcceleration: 'cpu',
+  };
+  assert.equal(pickRecommendedInstalledBuiltinModel(cpuOnlyWith4bAnd17b), null);
+  assert.deepEqual(
+    resolveLocalDictationPolishAction({
+      isLocalMode: true,
+      polishEnabled: true,
+      polishTarget: {
+        connectionId: 'conn-openai',
+        connectionName: 'OpenAI',
+        providerName: 'openai',
+        modelId: 'gpt-4.1-mini',
+        isLoopback: false,
+        isBuiltinLocal: false,
+      },
+      voiceAssetsStatus: cpuOnlyWith4bAnd17b,
+    }),
+    { kind: 'download_local' },
+  );
+
+  // CPU-only with 0.6B Fast installed recommends 0.6B Fast immediately.
+  const cpuWithFastInstalled = {
+    ...cpuOnlyWith4bAnd17b,
+    assets: baseStatus.assets.map((a) =>
+      a.id === QWEN3_0_6B_Q4KM_ASSET_ID
+        ? { ...a, state: 'installed', installedBytes: a.expectedBytes, verified: true }
+        : a,
+    ),
+  };
+  assert.deepEqual(
+    resolveLocalDictationPolishAction({
+      isLocalMode: true,
+      polishEnabled: true,
+      polishTarget: {
+        connectionId: 'conn-openai',
+        connectionName: 'OpenAI',
+        providerName: 'openai',
+        modelId: 'gpt-4.1-mini',
+        isLoopback: false,
+        isBuiltinLocal: false,
+      },
+      voiceAssetsStatus: cpuWithFastInstalled,
+    }),
+    {
+      kind: 'use_installed',
+      connectionId: 'conn-local-1',
+      modelId: QWEN3_0_6B_Q4KM_ASSET_ID,
+      displayName: 'Qwen3 0.6B (Fast)',
+    },
   );
 
   // Before status loads (null) or when outside local mode / polish off -> null (no flash).

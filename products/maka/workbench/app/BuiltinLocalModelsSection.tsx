@@ -30,6 +30,7 @@ import {
   formatAccelerationLabelKey,
   formatModelBytes,
   isActiveBuiltinPolishModel,
+  isModelSuitableForDictationPolish,
   resolveLocalLlmAcceleration,
   type BuiltinLocalModelView,
 } from './builtinLocalModelsCore';
@@ -366,7 +367,16 @@ export function BuiltinLocalModelsSection(props: {
                                       </Text>
                                     </View>
                                   </If>
-                                  <If when={showDictationPolishAction() && !isActivePolish()}>
+                                  <If
+                                    when={
+                                      showDictationPolishAction() &&
+                                      !isActivePolish() &&
+                                      isModelSuitableForDictationPolish(
+                                        item().tierKey,
+                                        acceleration(),
+                                      )
+                                    }
+                                  >
                                     <SettingsButton
                                       label={tr('Use for dictation polish')}
                                       disabled={sectionBusy()}

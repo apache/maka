@@ -1473,6 +1473,81 @@ async fn waiter_acquire_evicts_inactive_other_cached_model() {
     drop(lease_b);
 }
 
+#[tokio::test]
+async fn cold_load_evicts_and_drops_previous_model_before_loading_new_model_and_sweeps_post_load() {
+    let dir = TempDirGuard::new("maka-local-preload-evict");
+    let model_a = maka_providers::builtin_local::QWEN3_1_7B_MODEL_ID;
+    let model_b = maka_providers::builtin_local::QWEN3_4B_MODEL_ID;
+    for model_id in [model_a, model_b] {
+        let rel = super::relative_gguf_path_for_model(model_id).expect("known built-in model");
+        let gguf_path = dir.path().join(rel);
+        std::fs::create_dir_all(gguf_path.parent().unwrap()).expect("mkdir");
+        write_synthetic_qwen3_gguf(&gguf_path);
+    }
+
+    let runtime = LocalModelRuntime::with_root_ttl_and_delay(
+        dir.path(),
+        Duration::from_secs(300),
+        true,
+        Duration::from_millis(120),
+    );
+
+    // 1. Pre-load eviction: load A, release its lease so only the cache owns it.
+    let lease_a = runtime.acquire(model_a).await.expect("acquire A");
+    let weak_a = Arc::downgrade(lease_a.model());
+    drop(lease_a);
+    assert_eq!(runtime.cached_model_count(), 1);
+    assert!(weak_a.upgrade().is_some());
+
+    // Start cold-loading B; before B's load_delay finishes, A must ALREADY be removed
+    // from the cache and dropped inside spawn_blocking (freeing VRAM before load_from_gguf).
+    let rt_b = Arc::clone(&runtime);
+    let load_b = tokio::spawn(async move { rt_b.acquire(model_b).await });
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    assert_eq!(
+        runtime.cached_model_count(),
+        0,
+        "inactive model A must be removed from cache before B finishes loading"
+    );
+    assert!(
+        weak_a.upgrade().is_none(),
+        "inactive model A weights must be dropped before B loads"
+    );
+    let lease_b = load_b.await.expect("join B").expect("acquire B");
+    assert_eq!(runtime.cached_model_count(), 1);
+
+    // 2. Post-load sweep: keep B actively leased while A starts cold-loading, then drop
+    //    B's lease mid-load; post-load sweep must evict & drop B outside the lock.
+    let weak_b = Arc::downgrade(lease_b.model());
+    let rt_a = Arc::clone(&runtime);
+    let load_a = tokio::spawn(async move { rt_a.acquire(model_a).await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        runtime.cached_model_count(),
+        1,
+        "actively leased model B must remain cached while A starts loading"
+    );
+    drop(lease_b);
+    let lease_a2 = load_a.await.expect("join A2").expect("acquire A2");
+    assert_eq!(
+        runtime.cached_model_count(),
+        1,
+        "post-load sweep must evict B once its lease ended mid-load"
+    );
+    // Allow spawn_blocking off-executor drop of B to settle.
+    for _ in 0..20 {
+        if weak_b.upgrade().is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        weak_b.upgrade().is_none(),
+        "post-load evicted model B must be dropped off-executor"
+    );
+    drop(lease_a2);
+}
+
 #[test]
 #[ignore = "Requires locally downloaded Qwen3 GGUF weight set via MAKA_LOCAL_BENCH_GGUF"]
 fn real_qwen3_gguf_golden_tokenizer_and_metal_cpu_benchmark() {

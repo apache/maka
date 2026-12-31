@@ -130,6 +130,23 @@ pub fn relative_gguf_path_for_model(model_id: &str) -> Option<&'static str> {
     builtin_local_model_entry(model_id).map(|entry| entry.relative_path)
 }
 
+/// Returns whether a built-in local LLM tier can reliably complete on-device
+/// dictation polishing within the local latency budget for the current hardware
+/// acceleration backend.
+///
+/// On GPU-accelerated devices (e.g., Apple Silicon Metal), all tiers finish well
+/// under the 12s dictation polish deadline (0.6B ~0.3s, 1.7B ~0.6s, 4B ~1.2-2.0s).
+/// On CPU-only devices, only the `fast` tier (0.6B) stays comfortably inside the
+/// 12s budget with custom dictionary prompts; larger tiers remain available for
+/// regular chats and offline Q&A.
+pub fn is_recommended_for_dictation_polish(tier: &str, gpu_accelerated: bool) -> bool {
+    if gpu_accelerated {
+        matches!(tier, "fast" | "balanced" | "quality")
+    } else {
+        tier == "fast"
+    }
+}
+
 /// Canonical root directory for Maka's unified local voice & LLM assets.
 ///
 /// Honors `MAKA_VOICE_ASSETS_DIR` when explicitly set; otherwise resolves under
@@ -357,5 +374,23 @@ impl Provider for BuiltinLocal {
             .await
             .map(|_| ())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dictation_polish_recommendation_constrains_cpu_to_fast_tier_while_gpu_allows_all_tiers() {
+        assert!(is_recommended_for_dictation_polish("fast", true));
+        assert!(is_recommended_for_dictation_polish("balanced", true));
+        assert!(is_recommended_for_dictation_polish("quality", true));
+        assert!(!is_recommended_for_dictation_polish("unknown", true));
+
+        assert!(is_recommended_for_dictation_polish("fast", false));
+        assert!(!is_recommended_for_dictation_polish("balanced", false));
+        assert!(!is_recommended_for_dictation_polish("quality", false));
+        assert!(!is_recommended_for_dictation_polish("unknown", false));
     }
 }

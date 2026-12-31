@@ -156,16 +156,41 @@ export type LocalDictationPolishAction =
     };
 
 /**
+ * Whether a built-in local LLM tier can reliably finish on-device dictation
+ * polishing within the 12s local timeout on the detected hardware backend.
+ *
+ * - Metal GPU: all curated tiers (fast / balanced / quality) finish in ~0.3-2.0s.
+ * - CPU-only: only the `fast` tier (0.6B) stays comfortably inside the 12s budget
+ *   with custom dictionary prompts; larger tiers remain available for regular chats
+ *   and offline Q&A without steering dictation polish into timeouts.
+ */
+export function isModelSuitableForDictationPolish(
+  tierKey: BuiltinLocalModelTier | null,
+  acceleration: LocalLlmAcceleration | null,
+): boolean {
+  if (acceleration === 'metal') {
+    return tierKey === 'fast' || tierKey === 'balanced' || tierKey === 'quality';
+  }
+  if (acceleration === 'cpu') {
+    return tierKey === 'fast';
+  }
+  return false;
+}
+
+/**
  * Pick the recommended installed built-in local LLM for low-latency offline
- * dictation polishing (prefers fast -> balanced -> quality in catalog order).
+ * dictation polishing (respecting hardware acceleration suitability and
+ * preferring fast -> balanced -> quality).
  */
 export function pickRecommendedInstalledBuiltinModel(
   status: VoiceAssetsStatus | null,
 ): { connectionId: string; model: BuiltinLocalModelView } | null {
   const connectionId = status?.builtinLocalConnectionId?.trim() ?? '';
   if (!connectionId) return null;
+  const acceleration = resolveLocalLlmAcceleration(status);
   const installed = extractBuiltinLocalModelViews(status).filter(
-    (item) => item.state === 'installed',
+    (item) =>
+      item.state === 'installed' && isModelSuitableForDictationPolish(item.tierKey, acceleration),
   );
   if (installed.length === 0) return null;
   const preferredOrder: BuiltinLocalModelTier[] = ['fast', 'balanced', 'quality'];
@@ -179,7 +204,7 @@ export function pickRecommendedInstalledBuiltinModel(
 /**
  * Determine whether the Dictation Post-processing callout should offer a direct
  * action to close the on-device privacy loop (either one-click switch to an
- * already-installed built-in local model or a direct link to download one).
+ * already-installed suitable built-in local model or a direct link to download one).
  */
 export function resolveLocalDictationPolishAction(input: {
   isLocalMode: boolean;
@@ -203,12 +228,18 @@ export function resolveLocalDictationPolishAction(input: {
   if (input.voiceAssetsStatus === null) {
     return null;
   }
-  // If a built-in LLM is already installed on disk while the managed connection ID
-  // has not finished syncing yet, stay quiet rather than prompting to re-download.
-  const hasAnyInstalledBuiltinModel = extractBuiltinLocalModelViews(input.voiceAssetsStatus).some(
-    (item) => item.state === 'installed',
+  // If a polish-suitable built-in LLM is already installed on disk while the managed
+  // connection ID has not finished syncing yet, stay quiet rather than prompting to
+  // re-download. If only non-suitable tiers (e.g., 4B on CPU-only) are installed,
+  // still offer downloading the fast tier for reliable offline dictation polishing.
+  const acceleration = resolveLocalLlmAcceleration(input.voiceAssetsStatus);
+  const hasSuitableInstalledBuiltinModel = extractBuiltinLocalModelViews(
+    input.voiceAssetsStatus,
+  ).some(
+    (item) =>
+      item.state === 'installed' && isModelSuitableForDictationPolish(item.tierKey, acceleration),
   );
-  if (hasAnyInstalledBuiltinModel) {
+  if (hasSuitableInstalledBuiltinModel) {
     return null;
   }
   return { kind: 'download_local' };
