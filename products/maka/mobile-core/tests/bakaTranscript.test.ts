@@ -214,3 +214,49 @@ test('late worker publications keep their title and exact text on the original t
   assert.equal(visibleBakaRead(7, 'baka', reordered, seen.get('t2')!), 2);
   assert.equal(visibleBakaRead(7, 'baka', { ...reordered, readThrough: 2 }, seen.get('t1')!), 3);
 });
+
+test('Baka preserves distinct artifacts even when their display names match', () => {
+  const pdf = {
+    id: 'a',
+    name: 'report.pdf',
+    kind: 'pdf',
+    bytes: 42,
+    mimeType: 'application/pdf',
+  } as const;
+  const items = [pdf, { ...pdf, id: 'b' }];
+  const [filesOnly, captioned] = bakaRows(2, [
+    { sequence: 1, turnId: 'turn', text: '', attachments: items },
+    { sequence: 2, turnId: 'turn', text: 'Results', attachments: [pdf] },
+  ]).get('turn')!;
+  assert.deepEqual(filesOnly.files, { items, body: '' });
+  assert.deepEqual(captioned.files, { items: [pdf], body: 'Results' });
+  assert.equal(captioned.text, 'Results\nreport.pdf');
+});
+
+test('an isolated first unread worker is a lower bound until the gap is loaded', () => {
+  const workerResult = {
+    rootId: 'root',
+    sessionId: 'job',
+    runId: 'run',
+    title: 'Tests',
+    dispatchId: 'dispatch',
+    row: { kind: 'live', sequence: 1, fact: 'fact', itemIndex: 0 },
+    through: 2,
+  } as const;
+  const older = publications(1, 5, 105);
+  const tail = publications(6, 105);
+  for (const i of [1, 2, 3]) older.messages[i] = { ...older.messages[i]!, workerResult };
+  tail.messages[99] = { ...tail.messages[99]!, workerResult };
+  const sparse = insertWorkerReply(
+    { ...tail, readThrough: 1, firstUnreadWorkerSequence: 2 },
+    older.messages[1]!,
+  );
+  const pending = pendingWorkerReply(7, sparse)!;
+  assert.equal(pending.count, 2);
+  assert.equal(pending.partial, true);
+  const merged = prependBakaPage(sparse, 6, older);
+  const complete = pendingWorkerReply(7, merged)!;
+  assert.equal(complete.count, 4);
+  assert.equal(complete.partial, false);
+  assert.equal(complete.workerKey, pending.workerKey);
+});

@@ -276,3 +276,22 @@ test('loading earlier work in the anchor turn keeps an open run and refreshes to
   assert.equal(updated.quiet?.tools, 6);
   assert.deepEqual([first.activityKey, second.activityKey], ['earlier', 'b']);
 });
+
+test('work updates anchor Baka replies without showing a user message or filtering literal user text', () => {
+  const text = '<work_facts_delta>';
+  const event = row('update', '1', 'user');
+  const first = { ...event.first, origin: { kind: 'work_facts_delta' } as const };
+  const publication = { key: 'reply', part: 'baka/1', text: 'Ready' };
+  const turns = groupHistoryTurns(
+    [{ ...event, first, last: first }, row(text, '2', 'user')],
+    new Map([['1', [publication]]]),
+  );
+  assert.deepEqual(
+    turns.map((turn) => [turn.role, turn.key]),
+    [
+      ['assistant', 'reply'],
+      ['user', text],
+    ],
+  );
+  assert.equal(turns[0].baka, publication);
+});

@@ -3259,7 +3259,7 @@ export function ChatScreen(
       <ReplyMarkdown
         sessions={specSessions}
         part={props.publication.part}
-        body={props.publication.text}
+        body={props.publication.files?.body ?? props.publication.text}
         selectable={platform.os === 'ios' ? undefined : true}
         passages={passages().get(props.publication.part)}
         options={{ preserveLineBreaks: true }}
@@ -4554,6 +4554,8 @@ export function ChatScreen(
       const target = pendingWorkerReply(page.generation, page.outbox);
       if (target && !visibleRows().some(({ key }) => key === target.workerKey)) return target;
     });
+    const workerCount = (target: NonNullable<ReturnType<typeof pendingWorkerReply>>) =>
+      formatCount(target.count) + (target.partial ? '+' : '');
     const workerJump = () =>
       !compact() && !showPending() && !ctrl.roomWindow() ? unreadWorker() : undefined;
     const newMessages = computed(() => {
@@ -4812,10 +4814,9 @@ export function ChatScreen(
                 sourceSessionId: target.reference.source?.sessionId,
                 truncated: !!target.reference.source?.truncated,
               };
-        publication =
-          platform.os === 'ios' && quote.sourceMessageId?.startsWith('baka/')
-            ? quote.sourceMessageId
-            : undefined;
+        publication = quote.sourceMessageId?.startsWith('baka/')
+          ? quote.sourceMessageId
+          : undefined;
         if (quote.sourceSessionId != null && quote.sourceSessionId !== sessionId)
           return unavailable();
         const before = (row: AgentHistoryChunk) =>
@@ -6080,7 +6081,16 @@ export function ChatScreen(
                                       >
                                         {(requestId) => (
                                           <Button
+                                            hitSlop={
+                                              platform.os === 'android'
+                                                ? { top: 8, bottom: 4 }
+                                                : undefined
+                                            }
+                                            accessibilityLabel={tr('Show original: {text}', {
+                                              text: title(),
+                                            })}
                                             style={{
+                                              minHeight: platform.os === 'android' ? 32 : undefined,
                                               alignSelf: 'flex-start',
                                               flexDirection: 'row',
                                               alignItems: 'center',
@@ -6110,7 +6120,20 @@ export function ChatScreen(
                                       </If>
                                     )}
                                   </If>
-                                  <PublicationBody turn={turn()} publication={publication()} />
+                                  <If
+                                    when={!publication().files || publication().files?.body.trim()}
+                                  >
+                                    <PublicationBody turn={turn()} publication={publication()} />
+                                  </If>
+                                  <If when={publication().files}>
+                                    {(files) => (
+                                      <HistoryAttachments
+                                        items={files().items}
+                                        source={(item) => ({ kind: 'artifact', id: item.id })}
+                                        onPreview={openRemotePreview}
+                                      />
+                                    )}
+                                  </If>
                                 </>
                               )}
                             </If>
@@ -6450,7 +6473,9 @@ export function ChatScreen(
                       testID="chat-unread-worker"
                       activeStyle={glassContentPressStyle()}
                       accessibilityLabel={
-                        tr('Agent') + ' · ' + tr('New messages: {count}', { count: target().count })
+                        tr('Agent') +
+                        ' · ' +
+                        tr('New messages: {count}', { count: workerCount(target()) })
                       }
                       onPress={() => void locateQuote(target())}
                       style={{
@@ -6464,7 +6489,7 @@ export function ChatScreen(
                       }}
                     >
                       <Text style={{ ...type.subheadlineMedium, color: token('glass-foreground') }}>
-                        {formatCount(target().count)}
+                        {workerCount(target())}
                       </Text>
                       <Icon name="chat" color={token('glass-foreground')} size={20} />
                     </Button>
