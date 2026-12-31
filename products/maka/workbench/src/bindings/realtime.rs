@@ -405,6 +405,7 @@ async fn run(
     else {
         return Ok(());
     };
+    let call_epoch = Instant::now();
     if !config.test {
         let _ = call.set((id, user_text));
     }
@@ -431,8 +432,14 @@ async fn run(
         cascade_vad_setup,
         cascade_tts_setup,
     ) = if is_cascade && !config.test {
-        let (asr, assets) = cascade::Qwen3CascadeAsr::from_default_assets()?;
-        let (tracker, _vad_info) = cascade::build_cascade_vad(Some(&assets))?;
+        // Load Silero ONNX Runtime / assets off the async executor.
+        let (asr, tracker) = tokio::task::spawn_blocking(|| {
+            let (asr, assets) = cascade::Qwen3CascadeAsr::from_default_assets()?;
+            let (tracker, _vad_info) = cascade::build_cascade_vad(Some(&assets))?;
+            Ok::<_, String>((asr, tracker))
+        })
+        .await
+        .map_err(|err| format!("Cascade local speech initialization failed: {err}"))??;
         let shared = Arc::new(cascade::CascadeSharedState::new(stop.clone()));
         let (mic_tx, mic_rx) = mpsc::channel(64);
         let (barge_in_tx, barge_in_rx) = mpsc::channel(8);
@@ -444,6 +451,8 @@ async fn run(
             Some(CascadeDevice {
                 mic_frames: mic_tx,
                 barge_in: barge_in_rx,
+                suppressed_through_turn: shared.suppressed_turn_atomic(),
+                backpressure: shared.backpressure(),
             }),
             Some(Arc::clone(&shared)),
             Some(clause_tx),
@@ -455,6 +464,7 @@ async fn run(
                 Arc::clone(&shared),
                 barge_in_tx,
                 control_tx.clone(),
+                call_epoch,
             )),
             Some((clause_rx, tts, shared, event_tx.clone(), control_tx)),
         )
@@ -483,7 +493,8 @@ async fn run(
         result
     };
     let cascade_vad_asr = async {
-        let Some((mic_rx, tracker, asr, shared, barge_in_tx, control_tx)) = cascade_vad_setup
+        let Some((mic_rx, tracker, asr, shared, barge_in_tx, control_tx, call_epoch)) =
+            cascade_vad_setup
         else {
             return Ok::<_, String>(());
         };
@@ -494,6 +505,7 @@ async fn run(
             shared,
             barge_in_tx,
             control_tx,
+            call_epoch,
             stop.clone(),
         )
         .await;
@@ -667,11 +679,13 @@ async fn run(
     let transmit = async {
         let mut control_open = cascade_control_rx.is_some();
         loop {
+            let mut extra_cancel_speech = false;
             let command = tokio::select! {
                 biased;
                 Ok(()) = takeover.changed() => {
                     if let Some(shared) = &transmit_shared {
-                        shared.on_barge_in();
+                        shared.on_cancel_speech_sent();
+                        extra_cancel_speech = true;
                     }
                     Command::Interrupt
                 }
@@ -712,6 +726,9 @@ async fn run(
                 }
             };
             post(command).await?;
+            if extra_cancel_speech && !stop.is_cancelled() {
+                post(Command::CancelSpeech).await?;
+            }
         }
         if !config.test {
             post(Command::Hangup).await?;

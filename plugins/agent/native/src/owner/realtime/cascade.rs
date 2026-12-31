@@ -57,6 +57,9 @@ const MIN_STRONG_CLAUSE_CHARS: usize = 4;
 const SOFT_CLAUSE_CHARS: usize = 16;
 const MAX_CLAUSE_CHARS: usize = 160;
 const MAX_BACKGROUND_UPDATES: usize = 8;
+/// Maximum wait for a superseded turn's `Playback::Interrupted` receipt before launching the
+/// next turn's LLM call so the next prompt sees the exact heard prefix without ever hanging.
+const SETTLE_PLAYOUT_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// Resolved explicit text model selection from `Connections` for Cascade mode.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -382,6 +385,23 @@ impl PendingToolBatch {
             .all(|call| self.results.contains_key(&call.id))
     }
 
+    fn format_background_summary(&self) -> String {
+        let mut lines = Vec::with_capacity(self.calls.len());
+        for call in &self.calls {
+            let (text, is_error) = self
+                .results
+                .get(&call.id)
+                .map(|(t, err)| (t.as_str(), *err))
+                .unwrap_or(("Tool did not return a result", true));
+            let status = if is_error { "error" } else { "ok" };
+            lines.push(format!(
+                "[Completed tool] {}({}) -> {}: {}",
+                call.name, call.id, status, text
+            ));
+        }
+        lines.join("\n")
+    }
+
     fn into_messages(mut self) -> (Message, Message) {
         let assistant_parts: Vec<AssistantPart> = self
             .calls
@@ -535,6 +555,8 @@ pub(crate) async fn run_with_brain(
     let mut pending_background: VecDeque<String> = VecDeque::new();
     let mut next_turn: u64 = 1;
     let mut active_turn: Option<ActiveTurn> = None;
+    let mut settling_turns: VecDeque<SettlingTurn> = VecDeque::new();
+    let mut deferred_generation: Option<(ActiveTurn, tokio::time::Instant)> = None;
     let mut pending_tool_batches: Vec<PendingToolBatch> = Vec::new();
 
     if events
@@ -550,19 +572,42 @@ pub(crate) async fn run_with_brain(
             let has_generation = active_turn
                 .as_ref()
                 .is_some_and(|turn| turn.generation.is_some());
+            let settle_deadline = deferred_generation.as_ref().map(|(_, deadline)| *deadline);
 
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => {
+                    flush_settling_turns(&mut settling_turns, &mut history, &events).await?;
                     if let Some(mut turn) = active_turn.take() {
                         turn.cancel_generation();
                         finalize_turn_if_needed(&mut turn, &mut history, &events).await?;
                     }
                     break;
                 }
+                _ = async {
+                    match settle_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                }, if settle_deadline.is_some() => {
+                    flush_settling_turns(&mut settling_turns, &mut history, &events).await?;
+                    if let Some((mut turn, _)) = deferred_generation.take() {
+                        start_generation(
+                            brain,
+                            &system_message,
+                            &history,
+                            &tools,
+                            &stop,
+                            &mut turn,
+                        )
+                        .await?;
+                        active_turn = Some(turn);
+                    }
+                }
                 cmd = input.recv() => {
                     match cmd {
                         None | Some(Input::Close) => {
+                            flush_settling_turns(&mut settling_turns, &mut history, &events).await?;
                             if let Some(mut turn) = active_turn.take() {
                                 turn.cancel_generation();
                                 finalize_turn_if_needed(&mut turn, &mut history, &events).await?;
@@ -575,21 +620,30 @@ pub(crate) async fn run_with_brain(
                         Some(Input::CancelSpeech) => {
                             // Speech barge-in cancels active LLM generation and TTS only.
                             // Never mutates `interrupt` (reserved for physical Esc tool cancellation).
+                            // Always emit `Event::StopAudio` unconditionally so the client's FIFO
+                            // `pending_stop_acks` barrier always clears cleanly.
+                            deferred_generation = None;
+                            let mut cleared_caption_turn_id = None;
                             if let Some(turn) = active_turn.as_mut() {
                                 turn.speech_cancelled = true;
                                 turn.cancel_generation();
-                                let _ = events.send(Event::StopAudio).await;
                                 if turn.pending_clauses.is_empty() {
                                     turn.generation_done = true;
-                                    let _ = events
-                                        .send(Event::Transcript(TranscriptEvent::Updated {
-                                            id: format!("b:{}", turn.turn_id),
-                                            speaker: CallSpeaker::Baka,
-                                            text: String::new(),
-                                        }))
-                                        .await;
-                                    finalize_turn_if_needed(turn, &mut history, &events).await?;
-                                    active_turn = None;
+                                    cleared_caption_turn_id = Some(turn.turn_id);
+                                }
+                            }
+                            let _ = events.send(Event::StopAudio).await;
+                            if let Some(turn_id) = cleared_caption_turn_id {
+                                let _ = events
+                                    .send(Event::Transcript(TranscriptEvent::Updated {
+                                        id: format!("b:{turn_id}"),
+                                        speaker: CallSpeaker::Baka,
+                                        text: String::new(),
+                                    }))
+                                    .await;
+                                if let Some(mut turn) = active_turn.take() {
+                                    finalize_turn_if_needed(&mut turn, &mut history, &events)
+                                        .await?;
                                 }
                             }
                         }
@@ -598,69 +652,49 @@ pub(crate) async fn run_with_brain(
                             if trimmed.is_empty() {
                                 continue;
                             }
-                            if let Some(mut previous) = active_turn.take() {
-                                previous.cancel_generation();
-                                if !previous.confirmed_text.is_empty() {
-                                    previous.interrupted = true;
-                                }
-                                previous.pending_clauses.clear();
-                                previous.generation_done = true;
-                                finalize_turn_if_needed(&mut previous, &mut history, &events).await?;
-                            }
-                            let turn_id = next_turn;
-                            next_turn += 1;
-                            events
-                                .send(Event::Transcript(TranscriptEvent::Finalized {
-                                    id: format!("u:{turn_id}"),
-                                    speaker: CallSpeaker::User,
-                                    start_ms: Some(start_ms),
-                                    text: trimmed.to_owned(),
-                                    interrupted: false,
-                                }))
-                                .await
-                                .map_err(|_| "cascade_event_channel_closed".to_owned())?;
-
-                            let mut user_content = String::new();
-                            if !pending_background.is_empty() {
-                                user_content.push_str("[Background Updates]\n");
-                                for update in pending_background.drain(..) {
-                                    user_content.push_str(&update);
-                                    user_content.push('\n');
-                                }
-                                user_content.push('\n');
-                            }
-                            user_content.push_str(trimmed);
-                            history.push(Message::user(user_content));
-
-                            let mut turn = ActiveTurn::new(turn_id);
-                            start_generation(
+                            begin_user_turn(
+                                trimmed,
+                                Some(start_ms),
+                                &mut next_turn,
+                                &mut active_turn,
+                                &mut settling_turns,
+                                &mut deferred_generation,
+                                &mut pending_background,
+                                &mut history,
                                 brain,
                                 &system_message,
-                                &history,
                                 &tools,
                                 &stop,
-                                &mut turn,
+                                &events,
                             )
                             .await?;
-                            active_turn = Some(turn);
                         }
                         Some(Input::Playout(report)) => {
                             handle_playout(
                                 report,
+                                &mut settling_turns,
                                 &mut active_turn,
                                 &mut history,
                                 &events,
                             )
                             .await?;
+                            if settling_turns.is_empty()
+                                && let Some((mut turn, _)) = deferred_generation.take()
+                            {
+                                start_generation(
+                                    brain,
+                                    &system_message,
+                                    &history,
+                                    &tools,
+                                    &stop,
+                                    &mut turn,
+                                )
+                                .await?;
+                                active_turn = Some(turn);
+                            }
                         }
                         Some(Input::Context(Context::Background(text))) => {
-                            let trimmed = text.trim();
-                            if !trimmed.is_empty() {
-                                if pending_background.len() >= MAX_BACKGROUND_UPDATES {
-                                    pending_background.pop_front();
-                                }
-                                pending_background.push_back(trimmed.to_owned());
-                            }
+                            push_background_update(&mut pending_background, text);
                         }
                         Some(Input::Context(Context::UserText(text))) => {
                             // Typed live-call text input is already persisted as a User
@@ -669,43 +703,22 @@ pub(crate) async fn run_with_brain(
                             if trimmed.is_empty() {
                                 continue;
                             }
-                            if let Some(mut previous) = active_turn.take() {
-                                previous.cancel_generation();
-                                let _ = events.send(Event::StopAudio).await;
-                                if !previous.confirmed_text.is_empty() {
-                                    previous.interrupted = true;
-                                }
-                                previous.pending_clauses.clear();
-                                previous.generation_done = true;
-                                finalize_turn_if_needed(&mut previous, &mut history, &events)
-                                    .await?;
-                            }
-                            let turn_id = next_turn;
-                            next_turn += 1;
-
-                            let mut user_content = String::new();
-                            if !pending_background.is_empty() {
-                                user_content.push_str("[Background Updates]\n");
-                                for update in pending_background.drain(..) {
-                                    user_content.push_str(&update);
-                                    user_content.push('\n');
-                                }
-                                user_content.push('\n');
-                            }
-                            user_content.push_str(trimmed);
-                            history.push(Message::user(user_content));
-
-                            let mut turn = ActiveTurn::new(turn_id);
-                            start_generation(
+                            begin_user_turn(
+                                trimmed,
+                                None,
+                                &mut next_turn,
+                                &mut active_turn,
+                                &mut settling_turns,
+                                &mut deferred_generation,
+                                &mut pending_background,
+                                &mut history,
                                 brain,
                                 &system_message,
-                                &history,
                                 &tools,
                                 &stop,
-                                &mut turn,
+                                &events,
                             )
                             .await?;
-                            active_turn = Some(turn);
                         }
                         Some(Input::Context(Context::ToolResult { id, text, is_error })) => {
                             if let Some(pos) = pending_tool_batches
@@ -718,11 +731,11 @@ pub(crate) async fn run_with_brain(
                                 if pending_tool_batches[pos].is_complete() {
                                     let batch = pending_tool_batches.remove(pos);
                                     let batch_turn_id = batch.turn_id;
-                                    let (assistant_msg, tool_msg) = batch.into_messages();
                                     let belongs_to_active = active_turn
                                         .as_ref()
                                         .is_some_and(|t| t.turn_id == batch_turn_id);
                                     if belongs_to_active {
+                                        let (assistant_msg, tool_msg) = batch.into_messages();
                                         history.push(assistant_msg);
                                         history.push(tool_msg);
                                         let turn = active_turn.as_mut().unwrap();
@@ -745,9 +758,12 @@ pub(crate) async fn run_with_brain(
                                             }
                                         }
                                     } else {
-                                        // Tool finished after the user already moved on; keep history valid.
-                                        history.push(assistant_msg);
-                                        history.push(tool_msg);
+                                        // Late cross-turn tool result: route via background context
+                                        // so history never accumulates consecutive Assistant turns.
+                                        push_background_update(
+                                            &mut pending_background,
+                                            batch.format_background_summary(),
+                                        );
                                     }
                                 }
                             }
@@ -984,8 +1000,130 @@ async fn finish_generation_step(
     Ok(())
 }
 
+struct SettlingTurn {
+    turn: ActiveTurn,
+    history_insert_idx: usize,
+}
+
+fn push_background_update(pending_background: &mut VecDeque<String>, text: String) {
+    let trimmed = text.trim();
+    if !trimmed.is_empty() {
+        if pending_background.len() >= MAX_BACKGROUND_UPDATES {
+            pending_background.pop_front();
+        }
+        pending_background.push_back(trimmed.to_owned());
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared user-turn start path for spoken utterances and typed text"
+)]
+async fn begin_user_turn(
+    trimmed: &str,
+    spoken_start_ms: Option<u64>,
+    next_turn: &mut u64,
+    active_turn: &mut Option<ActiveTurn>,
+    settling_turns: &mut VecDeque<SettlingTurn>,
+    deferred_generation: &mut Option<(ActiveTurn, tokio::time::Instant)>,
+    pending_background: &mut VecDeque<String>,
+    history: &mut Vec<Message>,
+    brain: &dyn CascadeBrain,
+    system_message: &Message,
+    tools: &[Arc<ToolDefinition>],
+    stop: &CancellationToken,
+    events: &mpsc::Sender<Event>,
+) -> Result<(), String> {
+    if let Some(mut previous) = active_turn.take() {
+        previous.cancel_generation();
+        previous.generation_done = true;
+        if previous.pending_clauses.is_empty() {
+            if !previous.confirmed_text.is_empty() {
+                previous.interrupted = true;
+            }
+            finalize_turn_if_needed(&mut previous, history, events).await?;
+        } else {
+            // Keep pending_clauses intact until PlaybackQueue reports Interrupted + aligned_prefix.
+            if !previous.speech_cancelled {
+                previous.speech_cancelled = true;
+                let _ = events.send(Event::StopAudio).await;
+            }
+            previous.interrupted = true;
+            settling_turns.push_back(SettlingTurn {
+                turn: previous,
+                history_insert_idx: history.len(),
+            });
+        }
+    }
+
+    let turn_id = *next_turn;
+    *next_turn += 1;
+
+    if let Some(start_ms) = spoken_start_ms {
+        events
+            .send(Event::Transcript(TranscriptEvent::Finalized {
+                id: format!("u:{turn_id}"),
+                speaker: CallSpeaker::User,
+                start_ms: Some(start_ms),
+                text: trimmed.to_owned(),
+                interrupted: false,
+            }))
+            .await
+            .map_err(|_| "cascade_event_channel_closed".to_owned())?;
+    }
+
+    let mut user_content = String::new();
+    if !pending_background.is_empty() {
+        user_content.push_str("[Background Updates]\n");
+        for update in pending_background.drain(..) {
+            user_content.push_str(&update);
+            user_content.push('\n');
+        }
+        user_content.push('\n');
+    }
+    user_content.push_str(trimmed);
+    history.push(Message::user(user_content));
+
+    let mut turn = ActiveTurn::new(turn_id);
+    if settling_turns.is_empty() {
+        *deferred_generation = None;
+        start_generation(brain, system_message, history, tools, stop, &mut turn).await?;
+        *active_turn = Some(turn);
+    } else {
+        // Defer LLM dispatch briefly so PlaybackQueue's Interrupted + aligned_prefix lands first.
+        *deferred_generation = Some((turn, tokio::time::Instant::now() + SETTLE_PLAYOUT_WAIT));
+    }
+    Ok(())
+}
+
+async fn flush_settling_turns(
+    settling_turns: &mut VecDeque<SettlingTurn>,
+    history: &mut Vec<Message>,
+    events: &mpsc::Sender<Event>,
+) -> Result<(), String> {
+    while let Some(mut settling) = settling_turns.pop_front() {
+        settling.turn.pending_clauses.clear();
+        let inserted = finalize_turn_at_index(
+            &mut settling.turn,
+            history,
+            settling.history_insert_idx,
+            events,
+        )
+        .await?;
+        if inserted {
+            for later in settling_turns.iter_mut() {
+                if later.history_insert_idx >= settling.history_insert_idx {
+                    later.history_insert_idx += 1;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn handle_playout(
     report: Playout,
+    settling_turns: &mut VecDeque<SettlingTurn>,
     active_turn: &mut Option<ActiveTurn>,
     history: &mut Vec<Message>,
     events: &mpsc::Sender<Event>,
@@ -993,6 +1131,38 @@ async fn handle_playout(
     if report.state == Playback::Progress {
         return Ok(());
     }
+
+    // Check superseded settling turns first so interrupted prefixes still settle cleanly.
+    if let Some(settling_idx) = settling_turns.iter().position(|s| {
+        s.turn
+            .pending_clauses
+            .iter()
+            .any(|clause| clause.output == report.output)
+    }) {
+        let settling = &mut settling_turns[settling_idx];
+        let pos = settling
+            .turn
+            .pending_clauses
+            .iter()
+            .position(|clause| clause.output == report.output)
+            .unwrap();
+        let settled_now = apply_playout_to_turn(&mut settling.turn, pos, report);
+        if settled_now {
+            let mut done = settling_turns.remove(settling_idx).unwrap();
+            let inserted =
+                finalize_turn_at_index(&mut done.turn, history, done.history_insert_idx, events)
+                    .await?;
+            if inserted {
+                for later in settling_turns.iter_mut() {
+                    if later.history_insert_idx >= done.history_insert_idx {
+                        later.history_insert_idx += 1;
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
     let Some(turn) = active_turn.as_mut() else {
         return Ok(());
     };
@@ -1005,15 +1175,21 @@ async fn handle_playout(
         return Ok(());
     };
 
+    if apply_playout_to_turn(turn, pos, report) {
+        finalize_turn_if_needed(turn, history, events).await?;
+        *active_turn = None;
+    }
+    Ok(())
+}
+
+/// Applies a single `Playout` receipt to `turn`. Returns `true` if the turn is now settled.
+fn apply_playout_to_turn(turn: &mut ActiveTurn, pos: usize, report: Playout) -> bool {
     match report.state {
-        Playback::Progress => {}
+        Playback::Progress => false,
         Playback::Complete => {
             let clause = turn.pending_clauses.remove(pos).unwrap();
             join_clauses(&mut turn.confirmed_text, &clause.text);
-            if turn.generation_done && turn.pending_clauses.is_empty() {
-                finalize_turn_if_needed(turn, history, events).await?;
-                *active_turn = None;
-            }
+            turn.generation_done && turn.pending_clauses.is_empty()
         }
         Playback::Interrupted => {
             turn.cancel_generation();
@@ -1029,11 +1205,9 @@ async fn handle_playout(
             }
             // Drop all subsequent unplayed clauses from both CallUtterance and LLM history.
             turn.pending_clauses.clear();
-            finalize_turn_if_needed(turn, history, events).await?;
-            *active_turn = None;
+            true
         }
     }
-    Ok(())
 }
 
 async fn finalize_turn_if_needed(
@@ -1041,13 +1215,24 @@ async fn finalize_turn_if_needed(
     history: &mut Vec<Message>,
     events: &mpsc::Sender<Event>,
 ) -> Result<(), String> {
+    let idx = history.len();
+    let _ = finalize_turn_at_index(turn, history, idx, events).await?;
+    Ok(())
+}
+
+async fn finalize_turn_at_index(
+    turn: &mut ActiveTurn,
+    history: &mut Vec<Message>,
+    insert_idx: usize,
+    events: &mpsc::Sender<Event>,
+) -> Result<bool, String> {
     if turn.finalized {
-        return Ok(());
+        return Ok(false);
     }
     turn.finalized = true;
     let text = turn.confirmed_text.trim().to_owned();
     if text.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     events
         .send(Event::Transcript(TranscriptEvent::Finalized {
@@ -1059,14 +1244,18 @@ async fn finalize_turn_if_needed(
         }))
         .await
         .map_err(|_| "cascade_event_channel_closed".to_owned())?;
-    history.push(Message::Assistant {
-        content: vec![AssistantPart::Text {
-            text,
+    let clamped_idx = insert_idx.min(history.len());
+    history.insert(
+        clamped_idx,
+        Message::Assistant {
+            content: vec![AssistantPart::Text {
+                text,
+                provider_options: None,
+            }],
             provider_options: None,
-        }],
-        provider_options: None,
-    });
-    Ok(())
+        },
+    );
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1709,5 +1898,275 @@ mod tests {
 
         request.finish().await.unwrap();
         fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancel_speech_always_emits_stop_audio_even_when_idle() {
+        let brain = ScriptedBrain::new(vec![]);
+        let (interrupt_tx, _) = watch::channel(0u64);
+        let (input_tx, input_rx) = mpsc::channel(8);
+        let (events_tx, mut events_rx) = mpsc::channel(16);
+        let stop = CancellationToken::new();
+
+        let runner = tokio::spawn({
+            let stop = stop.clone();
+            let setup = make_setup(interrupt_tx);
+            async move { run_with_brain(&brain, setup, input_rx, events_tx, stop).await }
+        });
+
+        assert_eq!(
+            events_rx.recv().await,
+            Some(Event::ActivityHint(ActivityHint::Ready))
+        );
+        // Send CancelSpeech while no active_turn exists (idle) -> must still emit StopAudio ack!
+        input_tx.send(Input::CancelSpeech).await.unwrap();
+        assert_eq!(events_rx.recv().await, Some(Event::StopAudio));
+
+        input_tx.send(Input::Close).await.unwrap();
+        runner.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn user_text_mid_playback_settles_previous_aligned_prefix_into_history_and_utterance() {
+        let brain = ScriptedBrain::new(vec![
+            text_events(&["这是一段会被打字打断的话。", "第二句永远不会播到。"]),
+            text_events(&["好的，按你打字的要求来。"]),
+        ]);
+        let recorded = Arc::clone(&brain.recorded_prompts);
+        let (interrupt_tx, _) = watch::channel(0u64);
+        let (input_tx, input_rx) = mpsc::channel(16);
+        let (events_tx, mut events_rx) = mpsc::channel(64);
+        let stop = CancellationToken::new();
+
+        let runner = tokio::spawn({
+            let stop = stop.clone();
+            let setup = make_setup(interrupt_tx);
+            async move { run_with_brain(&brain, setup, input_rx, events_tx, stop).await }
+        });
+
+        assert_eq!(
+            events_rx.recv().await,
+            Some(Event::ActivityHint(ActivityHint::Ready))
+        );
+
+        // Turn 1 starts playing.
+        input_tx
+            .send(Input::UserUtterance {
+                text: "先介绍一下".into(),
+                start_ms: 100,
+            })
+            .await
+            .unwrap();
+
+        let mut seen = 0usize;
+        while seen < 2 {
+            if let Some(Event::SpeakClause { .. }) = events_rx.recv().await {
+                seen += 1;
+            }
+        }
+
+        // User types mid-playback BEFORE PlaybackQueue sends Playout(Interrupted).
+        input_tx
+            .send(Input::Context(Context::UserText("直接给结论".into())))
+            .await
+            .unwrap();
+
+        // Host emits StopAudio; client responds with Interrupted + aligned_prefix for clause 1:0.
+        loop {
+            if matches!(events_rx.recv().await, Some(Event::StopAudio)) {
+                break;
+            }
+        }
+        input_tx
+            .send(Input::Playout(Playout {
+                output: Output::Stream("1:0".into()),
+                transcript_id: Some("b:1:0".into()),
+                from_ms: 0,
+                through_ms: 350,
+                state: Playback::Interrupted,
+                aligned_prefix: Some("这是一段会被".into()),
+            }))
+            .await
+            .unwrap();
+
+        // Verify previous turn finalized with aligned_prefix AND Turn 2's clause arrives.
+        let mut finalized_turn1 = None;
+        let mut saw_turn2_clause = false;
+        while finalized_turn1.is_none() || !saw_turn2_clause {
+            match events_rx.recv().await.unwrap() {
+                Event::Transcript(TranscriptEvent::Finalized {
+                    id,
+                    speaker: CallSpeaker::Baka,
+                    text,
+                    interrupted,
+                    ..
+                }) if id == "b:1" => {
+                    finalized_turn1 = Some((text, interrupted));
+                }
+                Event::SpeakClause { output, .. } if output == Output::Stream("2:0".into()) => {
+                    saw_turn2_clause = true;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(finalized_turn1, Some(("这是一段会被".into(), true)));
+
+        // Verify Turn 2's LLM prompt sees strict alternating [System, User1, Assistant1(aligned_prefix), User2].
+        let prompts = recorded.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 2);
+        let turn2_prompt = &prompts[1];
+        assert!(matches!(turn2_prompt[0], Message::System { .. }));
+        assert!(matches!(turn2_prompt[1], Message::User { .. }));
+        assert!(matches!(
+            &turn2_prompt[2],
+            Message::Assistant { content, .. }
+                if matches!(content.as_slice(), [AssistantPart::Text { text, .. }] if text == "这是一段会被")
+        ));
+        assert!(matches!(turn2_prompt[3], Message::User { .. }));
+
+        input_tx.send(Input::Close).await.unwrap();
+        runner.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn late_cross_turn_tool_result_preserves_strict_role_alternation_via_background_context()
+    {
+        let turn1_step = vec![
+            ModelEvent::ToolCall(ModelToolCall {
+                id: "tc-slow".into(),
+                name: "DelegateToMainModel".into(),
+                input: ToolInput::Json(json!({"message": "slow work"})),
+                provider_options: None,
+                provider_executed: false,
+            }),
+            ModelEvent::Finished {
+                compaction: None,
+                reason: ModelFinishReason::ToolCalls,
+                usage: ModelUsage::default(),
+                provider_options: None,
+            },
+        ];
+        let turn2_step = text_events(&["好的，先看第二个问题。"]);
+        let turn3_step = text_events(&["收到了后台工具结果。"]);
+        let brain = ScriptedBrain::new(vec![turn1_step, turn2_step, turn3_step]);
+        let recorded = Arc::clone(&brain.recorded_prompts);
+        let (interrupt_tx, _) = watch::channel(0u64);
+        let (input_tx, input_rx) = mpsc::channel(16);
+        let (events_tx, mut events_rx) = mpsc::channel(64);
+        let stop = CancellationToken::new();
+
+        let runner = tokio::spawn({
+            let stop = stop.clone();
+            let setup = make_setup(interrupt_tx);
+            async move { run_with_brain(&brain, setup, input_rx, events_tx, stop).await }
+        });
+
+        assert_eq!(
+            events_rx.recv().await,
+            Some(Event::ActivityHint(ActivityHint::Ready))
+        );
+
+        // Turn 1 dispatches slow tool tc-slow.
+        input_tx
+            .send(Input::UserUtterance {
+                text: "帮我跑慢任务".into(),
+                start_ms: 100,
+            })
+            .await
+            .unwrap();
+        loop {
+            if matches!(
+                events_rx.recv().await,
+                Some(Event::Action(ActionRequest::ToolCall { ref id, .. })) if id == "tc-slow"
+            ) {
+                break;
+            }
+        }
+
+        // Before tc-slow returns, user moves on to Turn 2 and Turn 2 finishes speaking.
+        input_tx
+            .send(Input::UserUtterance {
+                text: "顺便聊下别的事".into(),
+                start_ms: 1_000,
+            })
+            .await
+            .unwrap();
+        loop {
+            if let Some(Event::SpeakClause { id, output, .. }) = events_rx.recv().await
+                && output == Output::Stream("2:0".into())
+            {
+                input_tx
+                    .send(Input::Playout(Playout {
+                        output,
+                        transcript_id: Some(id),
+                        from_ms: 0,
+                        through_ms: 500,
+                        state: Playback::Complete,
+                        aligned_prefix: None,
+                    }))
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+        loop {
+            if matches!(
+                events_rx.recv().await,
+                Some(Event::Transcript(TranscriptEvent::Finalized {
+                    speaker: CallSpeaker::Baka,
+                    ..
+                }))
+            ) {
+                break;
+            }
+        }
+
+        // Now tc-slow finishes AFTER Turn 2 already committed an Assistant message!
+        input_tx
+            .send(Input::Context(Context::ToolResult {
+                id: "tc-slow".into(),
+                text: "benchmark_done".into(),
+                is_error: false,
+            }))
+            .await
+            .unwrap();
+
+        // Turn 3 starts; verify history has NO consecutive Assistant messages and includes the late tool result.
+        input_tx
+            .send(Input::UserUtterance {
+                text: "有进展了吗".into(),
+                start_ms: 3_000,
+            })
+            .await
+            .unwrap();
+        loop {
+            if let Some(Event::SpeakClause { output, .. }) = events_rx.recv().await
+                && output == Output::Stream("3:0".into())
+            {
+                break;
+            }
+        }
+
+        let prompts = recorded.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 3);
+        let turn3_prompt = &prompts[2];
+        for pair in turn3_prompt.windows(2) {
+            assert!(
+                !(matches!(pair[0], Message::Assistant { .. })
+                    && matches!(pair[1], Message::Assistant { .. })),
+                "history must never contain consecutive Assistant messages: {turn3_prompt:?}"
+            );
+        }
+        let last_user_text = match turn3_prompt.last().unwrap() {
+            Message::User { content, .. } => format!("{content:?}"),
+            other => panic!("expected final User message, got {other:?}"),
+        };
+        assert!(
+            last_user_text.contains("benchmark_done"),
+            "late cross-turn tool result should be surfaced in background updates: {last_user_text}"
+        );
+
+        input_tx.send(Input::Close).await.unwrap();
+        runner.await.unwrap().unwrap();
     }
 }

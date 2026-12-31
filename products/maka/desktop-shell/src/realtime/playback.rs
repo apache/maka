@@ -136,6 +136,10 @@ impl PlaybackQueue {
         ((self.submitted - self.played) * 1000).div_ceil(u64::from(self.caps.output_hz))
     }
 
+    pub(super) fn played_samples(&self) -> u64 {
+        self.played
+    }
+
     fn append(&mut self, i: usize, pcm: &[i16]) -> Result<(), String> {
         let segment = &mut self.segments[i];
         if segment.start == segment.end {

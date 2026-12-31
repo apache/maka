@@ -36,6 +36,13 @@ fn main() {
     use std::time::Instant;
     use tokio_util::sync::CancellationToken;
 
+    struct FinishGuard(Arc<AtomicBool>);
+    impl Drop for FinishGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     let samples = [
         "你好，欢迎使用本地语音管线。",
         "Hello from Maka local voice cascade.",
@@ -66,14 +73,14 @@ fn main() {
     // (mirrors the live Maka desktop-shell AppKit main RunLoop).
     let finished = Arc::new(AtomicBool::new(false));
     let finished_bg = Arc::clone(&finished);
-    let handle =
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .expect("tokio runtime");
-            let res = rt.block_on(async move {
+    let handle = std::thread::spawn(move || {
+        let _finish_guard = FinishGuard(finished_bg);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async move {
             let tts = SystemCascadeTts::default();
             let mut latencies_ms = Vec::new();
             for text in samples {
@@ -86,10 +93,14 @@ fn main() {
                 latencies_ms.push(elapsed_ms);
                 assert_eq!(synth.sample_rate, CASCADE_OUTPUT_HZ);
                 assert!(!synth.pcm.is_empty(), "expected non-empty PCM for {text:?}");
-                let peak = synth.pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+                let peak = synth
+                    .pcm
+                    .iter()
+                    .map(|s| s.unsigned_abs())
+                    .max()
+                    .unwrap_or(0);
                 assert!(peak > 0, "expected non-zero PCM waveform for {text:?}");
-                let duration_ms =
-                    (synth.pcm.len() as u64) * 1000 / u64::from(synth.sample_rate);
+                let duration_ms = (synth.pcm.len() as u64) * 1000 / u64::from(synth.sample_rate);
                 eprintln!(
                     "[macos_tts_probe:warm_bg] text_len={} synth_ms={} audio_ms={} boundaries={}",
                     text.chars().count(),
@@ -103,6 +114,12 @@ fn main() {
                         total_audio_ms: duration_ms,
                         word_boundaries: synth.word_boundaries,
                     };
+                    // Completed-word alignment must never commit an unspoken word after 1 ms.
+                    assert_eq!(
+                        compute_aligned_prefix(&meta, 1),
+                        "",
+                        "1 ms of playback must not commit an unspoken first word for {text:?}"
+                    );
                     let mid = compute_aligned_prefix(&meta, duration_ms / 2);
                     assert!(
                         !mid.is_empty() && mid.len() <= text.len(),
@@ -111,10 +128,8 @@ fn main() {
                 }
             }
             latencies_ms
-        });
-            finished_bg.store(true, Ordering::Release);
-            res
-        });
+        })
+    });
 
     while !finished.load(Ordering::Acquire) {
         pump_macos_main_runloop_once(0.01);

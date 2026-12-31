@@ -68,6 +68,9 @@ static bool maka_text_contains_cjk(NSString *text) {
 }
 
 static int16_t maka_clamp_f32_to_i16(float sample) {
+    if (!isfinite(sample)) {
+        return 0;
+    }
     if (sample >= 1.0f) {
         return 32767;
     }
@@ -143,6 +146,7 @@ static dispatch_semaphore_t maka_synthesizer_mutex(void) {
 @property (nonatomic, strong) NSLock *lock;
 @property (nonatomic, strong) NSMutableData *pcmData;
 @property (nonatomic, strong) NSMutableData *boundaryData;
+@property (nonatomic, strong) AVSpeechUtterance *utterance;
 @property (nonatomic, assign) uint32_t targetRate;
 @property (nonatomic, assign) BOOL finished;
 @property (nonatomic, assign) CFRunLoopRef stopRunLoop;
@@ -151,12 +155,15 @@ static dispatch_semaphore_t maka_synthesizer_mutex(void) {
 
 @implementation MakaCascadeTtsDelegate
 
-- (instancetype)initWithTargetRate:(uint32_t)targetRate stopRunLoop:(CFRunLoopRef)stopRunLoop {
+- (instancetype)initWithTargetRate:(uint32_t)targetRate
+                         utterance:(AVSpeechUtterance *)utterance
+                       stopRunLoop:(CFRunLoopRef)stopRunLoop {
     self = [super init];
     if (self) {
         _lock = [[NSLock alloc] init];
         _pcmData = [[NSMutableData alloc] init];
         _boundaryData = [[NSMutableData alloc] init];
+        _utterance = utterance;
         _targetRate = targetRate;
         _finished = NO;
         _stopRunLoop = stopRunLoop;
@@ -200,15 +207,22 @@ static dispatch_semaphore_t maka_synthesizer_mutex(void) {
 willSpeakRangeOfSpeechString:(NSRange)characterRange
                 utterance:(AVSpeechUtterance *)utterance {
     (void)synthesizer;
-    (void)utterance;
+    if (utterance != self.utterance) {
+        return;
+    }
+    // `willSpeakRangeOfSpeechString` fires at the START of `characterRange`, so the
+    // text strictly before `characterRange.location` has completed by `audioMs`.
+    if (characterRange.location == 0) {
+        return;
+    }
     [self.lock lock];
     size_t sampleCount = self.pcmData.length / sizeof(int16_t);
     uint64_t audioMs = self.targetRate > 0
         ? (uint64_t)sampleCount * 1000ULL / (uint64_t)self.targetRate
         : 0;
     MakaTtsWordBoundary boundary = {
-        .utf16_start = characterRange.location,
-        .utf16_len = characterRange.length,
+        .utf16_start = 0,
+        .utf16_len = characterRange.location,
         .audio_ms = audioMs,
     };
     [self.boundaryData appendBytes:&boundary length:sizeof(MakaTtsWordBoundary)];
@@ -218,14 +232,34 @@ willSpeakRangeOfSpeechString:(NSRange)characterRange
 - (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer
   didFinishSpeechUtterance:(AVSpeechUtterance *)utterance {
     (void)synthesizer;
-    (void)utterance;
+    if (utterance != self.utterance) {
+        return;
+    }
+    // Record completion of the final word at the end of synthesized audio.
+    [self.lock lock];
+    NSUInteger fullLen = utterance.speechString.length;
+    if (fullLen > 0 && self.boundaryData.length > 0) {
+        size_t sampleCount = self.pcmData.length / sizeof(int16_t);
+        uint64_t audioMs = self.targetRate > 0
+            ? (uint64_t)sampleCount * 1000ULL / (uint64_t)self.targetRate
+            : 0;
+        MakaTtsWordBoundary finalBoundary = {
+            .utf16_start = 0,
+            .utf16_len = fullLen,
+            .audio_ms = audioMs,
+        };
+        [self.boundaryData appendBytes:&finalBoundary length:sizeof(MakaTtsWordBoundary)];
+    }
+    [self.lock unlock];
     [self signalDone];
 }
 
 - (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer
   didCancelSpeechUtterance:(AVSpeechUtterance *)utterance {
     (void)synthesizer;
-    (void)utterance;
+    if (utterance != self.utterance) {
+        return;
+    }
     [self signalDone];
 }
 
@@ -283,6 +317,7 @@ int maka_macos_tts_synthesize(
         BOOL onMainThread = [NSThread isMainThread];
         MakaCascadeTtsDelegate *delegate = [[MakaCascadeTtsDelegate alloc]
             initWithTargetRate:target_sample_rate
+                     utterance:utterance
                    stopRunLoop:onMainThread ? CFRunLoopGetMain() : NULL];
 
         void (^startBlock)(void) = ^{
@@ -390,15 +425,19 @@ int maka_macos_tts_synthesize(
             }
             completed = [delegate isFinished];
             AVSpeechSynthesizer *synthesizer = maka_shared_synthesizer();
-            synthesizer.delegate = nil;
-            if (!completed) {
-                [synthesizer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+            if (synthesizer.delegate == delegate) {
+                synthesizer.delegate = nil;
+                if (!completed) {
+                    [synthesizer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+                }
             }
         } else {
             dispatch_async(dispatch_get_main_queue(), startBlock);
             dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC));
             long waitResult = dispatch_semaphore_wait(delegate.doneSemaphore, timeout);
             completed = (waitResult == 0) && [delegate isFinished];
+            // Wait briefly for main-queue cleanup to detach delegate before releasing mutex.
+            dispatch_semaphore_t cleanupDone = dispatch_semaphore_create(0);
             dispatch_async(dispatch_get_main_queue(), ^{
                 AVSpeechSynthesizer *synthesizer = maka_shared_synthesizer();
                 if (synthesizer.delegate == delegate) {
@@ -407,7 +446,12 @@ int maka_macos_tts_synthesize(
                         [synthesizer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
                     }
                 }
+                dispatch_semaphore_signal(cleanupDone);
             });
+            dispatch_semaphore_wait(
+                cleanupDone,
+                dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC))
+            );
         }
 
         if (!completed) {
