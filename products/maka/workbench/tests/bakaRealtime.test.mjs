@@ -101,6 +101,7 @@ async function createDesktopRuntime({
   }
   return {
     live,
+    desktopControl: module.exports.desktopControl,
     starts,
     saved,
     toasts,
@@ -452,4 +453,29 @@ test('quick typing shortcut intercepts conflicts with call, hold, launcher, and 
     }),
     { kind: 'launcher' },
   );
+});
+
+test('desktop control follows the Baka session capability and explains each restriction', async () => {
+  const { desktopControl, live, saved } = await createDesktopRuntime({ startSession: false });
+  const session = {
+    backend: { kind: 'executor', selection: { executor: 'external', settings: {} } },
+    permissions: { access: 'workspace_write' },
+    hostCapabilities: { desktop: false, browser: true },
+  };
+  assert.equal(desktopControl(false, session).reason, 'Turn on screen access first.');
+  assert.equal(desktopControl(true, null).disabled, true);
+  assert.equal(desktopControl(true, session).disabled, false);
+  assert.equal(desktopControl(true, session).checked, false);
+  session.hostCapabilities.desktop = true;
+  assert.equal(desktopControl(true, session).checked, true);
+  assert.equal(desktopControl(false, session).disabled, true);
+  const readOnly = desktopControl(true, { ...session, permissions: { access: 'read_only' } });
+  assert.equal(readOnly.disabled, true);
+  assert.equal(readOnly.reason, 'Desktop control is unavailable in read-only mode.');
+  const limited = desktopControl(true, { ...session, hostCapabilityCeiling: { desktop: false } });
+  assert.equal(limited.disabled, true);
+  assert.equal(limited.reason, 'This session does not allow desktop control.');
+  live.change({ enabled: true, screen: true });
+  await new Promise(setImmediate);
+  assert.equal(Object.hasOwn(saved.at(-1), 'desktop'), false);
 });

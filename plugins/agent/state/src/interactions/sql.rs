@@ -305,15 +305,7 @@ pub(super) fn establish(
             return Err(invalid("approval obligation no longer eligible"));
         }
         let expected_tool = match &record.request {
-            InteractionRequest::Permissions { .. } => match &binding.target {
-                AuthorizationObligation::Tool { tool } => Some(
-                    maka_agent_facts::tool_call::tool_use_id(run, &fold::tool_key(tool)),
-                ),
-                AuthorizationObligation::Cell { .. } => None,
-                AuthorizationObligation::External { operation, .. } => Some(
-                    maka_agent_facts::tool_call::tool_use_id(run, &operation.to_string()),
-                ),
-            },
+            InteractionRequest::Permissions { .. } => binding.target.permission_tool_use_id(run),
             _ => Some(maka_agent_facts::tool_call::tool_use_id(
                 run,
                 &operation_string(c, run, &binding.target)?,
@@ -607,6 +599,7 @@ fn unconsumed(
     target: &AuthorizationObligation,
 ) -> Result<bool, StoreError> {
     match target {
+        AuthorizationObligation::Call { .. } => Ok(false),
         AuthorizationObligation::Tool { .. } => Ok(c.query_row(
             "SELECT json_extract(body,'$.consumed')=0 FROM agent_approvals WHERE run=? AND key=?",
             params![run.to_string(), approval.to_string()], |r|r.get(0)).optional()?.unwrap_or(false)),
@@ -906,6 +899,7 @@ fn operation_string(
     target: &AuthorizationObligation,
 ) -> Result<String, StoreError> {
     match target {
+        AuthorizationObligation::Call { operation_id } => Ok(operation_id.clone()),
         AuthorizationObligation::Tool { tool } => Ok(fold::tool_key(tool)),
         AuthorizationObligation::Cell { cell, operation } => Ok(format!("cell:{cell}:{operation}")),
         AuthorizationObligation::External { task, operation } => {
@@ -943,7 +937,9 @@ fn approval_fact(binding: &ApprovalBinding) -> Option<Fact> {
         },
         // The original External Admitted event itself consumes the answer. No
         // invented Model/Cell approval event is needed for this independent owner.
-        AuthorizationObligation::External { .. } => return None,
+        AuthorizationObligation::Call { .. } | AuthorizationObligation::External { .. } => {
+            return None;
+        }
     })
 }
 
@@ -969,6 +965,25 @@ fn target_pending(
     // operation only through that operation's real consumption evidence.
     let consumed_preparation = post && expected_original.is_none();
     match &binding.target {
+        AuthorizationObligation::Call { operation_id } => {
+            use maka_agent_facts::tool_call::operation_uuid;
+            let Some(original) = expected_original else {
+                return Ok(false);
+            };
+            let execution = ExecutionIdentity {
+                run_id: view.run,
+                session_id: view.spec.session_id.clone(),
+                turn_id: view.spec.turn_id.clone(),
+            };
+            let Some(admission) = crate::sql::pending_call_tool(c, view.run, operation_id)? else {
+                return Ok(false);
+            };
+            Ok(
+                original.operation == operation_uuid(&execution, operation_id)
+                    && crate::ContentBlob::json(&admission)?.reference() == &binding.input
+                    && binding.resources.is_empty(),
+            )
+        }
         AuthorizationObligation::Tool { tool: key } => {
             let raw: String = c
                 .query_row(

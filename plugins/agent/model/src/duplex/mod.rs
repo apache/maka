@@ -63,6 +63,7 @@ pub struct RealtimeCapabilities {
 }
 
 pub struct Setup {
+    pub interrupt: tokio::sync::watch::Sender<u64>,
     pub model: String,
     pub system: String,
     pub tools: Vec<ToolDefinition>,
@@ -115,6 +116,7 @@ pub use maka_agent_facts::duplex::{Output, Playback, Playout};
 #[derive(Debug, PartialEq)]
 pub enum ActionRequest {
     ToolCall {
+        interrupt: u64,
         id: String,
         name: String,
         arguments: Value,

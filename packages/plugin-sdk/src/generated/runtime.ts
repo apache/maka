@@ -4278,6 +4278,10 @@ export type PermissionApproval = {
 };
 export type AuthorizationObligation =
   | {
+      kind: 'call';
+      operation_id: string;
+    }
+  | {
       kind: 'external';
       task: ExternalTaskId;
       operation: string;

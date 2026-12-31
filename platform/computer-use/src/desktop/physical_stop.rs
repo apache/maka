@@ -41,7 +41,7 @@ use tokio_util::sync::CancellationToken;
 
 // CUA's HeldState::post stamps both HID and PID events with this private tag.
 #[cfg(target_os = "macos")]
-const CUA_TAG: i64 = i64::from_be_bytes(*b"maka-cua");
+pub const CUA_TAG: i64 = i64::from_be_bytes(*b"maka-cua");
 #[cfg(target_os = "macos")]
 const PERMISSION: &str = "macOS physical stop requires Input Monitoring or Accessibility permission in System Settings > Privacy & Security";
 

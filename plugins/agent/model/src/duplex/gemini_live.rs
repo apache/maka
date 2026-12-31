@@ -28,6 +28,7 @@ struct Transcript {
 }
 #[derive(Default)]
 pub struct GeminiLive {
+    interrupt: tokio::sync::watch::Sender<u64>,
     ready: bool,
     interaction: Option<String>,
     calls: BTreeMap<String, String>,
@@ -49,7 +50,10 @@ impl RealtimeModelAdapter for GeminiLive {
         }
     }
     fn open(&mut self, setup: Setup) -> Result<Value, String> {
-        *self = Self::default();
+        *self = Self {
+            interrupt: setup.interrupt.clone(),
+            ..Self::default()
+        };
         let tools=setup.tools.iter().map(|t|json!({
            "type":"function","name":t.name,"description":t.description,"parameters":t.input_schema
         })).collect::<Vec<_>>();
@@ -241,6 +245,7 @@ impl RealtimeModelAdapter for GeminiLive {
                 if !self.calls.contains_key(&id) {
                     self.calls.insert(id.clone(), name.clone());
                     out.events.push(Event::Action(ActionRequest::ToolCall {
+                        interrupt: *self.interrupt.borrow(),
                         id,
                         name,
                         arguments: v["arguments"].clone(),

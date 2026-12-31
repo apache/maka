@@ -28,7 +28,9 @@ use nsh_core::{
 use serde_json::{Value, json};
 
 #[nsh_core::element::class]
-struct BakaRealtimeSettingsHost;
+struct BakaRealtimeSettingsHost {
+    session: Value,
+}
 
 #[nsh_core::element::class]
 impl BakaRealtimeSettingsHost {
@@ -46,6 +48,36 @@ impl BakaRealtimeSettingsHost {
         "test-baka-realtime:".into()
     }
 
+    pub async fn probe_realtime(this: Instance<Self>, _input: Value) -> Result<Value, String> {
+        drop(this);
+        Ok(json!({"latencyMs": 18, "vision":true}))
+    }
+
+    pub fn query(&self, endpoint: String, method: String, input: Value) -> Value {
+        assert_eq!(endpoint, "agent");
+        if method == "bakaOutbox" {
+            assert_eq!(input, json!({"limit":0}));
+            return json!({"activeSessionId":self.session["id"]});
+        }
+        assert_eq!(method, "observe");
+        assert_eq!(input["sessionId"], "baka");
+        json!({"session":self.session})
+    }
+
+    pub fn control(&mut self, method: String, input: Value) -> Value {
+        assert_eq!(method, "metadata");
+        assert_eq!(input["sessionId"], "baka");
+        assert_eq!(input["expectedRevision"], self.session["revision"]);
+        assert_eq!(input["title"], self.session["title"]);
+        assert_eq!(input["labels"], self.session["labels"]);
+        assert_eq!(input["hostCapabilities"]["browser"], true);
+        self.session["hostCapabilities"] = input["hostCapabilities"].clone();
+        self.session["revision"] = json!(self.session["revision"].as_u64().unwrap() + 1);
+        json!({"operationId":"op","reply":{"receipt":{"kind":"recorded","outcome":{
+            "kind":"returned","result":{"kind":"success","value":{"kind":"committed","session":self.session}}
+        }}}})
+    }
+
     pub fn realtime_capabilities(&self) -> Value {
         json!({
             "mini": { "vision": true, "tools": true },
@@ -58,7 +90,16 @@ impl BakaRealtimeSettingsHost {
 fn baka_realtime_settings_app() -> nsh_testing::Headless {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut registry = maka_workbench::bindings::ui_registry();
-    registry.value("host", || Instance::new(BakaRealtimeSettingsHost));
+    registry.value("host", || {
+        Instance::new(BakaRealtimeSettingsHost {
+            session: json!({
+                "id":"baka","kind":"agent","title":"Baka","labels":["work"],"revision":4,
+                "backend":{"kind":"executor","selection":{"executor":"external","settings":{"runtime":"codex"}}},
+                "permissions":{"access":"danger_full_access","requestPermissions":true},
+                "hostCapabilities":{"desktop":false,"browser":true}
+            }),
+        })
+    });
     let sets = vec![nsh_base::registry(), registry];
     let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
         entry: manifest_dir
@@ -216,4 +257,40 @@ fn recording_intercepts_registered_global_hotkeys_and_restores_dispatch_after_ex
     .unwrap();
     app.wait_for("text:fired:call=1,launcher=1,typing=1")
         .unwrap();
+}
+
+#[test]
+fn desktop_control_uses_baka_metadata_even_with_an_external_backend() {
+    let mut app = baka_realtime_settings_app();
+    app.wait_for("text:Quick typing").unwrap();
+    app.press("text:Full duplex").unwrap();
+    let screen = "role:switch[Allow screen access during live calls]";
+    let desktop = "role:switch[Allow desktop control during live calls]";
+    app.wait_for("text:Turn on screen access first.").unwrap();
+    assert!(app.screen().accessibility_state(desktop).unwrap().disabled);
+    app.press(screen).unwrap();
+    app.wait_for("text:Press Esc to interrupt an action.")
+        .unwrap();
+    assert!(!app.screen().accessibility_state(desktop).unwrap().disabled);
+    app.press(desktop).unwrap();
+    app.settle();
+    assert_eq!(
+        app.screen().accessibility_state(desktop).unwrap().checked,
+        Some(nsh_core::Checked::True)
+    );
+    app.press(screen).unwrap();
+    app.wait_for("text:Turn on screen access first.").unwrap();
+    let disabled = app.screen().accessibility_state(desktop).unwrap();
+    assert!(disabled.disabled);
+    assert_eq!(disabled.checked, Some(nsh_core::Checked::True));
+    app.press(screen).unwrap();
+    app.wait_for("text:Press Esc to interrupt an action.")
+        .unwrap();
+    app.settle();
+    app.press(desktop).unwrap();
+    app.settle();
+    assert_eq!(
+        app.screen().accessibility_state(desktop).unwrap().checked,
+        Some(nsh_core::Checked::False)
+    );
 }
