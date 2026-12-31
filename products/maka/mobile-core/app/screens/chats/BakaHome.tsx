@@ -262,7 +262,7 @@ export function BakaTitle(props: {
               },
             ]
           : []),
-        ...(platform.os === 'ios' && hasAgentEndpoint(activeHostInfo(props.rootId))
+        ...(hasAgentEndpoint(activeHostInfo(props.rootId))
           ? [{ id: 'automations', label: tr('Automations'), icon: 'clock' }]
           : []),
         { id: 'add', label: tr('Add Computer'), icon: 'plus' },

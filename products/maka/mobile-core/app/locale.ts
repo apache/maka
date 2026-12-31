@@ -63,6 +63,10 @@ export const languagePreferenceBusy = () => preference() === null || saving();
 export const languagePreferenceError = () => error();
 export const currentLocale = () => resolveLocale(preference(), deviceLocale);
 
+export function currentTimeZone(): string {
+  return localeSettings().timeZone || 'UTC';
+}
+
 export function tr(key: MessageKey, values?: Readonly<Record<string, string | number>>): string {
   return translate(currentLocale(), key, values);
 }
