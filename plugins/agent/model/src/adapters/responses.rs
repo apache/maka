@@ -47,6 +47,8 @@ pub(super) enum Error {
         replay_safe: bool,
         retained_output_safe: bool,
     },
+    #[error("Responses ended with the incomplete reason {reason}")]
+    Withheld { reason: String, replay_safe: bool },
     #[error("Responses provider failed: {error:?}")]
     Provider {
         error: Box<maka_provider_protocol::output::ProviderError>,
@@ -77,6 +79,13 @@ impl From<maka_provider_protocol::responses::Error> for Error {
                 message,
                 replay_safe,
                 retained_output_safe,
+            },
+            ProtocolError::Withheld {
+                reason,
+                replay_safe,
+            } => Self::Withheld {
+                reason,
+                replay_safe,
             },
             ProtocolError::Provider {
                 error,
