@@ -23,7 +23,6 @@ import { invalidateUsageLimits } from './usageLimitsReading';
 import { message, UiError } from './text';
 import { sameValue } from '../../../../plugins/shared/value';
 import { providerVendorMode, requiresSubscriptionRiskAck } from './providerCatalog';
-import { isLoopbackBaseUrl } from './dictationSettingsCore';
 import { providerLabel } from './settingsLabels';
 import type {
   CatalogModelReference,
@@ -165,7 +164,7 @@ export type ModelSettingsSnapshot = {
   editor: ConnectionEditor | null;
   model: ModelEditor | null;
   credential: CredentialStatus | null;
-  discovery: 'idle' | 'ready' | 'failed';
+  discovery: 'idle' | 'ready' | 'empty' | 'failed';
   confirmation: 'connection' | 'key' | 'model' | null;
   selectedExternal?: string | null;
   initialModel: ModelSelection | null;
@@ -227,8 +226,11 @@ export function createModelSettings(
   active: () => boolean,
   initialModel?: ModelSelection,
   restored?: ModelSettingsSnapshot,
-  connectionSaved?: (id: string) => boolean | void,
-  enableDictation?: (id: string) => Promise<void>,
+  connectionSaved?: (
+    id: string,
+    info: { isNew: boolean; provider: SettingsProvider },
+  ) => boolean | (() => void) | void,
+  enableDictation?: (id: string) => Promise<boolean | void>,
 ) {
   const { busy, error, notice, pending, pendingKnown, report, mutate, run } = operations;
   // Snapshots from before the models list joined the connection page name it 'models'.
@@ -259,7 +261,9 @@ export function createModelSettings(
   const credential = signal<CredentialStatus | null>(restored?.credential ?? null);
   const loading = signal(false);
   const connectionsFailed = signal(false);
-  const discovery = signal<'idle' | 'fetching' | 'ready' | 'failed'>(restored?.discovery ?? 'idle');
+  const discovery = signal<'idle' | 'fetching' | 'ready' | 'empty' | 'failed'>(
+    restored?.discovery ?? 'idle',
+  );
   const confirmation = signal<'connection' | 'key' | 'model' | null>(
     restored?.confirmation ?? null,
   );
@@ -844,17 +848,12 @@ export function createModelSettings(
   };
   const saveConnection = (request: ConnectionAction) => {
     if (!current(request)) return;
+    let afterSave: (() => void) | null = null;
     return run(async () => {
       const form = editor();
       if (!form) return;
       const apiKey = hasKey(form) ? form.apiKey : '';
-      const credentialSatisfied = (f: ConnectionEditor) =>
-        Boolean(credential()?.configured) ||
-        Boolean(f.provider.descriptor.anonymous) ||
-        isLoopbackBaseUrl(f.baseUrl);
       const useForDictation = offersDictation() && form.useForDictation;
-      if (useForDictation && !apiKey.trim() && !credentialSatisfied(form))
-        throw new UiError('Enter an API key to enable dictation.');
       if (!form.name.trim()) throw new UiError('Enter a connection name.');
       const body = overlay(form.overlay);
       const config = configuration(form);
@@ -958,22 +957,33 @@ export function createModelSettings(
         if (!(await adopt(basis(detail), form.instance, 'committed'))) return;
         notice.set(message('Connection and API key saved.'));
       } else if (alive && !result) notice.set(message('No connection changes.'));
-      if (useForDictation && enableDictation && detail && credentialSatisfied(form)) {
-        await enableDictation(detail.target.connectionId);
+      if (useForDictation && enableDictation && detail) {
+        const applied = await enableDictation(detail.target.connectionId);
         if (!alive || editor()?.instance !== form.instance) return;
-        editor.set({ ...editor()!, useForDictation: false });
-        notice.set(message('Connection saved and dictation enabled.'));
-      }
-      if (
-        connectionSaved &&
-        detail &&
-        credentialSatisfied(form) &&
-        connectionSaved(detail.target.connectionId) !== false
-      ) {
-        return;
+        if (applied !== false) {
+          editor.set({ ...editor()!, useForDictation: false });
+          notice.set(message('Connection saved and dictation enabled.'));
+        }
       }
       await loadConnections();
+      if (connectionSaved && detail) {
+        const handled = connectionSaved(detail.target.connectionId, {
+          isNew: !original,
+          provider: form.provider,
+        });
+        if (typeof handled === 'function') {
+          afterSave = handled;
+          return;
+        }
+        if (handled !== false && handled !== undefined) return;
+      }
       if (refreshModels) await discoverSavedConnection(form.instance);
+    }).then(() => {
+      if (alive && afterSave) {
+        const finish = afterSave;
+        afterSave = null;
+        finish();
+      }
     });
   };
   const login = createConnectionLogin(host, operations, {
@@ -1103,6 +1113,10 @@ export function createModelSettings(
     discovery.set('fetching');
     try {
       const result = await mutate('setup', 'discoverModels', form.baseline.target);
+      if (result.kind === 'empty') {
+        if (alive && editor()?.instance === form.instance) discovery.set('empty');
+        return false;
+      }
       if (result.kind === 'failed') {
         if (alive && editor()?.instance === form.instance) discovery.set('failed');
         return false;

@@ -4896,7 +4896,6 @@
   "Optional language code, such as en or zh.": "任意の言語コード（例：ja、en、zh）。",
   "Optional names or terms to guide recognition.": "認識精度を高めるための任意の名前や専門用語。",
   "Names, acronyms, or domain terms": "固有名詞、略語、専門用語",
-  "Enter an API key to enable dictation.": "音声入力を有効にするには API キーを入力してください。",
   "Proactive discovery currently runs on native API model connections.": "プロアクティブ調査は現在、ネイティブ API モデル接続で実行されます。",
   "Add a native API model connection in Models settings to run discovery.": "プロアクティブ調査を実行するには、モデル設定でネイティブ API モデル接続を追加してください。",
   "Import": "インポート",
@@ -5477,7 +5476,6 @@
   "Could not import the MiniCPM connection ({reason}). Choose a connection in Settings.": "MiniCPM の接続を読み込めませんでした（{reason}）。設定で接続を選択してください。",
   "Live interaction": "リアルタイム対話",
   "gpt-realtime · OpenAI Realtime-compatible servers": "gpt-realtime · OpenAI Realtime 互換サーバー",
-  "For a server without an API key, choose LocalAI or ModelBest and enter its URL.": "API キーが不要なサーバーでは、LocalAI または ModelBest を選び、URL を入力してください。",
   "Test connection and microphone": "接続とマイクをテスト",
   "Allow screen access during live calls": "通話中に画面の表示を許可",
   "The Baka overlay is automatically excluded.": "Baka のフローティングウィンドウは自動的に除外されます。",
@@ -5500,5 +5498,11 @@
   "Stop sharing screen": "画面共有を停止",
   "Download local model": "ローカルモデルをダウンロード",
   "Offline Q&A, private summarization, and high-accuracy polishing": "オフラインQ&A、プライベート要約、高精度な清書向け",
-  "Use {model}": "{model} を使用"
+  "Use {model}": "{model} を使用",
+  "Auto": "自動",
+  "Compatible with {protocol}": "{protocol} に対応",
+  "No models were discovered from this endpoint. You can add a model manually.": "このエンドポイントからモデルは自動取得されませんでした。手動でモデルを追加できます。",
+  "Optional path or WebSocket URL": "任意のパスまたは WebSocket URL",
+  "Realtime endpoint": "リアルタイムエンドポイント",
+  "Show all providers": "すべてのプロバイダーを表示"
 }

@@ -4896,7 +4896,6 @@
   "Optional language code, such as en or zh.": "Необязательный код языка, например ru, en или zh.",
   "Optional names or terms to guide recognition.": "Необязательные имена или термины для повышения точности распознавания.",
   "Names, acronyms, or domain terms": "Имена, аббревиатуры или термины",
-  "Enter an API key to enable dictation.": "Введите API-ключ, чтобы включить диктовку.",
   "Proactive discovery currently runs on native API model connections.": "Проактивное обнаружение сейчас работает через нативные подключения API-моделей.",
   "Add a native API model connection in Models settings to run discovery.": "Добавьте нативное подключение API-модели в настройках моделей, чтобы запустить проактивное обнаружение.",
   "Import": "Импорт",
@@ -5477,7 +5476,6 @@
   "Could not import the MiniCPM connection ({reason}). Choose a connection in Settings.": "Не удалось импортировать подключение MiniCPM ({reason}). Выберите подключение в настройках.",
   "Live interaction": "Общение в реальном времени",
   "gpt-realtime · OpenAI Realtime-compatible servers": "gpt-realtime · Серверы с поддержкой OpenAI Realtime",
-  "For a server without an API key, choose LocalAI or ModelBest and enter its URL.": "Для сервера без ключа API выберите LocalAI или ModelBest и введите его URL.",
   "Test connection and microphone": "Проверить связь и микрофон",
   "Allow screen access during live calls": "Разрешить просмотр экрана во время звонков",
   "The Baka overlay is automatically excluded.": "Плавающее окно Baka исключается автоматически.",
@@ -5500,5 +5498,11 @@
   "Stop sharing screen": "Прекратить показ экрана",
   "Download local model": "Скачать локальную модель",
   "Offline Q&A, private summarization, and high-accuracy polishing": "Офлайн-вопросы, приватные сводки и точная обработка текста",
-  "Use {model}": "Использовать {model}"
+  "Use {model}": "Использовать {model}",
+  "Auto": "Авто",
+  "Compatible with {protocol}": "Совместимо с {protocol}",
+  "No models were discovered from this endpoint. You can add a model manually.": "Не удалось автоматически получить модели с этого адреса. Вы можете добавить модель вручную.",
+  "Optional path or WebSocket URL": "Необязательный путь или URL WebSocket",
+  "Realtime endpoint": "Адрес реального времени",
+  "Show all providers": "Показать всех провайдеров"
 }

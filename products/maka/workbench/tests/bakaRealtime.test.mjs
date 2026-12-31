@@ -41,6 +41,7 @@ async function createDesktopRuntime({
   createResult = { kind: 'committed', connection: { connectionId: 'migrated' } },
 } = {}) {
   const starts = [];
+  const resolvedPayloads = [];
   const storedAtStart = [];
   const imports = [];
   const saved = [];
@@ -50,6 +51,13 @@ async function createDesktopRuntime({
   const restarted = Promise.withResolvers();
   let currentStored = stored;
   const host = {
+    resolveRealtimeEndpoint: (payload) => {
+      resolvedPayloads.push(payload);
+      if (payload.endpoint === '//evil.example/backend') {
+        throw new Error('Expected a relative path or full HTTP(S)/WS(S) realtime endpoint');
+      }
+      return `ws://resolved/${payload.backend}${payload.endpoint ?? ''}`;
+    },
     realtimeCapabilities: () => ({
       minicpm: { vision: true },
       openai_live: { vision: false },
@@ -152,6 +160,8 @@ async function createDesktopRuntime({
   return {
     live,
     desktopControl: module.exports.desktopControl,
+    previewRealtimeEndpoint: module.exports.previewRealtimeEndpoint,
+    resolvedPayloads,
     starts,
     storedAtStart,
     imports,
@@ -711,4 +721,57 @@ test('a first hotkey start pins the single connection before opening the microph
   await new Promise(setImmediate);
   assert.equal(runtime.starts[0].config.connectionId, 'local');
   assert.equal(runtime.storedAtStart[0].connectionId, 'local');
+});
+
+test('endpoint override persists, clears on connection or backend switch, and delegates preview to host single source', async () => {
+  const runtime = await createDesktopRuntime({ startSession: false });
+  runtime.live.change({
+    enabled: true,
+    connectionId: 'local',
+    model: 'MiniCPM-o-5.5',
+    endpoint: '  /backend  ',
+  });
+  await new Promise(setImmediate);
+  assert.equal(runtime.readStored().endpoint, '  /backend  ');
+  runtime.live.start(true);
+  await new Promise(setImmediate);
+  assert.equal(runtime.starts[0].config.endpoint, '/backend');
+
+  // Switching to another connection on the same backend clears stale endpoint override.
+  runtime.live.change({ connectionId: 'other-conn' });
+  await new Promise(setImmediate);
+  assert.equal(runtime.readStored().connectionId, 'other-conn');
+  assert.equal(runtime.readStored().endpoint, undefined);
+
+  // Switching backend also clears endpoint override.
+  runtime.live.change({ endpoint: '/custom' });
+  await new Promise(setImmediate);
+  assert.equal(runtime.readStored().endpoint, '/custom');
+  runtime.live.change({ backend: 'openai_realtime' });
+  await new Promise(setImmediate);
+  assert.equal(runtime.readStored().endpoint, undefined);
+
+  const ok = runtime.previewRealtimeEndpoint({
+    baseUrl: 'http://127.0.0.1:19095/v1',
+    backend: 'minicpm',
+    model: '  MiniCPM-o-5.5  ',
+    screen: true,
+    endpoint: '  /backend  ',
+  });
+  assert.equal(ok?.kind, 'ok');
+  assert.equal(ok?.url, 'ws://resolved/minicpm/backend');
+  assert.equal(runtime.resolvedPayloads.length, 1);
+  assert.equal(runtime.resolvedPayloads[0].baseUrl, 'http://127.0.0.1:19095/v1');
+  assert.equal(runtime.resolvedPayloads[0].backend, 'minicpm');
+  assert.equal(runtime.resolvedPayloads[0].model, 'MiniCPM-o-5.5');
+  assert.equal(runtime.resolvedPayloads[0].screen, true);
+  assert.equal(runtime.resolvedPayloads[0].endpoint, '/backend');
+
+  const bad = runtime.previewRealtimeEndpoint({
+    baseUrl: 'http://127.0.0.1:19095',
+    backend: 'minicpm',
+    screen: false,
+    endpoint: '//evil.example/backend',
+  });
+  assert.equal(bad?.kind, 'error');
 });

@@ -34,6 +34,7 @@ struct DictationHostState {
     revision: u64,
     include_loopback_choice: bool,
     include_openai_choice: bool,
+    created_openai_choice: bool,
     include_proprietary_choices: bool,
     fail_connections_query: bool,
     created_connection_credential_configured: bool,
@@ -262,7 +263,7 @@ impl DictationTestHost {
                         "OpenAI"
                     },
                     "customEndpoint": is_compat,
-                    "anonymous": false,
+                    "anonymous": true,
                     "authentication": [{ "id": "api-key", "label": "API Key", "interactive": false }],
                     "configurationSchema": {
                         "type": "object",
@@ -571,6 +572,8 @@ impl DictationTestHost {
             }
 
             if state.include_openai_choice {
+                let has_credential =
+                    !state.created_openai_choice || state.created_connection_credential_configured;
                 choices.push(json!({
                     "name": "OpenAI",
                     "providerName": "openai",
@@ -580,10 +583,10 @@ impl DictationTestHost {
                     "defaultModel": "gpt-4o-mini-transcribe",
                     "audioDestination": "remote_endpoint",
                     "endpointHost": "api.openai.com",
-                    "hasCredential": true,
+                    "hasCredential": has_credential,
                     "apiKeyRequired": true,
-                    "ready": true,
-                    "blockedReason": null
+                    "ready": has_credential,
+                    "blockedReason": if has_credential { Value::Null } else { json!("missing_credential") }
                 }));
             }
 
@@ -815,6 +818,7 @@ impl DictationTestHost {
                 "conn-local"
             } else {
                 state.include_openai_choice = true;
+                state.created_openai_choice = true;
                 "conn-openai"
             };
             return Ok(json!({
@@ -1299,6 +1303,38 @@ fn quick_tools_add_connection_saves_cloud_with_key_and_selects_it() {
     let final_state = state.lock().unwrap();
     assert_eq!(final_state.target_connection_id, "conn-openai");
     assert!(final_state.created_connection_credential_configured);
+}
+
+#[test]
+fn quick_tools_add_connection_without_key_keeps_existing_working_dictation_target() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("quick-cloud-nokey:".into()),
+        revision: 1,
+        include_openai_choice: false,
+        target_connection_id: "conn-ds".into(),
+        target_protocol: "deepseek_tools_asr".into(),
+        ..Default::default()
+    }));
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Add a connection").unwrap();
+
+    app.press("text:Add a connection").unwrap();
+    app.wait_for("text:OpenAI").unwrap();
+    app.press("text:OpenAI").unwrap();
+    app.wait_for("label:API key").unwrap();
+    // Save official cloud connection with empty API key.
+    app.press("role:button[Save connection]").unwrap();
+
+    // Returns to Quick Tools Dictation without overwriting the working DeepSeek target.
+    app.wait_for("text:quick-title:Dictation").unwrap();
+    app.wait_for("text:Cloud · api.deepseek.com").unwrap();
+    let final_state = state.lock().unwrap();
+    assert_eq!(final_state.target_connection_id, "conn-ds");
+    assert_eq!(final_state.revision, 1);
+    assert!(final_state.include_openai_choice);
+    assert!(!final_state.created_connection_credential_configured);
 }
 
 #[test]

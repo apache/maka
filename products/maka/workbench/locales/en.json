@@ -4897,7 +4897,6 @@
   "Optional language code, such as en or zh.": "Optional language code, such as en or zh.",
   "Optional names or terms to guide recognition.": "Optional names or terms to guide recognition.",
   "Names, acronyms, or domain terms": "Names, acronyms, or domain terms",
-  "Enter an API key to enable dictation.": "Enter an API key to enable dictation.",
   "Proactive discovery currently runs on native API model connections.": "Proactive discovery currently runs on native API model connections.",
   "Add a native API model connection in Models settings to run discovery.": "Add a native API model connection in Models settings to run discovery.",
   "Import": "Import",
@@ -5477,7 +5476,6 @@
   "Could not import the MiniCPM connection ({reason}). Choose a connection in Settings.": "Could not import the MiniCPM connection ({reason}). Choose a connection in Settings.",
   "Live interaction": "Live interaction",
   "gpt-realtime · OpenAI Realtime-compatible servers": "gpt-realtime · OpenAI Realtime-compatible servers",
-  "For a server without an API key, choose LocalAI or ModelBest and enter its URL.": "For a server without an API key, choose LocalAI or ModelBest and enter its URL.",
   "Test connection and microphone": "Test connection and microphone",
   "Allow screen access during live calls": "Allow screen access during live calls",
   "The Baka overlay is automatically excluded.": "The Baka overlay is automatically excluded.",
@@ -5500,5 +5498,11 @@
   "Stop sharing screen": "Stop sharing screen",
   "Download local model": "Download local model",
   "Offline Q&A, private summarization, and high-accuracy polishing": "Offline Q&A, private summarization, and high-accuracy polishing",
-  "Use {model}": "Use {model}"
+  "Use {model}": "Use {model}",
+  "Auto": "Auto",
+  "Compatible with {protocol}": "Compatible with {protocol}",
+  "No models were discovered from this endpoint. You can add a model manually.": "No models were discovered from this endpoint. You can add a model manually.",
+  "Optional path or WebSocket URL": "Optional path or WebSocket URL",
+  "Realtime endpoint": "Realtime endpoint",
+  "Show all providers": "Show all providers"
 }

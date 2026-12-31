@@ -4896,7 +4896,6 @@
   "Optional language code, such as en or zh.": "선택적 언어 코드(예: ko, en, zh).",
   "Optional names or terms to guide recognition.": "인식 정확도를 높이기 위한 선택적 이름이나 용어.",
   "Names, acronyms, or domain terms": "이름, 약어 또는 전문 용어",
-  "Enter an API key to enable dictation.": "받아쓰기를 활성화하려면 API 키를 입력하세요.",
   "Proactive discovery currently runs on native API model connections.": "능동 탐색은 현재 네이티브 API 모델 연결로 실행됩니다.",
   "Add a native API model connection in Models settings to run discovery.": "능동 탐색을 실행하려면 모델 설정에서 네이티브 API 모델 연결을 추가하세요.",
   "Import": "가져오기",
@@ -5477,7 +5476,6 @@
   "Could not import the MiniCPM connection ({reason}). Choose a connection in Settings.": "MiniCPM 연결을 가져오지 못했습니다({reason}). 설정에서 연결을 선택하세요.",
   "Live interaction": "실시간 대화",
   "gpt-realtime · OpenAI Realtime-compatible servers": "gpt-realtime · OpenAI Realtime 호환 서버",
-  "For a server without an API key, choose LocalAI or ModelBest and enter its URL.": "API 키가 필요 없는 서버는 LocalAI 또는 ModelBest를 선택하고 URL을 입력하세요.",
   "Test connection and microphone": "연결 및 마이크 테스트",
   "Allow screen access during live calls": "통화 중 화면 보기 허용",
   "The Baka overlay is automatically excluded.": "Baka 플로팅 창은 자동으로 제외됩니다.",
@@ -5500,5 +5498,11 @@
   "Stop sharing screen": "화면 공유 중지",
   "Download local model": "로컬 모델 다운로드",
   "Offline Q&A, private summarization, and high-accuracy polishing": "오프라인 Q&A, 프라이빗 요약 및 고정밀 다듬기",
-  "Use {model}": "{model} 사용"
+  "Use {model}": "{model} 사용",
+  "Auto": "자동",
+  "Compatible with {protocol}": "{protocol} 호환",
+  "No models were discovered from this endpoint. You can add a model manually.": "이 엔드포인트에서 모델을 자동으로 찾지 못했습니다. 모델을 수동으로 추가할 수 있습니다.",
+  "Optional path or WebSocket URL": "선택적 경로 또는 WebSocket URL",
+  "Realtime endpoint": "실시간 엔드포인트",
+  "Show all providers": "모든 제공자 표시"
 }

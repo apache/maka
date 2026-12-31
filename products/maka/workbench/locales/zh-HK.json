@@ -688,7 +688,6 @@
   "Could not import the MiniCPM connection ({reason}). Choose a connection in Settings.": "無法匯入 MiniCPM 連接（{reason}）。請在設定中選擇連接。",
   "Live interaction": "實時互動",
   "gpt-realtime · OpenAI Realtime-compatible servers": "gpt-realtime · 兼容 OpenAI Realtime 的服務",
-  "For a server without an API key, choose LocalAI or ModelBest and enter its URL.": "自設伺服器毋須 API 密鑰時，選擇 LocalAI 或 ModelBest 並填入網址即可。",
   "Test connection and microphone": "測試連接及咪高峰",
   "Quick typing": "快捷打字",
   "Use F1 to F12 in a text field.": "在輸入框內使用 F1 至 F12，可配合修飾鍵。",

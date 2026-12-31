@@ -96,11 +96,25 @@ function Fixture() {
 
   void realtime.initialize(async () => 'baka');
 
-  const opened = signal(false);
+  const opened = signal<string | null>(null);
+  let pendingSaved: ((id: string) => void) | undefined;
+  cleanup(
+    shell.on('fixture.completeConnection', (payload: unknown) => {
+      const id = (payload as { connectionId?: string })?.connectionId;
+      if (id) pendingSaved?.(id);
+    }),
+  );
   const input: SettingsPageInput = {
     settings: {
       attach: () => () => {},
-      openConnections: () => opened.set(true),
+      openConnections: (options) => {
+        pendingSaved = options?.onConnectionSaved;
+        opened.set(
+          options
+            ? `connections opened:${options.mode ?? 'list'}:${options.realtimeBackend ?? 'none'}`
+            : 'connections opened',
+        );
+      },
     },
   };
 
@@ -116,8 +130,8 @@ function Fixture() {
             `fired:call=${callTriggers()},launcher=${launcherTriggers()},typing=${typingTriggers()}`
           }
         </Text>
-        <If when={opened()}>
-          <Text>connections opened</Text>
+        <If when={!!opened()}>
+          <Text>{() => opened()!}</Text>
         </If>
         <BakaRealtimeSettings quick={quick} input={input} />
       </View>

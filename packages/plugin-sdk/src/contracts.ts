@@ -49457,6 +49457,9 @@ export const contracts: {
               model: {
                 type: ['string', 'null'],
               },
+              endpoint: {
+                type: ['string', 'null'],
+              },
               screen: {
                 type: 'boolean',
               },
@@ -49663,6 +49666,9 @@ export const contracts: {
                   },
                   name: {
                     type: 'string',
+                  },
+                  baseUrl: {
+                    type: ['string', 'null'],
                   },
                 },
                 required: ['connectionId', 'name'],
@@ -97032,6 +97038,9 @@ export const contracts: {
                   usageLimits: {
                     type: 'boolean',
                   },
+                  discovery: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -97043,6 +97052,7 @@ export const contracts: {
                   'enabled',
                   'enabledModelCount',
                   'usageLimits',
+                  'discovery',
                 ],
               },
               ConnectionVersionBasis: {
@@ -100326,6 +100336,12 @@ export const contracts: {
                       $ref: '#/$defs/SettingsProviderAuthenticationSummary',
                     },
                   },
+                  realtime: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/RealtimeProtocol',
+                    },
+                  },
                 },
                 additionalProperties: false,
                 required: ['customEndpoint', 'identity', 'label', 'authentication'],
@@ -100363,6 +100379,10 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['label', 'interactive'],
+              },
+              RealtimeProtocol: {
+                type: 'string',
+                enum: ['openai_live', 'openai_realtime', 'gemini_live', 'minicpm'],
               },
             },
           },
@@ -123580,6 +123600,17 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['kind', 'connection'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'empty',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
               },
               {
                 type: 'object',

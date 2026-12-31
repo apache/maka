@@ -62,6 +62,7 @@ import { sameValue } from '../../../../plugins/shared/value';
 import { BuiltinLocalModelsSection } from './BuiltinLocalModelsSection';
 import { isBuiltinLocalConnectionEntry } from './builtinLocalModelsCore';
 import type { DictationPolishPolicy, VoiceAssetsController } from './dictationSettingsCore';
+import type { RealtimeBackendId } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import type { SettingsOperations } from './settingsOperations';
 
 export function ConnectionSettings(props: {
@@ -74,6 +75,7 @@ export function ConnectionSettings(props: {
   decisionModel?: DecisionModelSettingsOwner;
   imageGeneration?: ImageGenerationSettingsOwner;
   modelShares?: ModelShareSettingsOwner;
+  realtimeBackend?: () => RealtimeBackendId | null;
 }) {
   const owner = props.owner;
   const editingDecision = () => !!props.decisionModel?.editing();
@@ -105,6 +107,7 @@ export function ConnectionSettings(props: {
           owner={owner}
           externalAgents={props.externalAgents}
           modelShares={props.modelShares}
+          realtimeBackend={props.realtimeBackend}
         />
       </If>
       <If when={!subEditor() && owner.page() === 'connection' && owner.editor()}>
@@ -326,12 +329,16 @@ function ConnectionList(props: {
                       accessibilityLabel={tr('Edit connection {name}', { name: item().name })}
                       tone={item().enabled ? undefined : 'muted'}
                       description={
-                        item().enabled
-                          ? tr('{count} models', { count: item().enabledModelCount })
-                          : tr('Disabled')
+                        !item().enabled
+                          ? tr('Disabled')
+                          : item().discovery !== false || item().enabledModelCount > 0
+                            ? tr('{count} models', { count: item().enabledModelCount })
+                            : undefined
                       }
                       status={
-                        item().enabled && item().enabledModelCount === 0
+                        item().enabled &&
+                        item().discovery !== false &&
+                        item().enabledModelCount === 0
                           ? tr('No models')
                           : undefined
                       }
@@ -364,12 +371,16 @@ function ConnectionList(props: {
                           accessibilityLabel={tr('Edit connection {name}', { name: item().name })}
                           tone={item().enabled ? undefined : 'muted'}
                           description={
-                            item().enabled
-                              ? tr('{count} models', { count: item().enabledModelCount })
-                              : tr('Disabled')
+                            !item().enabled
+                              ? tr('Disabled')
+                              : item().discovery !== false || item().enabledModelCount > 0
+                                ? tr('{count} models', { count: item().enabledModelCount })
+                                : undefined
                           }
                           status={
-                            item().enabled && item().enabledModelCount === 0
+                            item().enabled &&
+                            item().discovery !== false &&
+                            item().enabledModelCount === 0
                               ? tr('No models')
                               : undefined
                           }

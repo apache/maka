@@ -4897,7 +4897,6 @@
   "Optional language code, such as en or zh.": "選填語言代碼，例如 zh 或 en。",
   "Optional names or terms to guide recognition.": "選填名稱或專業術語，以提升辨識準確度。",
   "Names, acronyms, or domain terms": "名稱、縮寫或領域術語",
-  "Enter an API key to enable dictation.": "請先輸入 API 金鑰以啟用聽寫。",
   "Proactive discovery currently runs on native API model connections.": "主動發現目前使用原生 API 模型連線執行。",
   "Add a native API model connection in Models settings to run discovery.": "請在「模型」設定中新增原生 API 模型連線以執行主動發現。",
   "Import": "匯入",
@@ -5477,7 +5476,6 @@
   "Could not import the MiniCPM connection ({reason}). Choose a connection in Settings.": "無法匯入 MiniCPM 連線（{reason}）。請在設定中選擇連線。",
   "Live interaction": "即時互動",
   "gpt-realtime · OpenAI Realtime-compatible servers": "gpt-realtime · 相容於 OpenAI Realtime 的服務",
-  "For a server without an API key, choose LocalAI or ModelBest and enter its URL.": "若自架服務不需要 API 金鑰，請選擇 LocalAI 或 ModelBest 並輸入服務網址。",
   "Test connection and microphone": "測試連線與麥克風",
   "Allow screen access during live calls": "允許通話時查看螢幕",
   "The Baka overlay is automatically excluded.": "自動排除 Baka 浮窗。",
@@ -5500,5 +5498,11 @@
   "Stop sharing screen": "停止分享螢幕",
   "Download local model": "下載本機模型",
   "Offline Q&A, private summarization, and high-accuracy polishing": "離線問答、私密摘要與高精度聽寫潤飾",
-  "Use {model}": "改用 {model}"
+  "Use {model}": "改用 {model}",
+  "Auto": "自動",
+  "Compatible with {protocol}": "相容 {protocol}",
+  "No models were discovered from this endpoint. You can add a model manually.": "未從此端點自動偵測到模型，可手動新增模型。",
+  "Optional path or WebSocket URL": "選填路徑或 WebSocket 位址",
+  "Realtime endpoint": "即時端點",
+  "Show all providers": "顯示全部提供商"
 }

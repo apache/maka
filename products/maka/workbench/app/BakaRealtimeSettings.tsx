@@ -34,6 +34,7 @@ import {
   protocols,
   capabilities,
   desktopControl,
+  previewRealtimeEndpoint,
   realtime as live,
   type Backend,
 } from './bakaRealtime';
@@ -78,6 +79,7 @@ export const realtimeSearch = () => [
       ...Object.values(protocols).map((p) => p.title),
       tr('Protocol'),
       tr('Model ID'),
+      tr('Realtime endpoint'),
       tr('Connection'),
       tr('Test connection and microphone'),
       tr('See screen'),
@@ -236,7 +238,9 @@ function DesktopControl() {
   );
 }
 
-function ConnectionTest(props: { manage: () => void }) {
+function ConnectionTest(props: {
+  openConnections: (mode: 'list' | 'new', backend: Backend) => void;
+}) {
   const theme = () => useResolvedTheme();
   const active = computed(() => live.session() !== null);
   const backend = computed(() => prefs().backend);
@@ -249,6 +253,32 @@ function ConnectionTest(props: { manage: () => void }) {
       : [],
   );
   const selected = () => options().find((o) => o.value === prefs().connectionId)?.value ?? null;
+  const selectedRow = () =>
+    connections.state() === 'ready'
+      ? (connections()!.find((row) => row.connectionId === selected()) ?? null)
+      : null;
+  const endpointPreview = computed(() => {
+    const row = selectedRow();
+    if (!row) return null;
+    const baseUrl = row.baseUrl?.trim() ?? '';
+    const endpoint = prefs().endpoint?.trim() ?? '';
+    if (!baseUrl && !endpoint) return null;
+    return previewRealtimeEndpoint({
+      baseUrl,
+      backend: backend(),
+      model: prefs().model,
+      screen: prefs().screen && caps[backend()].vision,
+      endpoint,
+    });
+  });
+  const endpointUrl = () => {
+    const preview = endpointPreview();
+    return preview?.kind === 'ok' ? preview.url : null;
+  };
+  const endpointError = () => {
+    const preview = endpointPreview();
+    return preview?.kind === 'error' ? preview.message : undefined;
+  };
   const latency = () => (live.error() ? null : live.state().latencyMs);
   const level = () => (active() && !live.muted() ? live.state().level : 0);
   const status = () => {
@@ -283,7 +313,7 @@ function ConnectionTest(props: { manage: () => void }) {
               <SettingsButton
                 label={tr('Manage connections')}
                 tone="quiet"
-                onPress={props.manage}
+                onPress={() => props.openConnections('list', backend())}
               />
             }
           />
@@ -296,11 +326,16 @@ function ConnectionTest(props: { manage: () => void }) {
               ? 'OpenAI · OpenAI Responses'
               : backend() === 'gemini_live'
                 ? 'Google Gemini'
-                : tr(
-                    'For a server without an API key, choose LocalAI or ModelBest and enter its URL.',
-                  )
+                : backend() === 'minicpm'
+                  ? 'ModelBest / MiniCPM-o · Chat Completions'
+                  : 'OpenAI · LocalAI · Chat Completions'
           }
-          trailing={<SettingsButton label={tr('Add a connection')} onPress={props.manage} />}
+          trailing={
+            <SettingsButton
+              label={tr('Add a connection')}
+              onPress={() => props.openConnections('new', backend())}
+            />
+          }
         />
       </If>
       <SettingsRow
@@ -315,6 +350,37 @@ function ConnectionTest(props: { manage: () => void }) {
               disabled={active()}
             />
           </View>
+        }
+      />
+      <SettingsRow
+        label={tr('Realtime endpoint')}
+        description={tr('Optional path or WebSocket URL')}
+        status={endpointError()}
+        trailing={
+          <View style={{ width: 240, flexDirection: 'row' }}>
+            <SettingsInlineInput
+              label={tr('Realtime endpoint')}
+              value={prefs().endpoint ?? ''}
+              placeholder={tr('Auto')}
+              change={(endpoint) => live.change({ endpoint })}
+              disabled={active()}
+            />
+          </View>
+        }
+        below={
+          <If when={!!endpointUrl()}>
+            <Text
+              style={{
+                fontFamily: 'monospace',
+                fontSize: theme().typography.fontSizes.secondary,
+                lineHeight: theme().terminal ? 16 : 18,
+                color: theme().surfaces.group.foregrounds.secondary,
+                marginTop: theme().terminal ? 2 : 6,
+              }}
+            >
+              {endpointUrl()!}
+            </Text>
+          </If>
         }
       />
       <SettingsRow
@@ -335,7 +401,9 @@ function ConnectionTest(props: { manage: () => void }) {
         trailing={
           <SettingsButton
             label={active() ? tr('Stop') : tr('Test connection and microphone')}
-            disabled={live.stopping() || (!active() && !selected())}
+            disabled={
+              live.stopping() || (!active() && (!selected() || endpointPreview()?.kind === 'error'))
+            }
             onPress={() => {
               if (active()) return void live.stop();
               live.start(true);
@@ -432,7 +500,15 @@ export function BakaRealtimeSettings(props: {
           />
         </SettingsAnchor>
         <If when={prefs().enabled}>
-          <ConnectionTest manage={() => parent?.openConnections?.()} />
+          <ConnectionTest
+            openConnections={(mode, backend) =>
+              parent?.openConnections?.({
+                mode,
+                realtimeBackend: backend,
+                onConnectionSaved: (connectionId) => live.change({ connectionId }),
+              })
+            }
+          />
           <If when={caps[prefs().backend].vision}>
             <SettingsSwitch
               label={tr('Allow screen access during live calls')}

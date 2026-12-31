@@ -433,30 +433,6 @@ export function isLoopbackDestination(
   return destination === 'host_loopback';
 }
 
-const IPV4_LOOPBACK_RE =
-  /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
-
-/**
- * Returns true when `baseUrl` is an HTTP(S) URL targeting the local loopback
- * interface (`localhost`, `127.0.0.0/8`, or `::1`), matching backend
- * `is_loopback_url` so keyless local endpoints can be saved and selected.
- */
-export function isLoopbackBaseUrl(baseUrl: string | null | undefined): boolean {
-  if (typeof baseUrl !== 'string') return false;
-  const trimmed = baseUrl.trim();
-  if (!trimmed) return false;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    const host = parsed.hostname.toLowerCase();
-    return (
-      host === 'localhost' || host === '::1' || host === '[::1]' || IPV4_LOOPBACK_RE.test(host)
-    );
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Progressive disclosure: show the local-connection authorization toggle only when
  * a loopback connection exists in the catalog, the pinned target is loopback, or
@@ -467,6 +443,12 @@ export function hasRelevantLoopback(status: DictationStatus | null): boolean {
   if (status.policy.allowLoopback) return true;
   if (isLoopbackDestination(status.resolved?.audioDestination)) return true;
   return status.choices.some((choice) => isLoopbackDestination(choice.audioDestination));
+}
+
+export function canAutoSelectDictationChoice(
+  choice: Pick<DictationChoice, 'apiKeyRequired' | 'hasCredential'> | null | undefined,
+): boolean {
+  return Boolean(choice && (!choice.apiKeyRequired || choice.hasCredential));
 }
 
 export function buildConnectionTarget(
@@ -1086,14 +1068,23 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
     }
   };
 
-  const enableForConnection = async (connectionId: string) => {
+  const autoSelectConnection = async (connectionId: string): Promise<boolean> => {
+    const latest = await refresh({ force: true });
+    const choice = latest?.choices.find((item) => item.basis.connectionId === connectionId);
+    if (!canAutoSelectDictationChoice(choice)) return false;
+    return (await selectConnection(connectionId)) !== null;
+  };
+
+  const enableForConnection = async (connectionId: string): Promise<boolean> => {
     await initialize();
+    const latest = await refresh({ force: true });
+    const choice = latest?.choices.find((item) => item.basis.connectionId === connectionId);
+    if (!canAutoSelectDictationChoice(choice)) return false;
     if (!enabled()) {
       await storage.setItem(prefix() + 'enabled', 'true');
       enabled.set(true);
     }
-    await refresh({ force: true });
-    await selectConnection(connectionId);
+    return (await selectConnection(connectionId)) !== null;
   };
 
   const policy = (): DictationPolicy => status()?.policy ?? emptyDictationPolicy();
@@ -1161,6 +1152,7 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
         return null;
       }),
     saveTextFields,
+    autoSelectConnection,
     enableForConnection,
     /**
      * Post-processes a raw speech-to-text transcript using the configured polish

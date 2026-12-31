@@ -636,9 +636,24 @@ export interface SettingsPageNavigation<Element = unknown> {
   secondaryAction?(): SettingsPageAction | null;
 }
 
+export type RealtimeBackendId = 'openai_live' | 'openai_realtime' | 'gemini_live' | 'minicpm';
+
+export interface OpenConnectionsOptions {
+  readonly mode?: 'list' | 'new';
+  readonly realtimeBackend?: RealtimeBackendId;
+  readonly onConnectionSaved?: (connectionId: string) => void;
+}
+
+export interface ConnectionsIntent extends OpenConnectionsOptions {
+  readonly returnToKey: string;
+}
+
 export interface SettingsPageInput<Element = unknown> {
   readonly settings?: {
     attach(navigation: SettingsPageNavigation<Element>): () => void;
-    openConnections?(): void;
+    openConnections?(options?: OpenConnectionsOptions): void;
+    connectionsIntent?(): ConnectionsIntent | null;
+    completeConnectionsIntent?(connectionId?: string): void;
+    clearConnectionsIntent?(): void;
   };
 }

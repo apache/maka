@@ -226,28 +226,42 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const openTrayMenu = signal(false);
   const openNewConnection = signal(false);
   const returnToDictation = signal(false);
+  const connectionsParent = signal<SettingsPageInput<JSX.Element>['settings'] | null>(null);
   const connections = createModelSettings(
     host,
     operations,
     active('connections'),
     undefined,
     restoredConnections,
-    localDictation()
-      ? (id) => {
-          if (!returnToDictation()) return false;
-          returnToDictation.set(false);
-          route.set(dictationRoute);
-          void (async () => {
-            try {
-              await dictationPreferences.refresh({ force: true });
-              await dictationPreferences.selectConnection(id);
-            } catch {
-              // dictationPreferences records error state internally.
-            }
-          })();
-          return true;
+    (id, info) => {
+      if (localDictation() && returnToDictation()) {
+        returnToDictation.set(false);
+        route.set(dictationRoute);
+        void (async () => {
+          try {
+            await dictationPreferences.autoSelectConnection(id);
+          } catch {
+            // dictationPreferences records error state internally.
+          }
+        })();
+        return true;
+      }
+      const parent = connectionsParent();
+      const intent = parent?.connectionsIntent?.();
+      if (info.isNew && intent?.realtimeBackend) {
+        const provider = connections
+          .providers()
+          .find((item) => sameValue(item.identity, info.provider.identity));
+        if (provider?.realtime?.includes(intent.realtimeBackend)) {
+          return () => {
+            parent?.completeConnectionsIntent?.(id);
+            connections.reset();
+          };
         }
-      : undefined,
+        parent?.clearConnectionsIntent?.();
+      }
+      return false;
+    },
     localDictation() ? dictationPreferences.enableForConnection : undefined,
   );
   const modelShares = createModelShareSettings(host, operations, active('connections'), () => {
@@ -771,6 +785,23 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
         search: () => settingsItems('connections'),
         render: (props) => {
           const openExt = signal(false);
+          const parentSettings = (props.input as SettingsPageInput<JSX.Element> | undefined)
+            ?.settings;
+          connectionsParent.set(parentSettings ?? null);
+          let consumedIntentRef: unknown = null;
+          effect(() => {
+            const intent = parentSettings?.connectionsIntent?.() ?? null;
+            if (intent && intent.mode === 'new' && intent !== consumedIntentRef) {
+              consumedIntentRef = intent;
+              openNewConnection.set(true);
+            }
+          });
+          cleanup(() => {
+            if (connectionsParent() === (parentSettings ?? null)) {
+              connectionsParent.set(null);
+            }
+            parentSettings?.clearConnectionsIntent?.();
+          });
           effect(() => {
             if (!openExt() || externalAgents.loading() || connections.loading()) return;
             untracked(() => {
@@ -854,18 +885,30 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 !!externalAgents.editor() ||
                 connections.page() !== 'connections',
               navigation: modelsOwner.navigation,
-              back: modelsOwner.back,
+              back: () => {
+                const handled = modelsOwner.back();
+                if (connections.page() === 'connections') {
+                  parentSettings?.clearConnectionsIntent?.();
+                }
+                return handled;
+              },
               revealTarget: (id) => (id === 'external-agents' && openExt.set(true), id),
               returnToRoot: () => {
                 openExt.set(false);
                 decisionModel.close();
                 externalAgents.closeEditor();
                 connections.reset();
+                parentSettings?.clearConnectionsIntent?.();
               },
               leave: (next) => {
                 openExt.set(false);
                 if (externalAgents.confirmation()) externalAgents.cancel(externalAgents.action());
-                decisionModel.leave(() => connections.leave(next));
+                decisionModel.leave(() =>
+                  connections.leave(() => {
+                    parentSettings?.clearConnectionsIntent?.();
+                    next();
+                  }),
+                );
               },
               backLabel: () => tr('Back from connection settings'),
               busy: operations.navigationBusy,
@@ -879,6 +922,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 decisionModel={decisionModel}
                 imageGeneration={imageGeneration}
                 modelShares={modelShares}
+                realtimeBackend={() =>
+                  parentSettings?.connectionsIntent?.()?.realtimeBackend ?? null
+                }
               />
             ),
           );
