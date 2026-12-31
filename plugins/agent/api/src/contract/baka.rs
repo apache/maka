@@ -706,6 +706,20 @@ pub enum RealtimeCommand {
     UserEndpoint {
         through_ms: u64,
     },
+    #[serde(rename_all = "camelCase")]
+    UserSpeechStarted {
+        turn_id: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    UserSpeechAudio {
+        turn_id: u64,
+        audio: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    UserSpeechFailed {
+        turn_id: u64,
+        reason: String,
+    },
     Interrupt,
     StopActions,
     Hangup,
@@ -714,8 +728,11 @@ pub enum RealtimeCommand {
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum RealtimeUpdate {
+    #[serde(rename_all = "camelCase")]
     Ready {
         id: uuid::Uuid,
+        #[serde(default)]
+        sidecar_user_transcript: bool,
     },
     Audio {
         data: String,

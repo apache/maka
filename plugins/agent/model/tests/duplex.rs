@@ -1594,3 +1594,26 @@ fn fc_coalesced_text_needs_the_whole_turns_audio_to_finish() {
         }
     }
 }
+
+#[test]
+fn protocol_and_adapter_user_transcript_capabilities_match() {
+    use RealtimeProtocol::*;
+    let expected = [
+        (OpenaiLive, true),
+        (OpenaiRealtime, true),
+        (GeminiLive, true),
+        (Minicpm, false),
+    ];
+    for (protocol, emits) in expected {
+        assert_eq!(protocol.emits_user_transcript(), emits);
+        for screen in [false, true] {
+            assert_eq!(
+                adapter(protocol, screen)
+                    .capabilities()
+                    .emits_user_transcript,
+                emits,
+                "protocol={protocol:?} screen={screen}"
+            );
+        }
+    }
+}

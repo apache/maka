@@ -152,6 +152,7 @@ pub(in crate::owner) async fn fixture() -> (Boundary, String, mpsc::UnboundedRec
         "minicpm".into(),
         "live".into(),
         true,
+        false,
         Default::default(),
     )
     .await
@@ -246,6 +247,7 @@ async fn realtime_desktop_follows_baka_access_when_switching_to_an_external_cli(
             "minicpm".into(),
             "live".into(),
             true,
+            false,
             Default::default(),
         )
     };
@@ -305,6 +307,7 @@ async fn realtime_desktop_requires_screen_and_settles_one_host_call_per_provider
             backend.into(),
             "live".into(),
             screen,
+            false,
             Default::default(),
         )
         .await
@@ -331,6 +334,7 @@ async fn realtime_desktop_requires_screen_and_settles_one_host_call_per_provider
         "minicpm".into(),
         "live".into(),
         true,
+        false,
         Default::default(),
     )
     .await
@@ -373,6 +377,7 @@ async fn realtime_desktop_requires_screen_and_settles_one_host_call_per_provider
         watch::channel(0).1,
         UnixMillis(0),
         mini.capabilities().context,
+        None,
     )
     .await
     .unwrap();
@@ -411,6 +416,7 @@ async fn realtime_desktop_interrupt_reaches_running_host_and_gemini() {
         "gemini_live".into(),
         "live".into(),
         true,
+        true,
         esc.clone(),
     )
     .await
@@ -447,6 +453,7 @@ async fn realtime_desktop_interrupt_reaches_running_host_and_gemini() {
         interrupt,
         UnixMillis(0),
         duplex::ContextSupport::ToolResultOnly,
+        None,
     );
     let interrupt = async {
         let (received, stop, _) = calls.recv().await.unwrap();
@@ -483,6 +490,7 @@ async fn realtime_desktop_retains_target_between_batches_and_honors_host_denial(
         &request,
         "gemini_live".into(),
         "live".into(),
+        true,
         true,
         Default::default(),
     )
@@ -533,6 +541,7 @@ async fn realtime_escape_cancels_the_whole_queued_unit_but_not_new_desktop_calls
         "minicpm".into(),
         "live".into(),
         true,
+        false,
         esc.clone(),
     )
     .await
@@ -573,6 +582,7 @@ async fn realtime_escape_cancels_the_whole_queued_unit_but_not_new_desktop_calls
         interrupt,
         UnixMillis(0),
         duplex::ContextSupport::StandaloneEvent,
+        None,
     );
     let user = async {
         let (args, stopped, _) = calls.recv().await.unwrap();

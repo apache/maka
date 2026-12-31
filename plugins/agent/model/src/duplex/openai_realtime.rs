@@ -76,6 +76,7 @@ impl RealtimeModelAdapter for OpenAiRealtime {
             vision: Vision::None,
             context: ContextSupport::ToolResultOnly,
             user_endpoint: true,
+            emits_user_transcript: RealtimeProtocol::OpenaiRealtime.emits_user_transcript(),
             silence_interval: None,
         }
     }

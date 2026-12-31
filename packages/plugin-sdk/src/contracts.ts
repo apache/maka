@@ -49491,6 +49491,10 @@ export const contracts: {
                     type: 'string',
                     format: 'uuid',
                   },
+                  sidecarUserTranscript: {
+                    type: 'boolean',
+                    default: false,
+                  },
                 },
                 additionalProperties: false,
                 required: ['kind', 'id'],
@@ -49745,6 +49749,60 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'through_ms'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'userSpeechStarted',
+                      },
+                      turnId: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'turnId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'userSpeechAudio',
+                      },
+                      turnId: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      audio: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'turnId', 'audio'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'userSpeechFailed',
+                      },
+                      turnId: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'turnId', 'reason'],
                   },
                   {
                     type: 'object',

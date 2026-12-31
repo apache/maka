@@ -73,6 +73,7 @@ impl RealtimeModelAdapter for OpenAiLive {
             vision: Vision::None,
             context: ContextSupport::Delegation,
             user_endpoint: true,
+            emits_user_transcript: RealtimeProtocol::OpenaiLive.emits_user_transcript(),
             silence_interval: None,
         }
     }
