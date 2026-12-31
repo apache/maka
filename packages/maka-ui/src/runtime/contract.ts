@@ -200,6 +200,45 @@ export function createRuntimeRegistry<T>(): RuntimeRegistry<T> {
 }
 
 /**
+ * Creates a lazy, key-cached `ResolvedTheme` reader for the standalone fallback runtime.
+ * Unlike an owner-scoped NSH `computed()`, reading the underlying reactive signals inside the
+ * returned function subscribes each caller directly to those signals so unmounting the first
+ * consumer never disposes the cached reader or freezes later consumers on a stale theme.
+ */
+export function createStandaloneThemeReader(sources: {
+  readonly colorScheme: () => string;
+  readonly reduceMotion: () => boolean;
+  readonly os: () => string;
+  readonly idiom: () => string;
+}): () => ResolvedTheme {
+  let cachedKey: string | null = null;
+  let cachedTheme: ResolvedTheme | null = null;
+  return () => {
+    const systemColorScheme = sources.colorScheme() === 'dark' ? 'dark' : 'light';
+    const reducedMotion = Boolean(sources.reduceMotion());
+    const os = sources.os();
+    const idiom = sources.idiom();
+    const key = `${systemColorScheme}|${reducedMotion ? 1 : 0}|${os}|${idiom}`;
+    if (cachedTheme !== null && key === cachedKey) {
+      return cachedTheme;
+    }
+    cachedKey = key;
+    cachedTheme = resolveTheme({
+      look: null,
+      environment: {
+        systemColorScheme,
+        os,
+        idiom,
+      },
+      accessibility: {
+        reducedMotion,
+      },
+    });
+    return cachedTheme;
+  };
+}
+
+/**
  * Builds a complete, reactive `UiRuntimeTheme` adapter from any `() => ResolvedTheme` accessor.
  * Exposes both the full `resolved()` snapshot and the reactive `colors` / `isDark` / `radius` /
  * `lineWidth` surface expected by `UiContext.ui.theme`.

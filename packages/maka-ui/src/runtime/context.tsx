@@ -17,19 +17,11 @@
  * under the License.
  */
 
-import {
-  colorScheme,
-  computed,
-  context,
-  platform,
-  reduceMotion,
-  Text,
-  type Context,
-  type JSX,
-} from 'nsh';
-import { resolveTheme, type ResolvedTheme } from '../tokens/index.ts';
+import { colorScheme, context, platform, reduceMotion, Text, type Context, type JSX } from 'nsh';
+import { type ResolvedTheme } from '../tokens/index.ts';
 import {
   createRuntimeRegistry,
+  createStandaloneThemeReader,
   createUiThemeAdapter,
   MAKA_UI_FALLBACK_RUNTIMES_KEY,
   MAKA_UI_RUNTIME_CONTEXTS_KEY,
@@ -115,19 +107,12 @@ let cachedDefaultRuntime: UiRuntimeContract<JSX.Element> | null = null;
 
 function createStandaloneFallbackRuntime(): UiRuntimeContract<JSX.Element> {
   if (cachedDefaultRuntime) return cachedDefaultRuntime;
-  const resolved = computed<ResolvedTheme>(() =>
-    resolveTheme({
-      look: null,
-      environment: {
-        systemColorScheme: colorScheme() === 'dark' ? 'dark' : 'light',
-        os: platform.os,
-        idiom: platform.idiom,
-      },
-      accessibility: {
-        reducedMotion: reduceMotion(),
-      },
-    }),
-  );
+  const resolved = createStandaloneThemeReader({
+    colorScheme,
+    reduceMotion,
+    os: () => platform.os,
+    idiom: () => platform.idiom,
+  });
   const toast = () => {};
   cachedDefaultRuntime = {
     contractVersion: UI_RUNTIME_CONTRACT_VERSION,

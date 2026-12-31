@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { mount, signal, Text, View, type JSX } from 'nsh';
+import { cleanup, mount, signal, Text, View, type JSX } from 'nsh';
 import {
   Button,
   createUiThemeAdapter,
@@ -119,7 +119,22 @@ function NestedProbe(props: { testID: string; onToastLog(msg: string): void }) {
   );
 }
 
+function StandaloneConsumer(props: { id: string; onDispose?: () => void }) {
+  if (props.onDispose) {
+    cleanup(props.onDispose);
+  }
+  return (
+    <Text testID={`standalone-${props.id}`}>
+      {`standalone-${props.id}|${useResolvedTheme().appearance}|${useResolvedTheme().reducedMotion ? 'rm' : 'motion'}`}
+    </Text>
+  );
+}
+
 mount(() => {
+  const standaloneFirstMounted = signal(false);
+  const standaloneFirstDisposed = signal(false);
+  const standalonePersistentMounted = signal(false);
+  const standaloneSecondMounted = signal(false);
   const lastToast = signal('none');
   const switchChecked = signal(false);
   const rtlSwitchChecked = signal(false);
@@ -154,110 +169,142 @@ mount(() => {
   } as unknown as UiContext<UiHost, JSX.Element>;
 
   return (
-    <MakaUiProvider runtime={outerUi}>
-      <View style={{ padding: 12, gap: 10 }}>
-        <Text testID="last-toast">{lastToast()}</Text>
-        <NestedProbe testID="outer-probe" onToastLog={() => {}} />
-        {wrapLazy(innerUi, () => (
-          <NestedProbe testID="inner-probe" onToastLog={() => {}} />
-        ))}
-        <BrowserToolCard
-          context={fakeContext}
-          uiContext={fakeContext}
-          field="result"
-          value={{ ok: true, url: 'https://example.com', title: 'Example Page' }}
-          sessionId="s1"
-          through={1}
-          tool={{
-            toolUseId: 'c1',
-            call: null,
-            result: null,
+    <View style={{ flexDirection: 'row', alignItems: 'flex-start' }}>
+      <MakaUiProvider runtime={outerUi}>
+        <View style={{ width: 520, padding: 12, gap: 10 }}>
+          <Text testID="last-toast">{lastToast()}</Text>
+          <NestedProbe testID="outer-probe" onToastLog={() => {}} />
+          {wrapLazy(innerUi, () => (
+            <NestedProbe testID="inner-probe" onToastLog={() => {}} />
+          ))}
+          <BrowserToolCard
+            context={fakeContext}
+            uiContext={fakeContext}
+            field="result"
+            value={{ ok: true, url: 'https://example.com', title: 'Example Page' }}
+            sessionId="s1"
+            through={1}
+            tool={{
+              toolUseId: 'c1',
+              call: null,
+              result: null,
+            }}
+            userScroll={() => false}
+            t={Object.assign((key: string) => key, { keywords: () => [] })}
+            openInBrowser={() => {}}
+          />
+          <Switch
+            testID="test-switch"
+            checked={switchChecked()}
+            onChange={(v) => switchChecked.set(v)}
+            label="Toggle me"
+            description="Click label to toggle"
+            thumb={
+              <View
+                testID="switch-thumb-marker"
+                style={{ width: 10, height: 10 }}
+                onPress={(e) => ltrThumbX.set(`ltrX:${Math.round(e.pagePosition.x)}`)}
+              />
+            }
+          />
+          <Text testID="switch-state">{switchChecked() ? 'on' : 'off'}</Text>
+          <Text testID="ltr-thumb-x">{ltrThumbX()}</Text>
+          {wrapLazy(rtlReducedUi, () => (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <Switch
+                testID="rtl-switch"
+                checked={rtlSwitchChecked()}
+                onChange={(v) => rtlSwitchChecked.set(v)}
+                label="RTL toggle"
+                thumb={
+                  <View
+                    testID="rtl-switch-thumb-marker"
+                    style={{ width: 10, height: 10 }}
+                    onPress={(e) => rtlThumbX.set(`rtlX:${Math.round(e.pagePosition.x)}`)}
+                  />
+                }
+              />
+              <Text testID="rtl-thumb-x">{rtlThumbX()}</Text>
+            </View>
+          ))}
+          <Select
+            testID="test-select"
+            options={[
+              { value: 'alpha', label: 'Alpha' },
+              { value: 'beta', label: 'Beta' },
+            ]}
+            value={selectedChoice()}
+            onChange={(v) => selectedChoice.set(v)}
+          />
+          <SegmentedControl
+            options={[
+              { value: 'a', label: 'Tab A', count: 3 },
+              { value: 'b', label: 'Tab B', count: 12 },
+            ]}
+            value={segment()}
+            onChange={(v) => segment.set(v)}
+          />
+          <Section title="Rows">
+            <ListRow title="Row 1" onPress={() => {}} divider />
+            <ListRow title="Delete" tone="danger" onPress={() => {}} />
+          </Section>
+          <TextField
+            label="Query"
+            value={fieldText()}
+            clearable
+            clearLabel="Clear query"
+            onChange={(v) => fieldText.set(v)}
+            onChangeEvent={() => clearEvents.set(clearEvents() + 1)}
+          />
+          <Text testID="field-state">{`${fieldText()}|${clearEvents()}`}</Text>
+          <EmptyState
+            surface="canvas"
+            title="Nothing here"
+            description="Sidebar empty"
+            actions={[
+              { label: 'Open modal', emphasis: 'quiet', onPress: () => modalOpen.set(true) },
+            ]}
+          />
+          <Text testID="modal-closed">{`closed:${modalClosed()}`}</Text>
+          <ModalDialog
+            open={modalOpen()}
+            title="Confirm"
+            backdropTestID="test-modal-scrim"
+            onClose={() => modalClosed.set(modalClosed() + 1)}
+            onCancel={() => modalOpen.set(false)}
+          >
+            <Text>Dialog body</Text>
+          </ModalDialog>
+        </View>
+      </MakaUiProvider>
+      <View
+        testID="standalone-fallback-harness"
+        style={{ flexDirection: 'column', gap: 6, padding: 12 }}
+      >
+        <View
+          testID="standalone-mount-first"
+          onPress={() => {
+            standaloneFirstMounted.set(true);
+            standalonePersistentMounted.set(true);
           }}
-          userScroll={() => false}
-          t={Object.assign((key: string) => key, { keywords: () => [] })}
-          openInBrowser={() => {}}
-        />
-        <Switch
-          testID="test-switch"
-          checked={switchChecked()}
-          onChange={(v) => switchChecked.set(v)}
-          label="Toggle me"
-          description="Click label to toggle"
-          thumb={
-            <View
-              testID="switch-thumb-marker"
-              style={{ width: 10, height: 10 }}
-              onPress={(e) => ltrThumbX.set(`ltrX:${Math.round(e.pagePosition.x)}`)}
-            />
-          }
-        />
-        <Text testID="switch-state">{switchChecked() ? 'on' : 'off'}</Text>
-        <Text testID="ltr-thumb-x">{ltrThumbX()}</Text>
-        {wrapLazy(rtlReducedUi, () => (
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-            <Switch
-              testID="rtl-switch"
-              checked={rtlSwitchChecked()}
-              onChange={(v) => rtlSwitchChecked.set(v)}
-              label="RTL toggle"
-              thumb={
-                <View
-                  testID="rtl-switch-thumb-marker"
-                  style={{ width: 10, height: 10 }}
-                  onPress={(e) => rtlThumbX.set(`rtlX:${Math.round(e.pagePosition.x)}`)}
-                />
-              }
-            />
-            <Text testID="rtl-thumb-x">{rtlThumbX()}</Text>
-          </View>
-        ))}
-        <Select
-          testID="test-select"
-          options={[
-            { value: 'alpha', label: 'Alpha' },
-            { value: 'beta', label: 'Beta' },
-          ]}
-          value={selectedChoice()}
-          onChange={(v) => selectedChoice.set(v)}
-        />
-        <SegmentedControl
-          options={[
-            { value: 'a', label: 'Tab A', count: 3 },
-            { value: 'b', label: 'Tab B', count: 12 },
-          ]}
-          value={segment()}
-          onChange={(v) => segment.set(v)}
-        />
-        <Section title="Rows">
-          <ListRow title="Row 1" onPress={() => {}} divider />
-          <ListRow title="Delete" tone="danger" onPress={() => {}} />
-        </Section>
-        <TextField
-          label="Query"
-          value={fieldText()}
-          clearable
-          clearLabel="Clear query"
-          onChange={(v) => fieldText.set(v)}
-          onChangeEvent={() => clearEvents.set(clearEvents() + 1)}
-        />
-        <Text testID="field-state">{`${fieldText()}|${clearEvents()}`}</Text>
-        <EmptyState
-          surface="canvas"
-          title="Nothing here"
-          description="Sidebar empty"
-          actions={[{ label: 'Open modal', emphasis: 'quiet', onPress: () => modalOpen.set(true) }]}
-        />
-        <Text testID="modal-closed">{`closed:${modalClosed()}`}</Text>
-        <ModalDialog
-          open={modalOpen()}
-          title="Confirm"
-          backdropTestID="test-modal-scrim"
-          onClose={() => modalClosed.set(modalClosed() + 1)}
-          onCancel={() => modalOpen.set(false)}
         >
-          <Text>Dialog body</Text>
-        </ModalDialog>
+          <Text>MountFirst</Text>
+        </View>
+        <View testID="standalone-unmount-first" onPress={() => standaloneFirstMounted.set(false)}>
+          <Text>UnmountFirst</Text>
+        </View>
+        <View testID="standalone-mount-second" onPress={() => standaloneSecondMounted.set(true)}>
+          <Text>MountSecond</Text>
+        </View>
+        <Text testID="standalone-first-disposed">
+          {standaloneFirstDisposed() ? 'first-disposed|yes' : 'first-disposed|no'}
+        </Text>
+        {standaloneFirstMounted() ? (
+          <StandaloneConsumer id="first" onDispose={() => standaloneFirstDisposed.set(true)} />
+        ) : null}
+        {standalonePersistentMounted() ? <StandaloneConsumer id="persistent" /> : null}
+        {standaloneSecondMounted() ? <StandaloneConsumer id="second" /> : null}
       </View>
-    </MakaUiProvider>
+    </View>
   );
 });
