@@ -17,8 +17,13 @@
  * under the License.
  */
 
-import { Text, View, type JSX, type ViewStyle } from 'nsh';
-import { FONT_WEIGHTS, proportionalLineHeight, type SurfaceLevel } from '../tokens/index.ts';
+import { LayoutAnimation, reduceMotion, Text, View, type JSX, type ViewStyle } from 'nsh';
+import {
+  FONT_WEIGHTS,
+  MOTION_TOKENS,
+  proportionalLineHeight,
+  type SurfaceLevel,
+} from '../tokens/index.ts';
 import { useResolvedTheme } from '../runtime/context.tsx';
 import { Button } from './Button.tsx';
 import {
@@ -28,6 +33,20 @@ import {
   resolveListRowDangerRecipe,
 } from './recipes.ts';
 import { Surface } from './Surface.tsx';
+
+/**
+ * Glides layout siblings when a disclosure section opens or folds.
+ * No-ops when reduced motion is active.
+ */
+export function animateDisclosure(): void {
+  if (!reduceMotion()) {
+    LayoutAnimation.configureNext({
+      duration: MOTION_TOKENS.collapse,
+      update: { type: 'spring', ...MOTION_TOKENS.weight },
+      delete: { type: 'easeOut', property: 'opacity', duration: MOTION_TOKENS.listExit },
+    });
+  }
+}
 
 export type DividerProps = {
   orientation?: 'horizontal' | 'vertical';

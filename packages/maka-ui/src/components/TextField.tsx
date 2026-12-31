@@ -18,11 +18,17 @@
  */
 
 import { signal, split, Text, View, type InputRef, type JSX, type ViewStyle } from 'nsh';
-import { Input as BaseInput, type InputProps as BaseInputProps } from 'nsh/base';
-import { FONT_WEIGHTS, proportionalLineHeight } from '../tokens/index.ts';
-import { useResolvedTheme, useUiShared } from '../runtime/context.tsx';
-import { IconButton } from './Button.tsx';
-import { resolveTextFieldRecipe } from './recipes.ts';
+import { Input as BaseInput, Presence, type InputProps as BaseInputProps } from 'nsh/base';
+import { FONT_WEIGHTS, PILL, proportionalLineHeight, type SurfaceLevel } from '../tokens/index.ts';
+import { UiIcon, useResolvedTheme, useUiShared } from '../runtime/context.tsx';
+import { Button, IconButton } from './Button.tsx';
+import {
+  resolveButtonRecipe,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveTextFieldRecipe,
+} from './recipes.ts';
+import { Tooltip } from './Tooltip.tsx';
 
 export type TextFieldProps = Omit<BaseInputProps, 'onChange' | 'style'> & {
   label?: string;
@@ -234,5 +240,101 @@ export function TextField(props: TextFieldProps): JSX.Element {
         </Text>
       </If>
     </View>
+  );
+}
+
+export type SearchClearButtonProps = {
+  visible: boolean;
+  label?: string;
+  size?: number;
+  compact?: boolean;
+  surface?: SurfaceLevel;
+  onPress(): void;
+};
+
+/**
+ * Search/filter clear button with Presence scale/fade and exit-window press guard.
+ * Solves its muted close icon across rest/hover/press states on the host surface.
+ */
+export function SearchClearButton(props: SearchClearButtonProps): JSX.Element {
+  const theme = () => useResolvedTheme();
+  const label = () => props.label ?? 'Clear';
+  const surface = (): SurfaceLevel => props.surface ?? 'panel';
+  const iconColor = () => {
+    const t = theme();
+    const hostSurface = t.surfaces[surface()];
+    const btnSurface = surface() === 'modal' || surface() === 'inline' ? 'panel' : surface();
+    const btn = resolveButtonRecipe(t, {
+      emphasis: 'quiet',
+      size: 'sm',
+      surface: btnSurface as 'panel' | 'group' | 'sheet' | 'floating' | 'canvas',
+    });
+    const bg = hostSurface.background;
+    return resolveReadableToneAcross(
+      hostSurface.foregrounds.muted,
+      [
+        bg,
+        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
+        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
+      ],
+      t,
+    );
+  };
+  const presenceMotion = () => {
+    const t = theme();
+    if (t.terminal || t.reducedMotion) return {};
+    return {
+      startingStyle: { opacity: 0, scale: 0.75 },
+      endingStyle: { opacity: 0, scale: 0.75 },
+      style: {
+        transition: `opacity ${t.motion.indicatorIn}ms ${t.motion.easeOut}, transform ${t.motion.indicatorIn}ms ${t.motion.easeOut}`,
+      },
+    };
+  };
+  const buttonSurface = () => {
+    const s = surface();
+    return (s === 'modal' || s === 'inline' ? 'panel' : s) as
+      | 'panel'
+      | 'group'
+      | 'sheet'
+      | 'floating'
+      | 'canvas';
+  };
+  return (
+    <Presence
+      when={props.visible}
+      startingStyle={presenceMotion().startingStyle}
+      endingStyle={presenceMotion().endingStyle}
+      style={[
+        { flexShrink: 0, pointerEvents: props.visible ? 'auto' : 'none' },
+        presenceMotion().style,
+      ]}
+    >
+      <Button
+        emphasis="quiet"
+        size="sm"
+        surface={buttonSurface()}
+        pressScale="icon"
+        accessibilityLabel={label()}
+        tooltip={<Tooltip content={label()} />}
+        disabled={!props.visible}
+        onPress={() => {
+          if (props.visible) props.onPress();
+        }}
+        style={{
+          width: props.compact ? 20 : 24,
+          height: props.compact ? 20 : 24,
+          minHeight: props.compact ? 20 : 24,
+          paddingHorizontal: 0,
+          paddingVertical: 0,
+          borderRadius: theme().terminal ? 0 : PILL,
+          alignItems: 'center',
+          justifyContent: 'center',
+          flexShrink: 0,
+        }}
+      >
+        <UiIcon name="close" size={props.size ?? 12} color={iconColor} />
+      </Button>
+    </Presence>
   );
 }

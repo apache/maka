@@ -28,28 +28,25 @@ import { recentRoleSlugs, type RoleSummary } from './roleSettingsState';
 import { useToolbarCompact } from './composerToolbar';
 import {
   Button,
-  C,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   PILL,
-  captionTextStyle,
-  composerIconSlot,
-  composerToolbarChevronSize,
-  composerToolbarControlStyle,
-  composerToolbarIconSize,
-  controlDisabledStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  fontSizes,
-  fontWeights,
-  isTouchIdiom,
-  lineWidth,
-  menuDetailTextStyle,
-  menuLabelStyle,
-  menuRowHoverStyle,
-  menuRowStyle,
-  menuSeparatorStyle,
-  radius,
-  textTooltip,
-} from './ui';
+  Tooltip,
+  dropdownMotionConfig,
+  lookRadius,
+  resolveButtonRecipe,
+  resolveComposerToolbarControlStyle,
+  resolveFloatingSurfaceStyle,
+  resolveMenuDetailTextStyle,
+  resolveMenuLabelStyle,
+  resolveMenuRowStyle,
+  resolveMenuSeparatorStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadableToneForeground,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
 
 function roleReason(role: RoleSummary): string | null {
   switch (role.availability.kind) {
@@ -209,10 +206,75 @@ export function RoleSelect(props: {
   const previewRole = () => hovered() ?? props.selected() ?? visibleRoles()[0] ?? null;
   const widePreview = () => windowSize().width >= 680;
   const showPreview = () => widePreview() && Boolean(previewRole());
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
   const current = () => props.selected();
   const iconOnly = () => useToolbarCompact();
   const maxPopupHeight = () => Math.min(380, Math.max(0, windowSize().height - 32));
-  const previewMinHeight = () => Math.min(218, Math.max(0, maxPopupHeight() - 8 - lineWidth() * 2));
+  const previewMinHeight = () =>
+    Math.min(218, Math.max(0, maxPopupHeight() - 8 - theme().geometry.lineWidth * 2));
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const toolbarIconSize = () => (theme().terminal || shared.isTouchIdiom() ? 16 : 14);
+  const toolbarChevronSize = () => (theme().terminal ? 16 : 12);
+  const iconSlotSize = () => (theme().terminal ? 32 : shared.isTouchIdiom() ? 34 : 28);
+  const triggerBackdrops = () => {
+    const t = theme();
+    const sheetBg = t.surfaces.sheet.background;
+    const panelBg = t.surfaces.panel.background;
+    const btn = resolveButtonRecipe(t, { emphasis: 'quiet', size: 'sm', surface: 'sheet' });
+    return [
+      sheetBg,
+      resolveOpaqueLayer(btn.hoverBackgroundColor, sheetBg),
+      resolveOpaqueLayer(btn.pressBackgroundColor, sheetBg),
+      panelBg,
+      resolveOpaqueLayer(t.surfaces.panel.states.hover, panelBg),
+      resolveOpaqueLayer(t.surfaces.panel.states.press, panelBg),
+    ];
+  };
+  const triggerFg = (role: 'text' | 'muted' | 'accentText') => {
+    const t = theme();
+    return resolveReadableToneAcross(t.colors[role], triggerBackdrops(), t);
+  };
+  const menuRowFg = (
+    role: 'text' | 'secondary' | 'muted' | 'accentText' | 'warning',
+    selected: boolean,
+  ) => {
+    const t = theme();
+    const bg = t.surfaces.floating.background;
+    const btn = resolveButtonRecipe(t, {
+      emphasis: 'quiet',
+      size: 'sm',
+      surface: 'floating',
+      selected,
+    });
+    const base = role === 'warning' ? t.colors.warning : t.surfaces.floating.foregrounds[role];
+    return resolveReadableToneAcross(
+      base,
+      [
+        resolveOpaqueLayer(btn.backgroundColor, bg),
+        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
+        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
+      ],
+      t,
+    );
+  };
+  const floatingFg = (role: 'text' | 'secondary' | 'muted') => {
+    const t = theme();
+    return resolveReadableToneForeground(
+      t.surfaces.floating.foregrounds[role],
+      t.surfaces.floating.background,
+      t,
+    );
+  };
+  const triggerTooltip = () =>
+    open()
+      ? undefined
+      : current()
+        ? `${tr('Role')}: ${current()!.name} · ${backendSummary(current()!)}`
+        : tr('Choose a role');
 
   const renderRoleRow = (role: RoleSummary) => {
     const unavailable = role.availability.kind !== 'available';
@@ -220,6 +282,9 @@ export function RoleSelect(props: {
     const reason = roleReason(role);
     return (
       <Button
+        emphasis="quiet"
+        size="sm"
+        surface="floating"
         accessibilityLabel={role.name}
         disabled={unavailable}
         selected={isSelected}
@@ -229,29 +294,34 @@ export function RoleSelect(props: {
           open.set(false);
         }}
         style={{
-          ...menuRowStyle(),
-          minHeight: platform.idiom === 'terminal' ? 16 : isTouchIdiom() ? 36 : 30,
-          paddingVertical: platform.idiom === 'terminal' ? 0 : 4,
-          borderRadius: radius(8),
+          ...resolveMenuRowStyle(theme()),
+          minHeight: theme().terminal ? 16 : shared.isTouchIdiom() ? 36 : 30,
+          paddingVertical: theme().terminal ? 0 : 4,
+          borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
           flexDirection: 'row',
           alignItems: 'center',
           gap: 8,
         }}
-        focusVisibleStyle={menuRowHoverStyle()}
-        disabledStyle={controlDisabledStyle}
+        focusVisibleStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
       >
         <Icon
           name="bot"
           size={14}
-          color={unavailable ? C.muted : isSelected ? C.accentText : C.secondary}
+          color={
+            unavailable
+              ? menuRowFg('muted', isSelected)
+              : isSelected
+                ? menuRowFg('accentText', true)
+                : menuRowFg('secondary', false)
+          }
         />
         <View style={{ flex: 1, minWidth: 0 }}>
           <Text
             style={[
               {
-                ...captionTextStyle,
-                color: unavailable ? C.muted : C.text,
-                fontWeight: isSelected ? fontWeights.medium : fontWeights.regular,
+                ...captionStyle(),
+                color: unavailable ? menuRowFg('muted', isSelected) : menuRowFg('text', isSelected),
+                fontWeight: isSelected ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
               },
               { numberOfLines: 1, textOverflow: 'ellipsis' },
             ]}
@@ -261,7 +331,11 @@ export function RoleSelect(props: {
           <If when={!!reason}>
             <Text
               style={[
-                { fontSize: fontSizes.caption, lineHeight: 15, color: C.warning },
+                {
+                  fontSize: FONT_SIZES.caption,
+                  lineHeight: 15,
+                  color: menuRowFg('warning', isSelected),
+                },
                 { numberOfLines: 1 },
               ]}
             >
@@ -270,7 +344,7 @@ export function RoleSelect(props: {
           </If>
         </View>
         <If when={isSelected}>
-          <Icon name="check" size={14} color={C.accentText} />
+          <Icon name="check" size={14} color={menuRowFg('accentText', true)} />
         </If>
       </Button>
     );
@@ -288,7 +362,7 @@ export function RoleSelect(props: {
       align="end"
       offset={8}
       margin={8}
-      {...dropdownMotionProps('top', 'end')}
+      {...dropdownMotionConfig(theme(), 'top', 'end')}
       style={{
         minWidth: 0,
         flexShrink: iconOnly() ? 0 : 1,
@@ -296,45 +370,51 @@ export function RoleSelect(props: {
         alignItems: 'flex-end',
       }}
       popupStyle={{
-        ...floatingStyle(),
+        ...resolveFloatingSurfaceStyle(theme()),
         width: Math.min(showPreview() ? 520 : 280, Math.max(0, windowSize().width - 16)),
         maxHeight: maxPopupHeight(),
       }}
       trigger={
         <Button
+          emphasis="quiet"
+          size="sm"
+          surface="sheet"
           accessibilityLabel={current() ? `${tr('Role')}: ${current()!.name}` : tr('Role')}
-          tooltip={textTooltip(() =>
-            open()
-              ? undefined
-              : current()
-                ? `${tr('Role')}: ${current()!.name} · ${backendSummary(current()!)}`
-                : tr('Choose a role'),
-          )}
+          tooltip={<Tooltip content={triggerTooltip()} />}
           disabled={props.disabled?.()}
           style={
             iconOnly()
-              ? { ...composerIconSlot, borderRadius: radius(PILL) }
+              ? {
+                  width: iconSlotSize(),
+                  height: iconSlotSize(),
+                  minHeight: iconSlotSize(),
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
+                  flexShrink: 0,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
+                }
               : {
-                  ...composerToolbarControlStyle(),
+                  ...resolveComposerToolbarControlStyle(theme(), { touch: shared.isTouchIdiom() }),
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 5,
                   maxWidth: 180,
                 }
           }
-          disabledStyle={controlDisabledStyle}
         >
           <Icon
             name="bot"
-            size={composerToolbarIconSize}
-            color={current() ? C.accentText : C.muted}
+            size={toolbarIconSize()}
+            color={current() ? triggerFg('accentText') : triggerFg('muted')}
           />
           <If when={!iconOnly()}>
             <Text
               style={[
                 {
-                  ...captionTextStyle,
-                  color: current() ? C.text : C.muted,
+                  ...captionStyle(),
+                  color: current() ? triggerFg('text') : triggerFg('muted'),
                   flexShrink: 1,
                   minWidth: 0,
                 },
@@ -345,7 +425,7 @@ export function RoleSelect(props: {
             </Text>
           </If>
           <If when={!iconOnly()}>
-            <Icon name="down" size={composerToolbarChevronSize} color={C.muted} />
+            <Icon name="down" size={toolbarChevronSize()} color={triggerFg('muted')} />
           </If>
         </Button>
       }
@@ -356,25 +436,28 @@ export function RoleSelect(props: {
             <View style={{ gap: 2 }}>
               <If when={!!current()}>
                 <Button
+                  emphasis="quiet"
+                  size="sm"
+                  surface="floating"
                   accessibilityLabel={tr('No role')}
                   onPress={() => {
                     props.clear();
                     open.set(false);
                   }}
                   style={{
-                    ...menuRowStyle(),
-                    minHeight: platform.idiom === 'terminal' ? 16 : isTouchIdiom() ? 36 : 30,
-                    paddingVertical: platform.idiom === 'terminal' ? 0 : 4,
-                    borderRadius: radius(8),
+                    ...resolveMenuRowStyle(theme()),
+                    minHeight: theme().terminal ? 16 : shared.isTouchIdiom() ? 36 : 30,
+                    paddingVertical: theme().terminal ? 0 : 4,
+                    borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
                   }}
-                  focusVisibleStyle={menuRowHoverStyle()}
+                  focusVisibleStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
                 >
                   <Text
                     style={[
                       {
-                        fontSize: fontSizes.small,
-                        lineHeight: platform.idiom === 'terminal' ? 16 : 18,
-                        color: C.secondary,
+                        fontSize: FONT_SIZES.small,
+                        lineHeight: theme().terminal ? 16 : 18,
+                        color: menuRowFg('secondary', false),
                         flex: 1,
                         minWidth: 0,
                       },
@@ -384,16 +467,16 @@ export function RoleSelect(props: {
                     {tr('None (keep settings)')}
                   </Text>
                 </Button>
-                <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
+                <View style={[resolveMenuSeparatorStyle(theme()), { pointerEvents: 'none' }]} />
               </If>
 
               <If when={recentRoles().length > 0}>
-                <Text style={menuLabelStyle()}>{tr('Recently used')}</Text>
+                <Text style={resolveMenuLabelStyle(theme())}>{tr('Recently used')}</Text>
                 <Each of={recentRoles()} key={(r) => `recent:${r.location}:${r.slug}`}>
                   {(r) => renderRoleRow(r())}
                 </Each>
                 <If when={otherRoles().length > 0}>
-                  <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
+                  <View style={[resolveMenuSeparatorStyle(theme()), { pointerEvents: 'none' }]} />
                 </If>
               </If>
 
@@ -404,8 +487,8 @@ export function RoleSelect(props: {
               <If when={visibleRoles().length === 0}>
                 <Text
                   style={{
-                    ...menuDetailTextStyle,
-                    color: C.muted,
+                    ...resolveMenuDetailTextStyle(theme()),
+                    color: floatingFg('muted'),
                     paddingHorizontal: 8,
                     paddingVertical: 10,
                   }}
@@ -416,31 +499,34 @@ export function RoleSelect(props: {
             </View>
           </Scroll>
           <If when={props.createFromCurrent}>
-            <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
+            <View style={[resolveMenuSeparatorStyle(theme()), { pointerEvents: 'none' }]} />
             <Button
+              emphasis="quiet"
+              size="sm"
+              surface="floating"
               accessibilityLabel={tr('New role from current settings')}
               onPress={() => {
                 open.set(false);
                 props.createFromCurrent?.();
               }}
               style={{
-                ...menuRowStyle(),
-                minHeight: platform.idiom === 'terminal' ? 16 : isTouchIdiom() ? 36 : 30,
-                paddingVertical: platform.idiom === 'terminal' ? 0 : 4,
-                borderRadius: radius(8),
+                ...resolveMenuRowStyle(theme()),
+                minHeight: theme().terminal ? 16 : shared.isTouchIdiom() ? 36 : 30,
+                paddingVertical: theme().terminal ? 0 : 4,
+                borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 6,
               }}
-              focusVisibleStyle={menuRowHoverStyle()}
+              focusVisibleStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
             >
-              <Icon name="plus" size={13} color={C.muted} />
+              <Icon name="plus" size={13} color={menuRowFg('muted', false)} />
               <Text
                 style={[
                   {
-                    fontSize: fontSizes.small,
-                    lineHeight: platform.idiom === 'terminal' ? 16 : 18,
-                    color: C.secondary,
+                    fontSize: FONT_SIZES.small,
+                    lineHeight: theme().terminal ? 16 : 18,
+                    color: menuRowFg('secondary', false),
                     flex: 1,
                     minWidth: 0,
                   },
@@ -456,8 +542,8 @@ export function RoleSelect(props: {
         <If when={showPreview()}>
           <View
             style={{
-              width: lineWidth(),
-              backgroundColor: C.lineSoft,
+              width: theme().geometry.lineWidth,
+              backgroundColor: theme().colors.lineSoft,
               marginVertical: 4,
               pointerEvents: 'none',
             }}
@@ -465,12 +551,9 @@ export function RoleSelect(props: {
           <View
             style={{
               position: 'relative',
-              width: 224,
-              flexShrink: 0,
+              width: 232,
               minHeight: previewMinHeight(),
-              ...(platform.idiom === 'terminal'
-                ? {}
-                : { backgroundColor: C.card, borderRadius: radius(8) }),
+              flexShrink: 0,
             }}
           >
             <Each of={previewRole() ? [previewRole()!] : []} key={(r) => `${r.location}:${r.slug}`}>
@@ -480,23 +563,29 @@ export function RoleSelect(props: {
                     <View style={{ gap: 2 }}>
                       <Text
                         style={{
-                          ...captionTextStyle,
-                          fontWeight: fontWeights.medium,
-                          color: C.text,
+                          ...captionStyle(),
+                          fontWeight: FONT_WEIGHTS.medium,
+                          color: floatingFg('text'),
                         }}
                       >
                         {r().name}
                       </Text>
-                      <Text style={{ fontSize: fontSizes.caption, lineHeight: 15, color: C.muted }}>
+                      <Text
+                        style={{
+                          fontSize: FONT_SIZES.caption,
+                          lineHeight: 15,
+                          color: floatingFg('muted'),
+                        }}
+                      >
                         @{r().slug} · {r().scope === 'project' ? tr('Project') : tr('Personal')}
                       </Text>
                     </View>
                     <If when={!!r().description}>
                       <Text
                         style={{
-                          fontSize: fontSizes.small,
+                          fontSize: FONT_SIZES.small,
                           lineHeight: 17,
-                          color: C.secondary,
+                          color: floatingFg('secondary'),
                         }}
                       >
                         {r().description}
@@ -506,47 +595,65 @@ export function RoleSelect(props: {
                       style={{
                         gap: 4,
                         paddingTop: 6,
-                        borderTopWidth: lineWidth(),
-                        borderTopColor: C.lineSoft,
+                        borderTopWidth: theme().geometry.lineWidth,
+                        borderTopColor: theme().colors.lineSoft,
                       }}
                     >
                       <View style={{ gap: 1 }}>
-                        <Text style={{ fontSize: fontSizes.micro, lineHeight: 14, color: C.muted }}>
+                        <Text
+                          style={{
+                            fontSize: FONT_SIZES.micro,
+                            lineHeight: 14,
+                            color: floatingFg('muted'),
+                          }}
+                        >
                           {tr('Model')}
                         </Text>
                         <Text
                           style={{
-                            fontSize: fontSizes.caption,
+                            fontSize: FONT_SIZES.caption,
                             lineHeight: 15,
-                            color: C.secondary,
+                            color: floatingFg('secondary'),
                           }}
                         >
                           {backendSummary(r())}
                         </Text>
                       </View>
                       <View style={{ gap: 1 }}>
-                        <Text style={{ fontSize: fontSizes.micro, lineHeight: 14, color: C.muted }}>
+                        <Text
+                          style={{
+                            fontSize: FONT_SIZES.micro,
+                            lineHeight: 14,
+                            color: floatingFg('muted'),
+                          }}
+                        >
                           {tr('Permissions')}
                         </Text>
                         <Text
                           style={{
-                            fontSize: fontSizes.caption,
+                            fontSize: FONT_SIZES.caption,
                             lineHeight: 15,
-                            color: C.secondary,
+                            color: floatingFg('secondary'),
                           }}
                         >
                           {permissionSummary(r())}
                         </Text>
                       </View>
                       <View style={{ gap: 1 }}>
-                        <Text style={{ fontSize: fontSizes.micro, lineHeight: 14, color: C.muted }}>
+                        <Text
+                          style={{
+                            fontSize: FONT_SIZES.micro,
+                            lineHeight: 14,
+                            color: floatingFg('muted'),
+                          }}
+                        >
                           {tr('Workspace')}
                         </Text>
                         <Text
                           style={{
-                            fontSize: fontSizes.caption,
+                            fontSize: FONT_SIZES.caption,
                             lineHeight: 15,
-                            color: C.secondary,
+                            color: floatingFg('secondary'),
                           }}
                         >
                           {r().workspace === 'worktree' ? tr('Worktree') : tr('Same directory')}
@@ -555,15 +662,19 @@ export function RoleSelect(props: {
                       <If when={(r().skills?.length ?? 0) > 0}>
                         <View style={{ gap: 1 }}>
                           <Text
-                            style={{ fontSize: fontSizes.micro, lineHeight: 14, color: C.muted }}
+                            style={{
+                              fontSize: FONT_SIZES.micro,
+                              lineHeight: 14,
+                              color: floatingFg('muted'),
+                            }}
                           >
                             {tr('Skills')}
                           </Text>
                           <Text
                             style={{
-                              fontSize: fontSizes.caption,
+                              fontSize: FONT_SIZES.caption,
                               lineHeight: 15,
-                              color: C.secondary,
+                              color: floatingFg('secondary'),
                             }}
                           >
                             {(r().skills ?? []).join(', ')}

@@ -51,9 +51,13 @@ import {
   resolveReadableToneAcross,
   resolveReadableToneForeground,
   resolveSegmentedRecipe,
+  resolveMenuLabelStyle,
+  resolveSectionHeaderStyle,
   resolveSelectedRowStyle,
   resolveSheetStyle,
+  resolveSidebarSelectedRowStyle,
   resolveStatusDotColor,
+  sidebarSelectedUsesSheet,
   resolveSurfaceStatusForeground,
   resolveSurfaceStyle,
   resolveSwitchRecipe,
@@ -1609,6 +1613,335 @@ test('PR 10 Wave 6 contrast matrix holds across all 40 themes (36 built-in + 4 P
       assert.ok(
         contrast(pendingDismissFg, bg) >= minText,
         `${label}: PendingMessage/FinalActions muted icon below ${minText}`,
+      );
+    }
+  }
+});
+
+test('PR 11 Wave 7 contrast matrix passes WCAG AA (>=4.5:1) / HC (>=7.0:1) across all 40 themes (36 built-in + 4 Paper Light dark sidebars)', () => {
+  const themes = [
+    ...allBuiltInThemes(),
+    ...['#101010', '#333333'].flatMap((sidebarHex) =>
+      [false, true].map((highContrast) => ({
+        label: `paper-light-sidebar(${sidebarHex})/${highContrast ? 'hc' : 'std'}`,
+        theme: resolveTheme({
+          look: { ...presetLooks.paper, sidebar: sidebarHex },
+          environment: {
+            systemColorScheme: 'light',
+            colorSchemePreference: 'light',
+            os: 'macos',
+            idiom: 'desktop',
+          },
+          accessibility: { highContrast },
+        }),
+      })),
+    ),
+  ];
+  assert.equal(themes.length, 40);
+
+  for (const { label, theme } of themes) {
+    const minText = theme.highContrast ? 7.0 : 4.5;
+    const minUi = theme.highContrast ? 4.5 : 3.0;
+    const panelBg = theme.surfaces.panel.background;
+    const groupBg = theme.surfaces.group.background;
+    const sheetBg = theme.surfaces.sheet.background;
+    const floatingBg = theme.surfaces.floating.background;
+    const modalBg = theme.surfaces.modal.background;
+    const canvasBg = theme.surfaces.canvas.background;
+    const raisedBg = theme.colors.raised;
+
+    // 1. BakaTaskBoard compact sidebar rows (canvas unselected + sheet/canvas selected polarity isolation)
+    const canvasSelectedBg = resolveOpaqueLayer(theme.surfaces.canvas.states.selected, canvasBg);
+    const canvasHoverBg = resolveOpaqueLayer(theme.surfaces.canvas.states.hover, canvasBg);
+    const canvasPressBg = resolveOpaqueLayer(theme.surfaces.canvas.states.press, canvasBg);
+    for (const [roleName, base] of [
+      ['text', theme.surfaces.canvas.foregrounds.text],
+      ['secondary', theme.surfaces.canvas.foregrounds.secondary],
+      ['muted', theme.surfaces.canvas.foregrounds.muted],
+      ['warning', theme.colors.warning],
+    ]) {
+      const solved = resolveReadableToneAcross(
+        base,
+        [canvasBg, canvasSelectedBg, canvasHoverBg, canvasPressBg],
+        theme,
+      );
+      for (const bg of [canvasBg, canvasSelectedBg, canvasHoverBg, canvasPressBg]) {
+        assert.ok(
+          contrast(solved, bg) >= minText,
+          `${label}: BakaTaskBoard compact sidebar ${roleName} below ${minText}`,
+        );
+      }
+    }
+    const sbSel = resolveSidebarSelectedRowStyle(theme);
+    const sbSelBg = resolveOpaqueLayer(sbSel.backgroundColor, canvasBg);
+    const sbSelFgs = sidebarSelectedUsesSheet(theme)
+      ? theme.surfaces.sheet.foregrounds
+      : theme.surfaces.canvas.foregrounds;
+    const sbSelHover = layeredColor(
+      sbSelBg,
+      sbSelFgs.text,
+      'hover',
+      theme.dark,
+      theme.highContrast,
+    );
+    const sbSelPress = layeredColor(
+      sbSelBg,
+      sbSelFgs.text,
+      'press',
+      theme.dark,
+      theme.highContrast,
+    );
+    for (const [roleName, base] of [
+      ['text', sbSelFgs.text],
+      ['secondary', sbSelFgs.secondary],
+      ['muted', sbSelFgs.muted],
+      ['warning', theme.colors.warning],
+    ]) {
+      const solved = resolveReadableToneAcross(base, [sbSelBg, sbSelHover, sbSelPress], theme);
+      for (const bg of [sbSelBg, sbSelHover, sbSelPress]) {
+        assert.ok(
+          contrast(solved, bg) >= minText,
+          `${label}: BakaTaskBoard selected sidebar row ${roleName} below ${minText}`,
+        );
+      }
+    }
+
+    // 2. BakaTaskBoard sidebar boardButton (quiet on canvas, selected & unselected)
+    for (const selected of [false, true]) {
+      const btn = resolveButtonRecipe(theme, {
+        emphasis: 'quiet',
+        size: 'sm',
+        surface: 'canvas',
+        selected,
+      });
+      const bgs = [
+        resolveOpaqueLayer(btn.backgroundColor, canvasBg),
+        resolveOpaqueLayer(btn.hoverBackgroundColor, canvasBg),
+        resolveOpaqueLayer(btn.pressBackgroundColor, canvasBg),
+      ];
+      const base = selected
+        ? theme.surfaces.canvas.foregrounds.accentText
+        : theme.surfaces.canvas.foregrounds.muted;
+      const solved = resolveReadableToneAcross(base, bgs, theme);
+      for (const bg of bgs) {
+        assert.ok(
+          contrast(solved, bg) >= minText,
+          `${label}: BakaTaskBoard boardButton (selected=${selected}) below ${minText}`,
+        );
+      }
+    }
+
+    // 3. BakaComposerActions (raised fill) & BakaWorkerPills (group fill) pills across rest/hover/press
+    for (const [compName, fill] of [
+      ['BakaComposerActions', raisedBg],
+      ['BakaWorkerPills', groupBg],
+    ]) {
+      const hover = layeredColor(fill, theme.colors.text, 'hover', theme.dark, theme.highContrast);
+      const press = layeredColor(fill, theme.colors.text, 'press', theme.dark, theme.highContrast);
+      const bgs = [fill, hover, press];
+      for (const [roleName, base] of [
+        ['text', theme.colors.text],
+        ['secondary', theme.colors.secondary],
+        ['accentText', theme.colors.accentText],
+        ['warning', theme.colors.warning],
+        ['danger', theme.colors.danger],
+      ]) {
+        const solved = resolveReadableToneAcross(base, bgs, theme);
+        for (const bg of bgs) {
+          assert.ok(
+            contrast(solved, bg) >= minText,
+            `${label}: ${compName} ${roleName} below ${minText}`,
+          );
+        }
+      }
+    }
+
+    // 4. CollapsedBakaNeedsYou (warning on quiet panel button) & ComposerDetails BakaChoiceViewportStrip confirmDismiss
+    const panelQuiet = resolveButtonRecipe(theme, {
+      emphasis: 'quiet',
+      size: 'sm',
+      surface: 'panel',
+    });
+    const panelQuietBgs = [
+      panelBg,
+      resolveOpaqueLayer(panelQuiet.hoverBackgroundColor, panelBg),
+      resolveOpaqueLayer(panelQuiet.pressBackgroundColor, panelBg),
+    ];
+    const needsYouFg = resolveReadableToneAcross(theme.colors.warning, panelQuietBgs, theme);
+    for (const bg of panelQuietBgs) {
+      assert.ok(
+        contrast(needsYouFg, bg) >= minText,
+        `${label}: CollapsedBakaNeedsYou warning below ${minText}`,
+      );
+    }
+    const dismissBgs = [
+      resolveOpaqueLayer(withAlpha(theme.colors.danger, theme.dark ? 0.18 : 0.1), groupBg),
+      resolveOpaqueLayer(withAlpha(theme.colors.danger, theme.dark ? 0.26 : 0.16), groupBg),
+      resolveOpaqueLayer(withAlpha(theme.colors.danger, theme.dark ? 0.32 : 0.22), groupBg),
+    ];
+    const dismissFg = resolveReadableToneAcross(theme.colors.danger, dismissBgs, theme);
+    for (const bg of dismissBgs) {
+      assert.ok(
+        contrast(dismissFg, bg) >= minText,
+        `${label}: BakaChoiceViewportStrip confirmDismiss danger below ${minText}`,
+      );
+    }
+
+    // 5. SessionPermissionsSelect / RoleSelect / ComposerUsageLimits composer toolbar triggers (sheet & panel quiet)
+    const sheetQuiet = resolveButtonRecipe(theme, {
+      emphasis: 'quiet',
+      size: 'sm',
+      surface: 'sheet',
+    });
+    const toolbarBgs = [
+      sheetBg,
+      resolveOpaqueLayer(sheetQuiet.hoverBackgroundColor, sheetBg),
+      resolveOpaqueLayer(sheetQuiet.pressBackgroundColor, sheetBg),
+      panelBg,
+      resolveOpaqueLayer(theme.surfaces.panel.states.hover, panelBg),
+      resolveOpaqueLayer(theme.surfaces.panel.states.press, panelBg),
+    ];
+    for (const [roleName, base] of [
+      ['text', theme.colors.text],
+      ['secondary', theme.colors.secondary],
+      ['muted', theme.colors.muted],
+      ['accentText', theme.colors.accentText],
+      ['warning', theme.colors.warning],
+      ['danger', theme.colors.danger],
+    ]) {
+      const solved = resolveReadableToneAcross(base, toolbarBgs, theme);
+      for (const bg of toolbarBgs) {
+        assert.ok(
+          contrast(solved, bg) >= minText,
+          `${label}: Composer toolbar trigger ${roleName} below ${minText}`,
+        );
+      }
+    }
+
+    // 6. Floating menu headers, rows & destructive items (SessionPermissionsSelect, RoleSelect, SessionFamily, CompactStageHeader, ProjectActions)
+    const menuLabel = resolveMenuLabelStyle(theme);
+    assert.ok(
+      contrast(menuLabel.color, floatingBg) >= minText,
+      `${label}: resolveMenuLabelStyle contrast below ${minText}`,
+    );
+    const sectionGroup = resolveSectionHeaderStyle(theme, 'group');
+    assert.ok(
+      contrast(sectionGroup.color, groupBg) >= minText,
+      `${label}: resolveSectionHeaderStyle(group) contrast below ${minText}`,
+    );
+    const sectionPanel = resolveSectionHeaderStyle(theme, 'panel');
+    assert.ok(
+      contrast(sectionPanel.color, panelBg) >= minText,
+      `${label}: resolveSectionHeaderStyle(panel) contrast below ${minText}`,
+    );
+    const floatingSel = resolveOpaqueLayer(
+      resolveSelectedRowStyle(theme, 'floating').backgroundColor,
+      floatingBg,
+    );
+    const floatingHover = resolveOpaqueLayer(theme.surfaces.floating.states.hover, floatingBg);
+    const floatingPress = resolveOpaqueLayer(theme.surfaces.floating.states.press, floatingBg);
+    for (const [roleName, base] of [
+      ['text', theme.surfaces.floating.foregrounds.text],
+      ['secondary', theme.surfaces.floating.foregrounds.secondary],
+      ['muted', theme.surfaces.floating.foregrounds.muted],
+      ['accentText', theme.surfaces.floating.foregrounds.accentText],
+      ['warning', theme.colors.warning],
+    ]) {
+      const solved = resolveReadableToneAcross(
+        base,
+        [floatingBg, floatingSel, floatingHover, floatingPress],
+        theme,
+      );
+      for (const bg of [floatingBg, floatingSel, floatingHover, floatingPress]) {
+        assert.ok(
+          contrast(solved, bg) >= minText,
+          `${label}: Floating menu row ${roleName} below ${minText}`,
+        );
+      }
+    }
+
+    // 7. StageLaunchpad sheet cards & ResourcePane active tabs (sheet & group layered hover/press)
+    for (const [surfName, bg] of [
+      ['StageLaunchpad sheet card', sheetBg],
+      ['ResourcePane active tab', groupBg],
+    ]) {
+      const hover = layeredColor(bg, theme.colors.text, 'hover', theme.dark, theme.highContrast);
+      const press = layeredColor(bg, theme.colors.text, 'press', theme.dark, theme.highContrast);
+      for (const [roleName, base] of [
+        ['text', theme.colors.text],
+        ['secondary', theme.colors.secondary],
+        ['muted', theme.colors.muted],
+        ['accentText', theme.colors.accentText],
+        ['success', theme.colors.success],
+      ]) {
+        const solved = resolveReadableToneAcross(base, [bg, hover, press], theme);
+        for (const stateBg of [bg, hover, press]) {
+          assert.ok(
+            contrast(solved, stateBg) >= minText,
+            `${label}: ${surfName} ${roleName} below ${minText}`,
+          );
+        }
+      }
+    }
+
+    // 8. StageFloatingComposer primary send & subtle idle button + SessionActions/SessionTree/SessionSystemPrompt modal danger
+    const stageSend = resolveButtonRecipe(theme, {
+      emphasis: 'primary',
+      size: 'sm',
+      surface: 'floating',
+    });
+    assert.ok(
+      contrast(stageSend.foregroundColor, stageSend.backgroundColor) >= 4.5,
+      `${label}: StageFloatingComposer primary send icon below 4.5`,
+    );
+    const modalDanger = resolveSurfaceStatusForeground(theme, 'modal', 'danger');
+    assert.ok(
+      contrast(modalDanger, modalBg) >= minText,
+      `${label}: Session modal danger below ${minText}`,
+    );
+    const floatingDanger = resolveSurfaceStatusForeground(theme, 'floating', 'danger');
+    assert.ok(
+      contrast(floatingDanger, floatingBg) >= minText,
+      `${label}: SessionPermissionsSelect floating danger below ${minText}`,
+    );
+
+    // 9. Status dots on floating & panel surfaces (BakaCapsule OnlineDot, ResourcePane terminal attention dot)
+    for (const [surf, tone] of [
+      ['floating', 'success'],
+      ['floating', 'accent'],
+      ['panel', 'danger'],
+      ['panel', 'success'],
+      ['panel', 'accent'],
+      ['panel', 'warning'],
+    ]) {
+      const dot = resolveStatusDotColor(theme, tone, surf);
+      assert.ok(
+        contrast(dot, theme.surfaces[surf].background) >= minUi,
+        `${label}: Status dot ${tone} on ${surf} below ${minUi}`,
+      );
+    }
+
+    // 10. SidebarStatusMark polarity isolation across canvas (including #101010/#333333 dark sidebars),
+    //     sheet (selected sidebar row), and group (BakaTaskBoard / BakaWorkerPills)
+    for (const surf of ['canvas', 'sheet', 'group']) {
+      const spec = theme.surfaces[surf];
+      const unread = resolveReadableToneAcross(theme.colors.accent, [spec.background], theme);
+      const blocked = resolveReadableToneAcross(theme.colors.warning, [spec.background], theme);
+      assert.ok(
+        contrast(unread, spec.background) >= minText,
+        `${label}: SidebarStatusMark unread on ${surf} below ${minText}`,
+      );
+      assert.ok(
+        contrast(blocked, spec.background) >= minText,
+        `${label}: SidebarStatusMark blocked on ${surf} below ${minText}`,
+      );
+      assert.ok(
+        contrast(spec.foregrounds.secondary, spec.background) >= minText,
+        `${label}: SidebarStatusMark secondary on ${surf} below ${minText}`,
+      );
+      assert.ok(
+        contrast(spec.foregrounds.muted, spec.background) >= minText,
+        `${label}: SidebarStatusMark done/muted on ${surf} below ${minText}`,
       );
     }
   }

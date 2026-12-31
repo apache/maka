@@ -36,13 +36,16 @@ import { SettingsButton } from './SettingsPage';
 import { modalInputStyle } from './SettingsField';
 import { errorText, renderText, type UiText } from './text';
 import {
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  menuRowHoverStyle,
-  menuRowStyle,
-  menuSeparatorStyle,
-} from './ui';
+  FONT_SIZES,
+  resolveDisabledStyle,
+  resolveMenuItemRecipe,
+  resolveMenuRowStyle,
+  resolveMenuSeparatorStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 export function ProjectMenuItems(props: {
   name: string;
@@ -58,6 +61,7 @@ export function ProjectMenuItems(props: {
   onRename(): void;
   onRemove(): void;
 }) {
+  const theme = () => useResolvedTheme();
   const Item = (item: {
     label: string;
     text: string;
@@ -65,25 +69,41 @@ export function ProjectMenuItems(props: {
     disabled?: boolean;
     danger?: boolean;
     onSelect(): void;
-  }) => (
-    <MenuItem
-      accessibilityLabel={item.label}
-      disabled={item.disabled}
-      onSelect={item.onSelect}
-      style={{ ...menuRowStyle(), minWidth: 220 }}
-      hoverStyle={menuRowHoverStyle()}
-      focusStyle={menuRowHoverStyle()}
-      disabledStyle={controlDisabledStyle}
-    >
-      <Icon name={item.icon} color={item.danger ? C.danger : C.secondary} />
-      <Text
-        accessibilityElementsHidden
-        style={{ ...captionTextStyle, color: item.danger ? C.danger : C.text }}
+  }) => {
+    const recipe = () => resolveMenuItemRecipe(theme(), { destructive: Boolean(item.danger) });
+    const neutralFg = (role: 'text' | 'secondary') => {
+      const t = theme();
+      const bg = t.surfaces.floating.background;
+      return resolveReadableToneAcross(
+        t.surfaces.floating.foregrounds[role],
+        [bg, resolveOpaqueLayer(t.surfaces.floating.states.hover, bg)],
+        t,
+      );
+    };
+    return (
+      <MenuItem
+        accessibilityLabel={item.label}
+        disabled={item.disabled}
+        onSelect={item.onSelect}
+        style={{ ...resolveMenuRowStyle(theme()), minWidth: 220 }}
+        hoverStyle={{ backgroundColor: recipe().hoverBackgroundColor }}
+        focusStyle={{ backgroundColor: recipe().hoverBackgroundColor }}
+        disabledStyle={resolveDisabledStyle(theme())}
       >
-        {item.text}
-      </Text>
-    </MenuItem>
-  );
+        <Icon name={item.icon} color={item.danger ? recipe().labelColor : neutralFg('secondary')} />
+        <Text
+          accessibilityElementsHidden
+          style={{
+            fontSize: FONT_SIZES.secondary,
+            lineHeight: theme().terminal ? 16 : 20,
+            color: item.danger ? recipe().labelColor : neutralFg('text'),
+          }}
+        >
+          {item.text}
+        </Text>
+      </MenuItem>
+    );
+  };
   return (
     <>
       <If when={props.canCreate}>
@@ -128,7 +148,7 @@ export function ProjectMenuItems(props: {
           props.canRemove
         }
       >
-        <MenuSeparator style={menuSeparatorStyle()} />
+        <MenuSeparator style={resolveMenuSeparatorStyle(theme())} />
       </If>
       <If when={props.canRemove}>
         <Item
@@ -196,13 +216,22 @@ export function ProjectRenameDialog(props: {
         onSubmit={() => void submit()}
         placeholder={tr('Project name')}
         style={modalInputStyle(saving())}
-        focusStyle={{ borderColor: C.accent }}
+        focusStyle={{ borderColor: useResolvedTheme().colors.accent }}
       />
       <If when={renderText(error())}>
-        <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>{renderText(error())}</Text>
+        <Text
+          style={[
+            { color: resolveSurfaceStatusForeground(useResolvedTheme(), 'modal', 'danger') },
+            { userSelect: 'text' },
+          ]}
+        >
+          {renderText(error())}
+        </Text>
       </If>
       <If when={saving()}>
-        <Text style={{ color: C.muted }}>{tr('Saving project…')}</Text>
+        <Text style={{ color: useResolvedTheme().surfaces.modal.foregrounds.muted }}>
+          {tr('Saving project…')}
+        </Text>
       </If>
       <DialogFooter>
         <SettingsButton label={tr('Cancel')} tone="quiet" disabled={saving()} onPress={cancel} />
@@ -328,10 +357,19 @@ export function ProjectRemoveDialog(props: {
     >
       <DialogHeader title={title()} detail={detail()} />
       <If when={renderText(error())}>
-        <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>{renderText(error())}</Text>
+        <Text
+          style={[
+            { color: resolveSurfaceStatusForeground(useResolvedTheme(), 'modal', 'danger') },
+            { userSelect: 'text' },
+          ]}
+        >
+          {renderText(error())}
+        </Text>
       </If>
       <If when={removing()}>
-        <Text style={{ color: C.muted }}>{tr('Removing project…')}</Text>
+        <Text style={{ color: useResolvedTheme().surfaces.modal.foregrounds.muted }}>
+          {tr('Removing project…')}
+        </Text>
       </If>
       <DialogFooter>
         <SettingsButton

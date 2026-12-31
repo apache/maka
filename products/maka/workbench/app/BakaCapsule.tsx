@@ -58,39 +58,42 @@ import { headerInsets } from './chrome';
 import { formatCount } from './numberFormat';
 import {
   Button,
-  C,
-  dropdownMotionProps,
-  floatingStyle,
-  fontSizes,
-  fontWeights,
-  headerControlStyle,
-  isDark,
-  lineWidth,
-  menuRowStyle,
-  motion,
-  selectedRowStyle,
-  readingMotion,
-  singleLineText,
-  textTooltip,
-  useBakaNavigation,
-} from './ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  Tooltip,
+  dropdownMotionConfig,
+  resolveButtonRecipe,
+  resolveFloatingSurfaceStyle,
+  resolveHeaderControlStyle,
+  resolveMenuRowStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveSelectedRowStyle,
+  resolveStatusDotColor,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+import { useBakaNavigation } from './bakaNavigation';
+
+const SINGLE_LINE_TEXT = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
 
 export { bakaCapsuleLayout };
 
 export function desktopGlass(active: boolean) {
-  const colors = bakaCapsuleColors(isDark());
+  const t = useResolvedTheme();
+  const colors = bakaCapsuleColors(t.dark);
   return {
-    borderWidth: lineWidth(),
+    borderWidth: t.geometry.lineWidth,
     borderColor: active ? colors.hoverBorder : colors.border,
     boxShadow: `inset 0 1px 0 ${colors.highlight}`,
     overflow: 'hidden' as const,
     maskImage: 'linear-gradient(to bottom, black 0%, black 100%)',
     backgroundColor: active ? colors.desktopActiveTint : colors.desktopTint,
-    transition: `colors ${active ? 180 : 120}ms ${motion.easeOut}`,
+    transition: `colors ${active ? 180 : 120}ms ${t.motion.easeOut}`,
   };
 }
 
 function CallStatus() {
+  const theme = () => useResolvedTheme();
   const phase = computed(() => (live.muted() ? 'muted' : live.state().phase));
   const caption = computed(() => live.state().caption);
   const label = () => {
@@ -123,7 +126,7 @@ function CallStatus() {
               name={
                 phase() === 'speaking' ? 'speaker' : phase() === 'muted' ? 'micOff' : 'thinking'
               }
-              color={C.text}
+              color={theme().colors.text}
               size={16}
             />
           }
@@ -136,9 +139,11 @@ function CallStatus() {
                     height: 20,
                     width: 2,
                     borderRadius: 1,
-                    backgroundColor: C.text,
+                    backgroundColor: theme().colors.text,
                     transform: [{ scaleY: 0.2 + 0.8 * bars()[i()]! }],
-                    transition: reduceMotion() ? undefined : `transform 100ms ${motion.easeOut}`,
+                    transition: reduceMotion()
+                      ? undefined
+                      : `transform 100ms ${theme().motion.easeOut}`,
                   }}
                 />
               )}
@@ -147,11 +152,11 @@ function CallStatus() {
         </If>
         <Text
           style={{
-            ...singleLineText,
+            ...SINGLE_LINE_TEXT,
             flex: 1,
-            fontSize: fontSizes.secondary,
-            color: C.text,
-            fontWeight: fontWeights.semibold,
+            fontSize: FONT_SIZES.secondary,
+            color: theme().colors.text,
+            fontWeight: FONT_WEIGHTS.semibold,
           }}
         >
           {label()}
@@ -160,10 +165,10 @@ function CallStatus() {
       <If when={caption()}>
         <Text
           style={{
-            ...singleLineText,
+            ...SINGLE_LINE_TEXT,
             textOverflow: 'ellipsis-start',
-            color: C.secondary,
-            fontSize: fontSizes.small,
+            color: theme().colors.secondary,
+            fontSize: FONT_SIZES.small,
             lineHeight: 16,
           }}
         >
@@ -175,23 +180,29 @@ function CallStatus() {
 }
 
 function CallButton(props: { label: string; icon: IconName; disabled?: boolean; onPress(): void }) {
+  const theme = () => useResolvedTheme();
   return (
     <Button
-      surface="bare"
+      emphasis="bare"
+      size="sm"
+      surface="panel"
       desktop={{ windowDrag: false }}
       accessibilityLabel={props.label}
-      tooltip={textTooltip(() => props.label)}
+      tooltip={<Tooltip content={props.label} />}
       disabled={live.stopping() || props.disabled}
       onPress={props.onPress}
       style={{
         width: 32,
         height: 32,
+        minHeight: 32,
+        paddingHorizontal: 0,
+        paddingVertical: 0,
         borderRadius: 16,
         alignItems: 'center',
         justifyContent: 'center',
       }}
     >
-      <Icon name={props.icon} color={C.text} size={18} />
+      <Icon name={props.icon} color={theme().colors.text} size={18} />
     </Button>
   );
 }
@@ -277,7 +288,7 @@ export function DesktopCapsule(props: {
       desktop={{ windowDrag: true }}
       onContextMenu={props.onContextMenu}
       style={{
-        height: headerHeight - 2 * lineWidth(),
+        height: headerHeight - 2 * useResolvedTheme().geometry.lineWidth,
         flexDirection: 'row',
         alignItems: 'center',
         paddingHorizontal: 12,
@@ -294,14 +305,14 @@ export function DesktopCapsule(props: {
       >
         <If
           when={appearance().showCapsuleAvatar}
-          else={<Icon name="baka" size={24} color={C.text} />}
+          else={<Icon name="baka" size={24} color={useResolvedTheme().colors.text} />}
         >
           <BakaSidebarAvatar
             appearance={appearance()}
             state={() => (calling() && live.state().phase === 'thinking' ? 'thinking' : 'idle')}
             size={() => 36}
             selected={() => false}
-            cutoutColor={() => C.background}
+            cutoutColor={() => useResolvedTheme().colors.background}
             hideBadge
           />
         </If>
@@ -311,11 +322,11 @@ export function DesktopCapsule(props: {
         else={
           <Text
             style={{
-              ...singleLineText,
+              ...SINGLE_LINE_TEXT,
               flex: 1,
-              color: C.text,
-              fontSize: fontSizes.body,
-              fontWeight: fontWeights.semibold,
+              color: useResolvedTheme().colors.text,
+              fontSize: FONT_SIZES.body,
+              fontWeight: FONT_WEIGHTS.semibold,
               pointerEvents: 'none',
             }}
           >
@@ -331,32 +342,42 @@ export function DesktopCapsule(props: {
         </If>
         <If when={props.toggle && props.progress > 0.35}>
           <Button
-            surface="bare"
+            emphasis="bare"
+            size="sm"
+            surface="panel"
             desktop={{ windowDrag: false }}
             accessibilityLabel={tr('Open Baka')}
-            tooltip={textTooltip(() => tr('Open Baka'))}
+            tooltip={<Tooltip content={tr('Open Baka')} />}
             onPress={props.open}
             style={{
               opacity: props.progress,
               width: 32,
               height: 32,
+              minHeight: 32,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               alignItems: 'center',
               justifyContent: 'center',
               borderRadius: 12,
             }}
           >
-            <Icon name="expand" size={15} color={C.secondary} />
+            <Icon name="expand" size={15} color={useResolvedTheme().colors.secondary} />
           </Button>
         </If>
         <Button
-          surface="bare"
+          emphasis="bare"
+          size="sm"
+          surface="panel"
           desktop={{ windowDrag: false }}
           accessibilityLabel={props.toggle ? name() : tr('Open Baka')}
-          tooltip={props.toggle ? undefined : textTooltip(() => tr('Open Baka'))}
+          tooltip={props.toggle ? undefined : <Tooltip content={tr('Open Baka')} />}
           onPress={props.toggle ?? props.open}
           style={{
             width: 32,
             height: 32,
+            minHeight: 32,
+            paddingHorizontal: 0,
+            paddingVertical: 0,
             alignItems: 'center',
             justifyContent: 'center',
             borderRadius: 16,
@@ -364,26 +385,31 @@ export function DesktopCapsule(props: {
         >
           <Icon
             name={!props.toggle ? 'expand' : props.expanded ? 'up' : 'down'}
-            color={C.text}
+            color={useResolvedTheme().colors.text}
             size={16}
           />
         </Button>
         <If when={props.hide}>
           <Button
-            surface="bare"
+            emphasis="bare"
+            size="sm"
+            surface="panel"
             desktop={{ windowDrag: false }}
             accessibilityLabel={tr('Hide floating Baka')}
-            tooltip={textTooltip(() => tr('Hide floating Baka'))}
+            tooltip={<Tooltip content={tr('Hide floating Baka')} />}
             onPress={props.hide}
             style={{
               width: 32,
               height: 32,
+              minHeight: 32,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               alignItems: 'center',
               justifyContent: 'center',
               borderRadius: 16,
             }}
           >
-            <Icon name="minus" size={15} color={C.secondary} />
+            <Icon name="minus" size={15} color={useResolvedTheme().colors.secondary} />
           </Button>
         </If>
       </View>
@@ -418,33 +444,68 @@ const reportPlace = (reason: unknown) => console.warn('Baka capsule place:', rea
 const COMPOSER_CLEARANCE = 132;
 
 function OnlineDot(props: { online: boolean }) {
+  const theme = () => useResolvedTheme();
   return (
     <View
       style={{
         width: 6,
         height: 6,
         borderRadius: 3,
-        backgroundColor: props.online ? C.success : C.muted,
+        backgroundColor: props.online
+          ? resolveStatusDotColor(theme(), 'success', 'floating')
+          : theme().surfaces.floating.foregrounds.muted,
       }}
     />
   );
 }
 
 function Divider() {
-  return <View style={{ height: lineWidth(), backgroundColor: C.lineSoft, marginVertical: 4 }} />;
+  const theme = () => useResolvedTheme();
+  return (
+    <View
+      style={{
+        height: theme().geometry.lineWidth,
+        backgroundColor: theme().colors.lineSoft,
+        marginVertical: 4,
+      }}
+    />
+  );
 }
 
 function Shortcut(props: { icon: IconName; label: string; disabled?: boolean; onPress(): void }) {
+  const theme = () => useResolvedTheme();
+  const rowFg = (role: 'text' | 'secondary') => {
+    const t = theme();
+    const bg = t.surfaces.floating.background;
+    const btn = resolveButtonRecipe(t, { emphasis: 'quiet', size: 'sm', surface: 'floating' });
+    return resolveReadableToneAcross(
+      t.surfaces.floating.foregrounds[role],
+      [
+        bg,
+        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
+        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
+      ],
+      t,
+    );
+  };
   return (
     <Button
+      emphasis="quiet"
+      size="sm"
+      surface="floating"
       accessibilityLabel={props.label}
       disabled={props.disabled}
-      style={menuRowStyle()}
+      style={resolveMenuRowStyle(theme())}
       onPress={props.onPress}
     >
-      <Icon name={props.icon} size={16} color={C.secondary} />
+      <Icon name={props.icon} size={16} color={rowFg('secondary')} />
       <Text
-        style={{ ...singleLineText, flexShrink: 1, color: C.text, fontSize: fontSizes.secondary }}
+        style={{
+          ...SINGLE_LINE_TEXT,
+          flexShrink: 1,
+          color: rowFg('text'),
+          fontSize: FONT_SIZES.secondary,
+        }}
       >
         {props.label}
       </Text>
@@ -466,6 +527,7 @@ export function BakaCapsule(props: {
   notes?: () => void;
   restart(): Promise<void>;
 }) {
+  const theme = () => useResolvedTheme();
   const { work, rootId } = props;
   const navigation = useBakaNavigation()!;
   const panel = signal<'menu' | 'appearance' | 'restart' | null>(null);
@@ -475,9 +537,9 @@ export function BakaCapsule(props: {
   const pressed = signal(false);
   const active = () => pressed() || popoverOpen();
   const glassTransition = () =>
-    platform.idiom === 'terminal'
+    theme().terminal
       ? undefined
-      : `colors ${active() ? motion.press : hovered() ? motion.hoverIn : motion.hoverOut}ms ${motion.easeOut}`;
+      : `colors ${active() ? theme().motion.press : hovered() ? theme().motion.hoverIn : theme().motion.hoverOut}ms ${theme().motion.easeOut}`;
   const close = () => panel.set(null);
   const run = (action: () => void) => {
     close();
@@ -525,8 +587,8 @@ export function BakaCapsule(props: {
       x.set(to.x);
       y.set(to.y);
     } else {
-      x.spring(to.x, { ...motion.toss, velocity: event.velocity.x });
-      y.spring(to.y, { ...motion.toss, velocity: event.velocity.y });
+      x.spring(to.x, { ...theme().motion.toss, velocity: event.velocity.x });
+      y.spring(to.y, { ...theme().motion.toss, velocity: event.velocity.y });
       lean.spring(0, { stiffness: 180, damping: 14, velocity: event.velocity.x / 8 });
     }
     void savePlace(next).catch(reportPlace);
@@ -541,7 +603,7 @@ export function BakaCapsule(props: {
     return Math.min(224, Math.max(0, width() - 2 * (side + 16)));
   };
   const backWidth = () => Math.max(0, backSpace(capsuleWidth()));
-  const colors = computed(() => bakaCapsuleColors(isDark()));
+  const colors = computed(() => bakaCapsuleColors(theme().dark));
   const multi = () => props.layout.multi;
   const state = computed(() =>
     multi()
@@ -550,9 +612,15 @@ export function BakaCapsule(props: {
   );
   const activity = computed(() => {
     if (multi() || !work.online(rootId)) return null;
-    if (state() === 'working') return { label: tr('Working'), color: C.accent };
-    if (state() === 'waiting' || (state() === 'idle' && work.pendingCount(rootId) > 0))
-      return { label: tr('Waiting on you'), color: C.warning };
+    if (state() === 'working') {
+      return { label: tr('Working'), color: resolveStatusDotColor(theme(), 'accent', 'panel') };
+    }
+    if (state() === 'waiting' || (state() === 'idle' && work.pendingCount(rootId) > 0)) {
+      return {
+        label: tr('Waiting on you'),
+        color: resolveStatusDotColor(theme(), 'warning', 'panel'),
+      };
+    }
     return null;
   });
   const name = () => work.appearance(rootId).displayName || tr('Baka');
@@ -561,7 +629,44 @@ export function BakaCapsule(props: {
     const [prefix, suffix] = tr('Back to {name}', { name: '{name}' }).split('{name}');
     return { prefix: prefix!.trimEnd(), gap: prefix!.endsWith(' ') ? 4 : 0, suffix };
   });
-  const backText = () => ({ fontSize: fontSizes.secondary, color: C.text, flexShrink: 0 });
+  const headerButtonFg = (role: 'text' | 'secondary') => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    const btn = resolveButtonRecipe(t, { emphasis: 'quiet', size: 'sm', surface: 'panel' });
+    return resolveReadableToneAcross(
+      t.surfaces.panel.foregrounds[role],
+      [
+        bg,
+        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
+        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
+      ],
+      t,
+    );
+  };
+  const menuRowFg = (role: 'text' | 'secondary' | 'accentText', selected: boolean) => {
+    const t = theme();
+    const bg = t.surfaces.floating.background;
+    const btn = resolveButtonRecipe(t, {
+      emphasis: 'quiet',
+      size: 'sm',
+      surface: 'floating',
+      selected,
+    });
+    return resolveReadableToneAcross(
+      t.surfaces.floating.foregrounds[role],
+      [
+        resolveOpaqueLayer(btn.backgroundColor, bg),
+        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
+        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
+      ],
+      t,
+    );
+  };
+  const backText = () => ({
+    fontSize: FONT_SIZES.secondary,
+    color: headerButtonFg('text'),
+    flexShrink: 0,
+  });
   const label = () =>
     multi()
       ? tr('{title} on {computer}', { title: name(), computer: work.computerName(rootId) })
@@ -606,8 +711,11 @@ export function BakaCapsule(props: {
                   .join(' · ');
               return (
                 <Button
+                  emphasis="quiet"
+                  size="sm"
+                  surface="floating"
                   accessibilityLabel={title()}
-                  tooltip={textTooltip(title)}
+                  tooltip={<Tooltip content={title()} />}
                   selected={current}
                   disabled={!computer().online && !distro()}
                   onPress={() => {
@@ -616,9 +724,9 @@ export function BakaCapsule(props: {
                     if (!current) void work.openBakaOn(id);
                   }}
                   style={{
-                    ...menuRowStyle(),
+                    ...resolveMenuRowStyle(theme()),
                     paddingVertical: 4,
-                    ...(current ? selectedRowStyle() : {}),
+                    ...(current ? resolveSelectedRowStyle(theme(), 'floating') : {}),
                   }}
                 >
                   <BakaAvatarView
@@ -628,33 +736,39 @@ export function BakaCapsule(props: {
                   />
                   <Text
                     style={{
-                      ...singleLineText,
+                      ...SINGLE_LINE_TEXT,
                       flex: 1,
-                      fontSize: fontSizes.secondary,
-                      color: C.text,
+                      fontSize: FONT_SIZES.secondary,
+                      color: menuRowFg('text', current),
                     }}
                   >
                     {computer().name}
                   </Text>
                   <OnlineDot online={computer().online} />
                   <If when={!computer().online}>
-                    <Text style={{ fontSize: fontSizes.small, color: C.secondary }}>
+                    <Text
+                      style={{
+                        fontSize: FONT_SIZES.small,
+                        color: menuRowFg('secondary', current),
+                      }}
+                    >
                       {tr('Offline')}
                     </Text>
                   </If>
                   <If when={pending() > 0}>
                     <Text
                       style={{
-                        fontSize: fontSizes.small,
-                        color: C.accentText,
-                        fontWeight: fontWeights.medium,
+                        fontSize: FONT_SIZES.small,
+                        fontVariant: ['tabular-nums'],
+                        color: menuRowFg('accentText', current),
+                        fontWeight: FONT_WEIGHTS.medium,
                       }}
                     >
                       {formatCount(pending())}
                     </Text>
                   </If>
                   <If when={current}>
-                    <Icon name="check" size={14} color={C.secondary} />
+                    <Icon name="check" size={14} color={menuRowFg('secondary', current)} />
                   </If>
                 </Button>
               );
@@ -732,13 +846,31 @@ export function BakaCapsule(props: {
             pointerEvents: 'box-none',
           }}
         >
-          <Presence when={props.chat.reading() === 'trajectory'} {...readingMotion}>
+          <Presence
+            when={props.chat.reading() === 'trajectory'}
+            startingStyle={
+              theme().terminal || theme().reducedMotion
+                ? undefined
+                : { opacity: 0, transform: [{ translateY: -4 }] }
+            }
+            endingStyle={theme().terminal || theme().reducedMotion ? undefined : { opacity: 0 }}
+            style={
+              theme().terminal || theme().reducedMotion
+                ? undefined
+                : {
+                    transition: `opacity ${theme().motion.overlayEnter}ms ${theme().motion.ease}, transform ${theme().motion.overlayEnter}ms ${theme().motion.ease}`,
+                  }
+            }
+          >
             <Button
+              emphasis="quiet"
+              size="sm"
+              surface="panel"
               accessibilityLabel={backLabel()}
-              tooltip={textTooltip(backLabel, 'bottom')}
+              tooltip={<Tooltip content={backLabel()} placement="bottom" />}
               onPress={props.chat.backToChat}
               style={{
-                ...headerControlStyle(),
+                ...resolveHeaderControlStyle(theme()),
                 maxWidth: '100%',
                 flexDirection: 'row',
                 alignItems: 'center',
@@ -751,7 +883,7 @@ export function BakaCapsule(props: {
                     {backParts().prefix}
                   </Text>
                 </If>
-                <Text style={{ ...backText(), ...singleLineText, flexShrink: 1, minWidth: 0 }}>
+                <Text style={{ ...backText(), ...SINGLE_LINE_TEXT, flexShrink: 1, minWidth: 0 }}>
                   {name()}
                 </Text>
                 <If when={backParts().suffix}>
@@ -809,29 +941,34 @@ export function BakaCapsule(props: {
           align="center"
           offset={6}
           margin={8}
-          {...dropdownMotionProps('bottom', 'center')}
+          {...dropdownMotionConfig(theme(), 'bottom', 'center')}
           style={{
             maxWidth: capsuleWidth(),
           }}
           popupStyle={{
-            ...floatingStyle(),
+            ...resolveFloatingSurfaceStyle(theme()),
             width: multi() ? 300 : 216,
             maxHeight: Math.min(496, windowSize().height - 96),
           }}
           trigger={
             desktop() ? (
               <Button
+                emphasis="quiet"
+                size="sm"
+                surface="panel"
                 accessibilityLabel={label()}
-                tooltip={textTooltip(name)}
-                style={headerControlStyle()}
+                tooltip={<Tooltip content={name()} />}
+                style={resolveHeaderControlStyle(theme())}
               >
-                <Icon name="more" size={16} color={C.secondary} />
+                <Icon name="more" size={16} color={headerButtonFg('secondary')} />
               </Button>
             ) : (
               <Button
                 testID="baka-capsule"
                 accessibilityLabel={label()}
-                surface="bare"
+                emphasis="bare"
+                size="sm"
+                surface="panel"
                 selected={popoverOpen()}
                 onMouseEnter={() => hovered.set(true)}
                 onMouseLeave={() => {
@@ -842,7 +979,11 @@ export function BakaCapsule(props: {
                 onPressUp={() => pressed.set(false)}
                 style={{
                   maxWidth: '100%',
+                  flexDirection: 'column',
                   alignItems: 'center',
+                  gap: 0,
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
                   borderRadius: props.layout.bodyHeight / 2,
                 }}
               >
@@ -873,13 +1014,13 @@ export function BakaCapsule(props: {
                     flexDirection: 'row',
                     borderRadius: props.layout.bodyHeight / 2,
                     boxShadow: lifted()
-                      ? isDark()
+                      ? theme().dark
                         ? '0 12px 28px #00000066'
                         : '0 10px 26px #0c121c3d'
-                      : isDark()
+                      : theme().dark
                         ? '0 4px 14px #00000038'
                         : '0 3px 12px #0c121c14',
-                    transition: `box-shadow ${motion.release}ms ${motion.easeOut}`,
+                    transition: `box-shadow ${theme().motion.release}ms ${theme().motion.easeOut}`,
                     paddingHorizontal: capsuleWidth() < 96 ? 8 : 12,
                     justifyContent: 'center',
                     alignItems: 'center',
@@ -904,7 +1045,7 @@ export function BakaCapsule(props: {
                         : hovered()
                           ? colors().hoverTint
                           : colors().tint,
-                      borderWidth: lineWidth(),
+                      borderWidth: theme().geometry.lineWidth,
                       borderColor: active()
                         ? colors().activeBorder
                         : hovered()
@@ -932,11 +1073,11 @@ export function BakaCapsule(props: {
                     >
                       <Text
                         style={{
-                          ...singleLineText,
+                          ...SINGLE_LINE_TEXT,
                           flexShrink: 1,
-                          fontSize: fontSizes.secondary,
+                          fontSize: FONT_SIZES.secondary,
                           lineHeight: 16,
-                          fontWeight: fontWeights.semibold,
+                          fontWeight: FONT_WEIGHTS.semibold,
                           color: colors().text,
                         }}
                       >
@@ -965,7 +1106,7 @@ export function BakaCapsule(props: {
                             <Text
                               style={{
                                 flexShrink: 0,
-                                fontSize: fontSizes.small,
+                                fontSize: FONT_SIZES.small,
                                 color: colors().text,
                               }}
                             >
@@ -988,9 +1129,9 @@ export function BakaCapsule(props: {
                         <OnlineDot online={work.online(rootId)} />
                         <Text
                           style={{
-                            ...singleLineText,
+                            ...SINGLE_LINE_TEXT,
                             flexShrink: 1,
-                            fontSize: fontSizes.micro,
+                            fontSize: FONT_SIZES.micro,
                             lineHeight: 12,
                             color: colors().text,
                           }}
