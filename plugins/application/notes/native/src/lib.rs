@@ -2946,6 +2946,13 @@ pub(crate) fn normalize_frontmatter_status(raw: &str, was_quoted: bool) -> Strin
     }
 }
 
+fn unquote_frontmatter_key(key: &str) -> &str {
+    ['\'', '"']
+        .into_iter()
+        .find_map(|quote| key.strip_prefix(quote)?.strip_suffix(quote))
+        .unwrap_or(key)
+}
+
 fn parse_frontmatter(raw: &str) -> ParsedMeta {
     let (fm, _) = split_frontmatter(raw);
     let mut status = String::new();
@@ -2978,10 +2985,10 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                 continue;
             }
             if let Some((key, val)) = line.split_once(':') {
-                let k = key.trim().to_ascii_lowercase();
+                let k = unquote_frontmatter_key(key.trim()).to_ascii_lowercase();
                 let v = strip_yaml_inline_comment(val.trim());
                 match k.as_str() {
-                    "title" | "'title'" | "\"title\"" => {
+                    "title" => {
                         let (clean, was_quoted) = unquote_yaml_scalar(v);
                         let clean = clean.trim();
                         if !clean.is_empty()
@@ -2991,7 +2998,7 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                             title = Some(clean.to_owned());
                         }
                     }
-                    "status" | "'status'" | "\"status\"" => {
+                    "status" => {
                         let raw_val = val.trim();
                         let first_byte = raw_val.as_bytes().first().copied();
                         if matches!(first_byte, Some(b'"' | b'\'')) {
@@ -3121,7 +3128,7 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                             }
                         }
                     }
-                    "priority" | "'priority'" | "\"priority\"" => {
+                    "priority" => {
                         let (clean, was_quoted) = unquote_yaml_scalar(v);
                         let clean = clean.trim();
                         if !clean.is_empty()
@@ -3133,7 +3140,7 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                             priority = None;
                         }
                     }
-                    "tags" | "'tags'" | "\"tags\"" => {
+                    "tags" => {
                         let mut v = if v.starts_with('[') { val.trim() } else { v };
                         if v.is_empty() {
                             while let Some(next) = lines.get(i + 1) {
@@ -3270,9 +3277,7 @@ fn retitle(raw: &str, title: &str) -> Result<String, String> {
         let mut lines = fm.split_inclusive('\n');
         while let Some(line) = lines.next() {
             if let Some((key, raw_value)) = line.split_once(':')
-                && ["title", "'title'", "\"title\""]
-                    .iter()
-                    .any(|name| key.trim_end().eq_ignore_ascii_case(name))
+                && unquote_frontmatter_key(key.trim_end()).eq_ignore_ascii_case("title")
             {
                 let (extra, suffix) = title_span(raw_value, lines);
                 let end = start + line.len() + extra;
