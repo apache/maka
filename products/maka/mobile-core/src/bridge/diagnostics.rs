@@ -421,10 +421,45 @@ impl Bridge {
         trace.endpoint(&server.server_url())
     }
 
+    // Observe only changes from now on. No previous dial, address or timing survives a reset.
+    async fn observe_connected(&self, logs: &log_store::Recorder, epoch: u64) {
+        let state = self.state.lock().await;
+        for (root, active) in &state.connections {
+            // An install can race the writer's acknowledgement of the reset.
+            if logs.active(active.id).is_some() {
+                continue;
+            }
+            let mut trace = self.trace("host", root);
+            if trace.epoch != epoch {
+                return;
+            }
+            trace.context["alreadyConnected"] = json!(true);
+            if active.info["transport"] == "websocket" {
+                trace.route = Some("websocket");
+            } else {
+                let id: RootId = root.parse().expect("registered root");
+                if let Ok(calls) = self.fleet.remote_calls(&id) {
+                    trace = trace.with_path(calls.path_summary());
+                }
+            }
+            logs.track(active.id, trace);
+        }
+    }
+
     pub(super) async fn diagnostic_request(&self, data: Value) -> Result<Value, String> {
         let logs = self.logs.as_ref().ok_or("Diagnostics unavailable")?;
         if data["kind"] != "record" {
-            return logs.request(data).await;
+            let reset = matches!(data["kind"].as_str(), Some("configure" | "clear"));
+            let before = logs.epoch();
+            let reply = logs.request(data).await?;
+            if reset
+                && let Some(epoch) = reply["epoch"].as_u64()
+                && epoch != 0
+                && epoch != before
+            {
+                self.observe_connected(logs, epoch).await;
+            }
+            return Ok(reply);
         }
         // JS can report only these four measurements. Resolve names and paths
         // locally, never pass an untyped payload to the writer.

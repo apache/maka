@@ -866,9 +866,17 @@ export async function renameSavedHost(rootId: string, hostName: string): Promise
   }
 }
 
-function reportProbe(probe: object, root: string, outcome: 'ok' | 'failed') {
+function reportProbe(probe: object, info: ActiveHostInfo, outcome: 'ok' | 'failed') {
   const ms = diagnosticTimers.take(probe);
-  if (ms !== undefined) recordStep({ root, source: 'host', stage: 'probe', outcome, ms });
+  if (ms !== undefined)
+    recordStep({
+      root: info.rootId,
+      generation: info.generation,
+      source: 'host',
+      stage: 'probe',
+      outcome,
+      ms,
+    });
 }
 
 export async function checkHostConnection(rootId: string): Promise<boolean> {
@@ -885,7 +893,7 @@ export async function checkHostConnection(rootId: string): Promise<boolean> {
         ? 'hostLogs'
         : info.endpoints[0];
     if (!endpoint) {
-      if (probe) reportProbe(probe, rootId, 'failed');
+      if (probe) reportProbe(probe, info, 'failed');
       const errMsg = tr('Computer has no available endpoint');
       hostCheckStatus.update((prev) => ({ ...prev, [rootId]: errMsg }));
       return false;
@@ -894,14 +902,14 @@ export async function checkHostConnection(rootId: string): Promise<boolean> {
     const input =
       endpoint === 'agent' ? { kind: 'list', cursor: null } : { position: { kind: 'tail' } };
     await hostQuery(endpoint, method, input, rootId);
-    if (probe) reportProbe(probe, rootId, 'ok');
+    if (probe) reportProbe(probe, info, 'ok');
     const okMsg = tr('Computer responded');
     hostCheckStatus.update((prev) => ({ ...prev, [rootId]: okMsg }));
     showToast(okMsg);
     hapticNotification('success');
     return true;
   } catch (cause) {
-    if (probe) reportProbe(probe, rootId, 'failed');
+    if (probe) reportProbe(probe, info, 'failed');
     const errMsg = cause instanceof Error ? cause.message : String(cause);
     hostCheckStatus.update((prev) => ({ ...prev, [rootId]: errMsg }));
     showToast(errMsg);

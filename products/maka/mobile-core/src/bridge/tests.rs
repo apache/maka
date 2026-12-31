@@ -2456,6 +2456,11 @@ async fn diagnostics_keep_connection_identity_through_delivery_loss_and_retry() 
     .unwrap();
     let (_, _, _new) = progress_host(bridge, &listener, "root").await;
     bridge.diagnostic_request(delivery).await.unwrap();
+    let stale_probe = json!({"kind":"record","step":{
+        "epoch":policy["epoch"],"stage":"probe","outcome":"failed",
+        "root":"root","ms":18,"generation":generation
+    }});
+    bridge.diagnostic_request(stale_probe).await.unwrap();
     let list = bridge
         .diagnostic_request(json!({"kind":"list"}))
         .await
@@ -2591,7 +2596,9 @@ async fn diagnostics_disable_forgets_live_connections_and_exports_only_history()
     assert_ne!(configure(true).await, first);
     let (new, _, _new) = progress_host(bridge, &listener, "one").await;
     assert_ne!(recorder.active(new).unwrap().attempt, Some(old));
-    assert!(recorder.active(two).is_none());
+    let resumed = recorder.active(two).unwrap();
+    assert_eq!(resumed.epoch, recorder.epoch());
+    assert_eq!(resumed.context["alreadyConnected"], true);
     let after = export().await;
     let raw = after.split_once("--- Raw JSONL").unwrap().1;
     let fresh = raw
@@ -2603,7 +2610,55 @@ async fn diagnostics_disable_forgets_live_connections_and_exports_only_history()
         .diagnostic_request(json!({"kind":"clear"}))
         .await
         .unwrap();
-    assert!(recorder.active(new).is_none());
+    let cleared = recorder.active(new).unwrap();
+    assert_eq!(cleared.epoch, recorder.epoch());
+    assert_ne!(cleared.epoch, resumed.epoch);
+    assert_eq!(cleared.context["alreadyConnected"], true);
+}
+
+#[tokio::test]
+async fn diagnostics_observe_loss_after_enabling_or_clearing_while_connected() {
+    for clear in [false, true] {
+        let (_dir, host, _app, _events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+        let bridge = &host.bridge;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (id, _, anchor) = progress_host(bridge, &listener, "live").await;
+        let logs = bridge.logs.as_ref().unwrap();
+        assert!(logs.active(id).is_none());
+        bridge
+            .diagnostic_request(
+                json!({"kind":"configure","policy":{"enabled":true,"hours":24,"mb":5}}),
+            )
+            .await
+            .unwrap();
+        let first = logs.active(id).unwrap().attempt.unwrap();
+        if clear {
+            bridge
+                .diagnostic_request(json!({"kind":"clear"}))
+                .await
+                .unwrap();
+        }
+        let observed = logs.active(id).unwrap().attempt.unwrap();
+        assert_eq!(observed != first, clear);
+        drop(anchor);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while bridge.state.lock().await.connections.contains_key("live") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let rows = bridge
+            .diagnostic_request(json!({"kind":"preview"}))
+            .await
+            .unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["stage"], "lost");
+        assert_eq!(rows[0]["root"], "live");
+        assert_eq!(rows[0]["attempt"], observed);
+        assert_eq!(rows[0]["route"], "websocket");
+        assert_eq!(rows[0]["context"]["alreadyConnected"], true);
+    }
 }
 
 #[tokio::test]
