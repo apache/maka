@@ -8291,7 +8291,7 @@ mod prompt_tests {
                 assert_eq!(member["rootId"], root);
                 assert_eq!(i["id"], format!("maka://root/{root}/session/{session}"));
                 assert_eq!(member["adopted"], false);
-                assert_eq!(i["bucket"], "in_progress");
+                assert_eq!(i["bucket"], "done");
                 member["sessionId"].clone()
             })
             .collect();
@@ -8354,7 +8354,7 @@ mod prompt_tests {
         .await;
         assert_eq!(
             fx.query(read, json!({})).await["items"][0]["bucket"],
-            "in_progress"
+            "done"
         );
         fx.mutate(
             change,
@@ -8378,7 +8378,7 @@ mod prompt_tests {
         .await;
         assert_eq!(
             fx.query(read, json!({})).await["items"][0]["bucket"],
-            "in_progress"
+            "done"
         );
         for member in &members {
             let session = member.as_str().unwrap();
