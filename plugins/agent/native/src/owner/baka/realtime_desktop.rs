@@ -153,6 +153,7 @@ pub(in crate::owner) async fn fixture() -> (Boundary, String, mpsc::UnboundedRec
         "live".into(),
         true,
         false,
+        None,
         Default::default(),
     )
     .await
@@ -250,6 +251,7 @@ async fn realtime_desktop_follows_baka_access_when_switching_to_an_external_cli(
             "live".into(),
             true,
             false,
+            None,
             Default::default(),
         )
     };
@@ -293,6 +295,7 @@ async fn realtime_desktop_follows_baka_access_when_switching_to_an_external_cli(
         "live".into(),
         true,
         true,
+        None,
         Default::default(),
     )
     .await
@@ -327,6 +330,7 @@ async fn realtime_desktop_requires_screen_and_settles_one_host_call_per_provider
             "live".into(),
             screen,
             false,
+            None,
             Default::default(),
         )
         .await
@@ -356,6 +360,7 @@ async fn realtime_desktop_requires_screen_and_settles_one_host_call_per_provider
         "live".into(),
         true,
         false,
+        None,
         Default::default(),
     )
     .await
@@ -392,10 +397,12 @@ async fn realtime_desktop_requires_screen_and_settles_one_host_call_per_provider
     .unwrap();
     drop(tx);
     let (input, mut output) = mpsc::channel(4);
+    let (_continuity_tx, continuity_rx) = mpsc::channel(1);
     driver::drive(
         call,
         &request,
         events,
+        continuity_rx,
         input,
         watch::channel(0).1,
         UnixMillis(0),
@@ -440,6 +447,7 @@ async fn realtime_desktop_interrupt_reaches_running_host_and_gemini() {
         "live".into(),
         true,
         true,
+        None,
         esc.clone(),
     )
     .await
@@ -468,10 +476,12 @@ async fn realtime_desktop_interrupt_reaches_running_host_and_gemini() {
         .unwrap();
     drop(tx);
     let (input, mut output) = mpsc::channel(1);
+    let (_continuity_tx, continuity_rx) = mpsc::channel(1);
     let drive = driver::drive(
         call,
         &request,
         events,
+        continuity_rx,
         input,
         interrupt,
         UnixMillis(0),
@@ -515,6 +525,7 @@ async fn realtime_desktop_retains_target_between_batches_and_honors_host_denial(
         "live".into(),
         true,
         true,
+        None,
         Default::default(),
     )
     .await
@@ -565,6 +576,7 @@ async fn realtime_escape_cancels_the_whole_queued_unit_but_not_new_desktop_calls
         "live".into(),
         true,
         false,
+        None,
         esc.clone(),
     )
     .await
@@ -597,10 +609,12 @@ async fn realtime_escape_cancels_the_whole_queued_unit_but_not_new_desktop_calls
             ("queued", json!({"op":"windows"})),
         ],
     );
+    let (_continuity_tx, continuity_rx) = mpsc::channel(1);
     let drive = driver::drive(
         call,
         &request,
         events,
+        continuity_rx,
         input,
         interrupt,
         UnixMillis(0),

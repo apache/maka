@@ -19,7 +19,8 @@
 use super::{Owner, failure};
 use maka_agent_api::contract::RealtimeStart;
 use maka_agent_facts::{
-    configuration::{ConnectionVersionBasis, CredentialVersionBasis},
+    configuration::{ConnectionCatalogEntry, ConnectionVersionBasis, CredentialVersionBasis},
+    context::effective_input_limit,
     duplex::RealtimeProtocol,
 };
 use maka_agent_ports::{
@@ -29,7 +30,7 @@ use maka_agent_ports::{
 use maka_config::connection_summaries::ConnectionSummary;
 use maka_model::{
     ModelError, SendAuthorization,
-    duplex::{Event, Input, RealtimeModelAdapter, Session, Setup},
+    duplex::{ContinuitySource, Event, Input, RealtimeModelAdapter, Session, Setup},
 };
 use maka_network::Policy;
 use std::sync::{
@@ -141,6 +142,67 @@ pub(super) async fn candidates(
     Ok(catalog.connections)
 }
 
+fn configured_context_limit_from_row(
+    row: &ConnectionCatalogEntry,
+    snapshot: &maka_providers::catalog::Snapshot,
+    model: &str,
+) -> Option<u32> {
+    let override_entry = row
+        .model_overrides
+        .as_ref()
+        .and_then(|models| models.get(model));
+    let from_override =
+        override_entry.and_then(|ov| effective_input_limit(ov.context_window, ov.input_limit));
+    let from_row = row
+        .models
+        .iter()
+        .find(|info| info.id == model)
+        .and_then(|info| effective_input_limit(info.context_window, info.input_limit));
+    let from_catalog = snapshot
+        .model_base(
+            &row.provider.name,
+            model,
+            override_entry.and_then(|ov| ov.catalog_model.as_ref()),
+        )
+        .and_then(|info| effective_input_limit(info.context_window, info.input_limit));
+    let from_config = [
+        "contextWindow",
+        "context_window",
+        "n_ctx",
+        "maxContextTokens",
+    ]
+    .into_iter()
+    .find_map(|key| {
+        row.configuration
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+    });
+    from_override
+        .or(from_row)
+        .or(from_catalog)
+        .or(from_config)
+        .filter(|&n| n > 0)
+        .and_then(|n| u32::try_from(n).ok())
+}
+
+pub(crate) async fn resolve_configured_limit(
+    owner: &Owner,
+    config: &RealtimeStart,
+    model: &str,
+) -> Option<u32> {
+    let id = config.connection_id.as_ref()?;
+    let material = owner
+        .configuration
+        .observe_enabled_connection(id.clone())
+        .await
+        .ok()??;
+    if !maka_providers::supports_realtime(&material.connection.provider, config.backend) {
+        return None;
+    }
+    let snapshot = owner.catalog.snapshot.read().await.clone().ok()?;
+    configured_context_limit_from_row(&material.connection, &snapshot, model)
+}
+
 pub(crate) async fn run(
     owner: &Arc<Owner>,
     config: &RealtimeStart,
@@ -148,6 +210,7 @@ pub(crate) async fn run(
     setup: Setup,
     input: mpsc::Receiver<Input>,
     events: mpsc::Sender<Event>,
+    continuity: Option<Arc<dyn ContinuitySource>>,
     stop: CancellationToken,
 ) -> Result<(), String> {
     let session = if config.test {
@@ -171,6 +234,7 @@ pub(crate) async fn run(
         .ok_or("Choose a model connection")?;
     let row = material.connection;
     let snapshot = owner.catalog.snapshot.read().await.clone()?;
+    let configured_limit_tokens = configured_context_limit_from_row(&row, &snapshot, &setup.model);
     let definition = maka_providers::definition(&row.provider, snapshot)?;
     let base_url = row.configuration["baseUrl"]
         .as_str()
@@ -247,6 +311,8 @@ pub(crate) async fn run(
                 setup,
                 input,
                 events,
+                configured_limit_tokens,
+                continuity,
             },
             stop,
         )
@@ -552,6 +618,7 @@ async fn realtime_connects_to_the_selected_keyless_gateway() {
         setup(),
         rx,
         tx,
+        None,
         Default::default(),
     );
     let gateway = async {
@@ -603,6 +670,7 @@ async fn realtime_connects_to_the_selected_keyless_gateway() {
         setup(),
         mpsc::channel(1).1,
         mpsc::channel(1).0,
+        None,
         Default::default(),
     )
     .await;

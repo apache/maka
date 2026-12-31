@@ -73,6 +73,17 @@ impl Duplex {
         self.endpoint = None;
     }
 
+    pub(super) fn reset_session(&mut self) {
+        self.reset();
+        self.next = 0;
+        self.decided = 0;
+        self.muted_before = 0;
+        self.clock = 0;
+        self.reply_possible_through = 0;
+        self.answering = false;
+        self.pcm_through = 0;
+    }
+
     pub(super) fn decision(&mut self, unit: u64, listen: bool) {
         if unit < self.decided {
             return;

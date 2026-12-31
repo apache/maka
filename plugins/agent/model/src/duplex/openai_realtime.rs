@@ -34,6 +34,7 @@ struct PendingCall {
 pub struct OpenAiRealtime {
     interrupt: tokio::sync::watch::Sender<u64>,
     ready: bool,
+    draining: bool,
     manual_turns: bool,
     response: Option<String>,
     interrupted: Option<String>,
@@ -41,6 +42,14 @@ pub struct OpenAiRealtime {
     pending: BTreeMap<String, PendingCall>,
     calls: BTreeSet<String>,
     resume: bool,
+}
+
+fn recoverable_realtime_code(code: Option<&str>) -> Option<&'static str> {
+    match code? {
+        "session_expired" => Some("session_expired"),
+        "context_length_exceeded" => Some("context_length_exceeded"),
+        _ => None,
+    }
 }
 
 impl OpenAiRealtime {
@@ -59,10 +68,20 @@ impl OpenAiRealtime {
     }
 
     fn resume(&mut self, out: &mut Batch) {
-        if self.resume && self.calls.is_empty() && self.response.is_none() {
+        if self.resume && !self.draining && self.calls.is_empty() && self.response.is_none() {
             self.resume = false;
             out.send.push(json!({"type":"response.create"}));
         }
+    }
+
+    fn clear_active_state(&mut self) {
+        self.ready = false;
+        self.response = None;
+        self.interrupted = None;
+        self.speech.clear();
+        self.pending.clear();
+        self.calls.clear();
+        self.resume = false;
     }
 }
 
@@ -78,6 +97,11 @@ impl RealtimeModelAdapter for OpenAiRealtime {
             user_endpoint: true,
             emits_user_transcript: RealtimeProtocol::OpenaiRealtime.emits_user_transcript(),
             silence_interval: None,
+            window: WindowSpec {
+                policy: WindowPolicy::ServerSliding,
+                max_session_age: Some(Duration::from_secs(60 * 60)),
+            },
+            session_relative_clock: false,
         }
     }
 
@@ -98,6 +122,7 @@ impl RealtimeModelAdapter for OpenAiRealtime {
         let format = json!({"type":"audio/pcm","rate":24000});
         Ok(json!({"type":"session.update","session":{
             "type":"realtime","instructions":instructions,"tools":tools,
+            "truncation":{"type":"retention_ratio","retention_ratio":0.8},
             "output_modalities":["audio"],
             "audio":{
                 "input":{"format":format,"transcription":{"model":"gpt-4o-mini-transcribe"},
@@ -110,12 +135,27 @@ impl RealtimeModelAdapter for OpenAiRealtime {
     fn ready(&self) -> bool {
         self.ready
     }
+
     fn close(&self) -> Option<Value> {
         None
     }
 
+    fn begin_drain(&mut self) -> Result<Batch, String> {
+        let mut out = Batch::default();
+        self.draining = true;
+        self.ready = false;
+        if self.response.is_some() {
+            self.interrupt(&mut out);
+        }
+        // Unplayed audio transcripts lack confirmed playout alignment and must not be fabricated.
+        self.speech.clear();
+        out.signals.push(LifecycleSignal::Drained);
+        Ok(out)
+    }
+
     fn push_media(&mut self, media: Media) -> Result<Batch, String> {
         if !self.ready
+            || self.draining
             || media.jpeg.is_some()
             || media.audio.is_empty()
             || !media.audio.len().is_multiple_of(2)
@@ -136,7 +176,7 @@ impl RealtimeModelAdapter for OpenAiRealtime {
         match context {
             Context::UserEndpoint { .. } => {
                 // Server VAD commits and answers on its own. A second commit would target an empty buffer.
-                if self.manual_turns {
+                if self.manual_turns && !self.draining {
                     out.send.push(json!({"type":"input_audio_buffer.commit"}));
                     out.send.push(json!({"type":"response.create"}));
                 }
@@ -217,7 +257,7 @@ impl RealtimeModelAdapter for OpenAiRealtime {
                     .pointer("/audio/input/turn_detection")
                     .or_else(|| session.get("turn_detection"))
                     .is_some_and(Value::is_null);
-                if !self.ready {
+                if !self.ready && !self.draining {
                     self.ready = true;
                     out.events.push(Event::ActivityHint(ActivityHint::Ready));
                 }
@@ -307,8 +347,47 @@ impl RealtimeModelAdapter for OpenAiRealtime {
                     self.response = None;
                     self.pending.clear();
                 }
+                if let Some(usage) = response.get("usage")
+                    && let Some(used_tokens) = positive_u32(
+                        usage
+                            .get("input_tokens")
+                            .or_else(|| usage.get("total_tokens")),
+                    )
+                {
+                    let limit_tokens = positive_u32(
+                        usage
+                            .get("max_context_tokens")
+                            .or_else(|| usage.get("context_window")),
+                    );
+                    out.signals.push(LifecycleSignal::ContextUsage {
+                        used_tokens,
+                        limit_tokens,
+                    });
+                }
                 if response["status"] == "failed" {
-                    return Err(response["status_details"].to_string());
+                    let details = &response["status_details"];
+                    let code = details
+                        .pointer("/error/code")
+                        .and_then(Value::as_str)
+                        .or_else(|| details["code"].as_str());
+                    if let Some(reason) = recoverable_realtime_code(code) {
+                        let wire_limit_tokens = positive_u32(
+                            details
+                                .pointer("/error/max_context_tokens")
+                                .or_else(|| details.pointer("/error/context_window"))
+                                .or_else(|| details.pointer("/error/n_ctx")),
+                        );
+                        self.clear_active_state();
+                        out.events.push(Event::StopAudio);
+                        out.signals.push(LifecycleSignal::Recoverable {
+                            recovery: RecoveryMode::Rebuild,
+                            reason: reason.into(),
+                            wire_limit_tokens,
+                            wait_for_eof: false,
+                        });
+                        return Ok(out);
+                    }
+                    return Err(details.to_string());
                 }
                 if response["status"] == "cancelled" {
                     self.speech.remove(&id);
@@ -323,7 +402,26 @@ impl RealtimeModelAdapter for OpenAiRealtime {
                 self.resume(&mut out);
             }
             "error" if v["error"]["code"] == "response_cancel_not_active" => {}
-            "error" => return Err(v["error"].to_string()),
+            "error" => {
+                let err = &v["error"];
+                if let Some(reason) = recoverable_realtime_code(err["code"].as_str()) {
+                    let wire_limit_tokens = positive_u32(
+                        err.get("max_context_tokens")
+                            .or_else(|| err.get("context_window"))
+                            .or_else(|| err.get("n_ctx")),
+                    );
+                    self.clear_active_state();
+                    out.events.push(Event::StopAudio);
+                    out.signals.push(LifecycleSignal::Recoverable {
+                        recovery: RecoveryMode::Rebuild,
+                        reason: reason.into(),
+                        wire_limit_tokens,
+                        wait_for_eof: false,
+                    });
+                    return Ok(out);
+                }
+                return Err(err.to_string());
+            }
             _ => {}
         }
         Ok(out)

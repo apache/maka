@@ -19,8 +19,15 @@
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Bootstrap {
+    /// Seamless continuation framing when rebuilding an in-progress call (empty on initial open).
+    pub framing: String,
+    /// Pinned memory, active stage pointer, open choices, and active/blocked workers.
     pub pinned: String,
+    /// Explicitly completed actions/tool receipts in this call ("ALREADY COMPLETED").
+    pub receipts: Vec<String>,
+    /// Pre-warmed digest covering only history strictly older than `recent`.
     pub digest: String,
+    /// Verbatim sliding tail of the latest turns (never compressed into `digest`).
     pub recent: Vec<String>,
 }
 

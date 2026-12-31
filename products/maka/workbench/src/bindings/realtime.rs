@@ -440,7 +440,7 @@ async fn run(
                         Err("Model ended the call".into())
                     };
                 }
-                Update::Ready { .. } => continue,
+                Update::Ready { .. } => Event::ActivityHint(ActivityHint::Ready),
             };
             if !stop.is_cancelled() {
                 event_tx
