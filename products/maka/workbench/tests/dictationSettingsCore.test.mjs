@@ -2058,6 +2058,22 @@ test('createDictationPreferences persists polish settings and fails open on poli
     dictionaryTerms: ['Maka', 'Qwen3-ASR'],
   });
 
+  // One-click enablePolishWithModel commits { enabled: true, connectionId, modelId } atomically in one write.
+  await prefs.setPolishEnabled(false);
+  const revBeforeAtomic = serverStatus.revision;
+  const atomicOutcome = await prefs.enablePolishWithModel({
+    connectionId: 'conn-builtin-local',
+    modelId: 'qwen3-0.6b-q4km',
+  });
+  assert.equal(atomicOutcome?.committedRevision, revBeforeAtomic + 1);
+  assert.equal(serverStatus.revision, revBeforeAtomic + 1);
+  assert.deepEqual(serverStatus.policy.polish, {
+    enabled: true,
+    connectionId: 'conn-builtin-local',
+    modelId: 'qwen3-0.6b-q4km',
+    dictionaryTerms: ['Maka', 'Qwen3-ASR'],
+  });
+
   // Enabled polish succeeds and returns { text, rawText, polished: true }.
   const okRes = await prefs.polishTranscript('呃 请帮我运行 maka 测试');
   assert.deepEqual(okRes, polishReply);

@@ -29,7 +29,7 @@ import {
   roomAuthorMember,
   guestMember,
   isHumanRoomMember,
-  roomMemberId,
+  roomSeatId,
   roomOwnerLabel,
   visibleRoomMessageMentions,
 } from '../../../../workbench/app/roomMessage';
@@ -258,7 +258,7 @@ export function RoomMentions(props: {
         borderWidth: spacing.hairline,
       }}
     >
-      <Each of={props.members} key={roomMemberId}>
+      <Each of={props.members} key={roomSeatId}>
         {(member) => (
           <Button
             accessibilityLabel={[labelFor(member()), member().roleName].filter(Boolean).join(' · ')}
@@ -272,7 +272,7 @@ export function RoomMentions(props: {
             }}
           >
             <RoomAvatar
-              id={roomMemberId(member())}
+              id={roomSeatId(member())}
               name={labelFor(member())}
               rootId={props.rootId}
               sessionId={props.sessionId}
@@ -390,6 +390,11 @@ export function RoomTranscriptItem(
   const recipient = (id: string) => {
     const member = props.members.get(id);
     return member ? memberName(member, props.members) : tr('Unknown');
+  };
+  const senderSeat = () => {
+    const id = sender()!;
+    const member = props.members.get(id);
+    return member ? roomSeatId(member) : id;
   };
   const name = () => {
     const id = sender();
@@ -540,7 +545,7 @@ export function RoomTranscriptItem(
           >
             <If when={sender()}>
               <RoomAvatar
-                id={sender()!}
+                id={senderSeat()}
                 name={name()}
                 rootId={props.rootId}
                 sessionId={props.sessionId}

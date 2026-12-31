@@ -323,7 +323,7 @@ pub fn reduce(frontier: &mut Frontier, stored: &StoredEvent) -> Result<Transitio
     match &stored.event.fact {
         Fact::RunOpened { input, .. } => {
             frontier.opening = match input {
-                RunInput::HistorySource { .. } => None,
+                RunInput::Realtime { .. } | RunInput::HistorySource { .. } => None,
                 RunInput::ContextCompact { .. } => Some(OpeningKind::Compact),
                 RunInput::Code { .. } => Some(OpeningKind::Code),
                 RunInput::Message { .. }

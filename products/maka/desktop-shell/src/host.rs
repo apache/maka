@@ -76,6 +76,8 @@ impl Connection {
         bindings.attach_ssh_onboarding(std::sync::Arc::new(
             crate::ssh_onboarding::DesktopSshOnboarding::new(root.canonical_path()),
         ));
+        #[cfg(any(target_os = "macos", windows))]
+        bindings.attach_realtime(|session| Box::pin(crate::realtime::run(session)));
         let registry = bindings.registry(None);
         #[cfg(target_os = "macos")]
         let registry = {

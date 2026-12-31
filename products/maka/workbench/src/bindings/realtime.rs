@@ -1,0 +1,564 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+use super::{AGENT, ApplicationClient, ApplicationHost, Owner, permission_settings};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use maka_agent_api::contract::{
+    RealtimeCommand as Command, RealtimePush, RealtimeStart, RealtimeUpdate as Update,
+};
+use maka_app_client::{Subscription, SubscriptionEvent};
+use maka_model::duplex::{
+    ActivityHint, Context, ContextSupport, Event, Input, RealtimeCapabilities,
+    RealtimeModelAdapter, Vision,
+    gemini_live::GeminiLive,
+    minicpm_omni_fc::{InputMode, MiniCpmOmniFc},
+    openai_live::OpenAiLive,
+};
+use serde_json::{Value, json};
+use std::{
+    pin::Pin,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, watch};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+pub struct DeviceSession {
+    pub caps: RealtimeCapabilities,
+    pub test: bool,
+    pub screen: bool,
+    pub muted: watch::Receiver<bool>,
+    pub stop: CancellationToken,
+    pub events: mpsc::Receiver<Event>,
+    pub input: mpsc::Sender<Input>,
+    pub interrupt: watch::Sender<u64>,
+    pub meter: watch::Sender<(f32, bool)>,
+}
+
+pub type DeviceRunner =
+    fn(DeviceSession) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+
+fn caps(backend: &str, screen: bool) -> Result<RealtimeCapabilities, String> {
+    Ok(match backend {
+        "mini" => MiniCpmOmniFc::new(if screen {
+            InputMode::Omni
+        } else {
+            InputMode::Audio
+        })
+        .capabilities(),
+        "openai" => OpenAiLive::default().capabilities(),
+        "gemini" => GeminiLive::default().capabilities(),
+        _ => return Err("Unknown realtime backend".into()),
+    })
+}
+
+pub(super) fn capabilities() -> Value {
+    let mut all = json!({});
+    for backend in ["mini", "openai", "gemini"] {
+        let c = caps(backend, true).expect("built-in backend");
+        all[backend] =
+            json!({"vision":c.vision!=Vision::None,"tools":c.context!=ContextSupport::Delegation});
+    }
+    all
+}
+
+#[derive(Default)]
+pub(super) struct Controller {
+    run: OnceLock<DeviceRunner>,
+    slot: Arc<Mutex<Slot>>,
+    probe: tokio::sync::Mutex<()>,
+}
+
+#[derive(Default)]
+struct Slot {
+    active: Option<Active>,
+    updates: Option<Arc<tokio::sync::Mutex<watch::Receiver<Snapshot>>>>,
+}
+
+struct Active {
+    stop: CancellationToken,
+    mute: watch::Sender<bool>,
+    done: CancellationToken,
+}
+
+struct CallTask {
+    slot: Arc<Mutex<Slot>>,
+    state: watch::Sender<Snapshot>,
+    result: Option<Result<(), String>>,
+}
+
+impl Drop for CallTask {
+    fn drop(&mut self) {
+        let mut slot = self.slot.lock().unwrap();
+        let active = slot.active.take().expect("call owns the active slot");
+        active.stop.cancel();
+        let result = self
+            .result
+            .take()
+            .unwrap_or_else(|| Err("Realtime task exited".into()));
+        self.state.send_modify(|state| state.finish(result));
+        active.done.cancel();
+    }
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Snapshot {
+    phase: &'static str,
+    level: f32,
+    latency_ms: Option<u64>,
+    screen: bool,
+    caption: String,
+    error: Option<String>,
+}
+
+impl Snapshot {
+    fn finish(&mut self, result: Result<(), String>) {
+        self.error = result.err();
+        self.phase = if self.error.is_some() {
+            "error"
+        } else {
+            "idle"
+        };
+        if self.error.is_some() {
+            self.latency_ms = None;
+        }
+        self.caption.clear();
+        self.level = 0.;
+        self.screen = false;
+    }
+}
+
+pub(super) fn desktop(host: &ApplicationHost) -> Result<Arc<Owner>, String> {
+    if !matches!(host.client, ApplicationClient::Root) || host.owner.realtime.run.get().is_none() {
+        return Err("Realtime audio requires the local desktop".into());
+    }
+    Ok(host.owner.clone())
+}
+
+impl Controller {
+    pub(super) fn attach(&self, run: DeviceRunner) {
+        assert!(self.run.set(run).is_ok())
+    }
+    fn begin(
+        &self,
+        stop: CancellationToken,
+        mute: watch::Sender<bool>,
+    ) -> Result<CallTask, String> {
+        let mut slot = self.slot.lock().unwrap();
+        if slot.active.is_some() {
+            return Err("Call already active".into());
+        }
+        let (state, rx) = watch::channel(Snapshot {
+            phase: "connecting",
+            level: 0.,
+            latency_ms: None,
+            screen: false,
+            caption: String::new(),
+            error: None,
+        });
+        slot.updates = Some(Arc::new(tokio::sync::Mutex::new(rx)));
+        slot.active = Some(Active {
+            stop,
+            mute,
+            done: CancellationToken::new(),
+        });
+        Ok(CallTask {
+            slot: self.slot.clone(),
+            state,
+            result: None,
+        })
+    }
+
+    pub(super) async fn stop(&self) {
+        let done = {
+            let slot = self.slot.lock().unwrap();
+            let Some(active) = &slot.active else { return };
+            active.stop.cancel();
+            active.done.clone()
+        };
+        done.cancelled().await;
+    }
+
+    pub(super) fn mute(&self, muted: bool) -> Result<(), String> {
+        self.slot
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .ok_or("No active call")?
+            .mute
+            .send(muted)
+            .map_err(|_| "Call has ended".into())
+    }
+
+    pub(super) async fn next(&self) -> Result<Value, String> {
+        let updates = self
+            .slot
+            .lock()
+            .unwrap()
+            .updates
+            .clone()
+            .ok_or("No active call")?;
+        let mut rx = updates.lock().await;
+        if rx.changed().await.is_err() {
+            return Err("Realtime task exited".into());
+        }
+        serde_json::to_value(&*rx.borrow_and_update()).map_err(|e| e.to_string())
+    }
+}
+
+pub(super) fn start(owner: &Arc<Owner>, value: Value) -> Result<(), String> {
+    #[derive(serde::Deserialize)]
+    struct Start {
+        config: RealtimeStart,
+        muted: bool,
+    }
+    let Start { config, muted } = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    let (mute, muted) = watch::channel(muted);
+    let stop = owner.stopping.child_token();
+    let mut task = owner.realtime.begin(stop.clone(), mute)?;
+    let desktop = owner.clone();
+    owner.spawn(async move {
+        task.result = Some(run(&desktop, config, muted, stop, &task.state).await);
+        drop(task);
+    })?;
+    Ok(())
+}
+
+async fn read(subscription: &Subscription) -> Result<Update, String> {
+    let value = match subscription.next().await? {
+        Some(SubscriptionEvent::Item(v) | SubscriptionEvent::Finished(v)) => v,
+        None => return Err("Realtime subscription ended unexpectedly".into()),
+    };
+    serde_json::from_value(value).map_err(|e| e.to_string())
+}
+
+const SETUP_LIMIT: Duration = Duration::from_secs(30);
+const CLOSE_LIMIT: Duration = Duration::from_secs(4);
+
+async fn close_after<T>(sub: &Subscription, result: Result<T, String>) -> Result<T, String> {
+    match (result, sub.close().await) {
+        (result, Ok(())) => result,
+        (Err(error), Err(cleanup)) => Err(format!("{error}. Subscription cleanup: {cleanup}")),
+        (Ok(_), Err(error)) => Err(error),
+    }
+}
+
+async fn connect(
+    owner: &Owner,
+    config: &RealtimeStart,
+    stop: &CancellationToken,
+) -> Result<Option<(Subscription, Uuid, u64)>, String> {
+    let deadline = tokio::time::Instant::now() + SETUP_LIMIT;
+    let open = async {
+        let guard = owner.realtime.probe.lock().await;
+        let begin = Instant::now();
+        let sub = owner
+            .client()
+            .subscribe(AGENT, "realtimeCall", json!(config))
+            .await?;
+        Ok::<_, String>((guard, sub, begin))
+    };
+    let (_guard, sub, begin) = tokio::select! {
+        biased;
+        _ = stop.cancelled() => return Ok(None),
+        result = tokio::time::timeout_at(deadline, open) => result.map_err(|_| "Realtime setup timed out")??,
+    };
+    let handshake = async {
+        let Update::Ready { id } = read(&sub).await? else {
+            return Err("Realtime service did not complete setup".into());
+        };
+        let ms = begin.elapsed().as_millis() as u64;
+        if config.test && !matches!(read(&sub).await?, Update::Closed) {
+            return Err("Unexpected probe response".into());
+        }
+        Ok((id, ms))
+    };
+    let result = tokio::select! {
+        biased;
+        _ = stop.cancelled() => Ok(None),
+        result = tokio::time::timeout_at(deadline, handshake) =>
+            result.unwrap_or_else(|_| Err("Realtime setup timed out".into())).map(Some),
+    };
+    match result {
+        Ok(Some((id, ms))) => Ok(Some((sub, id, ms))),
+        Ok(None) => close_after(&sub, Ok(None)).await,
+        Err(error) => close_after(&sub, Err(error)).await,
+    }
+}
+
+pub(super) async fn probe(owner: &Owner, value: Value) -> Result<Value, String> {
+    let mut config: RealtimeStart = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    config.test = true;
+    if owner.realtime.slot.lock().unwrap().active.is_some() {
+        return Err("Call already active".into());
+    }
+    let (_, _, ms) = connect(owner, &config, &owner.stopping)
+        .await?
+        .ok_or("Desktop closing")?;
+    Ok(
+        json!({"latencyMs":ms,"vision":config.screen && caps(&config.backend,true)?.vision!=Vision::None}),
+    )
+}
+
+async fn run(
+    owner: &Owner,
+    config: RealtimeStart,
+    muted: watch::Receiver<bool>,
+    stop: CancellationToken,
+    state: &watch::Sender<Snapshot>,
+) -> Result<(), String> {
+    let caps = caps(&config.backend, config.screen)?;
+    let screen = config.screen && !config.test && caps.vision != Vision::None;
+    let client = owner.client();
+    match permission_settings::dictation_microphone_status() {
+        "notDetermined" => tokio::select! {
+            _ = stop.cancelled() => return Ok(()),
+            result = permission_settings::desktop_action("request","microphone") => result?,
+        },
+        "granted" | "checkOnStart" => {}
+        _ => return Err("Microphone access denied".into()),
+    }
+    let Some((sub, id, ms)) = connect(owner, &config, &stop).await? else {
+        return Ok(());
+    };
+    state.send_modify(|s| {
+        s.latency_ms = Some(ms);
+        s.screen = screen;
+        s.phase = "listening"
+    });
+    let (event_tx, events) = mpsc::channel(32);
+    let (input, mut incoming) = mpsc::channel(32);
+    let (interrupt, mut takeover) = watch::channel(0);
+    let (meter, mut levels) = watch::channel((0., false));
+    let devices = owner.realtime.run.get().unwrap()(DeviceSession {
+        caps,
+        test: config.test,
+        screen,
+        muted,
+        stop: stop.clone(),
+        events,
+        input,
+        interrupt,
+        meter,
+    });
+    let device = async {
+        let result = devices.await;
+        stop.cancel();
+        result
+    };
+    let display = async {
+        while levels.changed().await.is_ok() {
+            let (level, speaking) = *levels.borrow_and_update();
+            state.send_if_modified(|s| {
+                let previous = (s.phase, s.level);
+                s.level = level;
+                if speaking {
+                    s.phase = "speaking"
+                } else if s.phase == "speaking" {
+                    s.phase = "listening";
+                    s.caption.clear();
+                }
+                previous != (s.phase, s.level)
+            });
+        }
+    };
+    let receive = async {
+        if config.test {
+            tokio::select! {
+                _ = stop.cancelled() => {}
+                _ = tokio::time::sleep(Duration::from_secs(8)) => {}
+            }
+            stop.cancel();
+            return Ok(());
+        }
+        loop {
+            let event = match read(&sub).await? {
+                Update::Audio { data, output } => Event::BakaAudio {
+                    bytes: STANDARD.decode(data).map_err(|e| e.to_string())?,
+                    output,
+                },
+                Update::StopAudio => {
+                    state.send_modify(|s| {
+                        s.phase = "listening";
+                        s.caption.clear();
+                    });
+                    Event::StopAudio
+                }
+                Update::AwaitPlayout { id, output } => {
+                    Event::ActivityHint(ActivityHint::AwaitPlayout { id, output })
+                }
+                Update::Caption { text, thinking } => {
+                    state.send_modify(|s| {
+                        s.caption = text;
+                        if s.phase != "speaking" {
+                            s.phase = if thinking { "thinking" } else { "listening" }
+                        }
+                    });
+                    continue;
+                }
+                Update::Closed => {
+                    return if stop.is_cancelled() {
+                        Ok(())
+                    } else {
+                        Err("Model ended the call".into())
+                    };
+                }
+                Update::Ready { .. } => continue,
+            };
+            if !stop.is_cancelled() {
+                event_tx
+                    .send(event)
+                    .await
+                    .map_err(|_| "Audio device closed")?;
+            }
+        }
+    };
+    let transmit = async {
+        let post =
+            |command| client.query(AGENT, "realtimePush", json!(RealtimePush { id, command }));
+        loop {
+            let command = tokio::select! {
+                biased;
+                Ok(()) = takeover.changed() => Command::Interrupt,
+                msg = incoming.recv() => match msg {
+                    Some(Input::Media(m)) if !stop.is_cancelled() => Command::Media {
+                        audio: STANDARD.encode(m.audio),
+                        jpeg: m.jpeg.map(|j| STANDARD.encode(j)),
+                        force_listen: m.force_listen,
+                    },
+                    Some(Input::Media(_)) => continue,
+                    Some(Input::Playout(report)) => Command::Playout { report },
+                    Some(Input::Context(Context::UserEndpoint { through_ms })) => Command::UserEndpoint { through_ms },
+                    None => break,
+                    _ => return Err("Unexpected device command".into()),
+                }
+            };
+            post(command).await?;
+        }
+        if !config.test {
+            post(Command::Hangup).await?;
+        }
+        Ok::<_, String>(())
+    };
+    let network = async {
+        let result = drain_on_stop(&stop, async {
+            tokio::try_join!(transmit, receive)?;
+            Ok(())
+        })
+        .await;
+        stop.cancel();
+        if result.is_err() {
+            return close_after(&sub, result).await;
+        }
+        result
+    };
+    let (device, network, ()) = tokio::join!(device, network, display);
+    match (device, network) {
+        (Err(error), Err(other)) => Err(format!("{error}. {other}")),
+        (result, Ok(())) | (Ok(()), result) => result,
+    }
+}
+
+async fn drain_on_stop(
+    stop: &CancellationToken,
+    network: impl Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    tokio::pin!(network);
+    tokio::select! {
+        result = &mut network => result,
+        _ = stop.cancelled() => tokio::time::timeout(CLOSE_LIMIT, network).await
+            .map_err(|_| "Realtime hangup timed out")?,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn start(controller: &Controller) -> CallTask {
+        controller
+            .begin(CancellationToken::new(), watch::channel(false).0)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn terminal_observation_is_optional_and_a_panic_releases_the_device_slot() {
+        let controller = Controller::default();
+        let mut first = start(&controller);
+        first.result = Some(Ok(()));
+        drop(first);
+        let second = start(&controller);
+        let task = tokio::spawn(async move {
+            let _call = second;
+            panic!("device task panic");
+        });
+        assert!(task.await.unwrap_err().is_panic());
+        assert_eq!(controller.next().await.unwrap()["phase"], "error");
+        let mut third = start(&controller);
+        third.state.send_modify(|s| s.latency_ms = Some(25));
+        third.result = Some(Err("disconnected".into()));
+        drop(third);
+        let failed = controller.next().await.unwrap();
+        assert_eq!(failed["error"], "disconnected");
+        assert!(failed["latencyMs"].is_null());
+        let _next = start(&controller);
+    }
+
+    #[tokio::test]
+    async fn stop_waits_for_the_native_owner_even_without_a_reader() {
+        let controller = Controller::default();
+        let token = CancellationToken::new();
+        let mut call = controller
+            .begin(token.clone(), watch::channel(false).0)
+            .unwrap();
+        let release = async {
+            token.cancelled().await;
+            assert!(
+                controller
+                    .begin(CancellationToken::new(), watch::channel(false).0)
+                    .is_err()
+            );
+            call.result = Some(Ok(()));
+            drop(call);
+        };
+        tokio::join!(controller.stop(), release);
+        assert_eq!(controller.next().await.unwrap()["phase"], "idle");
+        let _next = start(&controller);
+    }
+
+    #[tokio::test]
+    async fn hangup_drains_pending_reports_but_a_stuck_peer_cannot_hold_the_slot() {
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let delivered = async {
+            tokio::task::yield_now().await;
+            Ok(())
+        };
+        drain_on_stop(&stop, delivered).await.unwrap();
+        let stuck = drain_on_stop(&stop, std::future::pending());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(6), stuck)
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
+}

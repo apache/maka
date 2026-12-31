@@ -216,7 +216,7 @@ impl Owner {
         clippy::too_many_arguments,
         reason = "Run freezing binds the source trigger, input, budget and original parent scope"
     )]
-    async fn freeze_run_values(
+    pub(super) async fn freeze_run_values(
         &self,
         session_id: &str,
         turn_id: String,
@@ -346,9 +346,12 @@ impl Owner {
         let system = ContentBlob::json(&system_prompt).map_err(|e| e.to_string())?;
         let tools = ContentBlob::json(&selection).map_err(|e| e.to_string())?;
         self.cache_selection_snapshot(tools.reference().clone(), Arc::new(selection));
-        let input = ContentBlob::json(&input).map_err(|error| error.to_string())?;
-        let backend = match (&basis.model, &basis.executor) {
-            (Some(model), None) => {
+        let backend = match (&input, &basis.model, &basis.executor) {
+            (RunInput::Realtime { provider, model }, _, _) => BackendSpec::Realtime {
+                provider: provider.clone(),
+                model: model.clone(),
+            },
+            (_, Some(model), None) => {
                 let descriptor = ContentBlob::json(model).map_err(|e| e.to_string())?;
                 let backend = BackendSpec::Model {
                     binding: model.binding.clone(),
@@ -357,7 +360,7 @@ impl Owner {
                 contents.push(descriptor);
                 backend
             }
-            (None, Some(executor)) => {
+            (_, None, Some(executor)) => {
                 let descriptor = ContentBlob::json(executor).map_err(|e| e.to_string())?;
                 let backend = BackendSpec::Executor {
                     selection: executor.selection.clone(),
@@ -368,6 +371,7 @@ impl Owner {
             }
             _ => return Err("agent_backend_not_selected".into()),
         };
+        let input = ContentBlob::json(&input).map_err(|error| error.to_string())?;
         let compaction_prompt = basis
             .compaction_prompt
             .as_ref()

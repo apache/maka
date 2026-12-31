@@ -27,15 +27,31 @@ import { historyTurnKey, type Row } from './history.ts';
 import { isBakaMessageExportable } from './messageExportSelectionCore.ts';
 import { isObservationCancelled } from './text-value.ts';
 
+export type VoiceCall = NonNullable<
+  ServiceMethods['agent']['bakaOutbox']['output']['calls']
+>[number];
+export type VoiceLine = NonNullable<
+  ServiceMethods['agent']['bakaOutbox']['output']['utterances']
+>[number];
 type Query = (
   endpoint: 'agent',
   method: 'bakaOutbox',
-  input: { after?: number; before?: number; tail?: boolean; limit?: number; sessionId?: string },
+  input: {
+    callId?: string;
+    after?: number;
+    before?: number;
+    tail?: boolean;
+    limit?: number;
+    sessionId?: string;
+  },
 ) => Promise<{
   /** The current Baka, whichever Session was asked about. */
   sessionId?: string | null;
   /** Whether the asked Session is, or once was, a Baka Session. */
   isBaka: boolean;
+  calls?: VoiceCall[];
+  utterances?: VoiceLine[];
+  callRevision?: number;
   through: number;
   readThrough: number;
   discoveryLink?: ServiceMethods['agent']['bakaOutbox']['output']['discoveryLink'];
@@ -277,6 +293,8 @@ export function createBakaTranscriptCore(
   let identity: BakaIdentity = fromKnown();
   /** Whether this Session is the Baka now; a replaced Baka is read once and not watched. */
   let current = identity === 'baka';
+  let calls: VoiceCall[] = [];
+  let callRevision = 0;
   let byTurn: ReadonlyMap<string, BakaTranscriptMessage[]> = new Map();
   let alive = true;
   let stream: { close(): Promise<void> } | null = null;
@@ -506,6 +524,9 @@ export function createBakaTranscriptCore(
       try {
         const page = await host.query('agent', 'bakaOutbox', { tail: true, sessionId });
         if (!alive || !page.isBaka) return;
+        calls = page.calls ?? [];
+        callRevision = page.callRevision ?? 0;
+        changed();
         const link = page.discoveryLink;
         const { latestChoiceRev } = latestChoiceRevisionFrom(page);
         nextBefore = page.nextBefore ?? null;
@@ -540,6 +561,13 @@ export function createBakaTranscriptCore(
 
     const head = await host.query('agent', 'bakaOutbox', { limit: 0, sessionId });
     if (!alive || !head.isBaka) return;
+    if ((head.callRevision ?? 0) !== callRevision) {
+      const tail = await host.query('agent', 'bakaOutbox', { sessionId, tail: true });
+      if (!alive) return;
+      calls = tail.calls ?? [];
+      callRevision = tail.callRevision ?? 0;
+      changed();
+    }
     await syncWorker(head);
     if (!alive) return;
     const link = head.discoveryLink;
@@ -843,6 +871,11 @@ export function createBakaTranscriptCore(
     },
     outboxStatus: (): BakaOutboxStatus => outboxStatus,
     forTurn: (turnId: string): BakaTranscriptMessage[] => byTurn.get(turnId) ?? [],
+    calls: () => calls,
+    async callPage(callId: string, after: number) {
+      const page = await host.query('agent', 'bakaOutbox', { sessionId, callId, after, limit: 32 });
+      return page.utterances ?? [];
+    },
     turns: () => byTurn,
     latest: () => latest,
     readThrough: () => readThrough,

@@ -67,6 +67,7 @@ test('Baka reserves the whole capsule for reading targets on the selected comput
   const computers = [{ rootId: 'desk', name: 'Desktop', online: true }];
   const work = {
     computers: () => computers,
+    desktopCapsule: () => false,
     appearance: (rootId) => ({ showCapsuleAvatar: rootId === 'desk' }),
   };
   const bounds = (rootId) => {
@@ -74,6 +75,9 @@ test('Baka reserves the whole capsule for reading targets on the selected comput
     return [layout.top + layout.height, layout.inset];
   };
   assert.deepEqual(bounds('desk'), [76, 82]);
+  const menu = bakaCapsuleLayout({ ...work, desktopCapsule: () => true }, 'desk');
+  assert.equal(menu.showAvatar, false);
+  assert.deepEqual([menu.top + menu.height, menu.inset], [44, 50]);
   computers.push({ rootId: 'lab', name: 'Laptop', online: false });
   assert.deepEqual(bounds('desk'), [84, 90]);
   assert.deepEqual(bounds('lab'), [54, 60]);

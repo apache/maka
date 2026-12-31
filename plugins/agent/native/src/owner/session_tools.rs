@@ -470,6 +470,7 @@ impl Owner {
                     },
                     include_archived,
                     roots_only: false,
+                    exclude_scheduled: false,
                     position,
                     scope: list_scope.clone(),
                     title_query: String::new(),

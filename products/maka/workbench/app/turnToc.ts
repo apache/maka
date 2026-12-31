@@ -510,6 +510,12 @@ export function createTurnToc(opts: {
     const row = liveRow(rowKey);
     const part = row?.parts.get(target.partKey) ?? null;
     if (!part?.ref || !part.headingsLoaded) return;
+    // An inner scroll clears the outer List's index pin while preceding rows are still sizing.
+    if (part.order === 0 && target.blockIndex === 0) {
+      pendingJump = null;
+      opts.onAfterJump?.(true);
+      return;
+    }
     target.inFlight = true;
     void scrollPartToBlock(part, target.blockIndex).then(
       (ok) => {

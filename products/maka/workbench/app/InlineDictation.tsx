@@ -49,6 +49,7 @@ import {
 import {
   createStreamingDictationTracker,
   emptyLiveDictationPreview,
+  elapsedDictationSeconds,
   slicePreviewTailForViewport,
   type LiveDictationPreview,
 } from './streamingDictationCore';
@@ -313,7 +314,7 @@ function controller(id: string, open: () => Recording) {
             sampling = false;
           }
           if (recorder !== native || phase() !== 'recording') return;
-          seconds.set(Math.min(120, Math.floor((Date.now() - began) / 1000)));
+          seconds.set(elapsedDictationSeconds(began, Date.now()));
           const action = endpoint?.(Date.now(), level);
           if (action === 'finish') void api.finish(false);
           else if (action === 'cancel') cancel();

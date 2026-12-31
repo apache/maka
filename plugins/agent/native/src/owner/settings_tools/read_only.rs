@@ -215,6 +215,9 @@ impl ConnectionSummary {
                 let known = match provider.package_id.as_str() {
                     maka_providers::api::ID => providers.contains(&provider.name),
                     maka_providers::codex::ID => provider.name == "chatgpt",
+                    maka_providers::builtin_local::ID => {
+                        provider.name == maka_providers::builtin_local::NAME
+                    }
                     _ => false,
                 };
                 let id = row.basis.connection_id.as_str();

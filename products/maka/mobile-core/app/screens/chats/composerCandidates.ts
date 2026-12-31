@@ -27,6 +27,7 @@ import {
 import { tr } from '../../locale';
 import { settingsRpc } from '../../state/settings/rpc';
 import { modelBackend, readDefaultModel } from '../../state/settings/models';
+import { searchConversations } from '../../state/sessionCatalogCore';
 import { mentionDirectory } from '../../state/sessions';
 import { connectedHosts, hostById } from '../../state/hostPool';
 import { formatInlineMention, roomSessionId } from '../../../../workbench/app/roomMessage';
@@ -206,13 +207,11 @@ export function candidateSources(rootId: string, sessionId: string) {
         return [Promise.resolve(rows)];
       }
       const sessions = async (kind: 'agent' | 'room'): Promise<Candidate[]> => {
-        const page = await rpc.query('agent', 'list', {
+        const page = await searchConversations(
+          (input) => rpc.query('agent', 'list', input),
           kind,
-          filter: 'all',
-          scope: { kind: 'all' },
-          position: { kind: 'start' },
-          titleQuery: query,
-        });
+          query,
+        );
         const rows: Candidate[] = page.sessions
           .filter((s) => s.id !== sessionId && s.id !== bakaId)
           .slice(0, 6)

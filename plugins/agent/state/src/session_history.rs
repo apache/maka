@@ -80,6 +80,7 @@ pub fn admission_input_count(input: &maka_agent_facts::input::RunInput) -> u64 {
         RunInput::Continuation { .. }
         | RunInput::CheckpointHandoff { .. }
         | RunInput::ContextCompact { .. }
+        | RunInput::Realtime { .. }
         | RunInput::HistorySource { .. } => 0,
     }
 }
@@ -1127,7 +1128,7 @@ impl Query for ReadLiveObservation {
                 | BackendSpec::Executor { descriptor, .. } => {
                     Some(crate::sql::owned_content(c, run, descriptor)?)
                 }
-                BackendSpec::Historical {} => None,
+                BackendSpec::Realtime { .. } | BackendSpec::Historical {} => None,
             };
             Ok(RememberedBackendSource {
                 run,

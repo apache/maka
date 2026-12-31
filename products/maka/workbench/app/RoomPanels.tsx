@@ -49,9 +49,12 @@ import { RoomScheduledPanel } from './RoomSchedules';
 import { changeRoomMember, type RoomMemberChange } from './roomMembership';
 import { scopeRoot } from './rootClient';
 import { toast } from './toastStore';
+import { RoomPlanChecks } from './RoomPlanChecks';
+import { messageTime } from './localDayClock';
 import {
   pickRoomAvatarBase64,
   RoomAvatar,
+  RoomSeats,
   roomAvatarTargetForMember,
   type RoomAvatarTarget,
 } from './RoomAvatar';
@@ -74,6 +77,7 @@ import {
   roomAuthorMember,
   roomMemberId,
   roomRootLabel,
+  roomSeatId,
   roomSessionId,
   roomResult,
   roomStoppableDeliveries,
@@ -110,6 +114,10 @@ import {
 
 import { rememberUsedRole, type RoleSummary } from './roleSettingsState';
 import { visibleRoomRoles } from './roleSettingsCore';
+
+function lastCheckText(member: AgentRoomMember): string | null {
+  return member.plan ? tr('Last check {time}', { time: messageTime(member.plan.checkedAt) }) : null;
+}
 
 function roleUnavailableReason(role: RoleSummary): string | null {
   switch (role.availability.kind) {
@@ -214,6 +222,7 @@ export function RoomHeaderControls(props: {
 }) {
   const pinnedOpen = signal(false);
   const searchOpen = signal(false);
+  const seat = RoomSeats();
   const avatarGroupHovered = signal(false);
   const hoveredAvatarIndex = signal<number | null>(null);
   const activeMembers = () => props.members().filter((m) => !m.unavailable && !m.archived);
@@ -398,12 +407,15 @@ export function RoomHeaderControls(props: {
             }}
             style={{ flexDirection: 'row', alignItems: 'center', marginRight: 4 }}
           >
-            <Each of={shownMembers()} key={roomMemberId}>
+            <Each of={shownMembers()} key={roomSeatId}>
               {(member, index) => {
                 const isWorking = () => member().activity === 'working';
                 const isWaiting = () =>
                   member().activity === 'waiting' || (member().pendingInteractions ?? 0) > 0;
-                const isInspected = () => props.inspecting() === roomMemberId(member());
+                const isInspected = () => {
+                  const open = props.inspecting();
+                  return open !== null && seat(open) === roomSeatId(member());
+                };
                 const title = () => props.name(roomMemberId(member()));
                 const tip = () => {
                   const status = isWaiting()
@@ -411,7 +423,7 @@ export function RoomHeaderControls(props: {
                     : isWorking()
                       ? tr('Delivery working')
                       : null;
-                  return status ? title() + ' · ' + status : title();
+                  return [title(), status ?? lastCheckText(member())].filter(Boolean).join(' · ');
                 };
                 const animateHover = () => platform.idiom !== 'terminal' && !reduceMotion();
                 const avatarLiftStyle = () => {
@@ -1230,7 +1242,7 @@ export function RoomWorkingFooter(props: {
         }}
       >
         <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-          <Each of={working().slice(0, 3)} key={roomMemberId}>
+          <Each of={working().slice(0, 3)} key={roomSeatId}>
             {(member, idx) => {
               const pulse = useBreathingStyle(false);
               return (
@@ -1314,7 +1326,7 @@ export function RoomEmptySeating(props: {
             </Each>
           }
         >
-          <Each of={active().slice(0, 6)} key={roomMemberId}>
+          <Each of={active().slice(0, 6)} key={roomSeatId}>
             {(member) => (
               <Button
                 accessibilityLabel={props.name(roomMemberId(member()))}
@@ -1676,7 +1688,7 @@ export function RoomMembersModal(props: {
   };
   const startRename = (member: AgentRoomMember) => {
     error.set('');
-    editingId.set(roomMemberId(member));
+    editingId.set(roomSeatId(member));
     renameDraft.set(member.title);
   };
   const cancelRename = () => {
@@ -2071,7 +2083,7 @@ export function RoomMembersModal(props: {
         <If when={activeMembers().length === 0}>
           <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('No members yet')}</Text>
         </If>
-        <Each of={activeMembers()} key={roomMemberId}>
+        <Each of={activeMembers()} key={roomSeatId}>
           {(member) => (
             <View
               style={{
@@ -2093,7 +2105,7 @@ export function RoomMembersModal(props: {
                 avatarId={() => member().avatarId}
               />
               <If
-                when={editingId() === roomMemberId(member())}
+                when={editingId() === roomSeatId(member())}
                 else={
                   <>
                     <Button
@@ -2147,12 +2159,20 @@ export function RoomMembersModal(props: {
                         </If>
                       </View>
                       <If
-                        when={[member().roleName, member().backendLabel].filter(Boolean).length > 0}
+                        when={
+                          [
+                            lastCheckText(member()),
+                            member().roleName,
+                            member().backendLabel,
+                          ].filter(Boolean).length > 0
+                        }
                       >
                         <Text
                           style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}
                         >
-                          {[member().roleName, member().backendLabel].filter(Boolean).join(' · ')}
+                          {[lastCheckText(member()), member().roleName, member().backendLabel]
+                            .filter(Boolean)
+                            .join(' · ')}
                         </Text>
                       </If>
                       <If when={(member().sharedRooms?.length ?? 0) > 0}>
@@ -2221,6 +2241,18 @@ export function RoomMembersModal(props: {
                           </Button>
                         );
                       }}
+                    </If>
+                    <If when={props.guest ? null : member().plan}>
+                      {(plan) => (
+                        <RoomPlanChecks
+                          planId={plan().id}
+                          name={memberLabel(member())}
+                          onOpen={(id) => {
+                            props.onClose();
+                            props.onOpenAgent(id);
+                          }}
+                        />
+                      )}
                     </If>
                     <If when={avatarTarget(member()) !== null}>
                       <If when={platform.idiom !== 'terminal'}>
@@ -2795,6 +2827,7 @@ export function RoomInspectorPane(props: {
   onNewSchedule?: () => void;
   onEditSchedule?: (taskId: string) => void;
 }) {
+  const seat = RoomSeats();
   const localTab = signal<RoomInspectorTab>('members');
   const tab = () => props.tab?.() ?? localTab();
   const selectTab = (next: RoomInspectorTab) => {
@@ -2834,7 +2867,10 @@ export function RoomInspectorPane(props: {
       return tr('Delivery working');
     }
     if (!isHumanRoomMember(member))
-      return [member.roleName, member.backendLabel].filter(Boolean).join(' · ') || null;
+      return (
+        [lastCheckText(member), member.roleName, member.backendLabel].filter(Boolean).join(' · ') ||
+        null
+      );
     return null;
   };
 
@@ -2845,8 +2881,12 @@ export function RoomInspectorPane(props: {
     const isWorking = () => member().activity === 'working';
     const isWaiting = () =>
       member().activity === 'waiting' || (member().pendingInteractions ?? 0) > 0;
-    const isInspected = () => !isHuman() && props.inspecting() === id();
+    const isInspected = () => {
+      const open = props.inspecting();
+      return !isHuman() && open !== null && seat(open) === roomSeatId(member());
+    };
     const status = () => memberStatusText(member());
+    const showsChecks = () => !props.guest && Boolean(member().plan);
     const content = (
       <>
         <View style={{ position: 'relative' }}>
@@ -2920,20 +2960,42 @@ export function RoomInspectorPane(props: {
     };
     return (
       <If when={!isHuman()} else={<View style={rowStyle}>{content}</View>}>
-        <Button
-          accessibilityLabel={label()}
-          tooltip={textTooltip(() =>
-            !isHuman() && (member().sharedRooms?.length ?? 0) > 0
-              ? sharedRoomsTip(member())
-              : undefined,
-          )}
-          selected={isInspected()}
-          onPress={() => props.onOpenAgent(id())}
-          style={rowStyle}
-          focusStyle={quietFocusStyle()}
-        >
-          {content}
-        </Button>
+        <View style={{ position: 'relative' }}>
+          <Button
+            accessibilityLabel={label()}
+            tooltip={textTooltip(() =>
+              !isHuman() && (member().sharedRooms?.length ?? 0) > 0
+                ? sharedRoomsTip(member())
+                : undefined,
+            )}
+            selected={isInspected()}
+            onPress={() => props.onOpenAgent(id())}
+            style={{ ...rowStyle, paddingRight: showsChecks() ? 36 : 8 }}
+            focusStyle={quietFocusStyle()}
+          >
+            {content}
+          </Button>
+          <If when={props.guest ? null : member().plan}>
+            {(plan) => (
+              <View
+                style={{
+                  position: 'absolute',
+                  right: 6,
+                  top: 0,
+                  bottom: 0,
+                  justifyContent: 'center',
+                }}
+              >
+                <RoomPlanChecks
+                  planId={plan().id}
+                  name={label()}
+                  inspecting={props.inspecting}
+                  onOpen={props.onOpenAgent}
+                />
+              </View>
+            )}
+          </If>
+        </View>
       </If>
     );
   };
@@ -2987,7 +3049,7 @@ export function RoomInspectorPane(props: {
               <Text style={{ ...sectionHeaderTextStyle(), paddingHorizontal: 8, paddingBottom: 4 }}>
                 {`${tr('Members')} · ${humanMembers().length}`}
               </Text>
-              <Each of={humanMembers()} key={roomMemberId}>
+              <Each of={humanMembers()} key={roomSeatId}>
                 {(member) => renderMemberRow(member)}
               </Each>
             </View>
@@ -2997,7 +3059,7 @@ export function RoomInspectorPane(props: {
               <Text style={{ ...sectionHeaderTextStyle(), paddingHorizontal: 8, paddingBottom: 4 }}>
                 {`${tr('Agent')} · ${agentMembers().length}`}
               </Text>
-              <Each of={agentMembers()} key={roomMemberId}>
+              <Each of={agentMembers()} key={roomSeatId}>
                 {(member) => renderMemberRow(member)}
               </Each>
             </View>

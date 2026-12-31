@@ -247,6 +247,14 @@ pub const ORT_WINDOWS_ARM64_LIB_BYTES: u64 = 12_679_728;
 pub const ORT_WINDOWS_ARM64_LIB_SHA256: &str =
     "79281671a386ed1baab9dbdbb09fe55f99577011472e9526cf9d0b468bb6bcc7";
 
+// Re-exported from the single source of truth in `maka_providers::builtin_local`.
+pub const QWEN3_0_6B_Q4KM_ASSET_ID: &str = maka_providers::builtin_local::QWEN3_0_6B_MODEL_ID;
+pub const QWEN3_0_6B_Q4KM_RELATIVE_PATH: &str =
+    maka_providers::builtin_local::BUILTIN_LOCAL_MODELS[0].relative_path;
+pub const QWEN3_1_7B_Q4KM_ASSET_ID: &str = maka_providers::builtin_local::QWEN3_1_7B_MODEL_ID;
+pub const QWEN3_1_7B_Q4KM_RELATIVE_PATH: &str =
+    maka_providers::builtin_local::BUILTIN_LOCAL_MODELS[1].relative_path;
+
 pub const STAGING_DIR_NAME: &str = ".staging";
 pub const MAX_ASSET_ID_CHARS: usize = 64;
 pub const MAX_RELATIVE_PATH_CHARS: usize = 256;
@@ -275,7 +283,26 @@ const WINDOWS_RESERVED_DEVICE_NAMES: &[&str] = &[
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-/// Category of an on-demand local voice asset.
+/// High-level modality for unified local model asset management.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalModelModality {
+    /// Automatic speech recognition models (Whisper, Qwen3-ASR).
+    Asr,
+    /// General-purpose & post-processing local language models (Qwen3 GGUF).
+    Llm,
+}
+
+impl LocalModelModality {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Asr => "asr",
+            Self::Llm => "llm",
+        }
+    }
+}
+
+/// Category of an on-demand local runtime or model asset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VoiceAssetKind {
@@ -283,8 +310,30 @@ pub enum VoiceAssetKind {
     VadModel,
     /// Dynamically loaded ONNX Runtime shared library for the current platform.
     OnnxRuntime,
-    /// Local speech recognition model weights (reserved for PR 3 backends).
+    /// Local speech recognition model weights (Whisper, Qwen3-ASR).
     AsrModel,
+    /// Built-in local causal language model weights (Pure-Rust Candle GGUF).
+    LlmModel,
+}
+
+impl VoiceAssetKind {
+    /// Returns the high-level model modality for model weight assets, or `None` for shared runtimes/VAD.
+    pub const fn modality(self) -> Option<LocalModelModality> {
+        match self {
+            Self::AsrModel => Some(LocalModelModality::Asr),
+            Self::LlmModel => Some(LocalModelModality::Llm),
+            Self::VadModel | Self::OnnxRuntime => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::VadModel => "vad_model",
+            Self::OnnxRuntime => "onnx_runtime",
+            Self::AsrModel => "asr_model",
+            Self::LlmModel => "llm_model",
+        }
+    }
 }
 
 /// Target platform tag for platform-specific runtimes or native weights.
@@ -381,51 +430,11 @@ pub fn current_onnxruntime_dylib_filename() -> &'static str {
         .unwrap_or("libonnxruntime.so")
 }
 
-/// Resolve Maka's default application data directory for on-demand voice assets.
+/// Resolve Maka's default application data directory for unified local voice & LLM assets.
 ///
-/// Honors `MAKA_VOICE_ASSETS_DIR` when explicitly set; otherwise resolves under
-/// the OS standard application data directory (`~/Library/Application Support/Maka/voice-assets`,
-/// `$XDG_DATA_HOME/maka/voice-assets`, or `%LOCALAPPDATA%\Maka\voice-assets`).
+/// Delegates to the single source of truth in `maka_providers::builtin_local`.
 pub fn default_voice_assets_dir() -> Option<PathBuf> {
-    if let Some(override_dir) = std::env::var_os("MAKA_VOICE_ASSETS_DIR")
-        && !override_dir.is_empty()
-    {
-        return Some(PathBuf::from(override_dir));
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("Maka")
-                .join("voice-assets")
-        })
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        std::env::var_os("LOCALAPPDATA")
-            .or_else(|| std::env::var_os("APPDATA"))
-            .map(|dir| PathBuf::from(dir).join("Maka").join("voice-assets"))
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
-            && !xdg.is_empty()
-        {
-            return Some(PathBuf::from(xdg).join("maka").join("voice-assets"));
-        }
-        std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("maka")
-                .join("voice-assets")
-        })
-    }
+    maka_providers::builtin_local::default_local_models_root_dir()
 }
 
 /// Archive container format for assets extracted from official upstream releases.
@@ -820,6 +829,35 @@ impl VoiceAssetSpec {
         }
     }
 
+    /// Build a local LLM asset spec from the single source of truth in `maka_providers::builtin_local`.
+    pub fn from_builtin_local_entry(
+        entry: &maka_providers::builtin_local::BuiltinLocalModelEntry,
+    ) -> Self {
+        Self {
+            id: entry.id.into(),
+            kind: VoiceAssetKind::LlmModel,
+            display_name: entry.display_name.into(),
+            version: entry.version.into(),
+            license: entry.license.into(),
+            relative_path: entry.relative_path.into(),
+            download_url: entry.download_url.into(),
+            sha256: entry.sha256.into(),
+            expected_bytes: entry.expected_bytes,
+            platform: None,
+            archive_extract: None,
+        }
+    }
+
+    /// Curated built-in Apache-2.0 Qwen3-0.6B Q4_K_M GGUF model (Fast tier).
+    pub fn qwen3_0_6b_q4km() -> Self {
+        Self::from_builtin_local_entry(&maka_providers::builtin_local::BUILTIN_LOCAL_MODELS[0])
+    }
+
+    /// Curated built-in Apache-2.0 Qwen3-1.7B Q4_K_M GGUF model (Balanced tier).
+    pub fn qwen3_1_7b_q4km() -> Self {
+        Self::from_builtin_local_entry(&maka_providers::builtin_local::BUILTIN_LOCAL_MODELS[1])
+    }
+
     /// Built-in official MIT ONNX Runtime descriptor for the current build target, if supported.
     pub fn onnx_runtime_current_platform() -> Option<Self> {
         AssetPlatform::current().map(Self::onnx_runtime)
@@ -953,6 +991,8 @@ impl VoiceAssetCatalog {
             VoiceAssetSpec::qwen3_asr_0_6b_vocab(),
             VoiceAssetSpec::qwen3_asr_0_6b_merges(),
             VoiceAssetSpec::qwen3_asr_0_6b_weights(),
+            VoiceAssetSpec::qwen3_0_6b_q4km(),
+            VoiceAssetSpec::qwen3_1_7b_q4km(),
         ] {
             catalog
                 .register(spec)
@@ -1012,6 +1052,13 @@ impl VoiceAssetCatalog {
         self.specs
             .values()
             .filter(|spec| spec.kind == kind)
+            .collect()
+    }
+
+    pub fn by_modality(&self, modality: LocalModelModality) -> Vec<&VoiceAssetSpec> {
+        self.specs
+            .values()
+            .filter(|spec| spec.kind.modality() == Some(modality))
             .collect()
     }
 
@@ -4432,5 +4479,49 @@ mod tests {
         assert_eq!(reclaimed, 576);
         assert!(!stale_tmp.exists());
         assert!(!stale_sha_tmp.exists());
+    }
+
+    #[test]
+    fn multimodal_catalog_registers_verified_apache2_qwen3_llm_models_and_tracks_modality_usage() {
+        let catalog = VoiceAssetCatalog::builtin();
+        let llm_specs = catalog.by_modality(LocalModelModality::Llm);
+        assert_eq!(llm_specs.len(), 2);
+        let ids: Vec<&str> = llm_specs.iter().map(|s| s.id.as_str()).collect();
+        assert!(ids.contains(&QWEN3_0_6B_Q4KM_ASSET_ID));
+        assert!(ids.contains(&QWEN3_1_7B_Q4KM_ASSET_ID));
+
+        for spec in &llm_specs {
+            spec.validate()
+                .expect("curated LLM spec must pass validation");
+            assert_eq!(spec.license, "Apache-2.0");
+            assert_eq!(spec.kind, VoiceAssetKind::LlmModel);
+            assert_eq!(spec.kind.modality(), Some(LocalModelModality::Llm));
+            assert!(spec.download_url.starts_with("https://huggingface.co/"));
+        }
+
+        assert_eq!(
+            VoiceAssetKind::AsrModel.modality(),
+            Some(LocalModelModality::Asr)
+        );
+        assert_eq!(VoiceAssetKind::VadModel.modality(), None);
+        assert!(!catalog.by_modality(LocalModelModality::Asr).is_empty());
+
+        // Verify disk usage tracks both LLM and ASR assets together
+        let root = TempDir::new().unwrap();
+        let llm_path = root.path().join(QWEN3_0_6B_Q4KM_RELATIVE_PATH);
+        fs::create_dir_all(llm_path.parent().unwrap()).unwrap();
+        fs::write(&llm_path, vec![7u8; 2048]).unwrap();
+
+        let asr_path = root.path().join(WHISPER_BASE_INT8_TOKENS_RELATIVE_PATH);
+        fs::create_dir_all(asr_path.parent().unwrap()).unwrap();
+        fs::write(&asr_path, vec![3u8; 512]).unwrap();
+
+        let manager = VoiceAssetManager::with_http(
+            root.path().to_path_buf(),
+            maka_network::Policy::default(),
+        );
+        let usage = manager.disk_usage().unwrap();
+        assert_eq!(usage.installed_bytes, 2560);
+        assert_eq!(usage.assets.len(), 2);
     }
 }

@@ -36,6 +36,7 @@ yaml-rust2 = { version = "0.13.2", default-features = false }
 
 [build-dependencies]
 hex.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 zstd.workspace = true
 

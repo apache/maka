@@ -28,7 +28,13 @@ import {
   SettingsRow,
   SettingsSection,
 } from '../../../../products/maka/workbench/app/SettingsPage';
-import { C, captionTextStyle, fontWeights } from '../../../../products/maka/workbench/app/ui';
+import {
+  FONT_WEIGHTS,
+  proportionalLineHeight,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
 import { ChannelAccountActions, ChannelPairingsSections } from '../../../shared/ChannelSettingsKit';
 import type { WechatTranslator } from './i18n';
 import {
@@ -62,23 +68,26 @@ export function wechatSettingsSearch(t: WechatTranslator): readonly SettingsSear
 function statusMeta(
   account: WechatChannelAccount,
   t: WechatTranslator,
+  theme: ResolvedTheme,
 ): { label: string; color: string } {
   const display = accountStatusDisplay(account);
+  const groupFg = theme.surfaces.group.foregrounds;
   const color =
     display.tone === 'success'
-      ? C.success
+      ? resolveSurfaceStatusForeground(theme, 'group', 'success')
       : display.tone === 'warning'
-        ? C.warning
+        ? resolveSurfaceStatusForeground(theme, 'group', 'warning')
         : display.tone === 'danger'
-          ? C.danger
+          ? resolveSurfaceStatusForeground(theme, 'group', 'danger')
           : display.tone === 'muted'
-            ? C.muted
-            : C.secondary;
+            ? groupFg.muted
+            : groupFg.secondary;
   return { label: t(display.key, display.params), color };
 }
 
 export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTranslator }) {
   const { store, t } = props;
+  const theme = () => useResolvedTheme();
   store.mount();
   cleanup(() => store.unmount());
 
@@ -165,7 +174,7 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
             <Each<WechatChannelAccount> of={visibleAccounts()} key={(acc) => acc.id}>
               {(item) => {
                 const acc = () => item();
-                const meta = () => statusMeta(acc(), t);
+                const meta = () => statusMeta(acc(), t, theme());
                 const confirming = () => store.confirmRemoveId() === acc().id;
                 const botId = () => accountBotId(acc(), store.botIds());
                 const desc = () => {
@@ -186,8 +195,12 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
                     detail={
                       <Text
                         style={{
-                          ...captionTextStyle,
-                          fontWeight: fontWeights.medium,
+                          fontSize: theme().typography.fontSizes.secondary,
+                          lineHeight: proportionalLineHeight(
+                            theme().typography.fontSizes.secondary,
+                            theme().terminal,
+                          ),
+                          fontWeight: FONT_WEIGHTS.medium,
                           color: meta().color,
                         }}
                       >

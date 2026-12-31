@@ -39,8 +39,24 @@ export function catalogInput(
   } satisfies List;
 }
 
-export function agentLookupInput(titleQuery: string) {
-  return { ...catalogInput('all'), kind: 'agent', rootsOnly: false, titleQuery } satisfies List;
+export function lookupInput(kind: 'agent' | 'room', titleQuery: string) {
+  return { ...catalogInput('all'), kind, rootsOnly: false, titleQuery } satisfies List;
+}
+
+/** Conversations to mention or to bring into a Room: the checks of a plan are not offered. */
+export async function searchConversations(
+  list: (input: List) => Promise<AgentSessionPage>,
+  kind: 'agent' | 'room',
+  titleQuery: string,
+) {
+  const input = lookupInput(kind, titleQuery);
+  try {
+    return await list({ ...input, excludeScheduled: true });
+  } catch (reason) {
+    // A Host on an earlier version rejects the option.
+    if (!/excludeScheduled|agent_input_invalid/.test(String(reason))) throw reason;
+    return list(input);
+  }
 }
 
 export function chatTabMembership(

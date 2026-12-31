@@ -366,6 +366,8 @@ import {
   BakaWorking,
   createMergedBakaHeaderProps,
 } from '../../../../products/maka/workbench/app/BakaReply';
+import { VoiceCallCard } from '../../../../products/maka/workbench/app/VoiceCallCard';
+import type { VoiceCall } from '../../../../products/maka/workbench/app/bakaTranscriptCore';
 import {
   firstVisibleBakaGroupHeader,
   isTurnSummaryMergeable,
@@ -2235,6 +2237,7 @@ export function Conversation(props: ConversationProps) {
       }
     | { kind: 'baka'; key: string; turnId: string }
     | { kind: 'bakaNote'; key: string; turnId: string }
+    | { kind: 'call'; key: string; call: VoiceCall }
     | { kind: 'bakaWorking'; key: string };
   const chatSections = new WeakMap<
     ProcessProjection,
@@ -2302,7 +2305,22 @@ export function Conversation(props: ConversationProps) {
         searchKeys !== null ? (entry) => searchKeys.has(entry.key) : undefined,
       );
     }
-    return bakaChatDisplay();
+    const chat = bakaChatDisplay();
+    const calls = baka.calls();
+    if (!calls.length) return chat;
+    const entries: DisplayEntry[] = [];
+    let next = 0;
+    const insert = (call: VoiceCall) =>
+      entries.push({ kind: 'call', key: 'call/' + call.callId, call });
+    for (const entry of chat) {
+      const at = entryAccess.time(entry);
+      if (at !== undefined) {
+        while (next < calls.length && calls[next]!.startedAt <= at) insert(calls[next++]!);
+      }
+      entries.push(entry);
+    }
+    while (next < calls.length) insert(calls[next++]!);
+    return entries;
   });
   const ordinaryChat = () => reading() === 'chat' && bakaView() === 'ordinary';
   // A model can take minutes to say its first word, or wait to retry. Until the
@@ -3116,6 +3134,7 @@ export function Conversation(props: ConversationProps) {
     key: (entry: DisplayEntry) => entry.key,
     turn: turnOf,
     time: (entry: DisplayEntry) => {
+      if (entry.kind === 'call') return entry.call.startedAt;
       if (entry.kind === 'baka') return baka.forTurn(entry.turnId)[0]?.at;
       if (entry.kind === 'quietSummary') {
         for (const key of entry.turnKeys) {
@@ -3138,7 +3157,8 @@ export function Conversation(props: ConversationProps) {
       return undefined;
     },
     rows: entryRowIds,
-    skip: (entry: DisplayEntry) => entry.kind === 'bakaWorking' || ownEntry(entry),
+    skip: (entry: DisplayEntry) =>
+      entry.kind === 'call' || entry.kind === 'bakaWorking' || ownEntry(entry),
   };
   // Streaming replaces only the section it writes to; finished sections keep their heads and day keys.
   const sectionHeads = new WeakMap<
@@ -4928,6 +4948,7 @@ export function Conversation(props: ConversationProps) {
       case 'baka':
       case 'bakaNote':
         return turnAnchor(entry.turnId);
+      case 'call':
       case 'bakaWorking':
         return null;
     }
@@ -4972,6 +4993,7 @@ export function Conversation(props: ConversationProps) {
             ?.some((row) => row.position !== undefined && sameHistoryRow(row.position, anchor)) ??
           false
         );
+      case 'call':
       case 'bakaWorking':
         return false;
     }
@@ -7643,6 +7665,7 @@ export function Conversation(props: ConversationProps) {
     ready() &&
     runId() === null &&
     rows().length === 0 &&
+    baka.calls().length === 0 &&
     live().length === 0 &&
     unresolved().length === 0 &&
     opening() === null &&
@@ -10610,6 +10633,10 @@ export function Conversation(props: ConversationProps) {
       const current = currentEntry();
       return current?.kind === 'process' ? current : null;
     };
+    const callEntry = () => {
+      const entry = currentEntry();
+      return entry?.kind === 'call' ? entry : null;
+    };
     const bakaEntry = () => {
       const current = currentEntry();
       return current?.kind === 'baka' ? current : null;
@@ -11638,6 +11665,9 @@ export function Conversation(props: ConversationProps) {
         </If>
         <If when={entryKind() === 'bakaNote'}>
           <BakaNote text={() => tr('Baka did not reply this time')} />
+        </If>
+        <If when={callEntry()}>
+          {(entry) => <VoiceCallCard call={() => entry().call} load={baka.callPage} />}
         </If>
         <If when={entryKind() === 'baka'}>{renderBaka()}</If>
         <If when={entryKind() === 'row'}>{renderRow()}</If>

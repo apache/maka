@@ -72,6 +72,7 @@ import {
   stateOverlayAlpha,
   type StateOverlay,
 } from '@maka-agent/ui/tokens';
+import { useDelayedLoading } from '@maka-agent/ui';
 import { appearance } from './appearance';
 import {
   contrast,
@@ -746,7 +747,7 @@ export const DISCLOSURE_GAP = 8;
  * thinking, tool). The desktop gives them one value so their chevrons and
  * trailing states line up; the terminal keeps its own cell layout.
  */
-export const disclosureInset = (terminal: number) => (platform.idiom === 'terminal' ? terminal : 8);
+const disclosureInset = (terminal: number) => (platform.idiom === 'terminal' ? terminal : 8);
 /**
  * Where a disclosure row's text starts, past its 16-point glyph and gap: the
  * text lane its expanded content shares. The terminal keeps each row's own
@@ -966,16 +967,16 @@ const SIDEBAR_SHEET_MIN_CONTRAST = 1.07;
 export const sidebarSelectedUsesSheet = () =>
   platform.idiom !== 'terminal' && contrast(C.sheet, C.chrome) >= SIDEBAR_SHEET_MIN_CONTRAST;
 /** The elevation of the look in effect. */
+const depth = lookDepth(() => appearance.look());
+const { sheetElevation, fieldHighlight } = depth;
 export const {
   topHighlightStyle,
   floatingElevation,
   dialogElevation,
-  sheetElevation,
   raisedControlStyle,
   segmentedThumbStyle,
   sidebarSelectedRowStyle,
-  fieldHighlight,
-} = lookDepth(() => appearance.look());
+} = depth;
 /** A container resting on the content panel: a tool's card, a summary, a settings group. Level 0:
  * the sheet's fill and a `lineSoft` line; `lifted` raises it to level 1, as a message is. Fills are
  * kept for state. */
@@ -1279,71 +1280,7 @@ export function Button(props: ButtonProps) {
  * tasks never flash a 1-frame spinner, and once shown holds it for at least `minHold`
  * (default `motion.feedbackMin`, 500ms).
  */
-export function useDelayedLoading(
-  loading: () => boolean,
-  options?: { delay?: number; minHold?: number },
-): () => boolean {
-  const delay = options?.delay ?? motion.feedbackDelay;
-  const minHold = options?.minHold ?? motion.feedbackMin;
-  const shown = signal(false);
-  let shownAt: number | null = null;
-  let revealTimer: ReturnType<typeof setTimeout> | null = null;
-  let hideTimer: ReturnType<typeof setTimeout> | null = null;
-
-  const clearTimers = () => {
-    if (revealTimer !== null) {
-      clearTimeout(revealTimer);
-      revealTimer = null;
-    }
-    if (hideTimer !== null) {
-      clearTimeout(hideTimer);
-      hideTimer = null;
-    }
-  };
-
-  effect(() => {
-    if (loading()) {
-      if (hideTimer !== null) {
-        clearTimeout(hideTimer);
-        hideTimer = null;
-      }
-      if (untracked(shown) || revealTimer !== null) return;
-      if (delay <= 0) {
-        shownAt = Date.now();
-        shown.set(true);
-        return;
-      }
-      revealTimer = setTimeout(() => {
-        revealTimer = null;
-        shownAt = Date.now();
-        shown.set(true);
-      }, delay);
-      return;
-    }
-    if (revealTimer !== null) {
-      clearTimeout(revealTimer);
-      revealTimer = null;
-    }
-    if (!untracked(shown)) return;
-    const elapsed = shownAt === null ? minHold : Date.now() - shownAt;
-    const remaining = minHold - elapsed;
-    if (remaining <= 0) {
-      shownAt = null;
-      shown.set(false);
-      return;
-    }
-    if (hideTimer === null) {
-      hideTimer = setTimeout(() => {
-        hideTimer = null;
-        shownAt = null;
-        shown.set(false);
-      }, remaining);
-    }
-  });
-
-  cleanup(clearTimers);
-  return shown;
-}
+export { useDelayedLoading };
 
 const LOADING_SWAP_MS = 200;
 

@@ -58,6 +58,7 @@ mod driver_executor_publication;
 mod driver_external_effects;
 mod external_recovery;
 pub(crate) mod joined_rooms;
+pub mod realtime;
 pub(crate) mod room_avatar;
 mod rooms;
 mod send;
@@ -939,12 +940,22 @@ impl Owner {
                 owner,
             ));
         }
+        if owner.settings.baka
+            && let Err(error) = owner.finish_interrupted_calls().await
+        {
+            return Err(initialization::InitializationError::instance(error, owner));
+        }
         if let Err(error) = owner.restore_discovery().await {
             return Err(initialization::InitializationError::instance(error, owner));
         }
         owner
             .remote_inference
             .install_handlers(&context, Arc::downgrade(&owner));
+        if owner.settings.baka
+            && let Some(bind) = resources.realtime
+        {
+            bind(realtime::Host(Arc::downgrade(&owner)));
+        }
         Ok(owner)
     }
 
@@ -1726,6 +1737,7 @@ impl Owner {
                 incognito,
                 parent_session_id: parent_session_id.clone(),
                 home_room: input.home_room.clone(),
+                schedule_id: None,
                 backend: backend.clone(),
                 applied_role: applied_role.clone(),
                 compaction_prompt: None,

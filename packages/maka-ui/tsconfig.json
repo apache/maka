@@ -3,7 +3,9 @@
     "target": "ES2023",
     "module": "ESNext",
     "moduleResolution": "Bundler",
-    "lib": ["ES2023"],
+    "lib": ["ES2023", "ESNext.Disposable"],
+    "jsx": "preserve",
+    "jsxImportSource": "nsh",
     "strict": true,
     "noEmit": true,
     "skipLibCheck": false,
@@ -11,7 +13,13 @@
     "erasableSyntaxOnly": true,
     "allowImportingTsExtensions": true,
     "isolatedModules": true,
-    "types": []
+    "types": [],
+    "paths": {
+      "nsh": ["../../products/maka/workbench/.nsh/types/nsh/index.d.ts"],
+      "nsh/*": ["../../products/maka/workbench/.nsh/types/nsh/*.d.ts"],
+      "*": ["../../products/maka/workbench/.nsh/types/*.d.ts"]
+    }
   },
-  "include": ["src/**/*.ts"]
+  "files": ["../../products/maka/workbench/.nsh/types/nsh/globals.d.ts"],
+  "include": ["src/**/*.ts", "src/**/*.tsx"]
 }

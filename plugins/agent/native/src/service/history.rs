@@ -1296,7 +1296,7 @@ pub(super) async fn observation(
                 executor = Some((selection.clone(), metrics));
                 Some(ui::RunBackend::Executor)
             }
-            BackendSpec::Historical {} => None,
+            BackendSpec::Realtime { .. } | BackendSpec::Historical {} => None,
         };
         if backend.is_some() {
             latest_run_id = Some(view.run);

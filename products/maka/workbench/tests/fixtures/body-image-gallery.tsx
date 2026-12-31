@@ -264,6 +264,9 @@ function Harness() {
   const host = createFixtureHost();
   const mode = signal<'agent' | 'room' | 'details' | 'table' | 'streaming' | 'resource'>('agent');
   const conversationVisible = signal(true);
+  const docked = signal(true);
+  const stageHidden = signal(false);
+  const agentImageCount = signal(5);
   const idleTick = signal(0);
   let agentCollectCalls = 0;
   const collectReadout = signal(0);
@@ -357,7 +360,7 @@ function Harness() {
             },
           ],
         },
-      ]);
+      ]).slice(0, agentImageCount());
     },
   });
   effect(() => {
@@ -457,6 +460,9 @@ function Harness() {
   fixture.on('set-conversation-visible', (visible: boolean) => {
     conversationVisible.set(visible);
   });
+  fixture.on('set-agent-image-count', (count: number) => agentImageCount.set(count));
+  fixture.on('set-docked', (value: boolean) => docked.set(value));
+  fixture.on('hide-stage', (hidden: boolean) => stageHidden.set(hidden));
   fixture.on('bump-idle-tick', () => {
     idleTick.set(idleTick() + 1);
   });
@@ -543,7 +549,7 @@ function Harness() {
                   </View>
                 </Scroll>
               </If>
-              <If when={resources.shown()}>
+              <If when={resources.shown() && (docked() || !resources.imageViewer())}>
                 <View
                   style={{
                     width: 420,
@@ -552,7 +558,12 @@ function Harness() {
                     borderLeftColor: C.lineSoft,
                   }}
                 >
-                  <ResourcePane resources={resources} compact docked />
+                  <ResourcePane
+                    resources={resources}
+                    compact
+                    docked={docked()}
+                    hidden={stageHidden()}
+                  />
                 </View>
               </If>
             </View>
@@ -570,7 +581,7 @@ function Harness() {
                     ? resources.imageViewer()!.gallery!.images
                     : [resources.imageViewer()!.image]
                 }
-                start={resources.imageViewer()!.gallery?.start}
+                selection={resources.imageViewer()!.selection}
                 close={resources.imageViewer()!.close}
               />
             </If>

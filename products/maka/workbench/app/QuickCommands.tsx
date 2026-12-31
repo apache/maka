@@ -32,8 +32,10 @@ import {
 import type { UiContributionRef } from '../../../../packages/plugin-sdk/src/workbench.js';
 import type { QuickEntry } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { tr } from './locale';
+import { realtime } from './bakaRealtime';
 import {
   choose,
+  isTypingShortcut,
   migrateChoices,
   normalAlias,
   parseChoices,
@@ -61,6 +63,18 @@ import {
   fontSizes,
   fontWeights,
 } from './ui';
+
+export const quickReplyConflict = (shortcut: string) =>
+  isTypingShortcut(shortcut, apple) ? tr('Used by {title}', { title: tr('Quick reply') }) : null;
+
+export function realtimeConflict(shortcut: string) {
+  const conflict = quickReplyConflict(shortcut);
+  if (conflict) return conflict;
+  const { hold, call } = realtime.preferences();
+  if (hold === shortcut) return tr('Used by {title}', { title: tr('Hold to talk') });
+  if (call === shortcut) return tr('Used by {title}', { title: tr('Toggle live call') });
+  return null;
+}
 
 const KEY = 'maka.quick-launcher.commands';
 const LAUNCHER_KEY = 'maka.quick-launcher.shortcut';
@@ -178,7 +192,10 @@ export function createCommands(disabledCommand: (key: string) => boolean): Comma
         .catch(report);
     },
     shortcutProblem(shortcut) {
-      const problem = shortcut === undefined ? undefined : shortcutProblems().get(shortcut);
+      if (!shortcut) return undefined;
+      const conflict = quickReplyConflict(shortcut);
+      if (conflict) return conflict;
+      const problem = shortcutProblems().get(shortcut);
       return problem === undefined ? undefined : tr(problem);
     },
     registered(shortcut, problem) {
@@ -193,7 +210,7 @@ export function createCommands(disabledCommand: (key: string) => boolean): Comma
 }
 
 /** Records the next shortcut pressed while `recording` is this entry; Escape cancels. */
-function ShortcutRecorder(props: {
+export function ShortcutRecorder(props: {
   shortcut: string | undefined;
   recording: boolean;
   start(): void;
@@ -303,6 +320,8 @@ function CommandRow(props: {
   };
   const record = (shortcut: string) => {
     props.recording.set(null);
+    const conflict = realtimeConflict(shortcut);
+    if (conflict) return problem.set(conflict);
     const other = holder((choice) => choice?.shortcut === shortcut);
     if (shortcut === commands.launcher())
       return problem.set(tr('Used by {title}', { title: tr('Quick launcher') }));
@@ -402,6 +421,8 @@ export function CommandSettings(props: {
 
 /** The shortcut that opens the launcher, recorded like a command's and never another's. */
 export function LauncherShortcutRow(props: {
+  label?: string;
+  description?: string;
   all: readonly ToolEntry[];
   commands: Commands;
   recording: Signal<string | null>;
@@ -410,6 +431,8 @@ export function LauncherShortcutRow(props: {
   const problem = signal<string | null>(null);
   const record = (shortcut: string) => {
     props.recording.set(null);
+    const conflict = realtimeConflict(shortcut);
+    if (conflict) return problem.set(conflict);
     const other = props.all.find((item) => commands.choice(item.key)?.shortcut === shortcut);
     if (other) return problem.set(tr('Used by {title}', { title: other.entry.title }));
     problem.set(null);
@@ -418,7 +441,8 @@ export function LauncherShortcutRow(props: {
   };
   return (
     <SettingsRow
-      label={tr('Shortcut to open the quick launcher')}
+      label={props.label ?? tr('Shortcut to open the quick launcher')}
+      description={props.description}
       status={problem() ?? commands.shortcutProblem(commands.launcher())}
       trailing={
         <ShortcutRecorder

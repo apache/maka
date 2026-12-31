@@ -213,6 +213,7 @@ fn validate_request_with_encoding(
         Trigger::Continuation { .. }
         | Trigger::ContextCompact
         | Trigger::CheckpointHandoff { .. }
+        | Trigger::Realtime
         | Trigger::HistorySource => false,
     };
     if !matches_source {
@@ -572,7 +573,7 @@ fn followup(
     if let Followup::Resume(handoff) = fence {
         let current = c.query_row(
             "SELECT run=?2 AND (run=?3 OR (NOT stopped AND terminal IS NULL))
-             FROM agent_runs WHERE session=?1 ORDER BY admission_sequence DESC LIMIT 1",
+             FROM agent_runs WHERE session=?1 AND realtime=0 ORDER BY admission_sequence DESC LIMIT 1",
             params![session, handoff.frontier.to_string(), original.to_string()],
             |r| r.get::<_, bool>(0),
         )?;

@@ -318,6 +318,20 @@ impl Owner {
                     .map_err(|error| error.to_string())?;
                 Ok(NativeMutation::Computed { change })
             }
+            RoomManageAction::SetMuted { muted } => {
+                if scope.identity.agent().is_some() {
+                    return Err("Only humans can mute Room notifications".into());
+                }
+                let statement = room.set_muted_statement(input.session_id, muted);
+                let change = writer
+                    .prepare_result(move |_| {
+                        Ok(MapStmt(statement, move |muted| {
+                            map(RoomManageResult::MutedUpdated { muted })
+                        }))
+                    })
+                    .map_err(|error| error.to_string())?;
+                Ok(NativeMutation::Computed { change })
+            }
             RoomManageAction::SetDefaultResponder { member_session_id } => {
                 if scope.identity.agent().is_some() {
                     return Err("Only the Room owner can change its default responder".into());
@@ -995,7 +1009,15 @@ impl Owner {
                 _ => {}
             }
         }
-        input.mentions = local;
+        // A draft or an old window can still name an earlier check of a plan.
+        let own = caller_agent
+            .and_then(|execution| local.iter().position(|id| *id == execution.session_id))
+            .map(|index| local.remove(index));
+        input.mentions = room
+            .seats(&input.session_id, local)
+            .await
+            .map_err(|error| error.to_string())?;
+        input.mentions.extend(own);
         let is_human_author = matches!(
             author,
             RoomAuthor::Human | RoomAuthor::GuestHuman { .. } | RoomAuthor::RemoteHuman { .. }
@@ -1944,11 +1966,13 @@ fn build_room_context_envelope(
         ));
     }
 
-    // Active Roster summary.
+    // Active Roster summary. Earlier checks of a plan follow its seat, only to name their messages.
+    let mut plans = HashSet::new();
     let roster: Vec<String> = snap
         .members
         .iter()
         .filter(|m| !m.unavailable)
+        .filter(|m| m.plan.as_ref().is_none_or(|plan| plans.insert(&plan.id)))
         .take(16)
         .map(|m| format_member_tag(m, target_root, target_id, qualify_root))
         .collect();
@@ -3018,6 +3042,101 @@ mod tests {
         assert!(state_after_archive.get("defaultResponder").is_none());
 
         fx.shutdown().await;
+    }
+
+    struct OpenedByPlan(String, u64);
+    impl maka_event_log::writeback::Statement for OpenedByPlan {
+        type Value = ();
+        type Output = ();
+        fn execute(
+            &self,
+            c: &rusqlite::Connection,
+        ) -> Result<maka_event_log::writeback::Prepared<()>, maka_event_log::StoreError> {
+            c.execute(
+                "UPDATE session_control SET created_at=?2,
+                     configuration=json_set(configuration, '$.scheduleId', 'task-1') WHERE id=?1",
+                rusqlite::params![self.0, self.1],
+            )?;
+            Ok(maka_event_log::writeback::Prepared {
+                value: (),
+                notification: Default::default(),
+                changed: true,
+            })
+        }
+        fn committed(_: ()) {}
+        fn isolated_rejection(_: &maka_event_log::StoreError) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn mention_of_an_earlier_check_wakes_the_plan_once() {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = requests.clone();
+        let mock = mock_ai(Arc::new(Script::default()), move |_, request, _| {
+            seen.lock().unwrap().push(format!("{request:?}"));
+            async { super::settings_test_support::reply("ok") }
+        })
+        .await;
+        let fx = Boundary::open(mock, false).await;
+        let room = fx
+            .mutate(
+                "create",
+                serde_json::json!({
+                    "kind": "room",
+                    "title": "Plan Room",
+                    "labels": [],
+                    "workspace": { "kind": "directory", "path": fx.ws_path },
+                }),
+            )
+            .await;
+        let room_id = room["session"]["id"].as_str().unwrap().to_owned();
+        let writer = fx.owner.store.data_writer().unwrap();
+        let mut checks = Vec::new();
+        for at in [1, 2] {
+            let check = fx
+                .create_session_with_tools("Patrol", &["SessionSend"])
+                .await;
+            writer.write(OpenedByPlan(check.clone(), at)).await.unwrap();
+            checks.push(check);
+        }
+        for (check, message) in checks.iter().zip(["first", "second"]) {
+            fx.mutate(
+                "roomManage",
+                serde_json::json!({
+                    "sessionId": room_id,
+                    "action": { "kind": "add_members", "memberSessionIds": [check] }
+                }),
+            )
+            .await;
+            let posted = fx
+                .mutate(
+                    "send",
+                    serde_json::json!({
+                        "sessionId": room_id,
+                        "message": message,
+                        "mentions": [checks[0]],
+                    }),
+                )
+                .await;
+            let deliveries = posted["deliveries"].as_array().unwrap();
+            assert_eq!(deliveries.len(), 1, "{posted}");
+            assert_eq!(deliveries[0]["sessionId"], *check, "{posted}");
+            fx.wait_done(
+                check,
+                &serde_json::json!({ "messageId": deliveries[0]["messageId"] }),
+            )
+            .await;
+        }
+        let requests = requests.lock().unwrap();
+        let context = requests
+            .iter()
+            .rev()
+            .find_map(|request| request.split("Participants: ").nth(1))
+            .expect("the plan is told who is in the Room");
+        let participants = context.split("\\n").next().unwrap();
+        assert_eq!(participants.matches("Patrol").count(), 1, "{participants}");
+        assert!(participants.contains(&checks[1]), "{participants}");
     }
 
     #[tokio::test]

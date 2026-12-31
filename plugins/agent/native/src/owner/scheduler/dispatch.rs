@@ -1039,6 +1039,7 @@ impl Owner {
                         incognito: self.session(source_session).await?.configuration.incognito,
                         parent_session_id: Some(source_session.clone()),
                         home_room: None,
+                        schedule_id: Some(fire.task_id.clone()),
                         backend: None,
                         compaction_prompt: None,
                         system_prompt: None,

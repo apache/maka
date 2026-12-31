@@ -297,6 +297,7 @@ export function RoomView(props: {
       </HostProvider>
     ),
     open: rooms.open,
+    viewing: rooms.viewing,
     evictRoom: rooms.evictRoom,
     get openBeside() {
       return canOpenSide() && !input.blocked() ? openBeside : undefined;
@@ -373,7 +374,7 @@ export function RoomView(props: {
           return (
             <ImageViewer
               images={current.gallery ? current.gallery.images : [current.image]}
-              start={current.gallery?.start}
+              selection={current.selection}
               close={current.close}
             />
           );

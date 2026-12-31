@@ -265,23 +265,22 @@ function BakaWorkRow(props: {
       const host = hostById(member.rootId);
       const status = workMemberStatusKey(member);
       const connection = activeHostInfo(member.rootId);
-      const hostLabel = host
-        ? [
-            host.hostName,
-            !connection
-              ? tr('Offline')
-              : !hasAgentEndpoint(connection)
-                ? tr('Unavailable')
-                : undefined,
-          ]
-            .filter(Boolean)
-            .join(' · ')
-        : member.rootId === props.rootId
-          ? undefined
-          : tr('Unavailable');
+      const remote = member.rootId !== props.rootId;
+      const availability =
+        remote && !host
+          ? tr('Unavailable')
+          : !connection
+            ? tr('Offline')
+            : !hasAgentEndpoint(connection)
+              ? tr('Unavailable')
+              : undefined;
+      const detail = [remote && host?.hostName, availability, status && tr(status)]
+        .filter(Boolean)
+        .join(' · ');
       return {
         id: workMemberMenuId(member.rootId, member.sessionId),
-        label: [member.title, hostLabel, status && tr(status)].filter(Boolean).join(' · '),
+        label: platform.os === 'ios' || !detail ? member.title : member.title + ' · ' + detail,
+        subtitle: platform.os === 'ios' && detail ? detail : undefined,
         disabled: !isHostReachable(member.rootId),
         member,
       };
@@ -451,7 +450,12 @@ function BakaWorkRow(props: {
               accessibilityLabel={rowLabel()}
               accessibilityActions={accessibilityActions()}
               onAccessibilityAction={({ actionName }) => selectMenu(actionName)}
-              items={memberItems().map(({ id, label, disabled }) => ({ id, label, disabled }))}
+              items={memberItems().map(({ id, label, subtitle, disabled }) => ({
+                id,
+                label,
+                subtitle,
+                disabled,
+              }))}
               onSelect={({ id }) => {
                 const target = memberItems().find((entry) => entry.id === id);
                 if (target && !target.disabled && isHostReachable(target.member.rootId))

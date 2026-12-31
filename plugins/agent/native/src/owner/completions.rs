@@ -1268,13 +1268,18 @@ impl Owner {
             .message_id
             .clone();
         let identity = notice.identity(worker_session, &display_message_id);
+        let finished = match notice {
+            Notice::Finished { run, .. } => *run,
+            _ => None,
+        };
         // Classification may span several progress writes for this same worker.
         // Pin the delegation epoch, but acquire a fresh revision for the queue CAS.
         let (guard, epoch) = if self.baka.is(recipient) {
             let classified = pass.delegated_epochs.get(&identity);
-            match self.baka.watch_mode(worker_session).await? {
-                Some((revision, WorkMode::Delegated, epoch))
-                    if classified.is_none_or(|old| *old == epoch) =>
+            match self.baka.completion_watch(worker_session).await? {
+                Some((revision, watch))
+                    if watch.accepts_completion(finished)
+                        && classified.is_none_or(|old| *old == watch.delivery_epoch) =>
                 {
                     (
                         BackgroundGuard::Watch {
@@ -1282,7 +1287,7 @@ impl Owner {
                             revision,
                             older_review: false,
                         },
-                        epoch,
+                        watch.delivery_epoch,
                     )
                 }
                 None if classified.is_none()
@@ -1417,9 +1422,10 @@ impl Owner {
                         // A progress update raced the CAS. Leave the subscription live
                         // for the next pass, unless ownership actually changed.
                         if let BackgroundGuard::Watch { .. } = guard
-                            && let Some((_, WorkMode::Delegated, current)) =
-                                self.baka.watch_mode(worker_session).await?
-                            && current == epoch
+                            && let Some((_, watch)) =
+                                self.baka.completion_watch(worker_session).await?
+                            && watch.accepts_completion(finished)
+                            && watch.delivery_epoch == epoch
                         {
                             return Ok(());
                         }

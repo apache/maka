@@ -18,10 +18,19 @@
  */
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { findViolations, hasBareButtonImport } from './ui-button-imports.mjs';
+import {
+  findLegacyUiViolations,
+  findStaleLegacyAllowlistEntries,
+  findViolations,
+  hasBareButtonImport,
+  hasLegacyWorkbenchUiImport,
+  isLegacyUiGuardedFile,
+} from './ui-button-imports.mjs';
 
 test('ignores comments, strings, templates, JSX text, and type-only imports while catching real value imports', () => {
   assert.equal(hasBareButtonImport("// import { Button } from 'nsh/base';"), false);
@@ -56,6 +65,127 @@ test('ignores comments, strings, templates, JSX text, and type-only imports whil
   assert.equal(hasBareButtonImport(skillMsg + "\nimport { Button } from 'nsh/base';\n"), true);
 });
 
-test('repository contains no unapproved bare nsh/base Button imports', () => {
+test('allows packages/maka-ui/src/components/Button.tsx while flagging bare Button imports elsewhere in packages/maka-ui/src', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maka-ui-button-imports-'));
+  try {
+    mkdirSync(join(dir, 'packages/maka-ui/src/components'), { recursive: true });
+    writeFileSync(
+      join(dir, 'packages/maka-ui/src/components/Button.tsx'),
+      "import { Button as BaseButton } from 'nsh/base';\nexport const X = BaseButton;\n",
+    );
+    writeFileSync(
+      join(dir, 'packages/maka-ui/src/components/Bad.tsx'),
+      "import { Button } from 'nsh/base';\nexport const Y = Button;\n",
+    );
+    assert.deepEqual(findViolations(dir), ['packages/maka-ui/src/components/Bad.tsx']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('detects legacy workbench/app/ui.tsx imports in guarded Settings and plugin settings domains', () => {
+  assert.equal(isLegacyUiGuardedFile('plugins/application/channel-slack/ui/Settings.tsx'), true);
+  assert.equal(isLegacyUiGuardedFile('plugins/application/screenshot/settings.tsx'), true);
+  assert.equal(isLegacyUiGuardedFile('plugins/application/demo/ui/ExtraSettingsCard.tsx'), true);
+  assert.equal(isLegacyUiGuardedFile('plugins/application/demo/ui/settings/Row.tsx'), true);
+  assert.equal(isLegacyUiGuardedFile('plugins/settings/settings/ui.tsx'), true);
+  assert.equal(isLegacyUiGuardedFile('plugins/shared/ChannelSettingsKit.tsx'), true);
+  assert.equal(isLegacyUiGuardedFile('products/maka/workbench/app/NewFeatureSettings.tsx'), true);
+  assert.equal(isLegacyUiGuardedFile('products/maka/workbench/app/SettingsPreset.tsx'), true);
+  assert.equal(isLegacyUiGuardedFile('products/maka/workbench/app/App.tsx'), false);
+
+  assert.equal(
+    hasLegacyWorkbenchUiImport(
+      "import { C } from './ui';\nexport const x = C;",
+      'products/maka/workbench/app/NewFeatureSettings.tsx',
+    ),
+    true,
+  );
+  assert.equal(
+    hasLegacyWorkbenchUiImport(
+      "import { Button } from '../../../../products/maka/workbench/app/ui.tsx';\nexport const x = Button;",
+      'plugins/application/channel-slack/ui/Settings.tsx',
+    ),
+    true,
+  );
+  assert.equal(
+    hasLegacyWorkbenchUiImport(
+      "export * from './ui';",
+      'products/maka/workbench/app/NewFeatureSettings.tsx',
+    ),
+    true,
+  );
+  assert.equal(
+    hasLegacyWorkbenchUiImport(
+      "export { Button } from '../../../../products/maka/workbench/app/ui.tsx';",
+      'plugins/application/demo/ui/ExtraSettingsCard.tsx',
+    ),
+    true,
+  );
+  assert.equal(
+    hasLegacyWorkbenchUiImport(
+      "export const loadUi = () => import('./ui');",
+      'products/maka/workbench/app/NewFeatureSettings.tsx',
+    ),
+    true,
+  );
+  assert.equal(
+    hasLegacyWorkbenchUiImport(
+      'export const loadUi = () => import(`../../../../../products/maka/workbench/app/ui.tsx`);',
+      'plugins/application/demo/ui/settings/Row.tsx',
+    ),
+    true,
+  );
+  assert.equal(
+    hasLegacyWorkbenchUiImport(
+      "export {\n  Button,\n  C,\n} from './ui';",
+      'products/maka/workbench/app/NewFeatureSettings.tsx',
+    ),
+    true,
+  );
+  assert.equal(
+    hasLegacyWorkbenchUiImport(
+      [
+        "// import { C } from './ui';",
+        "// export * from './ui';",
+        'const sample1 = "import(\'./ui\')";',
+        'const sample2 = "export * from \'./ui\'";',
+        'export const X = () => <Text>import("./ui")</Text>;',
+        "import { useResolvedTheme } from '@maka-agent/ui';",
+        'export const x = useResolvedTheme;',
+      ].join('\n'),
+      'products/maka/workbench/app/NewFeatureSettings.tsx',
+    ),
+    false,
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), 'maka-ui-legacy-ratchet-'));
+  try {
+    mkdirSync(join(dir, 'plugins/application/demo'), { recursive: true });
+    mkdirSync(join(dir, 'products/maka/workbench/app'), { recursive: true });
+    writeFileSync(
+      join(dir, 'plugins/application/demo/settings.tsx'),
+      "import { C } from '../../../products/maka/workbench/app/ui';\nexport const X = C;\n",
+    );
+    writeFileSync(
+      join(dir, 'products/maka/workbench/app/FreshSettings.tsx'),
+      "import { Button } from './ui';\nexport const Y = Button;\n",
+    );
+    writeFileSync(
+      join(dir, 'products/maka/workbench/app/CleanSettings.tsx'),
+      "import { Button } from '@maka-agent/ui';\nexport const Z = Button;\n",
+    );
+    assert.deepEqual(findLegacyUiViolations(dir).sort(), [
+      'plugins/application/demo/settings.tsx',
+      'products/maka/workbench/app/FreshSettings.tsx',
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('repository contains no unapproved bare nsh/base Button or ratcheted legacy ui.tsx imports', () => {
   assert.deepEqual(findViolations(), []);
+  assert.deepEqual(findLegacyUiViolations(), []);
+  assert.deepEqual(findStaleLegacyAllowlistEntries(), []);
 });

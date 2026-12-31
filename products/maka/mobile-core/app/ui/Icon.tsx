@@ -281,6 +281,12 @@ const glyphs = {
     { tag: 'path', d: 'm7 13 5 5 5-5' },
   ],
   pin: [{ tag: 'path', d: 'm15 4.5 4.5 4.5-3.5 3.5 1 4-4.5-4.5-5 5-1-1 5-5L7 6.5l4 1z' }],
+  mute: [
+    { tag: 'path', d: 'M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5' },
+    { tag: 'path', d: 'M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.5' },
+    { tag: 'path', d: 'M10.3 21a1.94 1.94 0 0 0 3.4 0' },
+    { tag: 'line', x1: 2, y1: 2, x2: 22, y2: 22 },
+  ],
   keyboardDown: [
     { tag: 'rect', x: 3.5, y: 5, width: 17, height: 10, rx: 2 },
     { tag: 'path', d: 'm9.5 18.5 2.5 2.5 2.5-2.5' },

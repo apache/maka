@@ -337,6 +337,7 @@ impl DriverModel {
                         | maka_model::ProviderKind::OpenaiResponses
                         | maka_model::ProviderKind::OpenResponses(_)
                         | maka_model::ProviderKind::Anthropic
+                        | maka_model::ProviderKind::BuiltinLocal
                 );
             let target = ReplayTarget::new(&model, frozen.operation);
             let mut builder=preparation::PromptBuilder::new(self.preparation_io()?,self.resources.clone(),&self.cancellation).await?;
