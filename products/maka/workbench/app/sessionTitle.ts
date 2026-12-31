@@ -87,6 +87,55 @@ const LETTER = /\p{L}/u;
 const COMBINING_MARK = /\p{M}/u;
 const EMOJI_MODIFIER = /\p{Emoji_Modifier}/u;
 const EMOJI_TAG = /[\u{E0020}-\u{E007F}]/u;
+
+type HangulSyllableType = 'L' | 'V' | 'T' | 'LV' | 'LVT';
+
+function hangulSyllableType(char: string): HangulSyllableType | null {
+  const codePoint = char.codePointAt(0);
+  if (codePoint === undefined) return null;
+  if (
+    (codePoint >= 0x1100 && codePoint <= 0x115f) ||
+    (codePoint >= 0xa960 && codePoint <= 0xa97c)
+  ) {
+    return 'L';
+  }
+  if (
+    (codePoint >= 0x1160 && codePoint <= 0x11a7) ||
+    (codePoint >= 0xd7b0 && codePoint <= 0xd7c6)
+  ) {
+    return 'V';
+  }
+  if (
+    (codePoint >= 0x11a8 && codePoint <= 0x11ff) ||
+    (codePoint >= 0xd7cb && codePoint <= 0xd7fb)
+  ) {
+    return 'T';
+  }
+  if (codePoint >= 0xac00 && codePoint <= 0xd7a3) {
+    return (codePoint - 0xac00) % 28 === 0 ? 'LV' : 'LVT';
+  }
+  return null;
+}
+
+function joinsHangul(
+  previous: HangulSyllableType | null,
+  next: HangulSyllableType | null,
+): boolean {
+  if (!previous || !next) return false;
+  switch (previous) {
+    case 'L':
+      return next === 'L' || next === 'V' || next === 'LV' || next === 'LVT';
+    case 'V':
+    case 'LV':
+      return next === 'V' || next === 'T';
+    case 'T':
+    case 'LVT':
+      return next === 'T';
+    default:
+      return false;
+  }
+}
+
 // QuickJS lacks Intl.Segmenter; these linkers keep Indic conjuncts together.
 const INDIC_LINKERS = new Set([
   '\u094d',
@@ -165,6 +214,11 @@ function fallbackGraphemes(text: string): string[] {
     let linked = false;
     while (index < chars.length) {
       const next = chars[index];
+      if (joinsHangul(hangulSyllableType(chars[index - 1]), hangulSyllableType(next))) {
+        cluster += next;
+        index++;
+        continue;
+      }
       if (next === '\u200d') {
         cluster += next;
         index++;

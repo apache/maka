@@ -30,6 +30,19 @@ const labels = {
   forkPrefix: 'Fork · ',
 };
 
+async function withoutIntlSegmenter(run) {
+  const descriptor = Object.getOwnPropertyDescriptor(Intl, 'Segmenter');
+  delete Intl.Segmenter;
+  try {
+    const fallbackModule = await import(
+      new URL('../app/sessionTitle.ts?fallback', import.meta.url).href
+    );
+    return await run(fallbackModule.sessionTitleSummary);
+  } finally {
+    if (descriptor) Object.defineProperty(Intl, 'Segmenter', descriptor);
+  }
+}
+
 test('session title summaries strip prompt-template suffixes and markup', () => {
   assert.equal(
     sessionTitleSummary(
@@ -193,4 +206,30 @@ test('session title summaries recognize system wrappers and bound long titles', 
     ),
     '/clear',
   );
+});
+
+test('session title fallback matches Segmenter for conjoining Hangul jamo', async () => {
+  const oldHangul = '\u1112\u119e\u11ab';
+  const extendedHangul = '\ua960\ud7b0\ud7cb';
+  const repeatedOldHangul = '\u1112\u1112\u119e\u119e\u11ab\u11ab';
+  const titles = [
+    'a'.repeat(77) + oldHangul + '말',
+    'a'.repeat(76) + oldHangul + '말말',
+    'a'.repeat(77) + extendedHangul + '말',
+    'a'.repeat(76) + extendedHangul + '말말',
+    'a'.repeat(73) + repeatedOldHangul + '말말',
+  ];
+  const expected = [
+    'a'.repeat(77) + '…',
+    'a'.repeat(76) + oldHangul + '…',
+    'a'.repeat(77) + '…',
+    'a'.repeat(76) + extendedHangul + '…',
+    'a'.repeat(73) + repeatedOldHangul + '…',
+  ];
+  const fallback = await withoutIntlSegmenter((summary) =>
+    titles.map((title) => summary(title, labels)),
+  );
+  const segmented = titles.map((title) => sessionTitleSummary(title, labels));
+  assert.deepEqual(fallback, expected);
+  assert.deepEqual(fallback, segmented);
 });
