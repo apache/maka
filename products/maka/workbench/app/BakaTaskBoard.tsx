@@ -53,28 +53,26 @@ import { CARD_GAP, CONTROL_RADIUS } from './sideCardLayout';
 import {
   animateDisclosure,
   Button,
-  C,
-  captionTextStyle,
   DisclosureChevron,
-  floatingStyle,
-  fontSizes,
-  fontWeights,
-  isTouchIdiom,
-  menuDetailTextStyle,
-  menuRowHoverStyle,
-  menuRowStyle,
-  menuSeparatorStyle,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  sectionHeaderTextStyle,
-  sidebarLabelStyle,
-  sidebarSelectedRowStyle,
-  singleLineText,
-  stateLayer,
-  textTooltip,
-} from './ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  Tooltip,
+  layeredColor,
+  lookRadius,
+  resolveButtonRecipe,
+  resolveFloatingSurfaceStyle,
+  resolveFocusRingStyle,
+  resolveMenuDetailTextStyle,
+  resolveMenuRowStyle,
+  resolveMenuSeparatorStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveSectionHeaderStyle,
+  resolveSidebarSelectedRowStyle,
+  sidebarSelectedUsesSheet,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
 import { ContextMenu } from './Workbench';
 
 const sections = {
@@ -83,15 +81,30 @@ const sections = {
   done: { label: () => tr('Done') },
 } satisfies Record<WorkBucket, { label(): string }>;
 
+const SINGLE_LINE_TEXT = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
+const isTouchIdiom = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+const captionStyle = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: t.terminal ? 16 : 20,
+});
+const sidebarLabelStyleOf = (t: ResolvedTheme) =>
+  t.terminal
+    ? { fontSize: FONT_SIZES.secondary, lineHeight: 16 }
+    : {
+        fontSize: FONT_SIZES.secondary,
+        lineHeight: 18,
+        transform: [{ translateY: -0.5 }],
+      };
+
 const boardRowHeight = 36;
 const boardHeaderHeight = 32;
 const compactSubtitleExtra = 12;
-const rowStyle = () => ({
+const rowStyle = (t: ResolvedTheme) => ({
   flexDirection: 'row' as const,
   alignItems: 'center' as const,
   paddingHorizontal: 8,
   gap: SIDEBAR_MARK_GAP,
-  borderRadius: radius(CONTROL_RADIUS),
+  borderRadius: t.terminal ? 0 : lookRadius(t.look, CONTROL_RADIUS),
 });
 
 function hasExternalComputers(work: BakaWorkbench, item: WorkItem): boolean {
@@ -133,19 +146,32 @@ function Action(props: {
   hint?: string;
   select(): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const rowBgs = () => {
+    const t = theme();
+    const bg = t.surfaces.floating.background;
+    const hover = resolveOpaqueLayer(t.surfaces.floating.states.hover, bg);
+    return [bg, hover] as const;
+  };
+  const fg = (role: 'text' | 'secondary' | 'muted') => {
+    const t = theme();
+    return resolveReadableToneAcross(t.surfaces.floating.foregrounds[role], rowBgs(), t);
+  };
   return (
     <MenuItem
       accessibilityLabel={props.label}
       onSelect={props.select}
-      style={{ ...menuRowStyle(), minWidth: 220 }}
-      hoverStyle={menuRowHoverStyle()}
-      focusStyle={quietFocusStyle()}
+      style={{ ...resolveMenuRowStyle(theme()), minWidth: 220 }}
+      hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+      focusStyle={resolveFocusRingStyle(theme())}
     >
-      <Icon name={props.icon} color={C.secondary} />
-      <Text style={{ ...captionTextStyle, color: C.text }}>{props.label}</Text>
+      <Icon name={props.icon} color={fg('secondary')} />
+      <Text style={{ ...captionStyle(theme()), color: fg('text') }}>{props.label}</Text>
       <If when={!!props.hint}>
         <View style={{ flex: 1 }} />
-        <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{props.hint}</Text>
+        <Text style={{ ...resolveMenuDetailTextStyle(theme()), color: fg('muted') }}>
+          {props.hint}
+        </Text>
       </If>
     </MenuItem>
   );
@@ -217,17 +243,85 @@ function TaskRow(props: {
         ? tr('Never started')
         : distinctPreview()
       : undefined;
+  const theme = () => useResolvedTheme();
   const statusKind = (): SidebarStatusKind => {
     if (item().bucket === 'needs_you') return workUrgency(item());
     return bucketHeaderKind(item().bucket);
   };
+  const usesSheetSelection = () =>
+    Boolean(props.compact && selected() && sidebarSelectedUsesSheet(theme()));
+  const rowSurfaceColors = () => {
+    const t = theme();
+    if (props.compact) {
+      if (usesSheetSelection()) {
+        const bg = t.surfaces.sheet.background;
+        const hover = layeredColor(
+          bg,
+          t.surfaces.sheet.foregrounds.text,
+          'hover',
+          t.dark,
+          t.highContrast,
+        );
+        const press = layeredColor(
+          bg,
+          t.surfaces.sheet.foregrounds.text,
+          'press',
+          t.dark,
+          t.highContrast,
+        );
+        return {
+          foregrounds: t.surfaces.sheet.foregrounds,
+          hoverBg: hover,
+          pressBg: press,
+          backdrops: [bg, hover, press] as const,
+        };
+      }
+      const s = t.surfaces.canvas;
+      const bg = s.background;
+      const sel = resolveOpaqueLayer(s.states.selected, bg);
+      const hover = resolveOpaqueLayer(s.states.hover, bg);
+      const press = resolveOpaqueLayer(s.states.press, bg);
+      return {
+        foregrounds: s.foregrounds,
+        hoverBg: s.states.hover,
+        pressBg: s.states.press,
+        backdrops: (selected() ? [sel, hover, press] : [bg, hover, press]) as readonly string[],
+      };
+    }
+    const s = t.surfaces.panel;
+    const bg = selected() ? t.colors.raised : s.background;
+    const hover = resolveOpaqueLayer(s.states.hover, bg);
+    const press = resolveOpaqueLayer(s.states.press, bg);
+    return {
+      foregrounds: s.foregrounds,
+      hoverBg: s.states.hover,
+      pressBg: s.states.press,
+      backdrops: [bg, hover, press] as const,
+    };
+  };
+  const rowFg = (role: 'text' | 'secondary' | 'muted' | 'warning') => {
+    const t = theme();
+    const sc = rowSurfaceColors();
+    const base = role === 'warning' ? t.colors.warning : sc.foregrounds[role];
+    return resolveReadableToneAcross(base, sc.backdrops, t);
+  };
+  const tooltipText = () =>
+    workItemTooltip({
+      title: item().title,
+      rowTitle: rowTitle(),
+      clipped: clipped() || (Boolean(computers()) && computerClipped()),
+      hasComputers: Boolean(computers()),
+      preview: preview(),
+      mode: hasActiveMember() ? item().mode : undefined,
+      manualLabel: tr('Manual'),
+    });
 
   return (
     <ContextMenu
       disabled={!canManage() && beside() === null}
       offset={4}
       margin={8}
-      popupStyle={floatingStyle()}
+      popupStyle={resolveFloatingSurfaceStyle(theme())}
       trigger={
         <View
           role="button"
@@ -235,35 +329,25 @@ function TaskRow(props: {
           focusable
           accessibilityLabel={`${rowTitle()}, ${status().label()}`}
           accessibilityState={{ selected: selected() }}
-          tooltip={textTooltip(
-            () =>
-              workItemTooltip({
-                title: item().title,
-                rowTitle: rowTitle(),
-                clipped: clipped() || (Boolean(computers()) && computerClipped()),
-                hasComputers: Boolean(computers()),
-                preview: preview(),
-                mode: hasActiveMember() ? item().mode : undefined,
-                manualLabel: tr('Manual'),
-              }),
-            props.compact ? 'right' : undefined,
-          )}
+          tooltip={
+            <Tooltip content={tooltipText()} placement={props.compact ? 'right' : undefined} />
+          }
           onPress={({ modifiers }) => {
             if (modifiers.alt) openBeside();
             else work.openItem(item());
           }}
-          focusStyle={quietFocusStyle()}
-          hoverStyle={quietHoverStyle()}
-          activeStyle={quietActiveStyle()}
+          focusStyle={resolveFocusRingStyle(theme())}
+          hoverStyle={{ backgroundColor: rowSurfaceColors().hoverBg }}
+          activeStyle={{ backgroundColor: rowSurfaceColors().pressBg }}
           style={{
-            ...rowStyle(),
+            ...rowStyle(theme()),
             ...(props.compact
               ? { height: sidebarItemHeight(work, item()) }
               : { minHeight: boardRowHeight, paddingVertical: 6 }),
             ...(selected()
               ? props.compact
-                ? sidebarSelectedRowStyle()
-                : { backgroundColor: C.raised }
+                ? resolveSidebarSelectedRowStyle(theme())
+                : { backgroundColor: theme().colors.raised }
               : {}),
           }}
         >
@@ -275,6 +359,8 @@ function TaskRow(props: {
               <SidebarStatusMark
                 testID={`${props.compact ? 'sidebar' : 'board'}-task-status-${item().id}`}
                 kind={statusKind}
+                surface={props.compact ? 'canvas' : 'group'}
+                selected={selected}
                 visible={props.visible}
               />
             </If>
@@ -291,11 +377,15 @@ function TaskRow(props: {
                 )
               }
               style={{
-                ...sidebarLabelStyle,
+                ...sidebarLabelStyleOf(theme()),
                 numberOfLines: titleLines,
                 textOverflow: 'ellipsis',
-                color: !canOpen() ? C.muted : item().bucket === 'done' ? C.secondary : C.text,
-                fontWeight: blocked() ? fontWeights.semibold : fontWeights.regular,
+                color: !canOpen()
+                  ? rowFg('muted')
+                  : item().bucket === 'done'
+                    ? rowFg('secondary')
+                    : rowFg('text'),
+                fontWeight: blocked() ? FONT_WEIGHTS.semibold : FONT_WEIGHTS.regular,
               }}
             >
               {item().title}
@@ -308,10 +398,14 @@ function TaskRow(props: {
                   )
                 }
                 style={{
-                  ...singleLineText,
+                  ...SINGLE_LINE_TEXT,
                   lineHeight: 14,
-                  fontSize: fontSizes.caption,
-                  color: computers() ? (canOpen() ? C.secondary : C.warning) : C.muted,
+                  fontSize: FONT_SIZES.caption,
+                  color: computers()
+                    ? canOpen()
+                      ? rowFg('secondary')
+                      : rowFg('warning')
+                    : rowFg('muted'),
                 }}
               >
                 {computers() || boardPreview()}
@@ -320,7 +414,11 @@ function TaskRow(props: {
           </View>
           <If when={!props.compact && item().members.length > 1}>
             <Text
-              style={{ fontSize: fontSizes.small, fontVariant: ['tabular-nums'], color: C.muted }}
+              style={{
+                fontSize: FONT_SIZES.small,
+                fontVariant: ['tabular-nums'],
+                color: rowFg('muted'),
+              }}
             >
               {String(item().members.length)}
             </Text>
@@ -328,9 +426,9 @@ function TaskRow(props: {
           <If when={hasActiveMember() && item().mode === 'direct'}>
             <Text
               style={{
-                ...singleLineText,
-                fontSize: props.compact ? fontSizes.caption : fontSizes.small,
-                color: C.secondary,
+                ...SINGLE_LINE_TEXT,
+                fontSize: props.compact ? FONT_SIZES.caption : FONT_SIZES.small,
+                color: rowFg('secondary'),
                 flexShrink: 0,
               }}
             >
@@ -338,7 +436,7 @@ function TaskRow(props: {
             </Text>
           </If>
           <If when={!props.compact && item().mutedNeedsYou}>
-            <Text style={{ fontSize: fontSizes.small, color: C.muted }}>{tr('Muted')}</Text>
+            <Text style={{ fontSize: FONT_SIZES.small, color: rowFg('muted') }}>{tr('Muted')}</Text>
           </If>
         </View>
       }
@@ -361,7 +459,7 @@ function TaskRow(props: {
         />
       </If>
       <If when={(beside() !== null || handoff()) && canManage()}>
-        <MenuSeparator style={menuSeparatorStyle()} />
+        <MenuSeparator style={resolveMenuSeparatorStyle(theme())} />
       </If>
       <If when={hasActiveMember()}>
         <Action
@@ -378,7 +476,7 @@ function TaskRow(props: {
         />
       </If>
       <If when={membersAvailable()}>
-        <MenuSeparator style={menuSeparatorStyle()} />
+        <MenuSeparator style={resolveMenuSeparatorStyle(theme())} />
         <Action icon="archive" label={tr('Archive')} select={() => work.archive(item())} />
       </If>
     </ContextMenu>
@@ -393,48 +491,85 @@ function GroupHeader(props: {
   visible?: () => boolean;
   toggle(): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const mutedFg = () => {
+    const t = theme();
+    const bg = t.surfaces.group.background;
+    const btn = resolveButtonRecipe(t, { emphasis: 'quiet', size: 'sm', surface: 'group' });
+    return resolveReadableToneAcross(
+      t.surfaces.group.foregrounds.muted,
+      [
+        bg,
+        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
+        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
+      ],
+      t,
+    );
+  };
   return (
-    <View style={{ height: boardHeaderHeight, backgroundColor: C.card, justifyContent: 'center' }}>
+    <View
+      style={{
+        height: boardHeaderHeight,
+        backgroundColor: theme().surfaces.group.background,
+        justifyContent: 'center',
+      }}
+    >
       <Button
+        emphasis="quiet"
+        size="sm"
+        surface="group"
         accessibilityLabel={tr('{label} ({count})', { label: props.label, count: props.count })}
         expanded={props.open}
         onPress={props.toggle}
-        surface="quiet"
-        focusStyle={quietFocusStyle()}
         style={{
           flex: 1,
           minWidth: 0,
           height: boardHeaderHeight,
+          minHeight: boardHeaderHeight,
           flexDirection: 'row',
           alignItems: 'center',
           paddingStart: 8,
           paddingEnd: 6,
+          paddingVertical: 0,
           gap: 6,
-          borderRadius: radius(CONTROL_RADIUS),
+          borderRadius: theme().terminal ? 0 : lookRadius(theme().look, CONTROL_RADIUS),
         }}
       >
         <View accessibilityElementsHidden style={{ width: 12, alignItems: 'center' }}>
           <If
             when={reduceMotion()}
-            else={<DisclosureChevron open={props.open} size={12} color={C.muted} />}
+            else={<DisclosureChevron open={props.open} size={12} color={mutedFg()} />}
           >
-            <Icon name={props.open ? 'down' : 'right'} size={12} color={C.muted} />
+            <Icon name={props.open ? 'down' : 'right'} size={12} color={mutedFg()} />
           </If>
         </View>
         <SidebarStatusMark
           testID={`board-bucket-status-${props.bucket}`}
           kind={() => bucketHeaderKind(props.bucket)}
           spin={() => !props.open && props.count > 0}
+          surface="group"
           visible={props.visible}
           size={14}
         />
         <Text
           role="header"
-          style={{ ...sectionHeaderTextStyle(), ...singleLineText, flex: 1, minWidth: 0 }}
+          style={{
+            ...resolveSectionHeaderStyle(theme(), 'group'),
+            color: mutedFg(),
+            ...SINGLE_LINE_TEXT,
+            flex: 1,
+            minWidth: 0,
+          }}
         >
           {props.label}
         </Text>
-        <Text style={{ fontSize: fontSizes.small, fontVariant: ['tabular-nums'], color: C.muted }}>
+        <Text
+          style={{
+            fontSize: FONT_SIZES.small,
+            fontVariant: ['tabular-nums'],
+            color: mutedFg(),
+          }}
+        >
           {String(props.count)}
         </Text>
       </Button>
@@ -513,12 +648,19 @@ export function BakaTaskBoard(props: { work: BakaWorkbench; visible?: () => bool
   const model = computed(() =>
     buildWorkListModel(groups(), BOARD_WORK_BUCKETS, work.boardCollapsedBuckets()),
   );
+  const theme = () => useResolvedTheme();
   return (
     <If
       when={model().rows.length > 0}
       else={
         <View style={{ flex: 1, minHeight: 0, paddingHorizontal: CARD_GAP }}>
-          <Text style={{ ...captionTextStyle, padding: CARD_GAP, color: C.muted }}>
+          <Text
+            style={{
+              ...captionStyle(theme()),
+              padding: CARD_GAP,
+              color: theme().surfaces.panel.foregrounds.muted,
+            }}
+          >
             {tr('Tasks {name} is tracking appear here.', { name: name() })}
           </Text>
         </View>
@@ -570,36 +712,57 @@ export function createSidebarWorkSection(
     if (row.bucket === 'in_progress') return tr('{count} in progress', { count: row.count });
     return row.open ? tr('Show less') : tr('{count} more waiting for you', { count: row.count });
   };
-  const boardButton = () => (
-    <Button
-      pressScale="icon"
-      accessibilityLabel={boardLabel()}
-      tooltip={textTooltip(boardLabel)}
-      selected={boardOpen()}
-      expanded={boardOpen()}
-      onPress={work.openBoard}
-      style={{
-        width: isTouchIdiom() ? sidebarRowHeight() : 26,
-        height: isTouchIdiom() ? sidebarRowHeight() : 26,
-        marginEnd: 4,
-        borderRadius: radius(CONTROL_RADIUS),
-        alignItems: 'center',
-        justifyContent: 'center',
-        flexShrink: 0,
-        backgroundColor: boardOpen() ? stateLayer('selected') : 'transparent',
-      }}
-      hoverStyle={boardOpen() ? { backgroundColor: stateLayer('selected') } : quietHoverStyle()}
-      activeStyle={quietActiveStyle()}
-      focusStyle={quietFocusStyle()}
-    >
-      <Icon
-        name="inspector"
-        size={14}
-        color={boardOpen() ? C.accentText : C.muted}
-        filled={boardOpen()}
-      />
-    </Button>
-  );
+  const boardButton = () => {
+    const theme = () => useResolvedTheme();
+    const iconColor = () => {
+      const t = theme();
+      const s = t.surfaces.canvas;
+      const bg = s.background;
+      const btn = resolveButtonRecipe(t, {
+        emphasis: 'quiet',
+        size: 'sm',
+        surface: 'canvas',
+        selected: boardOpen(),
+      });
+      const backdrops = [
+        resolveOpaqueLayer(btn.backgroundColor, bg),
+        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
+        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
+      ];
+      return resolveReadableToneAcross(
+        boardOpen() ? s.foregrounds.accentText : s.foregrounds.muted,
+        backdrops,
+        t,
+      );
+    };
+    return (
+      <Button
+        emphasis="quiet"
+        size="sm"
+        surface="canvas"
+        pressScale="icon"
+        accessibilityLabel={boardLabel()}
+        tooltip={<Tooltip content={boardLabel()} />}
+        selected={boardOpen()}
+        expanded={boardOpen()}
+        onPress={work.openBoard}
+        style={{
+          width: isTouchIdiom() ? sidebarRowHeight() : 26,
+          height: isTouchIdiom() ? sidebarRowHeight() : 26,
+          minHeight: isTouchIdiom() ? sidebarRowHeight() : 26,
+          paddingHorizontal: 0,
+          paddingVertical: 0,
+          marginEnd: 4,
+          borderRadius: theme().terminal ? 0 : lookRadius(theme().look, CONTROL_RADIUS),
+          alignItems: 'center',
+          justifyContent: 'center',
+          flexShrink: 0,
+        }}
+      >
+        <Icon name="inspector" size={14} color={iconColor()} filled={boardOpen()} />
+      </Button>
+    );
+  };
   const render = (height: () => number) => (
     <If when={rows().length > 0}>
       <View testID="sidebar-tasks-list" style={{ height: height(), minHeight: 0 }}>

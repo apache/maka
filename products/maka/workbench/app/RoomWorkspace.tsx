@@ -1359,7 +1359,7 @@ export function createRoomWorkspace(options: {
                   </If>
                 }
               >
-                <SidebarStatusMark kind={() => 'blocked'} />
+                <SidebarStatusMark kind={() => 'blocked'} selected={active} />
               </If>
             </View>
           </View>

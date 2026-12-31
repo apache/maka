@@ -27,9 +27,15 @@ import {
   View,
   type ViewStyle,
 } from 'nsh';
+import {
+  darkBackground,
+  lookRadius,
+  resolveReadableToneAcross,
+  sidebarSelectedUsesSheet,
+  type SurfaceLevel,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { Icon } from './Icon';
-import { darkBackground } from './look';
-import { C, radius, sidebarSelectedUsesSheet } from './ui';
 
 /**
  * What a sidebar row tells by shape: `blocked` stopped until the person answers, `asking` has a
@@ -92,8 +98,12 @@ export function assignIdentityColors(
 }
 
 /** What a row's mark lies on: a selected row can be a light sheet on a dark sidebar. */
-const markGround = (selected: boolean) =>
-  selected && sidebarSelectedUsesSheet() ? C.sheet : C.chrome;
+const markGround = (selected: boolean) => {
+  const t = useResolvedTheme();
+  return selected && sidebarSelectedUsesSheet(t)
+    ? t.surfaces.sheet.background
+    : t.surfaces.canvas.background;
+};
 
 /** Never the orange that means the person is waited for. */
 export function identityColor(colors: IdentityColors, id: string, selected = false): string {
@@ -108,7 +118,12 @@ function dotAt(cx: CanvasRenderingContext2D, x: number, y: number, r: number) {
   cx.fill();
 }
 
-function drawMark(cx: CanvasRenderingContext2D, kind: SidebarStatusKind, color: string) {
+function drawMark(
+  cx: CanvasRenderingContext2D,
+  kind: SidebarStatusKind,
+  color: string,
+  cutout: string,
+) {
   cx.lineCap = 'round';
   cx.lineJoin = 'round';
   cx.fillStyle = color;
@@ -130,8 +145,8 @@ function drawMark(cx: CanvasRenderingContext2D, kind: SidebarStatusKind, color: 
       return;
     case 'blocked':
       cx.fill(path(bubble));
-      cx.strokeStyle = C.chrome;
-      cx.fillStyle = C.chrome;
+      cx.strokeStyle = cutout;
+      cx.fillStyle = cutout;
       cx.lineWidth = 1.35;
       cx.stroke(path(question));
       dotAt(cx, 8, 9.7, 0.85);
@@ -173,17 +188,30 @@ export function SidebarStatusMark(props: {
   size?: number;
   spin?: () => boolean;
   visible?: () => boolean;
+  surface?: SurfaceLevel;
+  selected?: () => boolean;
   testID?: string;
 }) {
+  const theme = () => useResolvedTheme();
   const size = props.size ?? MARK;
+  const surfaceSpec = () => {
+    const t = theme();
+    const level = props.surface ?? 'canvas';
+    if (level === 'canvas' && props.selected?.() && sidebarSelectedUsesSheet(t)) {
+      return t.surfaces.sheet;
+    }
+    return t.surfaces[level];
+  };
   const color = () => {
+    const t = theme();
+    const spec = surfaceSpec();
     switch (props.kind()) {
       case 'unread':
-        return C.accent;
+        return resolveReadableToneAcross(t.colors.accent, [spec.background], t);
       case 'blocked':
-        return C.warning;
+        return resolveReadableToneAcross(t.colors.warning, [spec.background], t);
       default:
-        return C.secondary;
+        return spec.foregrounds.secondary;
     }
   };
   const spinning = () =>
@@ -219,12 +247,12 @@ export function SidebarStatusMark(props: {
             style={[{ width: size, height: size }, { pointerEvents: 'none' }]}
             draw={(cx) => {
               cx.scale(size / MARK, size / MARK);
-              drawMark(cx, props.kind(), color());
+              drawMark(cx, props.kind(), color(), surfaceSpec().background);
             }}
           />
         }
       >
-        <Icon name="check" size={size} color={C.muted} />
+        <Icon name="check" size={size} color={surfaceSpec().foregrounds.muted} />
       </If>
     </View>
   );
@@ -266,6 +294,7 @@ export function SidebarRoomTile(props: {
   working(): boolean;
   visible(): boolean;
 }) {
+  const theme = () => useResolvedTheme();
   const working = props.working;
   const ground = () => markGround(props.selected());
   const seats = () => {
@@ -284,7 +313,7 @@ export function SidebarRoomTile(props: {
     return (
       <Text
         accessibilityElementsHidden
-        style={{ color: props.unread() ? C.accentText : C.secondary }}
+        style={{ color: props.unread() ? theme().colors.accentText : theme().colors.secondary }}
       >
         #
       </Text>
@@ -298,10 +327,11 @@ export function SidebarRoomTile(props: {
           { pointerEvents: 'none' },
         ]}
         draw={(cx) => {
+          const t = theme();
           cx.fillStyle = props.color();
           cx.globalAlpha = darkBackground(ground()) ? 0.2 : 0.14;
           cx.beginPath();
-          cx.roundRect(0, 0, 20, 20, radius(6));
+          cx.roundRect(0, 0, 20, 20, t.terminal ? 0 : lookRadius(t.look, 6));
           cx.fill();
           cx.globalAlpha = 1;
           cx.fillStyle = props.color();

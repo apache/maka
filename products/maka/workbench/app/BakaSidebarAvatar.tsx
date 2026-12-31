@@ -35,20 +35,31 @@ import { defaultBakaAppearance, type BakaAppearance, type BakaVisualState } from
 import { createBakaAvatarDriver, sampleBakaAvatarPose } from './bakaAvatarMotion';
 import { customAvatarImage, visualState, type BakaAvatarState } from './bakaAvatarState';
 import { AvatarStillImage, face, oval } from './BakaAvatarArt';
+import { useResolvedTheme, type ResolvedTheme } from '@maka-agent/ui';
 import { Icon } from './Icon';
 import { subscribeStreamFrame } from './streamPacing';
-import { C } from './ui';
 
 type Context = CanvasRenderingContext2D;
 
-function badge(cx: Context, state: BakaAvatarState, scale: number, cutout: string) {
+function badge(
+  cx: Context,
+  state: BakaAvatarState,
+  scale: number,
+  cutout: string,
+  t: ResolvedTheme,
+) {
   if (state === 'idle' || scale <= 0) return;
   cx.save();
   cx.translate(20.4, 19.8);
   cx.scale(scale, scale);
   cx.fillStyle = cutout;
   oval(cx, 0, 0, 4.8);
-  cx.fillStyle = state === 'failed' ? C.danger : state === 'waiting-for-you' ? C.warning : C.accent;
+  cx.fillStyle =
+    state === 'failed'
+      ? t.colors.danger
+      : state === 'waiting-for-you'
+        ? t.colors.warning
+        : t.colors.accent;
   oval(cx, 0, 0, 3.8);
   cx.fillStyle = cutout;
   if (state === 'failed') {
@@ -84,13 +95,14 @@ export function BakaAvatarView(props: {
   visible?: boolean;
   hideBadge?: boolean;
 }) {
+  const theme = () => useResolvedTheme();
   return (
     <BakaSidebarAvatar
       appearance={props.appearance}
       state={() => avatarStates[props.state]}
       size={() => props.size}
       selected={() => false}
-      cutoutColor={() => C.background}
+      cutoutColor={() => theme().colors.background}
       visible={() => props.visible ?? true}
       hideBadge={props.hideBadge}
     />
@@ -106,19 +118,21 @@ export function BakaSidebarAvatar(props: {
   visible?(): boolean;
   hideBadge?: boolean;
 }) {
+  const theme = () => useResolvedTheme();
   if (platform.idiom === 'terminal') {
     const color = () => {
+      const t = theme();
       switch (props.state()) {
         case 'failed':
-          return C.danger;
+          return t.colors.danger;
         case 'waiting-for-you':
-          return C.warning;
+          return t.colors.warning;
         case 'thinking':
-          return C.accent;
+          return t.colors.accent;
         case 'has-news':
-          return C.text;
+          return t.colors.text;
         case 'idle':
-          return props.selected() ? C.text : C.secondary;
+          return props.selected() ? t.colors.text : t.colors.secondary;
       }
     };
     return (
@@ -233,11 +247,12 @@ export function BakaSidebarAvatar(props: {
             cx.save();
             cx.translate(pad(), pad());
             cx.scale(scale, scale);
+            const t = theme();
             if (value.kind === 'preset') {
               if (frame.rippleAlpha > 0.01) {
                 cx.save();
                 cx.globalAlpha = frame.rippleAlpha;
-                cx.strokeStyle = C.warning;
+                cx.strokeStyle = t.colors.warning;
                 cx.lineWidth = 1.25;
                 cx.beginPath();
                 cx.arc(12, 12, 9 + frame.rippleProgress * 7, 0, Math.PI * 2);
@@ -254,7 +269,7 @@ export function BakaSidebarAvatar(props: {
             }
             const state = props.state();
             if (!props.hideBadge && (state !== 'thinking' || value.kind === 'custom')) {
-              badge(cx, state, frame.badgeScale, props.cutoutColor());
+              badge(cx, state, frame.badgeScale, props.cutoutColor(), t);
             }
             cx.restore();
           }}
@@ -265,5 +280,8 @@ export function BakaSidebarAvatar(props: {
 }
 
 export function BakaStaticAvatar(props: { size?: number; color?: () => string }) {
-  return <Icon name="baka" size={props.size ?? 18} color={props.color?.() ?? C.text} />;
+  const theme = () => useResolvedTheme();
+  return (
+    <Icon name="baka" size={props.size ?? 18} color={props.color?.() ?? theme().colors.text} />
+  );
 }

@@ -26,17 +26,20 @@ import { tr } from './locale';
 import { formatDecimal } from './numberFormat';
 import {
   Button,
-  C,
-  captionTextStyle,
-  composerToolbarControlStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  menuDetailTextStyle,
-  stateLayer,
-  textTooltip,
-  fontSizes,
-  fontWeights,
-} from './ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  Tooltip,
+  dropdownMotionConfig,
+  resolveButtonRecipe,
+  resolveComposerToolbarControlStyle,
+  resolveFloatingSurfaceStyle,
+  resolveMenuDetailTextStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadableToneForeground,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
 import {
   usageLabel,
   UsageLimitsList,
@@ -78,6 +81,8 @@ function ComposerUsagePopover(props: {
   limits: () => UsageLimit[];
   summary: () => ComposerUsageSummary | null;
 }) {
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
   const open = signal(false);
   const availableHeight = signal<number | undefined>(undefined);
   const windowSummary = () => {
@@ -88,7 +93,40 @@ function ComposerUsagePopover(props: {
     const current = props.summary();
     return current?.kind === 'balance' ? current : null;
   };
-  const toneColor = () => usageToneColor(windowSummary()?.tone);
+  const triggerBackdrops = () => {
+    const t = theme();
+    const sheetBg = t.surfaces.sheet.background;
+    const panelBg = t.surfaces.panel.background;
+    const btn = resolveButtonRecipe(t, { emphasis: 'quiet', size: 'sm', surface: 'sheet' });
+    return [
+      sheetBg,
+      resolveOpaqueLayer(btn.hoverBackgroundColor, sheetBg),
+      resolveOpaqueLayer(btn.pressBackgroundColor, sheetBg),
+      panelBg,
+      resolveOpaqueLayer(t.surfaces.panel.states.hover, panelBg),
+      resolveOpaqueLayer(t.surfaces.panel.states.press, panelBg),
+    ];
+  };
+  const toneColor = () => {
+    const t = theme();
+    return resolveReadableToneAcross(usageToneColor(windowSummary()?.tone), triggerBackdrops(), t);
+  };
+  const balanceColor = () => {
+    const t = theme();
+    return resolveReadableToneAcross(t.colors.secondary, triggerBackdrops(), t);
+  };
+  const floatingMuted = () => {
+    const t = theme();
+    return resolveReadableToneForeground(
+      t.surfaces.floating.foregrounds.muted,
+      t.surfaces.floating.background,
+      t,
+    );
+  };
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
   const windowWideText = () => {
     const current = windowSummary();
     if (!current) return '';
@@ -111,10 +149,10 @@ function ComposerUsagePopover(props: {
       placement="top"
       align="end"
       offset={8}
-      {...dropdownMotionProps('top', 'end')}
+      {...dropdownMotionConfig(theme(), 'top', 'end')}
       margin={8}
       popupStyle={{
-        ...floatingStyle(),
+        ...resolveFloatingSurfaceStyle(theme()),
         width: 304,
         maxHeight: availableHeight(),
         padding: 12,
@@ -122,22 +160,23 @@ function ComposerUsagePopover(props: {
       }}
       trigger={
         <Button
+          emphasis="quiet"
+          size="sm"
+          surface="sheet"
           accessibilityLabel={tooltipText()}
-          tooltip={textTooltip(() => (open() ? undefined : tooltipText()))}
+          tooltip={<Tooltip content={open() ? undefined : tooltipText()} />}
           style={{
-            ...composerToolbarControlStyle(),
+            ...resolveComposerToolbarControlStyle(theme(), { touch: shared.isTouchIdiom() }),
             flexDirection: 'row',
             alignItems: 'center',
             gap: 4,
             flexShrink: 0,
           }}
-          hoverStyle={{ backgroundColor: stateLayer('hover') }}
-          activeStyle={{ backgroundColor: stateLayer('press') }}
         >
           <If when={balanceSummary() !== null}>
             <Text
               style={[
-                { ...captionTextStyle, color: C.secondary, fontVariant: ['tabular-nums'] },
+                { ...captionStyle(), color: balanceColor(), fontVariant: ['tabular-nums'] },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >
@@ -153,7 +192,7 @@ function ComposerUsagePopover(props: {
                 if (!current) return;
                 cx.lineWidth = 1.5;
                 cx.lineCap = 'round';
-                cx.strokeStyle = C.pressed;
+                cx.strokeStyle = theme().colors.pressed;
                 cx.beginPath();
                 cx.arc(7, 7, 5.5, 0, Math.PI * 2);
                 cx.stroke();
@@ -167,7 +206,11 @@ function ComposerUsagePopover(props: {
             />
             <Text
               style={[
-                { ...menuDetailTextStyle, color: toneColor(), fontVariant: ['tabular-nums'] },
+                {
+                  ...resolveMenuDetailTextStyle(theme()),
+                  color: toneColor(),
+                  fontVariant: ['tabular-nums'],
+                },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >
@@ -181,7 +224,7 @@ function ComposerUsagePopover(props: {
                 width: 24,
                 height: 4,
                 borderRadius: 2,
-                backgroundColor: C.pressed,
+                backgroundColor: theme().colors.pressed,
                 overflow: 'hidden',
               }}
             >
@@ -196,7 +239,11 @@ function ComposerUsagePopover(props: {
             </View>
             <Text
               style={[
-                { ...menuDetailTextStyle, color: toneColor(), fontVariant: ['tabular-nums'] },
+                {
+                  ...resolveMenuDetailTextStyle(theme()),
+                  color: toneColor(),
+                  fontVariant: ['tabular-nums'],
+                },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >
@@ -216,11 +263,17 @@ function ComposerUsagePopover(props: {
             flexShrink: 0,
           }}
         >
-          <Text style={{ ...menuDetailTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
+          <Text
+            style={{
+              ...resolveMenuDetailTextStyle(theme()),
+              fontWeight: FONT_WEIGHTS.medium,
+              color: theme().surfaces.floating.foregrounds.text,
+            }}
+          >
             {props.sourceName()}
           </Text>
           <If when={props.refreshFailed()}>
-            <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+            <Text style={{ ...resolveMenuDetailTextStyle(theme()), color: floatingMuted() }}>
               {tr('Last usage refresh failed')}
             </Text>
           </If>

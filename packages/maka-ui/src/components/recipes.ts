@@ -1824,4 +1824,206 @@ export function resolveTooltipBody(input: {
   return { kind: 'element' };
 }
 
+/**
+ * Minimum luminance contrast between `sheet` and `canvas` required to render a selected sidebar
+ * row with `surfaces.sheet.background` instead of a translucent selection layer.
+ */
+export const SIDEBAR_SHEET_MIN_CONTRAST = 1.07;
+
+/**
+ * Whether the active theme uses `surfaces.sheet.background` (vs a translucent `canvas` selection
+ * layer) for selected sidebar rows. Always `false` in terminal mode.
+ */
+export function sidebarSelectedUsesSheet(
+  theme: Pick<ResolvedTheme, 'terminal' | 'surfaces'>,
+): boolean {
+  return (
+    !theme.terminal &&
+    contrast(theme.surfaces.sheet.background, theme.surfaces.canvas.background) >=
+      SIDEBAR_SHEET_MIN_CONTRAST
+  );
+}
+
+/**
+ * Pure selected sidebar row style resting on `surfaces.canvas` (sidebar chrome).
+ * Falls back to a flat `colors.raised` fill in terminal mode, uses `surfaces.canvas.states.selected`
+ * when sheet and canvas lack luminance separation, and adds explicit borders in high-contrast themes.
+ */
+export function resolveSidebarSelectedRowStyle(theme: ResolvedTheme): {
+  readonly backgroundColor: string;
+  readonly boxShadow?: string;
+  readonly borderWidth?: number;
+  readonly borderColor?: string;
+} {
+  if (theme.terminal) {
+    return { backgroundColor: theme.colors.raised };
+  }
+  const high = theme.highContrast || lookChoice(theme.look, 'contrast') === 'high';
+  const hcBorder = high
+    ? { borderWidth: theme.geometry.lineWidth, borderColor: theme.colors.line }
+    : {};
+  if (!sidebarSelectedUsesSheet(theme)) {
+    const canvasDark = darkBackground(theme.surfaces.canvas.background);
+    const subtleRing = `inset 0 0 0 1px ${withAlpha(
+      theme.surfaces.canvas.foregrounds.text,
+      canvasDark ? 0.06 : 0.055,
+    )}`;
+    return {
+      backgroundColor: theme.surfaces.canvas.states.selected,
+      ...(high ? hcBorder : { boxShadow: subtleRing }),
+    };
+  }
+  const sheetDark = darkBackground(theme.surfaces.sheet.background);
+  const ring = `inset 0 0 0 1px ${
+    high ? theme.colors.line : withAlpha(theme.colors.text, sheetDark ? 0.09 : 0.05)
+  }`;
+  const lifted = theme.geometry.elevation === 'lifted';
+  const level1Shadow =
+    lifted && !high
+      ? resolveElevationShadow(1, theme.look, theme.colors, theme.dark, false)
+      : undefined;
+  let boxShadow: string;
+  if (lifted && sheetDark && !high) {
+    boxShadow = `inset 0 1px 0 ${theme.colors.highlight}, ${ring}`;
+  } else if (level1Shadow) {
+    boxShadow = `${ring}, ${level1Shadow}`;
+  } else {
+    boxShadow = ring;
+  }
+  return {
+    backgroundColor: theme.surfaces.sheet.background,
+    ...hcBorder,
+    boxShadow,
+  };
+}
+
+/**
+ * Pure compact toolbar control geometry shared by composer pickers and chips.
+ * Keeps a 28pt height on desktop and degrades cleanly to terminal cell padding.
+ */
+export function resolveComposerToolbarControlStyle(
+  theme: Pick<ResolvedTheme, 'terminal' | 'look'>,
+  options: { readonly touch?: boolean; readonly radius?: number } = {},
+): {
+  readonly minHeight: number;
+  readonly height?: number;
+  readonly paddingHorizontal: number;
+  readonly paddingVertical: number;
+  readonly borderRadius: number;
+  readonly justifyContent: 'center';
+} {
+  const base = resolveControlStyle(theme, options);
+  if (theme.terminal) {
+    return { ...base, paddingHorizontal: 12 };
+  }
+  return {
+    ...base,
+    minHeight: options.touch ? 36 : 28,
+    height: options.touch ? 36 : 28,
+    paddingHorizontal: 6,
+    paddingVertical: 0,
+  };
+}
+
+/**
+ * Pure 28pt header control geometry shared by pane/capsule header actions.
+ */
+export function resolveHeaderControlStyle(
+  theme: Pick<ResolvedTheme, 'terminal' | 'look'>,
+  options: { readonly touch?: boolean; readonly radius?: number } = {},
+): {
+  readonly minHeight: number;
+  readonly height?: number;
+  readonly paddingHorizontal: number;
+  readonly paddingVertical: number;
+  readonly borderRadius: number;
+  readonly justifyContent: 'center';
+} {
+  const base = resolveControlStyle(theme, options);
+  if (theme.terminal) {
+    return { ...base, paddingHorizontal: 12 };
+  }
+  return {
+    ...base,
+    minHeight: options.touch ? 36 : 28,
+    height: options.touch ? 36 : 28,
+    paddingHorizontal: 8,
+    paddingVertical: 0,
+  };
+}
+
+/**
+ * Canonical floating menu section label style with WCAG-verified foreground on `surfaces.floating`.
+ */
+export function resolveMenuLabelStyle(
+  theme: Pick<ResolvedTheme, 'surfaces' | 'dark' | 'highContrast'>,
+): {
+  readonly fontSize: number;
+  readonly lineHeight: number;
+  readonly fontWeight: '500';
+  readonly color: string;
+  readonly paddingHorizontal: number;
+  readonly paddingTop: number;
+  readonly paddingBottom: number;
+} {
+  return {
+    fontSize: FONT_SIZES.small,
+    lineHeight: 20,
+    fontWeight: FONT_WEIGHTS.medium,
+    color: resolveReadableToneForeground(
+      theme.surfaces.floating.foregrounds.muted,
+      theme.surfaces.floating.background,
+      theme,
+    ),
+    paddingHorizontal: 8,
+    paddingTop: 8,
+    paddingBottom: 4,
+  };
+}
+
+/**
+ * Canonical section header text style solved for readability against its host surface.
+ */
+export function resolveSectionHeaderStyle(
+  theme: Pick<ResolvedTheme, 'surfaces' | 'dark' | 'highContrast'>,
+  surface: SurfaceLevel = 'panel',
+): {
+  readonly fontSize: number;
+  readonly lineHeight: number;
+  readonly fontWeight: '500';
+  readonly color: string;
+} {
+  return {
+    fontSize: FONT_SIZES.small,
+    lineHeight: 20,
+    fontWeight: FONT_WEIGHTS.medium,
+    color: resolveReadableToneForeground(
+      theme.surfaces[surface].foregrounds.muted,
+      theme.surfaces[surface].background,
+      theme,
+    ),
+  };
+}
+
+/**
+ * Canonical compact secondary/detail text geometry inside menus, popovers, and cards.
+ */
+export function resolveMenuDetailTextStyle(theme: Pick<ResolvedTheme, 'terminal'>): {
+  readonly fontSize: number;
+  readonly lineHeight: number;
+} {
+  return {
+    fontSize: FONT_SIZES.small,
+    lineHeight: theme.terminal ? 16 : 18,
+  };
+}
+
+/**
+ * Level-2 elevation shadow for floating overlays; returns `undefined` in terminal or flat looks.
+ */
+export function resolveFloatingElevation(theme: ResolvedTheme): string | undefined {
+  if (theme.terminal) return undefined;
+  return theme.surfaces.floating.boxShadow ?? undefined;
+}
+
 export { STATUS_DOT_RADIUS, STATUS_DOT_SIZE, alphaHex };

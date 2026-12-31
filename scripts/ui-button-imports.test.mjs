@@ -324,6 +324,40 @@ test('Wave 6 ratchet guards migrated Message/Reply, Tool Card/Indicator, Markdow
   }
 });
 
+test('Wave 7 ratchet guards complete stage/**, Baka companion, Session/Workspace/Composer & Stage overlay modules', () => {
+  for (const guarded of [
+    'products/maka/workbench/app/BakaCapsule.tsx',
+    'products/maka/workbench/app/BakaComposerActions.tsx',
+    'products/maka/workbench/app/BakaReply.tsx',
+    'products/maka/workbench/app/BakaSidebarAvatar.tsx',
+    'products/maka/workbench/app/BakaTaskBoard.tsx',
+    'products/maka/workbench/app/BakaWorkerPills.tsx',
+    'products/maka/workbench/app/CollapsedBakaNeedsYou.tsx',
+    'products/maka/workbench/app/ComposerDetails.tsx',
+    'products/maka/workbench/app/ComposerUsageLimits.tsx',
+    'products/maka/workbench/app/ContextGauge.tsx',
+    'products/maka/workbench/app/ProjectActions.tsx',
+    'products/maka/workbench/app/RoleSelect.tsx',
+    'products/maka/workbench/app/SessionActions.tsx',
+    'products/maka/workbench/app/SessionFamily.tsx',
+    'products/maka/workbench/app/SessionPermissionsSelect.tsx',
+    'products/maka/workbench/app/SessionSystemPrompt.tsx',
+    'products/maka/workbench/app/SessionTree.tsx',
+    'products/maka/workbench/app/SidebarStatusMark.tsx',
+    'products/maka/workbench/app/StageFloatingComposer.tsx',
+    'products/maka/workbench/app/StageLaunchpad.tsx',
+    'products/maka/workbench/app/WorkspacePicker.tsx',
+    'products/maka/workbench/app/WorktreePicker.tsx',
+    'products/maka/workbench/app/bakaNavigation.ts',
+    'products/maka/workbench/app/composerSession.tsx',
+    'products/maka/workbench/app/stage/CompactStageHeader.tsx',
+    'products/maka/workbench/app/stage/ResourcePane.tsx',
+    'products/maka/workbench/app/stage/FutureStagePane.tsx',
+  ]) {
+    assert.equal(isLegacyUiGuardedFile(guarded), true, guarded);
+  }
+});
+
 test('repository contains no unapproved bare nsh/base Button or ratcheted legacy ui.tsx imports', () => {
   assert.equal(LEGACY_SETTINGS_UI_ALLOWED.size, 0);
   assert.deepEqual(findViolations(), []);

@@ -46,8 +46,17 @@ import {
   resolveMenuSeparatorStyle,
   resolveReadingTextStyle,
   resolveSegmentedThumbStyle,
+  SIDEBAR_SHEET_MIN_CONTRAST,
+  resolveComposerToolbarControlStyle,
+  resolveFloatingElevation,
+  resolveHeaderControlStyle,
+  resolveMenuDetailTextStyle,
+  resolveMenuLabelStyle,
+  resolveSectionHeaderStyle,
   resolveSelectedRowStyle,
   resolveSheetStyle,
+  resolveSidebarSelectedRowStyle,
+  sidebarSelectedUsesSheet,
 } from '../src/components/recipes.ts';
 
 test('7-level surface hierarchy defines fills, borders, elevations, foregrounds, and state layers cleanly', () => {
@@ -281,4 +290,84 @@ test('shared focus, disabled, transition, floating, menu-row, and thumb recipes 
   assert.equal(compHcNested.borderColor, 'transparent');
   const compTerm = resolveComposerFieldStyle(term, { focused: false, standalone: true });
   assert.equal(compTerm.boxShadow, undefined);
+});
+
+test('Wave 7 pure recipes support terminal zero-shadow degradation, HC borders, and zero bare hex', () => {
+  const gui = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+  });
+  const dark = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'desktop' },
+  });
+  const hc = resolveTheme({
+    look: presetLooks.paper,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+    accessibility: { highContrast: true },
+  });
+  const paperDarkSidebar = resolveTheme({
+    look: {
+      ...presetLooks.paper,
+      cssVars: {
+        ...presetLooks.paper.cssVars,
+        light: { ...presetLooks.paper.cssVars.light, card: '#101010' },
+      },
+    },
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+  });
+  assert.equal(paperDarkSidebar.surfaces.canvas.background.toLowerCase(), '#101010');
+  const term = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'terminal' },
+  });
+
+  assert.equal(SIDEBAR_SHEET_MIN_CONTRAST, 1.07);
+  assert.equal(sidebarSelectedUsesSheet(term), false);
+  assert.equal(sidebarSelectedUsesSheet(paperDarkSidebar), true);
+
+  const sbTerm = resolveSidebarSelectedRowStyle(term);
+  assert.deepEqual(sbTerm, { backgroundColor: term.colors.raised });
+  assert.equal(sbTerm.boxShadow, undefined);
+
+  const sbPaperDark = resolveSidebarSelectedRowStyle(paperDarkSidebar);
+  assert.equal(sbPaperDark.backgroundColor, paperDarkSidebar.surfaces.sheet.background);
+  assert.ok(sbPaperDark.boxShadow);
+
+  const sbHc = resolveSidebarSelectedRowStyle(hc);
+  assert.equal(sbHc.borderWidth, hc.geometry.lineWidth);
+  assert.equal(sbHc.borderColor, hc.colors.line);
+
+  const sbDark = resolveSidebarSelectedRowStyle(dark);
+  assert.ok(sbDark.backgroundColor.startsWith('#'));
+
+  const toolbarGui = resolveComposerToolbarControlStyle(gui);
+  assert.equal(toolbarGui.height, 28);
+  assert.equal(toolbarGui.paddingHorizontal, 6);
+  const toolbarTouch = resolveComposerToolbarControlStyle(gui, { touch: true });
+  assert.equal(toolbarTouch.height, 36);
+  const toolbarTerm = resolveComposerToolbarControlStyle(term);
+  assert.equal(toolbarTerm.borderRadius, 0);
+  assert.equal(toolbarTerm.paddingHorizontal, 12);
+
+  const headerGui = resolveHeaderControlStyle(gui);
+  assert.equal(headerGui.height, 28);
+  assert.equal(headerGui.paddingHorizontal, 8);
+  const headerTerm = resolveHeaderControlStyle(term);
+  assert.equal(headerTerm.borderRadius, 0);
+
+  const menuLbl = resolveMenuLabelStyle(gui);
+  assert.equal(menuLbl.paddingHorizontal, 8);
+  assert.equal(menuLbl.paddingTop, 8);
+  assert.equal(menuLbl.paddingBottom, 4);
+
+  const secHdr = resolveSectionHeaderStyle(gui, 'group');
+  assert.equal(secHdr.fontSize, 12);
+  assert.ok(secHdr.color.startsWith('#'));
+
+  assert.equal(resolveMenuDetailTextStyle(gui).lineHeight, 18);
+  assert.equal(resolveMenuDetailTextStyle(term).lineHeight, 16);
+
+  assert.ok(resolveFloatingElevation(gui));
+  assert.equal(resolveFloatingElevation(term), undefined);
 });

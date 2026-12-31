@@ -995,7 +995,7 @@ export const menuSeparatorStyle = () => ({
 });
 export const quietActiveStyle = () => ({ backgroundColor: stateLayer('press') });
 /** Hover/press layers for a button that owns its own solid fill. */
-export const filledHoverStyle = (fill: string) => ({ backgroundColor: layered(fill, 'hover') });
+const filledHoverStyle = (fill: string) => ({ backgroundColor: layered(fill, 'hover') });
 export const filledActiveStyle = (fill: string) => ({ backgroundColor: layered(fill, 'press') });
 /** `action` pressed: one step further toward `onAction` than `actionHover`. */
 export const actionPressColor = () =>
@@ -1989,22 +1989,8 @@ export function PanelToggle(props: {
   );
 }
 
-// The main pane and the conversation plugin are compiled as separate UI bundles.
-type BakaNavigation = {
-  board(): JSX.Element;
-  ownsDiscovery(): boolean;
-  work: BakaWorkbench;
-  canOpenBeside(ref: ScopedSessionRef): boolean;
-  needsYou(): boolean;
-  showSidebar(): void;
-};
-const bakaNavigationKey = Symbol.for('maka.workbench.bakaNavigation');
-const sharedNavigation = globalThis as {
-  [bakaNavigationKey]?: ReturnType<typeof context<BakaNavigation | null>>;
-};
-export const useBakaNavigation = (sharedNavigation[bakaNavigationKey] ??=
-  context<BakaNavigation | null>(null));
-export const BakaNavigationProvider = useBakaNavigation.Provider;
+import { BakaNavigationProvider, useBakaNavigation } from './bakaNavigation';
+export { BakaNavigationProvider, useBakaNavigation };
 
 /**
  * A pane's header. On the desktop it is the content panel's first row, 32

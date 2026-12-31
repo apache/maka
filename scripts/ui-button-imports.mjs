@@ -66,6 +66,13 @@ const ALLOWED = new Set([
  * Indicators/Turn Usage (9), and Markdown Reading/Conversation Forwarding (3), locking 6 complete
  * plugin UI packages + 1 plugin dialog + complete `web-nsh/**` + 2 Workbench subdirectories
  * + 80 Workbench modules onto `@maka-agent/ui`.
+ * Wave 7 (PR 11) converged `sidebarSelectedUsesSheet`, `resolveSidebarSelectedRowStyle`,
+ * `resolveComposerToolbarControlStyle`, `resolveHeaderControlStyle`, `resolveMenuLabelStyle`,
+ * `resolveSectionHeaderStyle`, `resolveMenuDetailTextStyle`, `resolveFloatingElevation`,
+ * `SearchClearButton`, and `animateDisclosure` in `@maka-agent/ui`, migrated 25 production files
+ * across Baka Agent Companion Surfaces (7), Session/Workspace/Composer Controls (14), and complete
+ * `stage/**` + Stage Overlays (4), locking 6 complete plugin UI packages + 1 plugin dialog
+ * + complete `web-nsh/**` + 3 Workbench subdirectories + 104 Workbench modules onto `@maka-agent/ui`.
  */
 export const LEGACY_SETTINGS_UI_ALLOWED = new Set([]);
 
@@ -77,7 +84,7 @@ const MIGRATED_PLUGIN_PACKAGES_RE =
   /^plugins\/(?:workspace\/workspace-files|application\/(?:quick-qa|quick-notes|screenshot|stage-browser|notes))\/.+\.tsx?$/u;
 const MIGRATED_WEB_NSH_RE = /^products\/maka\/web-nsh\/.+\.tsx?$/u;
 const MIGRATED_WORKBENCH_SUBDIRS_RE =
-  /^products\/maka\/workbench\/app\/(?:viewers|floating)\/.+\.tsx?$/u;
+  /^products\/maka\/workbench\/app\/(?:viewers|floating|stage)\/.+\.tsx?$/u;
 const MIGRATED_PLUGIN_UI_FILES = new Set([
   'plugins/agent/conversations/ui/ForwardMessagesDialog.tsx',
 ]);
@@ -160,8 +167,32 @@ const MIGRATED_WORKBENCH_UI_FILES = new Set([
   'products/maka/workbench/app/UserMessageBody.tsx',
   'products/maka/workbench/app/VideoViewCard.tsx',
   'products/maka/workbench/app/VoiceCallCard.tsx',
+  'products/maka/workbench/app/BakaCapsule.tsx',
+  'products/maka/workbench/app/BakaComposerActions.tsx',
+  'products/maka/workbench/app/BakaReply.tsx',
+  'products/maka/workbench/app/BakaSidebarAvatar.tsx',
+  'products/maka/workbench/app/BakaTaskBoard.tsx',
+  'products/maka/workbench/app/BakaWorkerPills.tsx',
+  'products/maka/workbench/app/CollapsedBakaNeedsYou.tsx',
+  'products/maka/workbench/app/ComposerDetails.tsx',
+  'products/maka/workbench/app/ComposerUsageLimits.tsx',
+  'products/maka/workbench/app/ContextGauge.tsx',
+  'products/maka/workbench/app/ProjectActions.tsx',
+  'products/maka/workbench/app/RoleSelect.tsx',
+  'products/maka/workbench/app/SessionActions.tsx',
+  'products/maka/workbench/app/SessionFamily.tsx',
+  'products/maka/workbench/app/SessionPermissionsSelect.tsx',
+  'products/maka/workbench/app/SessionSystemPrompt.tsx',
+  'products/maka/workbench/app/SessionTree.tsx',
+  'products/maka/workbench/app/SidebarStatusMark.tsx',
+  'products/maka/workbench/app/StageFloatingComposer.tsx',
+  'products/maka/workbench/app/StageLaunchpad.tsx',
   'products/maka/workbench/app/WhatsNew.tsx',
+  'products/maka/workbench/app/WorkspacePicker.tsx',
+  'products/maka/workbench/app/WorktreePicker.tsx',
+  'products/maka/workbench/app/bakaNavigation.ts',
   'products/maka/workbench/app/codeBlockLook.tsx',
+  'products/maka/workbench/app/composerSession.tsx',
 ]);
 
 /** Returns true if `relPath` is inside a migrated/ratcheted domain forbidden from importing legacy `ui.tsx`. */
