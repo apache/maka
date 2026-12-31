@@ -5441,7 +5441,6 @@
   "{count} in progress": "{count} en curso",
   "{count} more waiting for you": "{count} más te esperan",
   "Never started": "Nunca iniciada",
-  "{count} more rooms": "{count} salas más",
   "{count} more conversations": "{count} conversaciones más",
   "Whisper Small (CPU · Balanced quality)": "Whisper Small (CPU · Calidad equilibrada)",
   "Balanced high-quality cross-platform CPU offline recognition via ONNX Runtime, better for Chinese and English mixed speech.": "Reconocimiento sin conexión por CPU multiplataforma de alta calidad equilibrada mediante ONNX Runtime, mejor para habla mixta en chino e inglés.",

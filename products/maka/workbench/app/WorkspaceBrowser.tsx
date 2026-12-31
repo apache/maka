@@ -1733,7 +1733,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     const roomWs = props.fleet?.roomWorkspace?.() ?? null;
     return {
       sectionGap: sidebarSectionGap,
-      unfolded: Boolean(sidebarWork?.unfolded() || roomWs?.navigationUnfolded?.()),
+      unfolded: sidebarWork?.unfolded() ?? false,
       tasks: {
         visible: bakaOffered(),
         expanded: Boolean(sidebarWork),
@@ -1825,7 +1825,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     if (fresh.tasks !== held.tasks || fresh.rooms !== held.rooms) animateDisclosure();
     hovered.set(false);
   };
-  const chatsHovered = signal(false);
   const chatsHeader = () => (
     <View style={{ flexShrink: 0 }}>
       <If when={platform.idiom !== 'terminal'}>
@@ -1878,11 +1877,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               backgroundColor: unpinHovered() ? stateLayer('selected') : 'transparent',
             }}
           >
-            <View
-              onMouseEnter={() => chatsHovered.set(true)}
-              onMouseLeave={() => chatsHovered.set(false)}
-              style={{ flex: 1, minWidth: 54 }}
-            >
+            <View style={{ flex: 1, minWidth: 54 }}>
               <ContextMenu
                 offset={4}
                 margin={8}
@@ -1915,10 +1910,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     >
                       {tr('Chats')}
                     </Text>
-                    <SidebarSectionChevron
-                      open={!conversationsCollapsed()}
-                      shown={chatsHovered()}
-                    />
+                    <SidebarSectionChevron open={!conversationsCollapsed()} />
                     <If when={conversationsCollapsed() ? foldedKind(...groups()) : null}>
                       {(kind) => (
                         <SidebarStatusMark kind={kind} visible={browserVisible} size={14} />
