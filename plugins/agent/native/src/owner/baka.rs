@@ -6993,7 +6993,7 @@ mod prompt_tests {
         let (call, setup) = driver::open(
             &fx.owner,
             &request,
-            "openai_live".into(),
+            maka_model::duplex::RealtimeProtocol::OpenaiLive,
             "live".into(),
             false,
             true,
