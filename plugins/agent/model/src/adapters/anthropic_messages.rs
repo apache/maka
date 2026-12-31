@@ -82,7 +82,7 @@ impl Session for MessagesSession {
 
 impl MessagesSession {
     async fn send(&self, request: Request, context: Context) -> Result<(), Error> {
-        let Some(dropping) = with_drop_block(request.clone()) else {
+        let Some(dropping) = with_drop_block(&request) else {
             return self.http.stream(request, context).await;
         };
         if self.drops_mismatched_thinking.load(Ordering::Relaxed) {
@@ -123,7 +123,7 @@ fn is_thinking_mismatch(error: &Error) -> bool {
         if message.contains("The block is bound to a different conversation"))
 }
 
-fn with_drop_block(mut request: Request) -> Option<Request> {
+fn with_drop_block(request: &Request) -> Option<Request> {
     let kind = &request.provider_options["anthropic"]["thinking"]["type"];
     if !kind.is_null() && kind != "adaptive" {
         return None;
@@ -132,8 +132,9 @@ fn with_drop_block(mut request: Request) -> Option<Request> {
         "type": "adaptive",
         "blockBinding": {"prefixMismatchBehavior": "drop_block"},
     }}});
-    let mut options = Some(request.provider_options.take());
+    let mut dropping = request.clone();
+    let mut options = Some(dropping.provider_options.take());
     merge_provider_options(&mut options, Some(drop_block));
-    request.provider_options = options?;
-    Some(request)
+    dropping.provider_options = options.unwrap_or_default();
+    Some(dropping)
 }

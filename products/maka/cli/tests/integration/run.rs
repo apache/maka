@@ -646,7 +646,11 @@ async fn run_continues_a_claude_session_after_agents_md_changes() {
     send.arg("Second task");
     assert_eq!(text_stdout(&run_cli(send, None).await), "second reply\n");
 
-    assert_eq!(mock.request_count(), 4);
+    assert_eq!(
+        mock.request_count(),
+        4,
+        "first reply, rejection, resend, reply to the tool result"
+    );
     wait_for_root_released(&root, Duration::from_secs(10)).await;
 }
 
