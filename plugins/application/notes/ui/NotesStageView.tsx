@@ -4700,21 +4700,21 @@ export function NotesStageView(props: {
                 paddingHorizontal: 14,
                 borderTopWidth: theme().geometry.lineWidth,
                 borderTopColor: theme().colors.lineSoft,
-                backgroundColor: theme().surfaces.group.background,
                 flexDirection: 'row',
                 alignItems: 'center',
                 justifyContent: 'space-between',
                 gap: 8,
+                flexShrink: 0,
               }}
             >
-              <Text style={[{ ...caption(), color: gFg().muted }, { numberOfLines: 1 }]}>
+              <Text style={[{ ...caption(), color: pFg().muted }, { numberOfLines: 1 }]}>
                 {docMode() === 'personal' && activePersonalId()?.includes('/')
                   ? activePersonalId()!.slice(0, activePersonalId()!.lastIndexOf('/'))
                   : docMode() === 'workspace'
                     ? (workspaceTarget()?.title ?? '')
                     : ''}
               </Text>
-              <Text style={{ ...caption(), color: gFg().muted }}>
+              <Text style={{ ...caption(), color: pFg().muted }}>
                 {tr('{words} words · {chars} chars', {
                   words: docStats().words,
                   chars: docStats().chars,

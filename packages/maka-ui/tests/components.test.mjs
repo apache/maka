@@ -1229,5 +1229,11 @@ test('PR 9 Wave 5 contrast matrix holds across all 36 themes + Paper Light dark 
         `${label}: NotesReviewBar Discard ${stateName} contrast below ${minText}`,
       );
     }
+
+    // 6e. NotesStageView transparent bottom status bar (panel.foregrounds.muted directly over panel.background)
+    assert.ok(
+      contrast(theme.surfaces.panel.foregrounds.muted, theme.surfaces.panel.background) >= minText,
+      `${label}: NotesStageView footer muted text on panel background contrast below ${minText}`,
+    );
   }
 });
