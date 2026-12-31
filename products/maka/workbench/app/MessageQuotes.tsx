@@ -67,6 +67,16 @@ export function MessageQuotes(props: {
       highContrast: t.highContrast,
     });
   };
+  const replyIconFg = () => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    const hoverBg = resolveOpaqueLayer(t.states.hover, bg);
+    const pressBg = resolveOpaqueLayer(t.states.press, bg);
+    return resolveReadableToneAcross(t.colors.muted, [bg, hoverBg, pressBg], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
   const label = (quote: QuoteRef | HistoryQuote) =>
     quote.label || ('source' in quote ? quote.source?.sessionName : undefined);
   return (
@@ -225,7 +235,7 @@ export function MessageQuotes(props: {
                       activeStyle={{ backgroundColor: theme().states.press }}
                       focusStyle={resolveFocusRingStyle(theme())}
                     >
-                      <Icon name="reply" size={12} color={theme().colors.muted} />
+                      <Icon name="reply" size={12} color={replyIconFg()} />
                       <Text
                         onTextLayout={onReplyTextLayout}
                         style={[

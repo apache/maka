@@ -76,7 +76,8 @@ export function UserMessageBody(props: {
     const t = theme();
     const bg = t.surfaces.panel.background;
     const hoverBg = resolveOpaqueLayer(t.surfaces.panel.states.hover, bg);
-    return resolveReadableToneAcross(t.colors.secondary, [bg, hoverBg], {
+    const pressBg = resolveOpaqueLayer(t.surfaces.panel.states.press, bg);
+    return resolveReadableToneAcross(t.colors.secondary, [bg, hoverBg, pressBg], {
       dark: t.dark,
       highContrast: t.highContrast,
     });

@@ -444,6 +444,63 @@ function ForwardSessionPicker(props: {
       highContrast: t.highContrast,
     });
   };
+  const modalRowBgs = () => {
+    const t = theme();
+    const bg = t.surfaces.modal.background;
+    return [
+      bg,
+      resolveOpaqueLayer(t.surfaces.modal.states.hover, bg),
+      resolveOpaqueLayer(t.surfaces.modal.states.press, bg),
+    ];
+  };
+  const modalRowMutedFg = () => {
+    const t = theme();
+    return resolveReadableToneAcross(t.colors.muted, modalRowBgs(), {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
+  const modalRowSecondaryFg = () => {
+    const t = theme();
+    return resolveReadableToneAcross(t.colors.secondary, modalRowBgs(), {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
+  const fieldTriggerSecondaryFg = () => {
+    const t = theme();
+    const bg = t.colors.background;
+    const hoverBg = resolveOpaqueLayer(t.surfaces.modal.states.hover, bg);
+    return resolveReadableToneAcross(t.colors.secondary, [bg, hoverBg], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
+  const fieldTriggerMutedFg = () => {
+    const t = theme();
+    const bg = t.colors.background;
+    const hoverBg = resolveOpaqueLayer(t.surfaces.modal.states.hover, bg);
+    return resolveReadableToneAcross(t.colors.muted, [bg, hoverBg], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
+  const floatingItemMutedFg = () => {
+    const t = theme();
+    const bg = t.surfaces.floating.background;
+    const hoverBg = resolveOpaqueLayer(t.surfaces.floating.states.hover, bg);
+    return resolveReadableToneAcross(t.surfaces.floating.foregrounds.muted, [bg, hoverBg], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
+  const groupIconSecondaryFg = () => {
+    const t = theme();
+    return resolveReadableToneAcross(t.colors.secondary, [t.surfaces.group.background], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
   return (
     <>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -473,7 +530,7 @@ function ForwardSessionPicker(props: {
               hoverStyle={{ backgroundColor: theme().surfaces.modal.states.hover }}
               focusVisibleStyle={resolveFocusRingStyle(theme())}
             >
-              <Icon name="folder" size={15} color={theme().colors.secondary} />
+              <Icon name="folder" size={15} color={fieldTriggerSecondaryFg()} />
               <Text
                 style={{
                   ...captionStyle(),
@@ -485,7 +542,7 @@ function ForwardSessionPicker(props: {
               >
                 {scopeTitle()}
               </Text>
-              <Icon name="down" size={14} color={theme().colors.muted} />
+              <Icon name="down" size={14} color={fieldTriggerMutedFg()} />
             </View>
           }
           itemClass={`rounded-lg focus:bg-[${theme().surfaces.floating.states.hover}]`}
@@ -506,7 +563,7 @@ function ForwardSessionPicker(props: {
                   <Text
                     style={{
                       ...captionStyle(),
-                      color: theme().surfaces.floating.foregrounds.muted,
+                      color: floatingItemMutedFg(),
                       numberOfLines: 1,
                       textOverflow: 'ellipsis-middle',
                     }}
@@ -579,11 +636,11 @@ function ForwardSessionPicker(props: {
               else={
                 <>
                   <Text
-                    style={{ ...captionStyle(), color: theme().colors.secondary, maxWidth: '40%' }}
+                    style={{ ...captionStyle(), color: modalRowSecondaryFg(), maxWidth: '40%' }}
                   >
                     {project() === 'all' ? tr('Choose project…') : tr('Add to draft')}
                   </Text>
-                  <Icon name="right" size={14} color={theme().colors.muted} />
+                  <Icon name="right" size={14} color={modalRowMutedFg()} />
                 </>
               }
             >
@@ -643,7 +700,7 @@ function ForwardSessionPicker(props: {
                       borderRadius: r(9),
                     }}
                   >
-                    <Icon name="conversation" size={17} color={theme().colors.secondary} />
+                    <Icon name="conversation" size={17} color={groupIconSecondaryFg()} />
                   </View>
                   <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                     <Text
@@ -670,7 +727,7 @@ function ForwardSessionPicker(props: {
                       <Text
                         style={{
                           ...captionStyle(),
-                          color: theme().colors.muted,
+                          color: modalRowMutedFg(),
                           numberOfLines: 1,
                           textOverflow: 'ellipsis',
                         }}
@@ -683,7 +740,7 @@ function ForwardSessionPicker(props: {
                     <LoadingIndicator />
                   </If>
                   <If when={!savingTo(target().id)}>
-                    <Icon name="right" size={14} color={theme().colors.muted} />
+                    <Icon name="right" size={14} color={modalRowMutedFg()} />
                   </If>
                 </Button>
               );

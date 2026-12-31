@@ -53,6 +53,9 @@ import { ChoiceIndicator } from '../../../app/ChoiceIndicator';
 import { CompactReplyFooter, LocalMessageCopy } from '../../../app/CompactReplyFooter';
 import { ForwardedMessagesButton } from '../../../app/ForwardedMessages';
 import { Icon, isIconName } from '../../../app/Icon';
+import { installWorkbenchLocaleCatalog } from '../../../app/localeCatalog';
+
+installWorkbenchLocaleCatalog();
 import { MarkdownToc } from '../../../app/MarkdownToc';
 import type { TocHeadingItem } from '../../../app/markdownTocModel';
 import {

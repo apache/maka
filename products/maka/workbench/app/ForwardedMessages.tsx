@@ -39,6 +39,7 @@ import {
   FONT_SIZES,
   layeredColor,
   resolveFocusRingStyle,
+  resolveReadableToneAcross,
   resolveReadingTextStyle,
   resolveSurfaceStatusForeground,
   resolveThemeNominalRadius,
@@ -88,6 +89,36 @@ export function ForwardedMessagesButton(props: {
       : tr('Expand {name}', { name: countLabel(props.card) });
   const fill = () =>
     props.preview ? theme().surfaces.panel.background : theme().surfaces.group.background;
+  const cardBgs = () => {
+    const t = theme();
+    const bg = fill();
+    return [
+      bg,
+      layeredColor(bg, t.colors.text, 'hover', t.dark, t.highContrast),
+      layeredColor(bg, t.colors.text, 'press', t.dark, t.highContrast),
+    ];
+  };
+  const cardAccentFg = () => {
+    const t = theme();
+    return resolveReadableToneAcross(t.colors.accentText, cardBgs(), {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
+  const cardSecondaryFg = () => {
+    const t = theme();
+    return resolveReadableToneAcross(t.colors.secondary, cardBgs(), {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
+  const cardMutedFg = () => {
+    const t = theme();
+    return resolveReadableToneAcross(t.colors.muted, cardBgs(), {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
   const captionStyle = () => ({
     fontSize: FONT_SIZES.secondary,
     lineHeight: theme().terminal ? 16 : 20,
@@ -138,7 +169,7 @@ export function ForwardedMessagesButton(props: {
         }}
         focusStyle={resolveFocusRingStyle(theme())}
       >
-        <Icon name="copy" color={theme().colors.accent} size={15} />
+        <Icon name="copy" color={cardAccentFg()} size={15} />
         <Text
           style={{
             ...captionStyle(),
@@ -154,7 +185,7 @@ export function ForwardedMessagesButton(props: {
         <Text
           style={{
             ...captionStyle(),
-            color: theme().colors.muted,
+            color: cardMutedFg(),
             flexShrink: 0,
             fontVariant: ['tabular-nums'],
           }}
@@ -163,11 +194,9 @@ export function ForwardedMessagesButton(props: {
         </Text>
         <If when={props.preview}>
           <View style={{ flex: 1 }} />
-          <Text style={{ ...captionStyle(), color: theme().colors.secondary }}>
-            {tr('Preview')}
-          </Text>
+          <Text style={{ ...captionStyle(), color: cardSecondaryFg() }}>{tr('Preview')}</Text>
         </If>
-        <Icon name="right" color={theme().colors.muted} size={14} />
+        <Icon name="right" color={cardMutedFg()} size={14} />
       </Button>
       <If when={open() !== null && open() === identity(props.card)}>
         <ForwardedMessagesDialog card={props.card} note={props.note} close={() => open.set(null)} />

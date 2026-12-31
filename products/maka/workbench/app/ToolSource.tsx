@@ -31,6 +31,8 @@ import {
   FONT_SIZES,
   resolveControlStyle,
   resolveFocusRingStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
   resolveSurfaceStatusForeground,
   Tooltip,
   useResolvedTheme,
@@ -208,6 +210,21 @@ export function ToolCopyButton(props: { text(): string; label: string; source: T
       }
     }, null);
   });
+  const copyIconFg = () => {
+    const t = theme();
+    const sheetBg = t.surfaces.sheet.background;
+    const panelBg = t.surfaces.panel.background;
+    return resolveReadableToneAcross(
+      t.colors.secondary,
+      [
+        sheetBg,
+        resolveOpaqueLayer(t.states.hover, sheetBg),
+        panelBg,
+        resolveOpaqueLayer(t.states.hover, panelBg),
+      ],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
   const current = () => (feedback()?.text === props.text() ? feedback() : null);
   const copied = () => current() !== null && !current()!.error;
   return (
@@ -231,7 +248,7 @@ export function ToolCopyButton(props: { text(): string; label: string; source: T
           activeStyle={{ opacity: 0.72 }}
           focusStyle={resolveFocusRingStyle(theme())}
         >
-          <Icon name={copied() ? 'check' : 'copy'} color={theme().colors.secondary} />
+          <Icon name={copied() ? 'check' : 'copy'} color={copyIconFg()} />
         </Button>
       </View>
       <If when={current()?.error}>
@@ -266,6 +283,23 @@ export function OriginalToolSource(props: { source: ToolSource; label: string; t
   });
   const textColor = () =>
     props.tone === 'output' && !theme().terminal ? theme().colors.secondary : theme().colors.text;
+  const retryMutedFg = () => {
+    const t = theme();
+    const sheetBg = t.surfaces.sheet.background;
+    const panelBg = t.surfaces.panel.background;
+    return resolveReadableToneAcross(
+      t.colors.muted,
+      [
+        sheetBg,
+        resolveOpaqueLayer(t.surfaces.sheet.states.hover, sheetBg),
+        resolveOpaqueLayer(t.surfaces.sheet.states.press, sheetBg),
+        panelBg,
+        resolveOpaqueLayer(t.surfaces.panel.states.hover, panelBg),
+        resolveOpaqueLayer(t.surfaces.panel.states.press, panelBg),
+      ],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
   return (
     <View style={{ minWidth: 0 }}>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -305,7 +339,7 @@ export function OriginalToolSource(props: { source: ToolSource; label: string; t
             through: source.original.through,
           })}
         >
-          <Text style={{ color: theme().colors.muted, fontVariant: ['tabular-nums'] }}>
+          <Text style={{ color: retryMutedFg(), fontVariant: ['tabular-nums'] }}>
             {source.error() ? tr('Retry original source') : tr('Reading…')} · {source.bytes()}/
             {source.total() ?? '?'} {tr('bytes')}
           </Text>

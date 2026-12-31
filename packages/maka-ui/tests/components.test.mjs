@@ -1505,5 +1505,105 @@ test('PR 10 Wave 6 contrast matrix holds across all 40 themes (36 built-in + 4 P
       contrast(plusAccent, groupBg) >= minText,
       `${label}: ForwardMessagesDialog plus icon below ${minText}`,
     );
+
+    // 8b. ForwardMessagesDialog target/create modal rows (muted/secondary across modal rest/hover/press),
+    // field trigger icons, and floating select muted subtitle
+    const modalHover = resolveOpaqueLayer(theme.surfaces.modal.states.hover, modalBg);
+    const modalPress = resolveOpaqueLayer(theme.surfaces.modal.states.press, modalBg);
+    const modalRowBgs = [modalBg, modalHover, modalPress];
+    for (const [roleName, base] of [
+      ['muted', theme.colors.muted],
+      ['secondary', theme.colors.secondary],
+    ]) {
+      const solved = resolveReadableToneAcross(base, modalRowBgs, {
+        dark: theme.dark,
+        highContrast: theme.highContrast,
+      });
+      for (const bg of modalRowBgs) {
+        assert.ok(
+          contrast(solved, bg) >= minText,
+          `${label}: ForwardMessagesDialog modal row ${roleName} below ${minText}`,
+        );
+      }
+    }
+    const floatingMuted = resolveReadableToneAcross(
+      theme.surfaces.floating.foregrounds.muted,
+      [floatingBg, floatingHover],
+      { dark: theme.dark, highContrast: theme.highContrast },
+    );
+    for (const bg of [floatingBg, floatingHover]) {
+      assert.ok(
+        contrast(floatingMuted, bg) >= minText,
+        `${label}: ForwardMessagesDialog/MessageExportMenu floating muted below ${minText}`,
+      );
+    }
+
+    // 9. ToolSource retry/reading muted button across sheet & panel rest/hover/press
+    const sheetHover = resolveOpaqueLayer(theme.surfaces.sheet.states.hover, sheetBg);
+    const sheetPress = resolveOpaqueLayer(theme.surfaces.sheet.states.press, sheetBg);
+    const toolSourceBgs = [sheetBg, sheetHover, sheetPress, panelBg, panelHover, panelPress];
+    const toolSourceMuted = resolveReadableToneAcross(theme.colors.muted, toolSourceBgs, {
+      dark: theme.dark,
+      highContrast: theme.highContrast,
+    });
+    for (const bg of toolSourceBgs) {
+      assert.ok(
+        contrast(toolSourceMuted, bg) >= minText,
+        `${label}: ToolSource retry button muted text below ${minText}`,
+      );
+    }
+
+    // 10. ForwardedMessagesButton card accent/secondary/muted across panel & group rest/layered-hover/press
+    for (const [variantName, baseFill] of [
+      ['preview-panel', panelBg],
+      ['inline-group', groupBg],
+    ]) {
+      const cardBgs = [
+        baseFill,
+        layeredColor(baseFill, theme.colors.text, 'hover', theme.dark, theme.highContrast),
+        layeredColor(baseFill, theme.colors.text, 'press', theme.dark, theme.highContrast),
+      ];
+      for (const [roleName, base] of [
+        ['accent', theme.colors.accentText],
+        ['secondary', theme.colors.secondary],
+        ['muted', theme.colors.muted],
+      ]) {
+        const solved = resolveReadableToneAcross(base, cardBgs, {
+          dark: theme.dark,
+          highContrast: theme.highContrast,
+        });
+        for (const bg of cardBgs) {
+          assert.ok(
+            contrast(solved, bg) >= minText,
+            `${label}: ForwardedMessagesButton (${variantName}) ${roleName} below ${minText}`,
+          );
+        }
+      }
+    }
+
+    // 11. MarkdownToc InlineSections trigger & FinalActions/MessageExportMenu/MessageQuotes/PendingMessage muted controls
+    const inlineTriggerBgs = [panelBg, panelHover, panelPress, panelSelected];
+    const inlineTriggerMuted = resolveReadableToneAcross(theme.colors.muted, inlineTriggerBgs, {
+      dark: theme.dark,
+      highContrast: theme.highContrast,
+    });
+    for (const bg of inlineTriggerBgs) {
+      assert.ok(
+        contrast(inlineTriggerMuted, bg) >= minText,
+        `${label}: MarkdownToc InlineSections muted trigger below ${minText}`,
+      );
+    }
+    const groupPress = resolveOpaqueLayer(theme.surfaces.group.states.press, groupBg);
+    const pendingMutedBgs = [panelBg, panelHover, panelPress, groupBg, groupHover, groupPress];
+    const pendingDismissFg = resolveReadableToneAcross(theme.colors.muted, pendingMutedBgs, {
+      dark: theme.dark,
+      highContrast: theme.highContrast,
+    });
+    for (const bg of pendingMutedBgs) {
+      assert.ok(
+        contrast(pendingDismissFg, bg) >= minText,
+        `${label}: PendingMessage/FinalActions muted icon below ${minText}`,
+      );
+    }
   }
 });

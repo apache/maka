@@ -57,7 +57,8 @@ function SourceLink(props: { source(): AnswerSource; chip?: boolean; openLink: O
     const t = theme();
     const restBg = t.colors.raised;
     const hoverBg = layeredColor(restBg, t.colors.text, 'hover', t.dark, t.highContrast);
-    return resolveReadableToneAcross(t.colors.secondary, [restBg, hoverBg], {
+    const pressBg = layeredColor(restBg, t.colors.text, 'press', t.dark, t.highContrast);
+    return resolveReadableToneAcross(t.colors.secondary, [restBg, hoverBg, pressBg], {
       dark: t.dark,
       highContrast: t.highContrast,
     });
@@ -66,7 +67,8 @@ function SourceLink(props: { source(): AnswerSource; chip?: boolean; openLink: O
     const t = theme();
     const panelBg = t.surfaces.panel.background;
     const hoverBg = resolveOpaqueLayer(t.surfaces.panel.states.hover, panelBg);
-    return resolveReadableToneAcross(t.colors.accentText, [panelBg, hoverBg], {
+    const pressBg = resolveOpaqueLayer(t.surfaces.panel.states.press, panelBg);
+    return resolveReadableToneAcross(t.colors.accentText, [panelBg, hoverBg, pressBg], {
       dark: t.dark,
       highContrast: t.highContrast,
     });

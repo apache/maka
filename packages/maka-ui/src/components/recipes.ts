@@ -1794,7 +1794,7 @@ export function resolveComposerFieldStyle(
         resolveElevationShadow(1, theme.look, theme.colors, theme.dark, false) ?? undefined;
     } else if (theme.geometry.elevation === 'lifted') {
       const highlight = darkBackground(theme.colors.background)
-        ? '#ffffff0d'
+        ? withAlpha('#ffffff', 0.05)
         : theme.colors.highlight;
       if (highlight) boxShadow = `inset 0 1px 0 ${highlight}`;
     }

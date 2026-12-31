@@ -64,20 +64,32 @@ export function PendingMessage(props: {
       { dark: t.dark, highContrast: t.highContrast },
     );
   };
-  const accentActionFg = () => {
+  const interactiveBgs = () => {
     const t = theme();
     const panelBg = t.surfaces.panel.background;
     const groupBg = t.surfaces.group.background;
-    return resolveReadableToneAcross(
-      t.colors.accentText,
-      [
-        panelBg,
-        resolveOpaqueLayer(t.surfaces.panel.states.hover, panelBg),
-        groupBg,
-        resolveOpaqueLayer(t.surfaces.group.states.hover, groupBg),
-      ],
-      { dark: t.dark, highContrast: t.highContrast },
-    );
+    return [
+      panelBg,
+      resolveOpaqueLayer(t.surfaces.panel.states.hover, panelBg),
+      resolveOpaqueLayer(t.surfaces.panel.states.press, panelBg),
+      groupBg,
+      resolveOpaqueLayer(t.surfaces.group.states.hover, groupBg),
+      resolveOpaqueLayer(t.surfaces.group.states.press, groupBg),
+    ];
+  };
+  const accentActionFg = () => {
+    const t = theme();
+    return resolveReadableToneAcross(t.colors.accentText, interactiveBgs(), {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
+  const dismissIconFg = () => {
+    const t = theme();
+    return resolveReadableToneAcross(t.colors.muted, interactiveBgs(), {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
   };
   const canEditInComposer = () =>
     props.message.retryable &&
@@ -198,7 +210,7 @@ export function PendingMessage(props: {
             }}
             focusStyle={resolveFocusRingStyle(theme())}
           >
-            <Icon name="close" color={theme().colors.muted} />
+            <Icon name="close" color={dismissIconFg()} />
           </Button>
         </If>
       </View>

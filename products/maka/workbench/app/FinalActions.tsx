@@ -394,7 +394,7 @@ export function FinalActions(props: {
                 <Icon
                   name="more"
                   size={theme().terminal || shared.isTouchIdiom() ? 16 : 14}
-                  color={theme().colors.muted}
+                  color={metricsFg()}
                 />
               </Button>
             }

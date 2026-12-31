@@ -176,7 +176,8 @@ function TurnHeadingList(props: TurnHeadingListProps) {
     const t = theme();
     const s = hostSurface();
     const hoverBg = resolveOpaqueLayer(s.states.hover, s.background);
-    return resolveReadableToneAcross(s.foregrounds.muted, [s.background, hoverBg], {
+    const pressBg = resolveOpaqueLayer(s.states.press, s.background);
+    return resolveReadableToneAcross(s.foregrounds.muted, [s.background, hoverBg, pressBg], {
       dark: t.dark,
       highContrast: t.highContrast,
     });
@@ -186,7 +187,8 @@ function TurnHeadingList(props: TurnHeadingListProps) {
     const s = hostSurface();
     const selBg = resolveOpaqueLayer(s.states.selected, s.background);
     const hoverBg = resolveOpaqueLayer(s.states.hover, s.background);
-    return resolveReadableToneAcross(s.foregrounds.text, [s.background, selBg, hoverBg], {
+    const pressBg = resolveOpaqueLayer(s.states.press, s.background);
+    return resolveReadableToneAcross(s.foregrounds.text, [s.background, selBg, hoverBg, pressBg], {
       dark: t.dark,
       highContrast: t.highContrast,
     });
@@ -350,6 +352,7 @@ export function InlineSections(props: {
     const t = theme();
     const bg = t.surfaces.panel.background;
     const hoverBg = resolveOpaqueLayer(t.states.hover, bg);
+    const pressBg = resolveOpaqueLayer(t.states.press, bg);
     const selBg = resolveOpaqueLayer(t.states.selected, bg);
     if (t.terminal) {
       return resolveReadableToneAcross(t.colors.accentText, [bg, selBg], {
@@ -359,7 +362,7 @@ export function InlineSections(props: {
     }
     return resolveReadableToneAcross(
       open() ? t.colors.text : t.colors.muted,
-      [bg, hoverBg, selBg],
+      [bg, hoverBg, pressBg, selBg],
       { dark: t.dark, highContrast: t.highContrast },
     );
   };
@@ -413,8 +416,6 @@ export function InlineSections(props: {
                       maxWidth: '100%',
                     }
             }
-            hoverStyle={terminal() ? undefined : { backgroundColor: theme().states.hover }}
-            activeStyle={terminal() ? undefined : { backgroundColor: theme().states.press }}
             focusVisibleStyle={terminal() ? undefined : resolveFocusRingStyle(theme())}
           >
             <If when={!terminal()}>

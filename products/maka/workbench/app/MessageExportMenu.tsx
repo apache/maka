@@ -57,6 +57,8 @@ import {
   resolveDisabledStyle,
   resolveMenuRowStyle,
   resolveMenuSeparatorStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
   Tooltip,
   useResolvedTheme,
   useUiShared,
@@ -506,6 +508,15 @@ export function MessageExportSubmenu(props: { exporter: MessageExporter; minWidt
     lineHeight: theme().terminal ? 16 : 20,
     color: theme().surfaces.floating.foregrounds.text,
   });
+  const floatingMutedFg = () => {
+    const t = theme();
+    const bg = t.surfaces.floating.background;
+    const hoverBg = resolveOpaqueLayer(t.surfaces.floating.states.hover, bg);
+    return resolveReadableToneAcross(t.surfaces.floating.foregrounds.muted, [bg, hoverBg], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
   return (
     <Submenu
       offset={4}
@@ -528,7 +539,7 @@ export function MessageExportSubmenu(props: { exporter: MessageExporter; minWidt
           <Text style={labelStyle()}>
             {props.exporter.busy() ? tr('Exporting…') : tr('Export')}
           </Text>
-          <Icon name="right" size={14} color={theme().surfaces.floating.foregrounds.muted} />
+          <Icon name="right" size={14} color={floatingMutedFg()} />
         </View>
       }
       back={
@@ -543,7 +554,7 @@ export function MessageExportSubmenu(props: { exporter: MessageExporter; minWidt
           hoverStyle={hoverStyle()}
           focusStyle={hoverStyle()}
         >
-          <Icon name="back" size={14} color={theme().surfaces.floating.foregrounds.muted} />
+          <Icon name="back" size={14} color={floatingMutedFg()} />
           <Text style={labelStyle()}>{tr('Back')}</Text>
         </View>
       }
@@ -566,6 +577,16 @@ export function MessageExportButton(props: {
   const shared = useUiShared();
   const label = () => (props.exporter.busy() ? tr('Exporting…') : tr('Export'));
   const compactIcon = () => Boolean(props.compact) && !theme().terminal && !shared.isTouchIdiom();
+  const triggerIconFg = () => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    const hoverBg = resolveOpaqueLayer(t.states.hover, bg);
+    const pressBg = resolveOpaqueLayer(t.states.press, bg);
+    return resolveReadableToneAcross(t.colors.muted, [bg, hoverBg, pressBg], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
   cleanup(() => props.exporter.setMenuOpen(false));
   return (
     <Menu
@@ -594,11 +615,9 @@ export function MessageExportButton(props: {
         >
           <If
             when={props.exporter.busy()}
-            else={
-              <Icon name="download" size={compactIcon() ? 14 : 16} color={theme().colors.muted} />
-            }
+            else={<Icon name="download" size={compactIcon() ? 14 : 16} color={triggerIconFg()} />}
           >
-            <LoadingIndicator size={14} color={theme().colors.muted} label={tr('Exporting…')} />
+            <LoadingIndicator size={14} color={triggerIconFg()} label={tr('Exporting…')} />
           </If>
         </Button>
       }
