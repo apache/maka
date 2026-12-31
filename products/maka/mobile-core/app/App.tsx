@@ -210,6 +210,7 @@ type ChatsRoute =
   | { name: 'joinedRoom'; room: JoinedRoom; computer: RoomComputer }
   | { name: 'mirror'; rootId?: string }
   | MirrorDetail
+  | ({ name: 'notes'; backLabel?: string } & NotesTarget)
   | {
       name: 'chat';
       item: ScopedSession;
@@ -1068,6 +1069,14 @@ function MainTabShell() {
           item={request.main}
           active={() => nav.routes().at(-1) === route}
           onBack={() => nav.pop()}
+          onOpenNote={(noteId) =>
+            nav.push({
+              name: 'notes',
+              rootId: request.main.rootId,
+              noteId,
+              backLabel: tr('Side Question'),
+            })
+          }
           pendingSide={{
             request,
             onConnectionChanged: () => nav.remove(route),
@@ -1106,6 +1115,15 @@ function MainTabShell() {
         />
       );
     }
+    if (route.name === 'notes')
+      return (
+        <NotesScreen
+          target={route}
+          backLabel={route.backLabel}
+          onOpen={(noteId) => nav.push({ name: 'notes', rootId: route.rootId, noteId })}
+          onBack={() => nav.pop()}
+        />
+      );
     if (route.name === 'chat') {
       return (
         <ChatScreen
@@ -1142,6 +1160,14 @@ function MainTabShell() {
           mainChat={route.main}
           zoomSource={route.zoomSource}
           onBack={() => nav.pop()}
+          onOpenNote={(noteId) =>
+            nav.push({
+              name: 'notes',
+              rootId: route.item.rootId,
+              noteId,
+              backLabel: tr('Chat'),
+            })
+          }
           active={() => activeTab() === tab && nav.routes().at(-1) === route}
           onAskSideQuestion={(request) => nav.push({ name: 'sideDraft', request })}
           onBakaRestarted={(item) => nav.replace({ name: 'chat', item })}

@@ -135,6 +135,7 @@ import {
   savedHosts,
   showToast,
 } from '../../state/hostPool';
+import { normalizeNoteUriTarget } from '../../state/notes';
 import { workbenchAvatar } from '../../../../workbench/app/bakaAvatarState';
 import { connecting, disconnected, type Feedback } from './bakaFeedback';
 import { BakaTitle, chatsButton, pendingButton } from './BakaHome';
@@ -1023,6 +1024,7 @@ export function ChatScreen(
     active: Accessor<boolean>;
     covered?: boolean;
     onBack: () => void;
+    onOpenNote: (noteId: string) => void;
     onOpenAutomations?: (scope: AutomationScope) => void;
   } & (
     | {
@@ -1815,10 +1817,13 @@ export function ChatScreen(
     composerSheet.set(null);
     void attachmentPreview.open(request);
   };
-  const onLink = (url: string) =>
+  const onLink = (url: string) => {
+    const noteId = normalizeNoteUriTarget(url);
+    if (noteId) return props.onOpenNote(noteId);
     openChatLink(url, rootId, (path) =>
       openPreview({ location: { kind: 'remote', source: { kind: 'workspace', path } } }),
     );
+  };
   const exporting = signal<{ name: string; progress: () => number } | null>(null);
   const cancelExport = () => exporting.set(null);
   effect(() => {
