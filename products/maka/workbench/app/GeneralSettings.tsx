@@ -90,23 +90,72 @@ import {
 } from './SettingsPage';
 import {
   Button,
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  fontWeights,
-  interactiveTransition,
-  lineWidth,
-  menuRowHoverStyle,
-  menuRowStyle,
+  dropdownMotionConfig,
+  FONT_WEIGHTS,
+  lookRadius,
   PILL,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  stateLayer,
-} from './ui';
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+
+const generalCaptionStyle = () => {
+  const theme = useResolvedTheme();
+  return { fontSize: theme.typography.fontSizes.secondary, lineHeight: theme.terminal ? 16 : 20 };
+};
+const generalFocusStyle = () => {
+  const theme = useResolvedTheme();
+  return theme.terminal
+    ? { backgroundColor: theme.colors.raised }
+    : {
+        outlineStyle: 'solid' as const,
+        outlineWidth: 2,
+        outlineColor: theme.states.focusRing,
+        outlineOffset: -2,
+      };
+};
+const generalDisabledStyle = () => {
+  const theme = useResolvedTheme();
+  return theme.terminal ? { backgroundColor: theme.colors.background } : { opacity: 0.5 };
+};
+const generalInteractiveTransition = () => {
+  const theme = useResolvedTheme();
+  return theme.terminal || theme.reducedMotion
+    ? {}
+    : {
+        transition: `colors ${theme.motion.hoverOut}ms ${theme.motion.easeOut}, opacity ${theme.motion.hoverOut}ms ${theme.motion.easeOut}`,
+      };
+};
+const generalFloatingStyle = () => {
+  const theme = useResolvedTheme();
+  return {
+    padding: 4,
+    minHeight: 0,
+    maxWidth:
+      platform.idiom === 'desktop' && platform.os !== 'web'
+        ? ('100%' as const)
+        : Math.max(0, windowSize().width - 16),
+    backgroundColor: theme.surfaces.floating.background,
+    borderWidth: theme.geometry.lineWidth,
+    borderColor: theme.colors.lineSoft,
+    borderRadius: lookRadius(theme.look, 12),
+    ...(theme.terminal || !theme.surfaces.floating.boxShadow
+      ? {}
+      : { boxShadow: theme.surfaces.floating.boxShadow }),
+  };
+};
+const generalMenuRowStyle = () => {
+  const theme = useResolvedTheme();
+  return {
+    minHeight: 32,
+    paddingHorizontal: 8,
+    paddingVertical: theme.terminal ? 8 : 6,
+    borderRadius: lookRadius(theme.look, 8),
+    flexDirection: 'row' as const,
+    alignItems: 'center' as const,
+    justifyContent: 'flex-start' as const,
+    gap: 8,
+  };
+};
 
 const avatarChoices = [
   { avatar: null, label: 'Default avatar' },
@@ -513,14 +562,16 @@ function PreferenceEditor(props: {
               align="start"
               offset={6}
               margin={8}
-              {...dropdownMotionProps('bottom', 'start')}
-              popupStyle={floatingStyle()}
+              {...dropdownMotionConfig(useResolvedTheme(), 'bottom', 'start')}
+              popupStyle={generalFloatingStyle()}
               trigger={
                 <Button
+                  emphasis="quiet"
+                  surface="group"
                   accessibilityLabel={tr('Change avatar')}
                   disabled={owner.disabled()}
-                  style={{ padding: 4, borderRadius: 24 }}
-                  focusStyle={quietFocusStyle()}
+                  style={{ padding: 4, minHeight: 0, borderRadius: 24 }}
+                  focusStyle={generalFocusStyle()}
                 >
                   <ProfileAvatar name={name()} avatar={avatar()} size={40} />
                   <View
@@ -530,11 +581,15 @@ function PreferenceEditor(props: {
                       bottom: 0,
                       padding: 3,
                       borderRadius: 9,
-                      backgroundColor: C.cardRaised,
+                      backgroundColor: useResolvedTheme().surfaces.inline.background,
                       pointerEvents: 'none',
                     }}
                   >
-                    <Icon name="edit" size={11} color={C.secondary} />
+                    <Icon
+                      name="edit"
+                      size={11}
+                      color={useResolvedTheme().surfaces.inline.foregrounds.secondary}
+                    />
                   </View>
                 </Button>
               }
@@ -544,15 +599,25 @@ function PreferenceEditor(props: {
                   <MenuItem
                     accessibilityLabel={tr(item().label)}
                     onSelect={() => owner.editAvatar(owner.action(), item().avatar)}
-                    style={{ ...menuRowStyle(), minWidth: 160, gap: 8 }}
-                    hoverStyle={menuRowHoverStyle()}
+                    style={{ ...generalMenuRowStyle(), minWidth: 160, gap: 8 }}
+                    hoverStyle={{ backgroundColor: useResolvedTheme().states.hover }}
                   >
                     <ProfileAvatar name={name()} avatar={item().avatar} size={24} />
-                    <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
+                    <Text
+                      style={{
+                        ...generalCaptionStyle(),
+                        color: useResolvedTheme().surfaces.floating.foregrounds.text,
+                        flex: 1,
+                      }}
+                    >
                       {tr(item().label)}
                     </Text>
                     <If when={item().avatar === avatar()}>
-                      <Icon name="check" size={14} color={C.accentText} />
+                      <Icon
+                        name="check"
+                        size={14}
+                        color={useResolvedTheme().surfaces.floating.foregrounds.accentText}
+                      />
                     </If>
                   </MenuItem>
                 )}
@@ -673,42 +738,66 @@ function TimePartSelect(props: {
       offset={4}
       margin={8}
       align="end"
-      {...dropdownMotionProps('bottom', 'end')}
+      {...dropdownMotionConfig(useResolvedTheme(), 'bottom', 'end')}
       popupStyle={{
-        ...floatingStyle(),
+        ...generalFloatingStyle(),
         minWidth: 88,
         maxHeight: Math.min(280, Math.max(0, windowSize().height - 16)),
       }}
       trigger={
         <View
           style={{
-            ...interactiveTransition(),
+            ...generalInteractiveTransition(),
             ...settingsControlSurfaceStyle(),
             minHeight: terminal ? 16 : 28,
             ...(terminal ? {} : { height: 28 }),
             paddingLeft: terminal ? 0 : 10,
             paddingRight: terminal ? 0 : 8,
-            borderRadius: terminal ? radius(8) : radius(PILL),
+            borderRadius: terminal
+              ? lookRadius(useResolvedTheme().look, 8)
+              : lookRadius(useResolvedTheme().look, PILL),
             flexDirection: 'row',
             alignItems: 'center',
             gap: 4,
           }}
           hoverStyle={settingsControlHoverStyle()}
           activeStyle={settingsControlActiveStyle()}
-          focusVisibleStyle={quietFocusStyle()}
-          disabledStyle={controlDisabledStyle}
+          focusVisibleStyle={generalFocusStyle()}
+          disabledStyle={generalDisabledStyle()}
         >
-          <Text style={{ ...captionTextStyle, color: C.text }}>{props.value}</Text>
-          <Icon name="down" color={C.muted} size={14} />
+          <Text
+            style={{
+              ...generalCaptionStyle(),
+              color: useResolvedTheme().surfaces.inline.foregrounds.text,
+            }}
+          >
+            {props.value}
+          </Text>
+          <Icon
+            name="down"
+            color={useResolvedTheme().surfaces.inline.foregrounds.muted}
+            size={14}
+          />
         </View>
       }
-      itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
+      itemClass={`rounded-lg focus:bg-[${useResolvedTheme().states.hover}]`}
       renderItem={(item) => (
-        <View style={menuRowStyle()}>
-          <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>{item.title}</Text>
+        <View style={generalMenuRowStyle()}>
+          <Text
+            style={{
+              ...generalCaptionStyle(),
+              color: useResolvedTheme().surfaces.floating.foregrounds.text,
+              flex: 1,
+            }}
+          >
+            {item.title}
+          </Text>
           <View style={{ width: 16 }}>
             <If when={item.value === props.value}>
-              <Icon name="check" color={C.accentText} />
+              <Icon
+                name="check"
+                color={useResolvedTheme().surfaces.floating.foregrounds.accentText}
+              />
             </If>
           </View>
         </View>
@@ -810,7 +899,14 @@ function UpdatesSection() {
             description={description()}
             detail={
               <If when={!!errorMessage()}>
-                <Text style={{ ...captionTextStyle, color: C.danger }}>{errorMessage()}</Text>
+                <Text
+                  style={{
+                    ...generalCaptionStyle(),
+                    color: resolveSurfaceStatusForeground(useResolvedTheme(), 'group', 'danger'),
+                  }}
+                >
+                  {errorMessage()}
+                </Text>
               </If>
             }
             below={
@@ -821,10 +917,10 @@ function UpdatesSection() {
                       marginTop: 8,
                       paddingHorizontal: 10,
                       paddingVertical: 8,
-                      borderRadius: radius(8),
-                      backgroundColor: C.card,
-                      borderWidth: lineWidth(),
-                      borderColor: C.lineSoft,
+                      borderRadius: lookRadius(useResolvedTheme().look, 8),
+                      backgroundColor: useResolvedTheme().surfaces.group.background,
+                      borderWidth: useResolvedTheme().geometry.lineWidth,
+                      borderColor: useResolvedTheme().colors.lineSoft,
                       gap: 6,
                     }}
                   >
@@ -839,9 +935,9 @@ function UpdatesSection() {
                       <Text
                         style={[
                           {
-                            ...captionTextStyle,
-                            fontWeight: fontWeights.medium,
-                            color: C.text,
+                            ...generalCaptionStyle(),
+                            fontWeight: FONT_WEIGHTS.medium,
+                            color: useResolvedTheme().surfaces.group.foregrounds.text,
                             flex: 1,
                             minWidth: 0,
                           },
@@ -854,28 +950,39 @@ function UpdatesSection() {
                       </Text>
                       <If when={preUpdateReleaseUrl() !== null}>
                         <Button
+                          emphasis="quiet"
+                          surface="group"
                           accessibilityLabel={tr('Full release notes')}
                           onPress={() => {
                             const url = preUpdateReleaseUrl();
                             if (url) openReleaseNotes(url);
                           }}
                           style={{
+                            minHeight: 22,
                             height: 22,
                             paddingHorizontal: 6,
-                            borderRadius: radius(PILL),
+                            paddingVertical: 0,
+                            borderRadius: lookRadius(useResolvedTheme().look, PILL),
                             flexDirection: 'row',
                             alignItems: 'center',
                             gap: 3,
                             flexShrink: 0,
                           }}
-                          hoverStyle={quietHoverStyle()}
-                          activeStyle={quietActiveStyle()}
-                          focusStyle={quietFocusStyle()}
+                          focusStyle={generalFocusStyle()}
                         >
-                          <Text style={{ ...captionTextStyle, color: C.accentText }}>
+                          <Text
+                            style={{
+                              ...generalCaptionStyle(),
+                              color: useResolvedTheme().surfaces.group.foregrounds.accentText,
+                            }}
+                          >
                             {tr('Full release notes')}
                           </Text>
-                          <Icon name="arrow" size={11} color={C.accentText} />
+                          <Icon
+                            name="arrow"
+                            size={11}
+                            color={useResolvedTheme().surfaces.group.foregrounds.accentText}
+                          />
                         </Button>
                       </If>
                     </View>
@@ -883,10 +990,22 @@ function UpdatesSection() {
                       <Each of={preUpdateHighlights()} key={(item) => item.id}>
                         {(item) => (
                           <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 6 }}>
-                            <Text style={{ ...captionTextStyle, color: C.muted }}>·</Text>
+                            <Text
+                              style={{
+                                ...generalCaptionStyle(),
+                                color: useResolvedTheme().surfaces.group.foregrounds.muted,
+                              }}
+                            >
+                              ·
+                            </Text>
                             <Text
                               style={[
-                                { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
+                                {
+                                  ...generalCaptionStyle(),
+                                  color: useResolvedTheme().surfaces.group.foregrounds.secondary,
+                                  flex: 1,
+                                  minWidth: 0,
+                                },
                                 { numberOfLines: 1, textOverflow: 'ellipsis' },
                               ]}
                             >
@@ -901,27 +1020,38 @@ function UpdatesSection() {
                 <If when={preUpdateHighlights().length === 0 && preUpdateReleaseUrl() !== null}>
                   <View style={{ marginTop: 4, flexDirection: 'row', alignItems: 'center' }}>
                     <Button
+                      emphasis="quiet"
+                      surface="group"
                       accessibilityLabel={tr('Full release notes')}
                       onPress={() => {
                         const url = preUpdateReleaseUrl();
                         if (url) openReleaseNotes(url);
                       }}
                       style={{
+                        minHeight: 22,
                         height: 22,
                         paddingHorizontal: 6,
-                        borderRadius: radius(PILL),
+                        paddingVertical: 0,
+                        borderRadius: lookRadius(useResolvedTheme().look, PILL),
                         flexDirection: 'row',
                         alignItems: 'center',
                         gap: 3,
                       }}
-                      hoverStyle={quietHoverStyle()}
-                      activeStyle={quietActiveStyle()}
-                      focusStyle={quietFocusStyle()}
+                      focusStyle={generalFocusStyle()}
                     >
-                      <Text style={{ ...captionTextStyle, color: C.accentText }}>
+                      <Text
+                        style={{
+                          ...generalCaptionStyle(),
+                          color: useResolvedTheme().surfaces.group.foregrounds.accentText,
+                        }}
+                      >
                         {tr('Full release notes')}
                       </Text>
-                      <Icon name="arrow" size={11} color={C.accentText} />
+                      <Icon
+                        name="arrow"
+                        size={11}
+                        color={useResolvedTheme().surfaces.group.foregrounds.accentText}
+                      />
                     </Button>
                   </View>
                 </If>
@@ -978,7 +1108,12 @@ function UpdatesSection() {
               description={tr('Check for and download updates in the background.')}
               detail={
                 <If when={!!appUpdater.preferencesError()}>
-                  <Text style={{ ...captionTextStyle, color: C.danger }}>
+                  <Text
+                    style={{
+                      ...generalCaptionStyle(),
+                      color: resolveSurfaceStatusForeground(useResolvedTheme(), 'group', 'danger'),
+                    }}
+                  >
                     {appUpdater.preferencesError() ?? ''}
                   </Text>
                 </If>
@@ -1016,7 +1151,14 @@ function UpdatesSection() {
                           })
                         }
                       />
-                      <Text style={{ ...captionTextStyle, color: C.muted }}>:</Text>
+                      <Text
+                        style={{
+                          ...generalCaptionStyle(),
+                          color: useResolvedTheme().surfaces.group.foregrounds.muted,
+                        }}
+                      >
+                        :
+                      </Text>
                       <TimePartSelect
                         label={tr('Restart minute')}
                         value={timeParts().minute}
@@ -1183,7 +1325,10 @@ function TrayArtwork(props: { icon: ShownTrayIcon }) {
   return (
     <Image
       src={trayIconArtwork[props.icon]}
-      style={[{ width: 18, height: 18, tintColor: C.text }, { pointerEvents: 'none' }]}
+      style={[
+        { width: 18, height: 18, tintColor: useResolvedTheme().surfaces.group.foregrounds.text },
+        { pointerEvents: 'none' },
+      ]}
     />
   );
 }

@@ -40,32 +40,34 @@ const ALLOWED = new Set([
 ]);
 
 /**
- * Ratchet allowlist for Workbench Settings files still awaiting Wave 2+ migration off
- * legacy `products/maka/workbench/app/ui.tsx`. Every migrated file (and every new Settings
- * or plugin settings file) must import from `@maka-agent/ui` instead.
+ * Ratchet allowlist for Workbench Settings files still awaiting migration off legacy
+ * `products/maka/workbench/app/ui.tsx`. Every Settings file across both plugins and
+ * workbench must import from `@maka-agent/ui` instead.
  *
  * Wave 1 (PR 5) reduced Settings legacy `ui.tsx` consumers from 31 (9 plugin + 22 workbench)
- * down to 10 workbench-only files (0 plugin settings files allowed).
+ * down to 10 workbench-only files.
+ * Wave 2 (PR 6) zeroed out the remaining 10 Workbench Settings files (10 -> 0), plus locked
+ * 7 Settings companion modules and 4 complete plugin UI packages onto `@maka-agent/ui`.
  */
-export const LEGACY_SETTINGS_UI_ALLOWED = new Set([
-  'products/maka/workbench/app/ComposerToolbarSettings.tsx',
-  'products/maka/workbench/app/GeneralSettings.tsx',
-  'products/maka/workbench/app/ImportSettings.tsx',
-  'products/maka/workbench/app/ModelSettings.tsx',
-  'products/maka/workbench/app/RemoteAccessSettings.tsx',
-  'products/maka/workbench/app/RoleSettings.tsx',
-  'products/maka/workbench/app/SettingsField.tsx',
-  'products/maka/workbench/app/SettingsPage.tsx',
-  'products/maka/workbench/app/StorageSettings.tsx',
-  'products/maka/workbench/app/TrayMenuSettings.tsx',
-]);
+export const LEGACY_SETTINGS_UI_ALLOWED = new Set([]);
 
 const LEGACY_UI_CANONICAL_PATH = 'products/maka/workbench/app/ui';
 const PLUGIN_SETTINGS_RE =
   /^plugins\/(?:(?:.+\/)?(?:[^/]*[Ss]ettings[^/]*\.tsx?|ChannelSettingsKit\.tsx)|(?:.+\/)?settings\/.+\.tsx?)$/u;
 const WORKBENCH_SETTINGS_RE = /^products\/maka\/workbench\/app\/[^/]*Settings[^/]*\.tsx$/u;
+const MIGRATED_PLUGIN_PACKAGES_RE =
+  /^plugins\/(?:workspace\/workspace-files|application\/(?:quick-qa|quick-notes|screenshot))\/.+\.tsx?$/u;
 const MIGRATED_PLUGIN_UI_FILES = new Set([
   'plugins/application/stage-browser/ui/BrowserToolCard.tsx',
+]);
+const MIGRATED_WORKBENCH_UI_FILES = new Set([
+  'products/maka/workbench/app/AppliedRoleDetails.tsx',
+  'products/maka/workbench/app/BuiltinLocalModelsSection.tsx',
+  'products/maka/workbench/app/CatalogModelAssociation.tsx',
+  'products/maka/workbench/app/CommunityPlugins.tsx',
+  'products/maka/workbench/app/ConnectionForm.tsx',
+  'products/maka/workbench/app/ConnectionModel.tsx',
+  'products/maka/workbench/app/HostUpdates.tsx',
 ]);
 
 /** Returns true if `relPath` is inside a migrated/ratcheted domain forbidden from importing legacy `ui.tsx`. */
@@ -73,7 +75,9 @@ export function isLegacyUiGuardedFile(relPath) {
   return (
     PLUGIN_SETTINGS_RE.test(relPath) ||
     WORKBENCH_SETTINGS_RE.test(relPath) ||
-    MIGRATED_PLUGIN_UI_FILES.has(relPath)
+    MIGRATED_PLUGIN_PACKAGES_RE.test(relPath) ||
+    MIGRATED_PLUGIN_UI_FILES.has(relPath) ||
+    MIGRATED_WORKBENCH_UI_FILES.has(relPath)
   );
 }
 

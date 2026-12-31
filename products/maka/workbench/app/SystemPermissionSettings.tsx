@@ -460,7 +460,11 @@ export function SystemPermissionSettings({
           <If when={owner.desktopError()}>
             <View style={{ paddingVertical: 8 }}>
               <RowLine />
-              <SettingsProblem message={owner.desktopError()} retry={owner.refresh} />
+              <SettingsProblem
+                message={owner.desktopError()}
+                retry={owner.refresh}
+                surface="group"
+              />
             </View>
           </If>
           <If when={!owner.desktop() && !owner.desktopError()}>
@@ -506,13 +510,13 @@ export function SystemPermissionSettings({
         }
       >
         <If when={owner.hostError()}>
-          <SettingsProblem message={owner.hostError()} retry={owner.refresh} />
+          <SettingsProblem message={owner.hostError()} retry={owner.refresh} surface="group" />
         </If>
         <If when={!host() && !owner.hostError()}>
           <SettingsSkeleton rows={2} />
         </If>
         <If when={host()?.supported === false}>
-          <SettingsProblem message={tr('permissionSettings.unsupported')} />
+          <SettingsProblem message={tr('permissionSettings.unsupported')} surface="group" />
         </If>
         <If when={host()?.supported}>
           {row('host', 'accessibility', 'permissionSetup.accessibilityPurpose')}

@@ -37,7 +37,12 @@ import { tr } from './locale';
 import { SettingsAnchor } from './SettingsAnchor';
 import { SettingsButton, SettingsRow, SettingsSection } from './SettingsPage';
 import { createSettingsOperations, type SettingsOperations } from './settingsOperations';
-import { C, fontSizes, radius } from './ui';
+import {
+  FONT_SIZES,
+  lookRadius,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 export function BuiltinLocalModelsSection(props: {
   operations?: SettingsOperations;
@@ -209,7 +214,12 @@ export function BuiltinLocalModelsSection(props: {
         title={tr('Built-in Local Models')}
         titleTag={sectionTag()}
         description={
-          <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
+          <Text
+            style={{
+              fontSize: FONT_SIZES.caption,
+              color: useResolvedTheme().surfaces.group.foregrounds.muted,
+            }}
+          >
             {sectionDescription()}
           </Text>
         }
@@ -246,7 +256,16 @@ export function BuiltinLocalModelsSection(props: {
                         when={isDownloading()}
                         else={
                           <If when={Boolean(item().error)}>
-                            <Text style={{ fontSize: fontSizes.caption, color: C.warning }}>
+                            <Text
+                              style={{
+                                fontSize: FONT_SIZES.caption,
+                                color: resolveSurfaceStatusForeground(
+                                  useResolvedTheme(),
+                                  'group',
+                                  'warning',
+                                ),
+                              }}
+                            >
                               {item().error ?? ''}
                             </Text>
                           </If>
@@ -254,8 +273,8 @@ export function BuiltinLocalModelsSection(props: {
                       >
                         <Text
                           style={{
-                            fontSize: fontSizes.caption,
-                            color: C.secondary,
+                            fontSize: FONT_SIZES.caption,
+                            color: useResolvedTheme().surfaces.group.foregrounds.secondary,
                             fontVariant: ['tabular-nums'],
                           }}
                         >
@@ -272,8 +291,8 @@ export function BuiltinLocalModelsSection(props: {
                         <View
                           style={{
                             height: 4,
-                            borderRadius: radius(PILL),
-                            backgroundColor: C.line,
+                            borderRadius: lookRadius(useResolvedTheme().look, PILL),
+                            backgroundColor: useResolvedTheme().colors.line,
                             overflow: 'hidden',
                             marginTop: 6,
                           }}
@@ -283,8 +302,8 @@ export function BuiltinLocalModelsSection(props: {
                               style={{
                                 height: 4,
                                 width: `${item().progressPercent}%`,
-                                borderRadius: radius(PILL),
-                                backgroundColor: C.accent,
+                                borderRadius: lookRadius(useResolvedTheme().look, PILL),
+                                backgroundColor: useResolvedTheme().colors.accent,
                               }}
                             />
                           </If>
@@ -322,12 +341,16 @@ export function BuiltinLocalModelsSection(props: {
                                         gap: 5,
                                       }}
                                     >
-                                      <Icon name="check" size={12} color={C.accent} />
+                                      <Icon
+                                        name="check"
+                                        size={12}
+                                        color={useResolvedTheme().colors.accent}
+                                      />
                                       <Text
                                         style={{
-                                          fontSize: fontSizes.caption,
+                                          fontSize: FONT_SIZES.caption,
                                           fontWeight: '500',
-                                          color: C.accent,
+                                          color: useResolvedTheme().colors.accent,
                                         }}
                                       >
                                         {tr('Dictation polish')}
@@ -355,8 +378,8 @@ export function BuiltinLocalModelsSection(props: {
                               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                                 <Text
                                   style={{
-                                    fontSize: fontSizes.caption,
-                                    color: C.muted,
+                                    fontSize: FONT_SIZES.caption,
+                                    color: useResolvedTheme().surfaces.group.foregrounds.muted,
                                     fontVariant: ['tabular-nums'],
                                   }}
                                 >

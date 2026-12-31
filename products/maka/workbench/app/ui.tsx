@@ -122,7 +122,7 @@ export const tooltipTextStyle = () => ({
   numberOfLines: 4,
 });
 
-export type TooltipPlacement = 'top' | 'bottom' | 'left' | 'right';
+type TooltipPlacement = 'top' | 'bottom' | 'left' | 'right';
 
 export function textTooltip(
   text: () => string | undefined,
@@ -311,13 +311,6 @@ export const titleTextStyle = {
   letterSpacing: -0.2,
   fontWeight: fontWeights.semibold,
 };
-/** A settings or top-level page heading. */
-export const pageTitleTextStyle = {
-  fontSize: fontSizes.heading,
-  lineHeight: platform.idiom === 'terminal' ? 16 : 28,
-  ...(platform.idiom === 'terminal' ? {} : { letterSpacing: -0.35 }),
-  fontWeight: fontWeights.semibold,
-};
 /**
  * Semantic motion tokens aligned by usage with `transitions-ds/_tokens.css`.
  * Components read these by intent rather than picking raw millisecond literals.
@@ -332,8 +325,8 @@ export const readingMotion = {
   endingClass: `opacity-0 duration-${motion.overlayExit}`,
 };
 
-export type DropdownPlacement = 'bottom' | 'top' | 'left' | 'right';
-export type DropdownAlign = 'start' | 'center' | 'end';
+type DropdownPlacement = 'bottom' | 'top' | 'left' | 'right';
+type DropdownAlign = 'start' | 'center' | 'end';
 
 function dropdownOrigin(placement: DropdownPlacement, align: DropdownAlign): string {
   if (placement === 'bottom') {
@@ -838,17 +831,6 @@ export const actionFocusStyle = () =>
         outlineColor: focusRingColor(),
         outlineOffset: 2,
       };
-/** Keyboard focus on a solid color swatch: an outer accent ring on desktop, accent border on
- * terminal so focus never hides the swatch's own fill. */
-export const swatchFocusStyle = () =>
-  platform.idiom === 'terminal'
-    ? { borderColor: C.accent }
-    : {
-        outlineStyle: 'solid' as const,
-        outlineWidth: 2,
-        outlineColor: focusRingColor(),
-        outlineOffset: 2,
-      };
 // Elevation. A lifted surface is drawn the same way at every level: a 1-point highlight along its
 // top edge, a ring of ink in place of a border where it has none, and two shadows, a large soft one
 // pulled in at its edges and a small contact one. Dark shadows are several times stronger, since
@@ -1088,22 +1070,6 @@ export const actionPressColor = () =>
 export const actionHoverStyle = () => ({ backgroundColor: C.actionHover });
 export const actionActiveStyle = () => ({ backgroundColor: actionPressColor() });
 
-export const SWITCH_TRACK_CLASS = 'w-[32px] h-[16px] p-[3px] flex-row items-center';
-export const SWITCH_THUMB_CLASS =
-  'size-[10px] checked:translate-x-[16px] rtl:checked:-translate-x-[16px] transition-transform duration-200 ease-[cubic-bezier(0.34,1.36,0.64,1)] motion-reduce:transition-none';
-export const switchTrackStyle = (checked: boolean, disabled = false) => ({
-  borderRadius: radius(PILL),
-  backgroundColor: checked && !disabled ? C.accent : C.pressed,
-  ...(platform.idiom === 'terminal'
-    ? {}
-    : { transition: `colors ${motion.hoverIn}ms ${motion.ease}` }),
-});
-export const switchThumbStyle = (checked: boolean, disabled = false) => ({
-  // Inside the track's 3pt padding, so the two corners stay concentric.
-  borderRadius: Math.max(0, radius(PILL) - 3),
-  backgroundColor: checked && !disabled ? C.onAccent : C.secondary,
-});
-
 /**
  * Shared desktop hover/focus reveal classes for message action bars.
  * Always visible on terminal, touch idioms, or while an inline menu/popover is open;
@@ -1118,13 +1084,13 @@ export function hoverRevealClass(options?: { readonly keepVisible?: boolean }): 
   return `opacity-0 group-hover:opacity-100 group-focus-within:opacity-100${transition}`;
 }
 
-export type ButtonSurface = 'quiet' | 'subtle' | 'filled' | 'action' | 'bare';
-export type ButtonPressScale = 'default' | 'icon' | 'none';
+type ButtonSurface = 'quiet' | 'subtle' | 'filled' | 'action' | 'bare';
+type ButtonPressScale = 'default' | 'icon' | 'none';
 
 type BaseButtonProps = Parameters<typeof BaseButton>[0];
 type ButtonForwardProps = Omit<BaseButtonProps, 'hoverStyle' | 'activeStyle'>;
 
-export type ButtonProps = ButtonForwardProps & {
+type ButtonProps = ButtonForwardProps & {
   /**
    * Visual feedback surface (default `'quiet'`).
    * - `'quiet'`: transparent at rest, `stateLayer('hover' | 'press')`.

@@ -27,23 +27,70 @@ import { ChoiceIndicator } from './ChoiceIndicator';
 import { ConfigurationScope } from './ConfigurationScope';
 import {
   Button,
-  C,
+  dropdownMotionConfig,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
   PILL,
-  captionTextStyle,
-  controlStyle,
-  controlDisabledStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  lineWidth,
-  menuDetailTextStyle,
-  menuRowStyle,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  sectionHeaderTextStyle,
-  stateLayer,
-} from './ui';
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
+
+const roleCaptionStyle = () => {
+  const theme = useResolvedTheme();
+  return { fontSize: theme.typography.fontSizes.secondary, lineHeight: theme.terminal ? 16 : 20 };
+};
+const roleDetailStyle = () => {
+  const theme = useResolvedTheme();
+  return { fontSize: theme.typography.fontSizes.small, lineHeight: theme.terminal ? 16 : 18 };
+};
+const roleFocusStyle = () => {
+  const theme = useResolvedTheme();
+  return theme.terminal
+    ? { backgroundColor: theme.colors.raised }
+    : {
+        outlineStyle: 'solid' as const,
+        outlineWidth: 2,
+        outlineColor: theme.states.focusRing,
+        outlineOffset: -2,
+      };
+};
+const roleDisabledStyle = () => {
+  const theme = useResolvedTheme();
+  return theme.terminal ? { backgroundColor: theme.colors.background } : { opacity: 0.5 };
+};
+const roleFloatingStyle = () => {
+  const theme = useResolvedTheme();
+  return {
+    padding: 4,
+    minHeight: 0,
+    maxWidth:
+      platform.idiom === 'desktop' && platform.os !== 'web'
+        ? ('100%' as const)
+        : Math.max(0, windowSize().width - 16),
+    backgroundColor: theme.surfaces.floating.background,
+    borderWidth: theme.geometry.lineWidth,
+    borderColor: theme.colors.lineSoft,
+    borderRadius: lookRadius(theme.look, 12),
+    ...(theme.terminal || !theme.surfaces.floating.boxShadow
+      ? {}
+      : { boxShadow: theme.surfaces.floating.boxShadow }),
+  };
+};
+const roleMenuRowStyle = () => {
+  const theme = useResolvedTheme();
+  return {
+    minHeight: 32,
+    paddingHorizontal: 8,
+    paddingVertical: theme.terminal ? 8 : 6,
+    borderRadius: lookRadius(theme.look, 8),
+    flexDirection: 'row' as const,
+    alignItems: 'center' as const,
+    justifyContent: 'flex-start' as const,
+    gap: 8,
+  };
+};
 import { partitionRolesByScope, type RoleScopePartition } from './roleSettingsCore';
 import {
   effectiveHostRootId,
@@ -199,42 +246,52 @@ export function RoleSettings(props: { owner: RoleSettingsOwner }) {
           >
             <View style={{ gap: terminal ? 0 : 6 }}>
               <Button
+                emphasis="quiet"
+                surface="panel"
                 accessibilityLabel={`${disabledTitle()} (${part().disabled.length})`}
                 accessibilityState={{ expanded: disabledOpen() }}
                 onPress={() => disabledOpen.set(!disabledOpen())}
                 style={{
                   flexDirection: 'row',
                   alignItems: 'center',
+                  justifyContent: 'flex-start',
                   gap: 6,
                   minHeight: terminal ? 16 : 26,
                   paddingHorizontal: settingsHeaderInset,
                   paddingVertical: terminal ? 0 : 2,
-                  borderRadius: radius(6),
+                  borderRadius: lookRadius(useResolvedTheme().look, 6),
                 }}
-                hoverStyle={quietHoverStyle()}
-                activeStyle={quietActiveStyle()}
-                focusVisibleStyle={quietFocusStyle()}
+                focusVisibleStyle={roleFocusStyle()}
               >
-                <Icon name={disabledOpen() ? 'down' : 'right'} size={12} color={C.muted} />
+                <Icon
+                  name={disabledOpen() ? 'down' : 'right'}
+                  size={12}
+                  color={useResolvedTheme().surfaces.panel.foregrounds.muted}
+                />
                 <Text
                   style={{
-                    ...sectionHeaderTextStyle(),
+                    fontSize: FONT_SIZES.small,
                     lineHeight: terminal ? 16 : 20,
+                    fontWeight: FONT_WEIGHTS.medium,
+                    color: useResolvedTheme().surfaces.panel.foregrounds.muted,
                   }}
                 >
                   {disabledTitle()}
                 </Text>
                 <View
                   style={{
-                    backgroundColor: C.raised,
-                    borderRadius: radius(4),
+                    backgroundColor: useResolvedTheme().colors.raised,
+                    borderRadius: lookRadius(useResolvedTheme().look, 4),
                     paddingHorizontal: 6,
                     flexShrink: 1,
                   }}
                 >
                   <Text
                     style={[
-                      { ...captionTextStyle, color: C.secondary },
+                      {
+                        ...roleCaptionStyle(),
+                        color: useResolvedTheme().surfaces.inline.foregrounds.secondary,
+                      },
                       { numberOfLines: 1, textOverflow: 'ellipsis' },
                     ]}
                   >
@@ -576,29 +633,48 @@ function RoleBackendSelect(props: { owner: RoleSettingsOwner; disabled: boolean 
       align="start"
       offset={4}
       margin={8}
-      {...dropdownMotionProps('bottom', 'start')}
+      {...dropdownMotionConfig(useResolvedTheme(), 'bottom', 'start')}
       popupStyle={{
-        ...floatingStyle(),
+        ...roleFloatingStyle(),
         width: Math.min(420, Math.max(0, windowSize().width - 16)),
         maxHeight: Math.min(420, Math.max(0, windowSize().height - 16)),
       }}
       trigger={
         <Button
+          emphasis="quiet"
+          surface="group"
+          fullWidth
           accessibilityLabel={tr('Choose model')}
           disabled={props.disabled}
-          style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
-          focusStyle={quietFocusStyle()}
-          disabledStyle={controlDisabledStyle}
+          style={{
+            minHeight: useUiShared().isTouchIdiom() ? 36 : 32,
+            paddingHorizontal: 10,
+            paddingVertical: useResolvedTheme().terminal ? 8 : 6,
+            borderRadius: useResolvedTheme().terminal
+              ? lookRadius(useResolvedTheme().look, 8)
+              : lookRadius(useResolvedTheme().look, PILL),
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 8,
+          }}
+          focusStyle={roleFocusStyle()}
+          disabledStyle={roleDisabledStyle()}
         >
           <Text
             style={[
-              { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
+              {
+                ...roleCaptionStyle(),
+                color: useResolvedTheme().surfaces.group.foregrounds.text,
+                flex: 1,
+                minWidth: 0,
+              },
               { numberOfLines: 1, textOverflow: 'ellipsis' },
             ]}
           >
             {caption()}
           </Text>
-          <Icon name="down" color={C.muted} />
+          <Icon name="down" color={useResolvedTheme().surfaces.group.foregrounds.muted} />
         </Button>
       }
     >
@@ -708,14 +784,16 @@ function RoleSkillsSelect(props: { owner: RoleSettingsOwner; disabled: boolean }
             align="end"
             offset={4}
             margin={8}
-            {...dropdownMotionProps('bottom', 'end')}
+            {...dropdownMotionConfig(useResolvedTheme(), 'bottom', 'end')}
             popupStyle={{
-              ...floatingStyle(),
+              ...roleFloatingStyle(),
               width: Math.min(420, Math.max(0, windowSize().width - 16)),
               maxHeight: Math.min(420, Math.max(0, windowSize().height - 16)),
             }}
             trigger={
               <Button
+                emphasis="default"
+                surface="group"
                 accessibilityLabel={tr('Choose skills')}
                 disabled={props.disabled}
                 style={{
@@ -724,25 +802,35 @@ function RoleSkillsSelect(props: { owner: RoleSettingsOwner; disabled: boolean }
                   ...(terminal ? {} : { height: 28 }),
                   paddingLeft: terminal ? 0 : 10,
                   paddingRight: terminal ? 0 : 8,
-                  borderRadius: terminal ? radius(8) : radius(PILL),
+                  paddingVertical: 0,
+                  borderRadius: terminal
+                    ? lookRadius(useResolvedTheme().look, 8)
+                    : lookRadius(useResolvedTheme().look, PILL),
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 6,
                 }}
                 hoverStyle={settingsControlHoverStyle()}
                 activeStyle={settingsControlActiveStyle()}
-                focusStyle={quietFocusStyle()}
-                disabledStyle={controlDisabledStyle}
+                focusStyle={roleFocusStyle()}
+                disabledStyle={roleDisabledStyle()}
               >
                 <Text
                   style={[
-                    { ...captionTextStyle, color: C.text },
+                    {
+                      ...roleCaptionStyle(),
+                      color: useResolvedTheme().surfaces.inline.foregrounds.text,
+                    },
                     { numberOfLines: 1, textOverflow: 'ellipsis' },
                   ]}
                 >
                   {triggerCaption()}
                 </Text>
-                <Icon name="down" color={C.muted} size={14} />
+                <Icon
+                  name="down"
+                  color={useResolvedTheme().surfaces.inline.foregrounds.muted}
+                  size={14}
+                />
               </Button>
             }
           >
@@ -765,14 +853,19 @@ function RoleSkillsSelect(props: { owner: RoleSettingsOwner; disabled: boolean }
                     const selected = () => owner.isSkillSelected(entry());
                     return (
                       <Button
+                        emphasis="quiet"
+                        surface="panel"
+                        fullWidth
                         accessibilityLabel={entry().name}
                         selected={selected()}
                         style={{
-                          ...menuRowStyle(),
+                          ...roleMenuRowStyle(),
                           alignItems: 'flex-start',
-                          backgroundColor: selected() ? stateLayer('selected') : undefined,
+                          backgroundColor: selected()
+                            ? useResolvedTheme().states.selected
+                            : undefined,
                         }}
-                        focusStyle={quietFocusStyle()}
+                        focusStyle={roleFocusStyle()}
                         onPress={() => owner.toggleSkill(entry())}
                       >
                         <View style={{ paddingTop: terminal ? 0 : 2 }}>
@@ -783,8 +876,10 @@ function RoleSkillsSelect(props: { owner: RoleSettingsOwner; disabled: boolean }
                             <Text
                               style={[
                                 {
-                                  ...captionTextStyle,
-                                  color: entry().preference.enabled ? C.text : C.muted,
+                                  ...roleCaptionStyle(),
+                                  color: entry().preference.enabled
+                                    ? useResolvedTheme().surfaces.floating.foregrounds.text
+                                    : useResolvedTheme().surfaces.floating.foregrounds.muted,
                                   flex: 1,
                                   minWidth: 0,
                                 },
@@ -795,8 +890,8 @@ function RoleSkillsSelect(props: { owner: RoleSettingsOwner; disabled: boolean }
                             </Text>
                             <Text
                               style={{
-                                ...menuDetailTextStyle,
-                                color: C.muted,
+                                ...roleDetailStyle(),
+                                color: useResolvedTheme().surfaces.floating.foregrounds.muted,
                                 flexShrink: 0,
                               }}
                             >
@@ -806,7 +901,10 @@ function RoleSkillsSelect(props: { owner: RoleSettingsOwner; disabled: boolean }
                           <If when={entry().description}>
                             <Text
                               style={[
-                                { ...menuDetailTextStyle, color: C.muted },
+                                {
+                                  ...roleDetailStyle(),
+                                  color: useResolvedTheme().surfaces.floating.foregrounds.muted,
+                                },
                                 { numberOfLines: 2, textOverflow: 'ellipsis' },
                               ]}
                             >
@@ -820,7 +918,13 @@ function RoleSkillsSelect(props: { owner: RoleSettingsOwner; disabled: boolean }
                 </Each>
                 <If when={owner.canAddCustomSkill()}>
                   <SettingsRow
-                    leading={<Icon name="plus" color={C.accentText} size={14} />}
+                    leading={
+                      <Icon
+                        name="plus"
+                        color={useResolvedTheme().surfaces.floating.foregrounds.accentText}
+                        size={14}
+                      />
+                    }
                     label={tr('Add "{name}"', { name: owner.canAddCustomSkill()! })}
                     onPress={() => owner.addCustomSkill(owner.canAddCustomSkill()!)}
                   />
@@ -871,16 +975,25 @@ function RoleSkillsSelect(props: { owner: RoleSettingsOwner; disabled: boolean }
                     paddingLeft: terminal ? 4 : 8,
                     paddingRight: terminal ? 2 : 4,
                     minHeight: terminal ? 16 : 24,
-                    borderRadius: terminal ? radius(6) : radius(PILL),
-                    backgroundColor: terminal ? undefined : C.cardRaised,
-                    borderWidth: terminal ? 0 : lineWidth(),
-                    borderColor: warns() ? C.warning : C.lineSoft,
+                    borderRadius: terminal
+                      ? lookRadius(useResolvedTheme().look, 6)
+                      : lookRadius(useResolvedTheme().look, PILL),
+                    backgroundColor: terminal
+                      ? undefined
+                      : useResolvedTheme().surfaces.inline.background,
+                    borderWidth: terminal ? 0 : useResolvedTheme().geometry.lineWidth,
+                    borderColor: warns()
+                      ? useResolvedTheme().colors.warning
+                      : useResolvedTheme().colors.lineSoft,
                   }}
                 >
                   <Text
                     style={{
-                      ...captionTextStyle,
-                      color: status() === 'active' || status() === null ? C.text : C.muted,
+                      ...roleCaptionStyle(),
+                      color:
+                        status() === 'active' || status() === null
+                          ? useResolvedTheme().surfaces.inline.foregrounds.text
+                          : useResolvedTheme().surfaces.inline.foregrounds.muted,
                     }}
                   >
                     {name()}
@@ -888,28 +1001,40 @@ function RoleSkillsSelect(props: { owner: RoleSettingsOwner; disabled: boolean }
                   <If when={statusText()}>
                     <Text
                       style={{
-                        ...captionTextStyle,
-                        color: warns() ? C.warning : C.muted,
+                        ...roleCaptionStyle(),
+                        color: warns()
+                          ? resolveSurfaceStatusForeground(useResolvedTheme(), 'inline', 'warning')
+                          : useResolvedTheme().surfaces.inline.foregrounds.muted,
                       }}
                     >
                       {'· ' + statusText()}
                     </Text>
                   </If>
                   <Button
+                    emphasis="quiet"
+                    surface="group"
+                    pressScale="icon"
                     accessibilityLabel={tr('Remove skill {name}', { name: name() })}
                     disabled={props.disabled}
                     onPress={() => owner.removeSkill(name())}
                     style={{
                       width: terminal ? 16 : 18,
+                      minHeight: terminal ? 16 : 18,
                       height: terminal ? 16 : 18,
-                      borderRadius: radius(PILL),
+                      paddingHorizontal: 0,
+                      paddingVertical: 0,
+                      borderRadius: lookRadius(useResolvedTheme().look, PILL),
                       alignItems: 'center',
                       justifyContent: 'center',
                     }}
-                    focusStyle={quietFocusStyle()}
-                    disabledStyle={controlDisabledStyle}
+                    focusStyle={roleFocusStyle()}
+                    disabledStyle={roleDisabledStyle()}
                   >
-                    <Icon name="close" color={C.muted} size={12} />
+                    <Icon
+                      name="close"
+                      color={useResolvedTheme().surfaces.inline.foregrounds.muted}
+                      size={12}
+                    />
                   </Button>
                 </View>
               );

@@ -33,21 +33,15 @@ import { Input } from 'nsh/base';
 import { Icon } from '../../../products/maka/workbench/app/Icon';
 import {
   Button,
-  actionFocusStyle,
-  C,
-  dialogElevation,
-  floatingElevation,
-  inputTextStyle,
-  lineWidth,
+  contrast,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
   PILL,
-  quietFocusStyle,
-  radius,
-  selectedRowStyle,
-  swatchFocusStyle,
-  textTooltip,
-  fontSizes,
-  fontWeights,
-} from '../../../products/maka/workbench/app/ui';
+  Tooltip,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
 import { currentWindow, displays, Menu, Window, type WindowRef } from 'nsh/desktop';
 import type { UiEmbeddedViewProps, UiModule } from '../../../packages/plugin-sdk/src/workbench.js';
 import {
@@ -118,44 +112,90 @@ const SIZE_BUTTON = 24;
 const PLATE_PADDING = 4;
 const GAP = 8;
 const EDGE = 8;
-const barHeight = () => TOOL_BUTTON + PLATE_PADDING * 2 + lineWidth() * 2;
-const inkBarHeight = () => SIZE_BUTTON + PLATE_PADDING * 2 + lineWidth() * 2;
-const plate = () =>
-  ({
+const barHeight = () => TOOL_BUTTON + PLATE_PADDING * 2 + useResolvedTheme().geometry.lineWidth * 2;
+const inkBarHeight = () =>
+  SIZE_BUTTON + PLATE_PADDING * 2 + useResolvedTheme().geometry.lineWidth * 2;
+const quietFocus = () => {
+  const theme = useResolvedTheme();
+  return theme.terminal
+    ? { backgroundColor: theme.colors.raised }
+    : {
+        outlineStyle: 'solid' as const,
+        outlineWidth: 2,
+        outlineColor: theme.states.focusRing,
+        outlineOffset: -2,
+      };
+};
+const actionFocus = () => {
+  const theme = useResolvedTheme();
+  return theme.terminal
+    ? { backgroundColor: theme.colors.actionHover }
+    : {
+        outlineStyle: 'solid' as const,
+        outlineWidth: 2,
+        outlineColor: theme.states.focusRing,
+        outlineOffset: 2,
+      };
+};
+const swatchFocus = () => {
+  const theme = useResolvedTheme();
+  return theme.terminal
+    ? { borderColor: theme.colors.accent }
+    : {
+        outlineStyle: 'solid' as const,
+        outlineWidth: 2,
+        outlineColor: theme.states.focusRing,
+        outlineOffset: 2,
+      };
+};
+const plate = () => {
+  const theme = useResolvedTheme();
+  return {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 2,
     padding: PLATE_PADDING,
-    borderRadius: radius(12),
-    borderWidth: lineWidth(),
-    borderColor: C.lineSoft,
-    backgroundColor: C.floating,
-    ...(platform.idiom === 'terminal' ? {} : { boxShadow: floatingElevation() }),
-  }) as const;
-const hint = () => ({ fontSize: fontSizes.small, lineHeight: 16, color: C.muted });
+    borderRadius: theme.terminal ? 0 : lookRadius(theme.look, 12),
+    borderWidth: theme.geometry.lineWidth,
+    borderColor: theme.colors.lineSoft,
+    backgroundColor: theme.surfaces.floating.background,
+    ...(theme.terminal || !theme.surfaces.floating.boxShadow
+      ? {}
+      : { boxShadow: theme.surfaces.floating.boxShadow ?? undefined }),
+  } as const;
+};
+const hint = () => ({
+  fontSize: FONT_SIZES.small,
+  lineHeight: 16,
+  color: useResolvedTheme().surfaces.floating.foregrounds.muted,
+});
 
 function CardButton(props: { label: string; primary?: boolean; onPress(): void }) {
+  const theme = () => useResolvedTheme();
+  const raisedFill = () => theme().surfaces.inline.background;
   return (
     <Button
+      emphasis={props.primary ? 'primary' : 'default'}
+      surface="panel"
+      fill={props.primary ? undefined : raisedFill()}
       accessibilityLabel={props.label}
       onPress={props.onPress}
       style={{
+        minHeight: 28,
         height: 28,
         paddingHorizontal: 12,
-        borderRadius: radius(PILL),
+        paddingVertical: 0,
+        borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
         justifyContent: 'center',
-        backgroundColor: props.primary ? C.action : C.floatingRaised,
       }}
-      surface={props.primary ? 'action' : 'filled'}
-      fill={C.floatingRaised}
-      focusStyle={props.primary ? actionFocusStyle() : quietFocusStyle()}
+      focusStyle={props.primary ? actionFocus() : quietFocus()}
     >
       <Text
         style={{
-          fontSize: fontSizes.secondary,
+          fontSize: FONT_SIZES.secondary,
           lineHeight: 18,
-          fontWeight: fontWeights.medium,
-          color: props.primary ? C.onAction : C.text,
+          fontWeight: FONT_WEIGHTS.medium,
+          color: props.primary ? theme().colors.onAction : theme().surfaces.inline.foregrounds.text,
         }}
       >
         {props.label}
@@ -171,29 +211,40 @@ function ToolButton(props: {
   primary?: boolean;
   onPress(): void;
 }) {
+  const theme = () => useResolvedTheme();
   return (
     <Button
+      emphasis={props.primary ? 'primary' : 'quiet'}
+      surface="panel"
       accessibilityLabel={props.label}
-      tooltip={textTooltip(() => props.label)}
+      tooltip={<Tooltip content={props.label} />}
       selected={props.selected}
       onPress={props.onPress}
       style={{
         width: TOOL_BUTTON,
+        minHeight: TOOL_BUTTON,
         height: TOOL_BUTTON,
-        borderRadius: radius(PILL),
+        paddingHorizontal: 0,
+        paddingVertical: 0,
+        borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
         alignItems: 'center',
         justifyContent: 'center',
-        backgroundColor: props.primary ? C.action : 'transparent',
+        backgroundColor: props.primary ? theme().colors.action : 'transparent',
       }}
-      surface={props.primary ? 'action' : 'quiet'}
-      selectedStyle={props.primary ? undefined : selectedRowStyle()}
-      focusStyle={props.primary ? actionFocusStyle() : quietFocusStyle()}
+      selectedStyle={props.primary ? undefined : { backgroundColor: theme().states.selected }}
+      focusStyle={props.primary ? actionFocus() : quietFocus()}
     >
       <Icon
         name={props.icon}
         size={16}
         filled={props.selected}
-        color={props.primary ? C.onAction : props.selected ? C.text : C.muted}
+        color={
+          props.primary
+            ? theme().colors.onAction
+            : props.selected
+              ? theme().surfaces.floating.foregrounds.text
+              : theme().surfaces.floating.foregrounds.muted
+        }
       />
     </Button>
   );
@@ -206,7 +257,7 @@ function Divider() {
         width: 1,
         height: 16,
         marginHorizontal: 4,
-        backgroundColor: C.lineSoft,
+        backgroundColor: useResolvedTheme().colors.lineSoft,
       }}
     />
   );
@@ -291,8 +342,10 @@ function Toolbar(props: {
               const [name, label, dot] = entry();
               return (
                 <Button
+                  emphasis="quiet"
+                  surface="panel"
                   accessibilityLabel={tr(label)}
-                  tooltip={textTooltip(() => tr(label))}
+                  tooltip={<Tooltip content={tr(label)} />}
                   selected={size() === name}
                   onPress={() => {
                     size.set(name);
@@ -300,13 +353,18 @@ function Toolbar(props: {
                   }}
                   style={{
                     width: SIZE_BUTTON,
+                    minHeight: SIZE_BUTTON,
                     height: SIZE_BUTTON,
-                    borderRadius: radius(PILL),
+                    paddingHorizontal: 0,
+                    paddingVertical: 0,
+                    borderRadius: useResolvedTheme().terminal
+                      ? 0
+                      : lookRadius(useResolvedTheme().look, PILL),
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
-                  selectedStyle={selectedRowStyle()}
-                  focusStyle={quietFocusStyle()}
+                  selectedStyle={{ backgroundColor: useResolvedTheme().states.selected }}
+                  focusStyle={quietFocus()}
                 >
                   <View
                     style={{
@@ -326,7 +384,9 @@ function Toolbar(props: {
               const hex = entry();
               return (
                 <Button
-                  surface="bare"
+                  emphasis="bare"
+                  surface="panel"
+                  pressScale="icon"
                   accessibilityLabel={hex}
                   selected={color() === hex}
                   onPress={() => {
@@ -335,15 +395,29 @@ function Toolbar(props: {
                   }}
                   style={{
                     width: 18,
+                    minHeight: 18,
                     height: 18,
-                    borderRadius: radius(PILL),
+                    paddingHorizontal: 0,
+                    paddingVertical: 0,
+                    borderRadius: useResolvedTheme().terminal
+                      ? 0
+                      : lookRadius(useResolvedTheme().look, PILL),
                     borderWidth: 2,
-                    borderColor: color() === hex ? C.text : C.line,
+                    borderColor:
+                      color() === hex
+                        ? useResolvedTheme().surfaces.floating.foregrounds.text
+                        : contrast(hex, useResolvedTheme().surfaces.floating.background) < 1.6
+                          ? useResolvedTheme().surfaces.floating.foregrounds.secondary
+                          : useResolvedTheme().colors.line,
                     backgroundColor: hex,
                   }}
-                  hoverStyle={{ borderColor: C.text }}
-                  activeStyle={{ borderColor: C.text }}
-                  focusStyle={swatchFocusStyle()}
+                  hoverStyle={{
+                    borderColor: useResolvedTheme().surfaces.floating.foregrounds.text,
+                  }}
+                  activeStyle={{
+                    borderColor: useResolvedTheme().surfaces.floating.foregrounds.text,
+                  }}
+                  focusStyle={swatchFocus()}
                 />
               );
             }}
@@ -387,7 +461,7 @@ function Pin(props: { size: Size; opacity: Signal<number>; command(name: 'copy' 
         right: 0,
         bottom: 0,
         left: 0,
-        borderWidth: windows ? 0 : lineWidth(),
+        borderWidth: windows ? 0 : useResolvedTheme().geometry.lineWidth,
         borderColor: '#80808080',
       }}
       onTouchStart={({ pageX, pageY }) => {
@@ -608,18 +682,21 @@ function Overlay(props: {
             position: 'absolute',
             left: Math.max(EDGE, Math.min(textAt()!.x, props.screen.width - 220 - EDGE)),
             top: Math.max(EDGE, Math.min(textAt()!.y, props.screen.height - 60 - EDGE)),
-            ...inputTextStyle,
+            fontSize: useUiShared().isTouchIdiom() ? 16 : FONT_SIZES.body,
+            lineHeight: useResolvedTheme().terminal ? 16 : useUiShared().isTouchIdiom() ? 22 : 20,
             width: 220,
             height: 60,
             padding: 8,
-            borderRadius: radius(8),
-            borderWidth: lineWidth(),
-            borderColor: C.line,
-            backgroundColor: C.floating,
-            color: C.text,
-            ...(platform.idiom === 'terminal' ? {} : { boxShadow: floatingElevation() }),
+            borderRadius: useResolvedTheme().terminal ? 0 : lookRadius(useResolvedTheme().look, 8),
+            borderWidth: useResolvedTheme().geometry.lineWidth,
+            borderColor: useResolvedTheme().colors.line,
+            backgroundColor: useResolvedTheme().surfaces.floating.background,
+            color: useResolvedTheme().surfaces.floating.foregrounds.text,
+            ...(useResolvedTheme().terminal || !useResolvedTheme().surfaces.floating.boxShadow
+              ? {}
+              : { boxShadow: useResolvedTheme().surfaces.floating.boxShadow ?? undefined }),
           }}
-          focusStyle={{ borderColor: C.accent }}
+          focusStyle={{ borderColor: useResolvedTheme().colors.accent }}
         />
       </If>
       <If when={!pinned() && selection() !== null && failure() === null}>
@@ -658,14 +735,24 @@ function Overlay(props: {
               maxWidth: 420,
               gap: 8,
               padding: 16,
-              borderRadius: radius(24),
-              borderWidth: lineWidth(),
-              borderColor: C.lineSoft,
-              backgroundColor: C.floating,
-              ...(platform.idiom === 'terminal' ? {} : { boxShadow: dialogElevation() }),
+              borderRadius: useResolvedTheme().terminal
+                ? 0
+                : lookRadius(useResolvedTheme().look, 24),
+              borderWidth: useResolvedTheme().geometry.lineWidth,
+              borderColor: useResolvedTheme().colors.lineSoft,
+              backgroundColor: useResolvedTheme().surfaces.modal.background,
+              ...(useResolvedTheme().terminal || !useResolvedTheme().surfaces.modal.boxShadow
+                ? {}
+                : { boxShadow: useResolvedTheme().surfaces.modal.boxShadow ?? undefined }),
             }}
           >
-            <Text style={{ fontSize: fontSizes.body, lineHeight: 20, color: C.text }}>
+            <Text
+              style={{
+                fontSize: FONT_SIZES.body,
+                lineHeight: 20,
+                color: useResolvedTheme().surfaces.modal.foregrounds.text,
+              }}
+            >
               {failure()!.restart
                 ? tr('permissionGuide.restartHint', {
                     application: failure()!.application || 'Maka',
