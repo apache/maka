@@ -59,6 +59,8 @@ import { RoomHomeLabel } from './RoomAgentLabels';
 import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import { formatSidebarRelativeTime, isValidRelativeTimestamp } from './sidebarRelativeTime';
+import { sessionTitleFull, sessionTitleSummary } from './sessionTitle';
+import { sessionTitleLabels } from './sessionTitleUi';
 import { createText, errorText, renderText, UiError, type UiText } from './text';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { DialogClose, ModalDialog } from './ModalDialog';
@@ -83,6 +85,7 @@ import {
   ViewSegment,
   ViewSegmentGroup,
   stateLayer,
+  textTooltip,
   lineWidth,
   radius,
   fontSizes,
@@ -892,9 +895,25 @@ export function RecallSearch(props: {
                               const current = result();
                               return current.kind === 'passage' ? excerptRuns(current.passage) : [];
                             });
-                            const title = () =>
-                              subject().title ||
-                              (kind() === 'agent' ? tr('Untitled conversation') : tr('Untitled'));
+                            const inheritedTaskTitle = () => {
+                              const current = subject();
+                              return (
+                                'members' in current &&
+                                current.members.some((member) => member.title === current.title)
+                              );
+                            };
+                            const normalizedTitle = (summary: boolean) => {
+                              const current = subject();
+                              if (kind() === 'agent' || inheritedTaskTitle()) {
+                                const labels = sessionTitleLabels();
+                                return summary
+                                  ? sessionTitleSummary(current.title || '', labels)
+                                  : sessionTitleFull(current.title || '', labels);
+                              }
+                              return current.title || tr('Untitled');
+                            };
+                            const title = () => normalizedTitle(true);
+                            const fullTitle = () => normalizedTitle(false);
                             const folder = () => {
                               const current = result();
                               if (current.kind === 'task') {
@@ -938,14 +957,15 @@ export function RecallSearch(props: {
                                 accessibilityLabel={
                                   result().kind === 'passage'
                                     ? tr('Open matching passage in {title}', {
-                                        title: title(),
+                                        title: fullTitle(),
                                       })
                                     : kind() === 'agent'
                                       ? tr('Open conversation {title}', {
-                                          title: title(),
+                                          title: fullTitle(),
                                         })
-                                      : tr('Open {name}', { name: title() })
+                                      : tr('Open {name}', { name: fullTitle() })
                                 }
+                                tooltip={textTooltip(() => fullTitle())}
                                 onPress={inputAction(choose, {
                                   id: row().id,
                                   index: row().index,

@@ -126,6 +126,8 @@ import {
 } from './sidebarMultiComputer';
 import type { ScopedSessionRef } from './scopedRoots';
 import { pathBasename, splitPathSegments } from './pathUtils';
+import { sessionTitleFull, sessionTitleSummary } from './sessionTitle';
+import { sessionTitleLabels } from './sessionTitleUi';
 import { ProjectMenuItems } from './ProjectActions';
 import type { SidebarProjectRemoveTarget } from './projectRegistration';
 import { SessionActions } from './SessionActions';
@@ -3741,15 +3743,23 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               select={selectMenuAction}
                             />
                           );
+                          const rowTitle = () =>
+                            sessionTitleSummary(session()?.title ?? '', sessionTitleLabels());
+                          const rowFullTitle = () =>
+                            sessionTitleFull(session()?.title ?? '', sessionTitleLabels());
                           // Title of the conversation that created this one, including when the
                           // immediate parent is an unpinned intermediate session outside the current page.
                           const creatorTitle = () => {
                             const current = localSession();
                             if (!current?.parentSessionId || nestedRows().has(key())) return '';
                             const listed = sessionsById().get(current.parentSessionId);
-                            if (listed) return listed.title || tr('Untitled conversation');
+                            if (listed)
+                              return sessionTitleSummary(listed.title, sessionTitleLabels());
                             if (current.parentTitle !== undefined) {
-                              return current.parentTitle || tr('Untitled conversation');
+                              return sessionTitleSummary(
+                                current.parentTitle ?? '',
+                                sessionTitleLabels(),
+                              );
                             }
                             return '';
                           };
@@ -3837,7 +3847,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               tr('now'),
                             );
                             return [
-                              current.title || tr('Untitled conversation'),
+                              rowFullTitle() || tr('Untitled conversation'),
                               [about, when].filter(Boolean).join(' · '),
                             ]
                               .filter(Boolean)
@@ -3890,7 +3900,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   {...sessionDrop.draggableProps(
                                     () => entry()!,
                                     () => ({
-                                      label: session()?.title || tr('Untitled conversation'),
+                                      label: rowTitle(),
                                       icon: 'conversation',
                                       disabled:
                                         !entry() ||
@@ -3906,13 +3916,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                       const base =
                                         isRemote() && entry()?.root
                                           ? tr('{title} on {computer}', {
-                                              title:
-                                                session()?.title || tr('Untitled conversation'),
+                                              title: rowFullTitle(),
                                               computer: entry()!.root!.name,
                                             })
                                           : tr('Open conversation {title}', {
-                                              title:
-                                                session()?.title || tr('Untitled conversation'),
+                                              title: rowFullTitle(),
                                             });
                                       if (kind() === 'blocked')
                                         return `${base} · ${sessionStatusCaption.waiting}`;
@@ -4031,7 +4039,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                           { numberOfLines: 1 },
                                         ]}
                                       >
-                                        {session()?.title || tr('Untitled conversation')}
+                                        {rowTitle()}
                                       </Text>
                                       <If when={platform.idiom !== 'terminal' && branch()}>
                                         <Icon name="fork" size={12} color={C.muted} />
@@ -4175,7 +4183,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                     trigger={
                                       <Button
                                         accessibilityLabel={tr('Actions for {title}', {
-                                          title: session()?.title || tr('Untitled conversation'),
+                                          title: rowFullTitle(),
                                         })}
                                         disabled={!session()}
                                         style={[
