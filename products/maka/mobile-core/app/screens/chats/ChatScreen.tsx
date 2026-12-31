@@ -5995,13 +5995,12 @@ export function ChatScreen(
               const current = row();
               return current.kind === 'room' ? null : current;
             };
+            const rowGap = () =>
+              isBaka() && turns()[index() + 1]?.wake ? 2 : transcriptGap - listGap();
             return (
               <View
                 testID={'chat-row:' + index() + ':' + row().key}
-                style={{
-                  paddingBottom:
-                    isBaka() && turns()[index() + 1]?.wake ? 2 : transcriptGap - listGap(),
-                }}
+                style={{ paddingBottom: rowGap() }}
               >
                 <If when={searchHit()?.rowKey === row().key || highlighted() === row().key}>
                   <View
@@ -6016,7 +6015,7 @@ export function ChatScreen(
                       pointerEvents: 'none',
                       position: 'absolute',
                       top: -5,
-                      bottom: -5,
+                      bottom: rowGap() - 5,
                       left: -6,
                       right: -6,
                       borderColor: token('glass-accent'),
