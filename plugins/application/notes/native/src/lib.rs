@@ -2018,7 +2018,10 @@ fn scan_dir_recursive(
         if name.starts_with('.') {
             continue;
         }
-        if path.is_dir() {
+        let Ok(fs_meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if fs_meta.is_dir() {
             if depth == 0 && name.eq_ignore_ascii_case("assets") {
                 continue;
             }
@@ -2034,7 +2037,7 @@ fn scan_dir_recursive(
             scan_dir_recursive(&path, &rel_folder, depth + 1, snapshot, next_cache, folders)?;
             continue;
         }
-        if !path.is_file() {
+        if !fs_meta.is_file() {
             continue;
         }
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -2054,9 +2057,6 @@ fn scan_dir_recursive(
         if validate_id(&id).is_err() {
             continue;
         }
-        let Ok(fs_meta) = fs::metadata(&path) else {
-            continue;
-        };
         let modified = fs_meta.modified().ok();
         let len = fs_meta.len();
         let cached = match snapshot.get(&id) {
@@ -3367,6 +3367,23 @@ mod tests {
             stopping: CancellationToken::new(),
         };
         (TempDirGuard(dir), store)
+    }
+
+    #[tokio::test]
+    async fn list_distinguishes_markdown_directories_and_refreshes_changed_notes() {
+        let (_guard, store) = test_store();
+        let folder = store.notes_dir.join("archive.md");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("ignored.txt"), "# Not a note").unwrap();
+        let path = folder.join("entry.md");
+        for title in ["First", "Longer title"] {
+            fs::write(&path, format!("# {title}")).unwrap();
+            let list = store.list(ListInput::default()).await.unwrap();
+            assert_eq!(list.folders, ["archive.md"]);
+            assert_eq!(list.notes.len(), 1);
+            assert_eq!(list.notes[0].id, "archive.md/entry");
+            assert_eq!(list.notes[0].title, title);
+        }
     }
 
     #[tokio::test]
