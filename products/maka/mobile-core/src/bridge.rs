@@ -256,7 +256,6 @@ struct Pending {
 }
 
 struct ActiveHost {
-    connected_at: Instant,
     dictation_scope: Option<consent::Scope>,
     dictation: CancellationToken,
     authority: Authority,
@@ -1310,7 +1309,7 @@ impl Bridge {
         // stacks through nested cancellation and dispatch frames.
         let pairing = cancel
             .run_until_cancelled(Box::pin(self.dial(
-                &self.trace("pair", ""),
+                &mut self.trace("pair", ""),
                 DialStage::Ticket,
                 PendingPairing::begin(
                     &self.identity,
@@ -1414,12 +1413,15 @@ impl Bridge {
         sas: &str,
         label: &str,
     ) -> Result<Value, String> {
-        let trace = self
+        let mut trace = self
             .trace("pair", pending.pairing.root_id())
             .named(pending.pairing.host_name())
-            .with_path(pending.pairing.path_summary());
+            .peer(pending.pairing.host_peer_id());
+        if self.recording(&trace) {
+            trace = trace.with_path(pending.pairing.path_summary());
+        }
         let redeemed = Box::pin(self.dial(
-            &trace,
+            &mut trace,
             DialStage::Redeem,
             pending.pairing.redeem(sas, Some(label.to_owned())),
         ))
@@ -1434,7 +1436,7 @@ impl Bridge {
         }
         let (_, connection) = cancel
             .run_until_cancelled(Box::pin(self.dial(
-                &trace,
+                &mut trace,
                 DialStage::Channel,
                 redeemed.admit(),
             )))
@@ -1584,7 +1586,7 @@ impl Bridge {
             redeem.pause_on_save = true;
         }
         state.clear_admission(root);
-        self.end_connection(&mut state, root_id, "disconnect", "ok");
+        self.end_connection(&mut state, root_id, "disconnect", None);
         let snapshot = self.snapshot(&state);
         self.emit("ios.hostState", snapshot.clone());
         Ok(snapshot)
@@ -1642,30 +1644,56 @@ impl Bridge {
             let state = self.state.lock().await;
             state.joined_server(generation)?.refresh.clone()
         };
-        let (directory, admissions) = {
+        let (directory, admissions, directory_attempt) = {
             let _refresh = refresh.lock().await;
-            let (server, initial) = {
+            let (server, initial, recovering) = {
                 let state = self.state.lock().await;
                 let joined = state.joined_server(generation)?;
                 (
                     joined.connection.clone(),
                     matches!(joined.sync, DirectorySync::Loading),
+                    matches!(joined.sync, DirectorySync::Unavailable(_)),
                 )
             };
-            let started = Instant::now();
-            let mut trace = self.server_trace(&server);
-            // Ordinary healthy polls must not fill the log every 15 seconds.
-            if initial || manual_root.is_some() {
-                trace = self.checkpoint(trace, "directory", started);
+            let observation = self.logs.as_ref().and_then(|logs| {
+                let mut trace = self.server_trace(&server);
+                if let Some(root) = manual_root
+                    && trace.epoch != 0
+                {
+                    trace.source = "serverManual";
+                    trace.context["requestedRoot"] = json!(root);
+                }
+                logs.directory(trace, initial || manual_root.is_some())
+            });
+            let response = server
+                .directory_observed(
+                    || {
+                        if let Some(log) = &observation {
+                            log.begin();
+                        }
+                    },
+                    |origin, relay, stage, cause| {
+                        if let Some(log) = &observation {
+                            log.part(|elapsed| {
+                                Self::directory_part(origin, relay, stage, elapsed, cause)
+                            });
+                        }
+                    },
+                )
+                .await;
+            if let Some(log) = &observation {
+                log.complete();
             }
-            let response = server.directory().await;
             let _edit = self.profile_edits.lock().await;
             let mut state = self.state.lock().await;
             state.joined_server(generation)?;
+            let observation = observation.and_then(log_store::DirectoryTrace::finish);
             let mut directory = match response {
                 Ok(directory) => directory,
                 Err(cause) => {
-                    self.server_error(trace, "directory", started, &cause);
+                    if let Some(log) = observation {
+                        self.server_error(log.trace, "directory", log.started, &cause);
+                    }
                     let auth_rejected = cause.is_auth_rejected();
                     if auth_rejected {
                         self.deny_server(&mut state, DirectorySync::AccessDenied);
@@ -1701,7 +1729,9 @@ impl Bridge {
                     .insert(root.as_str().to_owned());
             }
             if let Some(denial) = device_denial {
-                self.record_step(trace, "directory", started, "accessDenied");
+                if let Some(log) = observation {
+                    self.record_step(log.trace, "directory", log.started, "accessDenied");
+                }
                 let roots = directory
                     .hosts
                     .into_iter()
@@ -1772,12 +1802,19 @@ impl Bridge {
                     admissions.push((host.clone(), id, cancel));
                 }
             }
-            if !admissions.is_empty() || trace.attempt.is_some() {
-                self.record_step(trace, "directory", started, "ok");
-            }
+            let directory_attempt = observation.and_then(|mut log| {
+                let parent = log.trace.attempt.map(|id| (log.trace.epoch, id));
+                if recovering {
+                    log.trace.context["recovered"] = json!(true);
+                }
+                if !admissions.is_empty() || initial || recovering || manual_root.is_some() {
+                    self.record_step(log.trace, "directory", log.started, "ok");
+                }
+                parent
+            });
             state.server.as_mut().unwrap().sync = DirectorySync::Ready(directory.clone());
             self.emit("ios.hostState", self.snapshot(&state));
-            (directory, admissions)
+            (directory, admissions, directory_attempt)
         };
         // Admissions are now fenced by id; a slow dial must not delay the next revocation.
         let mut dials = tokio::task::JoinSet::new();
@@ -1789,16 +1826,27 @@ impl Bridge {
                 let root: RootId = host.root_id.clone().into();
                 let mut can_retry = true;
                 let mut server_failure = ServerConnectFailure::Unknown;
-                let trace = bridge
+                let mut trace = bridge
                     .trace(
                         if manual { "serverManual" } else { "server" },
                         root.as_str(),
                     )
-                    .named(&host.display_name);
+                    .named(&host.display_name)
+                    .peer(host.peer_id.as_str())
+                    .candidates(&host.relay_urls, &[]);
+                if trace.epoch != 0 {
+                    if let Some((epoch, parent)) = directory_attempt
+                        && epoch == trace.epoch
+                    {
+                        trace.context["directoryAttempt"] = json!(parent);
+                    }
+                    trace.context["online"] = json!(host.online);
+                    trace.context["lastHeartbeatAtMs"] = json!(host.last_heartbeat_at_ms);
+                }
                 let result = async {
                     let connection = cancel
                         .run_until_cancelled(Box::pin(bridge.dial(
-                            &trace,
+                            &mut trace,
                             DialStage::Endpoint,
                             directory.connect(&bridge.identity, &host),
                         )))
@@ -1899,7 +1947,7 @@ impl Bridge {
             (id, profile, credential)
         };
         let mut can_retry = true;
-        let trace = self
+        let mut trace = self
             .trace(
                 if request.automatic {
                     "automatic"
@@ -1908,11 +1956,13 @@ impl Bridge {
                 },
                 root,
             )
-            .named(profile.host_name());
+            .named(profile.host_name())
+            .peer(profile.host_peer_id())
+            .candidates(profile.relays(), profile.direct_endpoints());
         let result = async {
             let connection = cancel
                 .run_until_cancelled(Box::pin(self.dial(
-                    &trace,
+                    &mut trace,
                     DialStage::Endpoint,
                     profile.reconnect(
                         &self.identity,
@@ -1936,7 +1986,7 @@ impl Bridge {
 
     async fn direct(self: &Arc<Self>, direct: Direct) -> Result<Value, String> {
         let root = direct.root_id.as_str();
-        let trace = Trace {
+        let mut trace = Trace {
             route: Some("websocket"),
             ..self
                 .trace("websocket", root)
@@ -1953,7 +2003,7 @@ impl Bridge {
             let connection = cancel
                 .run_until_cancelled(Box::pin(
                     self.dial(
-                        &trace,
+                        &mut trace,
                         DialStage::WebSocket,
                         RemoteHostConnection::connect_websocket(
                             direct.endpoint.trim(),
@@ -2059,7 +2109,7 @@ impl Bridge {
             state.cancel_pairing();
         }
         state.clear_admission(root);
-        self.end_connection(&mut state, root_id, "unpair", "ok");
+        self.end_connection(&mut state, root_id, "unpair", None);
         Ok(self.snapshot(&state))
     }
 
@@ -2072,14 +2122,17 @@ impl Bridge {
         credential: Option<Arc<RelayCredential>>,
     ) -> Result<Value, String> {
         let started = Instant::now();
-        let trace = if transport == "quic" {
-            trace.with_path(connection.path_summary())
+        let mut trace = trace;
+        let change = if transport == "quic" && self.recording(&trace) {
+            trace.update_path(connection.path_summary())
         } else {
-            trace
+            None
         };
-        let installed = self.install(id, connection, transport, credential).await;
+        let installed = self
+            .install(id, connection, transport, credential, trace.clone())
+            .await;
         self.record_step(
-            trace,
+            change.unwrap_or(trace),
             "install",
             started,
             if installed.is_ok() { "ok" } else { "failed" },
@@ -2093,6 +2146,7 @@ impl Bridge {
         connection: RemoteHostConnection,
         transport: &str,
         credential: Option<Arc<RelayCredential>>,
+        trace: Trace,
     ) -> Result<Value, String> {
         let retired = self.shutdown.child_token();
         let calls = connection.call_handle();
@@ -2151,10 +2205,14 @@ impl Bridge {
             } else {
                 None
             };
+            if let Some(logs) = &self.logs
+                && trace.epoch != 0
+            {
+                logs.track(id, trace);
+            }
             let previous = state.connections.insert(
                 root.into(),
                 ActiveHost {
-                    connected_at: Instant::now(),
                     dictation_scope,
                     dictation: retired.child_token(),
                     authority,
@@ -2167,7 +2225,7 @@ impl Bridge {
                 },
             );
             if let Some(active) = previous {
-                self.record_end(root, &active, "retired", "ok");
+                self.record_end(&active, "retired", None);
             }
             (self.snapshot(&state), uploads)
         };
@@ -2285,7 +2343,7 @@ impl Bridge {
     }
 
     fn remove_connection(&self, state: &mut State, root_id: &RootId) {
-        self.end_connection(state, root_id, "retired", "ok");
+        self.end_connection(state, root_id, "retired", None);
     }
 
     fn end_connection(
@@ -2293,26 +2351,43 @@ impl Bridge {
         state: &mut State,
         root_id: &RootId,
         stage: &'static str,
-        outcome: &'static str,
+        cause: Option<&RemoteClientError>,
     ) {
         self.fleet.unregister(root_id);
         if let Some(active) = state.connections.remove(root_id.as_str()) {
-            self.record_end(root_id.as_str(), &active, stage, outcome);
+            self.record_end(&active, stage, cause);
         }
     }
 
     fn record_end(
         &self,
-        root: &str,
         active: &ActiveHost,
         stage: &'static str,
-        outcome: &'static str,
+        cause: Option<&RemoteClientError>,
     ) {
-        let trace = Trace {
-            route: diagnostics::route(&active.info),
-            ..self.trace("host", root)
-        };
-        self.record_step(trace, stage, active.connected_at, outcome);
+        if let Some(log_store::TimedTrace { mut trace, started }) =
+            self.logs.as_ref().and_then(|logs| logs.finish(active.id))
+        {
+            let outcome = if let Some(cause) = cause {
+                trace.failure(cause);
+                diagnostics::category(cause)
+            } else if stage == "lost" {
+                "closed"
+            } else {
+                "ok"
+            };
+            self.record_step(trace, stage, started, outcome);
+        }
+    }
+
+    fn sample_path(&self, active: &ActiveHost, summary: Option<maka_remote_client::PathSummary>) {
+        if let Some(logs) = &self.logs
+            && logs.epoch() != 0
+            && active.info["transport"] == "quic"
+            && let Some(change) = logs.observe_path(active.id, summary)
+        {
+            self.record_step(change.trace, "path", change.started, "ok");
+        }
     }
 
     async fn monitor(
@@ -2338,8 +2413,10 @@ impl Bridge {
                         let mut state = self.state.lock().await;
                         if let Some(active) = state.current(root, id) {
                             let mirrored = active.authority == Authority::Server;
-                            let outcome = disconnected.as_ref().err().map_or("closed", diagnostics::category);
-                            self.end_connection(&mut state, &root_id, "lost", outcome);
+                            if self.logs.as_ref().is_some_and(|logs| logs.epoch() != 0) {
+                                self.sample_path(active, calls.path_summary());
+                            }
+                            self.end_connection(&mut state, &root_id, "lost", disconnected.as_ref().err());
                             if let Err(cause) = disconnected
                                 && (mirrored || state.profiles.contains_key(root))
                             {
@@ -2354,18 +2431,16 @@ impl Bridge {
                         return;
                     }
                     _ = interval.tick() => {
-                        let path = path_summary(calls.path_summary());
+                        let summary = calls.path_summary();
+                        let path = path_summary(summary.clone());
                         let mut state = self.state.lock().await;
                         if let Some(active) = state.connections.get_mut(root).filter(|active| active.id == id)
-                            && active.info["pathSummary"] != path
                         {
-                            let previous = diagnostics::route(&active.info);
-                            active.info["pathSummary"] = path.clone();
-                            let route = diagnostics::route(&active.info);
-                            if previous != route {
-                                let trace = Trace { route, ..self.trace("host", root) }.with_path(calls.path_summary());
-                                self.record_step(trace, "path", active.connected_at, "ok");
+                            self.sample_path(active, summary);
+                            if active.info["pathSummary"] == path {
+                                continue;
                             }
+                            active.info["pathSummary"] = path.clone();
                             self.emit("ios.hostPath", json!({ "rootId": root, "generation": id, "pathSummary": path }));
                         }
                     }
