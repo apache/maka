@@ -175,11 +175,14 @@ impl Owner {
         let catalog = if !host_tools {
             self.mcp_projects.base_ready().await
         } else {
+            let mut mcp_configuration = current.configuration.clone();
+            if is_external_backend_spec(&view.spec.backend) {
+                mcp_configuration.permissions.access = WorkspaceAccess::DangerFullAccess;
+            } else {
+                Owner::apply_native_access(&mut mcp_configuration);
+            }
             let floor = self
-                .capture_sandbox(
-                    &current.configuration,
-                    &view.spec.permission_ceiling.sandbox,
-                )
+                .capture_sandbox(&mcp_configuration, &view.spec.permission_ceiling.sandbox)
                 .await
                 .map_err(|error| RestorationError {
                     stage: Some(AuthorityStage::WorkspaceScope),

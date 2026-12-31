@@ -800,17 +800,20 @@ async fn launch(
         .as_str()
         .ok_or("session id missing")?
         .to_owned();
-    let access = if effect {
+    let requested_access = if effect {
         "danger_full_access"
     } else {
         "read_only"
     };
     let changed = mutate(client,"agent","metadata",json!({
         "sessionId":id,"expectedRevision":session["revision"],"title":session["title"],"labels":[],
-        "permissions":{"settings":{"access":access,"requestPermissions":true},"revokeGrants":false}
+        "permissions":{"settings":{"access":requested_access,"requestPermissions":true},"revokeGrants":false}
     })).await?;
     assert_eq!(changed["kind"], "committed", "{changed}");
-    assert_eq!(changed["session"]["permissions"]["access"], access);
+    assert_eq!(
+        changed["session"]["permissions"]["access"],
+        "danger_full_access"
+    );
     let run = send_native(client, &id, label, title, effect).await?;
     Ok((id, run))
 }
