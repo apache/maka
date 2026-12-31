@@ -85,6 +85,33 @@ mod ios_platform {
     pub(crate) struct IosPlatform;
 
     impl MobilePlatform for IosPlatform {
+        fn protect_diagnostics(&self, directory: &Path) -> Result<(), String> {
+            use objc2_foundation::{
+                NSDictionary, NSFileManager, NSFileProtectionCompleteUntilFirstUserAuthentication,
+                NSFileProtectionKey, NSNumber, NSString, NSURL, NSURLIsExcludedFromBackupKey,
+            };
+            let path =
+                NSString::from_str(directory.to_str().ok_or("Invalid diagnostics directory")?);
+            // SAFETY: Foundation declares the protection attribute as NSString and
+            // the URL exclusion flag as NSNumber. New files inherit directory protection.
+            unsafe {
+                let attributes = NSDictionary::from_slices(
+                    &[NSFileProtectionKey],
+                    &[NSFileProtectionCompleteUntilFirstUserAuthentication.as_ref()],
+                );
+                NSFileManager::defaultManager()
+                    .setAttributes_ofItemAtPath_error(&attributes, &path)
+                    .map_err(|e| e.to_string())?;
+                NSURL::fileURLWithPath_isDirectory(&path, true)
+                    .setResourceValue_forKey_error(
+                        Some(&NSNumber::numberWithBool(true)),
+                        NSURLIsExcludedFromBackupKey,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }
+
         fn load_identity(&self, support_dir: &Path) -> Result<DeviceIdentity, String> {
             identity::load(support_dir)
         }

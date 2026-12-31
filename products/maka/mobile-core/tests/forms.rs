@@ -41,6 +41,14 @@ fn start_form(path: &str, channel: HostChannel, runtime: &tokio::runtime::Runtim
     .unwrap();
     let mut config = engine_config(channel, runtime.handle().clone());
     let mut bundle = maka_mobile_core::mobile_bundle();
+    // This desktop fixture emulates iOS, whose bundle grants this additional call.
+    bundle
+        .policy
+        .declared
+        .as_mut()
+        .unwrap()
+        .host
+        .push("ios.diagnostics".into());
     bundle.code = nsh_engine::BundleCode::Source(std::fs::read_to_string(fixture.module).unwrap());
     config.app = bundle.into();
     config.viewport = Size::new(Points(402.0), Points(874.0));
@@ -237,22 +245,27 @@ fn diagnostics_before_pairing_shows_localized_failure_without_raw_details() {
             json!({"revision":1,"devicePeerId":"fixture","hosts":[],"connections":{}}),
         ));
     });
+    channel.handle("ios.diagnostics", |mut call|{
+        let request=call.take_data();
+        let result=match request["kind"].as_str().unwrap(){
+            "list"=>json!({"epoch":0,"policy":{"enabled":false,"hours":24,"mb":5},"volumes":[{"id":"previous","first":1735689600000u64,"bytes":202,"current":false}],"fault":false}),
+            "read"=>{
+                assert_eq!(request["id"],"previous");
+                json!([{"source":"pair","stage":"endpoint","outcome":"localAccessBlocked","ms":20,"at":1735689600000u64,"error":"sensitive detail"}])
+            }
+            _=>panic!("unexpected diagnostic command")
+        };
+        call.reply(Ok(result));
+    });
     let mut app = start_form("tests/forms.tsx", channel.clone(), &runtime);
     app.wait_for("role:button[Scan QR code to connect computer]")
         .unwrap();
     let entry = "role:button[Diagnostics]";
-    assert!(!app.screen().matches(entry).unwrap());
-    channel
-        .send(
-            "ios.connectionDiagnostic",
-            json!({
-                "source":"pair","stage":"endpoint","outcome":"localAccessBlocked","ms":20,
-                "error":"sensitive detail"
-            }),
-        )
-        .unwrap();
     app.wait_for(entry).unwrap();
     app.press(entry).unwrap();
+    app.wait_for("text:Record connection logs").unwrap();
+    app.wait_for("text:0.2 KB").unwrap();
+    app.press("text:0.2 KB").unwrap();
     app.wait_for("text:Blocked by computer · Local endpoint")
         .unwrap();
     let text = app.screen().texts().join(" ");

@@ -21,7 +21,6 @@ import { platform, safeAreaInsets, Scroll, Text, View, token } from 'nsh';
 import { NavPage } from 'nsh/base';
 import { isAvailable } from 'nsh/mobile';
 import { tr } from '../../locale';
-import { recentSteps } from '../../state/connectionDiagnostics';
 import {
   cancelActivePairing,
   currentPairingError,
@@ -153,7 +152,7 @@ export function WelcomeScreen(props: {
               openAdvancedConnectSheet();
             }}
           />
-          <If when={platform.os === 'ios' && !props.onCloseModal && recentSteps().length > 0}>
+          <If when={platform.os === 'ios' && !props.onCloseModal}>
             <ActionButton title={tr('Diagnostics')} variant="quiet" onPress={props.onOpenLog} />
           </If>
         </View>

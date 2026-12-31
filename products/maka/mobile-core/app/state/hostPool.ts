@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { recordStep, startConnectionDiagnostics } from './connectionDiagnostics';
+import { recordStep, startConnectionDiagnostics, diagnosticEpoch } from './connectionDiagnostics';
 import { parseRoomInviteUri } from './roomInvite';
 import { restoreConversation } from './lastConversation';
 import { createUsageHosts } from './usageHosts';
@@ -232,11 +232,7 @@ export function isHostConnected(rootId: string): boolean {
 }
 
 export function logTarget(rootId: string) {
-  const connection = activeHostInfo(rootId);
-  return {
-    alias: connection?.logAlias,
-    route: connection?.transport === 'websocket' ? ('websocket' as const) : hostPath(rootId)?.kind,
-  };
+  return { root: rootId, epoch: untracked(diagnosticEpoch) };
 }
 
 export function hostReconnectNotice(rootId: string): { error?: string } | null {
@@ -979,6 +975,7 @@ export function startHostPool() {
       : null;
   void Promise.all([bootstrap(), bookmark]).then(
     ([{ pendingUri, ...initial }, saved]) => {
+      diagnosticEpoch.set(initial.diagnosticEpoch ?? 0);
       applySnapshot(initial);
       savedConversation = saved;
       if (pendingUri) handleIncomingUrl(pendingUri);

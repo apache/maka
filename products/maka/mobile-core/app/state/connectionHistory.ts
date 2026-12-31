@@ -59,6 +59,7 @@ const stages = [
   'unpair',
 ] as const;
 const outcomes = [
+  'observed',
   'ok',
   'closed',
   'failed',
@@ -83,7 +84,11 @@ export type ConnectionStep = {
   stage: (typeof stages)[number];
   outcome: (typeof outcomes)[number];
   ms: number;
-  alias?: number;
+  root?: string;
+  name?: string;
+  address?: string;
+  code?: number;
+  attempt?: number;
   route?: (typeof routes)[number];
   timings?: [(typeof phases)[number], number][];
 };
@@ -134,7 +139,11 @@ export function appendStep(
     stage,
     outcome,
     ms,
-    alias,
+    root,
+    name,
+    address,
+    code,
+    attempt,
     route,
     timings,
     at: completedAt = at,
@@ -145,7 +154,11 @@ export function appendStep(
     !stages.includes(stage) ||
     !outcomes.includes(outcome) ||
     !duration(ms) ||
-    (alias != null && (!Number.isInteger(alias) || alias < 0 || alias > 0xffffff)) ||
+    (root != null && (typeof root !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(root))) ||
+    (name != null && typeof name !== 'string') ||
+    (address != null && (typeof address !== 'string' || /[/?#@]/.test(address))) ||
+    (code != null && !Number.isSafeInteger(code)) ||
+    (attempt != null && !duration(attempt)) ||
     (route != null && !routes.includes(route))
   )
     return history;
@@ -160,7 +173,11 @@ export function appendStep(
     outcome,
     ms,
   };
-  if (alias != null) entry.alias = alias;
+  if (root != null) entry.root = root;
+  if (name != null) entry.name = name;
+  if (address != null) entry.address = address;
+  if (code != null) entry.code = code;
+  if (attempt != null) entry.attempt = attempt;
   if (route != null) entry.route = route;
   if (timings !== undefined) {
     if (!Array.isArray(timings) || !timings.length || timings.length > phases.length)
@@ -192,14 +209,14 @@ export function closed(step: ConnectionStep) {
 }
 
 export function failed(step: ConnectionStep) {
-  return step.outcome !== 'ok' && step.outcome !== 'closed';
+  return step.outcome !== 'observed' && step.outcome !== 'ok' && step.outcome !== 'closed';
 }
 
 export function matchesStep(step: ConnectionEntry, filter: ConnectionFilter, now: number) {
   if (filter.minutes && now - step.at >= filter.minutes * 60000) return false;
   if (filter.status === 'closed' && !closed(step)) return false;
   if (filter.status === 'failed' && !failed(step)) return false;
-  if (filter.status === 'ok' && (closed(step) || failed(step))) return false;
+  if (filter.status === 'ok' && (closed(step) || step.outcome !== 'ok')) return false;
   switch (filter.kind) {
     case 'all':
       return true;
@@ -230,23 +247,27 @@ export function matchesStep(step: ConnectionEntry, filter: ConnectionFilter, now
   }
 }
 
-export function hostCode(alias: number) {
-  return 'H-' + alias.toString(16).padStart(6, '0').toUpperCase();
-}
-
 export function timeLabel(at: number) {
   const d = new Date(at);
-  return [d.getHours(), d.getMinutes(), d.getSeconds()]
-    .map((n) => String(n).padStart(2, '0'))
-    .join(':');
+  return (
+    [d.getHours(), d.getMinutes(), d.getSeconds()]
+      .map((n) => String(n).padStart(2, '0'))
+      .join(':') +
+    '.' +
+    String(d.getMilliseconds()).padStart(3, '0')
+  );
 }
 
 export function copyLog(entries: ConnectionEntry[]) {
   return entries
     .map((step) =>
       [
-        timeLabel(step.at),
-        step.alias === undefined ? undefined : hostCode(step.alias),
+        new Date(step.at).toISOString(),
+        step.name,
+        step.root,
+        step.address,
+        step.code == null ? undefined : String(step.code),
+        step.attempt == null ? undefined : '#' + step.attempt,
         step.source,
         step.route,
         step.stage,

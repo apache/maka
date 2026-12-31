@@ -95,6 +95,7 @@ declare module 'maka/host' {
     ): Promise<import('./state/attachments').UploadResult>;
     cancel(attemptId: string): void;
     cancelBeforeConfirm(attemptId: string): void;
+    exportDiagnostics(): Promise<boolean>;
     exportText(format: 'md' | 'txt' | 'diagnostics', text: string): Promise<boolean>;
   };
 }

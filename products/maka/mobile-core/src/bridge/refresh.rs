@@ -167,11 +167,11 @@ impl Bridge {
 
     pub(super) async fn background_dial(
         &self,
-        root: &str,
+        trace: Trace,
         deadline: Deadline,
         dial: impl Future<Output = Result<RemoteHostConnection, RemoteClientError>>,
     ) -> Result<RemoteHostConnection, RemoteClientError> {
-        self.dial(self.trace("background", root), DialStage::Endpoint, async {
+        self.dial(&trace, DialStage::Endpoint, async {
             timeout_at(deadline, dial)
                 .await
                 .map_err(|_| std::io::Error::from(ErrorKind::TimedOut))?
@@ -222,7 +222,8 @@ impl Bridge {
             None => {
                 let connection = self
                     .background_dial(
-                        &binding.root,
+                        self.trace("background", &binding.root)
+                            .named(profile.host_name()),
                         deadline,
                         profile.reconnect(
                             &self.identity,
