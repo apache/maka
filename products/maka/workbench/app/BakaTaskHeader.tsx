@@ -238,11 +238,13 @@ export function BakaMemberStrip({ work, item }: TaskProps) {
                   onPress={() => work.openMember(ref())}
                   style={{
                     height: 24,
+                    minHeight: 24,
                     maxWidth: 268,
                     flexDirection: 'row',
                     alignItems: 'center',
                     gap: 6,
                     paddingHorizontal: 8,
+                    paddingVertical: 0,
                     borderRadius: resolveThemeNominalRadius(theme(), 8),
                     ...(selected() ? resolveSelectedRowStyle(theme()) : {}),
                   }}

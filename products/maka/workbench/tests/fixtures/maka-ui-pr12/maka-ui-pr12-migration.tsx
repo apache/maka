@@ -312,14 +312,21 @@ function Pr12MigrationApp() {
       ],
       { dark: darkBackground(canvasBg), highContrast: t.highContrast },
     );
+    const selStates = usesSheet
+      ? [
+          t.surfaces.sheet.background,
+          resolveOpaqueLayer(t.surfaces.sheet.states.hover, t.surfaces.sheet.background),
+          resolveOpaqueLayer(t.surfaces.sheet.states.press, t.surfaces.sheet.background),
+        ]
+      : [
+          selBg,
+          resolveOpaqueLayer(t.surfaces.canvas.states.selected, canvasBg),
+          resolveOpaqueLayer(t.surfaces.canvas.states.press, canvasBg),
+        ];
     const selFg = resolveReadableToneAcross(
       usesSheet ? t.surfaces.sheet.foregrounds.text : t.surfaces.canvas.foregrounds.text,
-      [
-        selBg,
-        resolveOpaqueLayer(t.surfaces.canvas.states.selected, selBg),
-        resolveOpaqueLayer(t.surfaces.canvas.states.press, selBg),
-      ],
-      { dark: darkBackground(selBg), highContrast: t.highContrast },
+      selStates,
+      { dark: darkBackground(selStates[0]!), highContrast: t.highContrast },
     );
     return [
       `canvas:${canvasBg}`,

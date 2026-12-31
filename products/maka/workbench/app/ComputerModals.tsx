@@ -63,43 +63,57 @@ export function SidebarNavRow(props: {
   onPress(): void;
 }) {
   const theme = () => useResolvedTheme();
-  const rowFg = () => {
+  const interactionBgs = () => {
     const t = theme();
-    if (props.selected) {
-      const selBg = sidebarSelectedUsesSheet(t)
-        ? t.surfaces.sheet.background
-        : resolveOpaqueLayer(
-            resolveSidebarSelectedRowStyle(t).backgroundColor,
-            t.surfaces.canvas.background,
-          );
-      const selDark = darkBackground(selBg);
-      const raw = sidebarSelectedUsesSheet(t)
-        ? t.surfaces.sheet.foregrounds.text
-        : t.surfaces.canvas.foregrounds.text;
-      return resolveReadableToneAcross(
-        raw,
-        [
-          selBg,
-          resolveOpaqueLayer(t.surfaces.canvas.states.selected, selBg),
-          resolveOpaqueLayer(t.surfaces.canvas.states.press, selBg),
-        ],
-        { dark: selDark, highContrast: t.highContrast },
-      );
+    if (props.selected && sidebarSelectedUsesSheet(t)) {
+      const sheetBg = t.surfaces.sheet.background;
+      return {
+        rest: sheetBg,
+        hover: resolveOpaqueLayer(t.surfaces.sheet.states.hover, sheetBg),
+        press: resolveOpaqueLayer(t.surfaces.sheet.states.press, sheetBg),
+        hoverStyleBg: resolveOpaqueLayer(t.surfaces.sheet.states.hover, sheetBg),
+        pressStyleBg: resolveOpaqueLayer(t.surfaces.sheet.states.press, sheetBg),
+      };
     }
     const canvasBg = t.surfaces.canvas.background;
-    const canvasDark = darkBackground(canvasBg);
-    const raw = t.terminal
-      ? t.surfaces.canvas.foregrounds.text
-      : t.surfaces.canvas.foregrounds.secondary;
-    return resolveReadableToneAcross(
-      raw,
-      [
-        canvasBg,
-        resolveOpaqueLayer(t.surfaces.canvas.states.hover, canvasBg),
-        resolveOpaqueLayer(t.surfaces.canvas.states.press, canvasBg),
-      ],
-      { dark: canvasDark, highContrast: t.highContrast },
-    );
+    if (props.selected) {
+      const selStyle = resolveSidebarSelectedRowStyle(t);
+      const selOpaque = resolveOpaqueLayer(selStyle.backgroundColor, canvasBg);
+      const hoverStyleBg = t.terminal
+        ? selStyle.backgroundColor
+        : t.surfaces.canvas.states.selected;
+      const pressStyleBg = t.terminal ? t.colors.pressed : t.surfaces.canvas.states.press;
+      return {
+        rest: selOpaque,
+        hover: resolveOpaqueLayer(hoverStyleBg, canvasBg),
+        press: resolveOpaqueLayer(pressStyleBg, canvasBg),
+        hoverStyleBg,
+        pressStyleBg,
+      };
+    }
+    const hoverStyleBg = t.surfaces.canvas.states.hover;
+    const pressStyleBg = t.surfaces.canvas.states.press;
+    return {
+      rest: canvasBg,
+      hover: resolveOpaqueLayer(hoverStyleBg, canvasBg),
+      press: resolveOpaqueLayer(pressStyleBg, canvasBg),
+      hoverStyleBg,
+      pressStyleBg,
+    };
+  };
+  const rowFg = () => {
+    const t = theme();
+    const bgs = interactionBgs();
+    const usesSheet = Boolean(props.selected && sidebarSelectedUsesSheet(t));
+    const raw = usesSheet
+      ? t.surfaces.sheet.foregrounds.text
+      : props.selected || t.terminal
+        ? t.surfaces.canvas.foregrounds.text
+        : t.surfaces.canvas.foregrounds.secondary;
+    return resolveReadableToneAcross(raw, [bgs.rest, bgs.hover, bgs.press], {
+      dark: darkBackground(bgs.rest),
+      highContrast: t.highContrast,
+    });
   };
   return (
     <Button
@@ -122,12 +136,8 @@ export function SidebarNavRow(props: {
         backgroundColor: 'transparent',
         ...(props.selected ? resolveSidebarSelectedRowStyle(theme()) : {}),
       }}
-      hoverStyle={{
-        backgroundColor: props.selected
-          ? theme().surfaces.canvas.states.selected
-          : theme().surfaces.canvas.states.hover,
-      }}
-      activeStyle={{ backgroundColor: theme().surfaces.canvas.states.press }}
+      hoverStyle={{ backgroundColor: interactionBgs().hoverStyleBg }}
+      activeStyle={{ backgroundColor: interactionBgs().pressStyleBg }}
       focusStyle={resolveFocusRingStyle(theme())}
       disabledStyle={resolveDisabledStyle(theme())}
     >

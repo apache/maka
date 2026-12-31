@@ -2088,24 +2088,69 @@ test('Wave 8 (PR 12) migrated Baka, Computer, Room, Palette & Quick surfaces mee
       }
     }
     const selRowStyle = resolveSidebarSelectedRowStyle(theme);
-    const selRowBg = sidebarSelectedUsesSheet(theme)
-      ? sheetBg
-      : resolveOpaqueLayer(selRowStyle.backgroundColor, canvasBg);
+    const usesSheet = sidebarSelectedUsesSheet(theme);
+    const selRowStates = usesSheet
+      ? [
+          sheetBg,
+          resolveOpaqueLayer(theme.surfaces.sheet.states.hover, sheetBg),
+          resolveOpaqueLayer(theme.surfaces.sheet.states.press, sheetBg),
+        ]
+      : [
+          resolveOpaqueLayer(selRowStyle.backgroundColor, canvasBg),
+          resolveOpaqueLayer(theme.surfaces.canvas.states.selected, canvasBg),
+          resolveOpaqueLayer(theme.surfaces.canvas.states.press, canvasBg),
+        ];
     const selRowFg = resolveReadableToneAcross(
-      sidebarSelectedUsesSheet(theme)
-        ? theme.surfaces.sheet.foregrounds.text
-        : theme.surfaces.canvas.foregrounds.text,
-      [
-        selRowBg,
-        resolveOpaqueLayer(theme.surfaces.canvas.states.selected, selRowBg),
-        resolveOpaqueLayer(theme.surfaces.canvas.states.press, selRowBg),
-      ],
-      { dark: darkBackground(selRowBg), highContrast: theme.highContrast },
+      usesSheet ? theme.surfaces.sheet.foregrounds.text : theme.surfaces.canvas.foregrounds.text,
+      selRowStates,
+      { dark: darkBackground(selRowStates[0]), highContrast: theme.highContrast },
     );
-    assert.ok(
-      contrast(selRowFg, selRowBg) >= minText,
-      `${label}: SidebarNavRow selected row contrast below ${minText}`,
-    );
+    for (const [stateName, bg] of [
+      ['rest', selRowStates[0]],
+      ['hover', selRowStates[1]],
+      ['press', selRowStates[2]],
+    ]) {
+      assert.ok(
+        contrast(selRowFg, bg) >= minText,
+        `${label}: SidebarNavRow selected ${stateName} contrast below ${minText}`,
+      );
+      if (entry.expectedCanvas && usesSheet) {
+        assert.notEqual(
+          bg.toLowerCase(),
+          entry.expectedCanvas.toLowerCase(),
+          `${label}: SidebarNavRow selected ${stateName} must not fall back to dark canvas`,
+        );
+      }
+    }
+
+    // 1b. ComputerSwitcher (sidebar=true) opaque surfaces.sheet rest/hover/press/open states
+    const switcherStates = [
+      ['rest', sheetBg],
+      ['hover', resolveOpaqueLayer(theme.surfaces.sheet.states.hover, sheetBg)],
+      ['press', resolveOpaqueLayer(theme.surfaces.sheet.states.press, sheetBg)],
+      ['open', resolveOpaqueLayer(theme.surfaces.sheet.states.selected, sheetBg)],
+    ];
+    const switcherBgs = switcherStates.map(([, bg]) => bg);
+    for (const roleName of ['text', 'secondary', 'muted']) {
+      const solved = resolveReadableToneAcross(
+        theme.surfaces.sheet.foregrounds[roleName],
+        switcherBgs,
+        { dark: darkBackground(sheetBg), highContrast: theme.highContrast },
+      );
+      for (const [stateName, bg] of switcherStates) {
+        assert.ok(
+          contrast(solved, bg) >= minText,
+          `${label}: ComputerSwitcher sidebar ${roleName} on ${stateName} below ${minText}`,
+        );
+        if (entry.expectedCanvas) {
+          assert.notEqual(
+            bg.toLowerCase(),
+            entry.expectedCanvas.toLowerCase(),
+            `${label}: ComputerSwitcher sidebar ${stateName} must stay opaque on sheet, not dark canvas`,
+          );
+        }
+      }
+    }
 
     // 2. BakaChoiceCard solid confirm fills (action & floating accent) + option description across states
     for (const [fillName, fill] of [

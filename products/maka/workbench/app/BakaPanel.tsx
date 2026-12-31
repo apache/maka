@@ -426,6 +426,17 @@ export function BakaPanel(props: {
             }}
           />
         </View>
+        <If when={!props.docked}>
+          <View
+            style={{
+              position: 'absolute',
+              top: (PANEL_HEADER_HEIGHT - COMPACT_HEADER_BUTTON_SIZE) / 2,
+              end: 4,
+            }}
+          >
+            <HeaderActionButton label={tr('Close')} icon="close" onPress={panel.close} />
+          </View>
+        </If>
       </If>
     </View>
   );

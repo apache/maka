@@ -793,22 +793,37 @@ export function ComputerSwitcher(props: {
     return 'globe' as const;
   };
 
+  const triggerBgs = () => {
+    const t = theme();
+    if (props.sidebar) {
+      const sheetBg = t.surfaces.sheet.background;
+      return {
+        rest: sheetBg,
+        hover: resolveOpaqueLayer(t.surfaces.sheet.states.hover, sheetBg),
+        press: resolveOpaqueLayer(t.surfaces.sheet.states.press, sheetBg),
+        open: resolveOpaqueLayer(t.surfaces.sheet.states.selected, sheetBg),
+      };
+    }
+    const panelBg = t.surfaces.panel.background;
+    const restBg = resolveOpaqueLayer(t.states.hover, panelBg);
+    return {
+      rest: restBg,
+      hover: resolveOpaqueLayer(t.surfaces.panel.states.hover, restBg),
+      press: resolveOpaqueLayer(t.surfaces.panel.states.press, restBg),
+      open: resolveOpaqueLayer(t.surfaces.panel.states.selected, panelBg),
+    };
+  };
+
   const triggerTone = (role: 'text' | 'secondary' | 'muted') => {
     const t = theme();
-    const hostBg = props.sidebar
-      ? t.surfaces.sheet.background
-      : resolveOpaqueLayer(t.states.hover, t.surfaces.panel.background);
-    const isDarkHost = darkBackground(hostBg);
-    return resolveReadableToneAcross(
-      t.colors[role],
-      [
-        hostBg,
-        resolveOpaqueLayer(t.states.hover, hostBg),
-        resolveOpaqueLayer(t.states.press, hostBg),
-        resolveOpaqueLayer(t.states.selected, hostBg),
-      ],
-      { dark: isDarkHost, highContrast: t.highContrast },
-    );
+    const bgs = triggerBgs();
+    const raw = props.sidebar
+      ? t.surfaces.sheet.foregrounds[role]
+      : t.surfaces.panel.foregrounds[role];
+    return resolveReadableToneAcross(raw, [bgs.rest, bgs.hover, bgs.press, bgs.open], {
+      dark: darkBackground(bgs.rest),
+      highContrast: t.highContrast,
+    });
   };
 
   return (
@@ -831,7 +846,7 @@ export function ComputerSwitcher(props: {
       }}
       trigger={
         <Button
-          emphasis="subtle"
+          emphasis="bare"
           testID={props.testID ?? 'computer-switcher'}
           accessibilityLabel={tr('{title} on {computer}', {
             title: props.title,
@@ -853,12 +868,10 @@ export function ComputerSwitcher(props: {
             justifyContent: 'flex-start',
             gap: 6,
             borderRadius: resolveThemeNominalRadius(theme(), CONTROL_RADIUS),
-            backgroundColor: open()
-              ? theme().states.selected
-              : props.sidebar
-                ? theme().surfaces.sheet.background
-                : theme().states.hover,
+            backgroundColor: open() ? triggerBgs().open : triggerBgs().rest,
           }}
+          hoverStyle={{ backgroundColor: triggerBgs().hover }}
+          activeStyle={{ backgroundColor: triggerBgs().press }}
           focusStyle={resolveFocusRingStyle(theme())}
           disabledStyle={resolveDisabledStyle(theme())}
         >

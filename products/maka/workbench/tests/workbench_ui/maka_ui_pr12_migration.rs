@@ -281,6 +281,36 @@ fn pr12_wave8_button_row_and_card_layouts_stay_within_bounds() {
         q_row.origin.x + q_row.size.width <= q_card.origin.x + q_card.size.width + px(0.5),
         "QuickRow must stay within Quick card right edge: card={q_card:?}, row={q_row:?}"
     );
+
+    // 4. BakaMemberStrip selected ('bare') and unselected ('quiet') pills keep identical 24px height
+    //    both before and after switching selection (zero height jump regression)
+    let m1_sel = "label:UI Reviewer · Working";
+    let m2_sel = "label:Rust Verifier on Linux Build Box · Waiting";
+    let m1_before = app.screen().layout(m1_sel).unwrap().unwrap().bounds;
+    let m2_before = app.screen().layout(m2_sel).unwrap().unwrap().bounds;
+    assert!(
+        (m1_before.size.height - px(24.0)).abs() <= px(0.5),
+        "Selected BakaMemberStrip pill must stay 24px tall: {m1_before:?}"
+    );
+    assert!(
+        (m2_before.size.height - px(24.0)).abs() <= px(0.5),
+        "Unselected BakaMemberStrip pill must stay 24px tall (no quiet minHeight inflation): {m2_before:?}"
+    );
+    app.press(m2_sel).unwrap();
+    app.wait_for(
+        "text:nav:conversations|mode:delegated|mem:worker-2|ch:0|q:q1|qran:0|rst:0|snew:0|wsl:0",
+    )
+    .unwrap();
+    let m1_after = app.screen().layout(m1_sel).unwrap().unwrap().bounds;
+    let m2_after = app.screen().layout(m2_sel).unwrap().unwrap().bounds;
+    assert!(
+        (m1_after.size.height - px(24.0)).abs() <= px(0.5),
+        "Deselected BakaMemberStrip pill must stay 24px tall after toggle: {m1_after:?}"
+    );
+    assert!(
+        (m2_after.size.height - px(24.0)).abs() <= px(0.5),
+        "Newly selected BakaMemberStrip pill must stay 24px tall after toggle: {m2_after:?}"
+    );
 }
 
 #[test]
