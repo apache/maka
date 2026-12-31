@@ -1631,6 +1631,14 @@ impl ApplicationHost {
         realtime::capabilities()
     }
 
+    pub fn realtime_cascade_supported(&self) -> bool {
+        realtime::cascade_supported()
+    }
+
+    pub fn realtime_tts_voices(&self) -> Vec<serde_json::Value> {
+        realtime::tts_voices()
+    }
+
     pub fn resolve_realtime_endpoint(&self, input: JsonValue) -> Result<String, String> {
         realtime::resolve_endpoint(input)
     }

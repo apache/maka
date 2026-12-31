@@ -77,6 +77,7 @@ function Fixture() {
             {realtime.state().userText ? 'text-on' : 'text-off'}
           </Text>
           <Text>editor-open:{editor() ? editor()!.kind : 'closed'}</Text>
+          <Text>pref-screen:{realtime.preferences().screen ? 'on' : 'off'}</Text>
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
             <View
               role="button"
@@ -99,6 +100,7 @@ function Fixture() {
               onPress={() => {
                 realtime.change({
                   enabled: true,
+                  callMode: 'realtime',
                   backend: 'gemini_live',
                   connectionId: 'conn-gemini',
                   screen: false,
@@ -107,6 +109,24 @@ function Fixture() {
               }}
             >
               <Text>Start unsupported call</Text>
+            </View>
+            <View
+              role="button"
+              accessibilityLabel="Start cascade call"
+              onPress={() => {
+                realtime.change({
+                  enabled: true,
+                  callMode: 'cascade',
+                  backend: 'gemini_live',
+                  connectionId: 'conn-gemini',
+                  screen: true,
+                  cascadeConnectionId: 'conn-openai',
+                  cascadeModel: 'gpt-4.1',
+                });
+                realtime.start(false);
+              }}
+            >
+              <Text>Start cascade call</Text>
             </View>
             <View
               role="button"

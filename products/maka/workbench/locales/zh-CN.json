@@ -5503,5 +5503,19 @@
   "No models were discovered from this endpoint. You can add a model manually.": "未从此端点自动发现模型，可手动添加模型。",
   "Optional path or WebSocket URL": "可选路径或 WebSocket 地址",
   "Realtime endpoint": "实时端点",
-  "Show all providers": "显示全部提供商"
+  "Show all providers": "显示全部提供商",
+  "Add a connection with an enabled text model.": "添加已启用文本模型的连接。",
+  "Checking local speech model…": "正在检查本地语音模型…",
+  "Choose a text model": "选择文本模型",
+  "Could not load text models.": "无法加载文本模型。",
+  "Download required ({size})": "需要下载（{size}）",
+  "Local speech recognition": "本地语音识别",
+  "Local voice pipeline": "本地语音管线",
+  "No text models available.": "没有可用的文本模型。",
+  "Not available on this device.": "此设备不可用。",
+  "Ready": "已就绪",
+  "Realtime voice model": "实时语音模型",
+  "System default": "系统默认",
+  "Text model": "文本模型",
+  "Voice mode": "语音模式"
 }

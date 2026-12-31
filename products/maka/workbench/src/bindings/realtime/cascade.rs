@@ -39,7 +39,7 @@ use maka_settings_native::dictation::{
     vad::{EndpointEvent, EndpointReason, EndpointTracker, VadConfig, VadDetector},
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     future::Future,
     pin::Pin,
     sync::{
@@ -867,6 +867,19 @@ mod macos_tts {
         error: *mut c_char,
     }
 
+    #[repr(C)]
+    struct MakaTtsVoiceInfo {
+        identifier: *mut c_char,
+        name: *mut c_char,
+        language: *mut c_char,
+    }
+
+    #[repr(C)]
+    struct MakaTtsVoiceList {
+        voices: *mut MakaTtsVoiceInfo,
+        count: usize,
+    }
+
     unsafe extern "C" {
         pub(super) fn maka_macos_pump_main_runloop_once(seconds: f64);
         fn maka_macos_tts_synthesize(
@@ -876,6 +889,64 @@ mod macos_tts {
             out_result: *mut MakaTtsSynthesisResult,
         ) -> c_int;
         fn maka_macos_tts_free_result(result: *mut MakaTtsSynthesisResult);
+        fn maka_macos_tts_list_voices(out_list: *mut MakaTtsVoiceList) -> c_int;
+        fn maka_macos_tts_free_voice_list(list: *mut MakaTtsVoiceList);
+        fn maka_macos_traditional_to_simplified(text_utf8: *const c_char) -> *mut c_char;
+        fn maka_macos_free_string(ptr: *mut c_char);
+    }
+
+    pub fn list_avspeech_voices() -> Vec<SystemTtsVoice> {
+        let mut raw = MakaTtsVoiceList {
+            voices: std::ptr::null_mut(),
+            count: 0,
+        };
+        let status = unsafe { maka_macos_tts_list_voices(&mut raw) };
+        let voices = if status == 0 && !raw.voices.is_null() && raw.count > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(raw.voices, raw.count) };
+            slice
+                .iter()
+                .filter_map(|item| {
+                    if item.identifier.is_null() || item.name.is_null() {
+                        return None;
+                    }
+                    let id = unsafe { CStr::from_ptr(item.identifier) }
+                        .to_string_lossy()
+                        .into_owned();
+                    let name = unsafe { CStr::from_ptr(item.name) }
+                        .to_string_lossy()
+                        .into_owned();
+                    let language = if item.language.is_null() {
+                        String::new()
+                    } else {
+                        unsafe { CStr::from_ptr(item.language) }
+                            .to_string_lossy()
+                            .into_owned()
+                    };
+                    Some(SystemTtsVoice { id, name, language })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        unsafe {
+            maka_macos_tts_free_voice_list(&mut raw);
+        }
+        voices
+    }
+
+    pub fn traditional_to_simplified_icu(text: &str) -> Option<String> {
+        let c_text = CString::new(text).ok()?;
+        let ptr = unsafe { maka_macos_traditional_to_simplified(c_text.as_ptr()) };
+        if ptr.is_null() {
+            return None;
+        }
+        let converted = unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe {
+            maka_macos_free_string(ptr);
+        }
+        Some(converted)
     }
 
     pub fn synthesize_avspeech_blocking(
@@ -966,10 +1037,196 @@ pub fn pump_macos_main_runloop_once(seconds: f64) {
     }
 }
 
+/// Metadata for an installed OS TTS voice exposed to Workbench settings.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemTtsVoice {
+    pub id: String,
+    pub name: String,
+    pub language: String,
+}
+
+/// Normalizes, deduplicates by ID, and deterministically sorts OS TTS voices by language then name.
+pub fn normalize_and_sort_tts_voices(voices: Vec<SystemTtsVoice>) -> Vec<SystemTtsVoice> {
+    let mut seen = HashSet::new();
+    let mut cleaned: Vec<SystemTtsVoice> = voices
+        .into_iter()
+        .filter_map(|voice| {
+            let id = voice.id.trim().to_owned();
+            let name = voice.name.trim().to_owned();
+            let language = voice.language.trim().to_owned();
+            if id.is_empty() || name.is_empty() || !seen.insert(id.clone()) {
+                return None;
+            }
+            Some(SystemTtsVoice { id, name, language })
+        })
+        .collect();
+    cleaned.sort_by(|a, b| {
+        a.language
+            .to_ascii_lowercase()
+            .cmp(&b.language.to_ascii_lowercase())
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    cleaned
+}
+
+/// Resolves a requested voice ID against the enumerated OS voices, returning `None` (system default
+/// fallback) when unspecified or unavailable.
+pub fn resolve_tts_voice_id<'a>(
+    requested: Option<&'a str>,
+    available: &[SystemTtsVoice],
+) -> Option<&'a str> {
+    let trimmed = requested.map(str::trim).filter(|id| !id.is_empty())?;
+    available
+        .iter()
+        .any(|voice| voice.id == trimmed)
+        .then_some(trimmed)
+}
+
+/// Returns `true` when this platform has a working local OS-native TTS pipeline for Cascade.
+pub const fn is_cascade_supported() -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// Detects an appropriate fallback TTS language tag when no valid explicit OS voice ID is selected.
+///
+/// - Hiragana/Katakana always routes to `ja-JP` (never `zh-CN`), even when Kanji is also present.
+/// - Hangul always routes to `ko-KR`.
+/// - Han ideographs without Kana/Hangul respect the active session locale (`ja*` -> `ja-JP`,
+///   `ko*` -> `ko-KR`, `zh-TW` -> `zh-TW`, `zh-HK`/`zh-MO` -> `zh-HK`, otherwise `zh-CN`).
+/// - All other scripts return `None` so the OS system default voice is used directly.
+pub fn detect_tts_fallback_language(text: &str, locale: Option<&str>) -> Option<&'static str> {
+    let mut has_kana = false;
+    let mut has_hangul = false;
+    let mut has_han = false;
+    for ch in text.chars() {
+        match ch {
+            '\u{3040}'..='\u{309F}'
+            | '\u{30A0}'..='\u{30FF}'
+            | '\u{31F0}'..='\u{31FF}'
+            | '\u{FF65}'..='\u{FF9F}' => {
+                has_kana = true;
+            }
+            '\u{AC00}'..='\u{D7AF}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' => {
+                has_hangul = true;
+            }
+            '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' => {
+                has_han = true;
+            }
+            _ => {}
+        }
+    }
+    if has_kana {
+        return Some("ja-JP");
+    }
+    if has_hangul {
+        return Some("ko-KR");
+    }
+    if has_han {
+        let normalized_locale = locale
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| v.to_ascii_lowercase().replace('_', "-"));
+        if let Some(loc) = normalized_locale.as_deref() {
+            let parts: Vec<&str> = loc.split('-').collect();
+            match parts.first().copied() {
+                Some("ja") => return Some("ja-JP"),
+                Some("ko") => return Some("ko-KR"),
+                Some("zh") => {
+                    if parts.iter().any(|p| matches!(*p, "tw")) {
+                        return Some("zh-TW");
+                    }
+                    if parts.iter().any(|p| matches!(*p, "hk" | "mo")) {
+                        return Some("zh-HK");
+                    }
+                    return Some("zh-CN");
+                }
+                _ => {}
+            }
+        }
+        return Some("zh-CN");
+    }
+    None
+}
+
+/// Resolves the effective OS TTS voice identifier or fallback language tag for synthesis.
+///
+/// Uses `resolve_tts_voice_id` against installed OS voices first; if unspecified or unavailable,
+/// falls back to `detect_tts_fallback_language` (or `None` for the OS system default voice).
+pub fn resolve_effective_tts_voice(
+    requested_voice_id: Option<&str>,
+    text: &str,
+    locale: Option<&str>,
+    available: &[SystemTtsVoice],
+) -> Option<String> {
+    if let Some(valid_id) = resolve_tts_voice_id(requested_voice_id, available) {
+        return Some(valid_id.to_owned());
+    }
+    detect_tts_fallback_language(text, locale).map(str::to_owned)
+}
+
+/// Enumerates installed OS TTS voices sorted by language and name.
+/// Non-macOS platforms gracefully return an empty list (System Default only).
+pub fn list_system_tts_voices() -> Vec<SystemTtsVoice> {
+    #[cfg(target_os = "macos")]
+    {
+        normalize_and_sort_tts_voices(macos_tts::list_avspeech_voices())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Returns `true` when the active UI locale expects Simplified Chinese (`zh-CN` / `zh-Hans` / `zh-SG`).
+/// Traditional Chinese locales (`zh-TW` / `zh-HK` / `zh-Hant`) and non-Chinese locales return `false`.
+pub fn should_normalize_simplified_chinese(locale: Option<&str>) -> bool {
+    let Some(raw) = locale.map(str::trim).filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    let normalized = raw.to_ascii_lowercase().replace('_', "-");
+    let mut parts = normalized.split('-');
+    if parts.next() != Some("zh") {
+        return false;
+    }
+    let rest: Vec<&str> = parts.collect();
+    if rest
+        .iter()
+        .any(|sub| matches!(*sub, "hant" | "tw" | "hk" | "mo"))
+    {
+        return false;
+    }
+    rest.iter().any(|sub| matches!(*sub, "hans" | "cn" | "sg"))
+}
+
+/// Normalizes ASR transcription text according to the active UI locale.
+/// Applies full Foundation ICU Traditional-to-Simplified conversion on macOS for `zh-CN` /
+/// `zh-Hans` locales and preserves Traditional characters for `zh-TW` / `zh-HK` and all other
+/// locales. Non-macOS platforms return the transcript unmodified until native OS conversion lands.
+pub fn normalize_asr_transcript_for_locale(text: &str, locale: Option<&str>) -> String {
+    if text.is_empty() || !should_normalize_simplified_chinese(locale) {
+        return text.to_owned();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_tts::traditional_to_simplified_icu(text).unwrap_or_else(|| text.to_owned())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        text.to_owned()
+    }
+}
+
 /// Platform OS-native TTS backend (macOS `AVSpeechSynthesizer` PCM; cleanly gated on other OSes).
 #[derive(Default)]
 pub struct SystemCascadeTts {
     pub voice_id: Option<String>,
+    pub locale: Option<String>,
 }
 
 impl CascadeTts for SystemCascadeTts {
@@ -978,7 +1235,8 @@ impl CascadeTts for SystemCascadeTts {
         text: String,
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<SynthesizedClause, String>> + Send + '_>> {
-        let voice_id = self.voice_id.clone();
+        let requested_voice_id = self.voice_id.clone();
+        let locale = self.locale.clone();
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Ok(SynthesizedClause {
@@ -990,9 +1248,16 @@ impl CascadeTts for SystemCascadeTts {
             #[cfg(target_os = "macos")]
             {
                 let handle = tokio::task::spawn_blocking(move || {
+                    let available = list_system_tts_voices();
+                    let effective_voice = resolve_effective_tts_voice(
+                        requested_voice_id.as_deref(),
+                        &text,
+                        locale.as_deref(),
+                        &available,
+                    );
                     macos_tts::synthesize_avspeech_blocking(
                         &text,
-                        voice_id.as_deref(),
+                        effective_voice.as_deref(),
                         CASCADE_OUTPUT_HZ,
                     )
                 });
@@ -1008,7 +1273,7 @@ impl CascadeTts for SystemCascadeTts {
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = (text, voice_id);
+                let _ = (text, requested_voice_id, locale);
                 Err("Local system TTS is currently supported on macOS only".to_owned())
             }
         })
@@ -1057,12 +1322,14 @@ pub async fn run_vad_asr_loop(
     barge_in_tx: mpsc::Sender<u64>,
     control_tx: mpsc::Sender<CascadeControl>,
     call_epoch: Instant,
+    locale: Option<String>,
     stop: CancellationToken,
 ) -> Result<(), String> {
     let (asr_tx, mut asr_rx) = mpsc::channel::<AsrJob>(16);
     let asr_stop = stop.clone();
     let asr_shared = Arc::clone(&shared);
     let asr_control_tx = control_tx.clone();
+    let asr_locale = locale;
     let asr_worker = tokio::spawn(async move {
         while let Some(job) = tokio::select! {
             biased;
@@ -1074,7 +1341,9 @@ pub async fn run_vad_asr_loop(
                     if asr_stop.is_cancelled() {
                         break;
                     }
-                    let trimmed = text.trim().to_owned();
+                    let normalized =
+                        normalize_asr_transcript_for_locale(&text, asr_locale.as_deref());
+                    let trimmed = normalized.trim().to_owned();
                     if trimmed.is_empty() {
                         continue;
                     }
@@ -1731,6 +2000,7 @@ mod tests {
             barge_in_tx,
             control_tx,
             Instant::now(),
+            None,
             stop.clone(),
         ));
 
@@ -1823,6 +2093,7 @@ mod tests {
             barge_in_tx,
             control_tx,
             Instant::now(),
+            None,
             stop.clone(),
         ));
 
@@ -1901,6 +2172,7 @@ mod tests {
             barge_in_tx,
             control_tx,
             Instant::now(),
+            None,
             stop.clone(),
         ));
 
@@ -2104,5 +2376,281 @@ mod tests {
         shared.close_clause_queue();
         stop.cancel();
         tts_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn tts_voice_normalization_sorts_by_language_and_name_and_deduplicates() {
+        let sorted = normalize_and_sort_tts_voices(vec![
+            SystemTtsVoice {
+                id: "com.apple.voice.zh.Tingting".into(),
+                name: "Tingting".into(),
+                language: "zh-CN".into(),
+            },
+            SystemTtsVoice {
+                id: "com.apple.voice.en.Samantha".into(),
+                name: "Samantha".into(),
+                language: "en-US".into(),
+            },
+            SystemTtsVoice {
+                id: "com.apple.voice.en.Alex".into(),
+                name: " Alex ".into(),
+                language: " en-US ".into(),
+            },
+            SystemTtsVoice {
+                id: "com.apple.voice.en.Alex".into(),
+                name: "Duplicate".into(),
+                language: "en-US".into(),
+            },
+            SystemTtsVoice {
+                id: "   ".into(),
+                name: "BlankId".into(),
+                language: "en-US".into(),
+            },
+        ]);
+        assert_eq!(
+            sorted,
+            vec![
+                SystemTtsVoice {
+                    id: "com.apple.voice.en.Alex".into(),
+                    name: "Alex".into(),
+                    language: "en-US".into(),
+                },
+                SystemTtsVoice {
+                    id: "com.apple.voice.en.Samantha".into(),
+                    name: "Samantha".into(),
+                    language: "en-US".into(),
+                },
+                SystemTtsVoice {
+                    id: "com.apple.voice.zh.Tingting".into(),
+                    name: "Tingting".into(),
+                    language: "zh-CN".into(),
+                },
+            ]
+        );
+        assert_eq!(
+            resolve_tts_voice_id(Some(" com.apple.voice.zh.Tingting "), &sorted),
+            Some("com.apple.voice.zh.Tingting")
+        );
+        assert_eq!(resolve_tts_voice_id(Some("missing-voice"), &sorted), None);
+        assert_eq!(resolve_tts_voice_id(Some("   "), &sorted), None);
+        assert_eq!(resolve_tts_voice_id(None, &sorted), None);
+    }
+
+    #[test]
+    fn locale_simplified_chinese_detection_matches_zh_cn_and_zh_hans_only() {
+        assert!(should_normalize_simplified_chinese(Some("zh-CN")));
+        assert!(should_normalize_simplified_chinese(Some("zh_CN")));
+        assert!(should_normalize_simplified_chinese(Some("zh-Hans")));
+        assert!(should_normalize_simplified_chinese(Some("zh-Hans-CN")));
+        assert!(should_normalize_simplified_chinese(Some("zh-SG")));
+        assert!(!should_normalize_simplified_chinese(Some("zh-TW")));
+        assert!(!should_normalize_simplified_chinese(Some("zh-HK")));
+        assert!(!should_normalize_simplified_chinese(Some("zh-Hant")));
+        assert!(!should_normalize_simplified_chinese(Some("zh-Hant-TW")));
+        assert!(!should_normalize_simplified_chinese(Some("en")));
+        assert!(!should_normalize_simplified_chinese(Some("en-US")));
+        assert!(!should_normalize_simplified_chinese(Some("ja")));
+        assert!(!should_normalize_simplified_chinese(None));
+        assert!(!should_normalize_simplified_chinese(Some("")));
+    }
+
+    #[test]
+    fn effective_tts_voice_never_routes_japanese_to_zh_cn_on_default_or_invalid_voice() {
+        let voices = vec![
+            SystemTtsVoice {
+                id: "com.apple.voice.compact.en-US.Samantha".into(),
+                name: "Samantha".into(),
+                language: "en-US".into(),
+            },
+            SystemTtsVoice {
+                id: "com.apple.voice.compact.ja-JP.Kyoko".into(),
+                name: "Kyoko".into(),
+                language: "ja-JP".into(),
+            },
+            SystemTtsVoice {
+                id: "com.apple.voice.compact.zh-CN.Tingting".into(),
+                name: "Tingting".into(),
+                language: "zh-CN".into(),
+            },
+        ];
+
+        // Japanese with Kanji + Hiragana + full-width punctuation must route to ja-JP, never zh-CN.
+        assert_eq!(
+            resolve_effective_tts_voice(None, "明日は晴れです。", Some("zh-CN"), &voices),
+            Some("ja-JP".into())
+        );
+        assert_eq!(
+            resolve_effective_tts_voice(
+                Some("com.maka.nonexistent.voice"),
+                "明日は晴れです。",
+                Some("zh-CN"),
+                &voices
+            ),
+            Some("ja-JP".into())
+        );
+        // Pure Kanji in a Japanese UI locale also routes to ja-JP.
+        assert_eq!(
+            resolve_effective_tts_voice(None, "東京駅", Some("ja"), &voices),
+            Some("ja-JP".into())
+        );
+        // Korean routes to ko-KR.
+        assert_eq!(
+            resolve_effective_tts_voice(None, "안녕하세요.", Some("zh-CN"), &voices),
+            Some("ko-KR".into())
+        );
+        // Pure Chinese respects Traditional/Simplified session locales.
+        assert_eq!(
+            resolve_effective_tts_voice(None, "你好世界", Some("zh-TW"), &voices),
+            Some("zh-TW".into())
+        );
+        assert_eq!(
+            resolve_effective_tts_voice(None, "你好世界", Some("zh-HK"), &voices),
+            Some("zh-HK".into())
+        );
+        assert_eq!(
+            resolve_effective_tts_voice(None, "你好世界", Some("zh-CN"), &voices),
+            Some("zh-CN".into())
+        );
+        // English and punctuation-only text use system default (None).
+        assert_eq!(
+            resolve_effective_tts_voice(None, "Hello world.", Some("zh-CN"), &voices),
+            None
+        );
+        assert_eq!(
+            resolve_effective_tts_voice(
+                Some("com.maka.nonexistent.voice"),
+                "Hello world.",
+                Some("en"),
+                &voices
+            ),
+            None
+        );
+        // Explicit valid voice ID is strictly honored.
+        assert_eq!(
+            resolve_effective_tts_voice(
+                Some("com.apple.voice.compact.zh-CN.Tingting"),
+                "明日は晴れです。",
+                Some("ja"),
+                &voices
+            ),
+            Some("com.apple.voice.compact.zh-CN.Tingting".into())
+        );
+    }
+
+    #[test]
+    fn asr_transcript_normalizes_traditional_to_simplified_by_locale() {
+        let trad = "請幫我買兩張機票，請問電腦語音識別測試結果";
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                normalize_asr_transcript_for_locale(trad, Some("zh-CN")),
+                "请帮我买两张机票，请问电脑语音识别测试结果"
+            );
+            assert_eq!(
+                normalize_asr_transcript_for_locale(trad, Some("zh-Hans")),
+                "请帮我买两张机票，请问电脑语音识别测试结果"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(
+                normalize_asr_transcript_for_locale(trad, Some("zh-CN")),
+                trad
+            );
+        }
+        assert_eq!(
+            normalize_asr_transcript_for_locale(trad, Some("zh-TW")),
+            trad
+        );
+        assert_eq!(
+            normalize_asr_transcript_for_locale(trad, Some("zh-HK")),
+            trad
+        );
+        assert_eq!(
+            normalize_asr_transcript_for_locale("Hello world 123", Some("zh-CN")),
+            "Hello world 123"
+        );
+    }
+
+    #[tokio::test]
+    async fn vad_asr_loop_normalizes_transcript_only_for_simplified_locales() {
+        struct FixedAsr(&'static str);
+        impl CascadeAsr for FixedAsr {
+            fn transcribe_pcm16(
+                &self,
+                _samples: Vec<i16>,
+                _cancel: CancellationToken,
+            ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
+                let text = self.0.to_owned();
+                Box::pin(async move { Ok(text) })
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        let expected_zh_cn = "请问电脑语音识别";
+        #[cfg(not(target_os = "macos"))]
+        let expected_zh_cn = "請問電腦語音識別";
+
+        for (locale, expected) in [
+            (Some("zh-CN".to_owned()), expected_zh_cn),
+            (Some("zh-TW".to_owned()), "請問電腦語音識別"),
+        ] {
+            let stop = CancellationToken::new();
+            let shared = Arc::new(CascadeSharedState::new(stop.clone()));
+            let detector: Box<dyn VadDetector> = Box::new(AmplitudeVad);
+            let tracker =
+                EndpointTracker::new(cascade_vad_config(), detector).expect("endpoint tracker");
+            let (mic_tx, mic_rx) = mpsc::channel(64);
+            let (barge_in_tx, _barge_in_rx) = mpsc::channel(8);
+            let (control_tx, mut control_rx) = mpsc::channel(8);
+            let task = tokio::spawn(run_vad_asr_loop(
+                mic_rx,
+                tracker,
+                Arc::new(FixedAsr("請問電腦語音識別")),
+                Arc::clone(&shared),
+                barge_in_tx,
+                control_tx,
+                Instant::now(),
+                locale,
+                stop.clone(),
+            ));
+
+            let mut offset_ms = 0u64;
+            for _ in 0..10 {
+                offset_ms += 20;
+                mic_tx
+                    .send(CascadeMicFrame {
+                        offset_ms,
+                        samples: [1200; FRAME_SAMPLES],
+                        muted: false,
+                        playing: false,
+                    })
+                    .await
+                    .unwrap();
+            }
+            for _ in 0..35 {
+                offset_ms += 20;
+                mic_tx
+                    .send(CascadeMicFrame {
+                        offset_ms,
+                        samples: [0; FRAME_SAMPLES],
+                        muted: false,
+                        playing: false,
+                    })
+                    .await
+                    .unwrap();
+            }
+            let evt = tokio::time::timeout(std::time::Duration::from_secs(2), control_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match evt {
+                CascadeControl::UserUtterance { text, .. } => assert_eq!(text, expected),
+                other => panic!("expected UserUtterance, got {other:?}"),
+            }
+            stop.cancel();
+            drop(mic_tx);
+            task.await.unwrap().unwrap();
+        }
     }
 }

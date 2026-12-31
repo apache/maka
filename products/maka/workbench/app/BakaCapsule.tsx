@@ -198,14 +198,17 @@ function CallButton(props: { label: string; icon: IconName; disabled?: boolean; 
 
 function CallControls(props: { onType?: (() => void) | undefined }) {
   const calling = () => live.session() === 'call';
+  const isCascade = () => live.callMode() === 'cascade';
   const caps = capabilities();
   const sharing = computed(() => live.state().screen);
+  const showScreen = computed(() => !isCascade() && caps[live.preferences().backend].vision);
   const showType = computed(
     () =>
       calling() &&
       !!props.onType &&
       (live.state().userText ||
-        (live.state().phase === 'connecting' && caps[live.preferences().backend].userText)),
+        (live.state().phase === 'connecting' &&
+          (isCascade() || caps[live.preferences().backend].userText))),
   );
   return (
     <View focusable={false} style={{ flexDirection: 'row', gap: 4 }}>
@@ -216,7 +219,7 @@ function CallControls(props: { onType?: (() => void) | undefined }) {
           disabled={live.state().phase === 'connecting'}
           onPress={live.mute}
         />
-        <If when={caps[live.preferences().backend].vision}>
+        <If when={showScreen()}>
           <CallButton
             label={sharing() ? tr('Stop sharing screen') : tr('Share screen')}
             icon={sharing() ? 'eye' : 'eyeOff'}

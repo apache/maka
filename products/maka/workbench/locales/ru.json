@@ -5503,5 +5503,19 @@
   "No models were discovered from this endpoint. You can add a model manually.": "Не удалось автоматически получить модели с этого адреса. Вы можете добавить модель вручную.",
   "Optional path or WebSocket URL": "Необязательный путь или URL WebSocket",
   "Realtime endpoint": "Адрес реального времени",
-  "Show all providers": "Показать всех провайдеров"
+  "Show all providers": "Показать всех провайдеров",
+  "Add a connection with an enabled text model.": "Добавьте подключение с включённой текстовой моделью.",
+  "Checking local speech model…": "Проверка локальной речевой модели…",
+  "Choose a text model": "Выберите текстовую модель",
+  "Could not load text models.": "Не удалось загрузить текстовые модели.",
+  "Download required ({size})": "Требуется загрузка ({size})",
+  "Local speech recognition": "Локальное распознавание речи",
+  "Local voice pipeline": "Локальный голосовой конвейер",
+  "No text models available.": "Нет доступных текстовых моделей.",
+  "Not available on this device.": "Недоступно на этом устройстве.",
+  "Ready": "Готово",
+  "Realtime voice model": "Голосовая модель реального времени",
+  "System default": "По умолчанию в системе",
+  "Text model": "Текстовая модель",
+  "Voice mode": "Голосовой режим"
 }
