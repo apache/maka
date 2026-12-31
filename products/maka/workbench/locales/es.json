@@ -5503,5 +5503,19 @@
   "No models were discovered from this endpoint. You can add a model manually.": "No se detectaron modelos automáticamente en este punto de conexión. Puedes añadir un modelo manualmente.",
   "Optional path or WebSocket URL": "Ruta opcional o URL de WebSocket",
   "Realtime endpoint": "Punto de conexión en tiempo real",
-  "Show all providers": "Mostrar todos los proveedores"
+  "Show all providers": "Mostrar todos los proveedores",
+  "Add a connection with an enabled text model.": "Agrega una conexión con un modelo de texto habilitado.",
+  "Checking local speech model…": "Comprobando modelo de voz local…",
+  "Choose a text model": "Elegir un modelo de texto",
+  "Could not load text models.": "No se pudieron cargar los modelos de texto.",
+  "Download required ({size})": "Descarga necesaria ({size})",
+  "Local speech recognition": "Reconocimiento de voz local",
+  "Local voice pipeline": "Canal de voz local",
+  "No text models available.": "No hay modelos de texto disponibles.",
+  "Not available on this device.": "No disponible en este dispositivo.",
+  "Ready": "Listo",
+  "Realtime voice model": "Modelo de voz en tiempo real",
+  "System default": "Predeterminada del sistema",
+  "Text model": "Modelo de texto",
+  "Voice mode": "Modo de voz"
 }

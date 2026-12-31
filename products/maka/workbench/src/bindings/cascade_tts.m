@@ -499,3 +499,92 @@ void maka_macos_tts_free_result(MakaTtsSynthesisResult *result) {
     free(result->error);
     memset(result, 0, sizeof(*result));
 }
+
+typedef struct {
+    char *identifier;
+    char *name;
+    char *language;
+} MakaTtsVoiceInfo;
+
+typedef struct {
+    MakaTtsVoiceInfo *voices;
+    size_t count;
+} MakaTtsVoiceList;
+
+int maka_macos_tts_list_voices(MakaTtsVoiceList *out_list) {
+    if (!out_list) {
+        return -1;
+    }
+    memset(out_list, 0, sizeof(*out_list));
+    @autoreleasepool {
+        NSArray<AVSpeechSynthesisVoice *> *voices = [AVSpeechSynthesisVoice speechVoices];
+        NSUInteger total = voices.count;
+        if (total == 0) {
+            return 0;
+        }
+        MakaTtsVoiceInfo *items = (MakaTtsVoiceInfo *)calloc(total, sizeof(MakaTtsVoiceInfo));
+        if (!items) {
+            return -1;
+        }
+        size_t written = 0;
+        for (AVSpeechSynthesisVoice *voice in voices) {
+            const char *ident = voice.identifier.UTF8String;
+            const char *name = voice.name.UTF8String;
+            const char *lang = voice.language.UTF8String;
+            if (!ident || ident[0] == '\0' || !name || name[0] == '\0') {
+                continue;
+            }
+            items[written].identifier = maka_tts_strdup(ident);
+            items[written].name = maka_tts_strdup(name);
+            items[written].language = maka_tts_strdup(lang ? lang : "");
+            if (!items[written].identifier || !items[written].name || !items[written].language) {
+                free(items[written].identifier);
+                free(items[written].name);
+                free(items[written].language);
+                items[written].identifier = NULL;
+                items[written].name = NULL;
+                items[written].language = NULL;
+                continue;
+            }
+            written += 1;
+        }
+        out_list->voices = items;
+        out_list->count = written;
+    }
+    return 0;
+}
+
+void maka_macos_tts_free_voice_list(MakaTtsVoiceList *list) {
+    if (!list) {
+        return;
+    }
+    if (list->voices) {
+        for (size_t i = 0; i < list->count; i++) {
+            free(list->voices[i].identifier);
+            free(list->voices[i].name);
+            free(list->voices[i].language);
+        }
+        free(list->voices);
+    }
+    memset(list, 0, sizeof(*list));
+}
+
+char *maka_macos_traditional_to_simplified(const char *text_utf8) {
+    if (!text_utf8) {
+        return NULL;
+    }
+    @autoreleasepool {
+        NSString *input = [NSString stringWithUTF8String:text_utf8];
+        if (!input) {
+            return NULL;
+        }
+        NSString *converted =
+            [input stringByApplyingTransform:@"Traditional-Simplified" reverse:NO];
+        NSString *result = converted ? converted : input;
+        return maka_tts_strdup(result.UTF8String);
+    }
+}
+
+void maka_macos_free_string(char *ptr) {
+    free(ptr);
+}

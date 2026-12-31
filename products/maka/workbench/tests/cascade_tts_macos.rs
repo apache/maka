@@ -27,7 +27,8 @@
 fn main() {
     use maka_workbench::bindings::cascade::{
         CASCADE_OUTPUT_HZ, CascadeTts, SynthesizedClauseMeta, SystemCascadeTts,
-        compute_aligned_prefix, pump_macos_main_runloop_once, synthesize_macos_avspeech_blocking,
+        compute_aligned_prefix, list_system_tts_voices, pump_macos_main_runloop_once,
+        synthesize_macos_avspeech_blocking,
     };
     use std::sync::{
         Arc,
@@ -51,6 +52,31 @@ fn main() {
         "PlaybackQueue clears buffered audio in microseconds when interrupted.",
     ];
 
+    // 0. Enumerate installed macOS AVSpeechSynthesisVoice catalog.
+    let voices = list_system_tts_voices();
+    assert!(
+        !voices.is_empty(),
+        "expected macOS AVSpeechSynthesisVoice::speechVoices to return installed voices"
+    );
+    for pair in voices.windows(2) {
+        let a = (
+            pair[0].language.to_ascii_lowercase(),
+            pair[0].name.to_ascii_lowercase(),
+            pair[0].id.as_str(),
+        );
+        let b = (
+            pair[1].language.to_ascii_lowercase(),
+            pair[1].name.to_ascii_lowercase(),
+            pair[1].id.as_str(),
+        );
+        assert!(a <= b, "voices should be sorted by language/name: {pair:?}");
+    }
+    let selected_en_voice = voices
+        .iter()
+        .find(|voice| voice.language.to_ascii_lowercase().starts_with("en"))
+        .or_else(|| voices.first())
+        .map(|voice| voice.id.clone());
+
     // 1. Direct main-thread synthesis (also warms up the shared AVSpeechSynthesizer).
     let cold_start = Instant::now();
     let warm = synthesize_macos_avspeech_blocking(samples[0], None, CASCADE_OUTPUT_HZ)
@@ -60,6 +86,29 @@ fn main() {
     assert!(!warm.pcm.is_empty(), "expected non-empty PCM output");
     let warm_peak = warm.pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
     assert!(warm_peak > 0, "expected audible non-zero PCM waveform");
+    if let Some(voice_id) = selected_en_voice.as_deref() {
+        let with_voice = synthesize_macos_avspeech_blocking(
+            "Hello from selected voice.",
+            Some(voice_id),
+            CASCADE_OUTPUT_HZ,
+        )
+        .expect("synthesis with an enumerated AVSpeechSynthesisVoice should succeed");
+        assert!(
+            !with_voice.pcm.is_empty(),
+            "expected non-empty PCM for explicit voice"
+        );
+    }
+    let fallback_voice = synthesize_macos_avspeech_blocking(
+        "Fallback voice check.",
+        Some("com.maka.nonexistent.voice.id"),
+        CASCADE_OUTPUT_HZ,
+    )
+    .expect("unavailable voice ID should gracefully fall back to system default");
+    assert!(
+        !fallback_voice.pcm.is_empty(),
+        "expected non-empty PCM when falling back to system default voice"
+    );
+
     let warm_audio_ms = (warm.pcm.len() as u64) * 1000 / u64::from(warm.sample_rate);
     eprintln!(
         "[macos_tts_probe:cold_main] text_len={} synth_ms={} audio_ms={} boundaries={}",

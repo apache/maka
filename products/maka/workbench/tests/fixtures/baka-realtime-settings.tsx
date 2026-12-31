@@ -104,6 +104,17 @@ function Fixture() {
       if (id) pendingSaved?.(id);
     }),
   );
+  cleanup(
+    shell.on('fixture.setLocale', (payload: unknown) => {
+      const locale = (payload as { locale?: string })?.locale;
+      if (locale) currentLocale.set(locale);
+    }),
+  );
+  cleanup(
+    shell.on('fixture.startCall', () => {
+      realtime.start(false);
+    }),
+  );
   const input: SettingsPageInput = {
     settings: {
       attach: () => () => {},
@@ -128,6 +139,11 @@ function Fixture() {
         <Text>
           {() =>
             `fired:call=${callTriggers()},launcher=${launcherTriggers()},typing=${typingTriggers()}`
+          }
+        </Text>
+        <Text>
+          {() =>
+            `mode:${realtime.preferences().callMode}|cascade:${realtime.preferences().cascadeConnectionId ?? 'none'}/${realtime.preferences().cascadeModel ?? 'none'}|voice:${realtime.preferences().cascadeVoice ?? 'default'}`
           }
         </Text>
         <If when={!!opened()}>

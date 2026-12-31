@@ -49507,6 +49507,12 @@ export const contracts: {
               endpoint: {
                 type: ['string', 'null'],
               },
+              voice: {
+                type: ['string', 'null'],
+              },
+              locale: {
+                type: ['string', 'null'],
+              },
               screen: {
                 type: 'boolean',
               },

@@ -7679,6 +7679,8 @@ export interface ServiceMethods {
         connectionId?: string | null;
         model?: string | null;
         endpoint?: string | null;
+        voice?: string | null;
+        locale?: string | null;
         screen: boolean;
         test: boolean;
       };

@@ -1464,6 +1464,8 @@ mod tests {
             connection_id: None,
             model: Some("gpt-5".into()),
             endpoint: None,
+            voice: None,
+            locale: None,
             screen: false,
             test: false,
         };
@@ -1475,6 +1477,8 @@ mod tests {
             connection_id: Some("conn-1".into()),
             model: Some("   ".into()),
             endpoint: None,
+            voice: None,
+            locale: None,
             screen: false,
             test: false,
         };
@@ -1486,6 +1490,8 @@ mod tests {
             connection_id: Some("conn-1".into()),
             model: Some("claude-sonnet".into()),
             endpoint: None,
+            voice: Some("com.apple.voice.compact.zh-CN.Tingting".into()),
+            locale: Some("zh-CN".into()),
             screen: true,
             test: false,
         };

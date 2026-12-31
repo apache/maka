@@ -63,6 +63,13 @@ pub struct DeviceSession {
 pub type DeviceRunner =
     fn(DeviceSession) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
+pub(super) fn tts_voices() -> Vec<Value> {
+    cascade::list_system_tts_voices()
+        .into_iter()
+        .map(|voice| json!(voice))
+        .collect()
+}
+
 pub(super) fn capabilities() -> Value {
     use RealtimeProtocol::*;
     let mut all = json!({});
@@ -445,7 +452,19 @@ async fn run(
         let (barge_in_tx, barge_in_rx) = mpsc::channel(8);
         let (control_tx, control_rx) = mpsc::channel(32);
         let asr: Arc<dyn cascade::CascadeAsr> = Arc::new(asr);
-        let tts: Arc<dyn cascade::CascadeTts> = Arc::new(cascade::SystemCascadeTts::default());
+        let voice_id = config
+            .voice
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let asr_locale = config
+            .locale
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let tts: Arc<dyn cascade::CascadeTts> = Arc::new(cascade::SystemCascadeTts { voice_id });
         (
             Some(CascadeDevice {
                 mic_frames: mic_tx,
@@ -465,6 +484,7 @@ async fn run(
                 barge_in_tx,
                 control_tx.clone(),
                 call_epoch,
+                asr_locale,
             )),
             Some((tts, shared, event_tx.clone(), control_tx)),
         )
@@ -493,7 +513,7 @@ async fn run(
         result
     };
     let cascade_vad_asr = async {
-        let Some((mic_rx, tracker, asr, shared, barge_in_tx, control_tx, call_epoch)) =
+        let Some((mic_rx, tracker, asr, shared, barge_in_tx, control_tx, call_epoch, asr_locale)) =
             cascade_vad_setup
         else {
             return Ok::<_, String>(());
@@ -506,6 +526,7 @@ async fn run(
             barge_in_tx,
             control_tx,
             call_epoch,
+            asr_locale,
             stop.clone(),
         )
         .await;

@@ -31,6 +31,8 @@ use serde_json::{Value, json};
 struct BakaRealtimeSettingsHost {
     session: Value,
     extra_minicpm: bool,
+    asr_installed: bool,
+    started_calls: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
 }
 
 #[nsh_core::element::class]
@@ -49,7 +51,136 @@ impl BakaRealtimeSettingsHost {
         "test-baka-realtime:".into()
     }
 
+    pub fn realtime_tts_voices(&self) -> Vec<Value> {
+        vec![
+            json!({
+                "id": "com.apple.voice.compact.en-US.Samantha",
+                "name": "Samantha",
+                "language": "en-US"
+            }),
+            json!({
+                "id": "com.apple.voice.compact.zh-CN.Tingting",
+                "name": "Tingting",
+                "language": "zh-CN"
+            }),
+        ]
+    }
+
+    pub fn start_realtime(&self, input: Value) {
+        self.started_calls.lock().unwrap().push(input);
+    }
+
+    pub fn stop_realtime(&self) {}
+
+    pub fn next_realtime(&self) -> Value {
+        json!({
+            "phase": "idle",
+            "level": 0.0,
+            "latencyMs": null,
+            "screen": false,
+            "userText": true,
+            "caption": "",
+            "error": null
+        })
+    }
+
     pub fn query(&self, endpoint: String, method: String, input: Value) -> Value {
+        if endpoint == "management" && method == "instances" {
+            return json!({ "instances": [], "next": null });
+        }
+        if endpoint == "settings" && method == "models" {
+            return json!({
+                "kind": "ready",
+                "revision": 1,
+                "next": null,
+                "defaultModel": null,
+                "choices": [
+                    {
+                        "selection": { "connectionId": "openai-main", "modelId": "gpt-4.1" },
+                        "label": "GPT-4.1",
+                        "connectionName": "OpenAI",
+                        "providerId": "openai"
+                    },
+                    {
+                        "selection": { "connectionId": "anthropic-main", "modelId": "claude-sonnet-4" },
+                        "label": "Claude Sonnet 4",
+                        "connectionName": "Anthropic",
+                        "providerId": "anthropic"
+                    }
+                ]
+            });
+        }
+        if endpoint == "settings" && method == "voiceAssetsStatus" {
+            let state = if self.asr_installed {
+                "installed"
+            } else {
+                "not_installed"
+            };
+            let verified = self.asr_installed;
+            let bytes = |expected: u64| if self.asr_installed { expected } else { 0 };
+            return json!({
+                "assetsDir": "/tmp/voice-assets",
+                "totalDiskBytes": if self.asr_installed { 620_000_000u64 } else { 0u64 },
+                "installedBytes": if self.asr_installed { 620_000_000u64 } else { 0u64 },
+                "stagingBytes": 0u64,
+                "ortRuntime": { "state": "not_installed", "ready": false, "source": "none" },
+                "qwen3Acceleration": "metal",
+                "assets": [
+                    {
+                        "id": "qwen3-asr-0.6b-config",
+                        "kind": "asr_model",
+                        "displayName": "Qwen3-ASR 0.6B Config",
+                        "version": "v1",
+                        "license": "Apache-2.0",
+                        "expectedBytes": 2_255u64,
+                        "installedBytes": bytes(2_255),
+                        "downloadedBytes": bytes(2_255),
+                        "state": state,
+                        "verified": verified,
+                        "error": null
+                    },
+                    {
+                        "id": "qwen3-asr-0.6b-vocab",
+                        "kind": "asr_model",
+                        "displayName": "Qwen3-ASR 0.6B Vocab",
+                        "version": "v1",
+                        "license": "Apache-2.0",
+                        "expectedBytes": 2_776_833u64,
+                        "installedBytes": bytes(2_776_833),
+                        "downloadedBytes": bytes(2_776_833),
+                        "state": state,
+                        "verified": verified,
+                        "error": null
+                    },
+                    {
+                        "id": "qwen3-asr-0.6b-merges",
+                        "kind": "asr_model",
+                        "displayName": "Qwen3-ASR 0.6B Merges",
+                        "version": "v1",
+                        "license": "Apache-2.0",
+                        "expectedBytes": 1_671_853u64,
+                        "installedBytes": bytes(1_671_853),
+                        "downloadedBytes": bytes(1_671_853),
+                        "state": state,
+                        "verified": verified,
+                        "error": null
+                    },
+                    {
+                        "id": "qwen3-asr-0.6b-weights",
+                        "kind": "asr_model",
+                        "displayName": "Qwen3-ASR 0.6B Weights",
+                        "version": "v1",
+                        "license": "Apache-2.0",
+                        "expectedBytes": 615_000_000u64,
+                        "installedBytes": bytes(615_000_000),
+                        "downloadedBytes": bytes(615_000_000),
+                        "state": state,
+                        "verified": verified,
+                        "error": null
+                    }
+                ]
+            });
+        }
         assert_eq!(endpoint, "agent");
         if method == "realtimeConnections" {
             return match input["backend"].as_str().unwrap() {
@@ -120,11 +251,25 @@ fn baka_realtime_settings_app() -> nsh_testing::Headless {
 }
 
 fn baka_realtime_settings_app_with(extra_minicpm: bool) -> nsh_testing::Headless {
+    baka_realtime_settings_app_cascade(extra_minicpm, true).0
+}
+
+fn baka_realtime_settings_app_cascade(
+    extra_minicpm: bool,
+    asr_installed: bool,
+) -> (
+    nsh_testing::Headless,
+    std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+) {
+    let started_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let started_for_host = std::sync::Arc::clone(&started_calls);
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut registry = maka_workbench::bindings::ui_registry();
     registry.value("host", move || {
         Instance::new(BakaRealtimeSettingsHost {
             extra_minicpm,
+            asr_installed,
+            started_calls: std::sync::Arc::clone(&started_for_host),
             session: json!({
                 "id":"baka","kind":"agent","title":"Baka","labels":["work"],"revision":4,
                 "backend":{"kind":"executor","selection":{"executor":"external","settings":{"runtime":"codex"}}},
@@ -160,7 +305,7 @@ fn baka_realtime_settings_app_with(extra_minicpm: bool) -> nsh_testing::Headless
         ui_sets: sets,
         ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
     };
-    nsh_testing::Headless::start(config).unwrap()
+    (nsh_testing::Headless::start(config).unwrap(), started_calls)
 }
 
 #[test]
@@ -1138,4 +1283,91 @@ fn realtime_settings_e2e_jump_filter_auto_return_and_cancel_clears_intent() {
     app.press("text:Add connection").unwrap();
     app.wait_for("text:Google Gemini").unwrap();
     assert!(!app.shows("Compatible with MiniCPM-o"));
+}
+
+#[test]
+fn local_voice_pipeline_switches_controls_opens_general_connections_and_starts_with_voice_locale() {
+    let (mut app, started_calls) = baka_realtime_settings_app_cascade(false, true);
+    app.wait_for("text:Quick typing").unwrap();
+    app.press("text:Live interaction").unwrap();
+
+    // Default mode is Realtime voice model: Protocol + screen/desktop controls are shown.
+    app.wait_for("text:Voice mode").unwrap();
+    app.wait_for("text:Realtime voice model").unwrap();
+    app.wait_for("text:Local voice pipeline").unwrap();
+    app.wait_for("text:Allow screen access during live calls")
+        .unwrap();
+    app.wait_for("text:Allow desktop control during live calls")
+        .unwrap();
+
+    // Switch to Local voice pipeline: hide realtime protocol/test/screen/desktop controls and show only 3 controls.
+    app.press("text:Local voice pipeline").unwrap();
+    app.wait_for("text:Text model").unwrap();
+    app.wait_for("text:Local speech recognition").unwrap();
+    app.wait_for("text:Ready").unwrap();
+    app.wait_for("text:Voice").unwrap();
+    app.wait_for("text:System default").unwrap();
+    assert!(!app.shows("Allow screen access during live calls"));
+    assert!(!app.shows("Allow desktop control during live calls"));
+    assert!(!app.shows("Test connection and microphone"));
+    assert!(!app.shows("Protocol"));
+
+    // Manage connections opens general text connections without realtimeBackend filter.
+    app.press("text:Manage connections").unwrap();
+    app.wait_for("text:connections opened:list:none").unwrap();
+    app.send_host_event(
+        "fixture.completeConnection",
+        json!({ "connectionId": "anthropic-main" }),
+    )
+    .unwrap();
+    app.wait_for("text:mode:cascade|cascade:anthropic-main/claude-sonnet-4|voice:default")
+        .unwrap();
+
+    // Select an OS TTS voice from the Voice selector.
+    app.press("text:System default").unwrap();
+    app.wait_for("text:Tingting").unwrap();
+    app.press("text:Tingting").unwrap();
+    app.wait_for(
+        "text:mode:cascade|cascade:anthropic-main/claude-sonnet-4|voice:com.apple.voice.compact.zh-CN.Tingting",
+    )
+    .unwrap();
+
+    // Set UI locale to zh-CN and start a call -> verify startRealtime receives mode, model, voice, locale.
+    app.send_host_event("fixture.setLocale", json!({ "locale": "zh-CN" }))
+        .unwrap();
+    app.send_host_event("fixture.startCall", json!({})).unwrap();
+    app.settle();
+    let calls = started_calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0]["config"],
+        json!({
+            "mode": "cascade",
+            "connectionId": "anthropic-main",
+            "model": "claude-sonnet-4",
+            "voice": "com.apple.voice.compact.zh-CN.Tingting",
+            "locale": "zh-CN",
+            "screen": false,
+            "test": false
+        })
+    );
+    drop(calls);
+
+    // Locale switched live to zh-CN: switching back to Realtime restores screen controls; returning keeps choices.
+    app.press("text:实时语音模型").unwrap();
+    app.wait_for("text:允许通话时看屏幕").unwrap();
+    app.press("text:本地语音管线").unwrap();
+    app.wait_for("text:Claude Sonnet 4").unwrap();
+    app.wait_for("text:Tingting").unwrap();
+}
+
+#[test]
+fn local_voice_pipeline_shows_download_entry_when_asr_assets_are_missing() {
+    let (mut app, _) = baka_realtime_settings_app_cascade(false, false);
+    app.wait_for("text:Quick typing").unwrap();
+    app.press("text:Live interaction").unwrap();
+    app.press("text:Local voice pipeline").unwrap();
+    app.wait_for("text:Local speech recognition").unwrap();
+    app.wait_for("text:Download").unwrap();
+    assert!(!app.shows("Ready"));
 }
