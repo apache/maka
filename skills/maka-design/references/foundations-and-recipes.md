@@ -26,7 +26,7 @@ Import pure, zero-NSH helpers from `@maka-agent/ui/tokens` (or re-exported from 
 
 ## 4. 7-Level Surface Hierarchy (`ds.recipe.surface-hierarchy`, `rule`)
 
-Use `SURFACE_LEVELS` via `<Surface level="..." />` or `resolveSurfaceHierarchy` / `resolveSurfaceRecipe` / `resolveSurfaceStyle`:
+Use `SURFACE_LEVELS` via `<Surface level="..." />` or `resolveSurfaceHierarchy` / `resolveSurfaceRecipe` (from `@maka-agent/ui/tokens` or `@maka-agent/ui`) / `resolveSurfaceStyle` (exported from the root `@maka-agent/ui` entry, not `@maka-agent/ui/tokens`):
 
 | Level | Role | Typical usage |
 | --- | --- | --- |
