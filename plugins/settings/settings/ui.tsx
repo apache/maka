@@ -248,17 +248,24 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       }
       const parent = connectionsParent();
       const intent = parent?.connectionsIntent?.();
-      if (info.isNew && intent?.realtimeBackend) {
-        const provider = connections
-          .providers()
-          .find((item) => sameValue(item.identity, info.provider.identity));
-        if (provider?.realtime?.includes(intent.realtimeBackend)) {
+      if (info.isNew && intent) {
+        if (intent.realtimeBackend) {
+          const provider = connections
+            .providers()
+            .find((item) => sameValue(item.identity, info.provider.identity));
+          if (provider?.realtime?.includes(intent.realtimeBackend)) {
+            return () => {
+              parent?.completeConnectionsIntent?.(id);
+              connections.reset();
+            };
+          }
+          parent?.clearConnectionsIntent?.();
+        } else if (intent.onConnectionSaved) {
           return () => {
             parent?.completeConnectionsIntent?.(id);
             connections.reset();
           };
         }
-        parent?.clearConnectionsIntent?.();
       }
       return false;
     },

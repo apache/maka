@@ -32,6 +32,7 @@ struct BakaRealtimeSettingsHost {
     session: Value,
     extra_minicpm: bool,
     asr_installed: bool,
+    cascade_supported: bool,
     started_calls: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
 }
 
@@ -49,6 +50,10 @@ impl BakaRealtimeSettingsHost {
 
     pub fn dictation_storage_prefix(&self) -> String {
         "test-baka-realtime:".into()
+    }
+
+    pub fn realtime_cascade_supported(&self) -> bool {
+        self.cascade_supported
     }
 
     pub fn realtime_tts_voices(&self) -> Vec<Value> {
@@ -261,6 +266,19 @@ fn baka_realtime_settings_app_cascade(
     nsh_testing::Headless,
     std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
 ) {
+    baka_realtime_settings_app_custom(extra_minicpm, asr_installed, Os::MacOs, true, None)
+}
+
+fn baka_realtime_settings_app_custom(
+    extra_minicpm: bool,
+    asr_installed: bool,
+    os: Os,
+    cascade_supported: bool,
+    stored_prefs: Option<String>,
+) -> (
+    nsh_testing::Headless,
+    std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+) {
     let started_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let started_for_host = std::sync::Arc::clone(&started_calls);
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -269,6 +287,7 @@ fn baka_realtime_settings_app_cascade(
         Instance::new(BakaRealtimeSettingsHost {
             extra_minicpm,
             asr_installed,
+            cascade_supported,
             started_calls: std::sync::Arc::clone(&started_for_host),
             session: json!({
                 "id":"baka","kind":"agent","title":"Baka","labels":["work"],"revision":4,
@@ -298,13 +317,18 @@ fn baka_realtime_settings_app_cascade(
     let config = nsh_engine::EngineConfig {
         viewport: Size::new(px(720.0), px(720.0)),
         environment: Environment {
-            os: Os::MacOs,
+            os,
             idiom: Idiom::Desktop,
             ..Environment::default()
         },
         ui_sets: sets,
         ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
     };
+    if let Some(raw) = stored_prefs {
+        let mut params = serde_json::Map::new();
+        params.insert("storedPrefs".into(), json!(raw));
+        config.host.set_params(params);
+    }
     (nsh_testing::Headless::start(config).unwrap(), started_calls)
 }
 
@@ -913,6 +937,18 @@ impl RealtimeModelSettingsE2eHost {
         )
     }
 
+    pub fn realtime_cascade_supported(&self) -> bool {
+        true
+    }
+
+    pub fn realtime_tts_voices(&self) -> Vec<Value> {
+        vec![json!({
+            "id": "com.apple.voice.compact.zh-CN.Tingting",
+            "name": "Tingting",
+            "language": "zh-CN"
+        })]
+    }
+
     pub fn realtime_capabilities(&self) -> Value {
         json!({
             "openai_live": { "vision": true, "tools": true, "userText": false, "defaultModel": "gpt-live-1.2" },
@@ -1078,7 +1114,32 @@ impl RealtimeModelSettingsE2eHost {
             });
         }
         if endpoint == "settings" && method == "models" {
-            return json!({ "kind": "ready", "revision": 1, "choices": [], "next": null });
+            let rows = self.connections.lock().unwrap();
+            let mut choices = Vec::new();
+            for row in rows.iter() {
+                let conn_id = row["basis"]["connectionId"].as_str().unwrap_or("");
+                let conn_name = row["name"].as_str().unwrap_or("Connection");
+                let provider_name = row["provider"]["name"].as_str().unwrap_or("openai");
+                choices.push(json!({
+                    "selection": { "connectionId": conn_id, "modelId": "model-alpha" },
+                    "label": "Model Alpha",
+                    "connectionName": conn_name,
+                    "providerId": provider_name
+                }));
+                choices.push(json!({
+                    "selection": { "connectionId": conn_id, "modelId": "model-beta" },
+                    "label": "Model Beta",
+                    "connectionName": conn_name,
+                    "providerId": provider_name
+                }));
+            }
+            return json!({
+                "kind": "ready",
+                "revision": self.revision.load(std::sync::atomic::Ordering::SeqCst),
+                "defaultModel": null,
+                "choices": choices,
+                "next": null
+            });
         }
         json!({})
     }
@@ -1370,4 +1431,134 @@ fn local_voice_pipeline_shows_download_entry_when_asr_assets_are_missing() {
     app.wait_for("text:Local speech recognition").unwrap();
     app.wait_for("text:Download").unwrap();
     assert!(!app.shows("Ready"));
+}
+
+#[test]
+fn cascade_connections_e2e_unmount_remount_auto_selects_new_and_preserves_edited_model() {
+    let connections = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let next_id = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let revision = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let fixture = manifest_dir
+        .join("tests/fixtures/realtime-model-settings-e2e.tsx")
+        .canonicalize()
+        .unwrap();
+    let mut registry = maka_workbench::bindings::ui_registry();
+    let c_clone = connections.clone();
+    let n_clone = next_id.clone();
+    let r_clone = revision.clone();
+    registry.value("host", move || {
+        Instance::new(RealtimeModelSettingsE2eHost {
+            connections: c_clone.clone(),
+            next_id: n_clone.clone(),
+            revision: r_clone.clone(),
+        })
+    });
+    let sets = vec![nsh_base::registry(), registry];
+    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+        entry: fixture,
+        minify: false,
+        ui_sets: sets
+            .iter()
+            .flat_map(nsh_core::element::Registry::sets)
+            .map(Into::into)
+            .collect(),
+        asset_root_from: Some(manifest_dir.join("../../..")),
+        ..Default::default()
+    })
+    .unwrap();
+    let config = nsh_engine::EngineConfig {
+        viewport: Size::new(px(960.0), px(760.0)),
+        environment: Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        ui_sets: sets,
+        ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
+    };
+    let mut app = nsh_testing::Headless::start(config).unwrap();
+
+    // 1. Open Local voice pipeline with empty connections -> click Add a connection (unmounts BakaRealtimeSettings).
+    app.wait_for("text:Quick typing").unwrap();
+    app.press("text:Live interaction").unwrap();
+    app.press("text:Local voice pipeline").unwrap();
+    app.wait_for("text:No text models available.").unwrap();
+    app.press("text:Add a connection").unwrap();
+
+    // 2. Real Connections ProviderPicker opens unfiltered (all providers visible, including Google Gemini).
+    app.wait_for("text:Google Gemini").unwrap();
+    assert!(!app.shows("Compatible with MiniCPM-o"));
+    app.press("text:OpenAI Chat Completions").unwrap();
+    app.wait_for("label:Base URL").unwrap();
+    app.clear("label:Base URL").unwrap();
+    app.type_text("label:Base URL", "http://127.0.0.1:8080/v1")
+        .unwrap();
+    app.press("role:button[Save connection]").unwrap();
+
+    // 3. Auto-returns and REMOUNTS BakaRealtimeSettings -> consumes pendingCascadeConnection and auto-selects Model Alpha.
+    app.wait_for("text:Model Alpha").unwrap();
+    app.wait_for("text:Manage connections").unwrap();
+
+    // 4. Switch to second model (Model Beta), then jump via Manage connections to edit the existing connection.
+    app.press("text:Model Alpha").unwrap();
+    app.wait_for("text:Model Beta").unwrap();
+    app.press("text:Model Beta").unwrap();
+    app.wait_for_gone("text:Model Alpha", std::time::Duration::from_secs(2))
+        .unwrap();
+
+    app.press("text:Manage connections").unwrap();
+    app.wait_for("text:Chat Completions").unwrap();
+    app.press("text:Chat Completions").unwrap();
+    app.wait_for("label:Base URL").unwrap();
+    app.clear("label:Base URL").unwrap();
+    app.type_text("label:Base URL", "http://127.0.0.1:8081/v1")
+        .unwrap();
+    app.press("role:button[Save connection]").unwrap();
+    app.wait_for_gone(
+        "role:button[Save connection]",
+        std::time::Duration::from_secs(5),
+    )
+    .unwrap();
+
+    // 5. Return to Baka realtime (remounts) -> Model Beta must be preserved (never reset to Model Alpha).
+    app.press("role:button[Back from connection settings]")
+        .unwrap();
+    app.wait_for("text:Baka realtime").unwrap();
+    app.press("text:Baka realtime").unwrap();
+    app.wait_for("text:Model Beta").unwrap();
+    assert!(!app.shows("Model Alpha"));
+}
+
+#[test]
+fn windows_hides_local_voice_pipeline_and_falls_back_stored_cascade_to_realtime() {
+    let stored = json!({
+        "enabled": true,
+        "callMode": "cascade",
+        "backend": "minicpm",
+        "connectionId": "local",
+        "cascadeConnectionId": "openai-main",
+        "cascadeModel": "gpt-4.1",
+        "screen": false,
+        "typing": "ctrl+alt+shift+b",
+        "hold": null,
+        "call": null
+    })
+    .to_string();
+    let (mut app, started_calls) =
+        baka_realtime_settings_app_custom(false, true, Os::Windows, false, Some(stored));
+    app.wait_for("text:Quick typing").unwrap();
+    app.wait_for("text:ModelBest").unwrap();
+    app.wait_for("text:Allow screen access during live calls")
+        .unwrap();
+    assert!(!app.shows("Voice mode"));
+    assert!(!app.shows("Local voice pipeline"));
+
+    app.send_host_event("fixture.startCall", json!({})).unwrap();
+    app.settle();
+    let calls = started_calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["config"]["backend"], json!("minicpm"));
+    assert_eq!(calls[0]["config"]["connectionId"], json!("local"));
+    assert!(calls[0]["config"].get("mode").is_none());
 }

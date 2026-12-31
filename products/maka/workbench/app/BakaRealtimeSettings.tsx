@@ -38,6 +38,7 @@ import {
   listSystemTtsVoices,
   previewRealtimeEndpoint,
   realtime as live,
+  supportsCascade,
   type Backend,
   type CallMode,
 } from './bakaRealtime';
@@ -92,12 +93,16 @@ export const realtimeSearch = () => [
     title: tr('Live interaction'),
     keywords: [
       ...Object.values(protocols).map((p) => p.title),
-      tr('Voice mode'),
-      tr('Realtime voice model'),
-      tr('Local voice pipeline'),
-      tr('Text model'),
-      tr('Local speech recognition'),
-      tr('Voice'),
+      ...(supportsCascade()
+        ? [
+            tr('Voice mode'),
+            tr('Realtime voice model'),
+            tr('Local voice pipeline'),
+            tr('Text model'),
+            tr('Local speech recognition'),
+            tr('Voice'),
+          ]
+        : []),
       tr('Protocol'),
       tr('Model ID'),
       tr('Realtime endpoint'),
@@ -494,9 +499,7 @@ function decodeModelKey(value: string): { connectionId: string; modelId: string 
   return null;
 }
 
-function CascadePipelineSettings(props: {
-  openConnections: (mode: 'list' | 'new', onSaved: (connectionId: string) => void) => void;
-}) {
+function CascadePipelineSettings(props: { openConnections: (mode: 'list' | 'new') => void }) {
   const theme = () => useResolvedTheme();
   const availableModels = signal<SettingsModelChoice[]>([]);
   const modelsLoaded = signal(false);
@@ -504,7 +507,7 @@ function CascadePipelineSettings(props: {
   let mounted = true;
   let modelsLoadGeneration = 0;
 
-  const loadAvailableModels = async (preferConnectionId?: string) => {
+  const loadAvailableModels = async () => {
     const generation = ++modelsLoadGeneration;
     try {
       const catalog = await readSettingsModels(createHost(uiHost), () => mounted);
@@ -512,15 +515,29 @@ function CascadePipelineSettings(props: {
       modelsError.set('');
       availableModels.set(catalog.choices);
       modelsLoaded.set(true);
+      const preferConnectionId = live.pendingCascadeConnection();
       if (preferConnectionId) {
-        const match = catalog.choices.find(
-          (choice) => choice.selection.connectionId === preferConnectionId,
-        );
-        if (match) {
-          live.change({
-            cascadeConnectionId: match.selection.connectionId,
-            cascadeModel: match.selection.modelId,
-          });
+        live.setPendingCascadeConnection(null);
+        const currentConn = prefs().cascadeConnectionId?.trim();
+        const currentModel = prefs().cascadeModel?.trim();
+        const currentStillValid =
+          currentConn === preferConnectionId &&
+          !!currentModel &&
+          catalog.choices.some(
+            (choice) =>
+              choice.selection.connectionId === currentConn &&
+              choice.selection.modelId === currentModel,
+          );
+        if (!currentStillValid) {
+          const match = catalog.choices.find(
+            (choice) => choice.selection.connectionId === preferConnectionId,
+          );
+          if (match) {
+            live.change({
+              cascadeConnectionId: match.selection.connectionId,
+              cascadeModel: match.selection.modelId,
+            });
+          }
         }
       }
     } catch (reason) {
@@ -530,7 +547,17 @@ function CascadePipelineSettings(props: {
     }
   };
 
+  let lastTriggerPending = live.pendingCascadeConnection();
   void loadAvailableModels();
+  effect(() => {
+    const pending = live.pendingCascadeConnection();
+    if (pending && pending !== lastTriggerPending) {
+      lastTriggerPending = pending;
+      void loadAvailableModels();
+    } else if (!pending) {
+      lastTriggerPending = null;
+    }
+  });
 
   const operations = createSettingsOperations(createHost(uiHost));
   const assetsController = getSharedVoiceAssetsController();
@@ -671,11 +698,7 @@ function CascadePipelineSettings(props: {
               <SettingsButton
                 label={tr('Manage connections')}
                 tone="quiet"
-                onPress={() =>
-                  props.openConnections('list', (connectionId) => {
-                    void loadAvailableModels(connectionId);
-                  })
-                }
+                onPress={() => props.openConnections('list')}
               />
             }
           />
@@ -687,11 +710,7 @@ function CascadePipelineSettings(props: {
           trailing={
             <SettingsButton
               label={tr('Add a connection')}
-              onPress={() =>
-                props.openConnections('new', (connectionId) => {
-                  void loadAvailableModels(connectionId);
-                })
-              }
+              onPress={() => props.openConnections('new')}
             />
           }
         />
@@ -801,21 +820,23 @@ export function BakaRealtimeSettings(props: {
           />
         </SettingsAnchor>
         <If when={prefs().enabled}>
-          <SettingsSegmented
-            label={tr('Voice mode')}
-            value={prefs().callMode}
-            choices={[
-              { value: 'realtime', title: tr('Realtime voice model') },
-              { value: 'cascade', title: tr('Local voice pipeline') },
-            ]}
-            disabled={!live.ready() || live.stopping()}
-            change={(value) => {
-              const callMode: CallMode = value === 'cascade' ? 'cascade' : 'realtime';
-              if (prefs().callMode !== callMode) live.change({ callMode });
-            }}
-          />
+          <If when={supportsCascade()}>
+            <SettingsSegmented
+              label={tr('Voice mode')}
+              value={live.callMode()}
+              choices={[
+                { value: 'realtime', title: tr('Realtime voice model') },
+                { value: 'cascade', title: tr('Local voice pipeline') },
+              ]}
+              disabled={!live.ready() || live.stopping()}
+              change={(value) => {
+                const callMode: CallMode = value === 'cascade' ? 'cascade' : 'realtime';
+                if (prefs().callMode !== callMode) live.change({ callMode });
+              }}
+            />
+          </If>
           <If
-            when={prefs().callMode === 'cascade'}
+            when={live.callMode() === 'cascade'}
             else={
               <>
                 <ConnectionTest
@@ -841,10 +862,11 @@ export function BakaRealtimeSettings(props: {
             }
           >
             <CascadePipelineSettings
-              openConnections={(mode, onSaved) =>
+              openConnections={(mode) =>
                 parent?.openConnections?.({
                   mode,
-                  onConnectionSaved: onSaved,
+                  onConnectionSaved: (connectionId) =>
+                    live.setPendingCascadeConnection(connectionId),
                 })
               }
             />

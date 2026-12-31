@@ -45,6 +45,23 @@ export const supportsRealtime = () =>
 export type Backend = RealtimeProtocol;
 export type CallMode = 'realtime' | 'cascade';
 
+export const supportsCascade = (): boolean => {
+  if (!supportsRealtime()) return false;
+  const nativeSupported = (host as { realtimeCascadeSupported?: () => boolean })
+    .realtimeCascadeSupported;
+  if (typeof nativeSupported === 'function') {
+    try {
+      return Boolean(nativeSupported.call(host));
+    } catch {
+      return false;
+    }
+  }
+  return platform.os === 'macos';
+};
+
+export const effectiveCallMode = (mode: CallMode): CallMode =>
+  mode === 'cascade' && supportsCascade() ? 'cascade' : 'realtime';
+
 export type SystemTtsVoice = {
   id: string;
   name: string;
@@ -350,6 +367,8 @@ export function desktopControl(screen: boolean, session: AgentSession | null) {
 
 function createRealtime() {
   const preferences = signal(defaults);
+  const callMode = () => effectiveCallMode(preferences().callMode);
+  const pendingCascadeConnection = signal<string | null>(null);
   const ready = signal(false);
   const state = signal(idle);
   const muted = signal(false);
@@ -424,7 +443,6 @@ function createRealtime() {
   };
   const input = (test: boolean) => {
     const {
-      callMode,
       backend,
       connectionId,
       model,
@@ -434,7 +452,7 @@ function createRealtime() {
       cascadeVoice,
       screen,
     } = preferences();
-    if (callMode === 'cascade') {
+    if (callMode() === 'cascade') {
       const trimmedVoice = cascadeVoice?.trim();
       const trimmedLocale = currentLocale().trim();
       return {
@@ -459,14 +477,15 @@ function createRealtime() {
   };
   const run = async (test: boolean, silent: boolean) => {
     try {
-      if (preferences().callMode === 'realtime' && preferences().connectionId === undefined) {
+      const mode = callMode();
+      if (mode === 'realtime' && preferences().connectionId === undefined) {
         await connections(preferences().backend);
         if (stopping()) return;
         await saving;
         if (stopping() || error()) return;
       }
       const config = input(test);
-      if (preferences().callMode === 'cascade') {
+      if (mode === 'cascade') {
         if (!config.connectionId || !config.model) throw new Error(tr('Choose a text model'));
       } else if (!config.connectionId) {
         throw new Error(tr('Choose a model connection'));
@@ -507,7 +526,7 @@ function createRealtime() {
   const start = (test: boolean, silent = false) => {
     const current = preferences();
     if (!current.enabled || session() || stopping()) return;
-    if (current.callMode === 'cascade') {
+    if (callMode() === 'cascade') {
       if (!current.cascadeConnectionId?.trim() || !current.cascadeModel?.trim()) {
         error.set(report(tr('Choose a text model')));
         return;
@@ -561,10 +580,12 @@ function createRealtime() {
         : connectionChanged && !Object.hasOwn(patch, 'endpoint')
           ? { ...previous, endpoint: undefined, ...patch }
           : { ...previous, ...patch };
+    const previousMode = effectiveCallMode(previous.callMode);
+    const nextMode = effectiveCallMode(next.callMode);
     const disconnect =
       !next.enabled ||
-      next.callMode !== previous.callMode ||
-      (next.callMode === 'realtime'
+      nextMode !== previousMode ||
+      (nextMode === 'realtime'
         ? next.backend !== previous.backend ||
           next.connectionId !== previous.connectionId ||
           next.model !== previous.model ||
@@ -572,7 +593,7 @@ function createRealtime() {
         : next.cascadeConnectionId !== previous.cascadeConnectionId ||
           next.cascadeModel !== previous.cascadeModel ||
           next.cascadeVoice !== previous.cascadeVoice);
-    const screenChangedInRealtime = next.callMode === 'realtime' && next.screen !== previous.screen;
+    const screenChangedInRealtime = nextMode === 'realtime' && next.screen !== previous.screen;
     if (disconnect || screenChangedInRealtime) {
       if (session() || stopping()) void stop(!disconnect && session() === 'call' && !stopping());
       else state.set(idle);
@@ -641,6 +662,10 @@ function createRealtime() {
     initialize,
     ensureSession: () => openBaka(),
     preferences,
+    callMode,
+    pendingCascadeConnection: () => pendingCascadeConnection(),
+    setPendingCascadeConnection: (connectionId: string | null) =>
+      pendingCascadeConnection.set(connectionId),
     connections,
     ready,
     state,

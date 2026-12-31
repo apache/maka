@@ -18,7 +18,18 @@
  */
 
 import { MakaUiProvider } from '@maka-agent/ui';
-import { cleanup, computed, effect, host as shell, mount, signal, Text, View, type JSX } from 'nsh';
+import {
+  cleanup,
+  computed,
+  effect,
+  host as shell,
+  mount,
+  signal,
+  Storage,
+  Text,
+  View,
+  type JSX,
+} from 'nsh';
 import type { SettingsPageInput } from '../../../../../packages/plugin-sdk/src/workbench-views.js';
 import { realtime } from '../../app/bakaRealtime';
 import { BakaRealtimeSettings } from '../../app/BakaRealtimeSettings';
@@ -94,7 +105,13 @@ function Fixture() {
     }),
   );
 
-  void realtime.initialize(async () => 'baka');
+  void (async () => {
+    const seeded = (shell?.params as { storedPrefs?: string } | undefined)?.storedPrefs;
+    if (typeof seeded === 'string') {
+      await Storage.setItem('maka.baka.realtime', seeded);
+    }
+    await realtime.initialize(async () => 'baka');
+  })();
 
   const opened = signal<string | null>(null);
   let pendingSaved: ((id: string) => void) | undefined;

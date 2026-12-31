@@ -53,20 +53,6 @@ static char *maka_tts_strdup(const char *src) {
     return copy;
 }
 
-static bool maka_text_contains_cjk(NSString *text) {
-    NSUInteger len = text.length;
-    for (NSUInteger i = 0; i < len; i++) {
-        unichar ch = [text characterAtIndex:i];
-        if ((ch >= 0x4E00 && ch <= 0x9FFF) ||
-            (ch >= 0x3400 && ch <= 0x4DBF) ||
-            (ch >= 0x3000 && ch <= 0x303F) ||
-            (ch >= 0xFF00 && ch <= 0xFFEF)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static int16_t maka_clamp_f32_to_i16(float sample) {
     if (!isfinite(sample)) {
         return 0;
@@ -306,9 +292,6 @@ int maka_macos_tts_synthesize(
                     voice = [AVSpeechSynthesisVoice voiceWithLanguage:voiceId];
                 }
             }
-        }
-        if (!voice && maka_text_contains_cjk(text)) {
-            voice = [AVSpeechSynthesisVoice voiceWithLanguage:@"zh-CN"];
         }
         if (voice) {
             utterance.voice = voice;

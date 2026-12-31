@@ -28,7 +28,7 @@ fn main() {
     use maka_workbench::bindings::cascade::{
         CASCADE_OUTPUT_HZ, CascadeTts, SynthesizedClauseMeta, SystemCascadeTts,
         compute_aligned_prefix, list_system_tts_voices, pump_macos_main_runloop_once,
-        synthesize_macos_avspeech_blocking,
+        resolve_effective_tts_voice, synthesize_macos_avspeech_blocking,
     };
     use std::sync::{
         Arc,
@@ -108,6 +108,15 @@ fn main() {
         !fallback_voice.pcm.is_empty(),
         "expected non-empty PCM when falling back to system default voice"
     );
+    for requested in [None, Some("com.maka.nonexistent.voice.id")] {
+        let resolved =
+            resolve_effective_tts_voice(requested, "明日は晴れです。", Some("zh-CN"), &voices);
+        assert_eq!(
+            resolved.as_deref(),
+            Some("ja-JP"),
+            "Japanese text must not be routed to zh-CN / Tingting when voice is {requested:?}"
+        );
+    }
 
     let warm_audio_ms = (warm.pcm.len() as u64) * 1000 / u64::from(warm.sample_rate);
     eprintln!(

@@ -35,6 +35,7 @@ async function createDesktopRuntime({
   open = async () => 'baka',
   stored = null,
   os = 'macos',
+  cascadeSupported = os === 'macos',
   locale = 'en',
   ttsVoices = [
     { id: 'com.apple.voice.compact.en-US.Samantha', name: 'Samantha', language: 'en-US' },
@@ -75,6 +76,7 @@ async function createDesktopRuntime({
       }
       return `ws://resolved/${payload.backend}${payload.endpoint ?? ''}`;
     },
+    ...(cascadeSupported === null ? {} : { realtimeCascadeSupported: () => cascadeSupported }),
     ...(ttsVoices === null ? {} : { realtimeTtsVoices: () => ttsVoices }),
     realtimeCapabilities: () => ({
       minicpm: { vision: true, tools: true, userText: true, defaultModel: 'MiniCPM-o-5.5' },
@@ -202,6 +204,7 @@ async function createDesktopRuntime({
     isCallTextActive: module.exports.isCallTextActive,
     desktopControl: module.exports.desktopControl,
     previewRealtimeEndpoint: module.exports.previewRealtimeEndpoint,
+    supportsCascade: module.exports.supportsCascade,
     listSystemTtsVoices: module.exports.listSystemTtsVoices,
     resolvedPayloads,
     starts,
@@ -971,4 +974,33 @@ test('listSystemTtsVoices degrades gracefully when host binding is unavailable',
     ttsVoices: null,
   });
   assert.deepEqual([...listSystemTtsVoices()], []);
+});
+
+test('non-macOS platforms gate cascade mode and safely fall back stored cascade prefs to realtime', async () => {
+  const stored = JSON.stringify({
+    enabled: true,
+    callMode: 'cascade',
+    backend: 'minicpm',
+    connectionId: 'local',
+    cascadeConnectionId: 'openai-main',
+    cascadeModel: 'gpt-4.1',
+    screen: false,
+    typing: quickCommands.typingShortcut,
+    hold: null,
+    call: null,
+  });
+  const winRuntime = await createDesktopRuntime({
+    startSession: false,
+    os: 'windows',
+    cascadeSupported: false,
+    stored,
+  });
+  assert.equal(winRuntime.supportsCascade(), false);
+  assert.equal(winRuntime.live.callMode(), 'realtime');
+  winRuntime.live.start(false);
+  await new Promise(setImmediate);
+  assert.equal(winRuntime.starts.length, 1);
+  assert.equal(winRuntime.starts[0].config.mode, undefined);
+  assert.equal(winRuntime.starts[0].config.backend, 'minicpm');
+  assert.equal(winRuntime.starts[0].config.connectionId, 'local');
 });

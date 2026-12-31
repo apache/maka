@@ -63,6 +63,10 @@ pub struct DeviceSession {
 pub type DeviceRunner =
     fn(DeviceSession) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
+pub(super) fn cascade_supported() -> bool {
+    cascade::is_cascade_supported()
+}
+
 pub(super) fn tts_voices() -> Vec<Value> {
     cascade::list_system_tts_voices()
         .into_iter()
@@ -390,6 +394,9 @@ async fn run(
     call: &OnceLock<(Uuid, bool)>,
 ) -> Result<(), String> {
     let is_cascade = config.mode == RealtimeCallMode::Cascade;
+    if is_cascade && !cascade::is_cascade_supported() {
+        return Err("Local voice pipeline is currently supported on macOS only".into());
+    }
     let caps = match config.mode {
         RealtimeCallMode::Realtime => {
             let backend = config.backend.ok_or("Missing realtime protocol backend")?;
@@ -464,7 +471,10 @@ async fn run(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
-        let tts: Arc<dyn cascade::CascadeTts> = Arc::new(cascade::SystemCascadeTts { voice_id });
+        let tts: Arc<dyn cascade::CascadeTts> = Arc::new(cascade::SystemCascadeTts {
+            voice_id,
+            locale: asr_locale.clone(),
+        });
         (
             Some(CascadeDevice {
                 mic_frames: mic_tx,

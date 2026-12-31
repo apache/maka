@@ -1088,6 +1088,88 @@ pub fn resolve_tts_voice_id<'a>(
         .then_some(trimmed)
 }
 
+/// Returns `true` when this platform has a working local OS-native TTS pipeline for Cascade.
+pub const fn is_cascade_supported() -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// Detects an appropriate fallback TTS language tag when no valid explicit OS voice ID is selected.
+///
+/// - Hiragana/Katakana always routes to `ja-JP` (never `zh-CN`), even when Kanji is also present.
+/// - Hangul always routes to `ko-KR`.
+/// - Han ideographs without Kana/Hangul respect the active session locale (`ja*` -> `ja-JP`,
+///   `ko*` -> `ko-KR`, `zh-TW` -> `zh-TW`, `zh-HK`/`zh-MO` -> `zh-HK`, otherwise `zh-CN`).
+/// - All other scripts return `None` so the OS system default voice is used directly.
+pub fn detect_tts_fallback_language(text: &str, locale: Option<&str>) -> Option<&'static str> {
+    let mut has_kana = false;
+    let mut has_hangul = false;
+    let mut has_han = false;
+    for ch in text.chars() {
+        match ch {
+            '\u{3040}'..='\u{309F}'
+            | '\u{30A0}'..='\u{30FF}'
+            | '\u{31F0}'..='\u{31FF}'
+            | '\u{FF65}'..='\u{FF9F}' => {
+                has_kana = true;
+            }
+            '\u{AC00}'..='\u{D7AF}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' => {
+                has_hangul = true;
+            }
+            '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' => {
+                has_han = true;
+            }
+            _ => {}
+        }
+    }
+    if has_kana {
+        return Some("ja-JP");
+    }
+    if has_hangul {
+        return Some("ko-KR");
+    }
+    if has_han {
+        let normalized_locale = locale
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| v.to_ascii_lowercase().replace('_', "-"));
+        if let Some(loc) = normalized_locale.as_deref() {
+            let parts: Vec<&str> = loc.split('-').collect();
+            match parts.first().copied() {
+                Some("ja") => return Some("ja-JP"),
+                Some("ko") => return Some("ko-KR"),
+                Some("zh") => {
+                    if parts.iter().any(|p| matches!(*p, "tw")) {
+                        return Some("zh-TW");
+                    }
+                    if parts.iter().any(|p| matches!(*p, "hk" | "mo")) {
+                        return Some("zh-HK");
+                    }
+                    return Some("zh-CN");
+                }
+                _ => {}
+            }
+        }
+        return Some("zh-CN");
+    }
+    None
+}
+
+/// Resolves the effective OS TTS voice identifier or fallback language tag for synthesis.
+///
+/// Uses `resolve_tts_voice_id` against installed OS voices first; if unspecified or unavailable,
+/// falls back to `detect_tts_fallback_language` (or `None` for the OS system default voice).
+pub fn resolve_effective_tts_voice(
+    requested_voice_id: Option<&str>,
+    text: &str,
+    locale: Option<&str>,
+    available: &[SystemTtsVoice],
+) -> Option<String> {
+    if let Some(valid_id) = resolve_tts_voice_id(requested_voice_id, available) {
+        return Some(valid_id.to_owned());
+    }
+    detect_tts_fallback_language(text, locale).map(str::to_owned)
+}
+
 /// Enumerates installed OS TTS voices sorted by language and name.
 /// Non-macOS platforms gracefully return an empty list (System Default only).
 pub fn list_system_tts_voices() -> Vec<SystemTtsVoice> {
@@ -1122,136 +1204,21 @@ pub fn should_normalize_simplified_chinese(locale: Option<&str>) -> bool {
     rest.iter().any(|sub| matches!(*sub, "hans" | "cn" | "sg"))
 }
 
-fn traditional_to_simplified_fallback(text: &str) -> String {
-    text.chars()
-        .map(|ch| match ch {
-            '語' => '语',
-            '電' => '电',
-            '腦' => '脑',
-            '軟' => '软',
-            '體' => '体',
-            '網' => '网',
-            '絡' => '络',
-            '訊' => '讯',
-            '資' => '资',
-            '庫' => '库',
-            '檔' => '档',
-            '設' => '设',
-            '開' => '开',
-            '關' => '关',
-            '啟' => '启',
-            '動' => '动',
-            '請' => '请',
-            '問' => '问',
-            '幫' => '帮',
-            '檢' => '检',
-            '測' => '测',
-            '試' => '试',
-            '結' => '结',
-            '錯' => '错',
-            '誤' => '误',
-            '處' => '处',
-            '簡' => '简',
-            '轉' => '转',
-            '換' => '换',
-            '識' => '识',
-            '別' => '别',
-            '聽' => '听',
-            '說' => '说',
-            '話' => '话',
-            '顯' => '显',
-            '頁' => '页',
-            '選' => '选',
-            '擇' => '择',
-            '連' => '连',
-            '線' => '线',
-            '臺' => '台',
-            '灣' => '湾',
-            '這' => '这',
-            '個' => '个',
-            '裡' => '里',
-            '們' => '们',
-            '為' => '为',
-            '麼' => '么',
-            '時' => '时',
-            '間' => '间',
-            '點' => '点',
-            '嗎' => '吗',
-            '對' => '对',
-            '來' => '来',
-            '還' => '还',
-            '讓' => '让',
-            '給' => '给',
-            '從' => '从',
-            '進' => '进',
-            '過' => '过',
-            '發' => '发',
-            '現' => '现',
-            '實' => '实',
-            '際' => '际',
-            '應' => '应',
-            '該' => '该',
-            '會' => '会',
-            '經' => '经',
-            '驗' => '验',
-            '學' => '学',
-            '習' => '习',
-            '寫' => '写',
-            '讀' => '读',
-            '報' => '报',
-            '導' => '导',
-            '議' => '议',
-            '題' => '题',
-            '項' => '项',
-            '號' => '号',
-            '碼' => '码',
-            '變' => '变',
-            '數' => '数',
-            '據' => '据',
-            '統' => '统',
-            '計' => '计',
-            '圖' => '图',
-            '標' => '标',
-            '準' => '准',
-            '備' => '备',
-            '註' => '注',
-            '錄' => '录',
-            '製' => '制',
-            '歡' => '欢',
-            '謝' => '谢',
-            '覺' => '觉',
-            '無' => '无',
-            '確' => '确',
-            '認' => '认',
-            '傳' => '传',
-            '輸' => '输',
-            '載' => '载',
-            '儲' => '储',
-            '刪' => '删',
-            '視' => '视',
-            '頻' => '频',
-            '聲' => '声',
-            '響' => '响',
-            _ => ch,
-        })
-        .collect()
-}
-
 /// Normalizes ASR transcription text according to the active UI locale.
-/// Applies Traditional-to-Simplified conversion automatically for `zh-CN` / `zh-Hans` locales
-/// and preserves Traditional characters for `zh-TW` / `zh-HK` and all other locales.
+/// Applies full Foundation ICU Traditional-to-Simplified conversion on macOS for `zh-CN` /
+/// `zh-Hans` locales and preserves Traditional characters for `zh-TW` / `zh-HK` and all other
+/// locales. Non-macOS platforms return the transcript unmodified until native OS conversion lands.
 pub fn normalize_asr_transcript_for_locale(text: &str, locale: Option<&str>) -> String {
     if text.is_empty() || !should_normalize_simplified_chinese(locale) {
         return text.to_owned();
     }
     #[cfg(target_os = "macos")]
     {
-        macos_tts::traditional_to_simplified_icu(text)
-            .unwrap_or_else(|| traditional_to_simplified_fallback(text))
+        macos_tts::traditional_to_simplified_icu(text).unwrap_or_else(|| text.to_owned())
     }
     #[cfg(not(target_os = "macos"))]
     {
-        traditional_to_simplified_fallback(text)
+        text.to_owned()
     }
 }
 
@@ -1259,6 +1226,7 @@ pub fn normalize_asr_transcript_for_locale(text: &str, locale: Option<&str>) -> 
 #[derive(Default)]
 pub struct SystemCascadeTts {
     pub voice_id: Option<String>,
+    pub locale: Option<String>,
 }
 
 impl CascadeTts for SystemCascadeTts {
@@ -1267,7 +1235,8 @@ impl CascadeTts for SystemCascadeTts {
         text: String,
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<SynthesizedClause, String>> + Send + '_>> {
-        let voice_id = self.voice_id.clone();
+        let requested_voice_id = self.voice_id.clone();
+        let locale = self.locale.clone();
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Ok(SynthesizedClause {
@@ -1279,9 +1248,16 @@ impl CascadeTts for SystemCascadeTts {
             #[cfg(target_os = "macos")]
             {
                 let handle = tokio::task::spawn_blocking(move || {
+                    let available = list_system_tts_voices();
+                    let effective_voice = resolve_effective_tts_voice(
+                        requested_voice_id.as_deref(),
+                        &text,
+                        locale.as_deref(),
+                        &available,
+                    );
                     macos_tts::synthesize_avspeech_blocking(
                         &text,
-                        voice_id.as_deref(),
+                        effective_voice.as_deref(),
                         CASCADE_OUTPUT_HZ,
                     )
                 });
@@ -1297,7 +1273,7 @@ impl CascadeTts for SystemCascadeTts {
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = (text, voice_id);
+                let _ = (text, requested_voice_id, locale);
                 Err("Local system TTS is currently supported on macOS only".to_owned())
             }
         })
@@ -2479,16 +2455,109 @@ mod tests {
     }
 
     #[test]
+    fn effective_tts_voice_never_routes_japanese_to_zh_cn_on_default_or_invalid_voice() {
+        let voices = vec![
+            SystemTtsVoice {
+                id: "com.apple.voice.compact.en-US.Samantha".into(),
+                name: "Samantha".into(),
+                language: "en-US".into(),
+            },
+            SystemTtsVoice {
+                id: "com.apple.voice.compact.ja-JP.Kyoko".into(),
+                name: "Kyoko".into(),
+                language: "ja-JP".into(),
+            },
+            SystemTtsVoice {
+                id: "com.apple.voice.compact.zh-CN.Tingting".into(),
+                name: "Tingting".into(),
+                language: "zh-CN".into(),
+            },
+        ];
+
+        // Japanese with Kanji + Hiragana + full-width punctuation must route to ja-JP, never zh-CN.
+        assert_eq!(
+            resolve_effective_tts_voice(None, "明日は晴れです。", Some("zh-CN"), &voices),
+            Some("ja-JP".into())
+        );
+        assert_eq!(
+            resolve_effective_tts_voice(
+                Some("com.maka.nonexistent.voice"),
+                "明日は晴れです。",
+                Some("zh-CN"),
+                &voices
+            ),
+            Some("ja-JP".into())
+        );
+        // Pure Kanji in a Japanese UI locale also routes to ja-JP.
+        assert_eq!(
+            resolve_effective_tts_voice(None, "東京駅", Some("ja"), &voices),
+            Some("ja-JP".into())
+        );
+        // Korean routes to ko-KR.
+        assert_eq!(
+            resolve_effective_tts_voice(None, "안녕하세요.", Some("zh-CN"), &voices),
+            Some("ko-KR".into())
+        );
+        // Pure Chinese respects Traditional/Simplified session locales.
+        assert_eq!(
+            resolve_effective_tts_voice(None, "你好世界", Some("zh-TW"), &voices),
+            Some("zh-TW".into())
+        );
+        assert_eq!(
+            resolve_effective_tts_voice(None, "你好世界", Some("zh-HK"), &voices),
+            Some("zh-HK".into())
+        );
+        assert_eq!(
+            resolve_effective_tts_voice(None, "你好世界", Some("zh-CN"), &voices),
+            Some("zh-CN".into())
+        );
+        // English and punctuation-only text use system default (None).
+        assert_eq!(
+            resolve_effective_tts_voice(None, "Hello world.", Some("zh-CN"), &voices),
+            None
+        );
+        assert_eq!(
+            resolve_effective_tts_voice(
+                Some("com.maka.nonexistent.voice"),
+                "Hello world.",
+                Some("en"),
+                &voices
+            ),
+            None
+        );
+        // Explicit valid voice ID is strictly honored.
+        assert_eq!(
+            resolve_effective_tts_voice(
+                Some("com.apple.voice.compact.zh-CN.Tingting"),
+                "明日は晴れです。",
+                Some("ja"),
+                &voices
+            ),
+            Some("com.apple.voice.compact.zh-CN.Tingting".into())
+        );
+    }
+
+    #[test]
     fn asr_transcript_normalizes_traditional_to_simplified_by_locale() {
-        let trad = "請問電腦語音識別測試結果";
-        assert_eq!(
-            normalize_asr_transcript_for_locale(trad, Some("zh-CN")),
-            "请问电脑语音识别测试结果"
-        );
-        assert_eq!(
-            normalize_asr_transcript_for_locale(trad, Some("zh-Hans")),
-            "请问电脑语音识别测试结果"
-        );
+        let trad = "請幫我買兩張機票，請問電腦語音識別測試結果";
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                normalize_asr_transcript_for_locale(trad, Some("zh-CN")),
+                "请帮我买两张机票，请问电脑语音识别测试结果"
+            );
+            assert_eq!(
+                normalize_asr_transcript_for_locale(trad, Some("zh-Hans")),
+                "请帮我买两张机票，请问电脑语音识别测试结果"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(
+                normalize_asr_transcript_for_locale(trad, Some("zh-CN")),
+                trad
+            );
+        }
         assert_eq!(
             normalize_asr_transcript_for_locale(trad, Some("zh-TW")),
             trad
