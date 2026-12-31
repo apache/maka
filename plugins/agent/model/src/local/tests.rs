@@ -41,6 +41,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -1105,7 +1106,7 @@ async fn streaming_cancel_with_full_bounded_channel_never_deadlocks_and_releases
 
 #[test]
 fn grouped_gqa_attention_matches_reference_repeat_kv_for_prefill_and_decode() {
-    use super::qwen3_gguf::{BoundedKvCache, grouped_gqa_attention};
+    use super::qwen3_gguf::{BoundedKvCache, create_causal_mask, grouped_gqa_attention};
 
     fn ref_attention(
         q: &Tensor,
@@ -1278,6 +1279,64 @@ fn grouped_gqa_attention_matches_reference_repeat_kv_for_prefill_and_decode() {
                 diff_dec < 1e-5,
                 "[{dev_name}] decode GQA mismatch (q={num_q_heads}, kv={num_kv_heads}): max_diff={diff_dec}"
             );
+
+            // Chunked-prefill step (offset > 0 && seq_len > 1 using production create_causal_mask)
+            let chunk_len = 3usize;
+            let chunk_offset = prefill_len + 1;
+            let q_chunk = Tensor::from_vec(
+                make_vals(num_q_heads * chunk_len * head_dim, 7),
+                (1, num_q_heads, chunk_len, head_dim),
+                &device,
+            )
+            .unwrap();
+            let k_chunk = Tensor::from_vec(
+                make_vals(num_kv_heads * chunk_len * head_dim, 8),
+                (1, num_kv_heads, chunk_len, head_dim),
+                &device,
+            )
+            .unwrap();
+            let v_chunk = Tensor::from_vec(
+                make_vals(num_kv_heads * chunk_len * head_dim, 9),
+                (1, num_kv_heads, chunk_len, head_dim),
+                &device,
+            )
+            .unwrap();
+            let (k_chunk_all, v_chunk_all) = kv.append(&k_chunk, &v_chunk).unwrap();
+            let chunk_mask = create_causal_mask(chunk_len, chunk_offset, &device).unwrap();
+
+            let actual_chunk = grouped_gqa_attention(
+                &q_chunk,
+                &k_chunk_all,
+                &v_chunk_all,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                Some(&chunk_mask),
+            )
+            .unwrap();
+            let expected_chunk = ref_attention(
+                &q_chunk,
+                &k_chunk_all,
+                &v_chunk_all,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                Some(&chunk_mask),
+            );
+            let diff_chunk: f32 = (&actual_chunk - &expected_chunk)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .into_iter()
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff_chunk < 1e-5,
+                "[{dev_name}] chunked-prefill GQA mismatch (q={num_q_heads}, kv={num_kv_heads}, offset={chunk_offset}, seq_len={chunk_len}): max_diff={diff_chunk}"
+            );
         }
     }
 }
@@ -1342,6 +1401,76 @@ async fn switching_models_evicts_inactive_cached_model_while_preserving_active_l
     );
     drop(lease_4b_hit);
     drop(lease_4b);
+}
+
+#[tokio::test]
+async fn waiter_acquire_evicts_inactive_other_cached_model() {
+    let dir = TempDirGuard::new("maka-local-waiter-evict");
+    let model_a = maka_providers::builtin_local::QWEN3_0_6B_MODEL_ID;
+    let model_b = maka_providers::builtin_local::QWEN3_1_7B_MODEL_ID;
+    for model_id in [model_a, model_b] {
+        let rel = super::relative_gguf_path_for_model(model_id).expect("known built-in model");
+        let gguf_path = dir.path().join(rel);
+        std::fs::create_dir_all(gguf_path.parent().unwrap()).expect("mkdir");
+        write_synthetic_qwen3_gguf(&gguf_path);
+    }
+
+    let runtime = LocalModelRuntime::with_root_and_ttl(dir.path(), Duration::from_secs(300), true);
+
+    // 1. Load model A and drop its lease so A stays cached as an inactive resident model.
+    let lease_a = runtime.acquire(model_a).await.expect("acquire model A");
+    let loaded_a = Arc::clone(lease_a.model());
+    drop(lease_a);
+    assert_eq!(runtime.cached_model_count(), 1);
+
+    // 2. Register an in-flight load for model B so the next acquire(B) enters AcquireAction::Wait.
+    let path_b = runtime.resolve_model_path(model_b).expect("resolve B");
+    let stamp_b = super::FileStamp::from_path(&path_b).expect("stamp B");
+    let flight = Arc::new(super::InFlightLoad::new(path_b.clone(), stamp_b.clone(), 0));
+    {
+        let mut state = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .in_flight_loads
+            .insert(model_b.to_owned(), Arc::clone(&flight));
+    }
+
+    let rt_waiter = Arc::clone(&runtime);
+    let waiter = tokio::spawn(async move { rt_waiter.acquire(model_b).await });
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // 3. Simulate leader completing model B into cache (leaving inactive A still in cache),
+    //    then wake the AcquireAction::Wait task and verify it evicts inactive A immediately.
+    {
+        let mut state = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight_loads.remove(model_b);
+        state.cached.insert(
+            model_b.to_owned(),
+            super::CachedModel {
+                path: path_b,
+                stamp: stamp_b,
+                model: Arc::clone(&loaded_a),
+                last_used: std::time::Instant::now(),
+            },
+        );
+        assert_eq!(
+            state.cached.len(),
+            2,
+            "both inactive A and newly inserted B are cached before waiter wakes"
+        );
+    }
+    flight.finish(Ok(loaded_a));
+
+    let lease_b = waiter
+        .await
+        .expect("waiter join")
+        .expect("waiter acquire B");
+    assert_eq!(
+        runtime.cached_model_count(),
+        1,
+        "AcquireAction::Wait must evict inactive model A upon acquiring B"
+    );
+    drop(lease_b);
 }
 
 #[test]

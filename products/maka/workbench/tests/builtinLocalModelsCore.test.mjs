@@ -386,6 +386,28 @@ test('pickRecommendedInstalledBuiltinModel and resolveLocalDictationPolishAction
     { kind: 'download_local' },
   );
 
+  // When a built-in LLM is already installed on disk but builtinLocalConnectionId has not
+  // synced yet, stay quiet instead of misleadingly offering "Download local model".
+  assert.equal(
+    resolveLocalDictationPolishAction({
+      isLocalMode: true,
+      polishEnabled: true,
+      polishTarget: {
+        connectionId: 'conn-openai',
+        connectionName: 'OpenAI',
+        providerName: 'openai',
+        modelId: 'gpt-4.1-mini',
+        isLoopback: false,
+        isBuiltinLocal: false,
+      },
+      voiceAssetsStatus: {
+        ...baseStatus,
+        builtinLocalConnectionId: null,
+      },
+    }),
+    null,
+  );
+
   // Before status loads (null) or when outside local mode / polish off -> null (no flash).
   assert.equal(
     resolveLocalDictationPolishAction({

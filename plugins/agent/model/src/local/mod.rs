@@ -444,6 +444,7 @@ impl LocalModelRuntime {
                             .active_inferences
                             .entry(model_id.to_owned())
                             .or_insert(0) += 1;
+                        evict_other_inactive_models(&mut state, model_id);
                         return Ok(ActiveModelLease {
                             runtime: Arc::clone(self),
                             model_id: model_id.to_owned(),

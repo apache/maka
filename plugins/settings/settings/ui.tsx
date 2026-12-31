@@ -45,10 +45,12 @@ import {
   dictationPreferences,
   supportsDictation,
 } from '../../../products/maka/workbench/app/dictationPreferences';
+import { BUILTIN_LOCAL_MODELS_ANCHOR_ID } from '../../../products/maka/workbench/app/builtinLocalModelsCore';
 import {
   createDictationDraft,
   DictationSettings,
 } from '../../../products/maka/workbench/app/DictationSettings';
+import { useSettingsAnchorHighlight } from '../../../products/maka/workbench/app/SettingsAnchor';
 import { ConnectionSettings } from '../../../products/maka/workbench/app/ConnectionSettings';
 import { GeneralSettings } from '../../../products/maka/workbench/app/GeneralSettings';
 import { MemorySettings } from '../../../products/maka/workbench/app/MemorySettings';
@@ -706,6 +708,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
         kind: 'settings',
         search: () => (localDictation() ? settingsItems('dictation') : []),
         render: (props) => {
+          const highlightAnchor = useSettingsAnchorHighlight();
           const draft = createDictationDraft();
           const dictationOwner: PageOwner = {
             activate() {
@@ -756,6 +759,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                     connections.reset();
                   });
                   route.set(connectionsRoute);
+                  highlightAnchor(BUILTIN_LOCAL_MODELS_ANCHOR_ID);
                 }}
               />
             ),

@@ -25,6 +25,7 @@ import {
 } from '@maka-agent/ui';
 import { cleanup, signal, Text, View, type JSX } from 'nsh';
 import {
+  BUILTIN_LOCAL_MODELS_ANCHOR_ID,
   extractBuiltinLocalModelViews,
   formatAccelerationLabelKey,
   formatModelBytes,
@@ -217,7 +218,7 @@ export function BuiltinLocalModelsSection(props: {
   };
 
   return (
-    <SettingsAnchor id="builtin-local-models">
+    <SettingsAnchor id={BUILTIN_LOCAL_MODELS_ANCHOR_ID}>
       <SettingsSection
         title={tr('Built-in Local Models')}
         titleTag={sectionTag()}

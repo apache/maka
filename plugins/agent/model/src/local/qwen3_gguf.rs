@@ -1055,7 +1055,7 @@ pub(crate) fn grouped_gqa_attention(
     ctx_grouped.reshape((b, num_q_heads, seq_len, head_dim))
 }
 
-fn create_causal_mask(
+pub(crate) fn create_causal_mask(
     seq_len: usize,
     offset: usize,
     device: &Device,

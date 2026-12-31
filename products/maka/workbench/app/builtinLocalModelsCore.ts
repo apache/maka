@@ -26,6 +26,7 @@ import type {
 
 export const BUILTIN_LOCAL_PROVIDER_PACKAGE_ID = 'maka.builtin-local';
 export const BUILTIN_LOCAL_PROVIDER_NAME = 'builtin-local';
+export const BUILTIN_LOCAL_MODELS_ANCHOR_ID = 'builtin-local-models';
 export const QWEN3_0_6B_Q4KM_ASSET_ID = 'qwen3-0.6b-q4km';
 export const QWEN3_1_7B_Q4KM_ASSET_ID = 'qwen3-1.7b-q4km';
 export const QWEN3_4B_Q4KM_ASSET_ID = 'qwen3-4b-q4km';
@@ -200,6 +201,14 @@ export function resolveLocalDictationPolishAction(input: {
     };
   }
   if (input.voiceAssetsStatus === null) {
+    return null;
+  }
+  // If a built-in LLM is already installed on disk while the managed connection ID
+  // has not finished syncing yet, stay quiet rather than prompting to re-download.
+  const hasAnyInstalledBuiltinModel = extractBuiltinLocalModelViews(input.voiceAssetsStatus).some(
+    (item) => item.state === 'installed',
+  );
+  if (hasAnyInstalledBuiltinModel) {
     return null;
   }
   return { kind: 'download_local' };
