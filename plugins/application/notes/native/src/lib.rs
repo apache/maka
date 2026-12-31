@@ -2946,6 +2946,12 @@ pub(crate) fn normalize_frontmatter_status(raw: &str, was_quoted: bool) -> Strin
     }
 }
 
+fn is_title_key(key: &str) -> bool {
+    ["title", "'title'", "\"title\""]
+        .iter()
+        .any(|name| key.eq_ignore_ascii_case(name))
+}
+
 fn parse_frontmatter(raw: &str) -> ParsedMeta {
     let (fm, _) = split_frontmatter(raw);
     let mut status = String::new();
@@ -2981,7 +2987,7 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                 let k = key.trim().to_ascii_lowercase();
                 let v = strip_yaml_inline_comment(val.trim());
                 match k.as_str() {
-                    "title" => {
+                    key if is_title_key(key) => {
                         let (clean, was_quoted) = unquote_yaml_scalar(v);
                         let clean = clean.trim();
                         if !clean.is_empty()
@@ -3270,12 +3276,12 @@ fn retitle(raw: &str, title: &str) -> Result<String, String> {
         let mut lines = fm.split_inclusive('\n');
         while let Some(line) = lines.next() {
             if let Some((key, raw_value)) = line.split_once(':')
-                && key.trim_end().eq_ignore_ascii_case("title")
+                && is_title_key(key.trim_end())
             {
                 let (extra, suffix) = title_span(raw_value, lines);
                 let end = start + line.len() + extra;
                 let value = title.replace('\'', "''");
-                next.replace_range(start..end, &format!("title: '{value}'{suffix}"));
+                next.replace_range(start..end, &format!("{key}: '{value}'{suffix}"));
                 replaced = true;
                 break;
             }
@@ -3621,6 +3627,31 @@ mod tests {
             retitle("---\ntags: []\n---\nText", "New").unwrap(),
             "---\ntags: []\n---\n# New\n\nText"
         );
+    }
+
+    #[tokio::test]
+    async fn rename_updates_quoted_title_keys_without_changing_the_body_heading() {
+        for key in ["\"title\"", "'Title'"] {
+            let (_guard, store) = test_store();
+            let prefix = format!("---\r\nmeta:\r\n  'title': Nested\r\n{key}: ");
+            let tail = " # keep\r\n---\r\n# Chapter one\r\nDetails.\r\n";
+            let original =
+                write_note_sync(&store.notes_dir, "a", &format!("{prefix}Old{tail}")).unwrap();
+            let moved = store
+                .move_note(MoveInput {
+                    id: "a".into(),
+                    target_id: "b".into(),
+                    title: Some("New".into()),
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                fs::read_to_string(store.notes_dir.join("b.md")).unwrap(),
+                format!("{prefix}'New'{tail}")
+            );
+            assert_eq!(original.title, "Old");
+            assert_eq!(moved.note.title, "New");
+        }
     }
 
     #[test]

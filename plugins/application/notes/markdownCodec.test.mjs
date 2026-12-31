@@ -63,6 +63,18 @@ test('splitFrontmatter, title extraction, and status updates skip fenced live bl
   assert.equal(splitFrontmatter(updated).body, '# Heading\nBody');
   assert.equal(joinFrontmatter(null, '# Plain'), '# Plain');
 });
+
+test('quoted title keys take precedence over body headings across property edits', () => {
+  for (const key of ['"title"', "'Title'"]) {
+    const note = `---\r\nmeta:\r\n  'title': Nested\r\n${key}: Old # keep\r\n---\r\n# Chapter one\r\nDetails.\r\n`;
+    assert.equal(extractDocumentTitle(note), 'Old');
+    const edited = updateFrontmatterStatus(note, 'done');
+    assert.equal(parseFrontmatterMeta(edited).title, 'Old');
+    assert.equal(extractDocumentTitle(edited), 'Old');
+    assert.equal(splitFrontmatter(edited).body, '# Chapter one\r\nDetails.\r\n');
+  }
+});
+
 test('title and wiki-link extraction close a fence only on a matching fence', () => {
   for (const [open, inner] of [
     ['~~~md', '```'],
