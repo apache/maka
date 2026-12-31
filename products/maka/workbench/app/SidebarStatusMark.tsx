@@ -263,10 +263,10 @@ export function SidebarRoomTile(props: {
   color(): string;
   unread(): boolean;
   selected(): boolean;
-  kind(): 'working' | 'blocked' | null;
+  working(): boolean;
   visible(): boolean;
 }) {
-  const working = () => props.kind() === 'working';
+  const working = props.working;
   const ground = () => markGround(props.selected());
   const seats = () => {
     const agents = props.agents();
@@ -284,12 +284,9 @@ export function SidebarRoomTile(props: {
     return (
       <Text
         accessibilityElementsHidden
-        style={{
-          color:
-            props.kind() === 'blocked' ? C.warning : props.unread() ? C.accentText : C.secondary,
-        }}
+        style={{ color: props.unread() ? C.accentText : C.secondary }}
       >
-        {props.kind() === 'blocked' ? '?' : '#'}
+        #
       </Text>
     );
   return (

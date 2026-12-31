@@ -1212,10 +1212,7 @@ export function createRoomWorkspace(options: {
           : item.title;
       return waiting() ? `${title} · ${tr('Waiting for you')}` : title;
     };
-    const kind = () => {
-      const activity = room().activity;
-      return waiting() ? 'blocked' : activity === 'working' ? 'working' : null;
-    };
+    const working = () => room().activity === 'working';
     const pinned = () => {
       const item = room();
       return 'pinned' in item && item.pinned;
@@ -1288,7 +1285,7 @@ export function createRoomWorkspace(options: {
               color={() => identityColor(roomColors(), roomId(room()), active())}
               unread={unread}
               selected={active}
-              kind={kind}
+              working={working}
               visible={shown}
             />
             <Text
