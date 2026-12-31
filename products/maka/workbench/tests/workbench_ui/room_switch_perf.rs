@@ -595,14 +595,14 @@ fn room_list_reveals_rooms_opened_elsewhere_and_marks_the_unread_out_of_sight() 
     // Half of the unread row lies below the edge: it is not readable yet.
     app.wheel("role:button[Room Alpha]", Point::new(px(0.0), px(144.0)))
         .unwrap();
-    app.settle().unwrap();
+    assert!(app.settle());
     assert!(app.screen().layout(UNSEEN).unwrap().unwrap().clipped);
     assert!(app.screen().matches(HIDDEN).unwrap());
 
     // A pressed row stays where it is, even a clipped one.
     let before = top(&app, UNSEEN);
     app.press(UNSEEN).unwrap();
-    app.settle().unwrap();
+    assert!(app.settle());
     assert_eq!(top(&app, "role:button[Room Unseen]"), before);
 
     // A room opened from elsewhere unfolds the list and comes into sight.
@@ -611,7 +611,7 @@ fn room_list_reveals_rooms_opened_elsewhere_and_marks_the_unread_out_of_sight() 
     app.send_host_event("open-room", GUEST_SESSION_ID.into())
         .unwrap();
     app.wait_for(GUEST).unwrap();
-    app.settle().unwrap();
+    assert!(app.settle());
     assert!(!app.screen().layout(GUEST).unwrap().unwrap().clipped);
     // The list ends there, so the unread room two rows above is in sight too.
     assert!(!app.screen().matches(HIDDEN).unwrap());
