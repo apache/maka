@@ -271,11 +271,18 @@ export function WorkspacePicker(props: {
     alive = false;
   });
   void load();
+  const dialogTitle = () =>
+    props.purpose === 'project'
+      ? tr('Add project')
+      : props.target
+        ? tr('Choose workspace on {computer}', { computer: props.target.name })
+        : tr('Choose workspace');
   return (
     <ModalDialog
       open={open()}
       size="editor"
       height={Math.min(520, windowSize().height - 32)}
+      accessibilityLabel={dialogTitle()}
       dismissOnBackdrop
       onCancel={dismiss}
       onClose={() => {
@@ -337,13 +344,7 @@ export function WorkspacePicker(props: {
             >
               <DialogHeader
                 icon={<Icon name="folder" color={C.secondary} />}
-                title={
-                  props.purpose === 'project'
-                    ? tr('Add project')
-                    : props.target
-                      ? tr('Choose workspace on {computer}', { computer: props.target.name })
-                      : tr('Choose workspace')
-                }
+                title={dialogTitle()}
                 trailing={<DialogClose onPress={dismiss} />}
               />
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
