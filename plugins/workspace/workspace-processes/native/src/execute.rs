@@ -185,9 +185,15 @@ impl Processes {
         }
         cancelled(cancellation)?;
         if !input.run_in_background {
-            let output = command
-                .run_shell(input.timeout_ms, cancellation.clone())
-                .await?;
+            let output = if tool.execution.is_automation() {
+                command
+                    .run_owned_shell(input.timeout_ms, cancellation.clone())
+                    .await?
+            } else {
+                command
+                    .run_shell(input.timeout_ms, cancellation.clone())
+                    .await?
+            };
             return Ok(output.into_output(captured.executor.cwd().to_owned(), input.command));
         }
         let size = TerminalSize::new(80, 24).expect("terminal size");
@@ -1116,5 +1122,38 @@ mod tests {
             prepared_full_ww.executor.sandbox().network(),
             &Network::Allowed
         );
+
+        #[cfg(unix)]
+        {
+            use maka_agent_facts::cells::CellId;
+
+            let mut access = make_access(full_cfg.clone(), Sandbox::Disabled);
+            access.tool.execution =
+                ExecutionIdentity::automation("sess-test".into(), CellId::new());
+            let input = serde_json::json!({
+                "command": "sleep 15 & echo $!",
+                "login": false,
+                "timeout_ms": 30_000
+            });
+            let output = processes
+                .execute(
+                    Execute::parse(input).unwrap(),
+                    &access,
+                    full_cfg,
+                    &Sandbox::Disabled,
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(output["exitCode"], 0);
+            let stdout = output["output"]["stdout"].as_str().unwrap();
+            let pid: std::num::NonZeroU32 = stdout.trim().parse().unwrap();
+            let check = tokio::process::Command::new("/bin/kill")
+                .args(["-0", &pid.to_string()])
+                .output()
+                .await
+                .unwrap();
+            assert_eq!(check.status.code(), Some(1), "child {pid}: {check:?}");
+        }
     }
 }
