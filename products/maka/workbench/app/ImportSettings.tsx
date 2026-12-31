@@ -1880,6 +1880,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                       hostFs: owner.host.localFolderPicker !== false,
                       wslDistro: owner.host.wslDistro,
                       query: owner.queryDirectories,
+                      subscribe: (input) => owner.host.subscribe('agent', 'fileCandidates', input),
                     }
                   : undefined
               }

@@ -1224,6 +1224,7 @@ impl Owner {
                 // One batch can wait for the emitter; its consumer's backpressure
                 // stops the filesystem producer without capping the result set.
                 let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+                let directories_only = input.directories_only.unwrap_or(false);
                 let scan = worktrees::blocking(&scope, &owner.stop, move |cancel| {
                     let mut entries = Vec::new();
                     let mut bytes = 0;
@@ -1241,7 +1242,9 @@ impl Owner {
                         Ok(())
                     };
                     if typed {
-                        directory.child_candidates(&input.query, &cancel, emit)
+                        directory.child_candidates(&input.query, directories_only, &cancel, emit)
+                    } else if directories_only {
+                        directory.directory_candidates(&input.query, &cancel, emit)
                     } else {
                         directory.candidates(&input.query, &cancel, emit)
                     }

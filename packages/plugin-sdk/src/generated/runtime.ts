@@ -9605,6 +9605,10 @@ export interface AgentFileCandidatesRead {
    * Otherwise, matches direct entries when `directory` is set, or fuzzy-searches descendants of the workspace root.
    */
   query: string;
+  /**
+   * When true, omit non-directory entries from the result.
+   */
+  directoriesOnly?: boolean | null;
 }
 /**
  * An emitted batch of path observations; null final completion ends the subscription.

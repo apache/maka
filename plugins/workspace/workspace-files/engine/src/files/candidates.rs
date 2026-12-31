@@ -38,36 +38,51 @@ impl Directory {
         cancel: &AtomicBool,
         mut emit: impl FnMut(FileEntry) -> io::Result<()>,
     ) -> io::Result<()> {
-        expose(self.candidate_files(query, true, cancel, &mut emit))
+        expose(self.candidate_files(query, true, false, cancel, &mut emit))
+    }
+
+    /// Like `candidates`, but keeps only descendant directories.
+    pub fn directory_candidates(
+        &self,
+        query: &str,
+        cancel: &AtomicBool,
+        mut emit: impl FnMut(FileEntry) -> io::Result<()>,
+    ) -> io::Result<()> {
+        expose(self.candidate_files(query, true, true, cancel, &mut emit))
     }
 
     /// Like shell completion of a typed path: only direct entries match.
     pub fn child_candidates(
         &self,
         query: &str,
+        directories_only: bool,
         cancel: &AtomicBool,
         mut emit: impl FnMut(FileEntry) -> io::Result<()>,
     ) -> io::Result<()> {
-        expose(self.candidate_files(query, false, cancel, &mut emit))
+        expose(self.candidate_files(query, false, directories_only, cancel, &mut emit))
     }
 
     fn candidate_files(
         &self,
         query: &str,
         descend: bool,
+        directories_only: bool,
         cancel: &AtomicBool,
         emit: &mut impl FnMut(FileEntry) -> io::Result<()>,
     ) -> io::Result<()> {
         let query = query.trim();
         if query.is_empty() {
             return self.walk_entries(false, true, cancel, |_dir, _rel, bytes, kind| {
+                if directories_only && kind != FileKind::Directory {
+                    return Ok(true);
+                }
                 let path =
                     WorkspacePath::from_bytes(bytes).map_err(|_| error("files_invalid_path"))?;
                 emit(FileEntry { path, kind })?;
                 Ok(true)
             });
         }
-        self.search_names(query, descend, cancel, emit)
+        self.search_names(query, descend, directories_only, cancel, emit)
     }
 
     /// Ranks fuzzy matches of the relative path (the name alone for direct
@@ -79,6 +94,7 @@ impl Directory {
         &self,
         query: &str,
         descend: bool,
+        directories_only: bool,
         cancel: &AtomicBool,
         emit: &mut impl FnMut(FileEntry) -> io::Result<()>,
     ) -> io::Result<()> {
@@ -163,6 +179,9 @@ impl Directory {
                 };
                 let path = relative.join(&name);
                 if excluded(&rules, &path, kind == FileKind::Directory) {
+                    continue;
+                }
+                if directories_only && kind != FileKind::Directory {
                     continue;
                 }
                 let score = {
@@ -587,5 +606,51 @@ mod tests {
             .unwrap();
             assert_eq!(backslash_hits, vec!["src/nested/main.rs"]);
         }
+    }
+
+    #[test]
+    fn directory_candidates_keep_matching_folders_without_the_mixed_cap() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let private_root = temp.path().join("private");
+        let control = temp.path().join("control");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&private_root).unwrap();
+        std::fs::create_dir_all(&control).unwrap();
+        for index in 0..60 {
+            std::fs::write(workspace.join(format!("target-{index:02}.txt")), "x").unwrap();
+        }
+        std::fs::create_dir_all(workspace.join("target-very-long-folder-name")).unwrap();
+
+        let (canonical, observation) = crate::directory::capture(&workspace).unwrap();
+        let cancel = AtomicBool::new(false);
+        let dir = Directory::open(
+            &canonical,
+            &observation,
+            &private_root,
+            &control,
+            None,
+            None,
+            &cancel,
+        )
+        .unwrap();
+
+        let mut hits = Vec::new();
+        dir.directory_candidates("target", &cancel, |entry| {
+            assert_eq!(entry.kind, FileKind::Directory);
+            hits.push(String::from_utf8(entry.path.bytes()?).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(hits, vec!["target-very-long-folder-name"]);
+
+        let mut child_hits = Vec::new();
+        dir.child_candidates("target", true, &cancel, |entry| {
+            assert_eq!(entry.kind, FileKind::Directory);
+            child_hits.push(String::from_utf8(entry.path.bytes()?).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(child_hits, vec!["target-very-long-folder-name"]);
     }
 }
