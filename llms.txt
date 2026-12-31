@@ -1,0 +1,20 @@
+# Apache Maka (Incubating)
+
+Apache Maka (Incubating) is a local-first, native AI agent workspace powered by one Rust + NSH engine across desktop (zero Electron), iOS, pixel terminal, and Web — featuring your always-on personal partner Baka, a native code and Office document stage with cross-format select-and-ask, local Notes with diff approval, zero-WebView interactive UI and live re-theming, silent background compaction with model handoff, zero-token JS/Python event automation, and end-to-end encrypted multi-machine control you can self-host.
+
+## Website
+
+- [English homepage](https://maka.apache.org/en/)
+- [简体中文首页](https://maka.apache.org/zh-CN/)
+- [English downloads](https://maka.apache.org/en/downloads/)
+- [简体中文下载页](https://maka.apache.org/zh-CN/downloads/)
+- [Maka Browser Connector privacy policy (English)](https://maka.apache.org/en/browser-connector/privacy/)
+- [Maka Browser Connector 隐私政策（简体中文）](https://maka.apache.org/zh-CN/browser-connector/privacy/)
+
+## Authoritative repository documents
+
+- [Overview](https://raw.githubusercontent.com/apache/maka/main/README.md)
+- [Architecture](https://raw.githubusercontent.com/apache/maka/main/ARCHITECTURE.md)
+- [Plugins](https://raw.githubusercontent.com/apache/maka/main/plugins/README.md)
+- [Security policy](https://raw.githubusercontent.com/apache/maka/main/SECURITY.md)
+- [Contributor guide](https://raw.githubusercontent.com/apache/maka/main/CONTRIBUTING.md)
