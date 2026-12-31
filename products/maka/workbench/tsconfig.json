@@ -49,6 +49,7 @@
     "../../../products/maka/workbench/tests/fixtures/sidebar-add-project.tsx",
     "../../../products/maka/workbench/tests/fixtures/sidebar-hover-peek.tsx",
     "../../../products/maka/workbench/tests/fixtures/sidebar-row-stability.tsx",
+    "../../../products/maka/workbench/tests/fixtures/unread-sync.tsx",
     "../../../products/maka/workbench/tests/fixtures/rich-input-height.tsx",
     "../../../products/maka/workbench/tests/fixtures/composer-selection.tsx",
     "../../../packages/maka-ui/src/gallery/entry.tsx",

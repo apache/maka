@@ -217,6 +217,116 @@ export function rowsPastViewport(input: {
   return y + padding > end;
 }
 
+export type RowHeightCell = {
+  bind(key: string): number | undefined;
+  unbind(key: string): void;
+  measure(key: string, height: number): void;
+};
+
+export type RowHeightTracker = {
+  get(key: string): number | undefined;
+  createCell(): RowHeightCell;
+};
+
+// NSH <List> skips onLayout when a reused cell keeps the exact same frame size (frames.rs),
+// so each cell carries its last measured height onto its next key until a new layout arrives.
+export function createRowHeightTracker(): RowHeightTracker {
+  const heights = new Map<string, number>();
+  const owners = new Map<string, object>();
+  return {
+    get: (key) => heights.get(key),
+    createCell() {
+      const owner = {};
+      let lastHeight: number | undefined;
+      return {
+        bind(key) {
+          if (lastHeight !== undefined) {
+            heights.set(key, lastHeight);
+            owners.set(key, owner);
+          }
+          return lastHeight;
+        },
+        unbind(key) {
+          if (owners.get(key) === owner) {
+            owners.delete(key);
+            heights.delete(key);
+          }
+        },
+        measure(key, height) {
+          lastHeight = height;
+          heights.set(key, height);
+          owners.set(key, owner);
+        },
+      };
+    },
+  };
+}
+
+export type ReadVisitCaptureInput = {
+  readRevision: number;
+  readHasUnread: boolean;
+  readTailMessageId: string | null;
+  hasPendingObserve: boolean;
+  knownSession?: {
+    revision: number;
+    hasUnread: boolean;
+    tailMessageId: string | null;
+  };
+  bakaIdentity: 'unknown' | 'baka' | 'ordinary';
+  knownBakaSessionId: string | null | undefined;
+  sessionId: string;
+};
+
+export type ReadVisitCapturePlan = {
+  observe: 'reuse' | 'await_pending' | 'fetch';
+  awaitBakaIdentity: boolean;
+  queryBakaOutbox: boolean;
+};
+
+export function isKnownSessionNewerRead(
+  current: {
+    revision: number;
+    hasUnread: boolean;
+    tailMessageId: string | null;
+  },
+  known:
+    | {
+        revision: number;
+        hasUnread: boolean;
+        tailMessageId: string | null;
+        lastReadMessageId?: string | null;
+      }
+    | undefined,
+): boolean {
+  if (current.revision < 0 || !known || known.hasUnread) return false;
+  if (known.revision > current.revision) return true;
+  return (
+    known.revision === current.revision &&
+    current.hasUnread &&
+    known.tailMessageId != null &&
+    known.tailMessageId === current.tailMessageId &&
+    known.lastReadMessageId === known.tailMessageId
+  );
+}
+
+export function planReadVisitCapture(input: ReadVisitCaptureInput): ReadVisitCapturePlan {
+  const { knownSession } = input;
+  const knownHasNewerUnread =
+    knownSession !== undefined &&
+    knownSession.revision >= input.readRevision &&
+    knownSession.hasUnread &&
+    (!input.readHasUnread || knownSession.tailMessageId !== input.readTailMessageId);
+  const observe: ReadVisitCapturePlan['observe'] = input.hasPendingObserve
+    ? 'await_pending'
+    : input.readRevision < 0 || knownHasNewerUnread
+      ? 'fetch'
+      : 'reuse';
+  const queryBakaOutbox =
+    input.bakaIdentity === 'baka' || input.knownBakaSessionId === input.sessionId;
+  const awaitBakaIdentity = !queryBakaOutbox && input.bakaIdentity === 'unknown';
+  return { observe, awaitBakaIdentity, queryBakaOutbox };
+}
+
 export type PlacingViewport = { index: number; offset: number; height: number };
 
 export type UnreadPlacingState = {

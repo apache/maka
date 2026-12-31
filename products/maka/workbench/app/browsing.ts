@@ -19,7 +19,15 @@
 
 import { createText, errorText, isObservationCancelled, UiError } from './text';
 import { batch, cleanup, computed, platform, signal } from 'nsh';
-import { mergeMountedCatalogHead, updateMountedCatalogStatus } from './catalogStatus';
+import {
+  applyOptimisticMarkRead,
+  type AuthoritativeSessionOptions,
+  mergeMountedCatalogHead,
+  type OptimisticMarkRead,
+  resolveAuthoritativeCatalogRow,
+  shouldApplyAuthoritativeSession,
+  updateMountedCatalogStatus,
+} from './catalogStatus';
 import type { Host } from './host';
 import { workForRoot } from './bakaWorkbench';
 import { hiddenBakaWorker } from './sessionNesting';
@@ -64,6 +72,8 @@ export type Browsing = {
   acquireGroupedSessions(): () => void;
   loadMore(): Promise<'advanced' | 'waiting' | 'complete'>;
   refresh(): Promise<void>;
+  applySession?(session: BrowserSession, options?: AuthoritativeSessionOptions): void;
+  beginOptimisticMarkRead?(sessionId: string, target: OptimisticMarkRead): () => void;
 };
 
 type SessionPage = AgentSessionPage;
@@ -89,27 +99,90 @@ type CatalogRead = {
 
 function mountedCatalog() {
   const mounted = signal(new Map<string, BrowserSession>(), { equals: false });
+  const optimistic = signal(
+    new Map<string, Array<{ token: symbol; target: OptimisticMarkRead }>>(),
+    { equals: false },
+  );
+  const authoritative = new Map<string, BrowserSession>();
   let headCount = 0;
+  const reconcile = (session: BrowserSession): BrowserSession => {
+    const auth = authoritative.get(session.id);
+    if (!auth) return session;
+    const { row, superseded } = resolveAuthoritativeCatalogRow(session, auth);
+    if (superseded) authoritative.delete(session.id);
+    return row;
+  };
+  const reconcileList = (list: readonly BrowserSession[]): readonly BrowserSession[] =>
+    authoritative.size === 0 ? list : list.map(reconcile);
   return {
-    sessions: computed(() => [...mounted().values()]),
+    sessions: computed(() => {
+      const rows = mounted();
+      const pending = optimistic();
+      if (pending.size === 0) return [...rows.values()];
+      const projected: BrowserSession[] = [];
+      for (const row of rows.values()) {
+        const latest = pending.get(row.id)?.at(-1);
+        projected.push(latest ? applyOptimisticMarkRead(row, latest.target) : row);
+      }
+      return projected;
+    }),
     replace(rows: Map<string, BrowserSession>, nextHeadCount = rows.size) {
+      if (authoritative.size > 0) {
+        for (const [id, session] of rows) {
+          const reconciled = reconcile(session);
+          if (reconciled !== session) rows.set(id, reconciled);
+        }
+        for (const id of [...authoritative.keys()]) {
+          if (!rows.has(id)) authoritative.delete(id);
+        }
+      }
       headCount = nextHeadCount;
       mounted.set(rows);
     },
     append(incoming: readonly BrowserSession[]) {
       const rows = mounted();
-      for (const row of incoming) rows.set(row.id, row);
+      for (const row of incoming) rows.set(row.id, reconcile(row));
       mounted.set(rows);
     },
     publishHead(page: SessionPage) {
       const rows = mounted();
-      const updated = mergeMountedCatalogHead(rows, page.sessions, headCount);
+      const updated = mergeMountedCatalogHead(rows, reconcileList(page.sessions), headCount);
       headCount = page.sessions.length;
       if (updated) mounted.set(rows);
     },
     publishStatus(page: SessionPage) {
       const rows = mounted();
-      if (updateMountedCatalogStatus(rows, page.sessions)) mounted.set(rows);
+      if (updateMountedCatalogStatus(rows, reconcileList(page.sessions))) mounted.set(rows);
+    },
+    applySession(session: BrowserSession, options?: AuthoritativeSessionOptions) {
+      const rows = mounted();
+      const existing = rows.get(session.id);
+      if (!existing || !shouldApplyAuthoritativeSession(existing, session, options)) return;
+      const previous = authoritative.get(session.id);
+      if (!previous || shouldApplyAuthoritativeSession(previous, session, options)) {
+        authoritative.set(session.id, session);
+      }
+      if (updateMountedCatalogStatus(rows, [session])) mounted.set(rows);
+    },
+    beginOptimisticMarkRead(sessionId: string, target: OptimisticMarkRead): () => void {
+      const token = Symbol('optimistic-mark-read');
+      const map = optimistic();
+      const list = map.get(sessionId);
+      if (list) list.push({ token, target });
+      else map.set(sessionId, [{ token, target }]);
+      optimistic.set(map);
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        const current = optimistic();
+        const entries = current.get(sessionId);
+        if (!entries) return;
+        const next = entries.filter((entry) => entry.token !== token);
+        if (next.length > 0) current.set(sessionId, next);
+        else current.delete(sessionId);
+        optimistic.set(current);
+      };
     },
   };
 }
@@ -663,6 +736,28 @@ export function createBrowsing(
       }
     };
   };
+  const applySession = (session: BrowserSession, options?: AuthoritativeSessionOptions) => {
+    if (!alive) return;
+    batch(() => {
+      catalog.applySession(session, options);
+      groupedCatalog.applySession(session, options);
+    });
+  };
+  const beginOptimisticMarkRead = (sessionId: string, target: OptimisticMarkRead): (() => void) => {
+    if (!alive) return () => {};
+    let rollbackMain!: () => void;
+    let rollbackGrouped!: () => void;
+    batch(() => {
+      rollbackMain = catalog.beginOptimisticMarkRead(sessionId, target);
+      rollbackGrouped = groupedCatalog.beginOptimisticMarkRead(sessionId, target);
+    });
+    return () => {
+      batch(() => {
+        rollbackMain();
+        rollbackGrouped();
+      });
+    };
+  };
   const refresh = async () => {
     if (!alive) return;
     watchSessionGroups();
@@ -727,5 +822,7 @@ export function createBrowsing(
     acquireGroupedSessions,
     loadMore,
     refresh,
+    applySession,
+    beginOptimisticMarkRead,
   };
 }
