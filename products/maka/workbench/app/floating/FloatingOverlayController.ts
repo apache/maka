@@ -23,6 +23,43 @@ import type { DesktopRect } from './windowBounds';
 
 export type OverlayState = Output<'agent', 'watchDesktopOverlay'>;
 export type Shown = Extract<OverlayState, { kind: 'shown' }>;
+
+export interface FloatingCapsuleInput {
+  readonly hasRequest: boolean;
+  readonly dictating: boolean;
+  readonly voice: 'call' | 'ready' | undefined;
+}
+
+export interface FloatingCapsuleVisibility {
+  readonly canHide: boolean;
+  readonly shouldClearHidden: boolean;
+  readonly temporarilyHidden: boolean;
+  readonly visible: boolean;
+}
+
+export function resolveFloatingCapsuleVisibility(
+  input: FloatingCapsuleInput,
+  temporarilyHidden: boolean,
+): FloatingCapsuleVisibility {
+  const hasActiveDemand = input.hasRequest || input.dictating || input.voice === 'call';
+  const standbyReady = !hasActiveDemand && input.voice === 'ready';
+  const shouldClearHidden = temporarilyHidden && !standbyReady;
+  const effectiveHidden = standbyReady && temporarilyHidden;
+  return {
+    canHide: standbyReady,
+    shouldClearHidden,
+    temporarilyHidden: effectiveHidden,
+    visible: hasActiveDemand || (standbyReady && !effectiveHidden),
+  };
+}
+
+export function noticeForDictationTransition(
+  notice: Shown | null,
+  wasDictating: boolean,
+  dictating: boolean,
+): Shown | null {
+  return !wasDictating && dictating ? null : notice;
+}
 export function floatingTargetKey(item: Shown['target']) {
   return item.kind === 'session'
     ? `session:${item.sessionId}`
@@ -93,6 +130,7 @@ export function solveOverlay(input: {
   now: number;
   dictating: boolean;
   realtime?: 'ready' | 'call';
+  canHide?: boolean;
 }): Layout {
   const { screens, windows, pin, previous, now, placement } = input;
   const pinned = screens.find((d) => d.id === pin?.display);
@@ -114,7 +152,15 @@ export function solveOverlay(input: {
   const right = area.x + area.width - margin;
   const bottom = area.y + area.height - margin;
   const width = Math.min(
-    input.dictating ? 420 : input.realtime === 'call' ? 332 : input.realtime ? 204 : 160,
+    input.dictating
+      ? 420
+      : input.realtime === 'call'
+        ? 332
+        : input.realtime
+          ? input.canHide
+            ? 236
+            : 204
+          : 160,
     right - left,
   );
   const height = input.dictating ? 112 : headerHeight;

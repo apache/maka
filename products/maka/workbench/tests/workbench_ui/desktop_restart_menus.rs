@@ -363,3 +363,131 @@ fn restart_is_omitted_from_all_menus_when_host_cannot_restart() {
     assert!(menus.dock_menu.as_ref().unwrap().is_none());
     assert!(action_id_with_label(menus.tray_menu.as_ref().unwrap(), "Restart Maka").is_none());
 }
+
+#[test]
+fn tray_menu_toggles_and_auto_wakes_floating_baka_capsule() {
+    let (engine, rx, host, _restarts) = start_fixture(Os::MacOs, true);
+    let mut menus = CapturedMenus::default();
+    let control = engine.control();
+
+    let _ = host.send("icon", JsonValue::String("line".into()));
+    let _ = host.send(
+        "capsule",
+        serde_json::json!({ "hasRequest": false, "dictating": false, "voice": "ready" }),
+    );
+    drain_until(&rx, &mut menus, |m| {
+        m.tray_menu
+            .as_deref()
+            .and_then(|items| action_id_with_label(items, "Hide floating Baka"))
+            .is_some()
+    });
+
+    // 1. Clicking Hide floating Baka in the tray switches the label to Show floating Baka.
+    let hide_id = action_id_with_label(menus.tray_menu.as_ref().unwrap(), "Hide floating Baka")
+        .expect("Hide floating Baka in tray");
+    control.dispatch_event(
+        ROOT_ID,
+        EventKind::Menu,
+        EventPayload::Map(vec![("id", PayloadValue::Number(hide_id as f64))]),
+    );
+    drain_until(&rx, &mut menus, |m| {
+        m.tray_menu
+            .as_deref()
+            .and_then(|items| action_id_with_label(items, "Show floating Baka"))
+            .is_some()
+    });
+
+    // 2. Switching locale updates the hidden toggle label in real time.
+    let _ = host.send("locale", JsonValue::String("zh-CN".into()));
+    drain_until(&rx, &mut menus, |m| {
+        m.tray_menu
+            .as_deref()
+            .and_then(|items| action_id_with_label(items, "显示悬浮 Baka"))
+            .is_some()
+    });
+
+    // 3. A new ShowOnDesktop request auto-wakes the capsule and clears temporary hide.
+    let _ = host.send(
+        "capsule",
+        serde_json::json!({ "hasRequest": true, "dictating": false, "voice": "ready" }),
+    );
+    drain_until(&rx, &mut menus, |m| {
+        m.tray_menu.as_deref().is_some_and(|items| {
+            action_id_with_label(items, "显示悬浮 Baka").is_none()
+                && action_id_with_label(items, "隐藏悬浮 Baka").is_none()
+        })
+    });
+    let _ = host.send(
+        "capsule",
+        serde_json::json!({ "hasRequest": false, "dictating": false, "voice": "ready" }),
+    );
+    drain_until(&rx, &mut menus, |m| {
+        m.tray_menu
+            .as_deref()
+            .and_then(|items| action_id_with_label(items, "隐藏悬浮 Baka"))
+            .is_some()
+    });
+
+    // 4. Hide again, start a live call (auto-wake), hang up -> stays visible ("隐藏悬浮 Baka").
+    let hide_zh_id = action_id_with_label(menus.tray_menu.as_ref().unwrap(), "隐藏悬浮 Baka")
+        .expect("隐藏悬浮 Baka in tray");
+    control.dispatch_event(
+        ROOT_ID,
+        EventKind::Menu,
+        EventPayload::Map(vec![("id", PayloadValue::Number(hide_zh_id as f64))]),
+    );
+    drain_until(&rx, &mut menus, |m| {
+        m.tray_menu
+            .as_deref()
+            .and_then(|items| action_id_with_label(items, "显示悬浮 Baka"))
+            .is_some()
+    });
+    let _ = host.send(
+        "capsule",
+        serde_json::json!({ "hasRequest": false, "dictating": false, "voice": "call" }),
+    );
+    drain_until(&rx, &mut menus, |m| {
+        m.tray_menu.as_deref().is_some_and(|items| {
+            action_id_with_label(items, "显示悬浮 Baka").is_none()
+                && action_id_with_label(items, "隐藏悬浮 Baka").is_none()
+        })
+    });
+    let _ = host.send(
+        "capsule",
+        serde_json::json!({ "hasRequest": false, "dictating": false, "voice": "ready" }),
+    );
+    drain_until(&rx, &mut menus, |m| {
+        m.tray_menu
+            .as_deref()
+            .and_then(|items| action_id_with_label(items, "隐藏悬浮 Baka"))
+            .is_some()
+    });
+
+    // 5. Hide and toggle back to visible from the tray menu.
+    let hide_again_id = action_id_with_label(menus.tray_menu.as_ref().unwrap(), "隐藏悬浮 Baka")
+        .expect("隐藏悬浮 Baka in tray");
+    control.dispatch_event(
+        ROOT_ID,
+        EventKind::Menu,
+        EventPayload::Map(vec![("id", PayloadValue::Number(hide_again_id as f64))]),
+    );
+    drain_until(&rx, &mut menus, |m| {
+        m.tray_menu
+            .as_deref()
+            .and_then(|items| action_id_with_label(items, "显示悬浮 Baka"))
+            .is_some()
+    });
+    let show_zh_id = action_id_with_label(menus.tray_menu.as_ref().unwrap(), "显示悬浮 Baka")
+        .expect("显示悬浮 Baka in tray");
+    control.dispatch_event(
+        ROOT_ID,
+        EventKind::Menu,
+        EventPayload::Map(vec![("id", PayloadValue::Number(show_zh_id as f64))]),
+    );
+    drain_until(&rx, &mut menus, |m| {
+        m.tray_menu
+            .as_deref()
+            .and_then(|items| action_id_with_label(items, "隐藏悬浮 Baka"))
+            .is_some()
+    });
+}

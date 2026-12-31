@@ -29,6 +29,11 @@ export interface TrayLauncherToggleOptions {
   readonly fromTrayClick?: boolean;
 }
 
+export interface TrayFloatingCapsuleControl {
+  readonly hidden: boolean;
+  readonly toggle: () => void;
+}
+
 interface TrayActionsProvider {
   newConversation(): void;
   toggleLauncher(options?: TrayLauncherToggleOptions): void;
@@ -40,6 +45,7 @@ interface TrayActionsProvider {
   launcherShortcut(): string | undefined;
   quickToolEntries(): readonly TrayQuickToolDescriptor[];
   launchQuickTool(key: string): void;
+  floatingCapsule?(): TrayFloatingCapsuleControl | null;
 }
 
 function nshSignalCell<T>(initial: T): TrayStateCell<T> {

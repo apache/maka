@@ -22,6 +22,7 @@ import {
   cleanup,
   computed,
   effect,
+  platform,
   reduceMotion,
   signal,
   Storage,
@@ -31,15 +32,18 @@ import {
 } from 'nsh';
 import type { FloatingSessionInput } from '../../../../../packages/plugin-sdk/src/workbench-views.js';
 import { createRelayInput, type Editor } from './voiceRelay';
-import { displays, Window, GlobalShortcut } from 'nsh/desktop';
+import { displays, GlobalShortcut, Menu, Window, type MenuItem } from 'nsh/desktop';
 import { realtime } from '../bakaRealtime';
 import { subscribeStreamFrame } from '../streamPacing';
+import { tr } from '../locale';
 import { lineWidth } from '../ui';
 import { desktopGlass, DesktopCapsule } from '../BakaCapsule';
 import type { BakaWorkbench } from '../bakaWorkbench';
 import { holdDictation, DictationContent } from '../holdDictation';
 import { dictationPreferences, supportsDictation } from '../dictationPreferences';
 import { useHost } from '../host';
+import { FLOATING_CAPSULE_HIDE_SYMBOL } from '../trayMenuCore';
+import type { TrayFloatingCapsuleControl } from '../trayMenuPreferences';
 import { BakaFloatingPanel } from './BakaFloatingPanel';
 import {
   capsuleWindowId,
@@ -49,8 +53,10 @@ import {
   glassRadius,
   headerHeight,
   interpolateFrame,
+  noticeForDictationTransition,
   pinAt,
   parsePin,
+  resolveFloatingCapsuleVisibility,
   solveOverlay,
   type Layout,
   type Pin,
@@ -64,12 +70,14 @@ const key = 'maka.baka.desktop.pin';
 export function BakaCapsuleWindow(props: {
   work: BakaWorkbench;
   visible(value: boolean): void;
+  tray?(control: TrayFloatingCapsuleControl | null): void;
   conversation(input: FloatingSessionInput): JSX.Element;
 }) {
   const host = useHost();
   const request = signal<Shown | null>(null);
   const expanded = signal(false);
   const notice = signal<Shown | null>(null);
+  const temporarilyHidden = signal(false);
 
   const pin = signal<Pin | null | undefined>(undefined);
   const layout = signal<Layout | undefined>(undefined);
@@ -88,6 +96,7 @@ export function BakaCapsuleWindow(props: {
     host.subscribe('agent', 'watchDesktopOverlay', {}),
     (state) => {
       batch(() => {
+        if (state.kind === 'shown') temporarilyHidden.set(false);
         request.set(state.kind === 'shown' ? state : null);
         expanded.set(state.kind === 'shown' && state.attention === 'expand');
         notice.set(state.kind === 'shown' && state.attention === 'glance' ? state : null);
@@ -98,10 +107,47 @@ export function BakaCapsuleWindow(props: {
   const voice = computed<'call' | 'ready' | undefined>(() =>
     realtime.session() === 'call' ? 'call' : realtime.preferences().enabled ? 'ready' : undefined,
   );
-  const visible = computed(() => Boolean(request() || dictating() || voice()));
+  const visibility = computed(() =>
+    resolveFloatingCapsuleVisibility(
+      {
+        hasRequest: request() !== null,
+        dictating: dictating(),
+        voice: voice(),
+      },
+      temporarilyHidden(),
+    ),
+  );
+  effect(() => {
+    if (visibility().shouldClearHidden) temporarilyHidden.set(false);
+  });
+  const hide = () => {
+    if (untracked(visibility).canHide) temporarilyHidden.set(true);
+  };
+  const toggleHidden = () => {
+    const current = untracked(visibility);
+    if (!current.canHide) return;
+    temporarilyHidden.set(!current.temporarilyHidden);
+  };
+  effect(() => {
+    const current = visibility();
+    props.tray?.(
+      current.canHide ? { hidden: current.temporarilyHidden, toggle: toggleHidden } : null,
+    );
+  });
+  cleanup(() => props.tray?.(null));
+  const visible = computed(() => visibility().visible);
+  let wasDictating = false;
+  effect(() => {
+    const recording = dictating();
+    const current = untracked(notice);
+    const next = noticeForDictationTransition(current, wasDictating, recording);
+    wasDictating = recording;
+    if (next !== current) notice.set(next);
+  });
   effect(() => {
     const screens = displays();
     const lock = pin();
+    const canHide = visibility().canHide;
     if (!visible() || lock === undefined || !screens.length) {
       layout.set(undefined);
       return;
@@ -110,7 +156,6 @@ export function BakaCapsuleWindow(props: {
     const placement = request()?.placement;
     const recording = dictating();
     const mode = voice();
-    if (recording) notice.set(null);
     let stale = false;
     cleanup(() => {
       stale = true;
@@ -127,6 +172,7 @@ export function BakaCapsuleWindow(props: {
         now: Date.now(),
         dictating: recording,
         realtime: mode,
+        canHide,
       });
       layout.set(next);
     };
@@ -145,6 +191,7 @@ export function BakaCapsuleWindow(props: {
         expanded={expanded()}
         notice={notice()}
         dictating={dictating()}
+        hide={visibility().canHide ? hide : undefined}
         conversation={props.conversation}
         toggle={() => {
           notice.set(null);
@@ -170,6 +217,7 @@ function CapsuleSurface(props: {
   expanded: boolean;
   dictating: boolean;
   notice: object | null;
+  hide?: (() => void) | undefined;
   conversation(input: FloatingSessionInput): JSX.Element;
   toggle(): void;
   pin(point: { x: number; y: number }): void;
@@ -270,6 +318,10 @@ function CapsuleSurface(props: {
       Math.min(1, (frame().width - capsule.width) / (panel.width - capsule.width)),
     );
   };
+  const openBaka = () => {
+    Window.get('main')?.focus();
+    void props.work.openBakaOn(props.rootId);
+  };
   return (
     <Window
       id={capsuleWindowId}
@@ -337,10 +389,29 @@ function CapsuleSurface(props: {
                 progress={progress()}
                 notice={props.notice}
                 toggle={props.request ? props.toggle : undefined}
-                open={() => {
-                  Window.get('main')?.focus();
-                  void props.work.openBakaOn(props.rootId);
+                hide={props.hide}
+                onContextMenu={() => {
+                  const menuItems: MenuItem[] = [];
+                  if (props.hide) {
+                    menuItems.push(
+                      {
+                        label: tr('Hide floating Baka'),
+                        ...(platform.os === 'macos'
+                          ? { symbol: FLOATING_CAPSULE_HIDE_SYMBOL }
+                          : {}),
+                        onSelect: props.hide,
+                      },
+                      { type: 'separator' },
+                    );
+                  }
+                  menuItems.push({
+                    label: tr('Open Baka'),
+                    ...(platform.os === 'macos' ? { symbol: 'macwindow' } : {}),
+                    onSelect: openBaka,
+                  });
+                  void Menu.popup(menuItems);
                 }}
+                open={openBaka}
               />
               <If when={props.request && (open() || frame().height > headerHeight)}>
                 <View
