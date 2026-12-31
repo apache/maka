@@ -715,10 +715,13 @@
     "cargo:objc2-app-kit@0.3.2 registry+https://github.com/rust-lang/crates.io-index": "a7950de2a19d636b86c637ee421a619498c09d8112d047014ba00a1689d48d8d",
     "cargo:objc2-cf-network@0.3.2 registry+https://github.com/rust-lang/crates.io-index": "4052d6ca7508eb14079f867dfbf5a0bf14792b6cba244aecc0f8f2bcfe89e854",
     "cargo:objc2-cloud-kit@0.3.2 registry+https://github.com/rust-lang/crates.io-index": "092a3933a1891bfbbebf51e9e2c70f88c5460ebc14395b0693904a5dfc5d4412",
+    "cargo:objc2-core-audio-types@0.3.2 registry+https://github.com/rust-lang/crates.io-index": "61ffddf6c25f01a3627c678cd38fe6a1a8a6044cefb9d70e1d053e87a387aa37",
+    "cargo:objc2-core-audio@0.3.2 registry+https://github.com/rust-lang/crates.io-index": "0f6de0cab162645fd5067a5b3a6b465a7415c7ade42af42b1954e518f03273c0",
     "cargo:objc2-core-data@0.3.2 registry+https://github.com/rust-lang/crates.io-index": "769092943df04d9c0ff1126d5377a8f7f37af3901b16cac2a40ffbc5d097792d",
     "cargo:objc2-core-foundation@0.3.2 registry+https://github.com/rust-lang/crates.io-index": "4190c712fddd92c6ee915639bc4a23ab08d0badd4d2caa7176fc377e896bba1e",
     "cargo:objc2-core-graphics@0.3.2 registry+https://github.com/rust-lang/crates.io-index": "7c44264c08dd09358855de1c65e5e4ad5f04b75cbcce0c9603da9165d52b37c8",
     "cargo:objc2-core-image@0.3.2 registry+https://github.com/rust-lang/crates.io-index": "2cf6c460177841461ea0dc562dff7b9e59e65fb2e945c73f25661afd9fd27809",
+    "cargo:objc2-core-media@0.3.2 registry+https://github.com/rust-lang/crates.io-index": "2c3a56c4674863a36fdc6bae754f46fc829841b94f789173eccf77e591fadfac",
     "cargo:objc2-core-services@0.3.2 registry+https://github.com/rust-lang/crates.io-index": "c66480f9e3024c4a04c8200a2c2e7efc5f74b32d614cfaac2bec77132996c051",
     "cargo:objc2-core-text@0.3.2 registry+https://github.com/rust-lang/crates.io-index": "14f45ed849717bbec9de18a90fac38b14a0b92505a23c31d5efef1c40be5e9cb",
     "cargo:objc2-core-video@0.3.2 registry+https://github.com/rust-lang/crates.io-index": "71594671ed22ad1bfaa60e7a5f0b11e2a452e7c9b69a19d30659e92d94ec6dae",
@@ -1438,5 +1441,5 @@
     "npm:zod@4.6.7 https://registry.npmjs.org/zod/-/zod-4.6.7.tgz sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==": "8d405b2be44c8f37150acc9a7b5f1cf6103ddc26b043e56d34625b1c45d3a2ff",
     "npm:zwitch@2.0.4 https://registry.npmjs.org/zwitch/-/zwitch-2.0.4.tgz sha512-bXE4cR/kVZhKZX/RjPEflHaKVhUVl85noU3v6b8apfQEc1x4A+zBxjZ4lN8LqGd6WZ3dl98pY4o717VFmoPp+A==": "d6af4b7a0a381022132ffdda3dc6f2d83009b894cfbe9396726756a65229dc79"
   },
-  "sha256": "b0a7386460f95a0f20df2dae145d96ae852bb4256b36487ee5167b5e78ce20a4"
+  "sha256": "4f3ccce85d4c9e2a4a8a9a483249b967c677670931813c82e431b21a085f50ad"
 }

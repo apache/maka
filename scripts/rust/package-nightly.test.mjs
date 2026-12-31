@@ -113,7 +113,7 @@ test('Linux release jobs publish disjoint archives and unblock compatibility on 
   assert.equal(winBuild['runs-on'], 'ubuntu-26.04-arm');
   assert.deepEqual(winBuild.needs, ['v8-win32-x64', 'v8-linux-arm64']);
   assert.equal(winBuild.env.FORGE_EXPERIMENTAL_WINDOWS, '1');
-  assert.equal(winBuild.env.FORGE_NO_LLVM_FALLBACK, '1');
+  assert.equal(winBuild.env.FORGE_NO_LLVM_FALLBACK, undefined);
   assert.ok(
     winBuild.steps.some((step) => step.with?.name === 'v8-linux-arm64-staged'),
     'build-windows-x64 should stage host Linux ARM64 V8 when unpinned',

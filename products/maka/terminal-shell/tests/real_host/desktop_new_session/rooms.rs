@@ -1166,7 +1166,7 @@ function Preview() {{
 }}
 mount(() => (<Window id="main" title="Guest Room"><Preview /></Window>));
 "#,
-            app = workbench_app.display(),
+            app = workbench_app.to_string_lossy().replace('\\', "/"),
         );
         std::fs::write(&preview_entry, preview_tsx).unwrap();
         let out_dir = fixture.directory.path().join("guest-default-preview-out");
