@@ -31,6 +31,7 @@ pub struct SessionModelMetrics {
     pub attempt: ModelAttemptId,
     pub model_id: String,
     pub binding: ModelBinding,
+    pub route_identity: Option<String>,
     pub requested_at: Option<UnixMillis>,
     pub finished_at: Option<UnixMillis>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1017,6 +1018,7 @@ fn read_metrics(
             attempt: sample.attempt,
             model_id: sample.accounting.model_id,
             binding: sample.accounting.binding,
+            route_identity: context.route_identity,
             requested_at: sample.requested_at,
             finished_at: Some(closed.at),
             model_time_ms: closed.model_time_ms,

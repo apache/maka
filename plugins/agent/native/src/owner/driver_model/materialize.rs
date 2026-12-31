@@ -19,7 +19,9 @@
 
 use super::*;
 use maka_agent_engine::prepared_prompt::PreparedPrompt;
-use maka_agent_state::session_history::{HistoryCut, SessionHistory};
+use maka_agent_state::session_history::{
+    HistoryCut, SessionHistory, source_tree::HistoryDataSource,
+};
 
 #[derive(Clone)]
 pub(super) enum Denial {
@@ -55,6 +57,22 @@ pub(super) struct FrozenMaterializer {
     pub tool_digest_checked: std::sync::OnceLock<()>,
 }
 impl FrozenMaterializer {
+    async fn read_last_response_options(&self) -> Result<Option<Value>, RunError> {
+        let last = self.history.metrics(&self.cut, None).await?;
+        let route = Some(&self.frozen.route_identity);
+        let Some(last) = last.filter(|last| last.route_identity.as_ref() == route) else {
+            return Ok(None);
+        };
+        let source = HistoryDataSource::Live {
+            history: self.history.clone(),
+            cut: self.cut.clone(),
+        };
+        let protocol = source
+            .closure_protocol(last.run, last.step, last.attempt)
+            .await?;
+        Ok(protocol.and_then(|protocol| protocol.provider_options))
+    }
+
     pub async fn authorize_current(
         &self,
         cancellation: &CancellationToken,
@@ -317,6 +335,15 @@ impl maka_agent_ports::model::FrozenPrompt for FrozenMaterializer {
                 prompt: request.prompt,
                 cleanup: prompt.cleanup(),
             })
+        })
+    }
+    fn last_response_options(
+        &self,
+    ) -> futures_util::future::BoxFuture<'_, Result<Option<Value>, maka_model::ModelError>> {
+        Box::pin(async move {
+            self.read_last_response_options()
+                .await
+                .map_err(|error| maka_model::ModelError::Adapter(error.to_string()))
         })
     }
 }

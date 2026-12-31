@@ -26,6 +26,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 pub(super) struct Adapter(pub(super) Arc<HttpAdapter>);
@@ -70,7 +71,7 @@ impl ProviderAdapter for Adapter {
 #[derive(Clone)]
 struct MessagesSession {
     http: Arc<dyn Session>,
-    drops_mismatched_thinking: Arc<AtomicBool>,
+    drops_mismatched_thinking: Arc<OnceCell<AtomicBool>>,
 }
 
 impl Session for MessagesSession {
@@ -85,14 +86,21 @@ impl MessagesSession {
         let Some(dropping) = with_drop_block(&request) else {
             return self.http.stream(request, context).await;
         };
-        if self.drops_mismatched_thinking.load(Ordering::Relaxed) {
+        let drops_mismatched_thinking = self
+            .drops_mismatched_thinking
+            .get_or_try_init(async || {
+                last_response_dropped_thinking(&context)
+                    .await
+                    .map(AtomicBool::new)
+            })
+            .await?;
+        if drops_mismatched_thinking.load(Ordering::Relaxed) {
             return self.http.stream(dropping, context).await;
         }
         match self.http.stream(request, context.clone()).await {
             Err(error) if is_thinking_mismatch(&error) => {
                 tracing::warn!(%error, "resending without the mismatched thinking");
-                self.drops_mismatched_thinking
-                    .store(true, Ordering::Relaxed);
+                drops_mismatched_thinking.store(true, Ordering::Relaxed);
                 self.resend(dropping, context).await
             }
             result => result,
@@ -115,6 +123,19 @@ impl MessagesSession {
         }
         result
     }
+}
+
+async fn last_response_dropped_thinking(context: &Context) -> Result<bool, Error> {
+    let options = match &context.source {
+        Some(source) => source.frozen.last_response_options().await?,
+        None => None,
+    };
+    let transformations = options
+        .as_ref()
+        .and_then(|options| options["anthropic"]["inputTransformations"].as_array());
+    Ok(transformations.into_iter().flatten().any(|entry| {
+        entry["type"] == "thinking_dropped" && entry["reason"] == "prefix_binding_mismatch"
+    }))
 }
 
 // Anthropic sends no error code for this and only keeps this sentence stable.

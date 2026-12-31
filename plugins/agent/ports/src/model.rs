@@ -125,6 +125,10 @@ pub trait FrozenPrompt: Send + Sync {
         &self,
         cancellation: CancellationToken,
     ) -> BoxFuture<'_, Result<MaterializedPrompt, Error>>;
+    /// Provider options of the newest successful main response, if the same route produced it.
+    fn last_response_options(&self) -> BoxFuture<'_, Result<Option<serde_json::Value>, Error>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 #[derive(Clone)]

@@ -1221,9 +1221,9 @@ impl Query for Terminated {
         }
     }
 }
-pub(super) struct ReportedModel(pub Snapshot, pub RunId, pub StepId, pub ModelAttemptId);
-impl Query for ReportedModel {
-    type Output = IndexedRead<Option<String>>;
+pub(super) struct ClosureProtocol(pub Snapshot, pub RunId, pub StepId, pub ModelAttemptId);
+impl Query for ClosureProtocol {
+    type Output = IndexedRead<Option<ModelClosureProtocol>>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         let Self(snapshot, run, step, attempt) = self;
         match super::metrics_metadata::require_ready(c, &snapshot) {
@@ -1260,7 +1260,7 @@ impl Query for ReportedModel {
         {
             return Err(invalid("snapshot model closure identity mismatch"));
         }
-        super::super::reported_model(record.fact, attempt).map(IndexedRead::Ready)
+        super::super::closure_protocol(record.fact, attempt).map(IndexedRead::Ready)
     }
 }
 pub(super) struct FinalAttempt(pub Snapshot, pub RunId);

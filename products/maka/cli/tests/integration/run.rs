@@ -31,7 +31,7 @@ use std::{
 use maka_event_log::root::{RootNamespaces, RootOwner};
 use maka_mock_ai::{
     ControlPlaneConfig, FinishReason, HttpErrorSpec, MockAiBuilder, MockAiServer, ModelEntry,
-    NormalizedRequest, NormalizedRole, TurnContext, TurnPlan, Usage,
+    NormalizedRequest, NormalizedRole, TurnContext, TurnEvent, TurnPlan, Usage,
 };
 use serde_json::{Value, json};
 #[cfg(unix)]
@@ -606,8 +606,25 @@ async fn run_continues_a_claude_session_after_agents_md_changes() {
                  The block is bound to a different conversation.",
             ));
         }
-        let plan = TurnPlan::new().push_reasoning("Considering the request.");
-        let (plan, finish) = if request.last_tool_result().is_some() {
+        let mut plan = TurnPlan::new();
+        if replays_old_thinking {
+            plan = plan.push_stream_start().push(TurnEvent::RawJson {
+                value: json!({
+                    "type": "message_delta",
+                    "delta": {},
+                    "usage": { "output_tokens": 0 },
+                    "input_transformations": [{
+                        "type": "thinking_dropped",
+                        "path": "messages.1.content.0",
+                        "reason": "prefix_binding_mismatch",
+                    }],
+                }),
+            });
+        }
+        let plan = plan.push_reasoning("Considering the request.");
+        let (plan, finish) = if request.all_text().contains("Third task") {
+            (plan.push_text("third reply"), FinishReason::Stop)
+        } else if request.last_tool_result().is_some() {
             (plan.push_text("second reply"), FinishReason::Stop)
         } else if request.all_text().contains("Second task") {
             let code = json!({ "code": "text('step');" });
@@ -645,11 +662,16 @@ async fn run_continues_a_claude_session_after_agents_md_changes() {
     let mut send = session_command(&env, &root, session);
     send.arg("Second task");
     assert_eq!(text_stdout(&run_cli(send, None).await), "second reply\n");
+    wait_for_root_released(&root, Duration::from_secs(10)).await;
+
+    let mut send = session_command(&env, &root, session);
+    send.arg("Third task");
+    assert_eq!(text_stdout(&run_cli(send, None).await), "third reply\n");
 
     assert_eq!(
         mock.request_count(),
-        4,
-        "first reply, rejection, resend, reply to the tool result"
+        5,
+        "first reply, rejection, resend, reply to the tool result, third reply"
     );
     wait_for_root_released(&root, Duration::from_secs(10)).await;
 }

@@ -1083,15 +1083,15 @@ impl Query for ImageSourcesAt {
     }
 }
 
-pub(super) struct ReportedModelAt(
+pub(super) struct ClosureProtocolAt(
     pub(super) HistoryNamespace,
     pub(super) HistoryCut,
     pub(super) RunId,
     pub(super) StepId,
     pub(super) ModelAttemptId,
 );
-impl Query for ReportedModelAt {
-    type Output = Option<String>;
+impl Query for ClosureProtocolAt {
+    type Output = Option<ModelClosureProtocol>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         let (_, Some(namespace_id)) =
             sql::validate_cut_resolved(c, &self.0.owner, &self.0.session, &self.1)?
@@ -1122,7 +1122,7 @@ impl Query for ReportedModelAt {
             return Ok(None);
         };
         sql::check_bytes(&bytes, &digest)?;
-        super::super::reported_model(sql::decode_record(version, &bytes)?.fact, self.4)
+        super::super::closure_protocol(sql::decode_record(version, &bytes)?.fact, self.4)
     }
 }
 
