@@ -49525,6 +49525,25 @@ export const contracts: {
                 properties: {
                   kind: {
                     type: 'string',
+                    const: 'fcDecision',
+                  },
+                  unit: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  listen: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'unit', 'listen'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
                     const: 'awaitPlayout',
                   },
                   id: {

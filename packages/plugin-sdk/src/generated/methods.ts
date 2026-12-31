@@ -7668,6 +7668,11 @@ export interface ServiceMethods {
             kind: 'stopAudio';
           }
         | {
+            kind: 'fcDecision';
+            unit: number;
+            listen: boolean;
+          }
+        | {
             kind: 'awaitPlayout';
             id: string;
             output: AgentRealtimeCallOutput_Output;
