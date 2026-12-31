@@ -80,6 +80,8 @@ mod maka_ui_pr11_migration;
 mod maka_ui_pr12_migration;
 #[path = "workbench_ui/maka_ui_pr13_migration.rs"]
 mod maka_ui_pr13_migration;
+#[path = "workbench_ui/maka_ui_pr14_migration.rs"]
+mod maka_ui_pr14_migration;
 #[path = "workbench_ui/maka_ui_pr5_migration.rs"]
 mod maka_ui_pr5_migration;
 #[path = "workbench_ui/maka_ui_pr6_migration.rs"]

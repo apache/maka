@@ -57,6 +57,8 @@ import {
   resolveComposerTrayStyle,
   resolveSelectedRowStyle,
   resolveSheetStyle,
+  resolveFeedbackSurfaceRecipe,
+  resolveInteractiveSurfaceTextColors,
   resolveSidebarSelectedRowInteractiveColors,
   resolveSidebarSelectedRowStyle,
   resolveStatusDotColor,
@@ -2519,6 +2521,373 @@ test('PR 13 Wave 9 contrast matrix holds across all 40 themes (36 built-in + 4 P
           contrast(series[i], bg) >= minGraphic,
           `${label}: chart series[${i}] on ${surface} contrast ${contrast(series[i], bg).toFixed(2)} < ${minGraphic}`,
         );
+      }
+    }
+  }
+});
+
+test('PR 14 Wave 10 WCAG matrix: Feedback surfaces, QuickLauncher/Discovery/Automations/Changes interactive rows, and danger buttons across 36 built-in themes + 4 Paper Light dark sidebars', () => {
+  const cases = allBuiltInThemes();
+  for (const sidebarHex of ['#101010', '#333333']) {
+    for (const highContrast of [false, true]) {
+      cases.push({
+        label: `paper-dark-sidebar(${sidebarHex})/light/${highContrast ? 'hc' : 'std'}`,
+        expectedCanvas: sidebarHex,
+        theme: resolveTheme({
+          look: {
+            ...presetLooks.paper,
+            cssVars: {
+              ...presetLooks.paper.cssVars,
+              light: { ...presetLooks.paper.cssVars.light, card: sidebarHex },
+            },
+          },
+          environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+          accessibility: { highContrast },
+        }),
+      });
+    }
+  }
+  assert.equal(cases.length, 40);
+
+  for (const { label, theme, expectedCanvas } of cases) {
+    const minText = theme.highContrast ? 7.0 : 4.5;
+
+    // 1. Feedback surfaces (panel, chrome, floating) x tones (info, warning, danger) across rest/hover/press
+    for (const surface of ['panel', 'chrome', 'floating']) {
+      for (const tone of ['info', 'warning', 'danger']) {
+        const fb = resolveFeedbackSurfaceRecipe(theme, surface, tone);
+        if (surface === 'chrome' && expectedCanvas) {
+          assert.equal(
+            fb.oppositePolarity,
+            true,
+            `${label}: chrome feedback must detect opposite polarity`,
+          );
+          assert.equal(
+            darkBackground(fb.containerBg),
+            true,
+            `${label}: chrome feedback container must stay dark on dark sidebar`,
+          );
+        }
+        const hostBg = theme.surfaces[fb.hostSurface].background;
+        assert.ok(
+          contrast(fb.hostTextColor, hostBg) >= minText,
+          `${label}: Feedback(${surface},${tone}) hostText contrast < ${minText}`,
+        );
+        assert.ok(
+          contrast(fb.hostMutedColor, hostBg) >= minText,
+          `${label}: Feedback(${surface},${tone}) hostMuted contrast < ${minText}`,
+        );
+        assert.ok(
+          contrast(fb.iconColor, fb.containerBg) >= minText,
+          `${label}: Feedback(${surface},${tone}) icon contrast < ${minText}`,
+        );
+        assert.ok(
+          contrast(fb.messageColor, fb.containerBg) >= minText,
+          `${label}: Feedback(${surface},${tone}) message contrast < ${minText}`,
+        );
+        assert.ok(
+          contrast(fb.detailColor, fb.containerBg) >= minText,
+          `${label}: Feedback(${surface},${tone}) detail contrast < ${minText}`,
+        );
+        const hoverBg = resolveOpaqueLayer(fb.hoverBackgroundColor, fb.containerBg);
+        const pressBg = resolveOpaqueLayer(fb.pressBackgroundColor, fb.containerBg);
+        for (const [st, bg] of [
+          ['rest', fb.containerBg],
+          ['hover', hoverBg],
+          ['press', pressBg],
+        ]) {
+          for (const [role, fg] of [
+            ['text', fb.textColor],
+            ['actionPrimary', fb.actionPrimaryColor],
+            ['actionSecondary', fb.actionSecondaryColor],
+            ['dismiss', fb.dismissColor],
+          ]) {
+            assert.ok(
+              contrast(fg, bg) >= minText,
+              `${label}: Feedback(${surface},${tone}) ${role} on ${st} (${contrast(fg, bg).toFixed(2)} < ${minText})`,
+            );
+          }
+        }
+      }
+    }
+
+    // 2. Interactive row/card foregrounds across rest/hover/press/selected on panel, sheet, floating, canvas
+    for (const surface of ['panel', 'sheet', 'floating', 'canvas']) {
+      const row = resolveInteractiveSurfaceTextColors(theme, surface, { includeSelected: true });
+      for (const [st, bg] of [
+        ['rest', row.restBg],
+        ['hover', row.hoverBg],
+        ['press', row.pressBg],
+        ['selected', row.selectedBg],
+      ]) {
+        for (const [role, fg] of [
+          ['text', row.text],
+          ['secondary', row.secondary],
+          ['muted', row.muted],
+          ['accent', row.accent],
+          ['danger', row.danger],
+          ['warning', row.warning],
+          ['success', row.success],
+        ]) {
+          assert.ok(
+            contrast(fg, bg) >= minText,
+            `${label}: interactive row(${surface}) ${role} on ${st} (${contrast(fg, bg).toFixed(2)} < ${minText})`,
+          );
+        }
+      }
+    }
+
+    // 3. Wave 10 primary danger & quiet danger buttons across rest/hover/press
+    for (const surface of ['panel', 'sheet', 'floating']) {
+      const primaryDanger = resolveButtonRecipe(theme, {
+        emphasis: 'primary',
+        tone: 'danger',
+        surface,
+      });
+      for (const [st, bg] of [
+        ['rest', primaryDanger.backgroundColor],
+        ['hover', primaryDanger.hoverBackgroundColor],
+        ['press', primaryDanger.pressBackgroundColor],
+      ]) {
+        assert.ok(bg, `${label}: primary danger button(${surface}) missing ${st} bg`);
+        assert.ok(
+          contrast(primaryDanger.foregroundColor, bg) >= 4.5,
+          `${label}: primary danger button(${surface}) ${st} contrast (${contrast(primaryDanger.foregroundColor, bg).toFixed(2)} < 4.5)`,
+        );
+      }
+      const quietDanger = resolveButtonRecipe(theme, {
+        emphasis: 'quiet',
+        tone: 'danger',
+        surface,
+      });
+      const hostBg = theme.surfaces[surface].background;
+      for (const [st, rawBg] of [
+        ['rest', quietDanger.backgroundColor ?? hostBg],
+        ['hover', quietDanger.hoverBackgroundColor ?? hostBg],
+        ['press', quietDanger.pressBackgroundColor ?? hostBg],
+      ]) {
+        const bg = resolveOpaqueLayer(rawBg, hostBg);
+        assert.ok(
+          contrast(quietDanger.foregroundColor, bg) >= minText,
+          `${label}: quiet danger button(${surface}) ${st} contrast (${contrast(quietDanger.foregroundColor, bg).toFixed(2)} < ${minText})`,
+        );
+      }
+    }
+
+    // 4. Wave 10 R1 P1: ChangesStudio floating quiet (muted) & floating quiet danger (Clear review notes),
+    // plus tinted pill / QuickLauncher scope pill / RecallSearch highlight / Automations QuickChip
+    const floatingHostBg = theme.surfaces.floating.background;
+    const floatingQuietBtn = resolveButtonRecipe(theme, {
+      emphasis: 'quiet',
+      surface: 'floating',
+    });
+    const floatingQuietRow = resolveInteractiveSurfaceTextColors(theme, 'floating', {
+      includeSelected: true,
+    });
+    for (const [st, rawBg] of [
+      ['rest', floatingQuietBtn.backgroundColor ?? floatingHostBg],
+      ['hover', floatingQuietBtn.hoverBackgroundColor ?? floatingHostBg],
+      ['press', floatingQuietBtn.pressBackgroundColor ?? floatingHostBg],
+      ['selected', theme.surfaces.floating.states.selected],
+    ]) {
+      const bg = resolveOpaqueLayer(rawBg, floatingHostBg);
+      assert.ok(
+        contrast(floatingQuietRow.muted, bg) >= minText,
+        `${label}: ChangesStudio floating quiet muted on ${st} (${contrast(floatingQuietRow.muted, bg).toFixed(2)} < ${minText})`,
+      );
+    }
+
+    const clearNotesDanger = resolveButtonRecipe(theme, {
+      emphasis: 'quiet',
+      tone: 'danger',
+      surface: 'floating',
+    });
+    for (const [st, rawBg] of [
+      ['rest', clearNotesDanger.backgroundColor ?? floatingHostBg],
+      ['hover', clearNotesDanger.hoverBackgroundColor ?? floatingHostBg],
+      ['press', clearNotesDanger.pressBackgroundColor ?? floatingHostBg],
+    ]) {
+      const bg = resolveOpaqueLayer(rawBg, floatingHostBg);
+      assert.ok(
+        contrast(clearNotesDanger.foregroundColor, bg) >= minText,
+        `${label}: ChangesStudio floating quiet danger (Clear review notes) on ${st} (${contrast(clearNotesDanger.foregroundColor, bg).toFixed(2)} < ${minText})`,
+      );
+    }
+
+    // Tinted pill, QuickLauncher scope pill, RecallSearch highlight, and Automations QuickChip backdrops
+    const customBackdrops = [
+      [
+        'ChangesStudio accent pill',
+        resolveInteractiveSurfaceTextColors(theme, 'panel', {
+          backdrop: resolveOpaqueLayer(
+            withAlpha(theme.colors.accent, 0.13),
+            theme.surfaces.panel.background,
+          ),
+        }),
+        ['accent'],
+      ],
+      [
+        'ChangesStudio viewed pill',
+        resolveInteractiveSurfaceTextColors(theme, 'group', {
+          backdrop: resolveOpaqueLayer(
+            withAlpha(theme.colors.success, 0.13),
+            theme.surfaces.group.background,
+          ),
+        }),
+        ['success'],
+      ],
+      [
+        'QuickLauncher scope pill',
+        resolveInteractiveSurfaceTextColors(theme, 'floating', {
+          backdrop: theme.colors.pressed,
+        }),
+        ['text', 'secondary', 'muted'],
+      ],
+      [
+        'RecallSearch highlight span',
+        resolveInteractiveSurfaceTextColors(theme, 'floating', {
+          backdrop: resolveOpaqueLayer(
+            withAlpha(theme.colors.accent, 0.2),
+            theme.surfaces.floating.background,
+          ),
+        }),
+        ['text'],
+      ],
+      [
+        'Automations QuickChip',
+        resolveInteractiveSurfaceTextColors(theme, 'panel', {
+          includeSelected: true,
+          backdrop: theme.colors.background,
+        }),
+        ['text', 'secondary'],
+      ],
+    ];
+    for (const [name, solved, roles] of customBackdrops) {
+      const bgs = [solved.restBg, solved.hoverBg, solved.pressBg];
+      for (const role of roles) {
+        for (const bg of bgs) {
+          assert.ok(
+            contrast(solved[role], bg) >= minText,
+            `${label}: ${name} ${role} contrast (${contrast(solved[role], bg).toFixed(2)} < ${minText})`,
+          );
+        }
+      }
+    }
+
+    // 5. Wave 10 R1/R2 P1: Automations left column, QuickLauncher scope pill, and CurrentDiff
+    // viewed pill verified against ACTUAL resolveButtonRecipe backgrounds across all 40 themes
+    const autoLeftBg =
+      darkBackground(theme.surfaces.canvas.background) !== theme.dark
+        ? theme.surfaces.group.background
+        : theme.surfaces.canvas.background;
+    if (expectedCanvas) {
+      assert.equal(
+        darkBackground(autoLeftBg),
+        false,
+        `${label}: Automations left column must stay light on Paper Light dark sidebar`,
+      );
+    }
+    const autoLeftText = resolveInteractiveSurfaceTextColors(theme, 'panel', {
+      includeSelected: true,
+      backdrop: autoLeftBg,
+    });
+    const autoSubtleBtn = resolveButtonRecipe(theme, {
+      emphasis: 'subtle',
+      surface: 'panel',
+      backdrop: autoLeftBg,
+    });
+    const autoSelectedRowBg = resolveSelectedRowStyle(theme).backgroundColor;
+    for (const [st, rawBg] of [
+      ['rest', autoSubtleBtn.backgroundColor ?? autoLeftBg],
+      ['hover', autoSubtleBtn.hoverBackgroundColor ?? autoLeftBg],
+      ['press', autoSubtleBtn.pressBackgroundColor ?? autoLeftBg],
+      ['selected', autoSelectedRowBg],
+    ]) {
+      const bg = resolveOpaqueLayer(rawBg, autoLeftBg);
+      for (const [role, fg] of [
+        ['text', autoLeftText.text],
+        ['secondary', autoLeftText.secondary],
+        ['muted', autoLeftText.muted],
+        ['accent', autoLeftText.accent],
+        ['danger', autoLeftText.danger],
+      ]) {
+        assert.ok(
+          contrast(fg, bg) >= minText,
+          `${label}: Automations left-column Button ${role} on real ${st} (${bg}, ${contrast(fg, bg).toFixed(2)} < ${minText})`,
+        );
+      }
+    }
+
+    // QuickLauncher scope pill: real default + fill=pressed Button backgrounds on floating
+    const scopePillBtn = resolveButtonRecipe(theme, {
+      emphasis: 'default',
+      surface: 'floating',
+      fill: theme.colors.pressed,
+    });
+    const scopePillSolved = resolveInteractiveSurfaceTextColors(theme, 'floating', {
+      backdrop: theme.colors.pressed,
+    });
+    for (const [st, rawBg] of [
+      ['rest', scopePillBtn.backgroundColor ?? theme.colors.pressed],
+      ['hover', scopePillBtn.hoverBackgroundColor ?? theme.colors.pressed],
+      ['press', scopePillBtn.pressBackgroundColor ?? theme.colors.pressed],
+    ]) {
+      const bg = resolveOpaqueLayer(rawBg, theme.colors.pressed);
+      for (const [role, fg] of [
+        ['text', scopePillSolved.text],
+        ['secondary', scopePillSolved.secondary],
+        ['muted', scopePillSolved.muted],
+      ]) {
+        assert.ok(
+          contrast(fg, bg) >= minText,
+          `${label}: QuickLauncher scope pill Button ${role} on real ${st} (${bg}, ${contrast(fg, bg).toFixed(2)} < ${minText})`,
+        );
+      }
+    }
+
+    // CurrentDiff viewed pill: real default + fill=added Button backgrounds on panel
+    const viewedPillBtn = resolveButtonRecipe(theme, {
+      emphasis: 'default',
+      surface: 'panel',
+      fill: theme.colors.added,
+      selected: true,
+    });
+    const viewedPillSolved = resolveInteractiveSurfaceTextColors(theme, 'panel', {
+      backdrop: theme.colors.added,
+    });
+    for (const [st, rawBg] of [
+      ['rest', theme.colors.added],
+      ['hover', viewedPillBtn.hoverBackgroundColor ?? theme.colors.added],
+      ['press', viewedPillBtn.pressBackgroundColor ?? theme.colors.added],
+    ]) {
+      const bg = resolveOpaqueLayer(rawBg, theme.colors.added);
+      assert.ok(
+        contrast(viewedPillSolved.success, bg) >= minText,
+        `${label}: CurrentDiff viewed pill Button success on real ${st} (${bg}, ${contrast(viewedPillSolved.success, bg).toFixed(2)} < ${minText})`,
+      );
+    }
+
+    // 6. Wave 10 R1 P1: RegionEmptyError Button explicit rest/hover/press contrast on panel & chrome
+    for (const surface of ['panel', 'chrome']) {
+      for (const tone of ['info', 'warning', 'danger']) {
+        const fb = resolveFeedbackSurfaceRecipe(theme, surface, tone);
+        const restBg = fb.containerBg;
+        const hoverBg = resolveOpaqueLayer(fb.hoverBackgroundColor, restBg);
+        const pressBg = resolveOpaqueLayer(fb.pressBackgroundColor, restBg);
+        for (const [st, bg] of [
+          ['rest', restBg],
+          ['hover', hoverBg],
+          ['press', pressBg],
+        ]) {
+          assert.ok(
+            contrast(fb.actionPrimaryColor, bg) >= minText,
+            `${label}: RegionEmptyError(${surface},${tone}) primary button on ${st} (${contrast(fb.actionPrimaryColor, bg).toFixed(2)} < ${minText})`,
+          );
+          assert.ok(
+            contrast(fb.actionSecondaryColor, bg) >= minText,
+            `${label}: RegionEmptyError(${surface},${tone}) secondary button on ${st} (${contrast(fb.actionSecondaryColor, bg).toFixed(2)} < ${minText})`,
+          );
+        }
       }
     }
   }

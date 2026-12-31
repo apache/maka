@@ -69,7 +69,10 @@ import {
   resolveInspectorPanelMotion,
   resolveRaisedControlStyle,
   resolveRichTooltipStyle,
+  resolveFeedbackSurfaceRecipe,
+  resolveInteractiveSurfaceTextColors,
   resolveSidebarSelectedRowInteractiveColors,
+  resolveTopHighlightStyle,
   resolveInputBorderRadius,
   resolveSecondaryTextStyle,
   resolveSidebarLabelStyle,
@@ -552,4 +555,57 @@ test('Wave 9 pure recipes support terminal flat fallback, HC borders, reduced mo
   assert.equal(openTx.type, 'bezier');
   assert.equal(openTx.duration, gui.motion.panelEnter);
   assert.equal(closeTx.duration, gui.motion.panelExit);
+});
+
+test('Wave 10 recipes: top highlight, feedback surface (incl. Paper Light dark sidebar), and interactive surface text colors', () => {
+  const gui = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+  });
+  const hc = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+    accessibility: { highContrast: true },
+  });
+  const flat = resolveTheme({
+    look: presetLooks.paper,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+  });
+  const term = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'terminal' },
+  });
+  const paperDarkSidebar = resolveTheme({
+    look: {
+      ...presetLooks.paper,
+      cssVars: {
+        ...presetLooks.paper.cssVars,
+        light: { ...presetLooks.paper.cssVars.light, card: '#101010' },
+      },
+    },
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+  });
+
+  // Top highlight: lifted desktop gets highlight; flat, HC, and terminal get empty {}
+  assert.ok(resolveTopHighlightStyle(gui).boxShadow?.includes('inset 0 1px 0'));
+  assert.deepEqual(resolveTopHighlightStyle(hc), {});
+  assert.deepEqual(resolveTopHighlightStyle(flat), {});
+  assert.deepEqual(resolveTopHighlightStyle(term), {});
+
+  // Feedback surface recipe on Paper Light dark sidebar stays dark and opposite-polarity
+  const fbPaper = resolveFeedbackSurfaceRecipe(paperDarkSidebar, 'chrome', 'danger');
+  assert.equal(fbPaper.hostSurface, 'canvas');
+  assert.equal(fbPaper.oppositePolarity, true);
+  assert.notEqual(fbPaper.containerBg.toLowerCase(), '#ffffff');
+  const fbTerm = resolveFeedbackSurfaceRecipe(term, 'panel', 'warning');
+  assert.equal(fbTerm.containerBg, term.colors.surface);
+
+  // Interactive surface text colors solve across rest/hover/press/selected
+  const rowColors = resolveInteractiveSurfaceTextColors(gui, 'panel', { includeSelected: true });
+  assert.equal(rowColors.restBg, gui.surfaces.panel.background);
+  assert.ok(rowColors.muted.startsWith('#'));
+  assert.ok(rowColors.danger.startsWith('#'));
+  const termRow = resolveInteractiveSurfaceTextColors(term, 'floating', { includeSelected: true });
+  assert.equal(termRow.hoverBg, term.colors.raised);
+  assert.equal(termRow.pressBg, term.colors.pressed);
 });

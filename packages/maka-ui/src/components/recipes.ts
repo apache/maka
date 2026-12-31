@@ -2443,4 +2443,236 @@ export function resolveInspectorLayoutTransition(
   };
 }
 
+/**
+ * Pure 1-point top-edge inset highlight for frameless floating popups (e.g. QuickLauncher)
+ * whose outer drop shadow is rendered by the host OS window.
+ * Returns an empty object in terminal mode, high-contrast mode, or flat/non-lifted looks.
+ */
+export function resolveTopHighlightStyle(
+  theme: Pick<ResolvedTheme, 'terminal' | 'highContrast' | 'geometry' | 'colors'>,
+): { readonly boxShadow?: string } {
+  if (theme.terminal || theme.highContrast || theme.geometry.elevation !== 'lifted') return {};
+  return { boxShadow: `inset 0 1px 0 ${theme.colors.highlight}` };
+}
+
+export type FeedbackSurfaceKind = 'panel' | 'chrome' | 'floating';
+export type FeedbackToneKind = 'info' | 'warning' | 'danger';
+
+export type FeedbackSurfaceRecipe = {
+  readonly hostSurface: 'panel' | 'canvas' | 'floating';
+  readonly oppositePolarity: boolean;
+  readonly containerBg: string;
+  readonly borderColor: string;
+  readonly hostTextColor: string;
+  readonly hostMutedColor: string;
+  readonly textColor: string;
+  readonly iconColor: string;
+  readonly messageColor: string;
+  readonly detailColor: string;
+  readonly actionPrimaryColor: string;
+  readonly actionSecondaryColor: string;
+  readonly dismissColor: string;
+  readonly hoverBackgroundColor: string;
+  readonly pressBackgroundColor: string;
+};
+
+/**
+ * Pure surface-aware feedback recipe for toasts, floating notice capsules, empty-error states,
+ * and inline callout strips. Isolates opposite-polarity dark chrome sidebars (such as Paper Light
+ * #101010 / #333333) and solves all text, icon, and action foregrounds across actual composited
+ * rest/hover/press backgrounds.
+ */
+export function resolveFeedbackSurfaceRecipe(
+  theme: ResolvedTheme,
+  surface: FeedbackSurfaceKind = 'panel',
+  tone: FeedbackToneKind = 'info',
+): FeedbackSurfaceRecipe {
+  const hostSurface =
+    surface === 'chrome' ? 'canvas' : surface === 'floating' ? 'floating' : 'panel';
+  const host = theme.surfaces[hostSurface];
+  const oppositePolarity =
+    surface === 'chrome' && darkBackground(theme.surfaces.canvas.background) !== theme.dark;
+
+  const containerBg =
+    surface === 'floating'
+      ? theme.surfaces.floating.background
+      : surface === 'chrome'
+        ? theme.terminal
+          ? theme.colors.raised
+          : oppositePolarity
+            ? resolveOpaqueLayer(
+                theme.surfaces.canvas.states.selected,
+                theme.surfaces.canvas.background,
+              )
+            : theme.colors.raised
+        : theme.terminal
+          ? theme.colors.surface
+          : theme.surfaces.group.background;
+
+  const borderColor = oppositePolarity
+    ? theme.surfaces.canvas.border
+    : theme.highContrast
+      ? theme.colors.line
+      : theme.colors.lineSoft;
+
+  const hoverLayer = theme.terminal ? theme.colors.raised : host.states.hover;
+  const pressLayer = theme.terminal ? theme.colors.pressed : host.states.press;
+  const hoverBg = theme.terminal
+    ? theme.colors.raised
+    : resolveOpaqueLayer(hoverLayer, containerBg);
+  const pressBg = theme.terminal
+    ? theme.colors.pressed
+    : resolveOpaqueLayer(pressLayer, containerBg);
+
+  const containerCtx = {
+    dark: darkBackground(containerBg),
+    highContrast: theme.highContrast,
+  };
+  const bgs = [containerBg, hoverBg, pressBg];
+
+  const rawIcon =
+    tone === 'danger'
+      ? theme.colors.danger
+      : tone === 'warning'
+        ? theme.colors.warning
+        : host.foregrounds.muted;
+  const rawMessage =
+    tone === 'danger'
+      ? theme.colors.danger
+      : tone === 'warning'
+        ? theme.colors.warning
+        : host.foregrounds.secondary;
+
+  return {
+    hostSurface,
+    oppositePolarity,
+    containerBg,
+    borderColor,
+    hostTextColor: host.foregrounds.text,
+    hostMutedColor: host.foregrounds.muted,
+    textColor: resolveReadableToneAcross(host.foregrounds.text, bgs, containerCtx),
+    iconColor: resolveReadableToneForeground(rawIcon, containerBg, containerCtx),
+    messageColor: resolveReadableToneForeground(rawMessage, containerBg, containerCtx),
+    detailColor: resolveReadableToneForeground(host.foregrounds.muted, containerBg, containerCtx),
+    actionPrimaryColor: resolveReadableToneAcross(host.foregrounds.accentText, bgs, containerCtx),
+    actionSecondaryColor: resolveReadableToneAcross(host.foregrounds.secondary, bgs, containerCtx),
+    dismissColor: resolveReadableToneAcross(host.foregrounds.muted, bgs, containerCtx),
+    hoverBackgroundColor: hoverLayer,
+    pressBackgroundColor: pressLayer,
+  };
+}
+
+export type InteractiveSurfaceTextColors = {
+  readonly restBg: string;
+  readonly hoverBg: string;
+  readonly pressBg: string;
+  readonly selectedBg: string;
+  readonly text: string;
+  readonly secondary: string;
+  readonly muted: string;
+  readonly accent: string;
+  readonly danger: string;
+  readonly warning: string;
+  readonly success: string;
+};
+
+/**
+ * Solves primary, secondary, muted, accent, and status foregrounds across the actual composited
+ * rest/hover/press (and optional selected) backgrounds of an interactive row or card on `surface`.
+ */
+export function resolveInteractiveSurfaceTextColors(
+  theme: ResolvedTheme,
+  surface: SurfaceLevel = 'panel',
+  options: { readonly includeSelected?: boolean; readonly backdrop?: string } = {},
+): InteractiveSurfaceTextColors {
+  const host = theme.surfaces[surface];
+  const restBg =
+    options.backdrop !== undefined
+      ? resolveOpaqueLayer(options.backdrop, host.background)
+      : host.background;
+  const restDark = darkBackground(restBg);
+  const hasExplicitBackdrop = options.backdrop !== undefined && !theme.terminal;
+
+  let hoverBg: string;
+  let pressBg: string;
+  let selectedBg: string;
+  const bgs: string[] = [restBg];
+
+  if (theme.terminal) {
+    hoverBg = theme.colors.raised;
+    pressBg = theme.colors.pressed;
+    selectedBg = theme.colors.raised;
+    bgs.push(hoverBg, pressBg);
+    if (options.includeSelected) bgs.push(selectedBg);
+  } else if (hasExplicitBackdrop) {
+    // host.states.{hover,press,selected} are 6-digit opaque hexes pre-composited onto
+    // host.background, so resolveOpaqueLayer(host.states.*, restBg) would ignore options.backdrop.
+    // Composite translucent theme.states.* overlays (mirroring resolveButtonRecipe's tinted-state
+    // clamp) and default+fill layeredColor states directly onto restBg so every real Button
+    // emphasis path (subtle, quiet, default+fill) is covered.
+    const minRatio = theme.highContrast ? 7.0 : 4.5;
+    const clampBackdropState = (candidate: string, state: 'hover' | 'press'): string => {
+      const opaque = resolveOpaqueLayer(candidate, restBg);
+      if (Math.max(contrast('#ffffff', opaque), contrast('#0d1016', opaque)) >= minRatio) {
+        return opaque;
+      }
+      const toward = restDark ? '#000000' : '#ffffff';
+      return mix(restBg, toward, state === 'press' ? 0.18 : 0.1);
+    };
+    const quietOnBackdrop = clampBackdropState(theme.states.quiet, 'hover');
+    const hoverOnBackdrop = clampBackdropState(theme.states.hover, 'hover');
+    const pressOnBackdrop = clampBackdropState(theme.states.press, 'press');
+    const selectedOnBackdrop = clampBackdropState(theme.states.selected, 'hover');
+    const layeredHover = layeredColor(
+      restBg,
+      host.foregrounds.text,
+      'hover',
+      restDark,
+      theme.highContrast,
+    );
+    const layeredPress = layeredColor(
+      restBg,
+      host.foregrounds.text,
+      'press',
+      restDark,
+      theme.highContrast,
+    );
+    hoverBg = hoverOnBackdrop;
+    pressBg = pressOnBackdrop;
+    selectedBg = selectedOnBackdrop;
+    bgs.push(quietOnBackdrop, hoverOnBackdrop, pressOnBackdrop, layeredHover, layeredPress);
+    if (options.includeSelected) {
+      bgs.push(selectedOnBackdrop);
+      if (darkBackground(host.states.selected) === restDark) {
+        bgs.push(host.states.selected);
+      }
+      if (darkBackground(theme.surfaces.group.states.selected) === restDark) {
+        bgs.push(theme.surfaces.group.states.selected);
+      }
+    }
+  } else {
+    hoverBg = resolveOpaqueLayer(host.states.hover, restBg);
+    pressBg = resolveOpaqueLayer(host.states.press, restBg);
+    selectedBg = resolveOpaqueLayer(host.states.selected, restBg);
+    bgs.push(hoverBg, pressBg);
+    if (options.includeSelected) bgs.push(selectedBg);
+  }
+
+  const ctx = { dark: restDark, highContrast: theme.highContrast };
+
+  return {
+    restBg,
+    hoverBg,
+    pressBg,
+    selectedBg,
+    text: resolveReadableToneAcross(host.foregrounds.text, bgs, ctx),
+    secondary: resolveReadableToneAcross(host.foregrounds.secondary, bgs, ctx),
+    muted: resolveReadableToneAcross(host.foregrounds.muted, bgs, ctx),
+    accent: resolveReadableToneAcross(host.foregrounds.accentText, bgs, ctx),
+    danger: resolveReadableToneAcross(theme.colors.danger, bgs, ctx),
+    warning: resolveReadableToneAcross(theme.colors.warning, bgs, ctx),
+    success: resolveReadableToneAcross(theme.colors.success, bgs, ctx),
+  };
+}
+
 export { STATUS_DOT_RADIUS, STATUS_DOT_SIZE, alphaHex };
