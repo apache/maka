@@ -23,7 +23,7 @@ use super::*;
 use maka_agent_facts::{
     artifact::{ArtifactKind, PublishedArtifact, upload_artifact_id},
     attachment::{AttachmentKind, AttachmentRef, StorageRef},
-    input::extract_room_session_references,
+    input::{extract_room_session_references, rewrite_room_explicit_mention_uris},
     room::is_valid_room_avatar_id,
 };
 use serde::{Deserialize, Serialize};
@@ -175,6 +175,7 @@ pub enum DeliveryState {
 
 struct Project {
     store: RoomStore,
+    local_root: String,
     peer: String,
     membership: String,
     request: RoomRequest,
@@ -218,8 +219,10 @@ impl RoomStore {
         membership_id: &str,
         request: RoomRequest,
     ) -> Result<RoomProjection, StoreError> {
+        let local_root = self.data.root_id()?;
         let project = Project {
             store: self.clone(),
+            local_root,
             peer: peer_id.to_owned(),
             membership: membership_id.to_owned(),
             request,
@@ -275,6 +278,7 @@ impl Query for Project {
             RoomRequest::State => RoomProjection::load_with_items(
                 db,
                 &owner,
+                &self.local_root,
                 room,
                 member.title,
                 active_roster,
@@ -301,6 +305,7 @@ impl Query for Project {
                 RoomProjection::load_with_items(
                     db,
                     &owner,
+                    &self.local_root,
                     room,
                     member.title,
                     active_roster,
@@ -326,6 +331,7 @@ impl Query for Project {
                 RoomProjection::load_with_items(
                     db,
                     &owner,
+                    &self.local_root,
                     room,
                     member.title,
                     active_roster,
@@ -385,8 +391,15 @@ impl Statement for Project {
                 updated.agent,
             )?;
             let members = roster(db, &owner, room)?;
-            let mut view =
-                RoomProjection::load(db, &owner, room, updated.title, members, updated.chat_only)?;
+            let mut view = RoomProjection::load(
+                db,
+                &owner,
+                &self.local_root,
+                room,
+                updated.title,
+                members,
+                updated.chat_only,
+            )?;
             view.self_agent = self_agent;
             return Ok(Prepared {
                 value: view,
@@ -426,8 +439,15 @@ impl Statement for Project {
                     != Some(*old)
             });
             let members = roster(db, &owner, room)?;
-            let mut view =
-                RoomProjection::load(db, &owner, room, updated.title, members, updated.chat_only)?;
+            let mut view = RoomProjection::load(
+                db,
+                &owner,
+                &self.local_root,
+                room,
+                updated.title,
+                members,
+                updated.chat_only,
+            )?;
             view.self_agent = self_agent;
             return Ok(Prepared {
                 value: view,
@@ -523,6 +543,7 @@ impl Statement for Project {
         let mut view = RoomProjection::load_with_items(
             db,
             &owner,
+            &self.local_root,
             room,
             member.title,
             members,
@@ -756,6 +777,7 @@ fn load_historical_guest_members(
 
 fn project_message(
     room: &str,
+    local_root: &str,
     message: RoomMessage,
     guest_avatars: &HashMap<String, String>,
 ) -> ProjectedMessage {
@@ -818,8 +840,18 @@ fn project_message(
         .into_iter()
         .map(|id| member_id(room, &id))
         .collect();
-    let projected_mentions: HashSet<&str> = item.mentions.iter().map(String::as_str).collect();
-    item.text = project_inline_mentions(room, &message.content.text, &projected_mentions);
+    item.text = if item.mentions.is_empty() {
+        message.content.text
+    } else {
+        let projected_mentions: HashSet<&str> = item.mentions.iter().map(String::as_str).collect();
+        rewrite_room_explicit_mention_uris(message.content.text, |candidate| {
+            let normalized = normalize_local_root_mention(candidate, local_root);
+            let projected = member_id(room, normalized);
+            projected_mentions
+                .contains(projected.as_str())
+                .then(|| format!("maka://session/{projected}"))
+        })
+    };
     item.attachments = message
         .content
         .attachments
@@ -919,6 +951,7 @@ impl RoomProjection {
     fn load(
         db: &Connection,
         owner: &str,
+        local_root: &str,
         room: &str,
         title: String,
         members: Vec<RosterEntry>,
@@ -934,6 +967,7 @@ impl RoomProjection {
         Self::load_with_items(
             db,
             owner,
+            local_root,
             room,
             title,
             members,
@@ -950,6 +984,7 @@ impl RoomProjection {
     fn load_with_items(
         db: &Connection,
         owner: &str,
+        local_root: &str,
         room: &str,
         title: String,
         members: Vec<RosterEntry>,
@@ -985,12 +1020,12 @@ impl RoomProjection {
         };
         let projected_items = items
             .into_iter()
-            .map(|message| project_message(room, message, &avatar_lookup))
+            .map(|message| project_message(room, local_root, message, &avatar_lookup))
             .collect();
         let projected_pinned = pinned
             .into_iter()
             .map(|message| {
-                let mut item = project_message(room, message, &avatar_lookup);
+                let mut item = project_message(room, local_root, message, &avatar_lookup);
                 if item.text.chars().count() > MAX_PINNED_PREVIEW_CHARS {
                     let truncated: String =
                         item.text.chars().take(MAX_PINNED_PREVIEW_CHARS).collect();
@@ -1070,226 +1105,12 @@ fn normalize_mentions(
     Ok(normalized)
 }
 
-fn project_inline_mentions(room: &str, text: &str, projected_mentions: &HashSet<&str>) -> String {
-    if projected_mentions.is_empty() || !text.contains("maka://") {
-        return text.to_owned();
-    }
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    let mut last_copied = 0;
-    let mut out: Option<String> = None;
-    let mut at_line_start = true;
-    let mut unclosed_code_lens: HashSet<usize> = HashSet::new();
-
-    while i < bytes.len() {
-        if at_line_start && let Some(end) = skip_fenced_code_block(text, i) {
-            i = end;
-            at_line_start = true;
-            continue;
-        }
-        if bytes[i] == b'\n' {
-            i += 1;
-            at_line_start = true;
-            continue;
-        }
-        at_line_start = false;
-
-        if bytes[i] == b'`' {
-            let start = i;
-            while i < bytes.len() && bytes[i] == b'`' {
-                i += 1;
-            }
-            let ticks = i - start;
-            if !unclosed_code_lens.contains(&ticks) {
-                if let Some(end) = find_closing_backticks(bytes, i, ticks) {
-                    at_line_start = end > 0 && bytes[end - 1] == b'\n';
-                    i = end;
-                } else {
-                    unclosed_code_lens.insert(ticks);
-                }
-            }
-            continue;
-        }
-
-        if bytes[i] == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'\\' | b'[') {
-            i += 2;
-            continue;
-        }
-
-        if bytes[i] != b'[' {
-            i += 1;
-            continue;
-        }
-
-        let mut j = i + 1;
-        let mut raw_label = String::new();
-        let mut closed = false;
-        let mut nested_open = None;
-        while j < bytes.len() {
-            let ch = text[j..].chars().next().unwrap();
-            if ch == '\\' && j + 1 < bytes.len() {
-                let next = text[j + 1..].chars().next().unwrap();
-                raw_label.push(next);
-                j += 1 + next.len_utf8();
-                continue;
-            }
-            if ch == '[' {
-                nested_open = Some(j);
-                break;
-            }
-            if ch == ']' {
-                closed = true;
-                j += 1;
-                break;
-            }
-            if ch == '\n' || ch == '\r' {
-                break;
-            }
-            raw_label.push(ch);
-            j += ch.len_utf8();
-        }
-        if let Some(next_bracket) = nested_open {
-            i = next_bracket;
-            continue;
-        }
-        if !closed || !raw_label.starts_with('@') {
-            i += 1;
-            continue;
-        }
-
-        let (uri_start, id_start, allow_qualified) = match &text[j..] {
-            suffix if suffix.starts_with("(maka://session/") => {
-                (j + 1, j + "(maka://session/".len(), false)
-            }
-            suffix if suffix.starts_with("(maka://root/") => (j + 1, j + 1, true),
-            _ => {
-                i += 1;
-                continue;
-            }
-        };
-        let Some(rel_end) = text[id_start..].find([')', '\n', '\r']) else {
-            i += 1;
-            continue;
-        };
-        let close_paren = id_start + rel_end;
-        if bytes[close_paren] != b')' {
-            i += 1;
-            continue;
-        }
-        let candidate = text[id_start..close_paren].trim_end_matches('/');
-        let valid_target = if allow_qualified {
-            use maka_agent_facts::read::ResourceAddress;
-            if let Ok(Some(ResourceAddress::RootSession(address))) =
-                ResourceAddress::parse(candidate)
-            {
-                matches!(
-                    address.into_parts().1,
-                    ResourceAddress::Session {
-                        through: None,
-                        before: None,
-                        ..
-                    }
-                )
-            } else {
-                false
-            }
-        } else {
-            maka_agent_facts::interaction::entity_id(candidate).is_ok()
-        };
-        if valid_target {
-            let projected = member_id(room, candidate);
-            if projected_mentions.contains(projected.as_str()) {
-                let replacement = format!("maka://session/{projected}");
-                if text[uri_start..close_paren] != replacement {
-                    let buf = out.get_or_insert_with(|| String::with_capacity(text.len() + 32));
-                    buf.push_str(&text[last_copied..uri_start]);
-                    buf.push_str(&replacement);
-                    last_copied = close_paren;
-                }
-            }
-        }
-        i = close_paren + 1;
-    }
-
-    match out {
-        Some(mut buf) => {
-            buf.push_str(&text[last_copied..]);
-            buf
-        }
-        None => text.to_owned(),
-    }
-}
-
-fn skip_fenced_code_block(text: &str, start: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut pos = start;
-    let mut indent = 0;
-    while pos < bytes.len() && bytes[pos] == b' ' && indent < 3 {
-        pos += 1;
-        indent += 1;
-    }
-    if pos >= bytes.len() || (bytes[pos] != b'`' && bytes[pos] != b'~') {
-        return None;
-    }
-    let fence_byte = bytes[pos];
-    let fence_start = pos;
-    while pos < bytes.len() && bytes[pos] == fence_byte {
-        pos += 1;
-    }
-    let fence_len = pos - fence_start;
-    if fence_len < 3 {
-        return None;
-    }
-    let line_end = text[pos..]
-        .find('\n')
-        .map_or(text.len(), |rel| pos + rel + 1);
-    if fence_byte == b'`' && text[pos..line_end].contains('`') {
-        return None;
-    }
-    let mut cursor = line_end;
-    while cursor < bytes.len() {
-        let next_end = text[cursor..]
-            .find('\n')
-            .map_or(text.len(), |rel| cursor + rel + 1);
-        let line = &bytes[cursor..next_end];
-        let mut p = 0;
-        let mut close_indent = 0;
-        while p < line.len() && line[p] == b' ' && close_indent < 3 {
-            p += 1;
-            close_indent += 1;
-        }
-        let run_start = p;
-        while p < line.len() && line[p] == fence_byte {
-            p += 1;
-        }
-        if p - run_start >= fence_len
-            && line[p..]
-                .iter()
-                .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-        {
-            return Some(next_end);
-        }
-        cursor = next_end;
-    }
-    Some(text.len())
-}
-
-fn find_closing_backticks(bytes: &[u8], start: usize, ticks: usize) -> Option<usize> {
-    let mut pos = start;
-    while pos < bytes.len() {
-        if bytes[pos] == b'`' {
-            let run_start = pos;
-            while pos < bytes.len() && bytes[pos] == b'`' {
-                pos += 1;
-            }
-            if pos - run_start == ticks {
-                return Some(pos);
-            }
-        } else {
-            pos += 1;
-        }
-    }
-    None
+fn normalize_local_root_mention<'a>(candidate: &'a str, local_root: &str) -> &'a str {
+    candidate
+        .strip_prefix("maka://root/")
+        .and_then(|rest| rest.strip_prefix(local_root))
+        .and_then(|rest| rest.strip_prefix("/session/"))
+        .unwrap_or(candidate)
 }
 
 #[cfg(test)]
@@ -1297,9 +1118,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn project_message_maps_inline_mentions_to_projected_member_ids() {
+    fn project_message_maps_inline_mentions_including_same_root_qualified_uris() {
         let room = "room_proj_1";
+        let local_root = "b".repeat(64);
         let remote_root = "a".repeat(64);
+        let same_root_uri = format!("maka://root/{local_root}/session/s_local");
         let remote_uri = format!("maka://root/{remote_root}/session/s_remote");
         let message = RoomMessage {
             id: "m1".into(),
@@ -1307,7 +1130,7 @@ mod tests {
             at: 1,
             author: RoomAuthor::Human,
             content: format!(
-                "ping [@Local](maka://session/s_local) [@Remote]({remote_uri}) [@Guest](maka://session/guest_agent_g1) [@Owner](maka://session/human) [notes](maka://session/s_local) `[@Local](maka://session/s_local)`"
+                "ping [@Local](maka://session/s_local) [@SameRoot]({same_root_uri}) [@Remote]({remote_uri}) [@Guest](maka://session/guest_agent_g1) [@Owner](maka://session/human) [notes](maka://session/s_local)"
             )
             .into(),
             reply_to: None,
@@ -1326,7 +1149,7 @@ mod tests {
             pinned: false,
         };
 
-        let projected = project_message(room, message, &HashMap::new());
+        let projected = project_message(room, &local_root, message, &HashMap::new());
         let local_projected = member_id(room, "s_local");
         let remote_projected = member_id(room, &remote_uri);
         assert_eq!(
@@ -1341,15 +1164,14 @@ mod tests {
         assert_eq!(
             projected.text,
             format!(
-                "ping [@Local](maka://session/{local_projected}) [@Remote](maka://session/{remote_projected}) [@Guest](maka://session/guest_agent_g1) [@Owner](maka://session/human) [notes](maka://session/s_local) `[@Local](maka://session/s_local)`"
+                "ping [@Local](maka://session/{local_projected}) [@SameRoot](maka://session/{local_projected}) [@Remote](maka://session/{remote_projected}) [@Guest](maka://session/guest_agent_g1) [@Owner](maka://session/human) [notes](maka://session/s_local)"
             )
         );
-        let inline_ids: Vec<String> =
-            extract_room_session_references(projected.text.split('`').next().unwrap())
-                .into_iter()
-                .filter(|r| r.explicit_mention)
-                .map(|r| r.session_id)
-                .collect();
+        let inline_ids: Vec<String> = extract_room_session_references(&projected.text)
+            .into_iter()
+            .filter(|r| r.explicit_mention)
+            .map(|r| r.session_id)
+            .collect();
         assert_eq!(
             inline_ids,
             vec![
@@ -1362,9 +1184,10 @@ mod tests {
     }
 
     #[test]
-    fn project_message_leaves_structured_only_mentions_and_fenced_code_untouched() {
+    fn project_message_leaves_structured_only_and_unmentioned_text_untouched() {
         let room = "room_proj_2";
-        let text = "```\n[@Local](maka://session/s_local)\n```\nPlease review this.";
+        let local_root = "b".repeat(64);
+        let text = "Please review this without inline links.";
         let message = RoomMessage {
             id: "m2".into(),
             sequence: 2,
@@ -1382,7 +1205,7 @@ mod tests {
             pinned: false,
         };
 
-        let projected = project_message(room, message, &HashMap::new());
+        let projected = project_message(room, &local_root, message, &HashMap::new());
         assert_eq!(projected.text, text);
         assert_eq!(projected.mentions, vec![member_id(room, "s_local")]);
     }

@@ -257,6 +257,30 @@ test('visibleRoomMessageMentions ignores blockquoted inline links', () => {
   ]);
 });
 
+test('visibleRoomMessageMentions keeps structured chips when literal mention appears only in code or escaped brackets', () => {
+  const fenced = '```markdown\n[@Local](maka://session/s_local)\n```\nPlease check.';
+  assert.deepEqual(visibleRoomMessageMentions({ text: fenced, mentions: ['s_local'] }), [
+    's_local',
+  ]);
+  const tildeFenced = '~~~\n[@Local](maka://session/s_local)\n~~~';
+  assert.deepEqual(visibleRoomMessageMentions({ text: tildeFenced, mentions: ['s_local'] }), [
+    's_local',
+  ]);
+  const inlineCode = 'Use `[@Local](maka://session/s_local)` as an example.';
+  assert.deepEqual(visibleRoomMessageMentions({ text: inlineCode, mentions: ['s_local'] }), [
+    's_local',
+  ]);
+  const escaped = 'Literal \\[@Local](maka://session/s_local) syntax';
+  assert.deepEqual(visibleRoomMessageMentions({ text: escaped, mentions: ['s_local'] }), [
+    's_local',
+  ]);
+  const escapedBackslashThenLink = 'Prefix \\\\[@Local](maka://session/s_local) real link';
+  assert.deepEqual(
+    visibleRoomMessageMentions({ text: escapedBackslashThenLink, mentions: ['s_local'] }),
+    [],
+  );
+});
+
 test('isGroupContinuation respects explicit timeZone across UTC midnight', () => {
   const prev = { id: 'm1', at: Date.UTC(2026, 11, 11, 23, 58), author: { kind: 'human' } };
   const curr = { id: 'm2', at: Date.UTC(2026, 11, 12, 0, 1), author: { kind: 'human' } };
