@@ -97,50 +97,97 @@ struct BakaTurnCommitmentSnapshot {
     sandbox_floor: maka_sandbox::Sandbox,
     async_dispatched: bool,
     scheduled_task_changed: bool,
+    scheduled_trigger: bool,
 }
 
 fn has_periodic_schedule_cue(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    if ["recurring", "periodic", "schedule", "scheduled"]
-        .iter()
-        .any(|cue| lower.contains(cue))
-    {
-        return true;
-    }
-    if lower
+    let words: Vec<&str> = lower
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|word| {
-            matches!(
-                word,
-                "every" | "daily" | "hourly" | "weekly" | "monthly" | "cron"
-            )
-        })
-    {
-        return true;
+        .filter(|word| !word.is_empty())
+        .collect();
+    for (index, word) in words.iter().enumerate() {
+        if matches!(
+            *word,
+            "daily" | "hourly" | "weekly" | "monthly" | "recurring" | "periodic" | "cron"
+        ) {
+            return true;
+        }
+        if *word == "every"
+            && words[index + 1..].iter().take(3).any(|word| {
+                matches!(
+                    *word,
+                    "minute"
+                        | "minutes"
+                        | "hour"
+                        | "hours"
+                        | "day"
+                        | "days"
+                        | "week"
+                        | "weeks"
+                        | "month"
+                        | "months"
+                        | "morning"
+                        | "evening"
+                        | "night"
+                )
+            })
+        {
+            return true;
+        }
     }
-    if [
-        "定时",
-        "定期",
-        "周期",
-        "每隔",
-        "每天",
-        "每日",
-        "每小时",
-        "每分钟",
-        "每周",
-        "每月",
-        "持续关注",
-        "持续监控",
-    ]
-    .iter()
-    .any(|cue| text.contains(cue))
-    {
-        return true;
+    let chars: Vec<char> = text.chars().collect();
+    for (index, &char) in chars.iter().enumerate() {
+        if char != '每' {
+            continue;
+        }
+        if chars.get(index + 1) == Some(&'隔') {
+            return true;
+        }
+        let mut cursor = index + 1;
+        let mut allowed = 0;
+        while cursor < chars.len() && allowed < 6 {
+            let rest: String = chars[cursor..(cursor + 2).min(chars.len())]
+                .iter()
+                .collect();
+            if ["小时", "分钟", "秒钟", "星期"]
+                .iter()
+                .any(|unit| rest == *unit)
+                || matches!(
+                    chars[cursor],
+                    '秒' | '天' | '日' | '晚' | '周' | '月' | '年'
+                )
+            {
+                return true;
+            }
+            if chars[cursor].is_ascii_digit()
+                || matches!(
+                    chars[cursor],
+                    '一' | '二'
+                        | '两'
+                        | '三'
+                        | '四'
+                        | '五'
+                        | '六'
+                        | '七'
+                        | '八'
+                        | '九'
+                        | '十'
+                        | '百'
+                        | '千'
+                        | '万'
+                        | '半'
+                        | '个'
+                )
+            {
+                cursor += 1;
+                allowed += 1;
+                continue;
+            }
+            break;
+        }
     }
-    text.contains('每')
-        && ["秒", "分钟", "小时", "天", "日", "周", "星期", "月"]
-            .iter()
-            .any(|unit| text.contains(unit))
+    false
 }
 
 fn is_async_dispatch_call(name: &str, input: Option<&Value>) -> bool {
@@ -2484,27 +2531,30 @@ impl Owner {
         } else {
             truncate_tail_chars(&snapshot.user_message, 1_200)
         };
-        if snapshot.scheduled_task_changed {
+        let assistant_reply = truncate_tail_chars(&reply_parts.join("\n\n"), 1_500);
+        if snapshot.scheduled_task_changed || snapshot.scheduled_trigger {
             return Ok(());
         }
         if has_periodic_schedule_cue(&snapshot.user_message) {
             let evidence = serde_json::json!({
                 "userMessage": user_text.clone(),
+                "assistantReply": assistant_reply.clone(),
                 "turnFacts": "No ScheduledTask create, update, or resume succeeded in this turn.",
             });
             let instructions = concat!(
                 "Did the user explicitly request recurring or periodic scheduled work for the assistant to perform in the future?\n",
                 "Answer YES only for an explicit request to schedule recurring future work (for example every N minutes/hours, daily, weekly, or ongoing monitoring).\n",
-                "Answer NO for questions, one-time tasks, general statements, completed work, or requests that only concern the current turn.\n",
+                "Answer NO for questions, one-time tasks, general statements, completed work, requests that only concern the current turn, or turns where the assistant reply asks the user to confirm or clarify the schedule instead of promising it will happen.\n",
                 "Examples (中/EN):\n",
-                "- \"帮我每半小时检查下 maka 的代码提交\" -> YES\n",
+                "- \"帮我每半小时检查下 maka 的代码提交\" + reply \"我会每半小时核对一次\" -> YES\n",
                 "- \"Check the deployment every 30 minutes and report changes.\" -> YES\n",
+                "- \"帮我每半小时检查下\" + reply \"你希望从几点开始？\" -> NO\n",
                 "- \"每天北京天气怎么样？\" -> NO\n",
                 "- \"帮我查一下这次构建失败的原因。\" -> NO\n",
                 "- \"上次我是每小时检查的。\" -> NO"
             );
-            let when_true = "The user explicitly requested recurring or periodic future work, and no ScheduledTask was created, updated, or resumed in this turn.";
-            let when_false = "The user did not explicitly request recurring scheduled work.";
+            let when_true = "The user explicitly requested recurring or periodic future work, no ScheduledTask was created, updated, or resumed in this turn, and the assistant has not asked the user to confirm or clarify the schedule.";
+            let when_false = "The user did not explicitly request recurring scheduled work, or the assistant is waiting for the user to confirm or clarify the schedule.";
 
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -2525,7 +2575,7 @@ impl Owner {
                 )
                 .await;
             if verdict.is_some_and(|decision| decision.yes) {
-                let message = if already_sent_to_user || snapshot.async_dispatched {
+                let message = if already_sent_to_user {
                     "Commitment check: The user requested recurring or periodic work, but no ScheduledTask was created, updated, or resumed in this turn. Create the ScheduledTask now (or ask the user to confirm) instead of ending with a manual watch, then call sleep."
                 } else {
                     "Commitment check: Your reply was not sent. The user requested recurring or periodic work, but no ScheduledTask was created, updated, or resumed in this turn. Create the ScheduledTask now (or revise your reply to ask the user to confirm), then call sleep."
@@ -2537,7 +2587,6 @@ impl Owner {
             return Ok(());
         }
 
-        let assistant_reply = truncate_tail_chars(&reply_parts.join("\n\n"), 1_500);
         let evidence = serde_json::json!({
             "userMessage": user_text,
             "assistantReply": assistant_reply,
@@ -2722,12 +2771,16 @@ impl Owner {
         use maka_agent_facts::{
             cells::CellEvent,
             durable::{AcceptedResult, Fact, RequestSpec, Trigger},
+            external_effects::{
+                ExternalEffectEvent, ExternalEffectKey, StoredExternalEffectDescriptor,
+            },
             input::RunInput,
             message::RootSourceMessage,
             model::ModelPart,
             operation::recorded_settlement,
             tool_call::ToolSettlement,
         };
+        use maka_agent_state::external_steering::ExternalSteeringSpec;
         use std::collections::{BTreeSet, HashMap, HashSet};
 
         #[cfg(test)]
@@ -2785,7 +2838,12 @@ impl Owner {
             HashMap::new();
         let mut async_dispatched = false;
         let mut scheduled_task_changed = false;
+        let mut scheduled_trigger = false;
+        let mut external_sleep_effects: HashSet<ExternalEffectKey> = HashSet::new();
         for view in &runs {
+            if matches!(&view.spec.trigger, Trigger::Schedule { .. }) {
+                scheduled_trigger = true;
+            }
             let mut after = 0u64;
             loop {
                 let page = self
@@ -2864,6 +2922,28 @@ impl Owner {
                             result,
                         } if sleep_calls.contains(&(tool.attempt, tool.call.clone())) => {
                             if let Ok(bytes) = self.durable.content(view.run, result.clone()).await
+                                && String::from_utf8_lossy(&bytes).contains(COMMITMENT_NUDGE_PREFIX)
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        Fact::ExternalEffect {
+                            event: ExternalEffectEvent::Prepared { key, descriptor },
+                        } => {
+                            if let Ok(stored) = self
+                                .run_content::<StoredExternalEffectDescriptor>(view.run, descriptor)
+                                .await
+                                && stored.name == SLEEP
+                            {
+                                external_sleep_effects.insert(*key);
+                            }
+                        }
+                        Fact::ExternalEffect {
+                            event: ExternalEffectEvent::Returned { key, output, .. },
+                        } => {
+                            if external_sleep_effects.contains(key)
+                                && let Ok(bytes) =
+                                    self.durable.content(view.run, output.clone()).await
                                 && String::from_utf8_lossy(&bytes).contains(COMMITMENT_NUDGE_PREFIX)
                             {
                                 return Ok(None);
@@ -2978,6 +3058,25 @@ impl Owner {
                     }
                 }
             }
+            if let Ok(descriptors) = self.durable.external_steering_descriptors(view.run).await {
+                for descriptor in descriptors {
+                    if let Ok(spec) = self
+                        .run_content::<ExternalSteeringSpec>(view.run, &descriptor)
+                        .await
+                    {
+                        for entry in &spec.sources {
+                            if let Ok(source) = self
+                                .run_content::<RootSourceMessage>(view.run, &entry.source)
+                                .await
+                                && let Some(text) =
+                                    decisions::turn_input_text(&source.message.content)
+                            {
+                                user_parts.push(text);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         Ok(Some(BakaTurnCommitmentSnapshot {
@@ -2985,6 +3084,7 @@ impl Owner {
             sandbox_floor,
             async_dispatched,
             scheduled_task_changed,
+            scheduled_trigger,
         }))
     }
 
@@ -3830,6 +3930,34 @@ mod prompt_tests {
 
     fn held(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn periodic_schedule_cue_requires_explicit_cadence() {
+        for text in [
+            "帮我每半小时检查下 maka 的代码提交",
+            "每30分钟检查一次",
+            "每隔两小时同步一下",
+            "Check the deployment every 30 minutes",
+            "Send a daily report",
+            "Please keep this periodic",
+        ] {
+            assert!(has_periodic_schedule_cue(text), "expected cue in {text:?}");
+        }
+        for text in [
+            "fix every warning",
+            "ScheduledTask bug",
+            "cancel ScheduledTask",
+            "pause ScheduledTask",
+            "今天看下每个 PR",
+            "帮我查一下这次构建失败的原因",
+            "Everyone should check this PR",
+        ] {
+            assert!(
+                !has_periodic_schedule_cue(text),
+                "unexpected cue in {text:?}"
+            );
+        }
     }
 
     #[test]
@@ -9459,7 +9587,8 @@ mod prompt_tests {
                                     "intentBody": "Check Maka commits and report changes",
                                     "schedule": {
                                         "kind": "interval",
-                                        "everySeconds": 1800
+                                        "everySeconds": 1800,
+                                        "startAt": 4_102_444_800_000i64
                                     }
                                 }
                             }),
@@ -9495,6 +9624,180 @@ mod prompt_tests {
             1,
             "periodic guard must evaluate the user request once before ScheduledTask is created"
         );
+        let page = fx
+            .query(
+                "schedules",
+                serde_json::json!({"kind": "list", "sessionId": baka_id}),
+            )
+            .await;
+        assert!(
+            page["tasks"]
+                .as_array()
+                .is_some_and(|tasks| tasks.iter().any(|task| {
+                    task["title"] == "Check Maka commits every 30 minutes"
+                        && task["status"] == "active"
+                        && task["schedule"]["kind"] == "interval"
+                        && task["schedule"]["everySeconds"] == 1800
+                })),
+            "periodic ScheduledTask must actually be created: {page}"
+        );
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_periodic_nudge_marks_reply_unsent_after_dispatch() {
+        use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
+
+        let decisions = FakeDecisionsService::new(true, FakeDecisionReply::Probability(0.99));
+        let nudged = Arc::new(std::sync::Mutex::new(None::<String>));
+        let nudged_for_plan = nudged.clone();
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let nudged_for_plan = nudged_for_plan.clone();
+            async move {
+                let step = super::settings_test_support::tools_after_last_user(&req);
+                match step {
+                    0 => tool_call(
+                        format!("call-unsent-worker-{n}"),
+                        "SessionCreate",
+                        serde_json::json!({ "title": "unsent-reply-worker" }),
+                    ),
+                    1 => tool_call(
+                        format!("call-unsent-sleep-{n}"),
+                        SLEEP,
+                        serde_json::json!({
+                            "reply": {
+                                "messageId": "m-unsent",
+                                "messages": [{ "text": "好的，我会每半小时检查并汇报。" }]
+                            }
+                        }),
+                    ),
+                    _ => {
+                        if let Some(output) = last_tool(&req) {
+                            *nudged_for_plan.lock().unwrap() = Some(output.to_owned());
+                        }
+                        tool_call(
+                            format!("call-unsent-final-{n}"),
+                            SLEEP,
+                            serde_json::json!({}),
+                        )
+                    }
+                }
+            }
+        })
+        .await;
+        let fx = Boundary::open_baka_with_decisions(mock, Some(decisions.clone())).await;
+        let baka_id = open_baka_on(&fx).await;
+        let sent = send_baka(&fx, &baka_id, "帮我每半小时检查下 maka 的代码提交").await;
+        fx.wait_done(&baka_id, &sent).await;
+
+        let nudged = nudged
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("periodic sleep with pending reply must be nudged");
+        assert!(
+            nudged.contains("Commitment check: Your reply was not sent."),
+            "pending sleep(reply) must retain the unsent warning: {nudged}"
+        );
+        assert_eq!(
+            decisions
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(
+            fx.owner
+                .baka
+                .recent_messages(&baka_id, 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "rejected sleep(reply) must not deliver the pending reply"
+        );
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_allows_periodic_request_when_scheduled_task_created_first() {
+        use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
+
+        let decisions = FakeDecisionsService::new(true, FakeDecisionReply::Probability(0.99));
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| async move {
+            let step = super::settings_test_support::tools_after_last_user(&req);
+            if step == 0 {
+                return tool_call(
+                    format!("call-periodic-first-{n}"),
+                    "ScheduledTask",
+                    serde_json::json!({
+                        "request": {
+                            "mode": "create",
+                            "title": "Periodic commit check",
+                            "intentBody": "Check Maka commits and report changes",
+                            "schedule": {
+                                "kind": "interval",
+                                "everySeconds": 1800,
+                                "startAt": 4_102_444_800_000i64
+                            }
+                        }
+                    }),
+                );
+            }
+            assert!(
+                last_tool(&req).is_some_and(|output| {
+                    serde_json::from_str::<Value>(output)
+                        .ok()
+                        .and_then(|value| value["taskId"].as_str().map(str::to_owned))
+                        .is_some()
+                }),
+                "ScheduledTask create must succeed before sleep"
+            );
+            tool_call(
+                format!("call-periodic-first-sleep-{n}"),
+                SLEEP,
+                serde_json::json!({
+                    "reply": {
+                        "messageId": "m-periodic-created",
+                        "messages": [{ "text": "好的，已经建好每半小时检查的定时任务。" }]
+                    }
+                }),
+            )
+        })
+        .await;
+        let fx =
+            Boundary::open_baka_with_decisions_and_scheduled_tasks(mock, Some(decisions.clone()))
+                .await;
+        let baka_id = open_baka_on(&fx).await;
+        let sent = send_baka(&fx, &baka_id, "帮我每半小时检查下 maka 的代码提交").await;
+        fx.wait_done(&baka_id, &sent).await;
+
+        assert_eq!(
+            decisions
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "successful ScheduledTask creation must bypass the periodic commitment judge"
+        );
+        let page = fx
+            .query(
+                "schedules",
+                serde_json::json!({"kind": "list", "sessionId": baka_id}),
+            )
+            .await;
+        assert!(
+            page["tasks"]
+                .as_array()
+                .is_some_and(|tasks| tasks.iter().any(|task| {
+                    task["title"] == "Periodic commit check"
+                        && task["status"] == "active"
+                        && task["schedule"]["kind"] == "interval"
+                })),
+            "periodic ScheduledTask must exist: {page}"
+        );
+        let msgs = fx.owner.baka.recent_messages(&baka_id, 10).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].text, "好的，已经建好每半小时检查的定时任务。");
         fx.shutdown().await;
     }
 

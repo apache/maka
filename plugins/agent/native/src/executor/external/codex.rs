@@ -214,7 +214,28 @@ async fn run(
     io.notify("initialized", serde_json::json!({})).await?;
     let resume = journal.native_session();
     let fresh_thread = resume.is_none();
-    let mut params = serde_json::json!({"cwd":request["cwd"],"approvalPolicy":"never","sandbox":"danger-full-access","config":{"features":{"sleep_tool":false},"mcp_servers":{"maka":{"url":bridge.url,"http_headers":{"Authorization":format!("Bearer {}",bridge.bearer())},"enabled":true}}}});
+    let mut config = serde_json::json!({
+        "mcp_servers": {
+            "maka": {
+                "url": bridge.url,
+                "http_headers": {"Authorization": format!("Bearer {}", bridge.bearer())},
+                "enabled": true
+            }
+        }
+    });
+    if request
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "sleep"))
+    {
+        config["features"] = serde_json::json!({"sleep_tool": false});
+    }
+    let mut params = serde_json::json!({
+        "cwd": request["cwd"],
+        "approvalPolicy": "never",
+        "sandbox": "danger-full-access",
+        "config": config
+    });
     if let Some(model) = request.get("model") {
         params["model"] = model.clone();
     }
