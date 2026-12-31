@@ -631,6 +631,35 @@ test('multiline flow tags respect quotes, comments and the next top-level field'
   assert.equal(updateFrontmatterTags(broken, ['beta']), broken);
 });
 
+test('quotes inside plain tags do not hide commas, brackets or comments', () => {
+  for (const [list, expected] of [
+    ["[alpha, the '90s]", ['alpha', "the '90s"]],
+    ["[alpha,\n  Class of '24, beta] # keep", ['alpha', "Class of '24", 'beta']],
+  ]) {
+    const raw = '---\ntags: ' + list + '\n---\nBody';
+    assert.deepEqual(parseFrontmatterMeta(raw).tags, expected);
+    const edited = updateFrontmatterTags(raw, [...expected, 'gamma']);
+    assert.deepEqual(parseFrontmatterMeta(edited).tags, [...expected, 'gamma']);
+    if (list.includes('# keep')) assert.match(edited, /# keep/);
+  }
+});
+
+for (const list of [
+  '[alpha,\n  [beta, delta]\n]',
+  '[alpha, [beta]',
+  '["alpha\n# [done"]',
+  '["alpha\n] done"]',
+  '["proj\\\n  ect", proj ect]',
+  '[broken,',
+]) {
+  test('incomplete or unsupported tag lists prevent edits but keep other tags: ' + list, () => {
+    const raw = '---\ntags: [alpha,\n  beta]\nTags: ' + list + '\npriority: high\n---\nBody';
+    assert.equal(updateFrontmatterTags(raw, ['gamma']), raw);
+    assert.equal(updateFrontmatterTags(raw, []), raw);
+    assert.deepEqual(parseFrontmatterMeta(raw).tags, ['alpha', 'beta']);
+  });
+}
+
 test('editing block tags across comments preserves the comments and the rest of the note', () => {
   const start = '\uFEFF---\r\ntitle: Keep\r\n';
   const end = 'priority: high\r\n...\r\n# Body\r\n';
