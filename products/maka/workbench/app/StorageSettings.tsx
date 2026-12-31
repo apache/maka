@@ -58,6 +58,7 @@ import {
   FONT_SIZES,
   FONT_WEIGHTS,
   lookRadius,
+  resolveFocusRingStyle,
   resolveOnSolidColor,
   resolveSurfaceStatusForeground,
   useResolvedTheme,
@@ -67,17 +68,7 @@ const storageCaptionStyle = () => {
   const theme = useResolvedTheme();
   return { fontSize: theme.typography.fontSizes.secondary, lineHeight: theme.terminal ? 16 : 20 };
 };
-const storageFocusStyle = () => {
-  const theme = useResolvedTheme();
-  return theme.terminal
-    ? { backgroundColor: theme.colors.raised }
-    : {
-        outlineStyle: 'solid' as const,
-        outlineWidth: 2,
-        outlineColor: theme.states.focusRing,
-        outlineOffset: -2,
-      };
-};
+const storageFocusStyle = () => resolveFocusRingStyle(useResolvedTheme());
 const storageChartColors = () => {
   const theme = useResolvedTheme();
   return [

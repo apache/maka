@@ -355,6 +355,15 @@ fn check_transcript(transcript: &Transcript, ready: &Value, terminal: Option<&st
             .iter()
             .any(|v| matches!(v["method"].as_str(), Some("thread/resume" | "turn/steer")))
     );
+    let start = transcript
+        .input
+        .iter()
+        .find(|v| v["method"] == "thread/start")
+        .expect("original thread/start request");
+    assert_ne!(
+        start["params"]["config"]["features"]["sleep_tool"], false,
+        "non-Baka Codex sessions keep Codex's built-in sleep tool"
+    );
     let completed: Vec<_> = transcript
         .output
         .iter()
@@ -1248,6 +1257,11 @@ async fn run_case(crash: bool) {
                 assert!(b.input.iter().any(|row| row["method"] == "thread/inject_items"
                     && row["params"]["items"][0]["role"] == "user"
                     && row["params"]["items"][0]["content"][0]["text"].as_str().unwrap().contains("<maka_system_instructions>")));
+                let resume_request = resumed_wire.input.iter().find(|row| row["method"] == "thread/resume").unwrap();
+                assert_ne!(
+                    resume_request["params"]["config"]["features"]["sleep_tool"], false,
+                    "non-Baka Codex resume keeps Codex's built-in sleep tool"
+                );
                 assert!(resumed_wire.input.iter().any(|row| row["method"] == "thread/resume"
                     && row["params"]["threadId"] == ready_b["thread"]));
                 assert!(!resumed_wire.input.iter().any(|row| matches!(row["method"].as_str(), Some("thread/start" | "thread/inject_items"))));
@@ -3400,7 +3414,180 @@ async fn antigravity_goal_resumes_after_stop_with_ui_approval() {
     }
 }
 
+struct DecisionsFixtureKey;
+impl maka_capabilities::call::ReadResource for DecisionsFixtureKey {
+    fn encoding(&self) -> maka_capabilities::call::ResourceEncoding {
+        maka_capabilities::call::ResourceEncoding::Utf8
+    }
+    fn resource_type(&self) -> maka_plugin_core::contract::ResourceType {
+        maka_plugin_core::contract::ResourceType {
+            name: "maka.text.utf8".into(),
+            version: 1,
+        }
+    }
+    fn bytes(&self) -> usize {
+        b"test-decisions-key".len()
+    }
+    fn metadata(&self) -> Value {
+        json!({})
+    }
+    fn read(&self, range: std::ops::Range<usize>) -> Result<Vec<u8>> {
+        b"test-decisions-key"
+            .get(range)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| "invalid decisions fixture key range".into())
+    }
+}
+
+async fn mutate_with_resources(
+    client: &Client,
+    endpoint: &str,
+    method: &str,
+    input: Value,
+    resources: Attachments,
+) -> Result<Value> {
+    let mutation = client
+        .mutation(
+            Uuid::new_v4(),
+            endpoint,
+            method,
+            input,
+            resources,
+            None,
+            json!({"kind":"external-jobs"}),
+        )
+        .await?;
+    mutation.prepare().await?;
+    let reply = mutation.confirm().await?;
+    receipt_value(&reply)
+}
+
+async fn spawn_decisions_service() -> Result<(String, tokio::task::JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|error| error.to_string())?;
+    let address = listener.local_addr().map_err(|error| error.to_string())?;
+    let url = format!("http://{address}/v1/decisions");
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                let header_end = loop {
+                    let Ok(read) = stream.read(&mut buffer).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(index) = request.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        break index + 4;
+                    }
+                    if request.len() > 1024 * 1024 {
+                        return;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                while request.len() < header_end + content_length {
+                    let Ok(read) = stream.read(&mut buffer).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let body = json!({
+                    "model": "test-risk",
+                    "answers": [{"type": "predicate", "name": "yes", "probability": 0.99}],
+                    "usage": {"input_tokens": 10, "output_tokens": 1}
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    Ok((url, server))
+}
+
+async fn configure_decisions_service(sdk: &Client, url: &str) -> Result<()> {
+    let snapshot = query(sdk, "decisions_api", "snapshot", json!({})).await?;
+    let saved = mutate(
+        sdk,
+        "decisions_api",
+        "save",
+        json!({
+            "revision": snapshot["revision"],
+            "settings": {
+                "protocol": "openai_decisions",
+                "enabled": true,
+                "url": url,
+                "model": "test-risk",
+                "timeoutMs": 2000
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(saved["kind"], "updated", "{saved}");
+    let credential = mutate_with_resources(
+        sdk,
+        "decisions_api",
+        "credential",
+        json!({
+            "url": url,
+            "revision": saved["snapshot"]["credentialRevision"],
+            "target": {"kind": "api_key"},
+            "change": "replace"
+        }),
+        Attachments::from([(
+            "secret".into(),
+            Arc::new(DecisionsFixtureKey) as Arc<dyn maka_capabilities::call::ReadResource>,
+        )]),
+    )
+    .await?;
+    assert_eq!(credential["kind"], "updated", "{credential}");
+    Ok(())
+}
+
 async fn launch_baka(rig: &Rig, sdk: &Client, label: &str) -> Result<(String, Value)> {
+    launch_baka_with_text(rig, sdk, label, "").await
+}
+
+async fn launch_baka_with_text(
+    rig: &Rig,
+    sdk: &Client,
+    label: &str,
+    user_text: &str,
+) -> Result<(String, Value)> {
+    launch_baka_runtime(rig, sdk, "antigravity", "default", label, user_text).await
+}
+
+async fn launch_baka_runtime(
+    rig: &Rig,
+    sdk: &Client,
+    runtime: &str,
+    model: &str,
+    label: &str,
+    user_text: &str,
+) -> Result<(String, Value)> {
     tokio::fs::write(rig.sandbox.home.join("expect-baka-tools"), b"")
         .await
         .map_err(|e| e.to_string())?;
@@ -3416,12 +3603,17 @@ async fn launch_baka(rig: &Rig, sdk: &Client, label: &str) -> Result<(String, Va
     )
     .await?;
     assert_eq!(pin["kind"], "saved", "{pin}");
-    let message = format!(
+    let marker = format!(
         "MAKA_EXTERNAL_CASE {}",
         json!({
             "label":label,"session":session,"workspace":rig.sandbox.workspace
         })
     );
+    let message = if user_text.is_empty() {
+        marker
+    } else {
+        format!("{marker}\n{user_text}")
+    };
     let sent = mutate(
         sdk,
         "agent",
@@ -3429,7 +3621,7 @@ async fn launch_baka(rig: &Rig, sdk: &Client, label: &str) -> Result<(String, Va
         json!({
             "sessionId":session,"message":message,"delivery":"queue",
             "backend":{"kind":"executor","selection":{"executor":"external",
-                "settings":{"runtime":"antigravity","model":"default"}}}
+                "settings":{"runtime":runtime,"model":model}}}
         }),
     )
     .await?;
@@ -3784,6 +3976,83 @@ async fn antigravity_baka_sleep_returns_before_prompt_end_and_fences_late_tools(
         );
         Ok(())
     })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_baka_disables_codex_builtin_sleep_tool() {
+    configured_case("codex", "Baka codex sleep", async |rig, _, sdk, _| {
+        let label = "Baka-sleep";
+        let (session, run) =
+            launch_baka_runtime(rig, &sdk, "codex", "gpt-fixture", label, "").await?;
+        let slept = rig.controller.event(label, "slept").await?;
+        assert!(
+            slept["text"].as_str().unwrap().contains("Turn ended"),
+            "{slept}"
+        );
+        terminal_state(&sdk, &session, &run, "completed").await?;
+        let transcript = rig.transcript(slept["pid"].as_u64().unwrap()).await?;
+        let start = transcript
+            .input
+            .iter()
+            .find(|row| row["method"] == "thread/start")
+            .expect("Baka thread/start request");
+        assert_eq!(
+            start["params"]["config"]["features"]["sleep_tool"], false,
+            "Baka Codex sessions must disable the built-in clock.sleep: {start}"
+        );
+        let outbox = query(&sdk, "agent", "bakaOutbox", json!({"after":0})).await?;
+        assert_eq!(outbox["through"], 1, "{outbox}");
+        assert_eq!(outbox["messages"][0]["text"], "All done.");
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_baka_periodic_sleep_nudge_is_one_shot() {
+    configured_case(
+        "antigravity",
+        "Baka periodic nudge",
+        async |rig, _, sdk, _| {
+            let (url, server) = spawn_decisions_service().await?;
+            configure_decisions_service(&sdk, &url).await?;
+            let label = "ACP-baka-nudge";
+            let (session, run) =
+                launch_baka_with_text(rig, &sdk, label, "帮我每半小时检查下 maka 的代码提交")
+                    .await?;
+            let first = rig.controller.event(label, "first_sleep").await?;
+            let first_result = &first["result"];
+            assert_eq!(first_result["isError"], true, "{first}");
+            let first_text = first_result["content"]
+                .as_array()
+                .and_then(|content| content.first())
+                .and_then(|part| part["text"].as_str())
+                .unwrap_or("");
+            assert!(first_text.contains("Commitment check:"), "{first}");
+            let second = rig.controller.event(label, "second_sleep").await?;
+            assert_ne!(second["result"]["isError"], true, "{second}");
+            terminal_state(&sdk, &session, &run, "completed").await?;
+            let outbox = query(&sdk, "agent", "bakaOutbox", json!({"after":0})).await?;
+            let messages = outbox["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 1, "{outbox}");
+            assert_eq!(messages[0]["text"], "本轮已结束，等待下次定时检查。");
+            let schedules = query(
+                &sdk,
+                "agent",
+                "schedules",
+                json!({"kind": "list", "sessionId": session}),
+            )
+            .await?;
+            assert_eq!(
+                schedules["tasks"].as_array().map(Vec::len),
+                Some(0),
+                "nudge test must not create a scheduled task: {schedules}"
+            );
+            server.abort();
+            Ok(())
+        },
+    )
     .await;
 }
 

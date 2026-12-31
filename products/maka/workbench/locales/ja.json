@@ -274,6 +274,7 @@
   "Authentication value prefix (optional)": "認証値のプレフィックス（任意）",
   "Auto self-signed HTTPS": "自動自己署名 HTTPS",
   "Auto-detect LAN IP": "LAN IP を自動検出",
+  "Auto-position": "自動配置",
   "Automatic": "自動",
   "Automatic HTTPS (self-signed)": "自動 HTTPS（自己署名）",
   "Automatic HTTPS with a self-signed certificate managed in state directory.": "状態ディレクトリ内で自己署名 HTTPS 証明書を自動管理します。",
@@ -5496,5 +5497,8 @@
   "Mute microphone": "マイクをミュート",
   "Unmute microphone": "マイクのミュートを解除",
   "Share screen": "画面を共有",
-  "Stop sharing screen": "画面共有を停止"
+  "Stop sharing screen": "画面共有を停止",
+  "Download local model": "ローカルモデルをダウンロード",
+  "Offline Q&A, private summarization, and high-accuracy polishing": "オフラインQ&A、プライベート要約、高精度な清書向け",
+  "Use {model}": "{model} を使用"
 }

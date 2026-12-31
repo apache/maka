@@ -21,7 +21,12 @@ import { Text, View, type JSX, type ViewStyle } from 'nsh';
 import { FONT_WEIGHTS, proportionalLineHeight, type SurfaceLevel } from '../tokens/index.ts';
 import { useResolvedTheme } from '../runtime/context.tsx';
 import { Button } from './Button.tsx';
-import { resolveButtonRecipe, resolveDividerColor, resolveListRowDangerRecipe } from './recipes.ts';
+import {
+  resolveButtonRecipe,
+  resolveDividerColor,
+  resolveFocusRingStyle,
+  resolveListRowDangerRecipe,
+} from './recipes.ts';
 import { Surface } from './Surface.tsx';
 
 export type DividerProps = {
@@ -235,16 +240,8 @@ export function ListRow(props: ListRowProps): JSX.Element {
     justifyContent: 'flex-start',
   });
 
-  const rowFocusStyle = (): ViewStyle => {
-    const t = theme();
-    if (t.terminal) return { backgroundColor: t.colors.raised };
-    return {
-      outlineWidth: 2,
-      outlineStyle: 'solid',
-      outlineColor: isDanger() ? dangerColor() : t.states.focusRing,
-      outlineOffset: -2,
-    };
-  };
+  const rowFocusStyle = (): ViewStyle =>
+    resolveFocusRingStyle(theme(), { color: isDanger() ? dangerColor() : undefined });
 
   return (
     <View>

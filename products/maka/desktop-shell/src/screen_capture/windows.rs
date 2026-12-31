@@ -47,7 +47,7 @@ use windows::{
                 Graphics::Capture::IGraphicsCaptureItemInterop,
             },
         },
-        UI::WindowsAndMessaging::{GetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE},
+        UI::WindowsAndMessaging::{GetCursorPos, GetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE},
     },
     core::{IInspectable, Interface, factory},
 };
@@ -72,7 +72,7 @@ pub(super) struct Stream {
     item: GraphicsCaptureItem,
     arrived: i64,
     closed: i64,
-    pending: Arc<Pending<Frame>>,
+    pending: Arc<Pending<(Frame, POINT)>>,
     worker: thread::JoinHandle<()>,
     _apartment: Apartment,
 }
@@ -132,7 +132,7 @@ impl Stream {
         let pool =
             Pool::CreateFreeThreaded(&winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, size)?;
         let session = pool.CreateCaptureSession(&item)?;
-        session.SetIsCursorCaptureEnabled(false)?;
+        session.SetIsCursorCaptureEnabled(true)?;
         // MinUpdateInterval was added in Windows 11 24H2.
         match session.cast::<IGraphicsCaptureSession5>() {
             Ok(_) => session.SetMinUpdateInterval(TimeSpan {
@@ -155,7 +155,13 @@ impl Stream {
                 let result = sender.ok().and_then(|pool| {
                     loop {
                         match pool.TryGetNextFrame() {
-                            Ok(frame) => frames.replace(Frame(frame)),
+                            Ok(frame) => {
+                                let frame = Frame(frame);
+                                let mut cursor = POINT::default();
+                                // SAFETY: the output point is writable during the call.
+                                unsafe { GetCursorPos(&mut cursor)? };
+                                frames.replace((frame, cursor));
+                            }
                             // windows-rs represents S_OK with a null frame as Error::empty().
                             Err(e) if e.code().is_ok() => break Ok(()),
                             Err(e) => break Err(e),
@@ -173,10 +179,10 @@ impl Stream {
             .name("maka-wgc".into())
             .spawn(move || {
                 let mut due = Instant::now();
-                while let Some(frame) = queue.next(due) {
+                while let Some((frame, cursor)) = queue.next(due) {
                     let now = Instant::now();
                     due = now + INTERVAL;
-                    match readback.copy(&frame.0, now) {
+                    match readback.copy(&frame.0, cursor, now) {
                         Ok(Some(image)) => latest.publish(Ok(image)),
                         Ok(None) => (),
                         Err(error) => {
@@ -221,6 +227,15 @@ impl Stream {
             .map_err(|e| e.to_string())?;
         joined.map_err(|_| "WGC readback worker panicked".into())
     }
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop with D3D11"]
+fn captures_the_cursor() {
+    let stream = Stream::start(ScreenConfig::default(), Latest::default()).unwrap();
+    let enabled = stream.session.IsCursorCaptureEnabled().unwrap();
+    stream.stop().unwrap();
+    assert!(enabled);
 }
 
 struct Frame(Direct3D11CaptureFrame);
@@ -288,6 +303,7 @@ impl Readback {
     fn copy(
         &mut self,
         frame: &Direct3D11CaptureFrame,
+        cursor: POINT,
         now: Instant,
     ) -> windows::core::Result<Option<maka_room_media::MediaFrame>> {
         if frame.ContentSize()? != self.size {
@@ -310,7 +326,14 @@ impl Readback {
             let size = (self.size.Width as usize, self.size.Height as usize);
             let bytes = mapped_pixels(&mapping, map.pData.cast(), stride, size)
                 .map_err(|e| windows::core::Error::new(E_INVALIDARG, e))?;
-            Ok(self.changes.frame(bytes, stride, size, self.output, now))
+            Ok(self.changes.frame(
+                bytes,
+                stride,
+                size,
+                self.output,
+                (cursor.x.into(), cursor.y.into()),
+                now,
+            ))
         }
     }
 }

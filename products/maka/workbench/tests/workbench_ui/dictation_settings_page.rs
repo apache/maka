@@ -1852,3 +1852,30 @@ fn dictation_on_device_whisper_small_shows_ort_install_entry_when_ort_missing() 
     .unwrap();
     assert!(app.shows("Install"));
 }
+
+#[test]
+fn download_local_model_cta_navigates_to_connections_and_highlights_builtin_local_models_anchor() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("download-local-anchor-test:".into()),
+        revision: 1,
+        target_is_local: true,
+        target_local_model_id: Some("qwen3-asr-0.6b-q8".into()),
+        polish_enabled: true,
+        polish_target_connection_name: Some("OpenAI".into()),
+        polish_target_is_loopback: false,
+        ..Default::default()
+    }));
+
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Post-processing").unwrap();
+    app.wait_for("role:button[Download local model]").unwrap();
+
+    // Clicking "Download local model" navigates to Settings -> Models (connections)
+    // and activates the #builtin-local-models SettingsAnchor scroll & highlight ring.
+    app.press("role:button[Download local model]").unwrap();
+    app.wait_for("text:Built-in Local Models").unwrap();
+    app.wait_for("id:settings-highlight-builtin-local-models")
+        .unwrap();
+}

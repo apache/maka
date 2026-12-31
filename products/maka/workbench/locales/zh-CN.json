@@ -274,6 +274,7 @@
   "Authentication value prefix (optional)": "认证值前缀（选填）",
   "Auto self-signed HTTPS": "自动自签 HTTPS",
   "Auto-detect LAN IP": "自动检测局域网 IP",
+  "Auto-position": "自动避让",
   "Automatic": "自动",
   "Automatic HTTPS (self-signed)": "自动 HTTPS（自签名证书）",
   "Automatic HTTPS with a self-signed certificate managed in state directory.": "自动在状态目录生成并管理自签名 HTTPS 证书。",
@@ -5496,5 +5497,8 @@
   "Mute microphone": "静音麦克风",
   "Unmute microphone": "取消麦克风静音",
   "Share screen": "共享屏幕",
-  "Stop sharing screen": "停止共享屏幕"
+  "Stop sharing screen": "停止共享屏幕",
+  "Download local model": "下载本地模型",
+  "Offline Q&A, private summarization, and high-accuracy polishing": "离线问答、私密摘要与高精度听写润色",
+  "Use {model}": "改用 {model}"
 }

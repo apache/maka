@@ -274,6 +274,7 @@
   "Authentication value prefix (optional)": "인증 값 접두사 (선택 사항)",
   "Auto self-signed HTTPS": "자동 자체 서명 HTTPS",
   "Auto-detect LAN IP": "LAN IP 자동 감지",
+  "Auto-position": "자동 배치",
   "Automatic": "자동",
   "Automatic HTTPS (self-signed)": "자동 HTTPS(자체 서명)",
   "Automatic HTTPS with a self-signed certificate managed in state directory.": "상태 디렉터리에서 자체 서명 HTTPS 인증서를 자동으로 관리합니다.",
@@ -5496,5 +5497,8 @@
   "Mute microphone": "마이크 음소거",
   "Unmute microphone": "마이크 음소거 해제",
   "Share screen": "화면 공유",
-  "Stop sharing screen": "화면 공유 중지"
+  "Stop sharing screen": "화면 공유 중지",
+  "Download local model": "로컬 모델 다운로드",
+  "Offline Q&A, private summarization, and high-accuracy polishing": "오프라인 Q&A, 프라이빗 요약 및 고정밀 다듬기",
+  "Use {model}": "{model} 사용"
 }

@@ -50,6 +50,7 @@ import {
   resolveSurfaceStyle,
   resolveSwitchRecipe,
   resolveTextFieldRecipe,
+  resolveTooltipBody,
 } from '../src/components/recipes.ts';
 
 function allBuiltInThemes() {
@@ -769,5 +770,146 @@ test('PR 6 R1 Blocking 1-3: Button custom children skip wrapper View, undefined 
   ]) {
     assert.ok(recipe.hoverBackgroundColor, `${name} must have hoverBackgroundColor`);
     assert.ok(recipe.pressBackgroundColor, `${name} must have pressBackgroundColor`);
+  }
+});
+
+test('PR 7 Wave 3 R1 P1/P2: approval/form components solve status foregrounds against host surface (sheet/modal/panel) across all 36 built-in themes', () => {
+  for (const { theme, label } of allBuiltInThemes()) {
+    const minRatio = theme.highContrast ? 7.0 : 4.5;
+    for (const surface of ['sheet', 'modal', 'panel']) {
+      const bg = theme.surfaces[surface].background;
+      for (const tone of ['danger', 'warning']) {
+        const fg = resolveSurfaceStatusForeground(theme, surface, tone);
+        const ratio = contrast(fg, bg);
+        assert.ok(
+          ratio >= minRatio,
+          `${label} surface=${surface} tone=${tone} contrast ${ratio.toFixed(2)} < ${minRatio}`,
+        );
+      }
+    }
+  }
+
+  for (const rel of [
+    '../../../products/maka/workbench/app/CapabilityRequest.tsx',
+    '../../../products/maka/workbench/app/SessionApprovalRequest.tsx',
+    '../../../products/maka/workbench/app/FormRequest.tsx',
+    '../../../products/maka/workbench/app/SystemPermissionRequest.tsx',
+  ]) {
+    const src = readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
+    assert.match(src, /surface\?: 'sheet' \| 'modal' \| 'panel'/, rel);
+    assert.match(src, /const surface = \(\) => props\.surface \?\? 'sheet';/, rel);
+    assert.equal(src.includes('surfaces.panel.foregrounds'), false, rel);
+  }
+});
+
+test('PR 7 R1 Blocking 1: Tooltip wraps string children & content identically and disables empty strings', () => {
+  assert.deepEqual(resolveTooltipBody({ content: 'Close · Esc' }), {
+    kind: 'text',
+    text: 'Close · Esc',
+  });
+  assert.deepEqual(resolveTooltipBody({ children: 'Close · Esc' }), {
+    kind: 'text',
+    text: 'Close · Esc',
+  });
+  assert.deepEqual(resolveTooltipBody({ content: '' }), { kind: 'empty' });
+  assert.deepEqual(resolveTooltipBody({ children: '' }), { kind: 'empty' });
+  assert.deepEqual(resolveTooltipBody({}), { kind: 'empty' });
+  assert.deepEqual(resolveTooltipBody({ children: { type: 'view' } }), { kind: 'element' });
+  assert.deepEqual(resolveTooltipBody({ content: { type: 'view' } }), { kind: 'element' });
+
+  const tooltipSrc = readFileSync(
+    fileURLToPath(new URL('../src/components/Tooltip.tsx', import.meta.url)),
+    'utf8',
+  );
+  assert.match(tooltipSrc, /resolveTooltipBody/);
+  assert.match(tooltipSrc, /resolvedBody\(\)\.kind === 'text'/);
+
+  for (const rel of [
+    '../../../products/maka/workbench/app/ModalDialog.tsx',
+    '../../../products/maka/workbench/app/SidebarUpdateButton.tsx',
+    '../../../products/maka/workbench/app/UsageLimits.tsx',
+    '../../../plugins/application/stage-browser/ui/BrowserStageView.tsx',
+  ]) {
+    const src = readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
+    assert.match(src, /<Tooltip\s+content=/, rel);
+    assert.equal(/<Tooltip>/.test(src), false, rel);
+  }
+});
+
+test('PR 7 R1 Blocking 2 & P3: SidebarUpdateButton primary iconColor and BrowserStageView close-tab icon meet contrast across all 36 built-in themes and mixed dark sidebars', () => {
+  const sidebarBtnSrc = readFileSync(
+    fileURLToPath(
+      new URL('../../../products/maka/workbench/app/SidebarUpdateButton.tsx', import.meta.url),
+    ),
+    'utf8',
+  );
+  assert.match(sidebarBtnSrc, /resolveButtonRecipe\(theme\(\),\s*\{[\s\S]*?surface:\s*'canvas'/);
+  assert.match(
+    sidebarBtnSrc,
+    /<Icon name="download" size=\{15\} color=\{triggerIconColor\(\)\} \/>/,
+  );
+  assert.match(sidebarBtnSrc, /<LoadingIndicator[\s\S]*?color=\{triggerIconColor\(\)\}/);
+
+  const browserStageSrc = readFileSync(
+    fileURLToPath(
+      new URL(
+        '../../../plugins/application/stage-browser/ui/BrowserStageView.tsx',
+        import.meta.url,
+      ),
+    ),
+    'utf8',
+  );
+  assert.match(
+    browserStageSrc,
+    /surface=\{isSelected\(\) \? 'panel' : 'canvas'\}[\s\S]*?renderIcon\('close', 11, \(\) =>[\s\S]*?resolved\(\)\.surfaces\.panel\.foregrounds\.muted[\s\S]*?resolved\(\)\.surfaces\.canvas\.foregrounds\.muted/,
+  );
+
+  const themes = [...allBuiltInThemes()];
+  for (const rail of ['#101010', '#333333']) {
+    for (const highContrast of [false, true]) {
+      const mixedLook = {
+        ...presetLooks.paper,
+        cssVars: {
+          ...presetLooks.paper.cssVars,
+          light: { ...presetLooks.paper.cssVars.light, card: rail },
+        },
+      };
+      themes.push({
+        label: `paper-mixed(${rail})/${highContrast ? 'hc' : 'std'}`,
+        theme: resolveTheme({
+          look: mixedLook,
+          environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+          accessibility: { highContrast },
+        }),
+      });
+    }
+  }
+
+  for (const { label, theme } of themes) {
+    const minRatio = theme.highContrast ? 7.0 : 4.5;
+    for (const disabled of [false, true]) {
+      const recipe = resolveButtonRecipe(theme, {
+        emphasis: 'primary',
+        size: 'sm',
+        surface: 'canvas',
+        disabled,
+      });
+      assert.ok(recipe.backgroundColor, `${label} disabled=${disabled} must have backgroundColor`);
+      const ratio = contrast(recipe.iconColor, recipe.backgroundColor);
+      assert.ok(
+        ratio >= minRatio,
+        `${label} SidebarUpdateButton canvas primary (disabled=${disabled}) icon contrast ${ratio.toFixed(2)} < ${minRatio}`,
+      );
+    }
+    const minIconRatio = theme.highContrast ? 7.0 : 4.5;
+    for (const surface of ['canvas', 'panel']) {
+      const fg = theme.surfaces[surface].foregrounds.muted;
+      const bg = theme.surfaces[surface].background;
+      const ratio = contrast(fg, bg);
+      assert.ok(
+        ratio >= minIconRatio,
+        `${label} BrowserStageView close-tab ${surface} muted contrast ${ratio.toFixed(2)} < ${minIconRatio}`,
+      );
+    }
   }
 });

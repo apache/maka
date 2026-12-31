@@ -119,7 +119,8 @@ import {
   layeredColor,
   lookRadius,
   PILL,
-  resolveSegmentedThumbShadow,
+  resolveDisabledStyle,
+  resolveSegmentedThumbStyle,
   stateOverlayAlpha,
   Tooltip,
   useResolvedTheme,
@@ -147,14 +148,7 @@ const modelSidebarSelectedRowStyle = () => {
       boxShadow: `inset 0 0 0 1px ${theme.highContrast ? theme.colors.line : ink(theme.dark ? 0.06 : 0.055)}`,
     };
   }
-  const shadow = resolveSegmentedThumbShadow(theme);
-  return {
-    backgroundColor: theme.surfaces.sheet.background,
-    ...(shadow ? { boxShadow: shadow } : {}),
-    ...(theme.highContrast
-      ? { borderWidth: theme.geometry.lineWidth, borderColor: theme.colors.line }
-      : {}),
-  };
+  return resolveSegmentedThumbStyle(theme);
 };
 
 const modelSidebarLabelStyle = () => {
@@ -180,10 +174,7 @@ const modelControlStyle = () => {
   };
 };
 
-const modelDisabledStyle = () => {
-  const theme = useResolvedTheme();
-  return theme.terminal ? { backgroundColor: theme.colors.background } : { opacity: 0.5 };
-};
+const modelDisabledStyle = () => resolveDisabledStyle(useResolvedTheme());
 
 const sectionGroupLabel = (id: SettingsSectionGroupId) => {
   switch (id) {

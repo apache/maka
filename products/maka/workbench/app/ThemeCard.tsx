@@ -27,14 +27,12 @@ import { SettingsButton } from './SettingsPage';
 import { lookLabel } from './ThemeEditor';
 import { Specimen } from './ThemeSpecimen';
 import {
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  lineWidth,
-  radius,
-  secondaryTextStyle,
-  fontWeights,
-} from './ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 /** A theme Maka wrote in a reply, as a ```maka-theme block of the look's JSON. */
 export const themeExtensions = [{ name: 'maka-theme', language: 'maka-theme' }];
@@ -45,6 +43,7 @@ const sideBySide = 520;
 /** The theme a block describes, drawn in light and dark, which this device takes only when the
  * person applies it; what is not a theme stays a code block. */
 export function ThemeCard(props: { source(): string }) {
+  const theme = () => useResolvedTheme();
   const block = computed(() => {
     try {
       return readThemeBlock(JSON.parse(props.source()));
@@ -58,7 +57,7 @@ export function ThemeCard(props: { source(): string }) {
       selectable
       renderCodeBlockAction={(action) => <CodeBlockAction action={action} />}
       codeBlockActions={codeBlockActions()}
-      styles={codeBlockStyles(C.text, 12)}
+      styles={codeBlockStyles(theme().colors.text, 12)}
     />
   );
   if (platform.idiom === 'terminal') return code();
@@ -70,24 +69,43 @@ export function ThemeCard(props: { source(): string }) {
 }
 
 function Card(props: { block(): NonNullable<ReturnType<typeof readThemeBlock>> }) {
+  const theme = () => useResolvedTheme();
   const look = () => props.block().look;
   const width = signal(0);
   const applied = () => sameLook(look(), appearance.shown());
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
   const note = (text: string) => (
-    <Text style={{ ...captionTextStyle, color: C.warning }}>{text}</Text>
+    <Text
+      style={{
+        ...captionStyle(),
+        color: resolveSurfaceStatusForeground(theme(), 'panel', 'warning'),
+      }}
+    >
+      {text}
+    </Text>
   );
   return (
     <View
       style={{
         gap: 10,
         padding: 12,
-        borderRadius: radius(12),
-        borderWidth: lineWidth(),
-        borderColor: C.line,
+        borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 12),
+        borderWidth: theme().geometry.lineWidth,
+        borderColor: theme().colors.line,
       }}
       onLayout={({ bounds }) => width.set(bounds.size.width)}
     >
-      <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
+      <Text
+        style={{
+          fontSize: FONT_SIZES.body,
+          lineHeight: theme().terminal ? 16 : 24,
+          color: theme().surfaces.panel.foregrounds.text,
+          fontWeight: FONT_WEIGHTS.medium,
+        }}
+      >
         {props.block().name ?? lookLabel(look().base)}
       </Text>
       <If when={width() >= sideBySide} else={<Specimen look={look} />}>
@@ -115,14 +133,22 @@ function Card(props: { block(): NonNullable<ReturnType<typeof readThemeBlock>> }
             />
           }
         >
-          <Text style={{ ...secondaryTextStyle, color: C.secondary }}>{tr('Applied')}</Text>
+          <Text
+            style={{
+              fontSize: FONT_SIZES.secondary,
+              lineHeight: theme().terminal ? 16 : 21,
+              color: theme().surfaces.panel.foregrounds.secondary,
+            }}
+          >
+            {tr('Applied')}
+          </Text>
           <If when={appearance.canUndo()}>
             <SettingsButton label={tr('Undo')} tone="quiet" onPress={appearance.undo} />
           </If>
         </If>
       </View>
       <If when={applied()}>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>
+        <Text style={{ ...captionStyle(), color: theme().surfaces.panel.foregrounds.muted }}>
           {tr('Fine-tune it in Settings › General › Theme.')}
         </Text>
       </If>

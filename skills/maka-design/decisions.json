@@ -332,7 +332,7 @@
         "editing an API key or multi-field config half-saves invalid state on every keystroke",
         "leaving a dirty settings page silently discards user edits or loses error feedback on failed save"
       ],
-      "decision": "Use SettingsPattern with createSettingsController: pick mode='instant' for atomic low-risk toggles (immediate apply + inline failure rollback notice), and mode='draft' for coupled or server-validated fields (sticky dirty bar with Save/Revert, unsaved-leave confirmation ModalDialog that stays open with an inline Callout if Save & leave fails).",
+      "decision": "Use SettingsPattern with createSettingsController: pick mode='instant' for atomic low-risk toggles (immediate apply + automatic rollback and inline danger Callout with optional Retry on failure, or quiet Revert changes when onRollback is wired and not yet rolled back), and mode='draft' for coupled or server-validated fields (sticky dirty bar with Discard and primary Save changes, unsaved-leave confirmation ModalDialog with Keep editing / Discard changes / Save and leave that stays open with an inline Callout if Save and leave fails).",
       "signals": [
         "Boolean Switch wrapped in a manual Save button form",
         "TextField network/credential settings persisting on every onChange keystroke",
@@ -381,7 +381,7 @@
         "agent approval cards invent bespoke radio/checkbox styling and inconsistent action footers",
         "primary Approve CTA is clickable even when required selection is empty"
       ],
-      "decision": "Use ChoiceApprovalPattern with single or multi selectionMode, structured ChoiceOptionItem entries, requireSelection gating on the single primary CTA, and optional context body for diff/risk previews.",
+      "decision": "Use ChoiceApprovalPattern with single or multiple selectionMode, structured ChoiceOptionItem entries, requireSelection gating on the single primary CTA, and optional context body for diff/risk previews.",
       "signals": [
         "Hand-built approval cards with raw Pressable option rows and unmanaged primary buttons"
       ],
@@ -431,7 +431,7 @@
         "searching with zero matches shows the first-run 'No items yet' empty state with a Create button",
         "inspector sidebars crowd 320 pt widths with oversized headers and empty metadata sections"
       ],
-      "decision": "Use CollectionPattern (resolveCollectionState) to handle all 5 collection states cleanly (loading skeletons, error+retry, truly empty, filtered-empty with Clear filters, and populated with tabular counts). Use InspectorPattern (filterVisibleInspectorGroups) for 36 pt headers, 28x28 pt controls, and automatic omission of empty property groups.",
+      "decision": "Use CollectionPattern (resolveCollectionState) to handle all 5 collection states cleanly (loading skeletons, error+retry, truly empty, filtered-empty with Clear filters, and ready with tabular counts). Use InspectorPattern (filterVisibleInspectorGroups) for 36 pt headers, 28x28 pt controls, and automatic omission of empty property groups.",
       "signals": [
         "Single items.length === 0 branch that conflates empty data with active search filter",
         "Rendering empty inspector property groups or 44 pt headers inside narrow 320 pt sidebars"

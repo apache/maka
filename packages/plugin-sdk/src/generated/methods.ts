@@ -4699,6 +4699,26 @@ export type AgentWatchBakaWorkItemsOutput_FactId = string;
  * Who dismissed an open Baka choice card without submitting a choice.
  */
 export type AgentWatchBakaWorkItemsOutput_AgentBakaChoiceDismissActor = 'baka' | 'user' | 'system';
+export type AgentWatchDesktopOverlayOutput_DesktopMove =
+  | {
+      position: AgentWatchDesktopOverlayOutput_DesktopPosition;
+    }
+  | {
+      x: number;
+      y: number;
+    };
+export type AgentWatchDesktopOverlayOutput_DesktopPosition =
+  | 'cursor'
+  | 'auto'
+  | 'top_left'
+  | 'top_center'
+  | 'top_right'
+  | 'left'
+  | 'center'
+  | 'right'
+  | 'bottom_left'
+  | 'bottom_center'
+  | 'bottom_right';
 export type AgentWatchDesktopOverlayOutput_DesktopTarget =
   | {
       kind: 'message';
@@ -8779,6 +8799,11 @@ export interface ServiceMethods {
       output:
         | {
             kind: 'hidden';
+          }
+        | {
+            kind: 'moved';
+            seq: number;
+            destination: AgentWatchDesktopOverlayOutput_DesktopMove;
           }
         | {
             kind: 'shown';

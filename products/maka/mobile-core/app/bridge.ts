@@ -46,7 +46,6 @@ export type DictationBasis =
   ServiceMethods['settings']['dictationConnections']['output'][number]['basis'];
 
 export interface ActiveHostInfo {
-  logAlias?: number;
   dictation?: DictationBasis | null;
   rootId: string;
   hostName: string;
@@ -106,6 +105,7 @@ export interface InvalidName {
 type NameEditOutcome = { kind: 'saved'; snapshot: HostStateSnapshot } | InvalidName;
 
 export interface BootstrapSnapshot extends HostStateSnapshot {
+  diagnosticEpoch?: number;
   liveActivityAvailable?: boolean;
   pendingUri?: string;
 }

@@ -25,6 +25,7 @@ import {
   BUILTIN_LOCAL_PROVIDER_PACKAGE_ID,
   QWEN3_0_6B_Q4KM_ASSET_ID,
   QWEN3_1_7B_Q4KM_ASSET_ID,
+  QWEN3_4B_Q4KM_ASSET_ID,
 } from '../../app/builtinLocalModelsCore';
 import { createVoiceAssetsController } from '../../app/dictationSettingsCore';
 import { createSettingsOperations, settingsValue } from '../../app/settingsOperations';
@@ -44,6 +45,7 @@ function Fixture() {
   const installed = signal<Record<string, boolean>>({
     [QWEN3_0_6B_Q4KM_ASSET_ID]: true,
     [QWEN3_1_7B_Q4KM_ASSET_ID]: false,
+    [QWEN3_4B_Q4KM_ASSET_ID]: false,
   });
   const polishModelId = signal<string | null>(QWEN3_0_6B_Q4KM_ASSET_ID);
   const polishEnabled = signal(true);
@@ -51,7 +53,11 @@ function Fixture() {
   const buildAssetsStatus = () => {
     const q06Installed = installed()[QWEN3_0_6B_Q4KM_ASSET_ID];
     const q17Installed = installed()[QWEN3_1_7B_Q4KM_ASSET_ID];
-    const installedBytes = (q06Installed ? 396_705_472 : 0) + (q17Installed ? 1_107_409_472 : 0);
+    const q4Installed = installed()[QWEN3_4B_Q4KM_ASSET_ID];
+    const installedBytes =
+      (q06Installed ? 396_705_472 : 0) +
+      (q17Installed ? 1_107_409_472 : 0) +
+      (q4Installed ? 2_497_281_312 : 0);
     return {
       assetsDir: '/Users/demo/Library/Application Support/Maka/voice-assets',
       totalDiskBytes: installedBytes,
@@ -59,7 +65,8 @@ function Fixture() {
       stagingBytes: 0,
       qwen3Acceleration: 'metal' as const,
       localLlmAcceleration: 'metal' as const,
-      builtinLocalConnectionId: q06Installed || q17Installed ? 'conn-builtin-local' : null,
+      builtinLocalConnectionId:
+        q06Installed || q17Installed || q4Installed ? 'conn-builtin-local' : null,
       ortRuntime: {
         state: 'loaded' as const,
         ready: true,
@@ -105,6 +112,21 @@ function Fixture() {
           downloadedBytes: q17Installed ? 1_107_409_472 : 0,
           state: q17Installed ? ('installed' as const) : ('not_installed' as const),
           verified: q17Installed,
+          error: null,
+        },
+        {
+          id: QWEN3_4B_Q4KM_ASSET_ID,
+          kind: 'llm_model',
+          modality: 'llm',
+          tier: 'quality',
+          displayName: 'Qwen3 4B (Quality)',
+          version: 'qwen3-4b-q4km-22c9fc8a',
+          license: 'Apache-2.0',
+          expectedBytes: 2_497_281_312,
+          installedBytes: q4Installed ? 2_497_281_312 : 0,
+          downloadedBytes: q4Installed ? 2_497_281_312 : 0,
+          state: q4Installed ? ('installed' as const) : ('not_installed' as const),
+          verified: q4Installed,
           error: null,
         },
       ],
@@ -178,7 +200,10 @@ function Fixture() {
         ];
         if (installed()[QWEN3_0_6B_Q4KM_ASSET_ID]) {
           choices.push({
-            selection: { connectionId: 'conn-builtin-local', modelId: QWEN3_0_6B_Q4KM_ASSET_ID },
+            selection: {
+              connectionId: 'conn-builtin-local',
+              modelId: QWEN3_0_6B_Q4KM_ASSET_ID,
+            },
             label: 'Qwen3 0.6B (Fast)',
             connectionName: 'Built-in Local',
             providerId: BUILTIN_LOCAL_PROVIDER_NAME,
@@ -189,7 +214,10 @@ function Fixture() {
         }
         if (installed()[QWEN3_1_7B_Q4KM_ASSET_ID]) {
           choices.push({
-            selection: { connectionId: 'conn-builtin-local', modelId: QWEN3_1_7B_Q4KM_ASSET_ID },
+            selection: {
+              connectionId: 'conn-builtin-local',
+              modelId: QWEN3_1_7B_Q4KM_ASSET_ID,
+            },
             label: 'Qwen3 1.7B (Balanced)',
             connectionName: 'Built-in Local',
             providerId: BUILTIN_LOCAL_PROVIDER_NAME,
@@ -263,8 +291,12 @@ function Fixture() {
             installed.set({ ...installed(), [id]: true });
             return {
               kind: 'finished' as const,
-              reply: okReply({ assetId: id, status: 'installed', freedBytes: 0, message: null })
-                .reply,
+              reply: okReply({
+                assetId: id,
+                status: 'installed',
+                freedBytes: 0,
+                message: null,
+              }).reply,
               cleanupError: null,
             };
           }
@@ -310,9 +342,22 @@ function Fixture() {
   owner.activate();
 
   return (
-    <View style={{ flex: 1, minHeight: 0, backgroundColor: C.background, paddingTop: 14 }}>
+    <View
+      style={{
+        flex: 1,
+        minHeight: 0,
+        backgroundColor: C.background,
+        paddingTop: 14,
+      }}
+    >
       <View style={{ paddingHorizontal: 22, paddingBottom: 10 }}>
-        <Text style={{ fontSize: fontSizes.title, fontWeight: '600', color: C.text }}>
+        <Text
+          style={{
+            fontSize: fontSizes.title,
+            fontWeight: '600',
+            color: C.text,
+          }}
+        >
           Models & Connections
         </Text>
       </View>

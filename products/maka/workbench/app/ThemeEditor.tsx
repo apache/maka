@@ -89,18 +89,30 @@ import { SettingsPreset, SettingsPresetGrid } from './SettingsPreset';
 import { MiniWindow, Specimen } from './ThemeSpecimen';
 import {
   Button,
-  C,
-  captionTextStyle,
-  codeTextStyle,
-  defaultColors,
-  dropdownMotionProps,
-  floatingStyle,
-  lineWidth,
+  dropdownMotionConfig,
+  floatingSurfaceStyle,
+  FONT_SIZES,
   PILL,
-  radius,
-  secondaryTextStyle,
-  stateLayer,
-} from './ui';
+  resolveTheme,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+
+const editorCaptionStyle = () => {
+  const theme = useResolvedTheme();
+  return { fontSize: FONT_SIZES.secondary, lineHeight: theme.terminal ? 16 : 20 };
+};
+const editorSecondaryStyle = () => {
+  const theme = useResolvedTheme();
+  return { fontSize: FONT_SIZES.secondary, lineHeight: theme.terminal ? 16 : 21 };
+};
+const editorCodeStyle = () => {
+  const theme = useResolvedTheme();
+  return {
+    fontFamily: 'monospace' as const,
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme.terminal ? 16 : 20,
+  };
+};
 
 export const lookLabel = (id: LookId) =>
   ({
@@ -287,11 +299,18 @@ export function ThemeEditor() {
             paddingTop: 12,
             paddingBottom: 12,
             borderBottomWidth: 1,
-            borderBottomColor: C.lineSoft,
+            borderBottomColor: useResolvedTheme().colors.lineSoft,
           }}
         >
           <View style={settingsColumnStyle()}>
-            <View style={{ borderRadius: radius(12), overflow: 'hidden' }}>
+            <View
+              style={{
+                borderRadius: useResolvedTheme().terminal
+                  ? 0
+                  : lookRadius(useResolvedTheme().look, 12),
+                overflow: 'hidden',
+              }}
+            >
               <Specimen look={previewLook} />
             </View>
           </View>
@@ -375,7 +394,15 @@ function samePreviewLayout(a: PreviewLayout, b: PreviewLayout): boolean {
 /** The look's name, undo and the way back to its preset, in the default colors: a look
  * whose text cannot be read still shows them. */
 function ThemeStatus() {
-  const fixed = () => defaultColors(colorScheme() !== 'light');
+  const fixed = () =>
+    resolveTheme({
+      look: null,
+      environment: {
+        systemColorScheme: colorScheme() !== 'light' ? 'dark' : 'light',
+        os: platform.os,
+        idiom: platform.idiom,
+      },
+    }).colors;
   const look = () => appearance.shown();
   const modified = () => !unchanged(look());
   // What the last copy or paste came to, shown in place of the look's name for a moment.
@@ -406,6 +433,7 @@ function ThemeStatus() {
   };
   const action = (label: string, onPress: () => void, disabled: () => boolean) => (
     <Button
+      emphasis="bare"
       accessibilityLabel={label}
       disabled={disabled()}
       onPress={onPress}
@@ -422,7 +450,7 @@ function ThemeStatus() {
       hoverStyle={{ backgroundColor: fixed().raised }}
       activeStyle={{ backgroundColor: fixed().pressed }}
     >
-      <Text style={{ ...captionTextStyle, color: fixed().text }}>{label}</Text>
+      <Text style={{ ...editorCaptionStyle(), color: fixed().text }}>{label}</Text>
     </Button>
   );
   return (
@@ -440,7 +468,7 @@ function ThemeStatus() {
         borderColor: fixed().line,
       }}
     >
-      <Text style={{ ...secondaryTextStyle, flexGrow: 1, flexShrink: 1, color: fixed().text }}>
+      <Text style={{ ...editorSecondaryStyle(), flexGrow: 1, flexShrink: 1, color: fixed().text }}>
         {outcome() ??
           (modified()
             ? tr('Based on {preset} · Modified', { preset: lookLabel(look().base) })
@@ -575,6 +603,7 @@ function ColorWell(props: {
   change(color: string, save: boolean): void;
 }) {
   const open = signal(false);
+  const popoverMotion = computed(() => dropdownMotionConfig(useResolvedTheme(), 'bottom', 'end'));
   const color = (value: string) => value.slice(0, 7).toLowerCase();
   const thumb = {
     width: 16,
@@ -601,10 +630,17 @@ function ColorWell(props: {
         align="end"
         offset={4}
         margin={8}
-        {...dropdownMotionProps('bottom', 'end')}
-        popupStyle={{ ...floatingStyle(), width: 248, padding: 12, gap: 10 }}
+        popupStartingStyle={popoverMotion().popupStartingStyle}
+        popupEndingStyle={popoverMotion().popupEndingStyle}
+        popupStyle={{
+          ...floatingSurfaceStyle(useResolvedTheme(), { padding: 12 }),
+          ...popoverMotion().popupTransitionStyle,
+          width: 248,
+          gap: 10,
+        }}
         trigger={
           <Button
+            emphasis="bare"
             accessibilityLabel={tr('Pick {name}', { name: props.name })}
             style={{
               flexDirection: 'row',
@@ -612,21 +648,31 @@ function ColorWell(props: {
               gap: 8,
               paddingHorizontal: 8,
               paddingVertical: 4,
-              borderRadius: radius(PILL),
-              borderWidth: lineWidth(),
-              borderColor: C.line,
+              borderRadius: useResolvedTheme().terminal
+                ? 0
+                : lookRadius(useResolvedTheme().look, PILL),
+              borderWidth: useResolvedTheme().geometry.lineWidth,
+              borderColor: useResolvedTheme().colors.line,
             }}
           >
-            <Text style={{ ...captionTextStyle, ...codeTextStyle, color: C.secondary }}>
+            <Text
+              style={{
+                ...editorCaptionStyle(),
+                ...editorCodeStyle(),
+                color: useResolvedTheme().surfaces.group.foregrounds.secondary,
+              }}
+            >
               {props.value}
             </Text>
             <View
               style={{
                 width: 18,
                 height: 18,
-                borderRadius: radius(4),
-                borderWidth: lineWidth(),
-                borderColor: C.line,
+                borderRadius: useResolvedTheme().terminal
+                  ? 0
+                  : lookRadius(useResolvedTheme().look, 4),
+                borderWidth: useResolvedTheme().geometry.lineWidth,
+                borderColor: useResolvedTheme().colors.line,
                 backgroundColor: props.value,
               }}
             />
@@ -636,7 +682,9 @@ function ColorWell(props: {
         <ColorArea
           accessibilityLabel={tr('{name} saturation and brightness', { name: props.name })}
           style={{ height: 140 }}
-          panelStyle={{ borderRadius: radius(6) }}
+          panelStyle={{
+            borderRadius: useResolvedTheme().terminal ? 0 : lookRadius(useResolvedTheme().look, 6),
+          }}
           thumbStyle={thumb}
           fillThumb
         />
@@ -652,13 +700,13 @@ function ColorWell(props: {
         <ColorField
           format="hex"
           accessibilityLabel={tr('{name} hex value', { name: props.name })}
-          class={`font-mono text-[13px] text-[${C.text}]`}
+          class={`font-mono text-[13px] text-[${useResolvedTheme().surfaces.floating.foregrounds.text}]`}
           style={{
             minHeight: 28,
             paddingHorizontal: 8,
-            borderRadius: radius(6),
-            borderWidth: lineWidth(),
-            borderColor: C.line,
+            borderRadius: useResolvedTheme().terminal ? 0 : lookRadius(useResolvedTheme().look, 6),
+            borderWidth: useResolvedTheme().geometry.lineWidth,
+            borderColor: useResolvedTheme().colors.line,
           }}
         />
       </Popover>
@@ -785,23 +833,27 @@ function ShapeSlider(props: {
             onChangeEnd={({ value: next }) => change(number(next), true)}
             style={{ width: 160 }}
             trackStyle={{ height: 22, justifyContent: 'center' }}
-            indicatorStyle={{ height: 6, borderRadius: 3, backgroundColor: C.cardRaised }}
-            rangeStyle={{ borderRadius: 3, backgroundColor: C.accentText }}
+            indicatorStyle={{
+              height: 6,
+              borderRadius: 3,
+              backgroundColor: useResolvedTheme().surfaces.inline.background,
+            }}
+            rangeStyle={{ borderRadius: 3, backgroundColor: useResolvedTheme().colors.accentText }}
             thumbStyle={{
               width: 16,
               height: 16,
               borderRadius: 8,
-              backgroundColor: C.accentText,
+              backgroundColor: useResolvedTheme().colors.accentText,
               borderWidth: 2,
-              borderColor: C.background,
+              borderColor: useResolvedTheme().colors.background,
             }}
           />
           <Text
             style={{
-              ...captionTextStyle,
+              ...editorCaptionStyle(),
               width: 44,
               textAlign: 'right',
-              color: C.secondary,
+              color: useResolvedTheme().surfaces.group.foregrounds.secondary,
               fontVariant: ['tabular-nums'],
             }}
           >

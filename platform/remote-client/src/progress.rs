@@ -37,8 +37,9 @@ pub enum DialStage {
 // The scope encloses the dial timeout, not vice versa. A timeout drops the
 // inner future but leaves the caller its progress, even across concurrent dials.
 struct Progress {
+    checkpoint: Box<dyn Fn(DialStage, Option<&maka_remote_transport::PathSummary>) + Send>,
     current: DialStage,
-    direct: Option<bool>,
+    path: Option<maka_remote_transport::PathSummary>,
     since: Instant,
     completed: Vec<(DialStage, u128)>,
 }
@@ -63,20 +64,39 @@ impl DialStage {
                 progress.finish(now);
                 progress.current = self;
                 progress.since = now;
+                (progress.checkpoint)(self, progress.path.as_ref());
             }
         });
     }
 
     pub(crate) fn note_path(link: &crate::link::Link) {
         let _ = CURRENT.try_with(|cell| {
-            cell.borrow_mut().direct = link.path_summary().map(|p| p.direct);
+            let mut progress = cell.borrow_mut();
+            let path = link.path_summary();
+            progress.path = path;
+            (progress.checkpoint)(progress.current, progress.path.as_ref());
         });
     }
 
     pub async fn observe<F: Future>(self, dial: F) -> (F::Output, Vec<(Self, u128)>, Option<bool>) {
+        let (result, timings, path) = self.observe_with(dial, |_, _| {}).await;
+        (result, timings, path.map(|p| p.direct))
+    }
+
+    pub async fn observe_with<F: Future>(
+        self,
+        dial: F,
+        checkpoint: impl Fn(DialStage, Option<&maka_remote_transport::PathSummary>) + Send + 'static,
+    ) -> (
+        F::Output,
+        Vec<(Self, u128)>,
+        Option<maka_remote_transport::PathSummary>,
+    ) {
+        checkpoint(self, None);
         let start = Progress {
+            checkpoint: Box::new(checkpoint),
             current: self,
-            direct: None,
+            path: None,
             since: Instant::now(),
             completed: Vec::new(),
         };
@@ -86,7 +106,10 @@ impl DialStage {
                 let (timings, direct) = CURRENT.with(|cell| {
                     let mut progress = cell.borrow_mut();
                     progress.finish(Instant::now());
-                    (std::mem::take(&mut progress.completed), progress.direct)
+                    (
+                        std::mem::take(&mut progress.completed),
+                        progress.path.take(),
+                    )
                 });
                 (result, timings, direct)
             })

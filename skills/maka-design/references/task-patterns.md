@@ -10,11 +10,11 @@ Task patterns encode cross-domain interaction rules above primitive controls so 
 
 ## 2. Settings (`ds.pattern.settings-instant-vs-draft`, `rule`)
 
-- **`mode="instant"`**: Use for independent, low-risk toggles (e.g., sound alerts, compact density). Changes commit immediately; on failure, roll back the control and display an inline rollback notice.
+- **`mode="instant"`**: Use for independent, low-risk toggles (e.g., sound alerts, compact density). Changes commit immediately; on failure, roll back the control and display an inline danger `Callout` with quiet `Revert changes` (when `onRollback` is wired and not yet rolled back) and optional `Retry` (`onRetry`).
 - **`mode="draft"`**: Use for multi-field or server-validated settings (e.g., endpoints, credentials, quotas). Pairs with `createSettingsController` and `resolveSettingsDirtyBarRecipe`:
-  - Shows a sticky dirty bar with `Revert` and primary `Save` only when `dirty` is true.
-  - Navigating away while dirty opens the unsaved-leave `ModalDialog` (`Keep editing` / `Discard` / `Save & leave`).
-  - If `Save & leave` rejects, the dialog **stays open** and renders the error `Callout` inside the dialog so the user never loses edits.
+  - Shows a sticky dirty bar with quiet `Discard` and primary `Save changes` when `dirty` or `saving` is true.
+  - Navigating away while dirty opens the unsaved-leave `ModalDialog`: default `Keep editing` (initial focus), danger `Discard changes` (`subtle` when `onSaveAndLeave` is provided, `primary` otherwise), and primary `Save and leave`.
+  - If `Save and leave` rejects, the dialog **stays open** and renders the error `Callout` inside the dialog so the user never loses edits.
 
 ## 3. Destructive Actions (`ds.pattern.destructive-undo-vs-confirm`, `rule`)
 
@@ -23,7 +23,7 @@ Task patterns encode cross-domain interaction rules above primitive controls so 
 
 ## 4. Choice & Approval (`ds.pattern.choice-approval`, `rule`)
 
-- Use `ChoiceApprovalPattern` (`toggleChoiceSelection`, `resolveNextChoiceIndex`, `resolveChoiceOptionRecipe`) for agent approvals, tool confirmations, and structured single/multi choice flows.
+- Use `ChoiceApprovalPattern` (`toggleChoiceSelection`, `resolveNextChoiceIndex`, `resolveChoiceOptionRecipe`) for agent approvals, tool confirmations, and structured `selectionMode` (`'single' | 'multiple'`) choice flows.
 - Set `requireSelection` when an option must be chosen before enabling the single primary Approve CTA; render diff or command previews inside `context`.
 
 ## 5. Async Actions (`ds.pattern.async-action-width-lock`, `rule`)
@@ -33,7 +33,7 @@ Task patterns encode cross-domain interaction rules above primitive controls so 
 
 ## 6. Collections & Inspectors (`ds.pattern.collection-and-inspector`, `rule`)
 
-- **`CollectionPattern`** (`resolveCollectionState`, `formatCollectionCount`): Separates all five states cleanly — `loading` skeletons, `error` with `Retry`, true `empty` (with create action), `filtered-empty` (with `Clear filters`, never the first-run onboarding state), and `populated` with tabular-nums counts.
+- **`CollectionPattern`** (`resolveCollectionState`, `formatCollectionCount`): Separates all five `CollectionViewState` branches (`loading` skeletons, `error` with `Retry`, true `empty` with create action, `filtered-empty` with `Clear filters` instead of the first-run onboarding state, and `ready` with tabular-nums counts).
 - **`InspectorPattern`** (`filterVisibleInspectorGroups`): Standardized `36 pt` header (`INSPECTOR_HEADER_HEIGHT`), `28 x 28 pt` icon controls (`INSPECTOR_CONTROL_SIZE`), status dot, and automatic pruning of empty property groups.
 
 ## 7. Agent Activity (`ds.pattern.agent-activity-live`, `rule`)

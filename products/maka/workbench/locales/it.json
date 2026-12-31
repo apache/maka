@@ -274,6 +274,7 @@
   "Authentication value prefix (optional)": "Prefisso del valore di autenticazione (facoltativo)",
   "Auto self-signed HTTPS": "HTTPS autofirmato automatico",
   "Auto-detect LAN IP": "Rileva automaticamente IP LAN",
+  "Auto-position": "Posizionamento automatico",
   "Automatic": "Automatico",
   "Automatic HTTPS (self-signed)": "HTTPS automatico (autofirmato)",
   "Automatic HTTPS with a self-signed certificate managed in state directory.": "HTTPS automatico con certificato autofirmato gestito nella directory di stato.",
@@ -5496,5 +5497,8 @@
   "Mute microphone": "Disattiva microfono",
   "Unmute microphone": "Attiva microfono",
   "Share screen": "Condividi schermo",
-  "Stop sharing screen": "Interrompi condivisione"
+  "Stop sharing screen": "Interrompi condivisione",
+  "Download local model": "Scarica modello locale",
+  "Offline Q&A, private summarization, and high-accuracy polishing": "Domande offline, riassunti privati e rifinitura ad alta precisione",
+  "Use {model}": "Usa {model}"
 }

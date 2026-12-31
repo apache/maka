@@ -1493,4 +1493,159 @@ export function resolveDividerColor(
   return options.strong ? theme.colors.line : theme.colors.lineSoft;
 }
 
+export type FocusRingStyle =
+  | { readonly backgroundColor: string }
+  | {
+      readonly outlineStyle: 'solid';
+      readonly outlineWidth: number;
+      readonly outlineColor: string;
+      readonly outlineOffset: number;
+    };
+
+/**
+ * Canonical inset focus ring for quiet/bare controls and interactive rows.
+ * Terminal mode uses a solid raised surface highlight instead of CSS outlines.
+ */
+export function resolveFocusRingStyle(
+  theme: Pick<ResolvedTheme, 'terminal' | 'colors' | 'states'>,
+  options: { readonly offset?: number; readonly width?: number; readonly color?: string } = {},
+): FocusRingStyle {
+  if (theme.terminal) return { backgroundColor: theme.colors.raised };
+  return {
+    outlineStyle: 'solid',
+    outlineWidth: options.width ?? 2,
+    outlineColor: options.color ?? theme.states.focusRing,
+    outlineOffset: options.offset ?? -2,
+  };
+}
+
+/**
+ * Canonical focus style for bordered controls and text inputs (accent border + subtle hover tint;
+ * solid raised fill in terminal mode).
+ */
+export function resolveControlFocusStyle(
+  theme: Pick<ResolvedTheme, 'terminal' | 'colors' | 'states'>,
+): { readonly backgroundColor: string; readonly borderColor?: string } {
+  if (theme.terminal) return { backgroundColor: theme.colors.raised };
+  return {
+    backgroundColor: theme.states.hover,
+    borderColor: theme.colors.accent,
+  };
+}
+
+/**
+ * Canonical disabled style (50% opacity in GUI; flat background fill in terminal mode).
+ */
+export function resolveDisabledStyle(
+  theme: Pick<ResolvedTheme, 'terminal' | 'colors'>,
+): { readonly backgroundColor: string } | { readonly opacity: number } {
+  return theme.terminal ? { backgroundColor: theme.colors.background } : { opacity: 0.5 };
+}
+
+/**
+ * Canonical hover-out color/opacity transition for interactive controls.
+ * Omitted cleanly in terminal mode and when reduced motion is active.
+ */
+export function resolveInteractiveTransition(
+  theme: Pick<ResolvedTheme, 'terminal' | 'reducedMotion' | 'motion'>,
+): { readonly transition?: string } {
+  return theme.terminal || theme.reducedMotion
+    ? {}
+    : {
+        transition: `colors ${theme.motion.hoverOut}ms ${theme.motion.easeOut}, opacity ${theme.motion.hoverOut}ms ${theme.motion.easeOut}`,
+      };
+}
+
+/**
+ * Pure floating popup surface recipe shared by popovers, menus, and custom select dropdowns.
+ */
+export function resolveFloatingSurfaceStyle(
+  theme: ResolvedTheme,
+  options: { readonly padding?: number; readonly maxWidth?: number | '100%' } = {},
+): {
+  readonly padding: number;
+  readonly minHeight: number;
+  readonly maxWidth?: number | '100%';
+  readonly backgroundColor: string;
+  readonly borderWidth: number;
+  readonly borderColor: string;
+  readonly borderRadius: number;
+  readonly boxShadow?: string;
+} {
+  return {
+    padding: options.padding ?? 4,
+    minHeight: 0,
+    ...(options.maxWidth !== undefined ? { maxWidth: options.maxWidth } : {}),
+    backgroundColor: theme.surfaces.floating.background,
+    borderWidth: theme.geometry.lineWidth,
+    borderColor: theme.colors.lineSoft,
+    borderRadius: theme.terminal ? 0 : resolveThemeCornerRadius(theme, { kind: 'floating' }),
+    ...(theme.terminal || !theme.surfaces.floating.boxShadow
+      ? {}
+      : { boxShadow: theme.surfaces.floating.boxShadow }),
+  };
+}
+
+/**
+ * Canonical row geometry for items inside floating menus and custom select popovers.
+ */
+export function resolveMenuRowStyle(theme: ResolvedTheme): {
+  readonly minHeight: number;
+  readonly paddingHorizontal: number;
+  readonly paddingVertical: number;
+  readonly borderRadius: number;
+  readonly flexDirection: 'row';
+  readonly alignItems: 'center';
+  readonly justifyContent: 'flex-start';
+  readonly gap: number;
+} {
+  return {
+    minHeight: 32,
+    paddingHorizontal: 8,
+    paddingVertical: theme.terminal ? 8 : 6,
+    borderRadius: theme.terminal ? 0 : resolveThemeCornerRadius(theme, { kind: 'row' }),
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-start',
+    gap: 8,
+  };
+}
+
+/**
+ * Canonical raised segmented-control active thumb style (sheet surface + look shadow + HC border).
+ */
+export function resolveSegmentedThumbStyle(theme: ResolvedTheme): {
+  readonly backgroundColor: string;
+  readonly boxShadow?: string;
+  readonly borderWidth?: number;
+  readonly borderColor?: string;
+} {
+  const shadow = resolveSegmentedThumbShadow(theme);
+  return {
+    backgroundColor: theme.surfaces.sheet.background,
+    ...(shadow ? { boxShadow: shadow } : {}),
+    ...(theme.highContrast
+      ? { borderWidth: theme.geometry.lineWidth, borderColor: theme.colors.line }
+      : {}),
+  };
+}
+
+export type TooltipBodyKind = 'empty' | 'text' | 'element';
+
+/**
+ * Classifies `Tooltip` `children` / `content` so string `children` receive the same
+ * theme-aware `<Text>` styling as string `content`, and empty strings stay disabled.
+ */
+export function resolveTooltipBody(input: {
+  readonly content?: unknown;
+  readonly children?: unknown;
+}): { readonly kind: TooltipBodyKind; readonly text?: string } {
+  const body = input.children !== undefined ? input.children : input.content;
+  if (body === undefined || body === null) return { kind: 'empty' };
+  if (typeof body === 'string') {
+    return body.length === 0 ? { kind: 'empty' } : { kind: 'text', text: body };
+  }
+  return { kind: 'element' };
+}
+
 export { STATUS_DOT_RADIUS, STATUS_DOT_SIZE, alphaHex };

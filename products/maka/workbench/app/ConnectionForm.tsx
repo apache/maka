@@ -74,6 +74,7 @@ import {
   FONT_WEIGHTS,
   lookRadius,
   PILL,
+  resolveFocusRingStyle,
   resolveSegmentedThumbShadow,
   useResolvedTheme,
 } from '@maka-agent/ui';
@@ -179,16 +180,7 @@ function VariantMethodSwitch(p: {
                     backgroundColor: sel() ? 'transparent' : theme().states.press,
                     opacity: 0.72,
                   }}
-                  focusVisibleStyle={
-                    theme().terminal
-                      ? { backgroundColor: theme().colors.raised }
-                      : {
-                          outlineStyle: 'solid',
-                          outlineWidth: 2,
-                          outlineColor: theme().states.focusRing,
-                          outlineOffset: -2,
-                        }
-                  }
+                  focusVisibleStyle={resolveFocusRingStyle(theme())}
                 >
                   <Text style={txt()}>{c().title}</Text>
                 </Tab>

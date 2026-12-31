@@ -47,6 +47,8 @@ import type { TrayFloatingCapsuleControl } from '../trayMenuPreferences';
 import { BakaFloatingPanel } from './BakaFloatingPanel';
 import {
   capsuleWindowId,
+  clearPlacementCooldown,
+  desktopMover,
   floatingTargetKey,
   glassFrame,
   glassInset,
@@ -63,7 +65,7 @@ import {
   type Shown,
 } from './FloatingOverlayController';
 import { watchFloating } from './watchFloating';
-import { windowBounds, type DesktopRect } from './windowBounds';
+import { cursorPosition, windowBounds, type DesktopRect } from './windowBounds';
 
 const key = 'maka.baka.desktop.pin';
 
@@ -79,22 +81,48 @@ export function BakaCapsuleWindow(props: {
   const notice = signal<Shown | null>(null);
   const temporarilyHidden = signal(false);
 
-  const pin = signal<Pin | null | undefined>(undefined);
+  const pin = signal<Pin | null | undefined>(undefined, { equals: false });
   const layout = signal<Layout | undefined>(undefined);
   const dictating = computed(() => holdDictation.active());
   if (supportsDictation())
     void dictationPreferences
       .initialize()
       .catch((reason) => console.warn('Dictation settings', reason));
-  void Storage.getItem(key)
+  const restored = Storage.getItem(key)
     .then((raw) => pin.set(parsePin(raw)))
     .catch((reason) => {
       console.warn('Desktop capsule position', reason);
       pin.set(null);
     });
+  const setPin = (next: Pin | null) => {
+    if (next === null) layout.update(clearPlacementCooldown);
+    pin.set(next);
+    const write = next ? Storage.setItem(key, JSON.stringify(next)) : Storage.removeItem(key);
+    void write.catch((reason) => console.warn('Desktop capsule position', reason));
+  };
+  const move = desktopMover(
+    () => ({
+      screens: displays(),
+      dictating: dictating(),
+      realtime: voice(),
+      canHide: visibility().canHide,
+    }),
+    cursorPosition,
+    windowBounds,
+    (next) =>
+      batch(() => {
+        temporarilyHidden.set(next.temporarilyHidden);
+        setPin(next.pin);
+      }),
+  );
   watchFloating(
     host.subscribe('agent', 'watchDesktopOverlay', {}),
-    (state) => {
+    async (state) => {
+      if (state.kind === 'moved') {
+        await restored;
+        await move(state).catch((reason) => console.warn('Moving desktop capsule', reason));
+        return;
+      }
       batch(() => {
         if (state.kind === 'shown') temporarilyHidden.set(false);
         request.set(state.kind === 'shown' ? state : null);
@@ -197,13 +225,8 @@ export function BakaCapsuleWindow(props: {
           notice.set(null);
           expanded.set(!expanded());
         }}
-        pin={(point) => {
-          const next = pinAt(point, displays());
-          pin.set(next);
-          void Storage.setItem(key, JSON.stringify(next)).catch((reason) =>
-            console.warn('Desktop capsule position', reason),
-          );
-        }}
+        pin={(point) => setPin(pinAt(point, displays()))}
+        autoPosition={pin() ? () => setPin(null) : undefined}
       />
     </If>
   );
@@ -221,6 +244,7 @@ function CapsuleSurface(props: {
   conversation(input: FloatingSessionInput): JSX.Element;
   toggle(): void;
   pin(point: { x: number; y: number }): void;
+  autoPosition: (() => void) | undefined;
 }) {
   const editor = signal<Editor | null>(null);
   const focused = computed(() => editor() !== null);
@@ -392,6 +416,15 @@ function CapsuleSurface(props: {
                 hide={props.hide}
                 onContextMenu={() => {
                   const menuItems: MenuItem[] = [];
+                  if (props.autoPosition) {
+                    menuItems.push({
+                      label: tr('Auto-position'),
+                      ...(platform.os === 'macos'
+                        ? { symbol: 'arrow.up.and.down.and.arrow.left.and.right' }
+                        : {}),
+                      onSelect: props.autoPosition,
+                    });
+                  }
                   if (props.hide) {
                     menuItems.push(
                       {

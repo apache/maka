@@ -298,6 +298,43 @@ export type BadgeAnchorProps = {
   style?: ViewStyle;
 };
 
+export type DisclosureChevronProps = {
+  open: boolean;
+  size?: number;
+  color?: string;
+  /** Backing surface used when `color` is omitted (default `'group'`). */
+  surface?: SurfaceLevel;
+};
+
+/**
+ * Canonical animated disclosure chevron (`right` rotating 90deg when open;
+ * swaps to `down` glyph in terminal mode and skips transition under reduced motion).
+ */
+export function DisclosureChevron(props: DisclosureChevronProps): JSX.Element {
+  const theme = () => useResolvedTheme();
+  const color = () =>
+    props.color ?? theme().surfaces[props.surface ?? 'group'].foregrounds.secondary;
+  return (
+    <If
+      when={!theme().terminal}
+      else={<UiIcon name={props.open ? 'down' : 'right'} size={props.size} color={color()} />}
+    >
+      <View
+        style={{
+          rotate: props.open ? '90deg' : '0deg',
+          ...(theme().reducedMotion
+            ? {}
+            : {
+                transition: `transform ${theme().motion.collapse}ms ${theme().motion.ease}`,
+              }),
+        }}
+      >
+        <UiIcon name="right" size={props.size} color={color()} />
+      </View>
+    </If>
+  );
+}
+
 /**
  * Standardized badge corner anchor solving #9112 item 5 offset drift across toolbars and tabs.
  */

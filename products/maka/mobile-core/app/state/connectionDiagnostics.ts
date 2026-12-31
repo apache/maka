@@ -17,23 +17,53 @@
  * under the License.
  */
 
-import { computed, host, signal, platform } from 'nsh';
-import { appendStep, type ConnectionEntry, type ConnectionStep } from './connectionHistory.ts';
+import { host, platform, signal } from 'nsh';
+import { appendStep, type ConnectionStep } from './connectionHistory.ts';
 
-const steps = signal<ConnectionEntry[]>([]);
-export const recentSteps = computed(() => [...steps()].sort((a, b) => b.at - a.at));
+export type Policy = { enabled: boolean; hours: number; mb: number };
+export type Volume = { id: string; first: number; bytes: number; current: boolean };
+export type Index = { policy: Policy; volumes: Volume[]; epoch: number; fault: boolean };
+export const diagnosticEpoch = signal(0);
+export const revision = signal(0);
 
 export function startConnectionDiagnostics() {
   if (platform.os !== 'ios') return;
-  host.on('ios.connectionDiagnostic', (payload) =>
-    steps.update((history) => appendStep(history, payload)),
-  );
+  host.on('ios.connectionDiagnostic', (payload) => {
+    if ((payload as { fault?: boolean }).fault) diagnosticEpoch.set(0);
+    revision.update((n) => n + 1);
+  });
 }
 
-export function recordStep(step: ConnectionStep) {
-  if (platform.os === 'ios') steps.update((history) => appendStep(history, step));
+export function recordStep(step: ConnectionStep & { epoch?: number }) {
+  const epoch = step.epoch ?? diagnosticEpoch();
+  if (platform.os !== 'ios' || !epoch || epoch !== diagnosticEpoch()) return;
+  void host
+    .call('ios.diagnostics', {
+      kind: 'record',
+      step: { epoch, stage: step.stage, ms: step.ms, outcome: step.outcome, root: step.root },
+    })
+    .catch((cause) => console.warn('Diagnostic record failed', cause));
 }
 
-export function clearConnectionLog() {
-  steps.set([]);
+export async function updateLogs(
+  command: { kind: 'list' } | { kind: 'clear' } | { kind: 'configure'; policy: Policy },
+) {
+  const index = (await host.call('ios.diagnostics', command)) as Index;
+  if (command.kind !== 'list') {
+    diagnosticEpoch.set(index.epoch);
+    revision.update((n) => n + 1);
+  }
+  return index;
+}
+
+export async function readLog(id?: string) {
+  const rows = (await host.call(
+    'ios.diagnostics',
+    id ? { kind: 'read', id } : { kind: 'preview' },
+  )) as unknown[];
+  return rows.map((row, i) => {
+    const [step] = appendStep([], row);
+    if (!step) throw new Error('Invalid connection log');
+    return { ...step, sequence: rows.length - i };
+  });
 }

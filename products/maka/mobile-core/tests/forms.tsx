@@ -30,7 +30,9 @@ import { startHostPool } from '../app/state/hostPool';
 
 installTheme();
 mount(() => {
-  const nav = createNavStack<{ name: 'welcome' | 'networkLog' }>([{ name: 'welcome' }]);
+  const nav = createNavStack<{ name: 'welcome' | 'networkLog'; volume?: string }>([
+    { name: 'welcome' },
+  ]);
   startHostPool();
   const screen = signal<'welcome' | 'goal' | 'chat'>('welcome');
   const close = () => screen.set('welcome');
@@ -55,7 +57,11 @@ mount(() => {
       <NavStack state={nav} style={{ flex: 1 }}>
         {(route) =>
           route.name === 'networkLog' ? (
-            <NetworkLogScreen onBack={() => nav.pop()} />
+            <NetworkLogScreen
+              volume={route.volume}
+              onOpen={(volume) => nav.push({ name: 'networkLog', volume })}
+              onBack={() => nav.pop()}
+            />
           ) : (
             <WelcomeScreen
               onOpenLog={() => nav.push({ name: 'networkLog' })}

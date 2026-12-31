@@ -274,6 +274,7 @@
   "Authentication value prefix (optional)": "驗證值前綴（選填）",
   "Auto self-signed HTTPS": "自動自簽 HTTPS",
   "Auto-detect LAN IP": "自動偵測區域網路 IP",
+  "Auto-position": "自動避讓",
   "Automatic": "自動",
   "Automatic HTTPS (self-signed)": "自動 HTTPS（自簽憑證）",
   "Automatic HTTPS with a self-signed certificate managed in state directory.": "自動在狀態目錄產生並管理自簽 HTTPS 憑證。",
@@ -5496,5 +5497,8 @@
   "Mute microphone": "將麥克風靜音",
   "Unmute microphone": "取消麥克風靜音",
   "Share screen": "分享螢幕",
-  "Stop sharing screen": "停止分享螢幕"
+  "Stop sharing screen": "停止分享螢幕",
+  "Download local model": "下載本機模型",
+  "Offline Q&A, private summarization, and high-accuracy polishing": "離線問答、私密摘要與高精度聽寫潤飾",
+  "Use {model}": "改用 {model}"
 }

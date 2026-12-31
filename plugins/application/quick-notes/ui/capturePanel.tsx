@@ -32,6 +32,7 @@ import {
   FONT_WEIGHTS,
   IconButton,
   lookRadius,
+  resolveDisabledStyle,
   resolveReadableToneAcross,
   useResolvedTheme,
 } from '@maka-agent/ui';
@@ -210,8 +211,7 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
     color: theme().surfaces.panel.foregrounds.text,
   });
   const inputFocusStyle = () => ({ borderColor: theme().colors.accent });
-  const disabledStyle = () =>
-    theme().terminal ? { backgroundColor: theme().colors.background } : { opacity: 0.5 };
+  const disabledStyle = () => resolveDisabledStyle(theme());
 
   return (
     <View

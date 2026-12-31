@@ -44,6 +44,7 @@ import {
   layeredColor,
   lookRadius,
   PILL,
+  resolveFocusRingStyle,
   resolveReadableToneForeground,
   useResolvedTheme,
 } from '@maka-agent/ui';
@@ -111,15 +112,7 @@ export function ComposerToolbarSettings(props: { scrollTick?: () => number } = {
     fontSize: theme().typography.fontSizes.small,
     lineHeight: theme().terminal ? 16 : 18,
   });
-  const focusRingStyle = () =>
-    theme().terminal
-      ? { backgroundColor: theme().colors.raised }
-      : {
-          outlineStyle: 'solid' as const,
-          outlineWidth: 2,
-          outlineColor: theme().states.focusRing,
-          outlineOffset: -2,
-        };
+  const focusRingStyle = () => resolveFocusRingStyle(theme());
   const selected = signal<ComposerToolbarWidget | null>(null);
 
   const isOff = (widget: ComposerToolbarWidget) =>

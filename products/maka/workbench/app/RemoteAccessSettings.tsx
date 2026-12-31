@@ -66,6 +66,7 @@ import {
 } from './SettingsPage';
 import { errorText, renderText } from './text';
 import {
+  DisclosureChevron,
   FONT_SIZES,
   FONT_WEIGHTS,
   lookRadius,
@@ -95,26 +96,6 @@ function animateDisclosure() {
     update: { type: 'spring', ...m.weight },
     delete: { type: 'easeOut', property: 'opacity', duration: m.listExit },
   });
-}
-
-function DisclosureChevron(props: { open: boolean; size?: number; color?: string }) {
-  const theme = () => useResolvedTheme();
-  const color = () => props.color ?? theme().surfaces.group.foregrounds.secondary;
-  return (
-    <If
-      when={platform.idiom !== 'terminal'}
-      else={<Icon name={props.open ? 'down' : 'right'} size={props.size} color={color()} />}
-    >
-      <View
-        style={{
-          rotate: props.open ? '90deg' : '0deg',
-          transition: `transform ${theme().motion.collapse}ms ${theme().motion.ease}`,
-        }}
-      >
-        <Icon name="right" size={props.size} color={color()} />
-      </View>
-    </If>
-  );
 }
 
 type Props = { owner: RemoteAccessSettingsOwner };

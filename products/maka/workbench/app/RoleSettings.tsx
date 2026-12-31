@@ -28,10 +28,14 @@ import { ConfigurationScope } from './ConfigurationScope';
 import {
   Button,
   dropdownMotionConfig,
+  floatingSurfaceStyle,
   FONT_SIZES,
   FONT_WEIGHTS,
   lookRadius,
   PILL,
+  resolveDisabledStyle,
+  resolveFocusRingStyle,
+  resolveMenuRowStyle,
   resolveSurfaceStatusForeground,
   useResolvedTheme,
   useUiShared,
@@ -45,52 +49,10 @@ const roleDetailStyle = () => {
   const theme = useResolvedTheme();
   return { fontSize: theme.typography.fontSizes.small, lineHeight: theme.terminal ? 16 : 18 };
 };
-const roleFocusStyle = () => {
-  const theme = useResolvedTheme();
-  return theme.terminal
-    ? { backgroundColor: theme.colors.raised }
-    : {
-        outlineStyle: 'solid' as const,
-        outlineWidth: 2,
-        outlineColor: theme.states.focusRing,
-        outlineOffset: -2,
-      };
-};
-const roleDisabledStyle = () => {
-  const theme = useResolvedTheme();
-  return theme.terminal ? { backgroundColor: theme.colors.background } : { opacity: 0.5 };
-};
-const roleFloatingStyle = () => {
-  const theme = useResolvedTheme();
-  return {
-    padding: 4,
-    minHeight: 0,
-    maxWidth:
-      platform.idiom === 'desktop' && platform.os !== 'web'
-        ? ('100%' as const)
-        : Math.max(0, windowSize().width - 16),
-    backgroundColor: theme.surfaces.floating.background,
-    borderWidth: theme.geometry.lineWidth,
-    borderColor: theme.colors.lineSoft,
-    borderRadius: lookRadius(theme.look, 12),
-    ...(theme.terminal || !theme.surfaces.floating.boxShadow
-      ? {}
-      : { boxShadow: theme.surfaces.floating.boxShadow }),
-  };
-};
-const roleMenuRowStyle = () => {
-  const theme = useResolvedTheme();
-  return {
-    minHeight: 32,
-    paddingHorizontal: 8,
-    paddingVertical: theme.terminal ? 8 : 6,
-    borderRadius: lookRadius(theme.look, 8),
-    flexDirection: 'row' as const,
-    alignItems: 'center' as const,
-    justifyContent: 'flex-start' as const,
-    gap: 8,
-  };
-};
+const roleFocusStyle = () => resolveFocusRingStyle(useResolvedTheme());
+const roleDisabledStyle = () => resolveDisabledStyle(useResolvedTheme());
+const roleFloatingStyle = () => floatingSurfaceStyle();
+const roleMenuRowStyle = () => resolveMenuRowStyle(useResolvedTheme());
 import { partitionRolesByScope, type RoleScopePartition } from './roleSettingsCore';
 import {
   effectiveHostRootId,

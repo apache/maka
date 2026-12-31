@@ -274,6 +274,7 @@
   "Authentication value prefix (optional)": "Префикс значения аутентификации (необязательно)",
   "Auto self-signed HTTPS": "Автоматический самоподписанный HTTPS",
   "Auto-detect LAN IP": "Автоопределение LAN IP",
+  "Auto-position": "Автоматическое размещение",
   "Automatic": "Автоматически",
   "Automatic HTTPS (self-signed)": "Автоматический HTTPS (самоподписанный)",
   "Automatic HTTPS with a self-signed certificate managed in state directory.": "Автоматический HTTPS с самоподписанным сертификатом в каталоге состояния.",
@@ -5496,5 +5497,8 @@
   "Mute microphone": "Выключить микрофон",
   "Unmute microphone": "Включить микрофон",
   "Share screen": "Показать экран",
-  "Stop sharing screen": "Прекратить показ экрана"
+  "Stop sharing screen": "Прекратить показ экрана",
+  "Download local model": "Скачать локальную модель",
+  "Offline Q&A, private summarization, and high-accuracy polishing": "Офлайн-вопросы, приватные сводки и точная обработка текста",
+  "Use {model}": "Использовать {model}"
 }

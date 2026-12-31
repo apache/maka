@@ -50,6 +50,7 @@ import {
   FONT_WEIGHTS,
   lookRadius,
   PILL,
+  resolveFocusRingStyle,
   useResolvedTheme,
 } from '@maka-agent/ui';
 
@@ -57,17 +58,7 @@ const communityCaptionStyle = () => ({
   fontSize: FONT_SIZES.secondary,
   lineHeight: platform.idiom === 'terminal' ? 16 : 20,
 });
-const communityFocusStyle = () => {
-  const theme = useResolvedTheme();
-  return theme.terminal
-    ? { backgroundColor: theme.colors.raised }
-    : {
-        outlineStyle: 'solid' as const,
-        outlineWidth: 2,
-        outlineColor: theme.states.focusRing,
-        outlineOffset: -2,
-      };
-};
+const communityFocusStyle = () => resolveFocusRingStyle(useResolvedTheme());
 import { communityRoomAction } from './roomSpacesCore';
 import { currentLocale, tr } from './locale';
 
