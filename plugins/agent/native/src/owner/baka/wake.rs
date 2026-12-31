@@ -128,13 +128,12 @@ impl Statement for EnqueueWake {
     }
 
     fn execute(&self, db: &rusqlite::Connection) -> Result<Prepared<bool>, RootError> {
-        if let Some(record) = self
-            .storage
-            .read_in_transaction(db, &self.key, &self.writer)?
-            && record.revision == self.revision
-            && let Data::Present(value) = record.data
-            && serde_json::from_value::<Watch>(value)?.mode == WorkMode::Delegated
-        {
+        if self.storage.has_live_revision_in_transaction(
+            db,
+            &self.key,
+            self.revision,
+            &self.writer,
+        )? {
             let queued = self.enqueue.execute(db)?;
             return Ok(Prepared {
                 value: true,
@@ -673,6 +672,9 @@ impl Owner {
                         .await?;
                     continue;
                 }
+                if watch.mode == WorkMode::Direct {
+                    continue;
+                }
                 let retry = watch
                     .reviewing
                     .iter()
@@ -705,9 +707,7 @@ impl Owner {
                     && !snapshot.member.working
                     && snapshot.terminal.is_some()
                     && orphaned.contains(&run);
-                if watch.mode == WorkMode::Direct
-                    || snapshot.member.archived
-                    || (watch.notified == Some(run) && !recoverable_orphan)
+                if snapshot.member.archived || (watch.notified == Some(run) && !recoverable_orphan)
                 {
                     continue;
                 }
@@ -724,8 +724,10 @@ impl Owner {
                         terminal: terminal.clone(),
                         watch,
                     });
-                } else if let Some(request) = &snapshot.interaction {
-                    interaction_candidates.push((source, request.clone()));
+                } else if let Some(interaction) = &snapshot.interaction {
+                    for request in interaction.requests() {
+                        interaction_candidates.push((source.clone(), request.clone()));
+                    }
                 }
                 continue;
             }
@@ -3613,7 +3615,12 @@ mod tests {
         let mut watch = watch.unwrap();
         let snapshot = &mut watch.remote.as_mut().unwrap().snapshot;
         snapshot.run = Some(run);
-        snapshot.interaction = Some("confirm_build".into());
+        snapshot.interaction = Some(
+            maka_agent_api::contract::cross_root::WorkInteraction::Parallel(vec![
+                "confirm_build".into(),
+                "confirm_deploy".into(),
+            ]),
+        );
         snapshot.member.working = true;
         snapshot.member.waiting = true;
         let storage = &fx.owner.baka.storage;
@@ -3676,6 +3683,15 @@ mod tests {
             assert_eq!(queue.revision(baka.clone()).await.unwrap(), revision);
         };
         assert_wake(attention, "confirm_build").await;
+        assert_wake(
+            RequestId(crate::owner::completions::interaction_attention_identity(
+                &worker,
+                run,
+                "confirm_deploy",
+            )),
+            "confirm_deploy",
+        )
+        .await;
         assert!(
             queue
                 .entry(baka.clone(), finished.clone())

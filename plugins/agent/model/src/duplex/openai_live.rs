@@ -77,6 +77,7 @@ impl RealtimeModelAdapter for OpenAiLive {
             context: ContextSupport::Delegation,
             user_endpoint: true,
             emits_user_transcript: RealtimeProtocol::OpenaiLive.emits_user_transcript(),
+            user_text: false,
             silence_interval: None,
             window: WindowSpec {
                 policy: WindowPolicy::ServerManaged,
@@ -141,6 +142,9 @@ impl RealtimeModelAdapter for OpenAiLive {
                 return Ok(Batch::send(
                     json!({"type":"session.instructions.append","content":text}),
                 ));
+            }
+            Context::UserText(_) => {
+                return Err("OpenAI Live does not support typed user text".into());
             }
             Context::UserEndpoint { through_ms } if !self.draining => {
                 let mut out = Batch::default();

@@ -51,6 +51,10 @@ const ALLOWED = new Set([
  * Wave 3 (PR 7) converged shared focus/floating/menu-row/disclosure primitives in `@maka-agent/ui`,
  * migrated 23 Workbench Dialog/Prompt/Theme/Account/Update/Usage modules plus `stage-browser`,
  * and locked 30 Workbench modules and 5 complete plugin UI packages onto `@maka-agent/ui`.
+ * Wave 4 (PR 8) converged shared control/selected-row/overlay-motion recipes in `@maka-agent/ui`,
+ * migrated 31 Workbench files across complete `viewers/**` (9), complete `floating/**` (3),
+ * Media/Image preview (7), Terminals & Find Bars (6), and Startup/Leaf primitives (6), locking
+ * 2 complete Workbench subdirectories + 49 Workbench modules + 5 complete plugin UI packages.
  */
 export const LEGACY_SETTINGS_UI_ALLOWED = new Set([]);
 
@@ -60,37 +64,58 @@ const PLUGIN_SETTINGS_RE =
 const WORKBENCH_SETTINGS_RE = /^products\/maka\/workbench\/app\/[^/]*Settings[^/]*\.tsx$/u;
 const MIGRATED_PLUGIN_PACKAGES_RE =
   /^plugins\/(?:workspace\/workspace-files|application\/(?:quick-qa|quick-notes|screenshot|stage-browser))\/.+\.tsx?$/u;
+const MIGRATED_WORKBENCH_SUBDIRS_RE =
+  /^products\/maka\/workbench\/app\/(?:viewers|floating)\/.+\.tsx?$/u;
 const MIGRATED_PLUGIN_UI_FILES = new Set([]);
 const MIGRATED_WORKBENCH_UI_FILES = new Set([
   'products/maka/workbench/app/AppliedRoleDetails.tsx',
+  'products/maka/workbench/app/Bootstrap.tsx',
   'products/maka/workbench/app/BuiltinLocalModelsSection.tsx',
   'products/maka/workbench/app/CapabilityRequest.tsx',
   'products/maka/workbench/app/CatalogModelAssociation.tsx',
   'products/maka/workbench/app/CommunityPlugins.tsx',
   'products/maka/workbench/app/CompactDialog.tsx',
+  'products/maka/workbench/app/CompactionDivider.tsx',
   'products/maka/workbench/app/ComputerPermissionSetupEntry.tsx',
   'products/maka/workbench/app/ConnectionForm.tsx',
   'products/maka/workbench/app/ConnectionLogin.tsx',
   'products/maka/workbench/app/ConnectionModel.tsx',
+  'products/maka/workbench/app/ConversationFindBar.tsx',
   'products/maka/workbench/app/DesktopLeaseDialog.tsx',
+  'products/maka/workbench/app/FileDropHint.tsx',
   'products/maka/workbench/app/FormRequest.tsx',
   'products/maka/workbench/app/GoalDialog.tsx',
   'products/maka/workbench/app/HostUpdates.tsx',
+  'products/maka/workbench/app/ImageThumbnail.tsx',
+  'products/maka/workbench/app/ImageViewer.tsx',
+  'products/maka/workbench/app/MarkdownImage.tsx',
+  'products/maka/workbench/app/MermaidView.tsx',
+  'products/maka/workbench/app/MirrorBrowser.tsx',
   'products/maka/workbench/app/ModalDialog.tsx',
   'products/maka/workbench/app/PairingCode.tsx',
   'products/maka/workbench/app/ProjectMcpConsent.tsx',
   'products/maka/workbench/app/ProjectRestoreDialog.tsx',
   'products/maka/workbench/app/ProviderPicker.tsx',
   'products/maka/workbench/app/RoomRemovalDialog.tsx',
+  'products/maka/workbench/app/SelectionToolbar.tsx',
   'products/maka/workbench/app/SessionApprovalRequest.tsx',
   'products/maka/workbench/app/SessionCompactionPrompt.tsx',
+  'products/maka/workbench/app/SidebarFoldRow.tsx',
   'products/maka/workbench/app/SidebarUpdateButton.tsx',
+  'products/maka/workbench/app/StartupProgressEntry.tsx',
   'products/maka/workbench/app/SystemPermissionRequest.tsx',
+  'products/maka/workbench/app/Terminal.tsx',
+  'products/maka/workbench/app/TerminalFindBar.tsx',
+  'products/maka/workbench/app/TerminalInterrupt.tsx',
+  'products/maka/workbench/app/Terminals.tsx',
   'products/maka/workbench/app/ThemeCard.tsx',
   'products/maka/workbench/app/ThemeEditor.tsx',
   'products/maka/workbench/app/ThemeSpecimen.tsx',
+  'products/maka/workbench/app/TokenCount.tsx',
+  'products/maka/workbench/app/ToolImage.tsx',
   'products/maka/workbench/app/UpdateCountdownBanner.tsx',
   'products/maka/workbench/app/UsageLimits.tsx',
+  'products/maka/workbench/app/VideoViewCard.tsx',
   'products/maka/workbench/app/WhatsNew.tsx',
 ]);
 
@@ -100,6 +125,7 @@ export function isLegacyUiGuardedFile(relPath) {
     PLUGIN_SETTINGS_RE.test(relPath) ||
     WORKBENCH_SETTINGS_RE.test(relPath) ||
     MIGRATED_PLUGIN_PACKAGES_RE.test(relPath) ||
+    MIGRATED_WORKBENCH_SUBDIRS_RE.test(relPath) ||
     MIGRATED_PLUGIN_UI_FILES.has(relPath) ||
     MIGRATED_WORKBENCH_UI_FILES.has(relPath)
   );

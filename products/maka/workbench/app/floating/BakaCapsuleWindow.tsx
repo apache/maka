@@ -33,10 +33,10 @@ import {
 import type { FloatingSessionInput } from '../../../../../packages/plugin-sdk/src/workbench-views.js';
 import { createRelayInput, type Editor } from './voiceRelay';
 import { displays, GlobalShortcut, Menu, Window, type MenuItem } from 'nsh/desktop';
-import { realtime } from '../bakaRealtime';
+import { isCallTextActive, realtime } from '../bakaRealtime';
 import { subscribeStreamFrame } from '../streamPacing';
 import { tr } from '../locale';
-import { lineWidth } from '../ui';
+import { useResolvedTheme } from '@maka-agent/ui';
 import { desktopGlass, DesktopCapsule } from '../BakaCapsule';
 import type { BakaWorkbench } from '../bakaWorkbench';
 import { holdDictation, DictationContent } from '../holdDictation';
@@ -45,6 +45,7 @@ import { useHost } from '../host';
 import { FLOATING_CAPSULE_HIDE_SYMBOL } from '../trayMenuCore';
 import type { TrayFloatingCapsuleControl } from '../trayMenuPreferences';
 import { BakaFloatingPanel } from './BakaFloatingPanel';
+import { RelayBar } from './RelayBar';
 import {
   capsuleWindowId,
   clearPlacementCooldown,
@@ -225,6 +226,7 @@ export function BakaCapsuleWindow(props: {
           notice.set(null);
           expanded.set(!expanded());
         }}
+        collapse={() => expanded.set(false)}
         pin={(point) => setPin(pinAt(point, displays()))}
         autoPosition={pin() ? () => setPin(null) : undefined}
       />
@@ -243,17 +245,35 @@ function CapsuleSurface(props: {
   hide?: (() => void) | undefined;
   conversation(input: FloatingSessionInput): JSX.Element;
   toggle(): void;
+  collapse(): void;
   pin(point: { x: number; y: number }): void;
   autoPosition: (() => void) | undefined;
 }) {
   const editor = signal<Editor | null>(null);
   const focused = computed(() => editor() !== null);
   const { edit, editNote, release } = createRelayInput(editor, editor.set);
+  const releaseEditor = (note?: string | null) => {
+    release(note);
+    if (!props.request && props.expanded) props.collapse();
+  };
+  const callTyping = computed(() => isCallTextActive(realtime.session(), realtime.state()));
+  const canType = computed(() => (!!props.request || callTyping()) && !props.dictating);
   const shortcut = () => {
     if (!props.expanded) props.toggle();
-    edit();
+    edit(callTyping() ? 'call' : 'quick');
   };
-  const canType = computed(() => !!props.request && !props.dictating);
+  const toggleCallType = () => {
+    if (editor()?.kind === 'call') {
+      releaseEditor();
+      return;
+    }
+    if (!callTyping()) return;
+    if (!props.expanded) props.toggle();
+    edit('call');
+  };
+  effect(() => {
+    if (editor()?.kind === 'call' && !callTyping()) untracked(releaseEditor);
+  });
   const typing = computed(() => realtime.preferences().typing);
   effect(() => {
     cleanup(realtime.bindTypingShortcut(GlobalShortcut, canType() ? typing() : null, shortcut));
@@ -279,7 +299,7 @@ function CapsuleSurface(props: {
   });
   const open = () => props.expanded && canType();
   effect(() => {
-    if (!open()) untracked(release);
+    if (!open()) untracked(releaseEditor);
   });
   const target = computed(() => glassFrame(props.layout, open() ? content() : 0));
   let moving = false;
@@ -336,11 +356,17 @@ function CapsuleSurface(props: {
   });
   const progress = () => {
     const { capsule, panel } = props.layout;
-    if (panel.width === capsule.width) return open() ? 1 : 0;
-    return Math.max(
-      0,
-      Math.min(1, (frame().width - capsule.width) / (panel.width - capsule.width)),
-    );
+    if (panel.width !== capsule.width) {
+      return Math.max(
+        0,
+        Math.min(1, (frame().width - capsule.width) / (panel.width - capsule.width)),
+      );
+    }
+    const extra = Math.min(panel.height, Math.ceil(content()));
+    if (extra > 0) {
+      return Math.max(0, Math.min(1, (frame().height - capsule.height) / extra));
+    }
+    return open() ? 1 : 0;
   };
   const openBaka = () => {
     Window.get('main')?.focus();
@@ -356,7 +382,7 @@ function CapsuleSurface(props: {
       activate={false}
       focusable={focused()}
       onFocusChange={({ focused }) => {
-        if (!focused) release();
+        if (!focused) releaseEditor();
       }}
       transparent
       shadow={false}
@@ -413,6 +439,7 @@ function CapsuleSurface(props: {
                 progress={progress()}
                 notice={props.notice}
                 toggle={props.request ? props.toggle : undefined}
+                onType={toggleCallType}
                 hide={props.hide}
                 onContextMenu={() => {
                   const menuItems: MenuItem[] = [];
@@ -446,28 +473,52 @@ function CapsuleSurface(props: {
                 }}
                 open={openBaka}
               />
-              <If when={props.request && (open() || frame().height > headerHeight)}>
+              <If
+                when={(props.request || callTyping()) && (open() || frame().height > headerHeight)}
+              >
                 <View
                   style={{
-                    marginLeft: glassInset - lineWidth(),
+                    marginLeft: glassInset - useResolvedTheme().geometry.lineWidth,
                     opacity: Math.max(0, progress() * 2 - 1),
                     pointerEvents: 'box-none',
                   }}
                 >
-                  <Each of={[props.request!.target]} key={floatingTargetKey}>
-                    {(item) => (
-                      <BakaFloatingPanel
-                        input={{ chrome: 'floating', target: item(), open, engage, editNote }}
-                        editor={editor()}
-                        edit={edit}
-                        release={release}
-                        layout={props.layout}
-                        conversation={props.conversation}
-                        engaged={engaged()}
-                        measure={content.set}
-                      />
-                    )}
-                  </Each>
+                  <If
+                    when={props.request}
+                    else={
+                      <View
+                        style={{
+                          width: props.layout.panel.width - 2 * glassInset,
+                          paddingBottom: glassInset,
+                        }}
+                        onLayout={({ bounds }) => content.set(bounds.size.height)}
+                      >
+                        <RelayBar
+                          sessionId={null}
+                          compact
+                          open={open}
+                          editor={editor()}
+                          edit={edit}
+                          release={releaseEditor}
+                        />
+                      </View>
+                    }
+                  >
+                    <Each of={[props.request!.target]} key={floatingTargetKey}>
+                      {(item) => (
+                        <BakaFloatingPanel
+                          input={{ chrome: 'floating', target: item(), open, engage, editNote }}
+                          editor={editor()}
+                          edit={edit}
+                          release={releaseEditor}
+                          layout={props.layout}
+                          conversation={props.conversation}
+                          engaged={engaged()}
+                          measure={content.set}
+                        />
+                      )}
+                    </Each>
+                  </If>
                 </View>
               </If>
             </View>

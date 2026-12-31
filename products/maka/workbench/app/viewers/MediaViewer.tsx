@@ -21,7 +21,12 @@ import { cleanup, effect, signal, Text, View, WebView } from 'nsh';
 import type { WorkspaceFileTarget } from '../workspaceFileState';
 import { useHost, type MediaViewerRequest } from '../host';
 import { Icon } from '../Icon';
-import { C, captionTextStyle, radius } from '../ui';
+import {
+  FONT_SIZES,
+  lookRadius,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 const MEDIA_EXTENSIONS = new Set([
   'wav',
@@ -125,10 +130,15 @@ export function MediaViewer(props: {
     revokeActive();
   });
 
+  const theme = () => useResolvedTheme();
   const isVideo = () => props.mimeType.startsWith('video/');
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
 
   return (
-    <View style={{ flex: 1, minHeight: 0, backgroundColor: C.background }}>
+    <View style={{ flex: 1, minHeight: 0, backgroundColor: theme().surfaces.panel.background }}>
       <If when={state().kind === 'ready'}>
         <WebView
           src={(state() as { kind: 'ready'; url: string }).url}
@@ -156,18 +166,30 @@ export function MediaViewer(props: {
               alignItems: 'center',
               gap: 8,
               padding: 16,
-              borderRadius: radius(8),
-              backgroundColor: C.surface,
+              borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
+              backgroundColor: theme().surfaces.group.background,
               maxWidth: 420,
             }}
           >
-            <Icon name={isVideo() ? 'video' : 'audio'} color={C.secondary} />
-            <Text style={[{ color: C.text }, { numberOfLines: 1 }]}>{props.name}</Text>
-            <Text style={{ ...captionTextStyle, color: C.muted }}>
+            <Icon
+              name={isVideo() ? 'video' : 'audio'}
+              color={theme().surfaces.group.foregrounds.secondary}
+            />
+            <Text
+              style={[{ color: theme().surfaces.group.foregrounds.text }, { numberOfLines: 1 }]}
+            >
+              {props.name}
+            </Text>
+            <Text style={{ ...captionStyle(), color: theme().surfaces.group.foregrounds.muted }}>
               {props.mimeType} · {formatBytes(props.bytes)}
             </Text>
             <If when={state().kind === 'error'}>
-              <Text style={{ ...captionTextStyle, color: C.danger }}>
+              <Text
+                style={{
+                  ...captionStyle(),
+                  color: resolveSurfaceStatusForeground(theme(), 'group', 'danger'),
+                }}
+              >
                 {(state() as { kind: 'error'; message: string }).message}
               </Text>
             </If>

@@ -31,6 +31,7 @@ import {
   textViewLinkContextMenu,
 } from '../../../../products/maka/workbench/app/LinkContextMenu';
 import {
+  batch,
   cleanup,
   untracked,
   computed,
@@ -287,6 +288,11 @@ import {
   type Browsing,
   type BrowserWorkspace,
 } from '../../../../products/maka/workbench/app/browsing';
+import {
+  type AuthoritativeSessionOptions,
+  findKnownSession,
+  type OptimisticMarkRead,
+} from '../../../../products/maka/workbench/app/catalogStatus';
 import {
   browserOrder,
   desktopSidebarGroups,
@@ -2801,6 +2807,34 @@ export function createConversationUi(
     const fresh = waitingChildren().find((session) => session.id === sticky.id);
     if (fresh && fresh.revision !== sticky.revision) stickyBubble.set(fresh);
   });
+  type ReadSyncCatalog = {
+    applySession?(session: AgentSession, options?: AuthoritativeSessionOptions): void;
+    beginOptimisticMarkRead?(sessionId: string, target: OptimisticMarkRead): () => void;
+  };
+  const readSyncCatalogs: ReadSyncCatalog[] = [browsing, waitingChildren];
+  const applyReadSession = (session: AgentSession, options?: AuthoritativeSessionOptions) => {
+    if (!alive) return;
+    batch(() => {
+      for (const store of readSyncCatalogs) store.applySession?.(session, options);
+    });
+  };
+  const beginOptimisticMarkRead = (sessionId: string, target: OptimisticMarkRead): (() => void) => {
+    if (!alive) return () => {};
+    let rollbacks: Array<() => void> = [];
+    batch(() => {
+      rollbacks = readSyncCatalogs
+        .map((store) => store.beginOptimisticMarkRead?.(sessionId, target))
+        .filter((rollback): rollback is () => void => rollback !== undefined);
+    });
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      batch(() => {
+        for (const rollback of rollbacks) rollback();
+      });
+    };
+  };
   let notificationCatalogs: readonly (() => readonly AgentSession[] | null)[] = [];
   const notificationSessionsRef = signal<(() => readonly AgentSession[] | null) | null>(null);
   const notificationBakaHeadRef = signal<(() => BakaHead | null) | null>(null);
@@ -3405,6 +3439,7 @@ export function createConversationUi(
         if (alive && head) bakaSession.set(head.sessionId ?? null);
       });
       notificationCatalogs = [activeOrUnread];
+      readSyncCatalogs.push(activeOrUnread);
       notificationBakaHeadRef.set(() => bakaHead());
       const notificationSessions = computed(() =>
         activeOrUnread.ready() ? activeOrUnread() : null,
@@ -3452,6 +3487,7 @@ export function createConversationUi(
         },
         { kind: 'agent', filter: 'active_or_unread', rootsOnly: true },
       );
+      readSyncCatalogs.push(bakaSelfCatalog);
       bakaSelfCatalogRef.set(() => (bakaSelfCatalog.ready() ? bakaSelfCatalog() : null));
     }
   }
@@ -4010,16 +4046,35 @@ export function createConversationUi(
     })();
   };
   const markingRead = signal(false);
-  const markOneSessionRead = async (session: Pick<AgentSession, 'id' | 'tailMessageId'>) => {
+  const markOneSessionRead = async (
+    session: Pick<AgentSession, 'id' | 'tailMessageId'> & { revision?: number },
+  ) => {
     if (!session.tailMessageId) return;
-    const reply = await host.control('markRead', {
-      sessionId: session.id,
-    });
-    const result = returned('markRead', reply.reply) as AgentMarkReadResult;
-    if (result.kind === 'rejected') {
-      throw new UiError('Read confirmation rejected: {reason}', {
-        reason: result.reason,
+    const rollback =
+      session.revision !== undefined
+        ? beginOptimisticMarkRead(session.id, {
+            revision: session.revision,
+            tailMessageId: session.tailMessageId,
+          })
+        : undefined;
+    let committed = false;
+    try {
+      const reply = await host.control('markRead', {
+        sessionId: session.id,
       });
+      const result = returned('markRead', reply.reply) as AgentMarkReadResult;
+      if (result.kind === 'rejected') {
+        throw new UiError('Read confirmation rejected: {reason}', {
+          reason: result.reason,
+        });
+      }
+      committed = true;
+      batch(() => {
+        rollback?.();
+        applyReadSession(result.session, { expectedTailMessageId: session.tailMessageId });
+      });
+    } finally {
+      if (!committed) rollback?.();
     }
   };
   const runMarkRead = (
@@ -5549,6 +5604,8 @@ export function createConversationUi(
                       usePool && sessionSlotPresentation(revealState(), id()) === 'staging'
                     }
                     onVisualReady={markSessionVisualReady}
+                    onMarkReadStart={beginOptimisticMarkRead}
+                    onSessionRead={applyReadSession}
                     visible={() =>
                       (usePool
                         ? revealState().presented === id() && selected() === id()
@@ -5701,7 +5758,13 @@ export function createConversationUi(
                     }
                     rootName={(id) => roomRootLabel(shell()?.roomDirectory?.roots() ?? [], id)}
                     knownSession={(sessionId) =>
-                      browsing.sessions().find((session) => session.id === sessionId)
+                      findKnownSession(sessionId, [
+                        browsing.sessions(),
+                        browsing.groupedSessions(),
+                        waitingChildren(),
+                        notificationSessionsSource(),
+                        bakaSelfCatalogSource(),
+                      ])
                     }
                     openSessionBeside={
                       shell()?.openBeside ??

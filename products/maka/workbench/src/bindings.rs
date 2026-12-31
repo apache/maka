@@ -1651,6 +1651,15 @@ impl ApplicationHost {
         realtime::desktop(self)?.realtime.mute(muted)
     }
 
+    pub async fn send_realtime_text(this: Instance<Self>, text: String) -> Result<(), String> {
+        let owner = this.with(realtime::desktop)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            owner.realtime.send_text(&owner, text).await
+        })
+        .await
+    }
+
     pub async fn next_realtime(this: Instance<Self>) -> Result<JsonValue, String> {
         let owner = this.with(realtime::desktop)?;
         drop(this);

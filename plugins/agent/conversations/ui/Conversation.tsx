@@ -313,15 +313,19 @@ import {
   dayLabel,
   NewDivider,
 } from '../../../../products/maka/workbench/app/TimelineDividers';
+import type { OptimisticMarkRead } from '../../../../products/maka/workbench/app/catalogStatus';
 import {
   INITIAL_UNREAD_PLACING,
   cancelPlacingVisit,
   clearReadVisitState,
   compactScrollEndState,
   compactScrollIntentCancelsPlacing,
+  createRowHeightTracker,
   dayKey,
   dayMarks,
   endReadVisitState,
+  isKnownSessionNewerRead,
+  planReadVisitCapture,
   stepUnreadPlacing,
   stopPlacingVisit,
   turnHeads,
@@ -831,6 +835,10 @@ type ConversationProps = {
   staging?(): boolean;
   /** Fires once after initial rows and opening scroll settle so the host can reveal atomically. */
   onVisualReady?(sessionId: string): void;
+  /** Optimistically clears sidebar unread state when markRead is dispatched; returns a rollback callback. */
+  onMarkReadStart?(sessionId: string, target: OptimisticMarkRead): (() => void) | void;
+  /** Writes back the authoritative session returned by markRead to sidebar stores. */
+  onSessionRead?(session: AgentSession): void;
 };
 function indexRows(items: readonly Row[]) {
   const byId = new Map<string, Row>();
@@ -1025,7 +1033,14 @@ export function Conversation(props: ConversationProps) {
     through: number;
     hasUnread: boolean;
     tailMessageId: string | null;
-  }>({ revision: -1, through: 0, hasUnread: false, tailMessageId: null });
+    lastReadMessageId: string | null;
+  }>({
+    revision: -1,
+    through: 0,
+    hasUnread: false,
+    tailMessageId: null,
+    lastReadMessageId: null,
+  });
   const readExposure = signal<object>({});
   const changedReadExposure = () => {
     if (readState().hasUnread) readExposure.set({});
@@ -3267,19 +3282,79 @@ export function Conversation(props: ConversationProps) {
       chatVisit.set({ phase: 'reading', boundary: null });
       return;
     }
+    const syncKnownRead = () => {
+      const latestKnown = untracked(() => props.knownSession?.(sessionId));
+      if (
+        latestKnown &&
+        isKnownSessionNewerRead(
+          untracked(() => readState()),
+          latestKnown,
+        )
+      ) {
+        acceptReadState(latestKnown);
+      }
+      return latestKnown;
+    };
+    const buildCapturePlan = (
+      knownSession: AgentSession | undefined,
+      hasPendingObserve: boolean,
+    ) => {
+      const observedRead = untracked(() => readState());
+      return planReadVisitCapture({
+        readRevision: observedRead.revision,
+        readHasUnread: observedRead.hasUnread,
+        readTailMessageId: observedRead.tailMessageId,
+        hasPendingObserve,
+        knownSession: knownSession
+          ? {
+              revision: knownSession.revision,
+              hasUnread: knownSession.hasUnread,
+              tailMessageId: knownSession.tailMessageId,
+            }
+          : undefined,
+        bakaIdentity: untracked(() => baka.identity()),
+        knownBakaSessionId: untracked(() => props.bakaSession?.()),
+        sessionId,
+      });
+    };
+    const known = syncKnownRead();
+    const plan = buildCapturePlan(known, pendingObserve !== null);
+    const readPositionFromState = (): ChatReadPosition | null => {
+      const state = readState();
+      if (!state.hasUnread) return null;
+      return state.lastReadMessageId
+        ? { kind: 'message', id: state.lastReadMessageId }
+        : { kind: 'start' };
+    };
+    if (plan.observe === 'reuse' && !plan.awaitBakaIdentity && !plan.queryBakaOutbox) {
+      const raw = readPositionFromState();
+      chatVisit.set(raw ? { phase: 'settling', raw } : { phase: 'reading', boundary: null });
+      return;
+    }
     chatVisit.set({ phase: 'capturing' });
-    let raw: ChatReadPosition | null = null;
     try {
-      const { session } = await host.query('agent', 'observe', { sessionId });
-      if (session.hasUnread)
-        raw = session.lastReadMessageId
-          ? { kind: 'message', id: session.lastReadMessageId }
-          : { kind: 'start' };
+      if (plan.observe === 'await_pending') {
+        await pendingObserve;
+        if (!alive || ticket !== chatVisits) return;
+        const freshKnown = syncKnownRead();
+        if (untracked(() => readState().revision) >= 0) {
+          const followUp = buildCapturePlan(freshKnown, false);
+          if (followUp.observe === 'fetch') await observe();
+        }
+      } else if (plan.observe === 'fetch') {
+        await observe();
+      }
     } catch {
       // Without the previous position the visit shows no line.
     }
-    await baka.whenIdentified;
-    if (alive && ticket === chatVisits && baka.identity() === 'baka') {
+    if (!alive || ticket !== chatVisits) return;
+    let raw = readPositionFromState();
+    if (plan.awaitBakaIdentity) await baka.whenIdentified;
+    if (
+      alive &&
+      ticket === chatVisits &&
+      (plan.queryBakaOutbox || (plan.awaitBakaIdentity && baka.identity() === 'baka'))
+    ) {
       raw = null;
       try {
         const outbox = await host.query('agent', 'bakaOutbox', { limit: 0, sessionId });
@@ -3742,7 +3817,7 @@ export function Conversation(props: ConversationProps) {
   /** A gesture ended the placing; its first movement says whether the reader left the end. */
   let placingInterrupted = false;
   /** Heights of the rows laid out now; the list only estimates the others. */
-  const rowHeights = new Map<string, number>();
+  const rowHeights = createRowHeightTracker();
   const canOpenAtUnread = () =>
     !props.side &&
     pendingRestore === null &&
@@ -4554,63 +4629,76 @@ export function Conversation(props: ConversationProps) {
         through,
         hasUnread: session.hasUnread,
         tailMessageId: session.tailMessageId,
+        lastReadMessageId: session.lastReadMessageId ?? null,
       });
   };
+  let pendingObserve: Promise<void> | null = null;
   const observe = async () => {
-    const observed = await host.query('agent', 'observe', { sessionId });
-    if (!alive) return observed;
-    if (observed.session.id !== sessionId) throw new UiError('Host observed a different session.');
-    acceptReadState(observed.session, observed.through);
-    latestKnown = Math.max(latestKnown, observed.through);
-    if (observed.session.revision >= sessionRevision()) {
-      const nextBackend = observed.session.backend ?? observed.rememberedBackend ?? null;
-      batch(() => {
-        sessionRevision.set(observed.session.revision);
-        title.set(observed.session.title);
-        parentSessionId.set(observed.session.parentSessionId);
-        archived.set(observed.session.archived);
-        workspace.set(observed.session.workspace.path);
-        permissions.observe(observed.session);
-        if (!sameBackend(backend(), nextBackend)) backend.set(nextBackend);
-      });
-    }
-    readLandmarks(observed.through);
-    if (observed.through >= runThrough) {
-      if (subscription === null) {
-        overlay.observe(observed);
-        publishOverlay();
+    let settle!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      settle = resolve;
+    });
+    pendingObserve = pending;
+    try {
+      const observed = await host.query('agent', 'observe', { sessionId });
+      if (!alive) return observed;
+      if (observed.session.id !== sessionId)
+        throw new UiError('Host observed a different session.');
+      acceptReadState(observed.session, observed.through);
+      latestKnown = Math.max(latestKnown, observed.through);
+      if (observed.session.revision >= sessionRevision()) {
+        const nextBackend = observed.session.backend ?? observed.rememberedBackend ?? null;
+        batch(() => {
+          sessionRevision.set(observed.session.revision);
+          title.set(observed.session.title);
+          parentSessionId.set(observed.session.parentSessionId);
+          archived.set(observed.session.archived);
+          workspace.set(observed.session.workspace.path);
+          permissions.observe(observed.session);
+          if (!sameBackend(backend(), nextBackend)) backend.set(nextBackend);
+        });
       }
-      const completedTurn = observed.lastCompletedTurnId;
-      lastCompletedTurn.set(completedTurn);
-      const trigger = predictionTrigger({
-        completedTurnId: completedTurn,
-        activeTurnId: observed.run?.turnId ?? null,
-        previousActiveTurnId: runTurn(),
-        completedEventTurnId: predictionTriggerTurn,
-      });
-      if (trigger === 'live') predictionTriggerTurn = completedTurn;
-      metrics.set(observed.metrics ?? null);
-      latestRunId.set(observed.latestRunId ?? observed.run?.runId ?? null);
-      if (observed.run) {
-        run.set(observed.run.state);
-        runId.set(observed.run.runId);
-        runBackend.set(observed.run.backend);
-        runTurn.set(observed.run.turnId);
-      } else if (runId() === null) {
-        // Exact execution reads below distinguish terminal history from a Run
-        // whose current activation is simply absent.
-        run.set(rows().length === 0 && !observed.latestRunId ? 'idle' : 'loading');
+      readLandmarks(observed.through);
+      if (observed.through >= runThrough) {
+        if (subscription === null) {
+          overlay.observe(observed);
+          publishOverlay();
+        }
+        const completedTurn = observed.lastCompletedTurnId;
+        lastCompletedTurn.set(completedTurn);
+        const trigger = predictionTrigger({
+          completedTurnId: completedTurn,
+          activeTurnId: observed.run?.turnId ?? null,
+          previousActiveTurnId: runTurn(),
+          completedEventTurnId: predictionTriggerTurn,
+        });
+        if (trigger === 'live') predictionTriggerTurn = completedTurn;
+        metrics.set(observed.metrics ?? null);
+        latestRunId.set(observed.latestRunId ?? observed.run?.runId ?? null);
+        if (observed.run) {
+          run.set(observed.run.state);
+          runId.set(observed.run.runId);
+          runBackend.set(observed.run.backend);
+          runTurn.set(observed.run.turnId);
+        } else if (runId() === null) {
+          // Exact execution reads below distinguish terminal history from a Run
+          // whose current activation is simply absent.
+          run.set(rows().length === 0 && !observed.latestRunId ? 'idle' : 'loading');
+        }
+        compacting.set(observed.compacting);
+        messagePrediction.source(
+          observed.session.parentSessionId === null ? completedTurn : null,
+          trigger,
+          JSON.stringify(backend()),
+        );
+        runThrough = observed.through;
+        executionRevision.set(executionRevision() + 1);
       }
-      compacting.set(observed.compacting);
-      messagePrediction.source(
-        observed.session.parentSessionId === null ? completedTurn : null,
-        trigger,
-        JSON.stringify(backend()),
-      );
-      runThrough = observed.through;
-      executionRevision.set(executionRevision() + 1);
+      return observed;
+    } finally {
+      if (pendingObserve === pending) pendingObserve = null;
+      settle();
     }
-    return observed;
   };
 
   // Only a window already at its fence's tail follows newly appended text.
@@ -11208,22 +11296,35 @@ export function Conversation(props: ConversationProps) {
             current.lease !== target.lease))
       )
         return;
-      const attempt = await host.control('markRead', {
-        sessionId,
-        messageId: target.messageId,
+      const rollbackOptimisticRead = props.onMarkReadStart?.(sessionId, {
+        revision: target.observed.revision,
+        tailMessageId: target.messageId,
       });
-      const reply = attempt.reply as OperationReply;
-      if (reply.receipt.kind !== 'recorded' || reply.receipt.outcome.kind !== 'returned')
-        throw new UiError('The read confirmation is still unknown.');
-      if (reply.receipt.outcome.result.kind === 'failure')
-        throw new Error(reply.receipt.outcome.result.diagnostic);
-      const result = reply.receipt.outcome.result.value as AgentMarkReadResult;
-      if (!alive) return;
-      if (result.kind === 'rejected')
-        throw new UiError('Read confirmation rejected: {reason}', {
-          reason: result.reason,
+      let committed = false;
+      try {
+        const attempt = await host.control('markRead', {
+          sessionId,
+          messageId: target.messageId,
         });
-      acceptReadState(result.session);
+        const reply = attempt.reply as OperationReply;
+        if (reply.receipt.kind !== 'recorded' || reply.receipt.outcome.kind !== 'returned')
+          throw new UiError('The read confirmation is still unknown.');
+        if (reply.receipt.outcome.result.kind === 'failure')
+          throw new Error(reply.receipt.outcome.result.diagnostic);
+        const result = reply.receipt.outcome.result.value as AgentMarkReadResult;
+        if (result.kind === 'rejected')
+          throw new UiError('Read confirmation rejected: {reason}', {
+            reason: result.reason,
+          });
+        committed = true;
+        batch(() => {
+          rollbackOptimisticRead?.();
+          props.onSessionRead?.(result.session);
+          if (alive) acceptReadState(result.session);
+        });
+      } finally {
+        if (!committed) rollbackOptimisticRead?.();
+      }
     })()
       .catch((reason) => report(reason, 'Could not mark conversations as read.'))
       .finally(() => {
@@ -11741,9 +11842,15 @@ export function Conversation(props: ConversationProps) {
       const node = rowNode();
       if (bound && node) bound.onRef(node);
     });
+    const rowHeightCell = rowHeights.createCell();
     effect(() => {
       const id = ownedKey();
-      cleanup(() => rowHeights.delete(id));
+      const carriedHeight = rowHeightCell.bind(id);
+      if (carriedHeight !== undefined) {
+        if (transcriptSize) transcriptSize.measure(id, carriedHeight);
+        untracked(() => tocRow())?.onHeight(carriedHeight);
+      }
+      cleanup(() => rowHeightCell.unbind(id));
     });
     const currentEntry = () => displayEntry(ownedKey());
     const entryKind = computed(() => currentEntry()?.kind ?? null);
@@ -12651,7 +12758,7 @@ export function Conversation(props: ConversationProps) {
         style={readingColumn}
         onLayout={({ bounds }) => {
           const id = ownedKey();
-          rowHeights.set(id, bounds.size.height);
+          rowHeightCell.measure(id, bounds.size.height);
           if (transcriptSize) transcriptSize.measure(id, bounds.size.height);
           tocRow()?.onHeight(bounds.size.height);
         }}

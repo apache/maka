@@ -48,6 +48,7 @@ impl RealtimeModelAdapter for GeminiLive {
             context: ContextSupport::ToolResultOnly,
             user_endpoint: false,
             emits_user_transcript: RealtimeProtocol::GeminiLive.emits_user_transcript(),
+            user_text: false,
             silence_interval: Some(Duration::from_millis(100)),
             window: WindowSpec {
                 policy: WindowPolicy::ServerManaged,
@@ -134,6 +135,9 @@ impl RealtimeModelAdapter for GeminiLive {
             return Err("Gemini session not connected".into());
         }
         let Context::ToolResult { id, text, is_error } = c else {
+            if matches!(c, Context::UserText(_)) {
+                return Err("Gemini Live does not support typed user text".into());
+            }
             return Err("Gemini Duplex accepts only function results".into());
         };
         let name = self

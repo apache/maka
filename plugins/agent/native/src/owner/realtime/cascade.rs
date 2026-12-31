@@ -662,6 +662,51 @@ pub(crate) async fn run_with_brain(
                                 pending_background.push_back(trimmed.to_owned());
                             }
                         }
+                        Some(Input::Context(Context::UserText(text))) => {
+                            // Typed live-call text input is already persisted as a User
+                            // CallUtterance by driver::drive before reaching this branch.
+                            let trimmed = text.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            if let Some(mut previous) = active_turn.take() {
+                                previous.cancel_generation();
+                                let _ = events.send(Event::StopAudio).await;
+                                if !previous.confirmed_text.is_empty() {
+                                    previous.interrupted = true;
+                                }
+                                previous.pending_clauses.clear();
+                                previous.generation_done = true;
+                                finalize_turn_if_needed(&mut previous, &mut history, &events)
+                                    .await?;
+                            }
+                            let turn_id = next_turn;
+                            next_turn += 1;
+
+                            let mut user_content = String::new();
+                            if !pending_background.is_empty() {
+                                user_content.push_str("[Background Updates]\n");
+                                for update in pending_background.drain(..) {
+                                    user_content.push_str(&update);
+                                    user_content.push('\n');
+                                }
+                                user_content.push('\n');
+                            }
+                            user_content.push_str(trimmed);
+                            history.push(Message::user(user_content));
+
+                            let mut turn = ActiveTurn::new(turn_id);
+                            start_generation(
+                                brain,
+                                &system_message,
+                                &history,
+                                &tools,
+                                &stop,
+                                &mut turn,
+                            )
+                            .await?;
+                            active_turn = Some(turn);
+                        }
                         Some(Input::Context(Context::ToolResult { id, text, is_error })) => {
                             if let Some(pos) = pending_tool_batches
                                 .iter()
@@ -1578,6 +1623,7 @@ mod tests {
             &request,
             driver_rx,
             mpsc::channel(1).1,
+            None,
             input_tx.clone(),
             interrupt_rx,
             epoch_started,

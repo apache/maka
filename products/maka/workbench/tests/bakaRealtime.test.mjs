@@ -46,10 +46,22 @@ async function createDesktopRuntime({
   const imports = [];
   const saved = [];
   const toasts = [];
+  const sentTexts = [];
+  const snapshotQueue = [];
+  let waitingSnapshot = null;
   const release = Promise.withResolvers();
   const ended = Promise.withResolvers();
   const restarted = Promise.withResolvers();
   let currentStored = stored;
+  const pushSnapshot = (snapshot) => {
+    if (waitingSnapshot) {
+      const resolve = waitingSnapshot;
+      waitingSnapshot = null;
+      resolve(snapshot);
+      return;
+    }
+    snapshotQueue.push(snapshot);
+  };
   const host = {
     resolveRealtimeEndpoint: (payload) => {
       resolvedPayloads.push(payload);
@@ -59,10 +71,15 @@ async function createDesktopRuntime({
       return `ws://resolved/${payload.backend}${payload.endpoint ?? ''}`;
     },
     realtimeCapabilities: () => ({
-      minicpm: { vision: true },
-      openai_live: { vision: false },
-      openai_realtime: { vision: false },
-      gemini_live: { vision: true },
+      minicpm: { vision: true, tools: true, userText: true, defaultModel: 'MiniCPM-o-5.5' },
+      openai_live: { vision: false, tools: false, userText: false, defaultModel: 'gpt-live-1.2' },
+      openai_realtime: { vision: false, tools: true, userText: true, defaultModel: 'gpt-realtime' },
+      gemini_live: {
+        vision: true,
+        tools: true,
+        userText: false,
+        defaultModel: 'gemini-live-duplex-1',
+      },
     }),
     startRealtime(input) {
       starts.push(input);
@@ -70,7 +87,21 @@ async function createDesktopRuntime({
       if (starts.length === 2) restarted.resolve(input);
     },
     muteRealtime() {},
-    nextRealtime: () => ended.promise,
+    sendRealtimeText: async (text) => {
+      sentTexts.push(text);
+    },
+    nextRealtime: () => {
+      if (snapshotQueue.length > 0) return Promise.resolve(snapshotQueue.shift());
+      return new Promise((resolve) => {
+        waitingSnapshot = resolve;
+        void ended.promise.then((value) => {
+          if (waitingSnapshot === resolve) {
+            waitingSnapshot = null;
+            resolve(value);
+          }
+        });
+      });
+    },
     stopRealtime: () => release.promise,
   };
   const signal = (value) =>
@@ -159,10 +190,13 @@ async function createDesktopRuntime({
   }
   return {
     live,
+    isCallTextActive: module.exports.isCallTextActive,
     desktopControl: module.exports.desktopControl,
     previewRealtimeEndpoint: module.exports.previewRealtimeEndpoint,
     resolvedPayloads,
     starts,
+    sentTexts,
+    pushSnapshot,
     storedAtStart,
     imports,
     saved,
@@ -774,4 +808,66 @@ test('endpoint override persists, clears on connection or backend switch, and de
     endpoint: '//evil.example/backend',
   });
   assert.equal(bad?.kind, 'error');
+});
+
+test('sendText gates on active call and userText capability and trims input', async () => {
+  const runtime = await createDesktopRuntime({
+    startSession: false,
+    stored: JSON.stringify({
+      enabled: true,
+      backend: 'openai_realtime',
+      connectionId: 'conn-1',
+      screen: false,
+      typing: null,
+      hold: null,
+      call: null,
+    }),
+  });
+
+  assert.equal(await runtime.live.sendText('before call'), false);
+  assert.deepEqual(runtime.sentTexts, []);
+
+  runtime.live.start(false);
+  await new Promise(setImmediate);
+  assert.equal(await runtime.live.sendText('while connecting'), false);
+
+  runtime.pushSnapshot({
+    phase: 'listening',
+    level: 0,
+    latencyMs: 32,
+    screen: false,
+    userText: true,
+    caption: '',
+    error: null,
+  });
+  await new Promise(setImmediate);
+  assert.equal(runtime.isCallTextActive(runtime.live.session(), runtime.live.state()), true);
+  assert.equal(await runtime.live.sendText('   '), false);
+  assert.equal(await runtime.live.sendText('  check build status  '), true);
+  assert.deepEqual(runtime.sentTexts, ['check build status']);
+
+  runtime.pushSnapshot({
+    phase: 'listening',
+    level: 0,
+    latencyMs: 32,
+    screen: false,
+    userText: false,
+    caption: '',
+    error: null,
+  });
+  await new Promise(setImmediate);
+  assert.equal(runtime.isCallTextActive(runtime.live.session(), runtime.live.state()), false);
+  assert.equal(await runtime.live.sendText('blocked when unsupported'), false);
+  assert.deepEqual(runtime.sentTexts, ['check build status']);
+
+  runtime.ended.resolve({
+    phase: 'idle',
+    level: 0,
+    latencyMs: null,
+    screen: false,
+    userText: false,
+    caption: '',
+    error: null,
+  });
+  await new Promise(setImmediate);
 });

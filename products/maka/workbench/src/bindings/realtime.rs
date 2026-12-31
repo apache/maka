@@ -68,7 +68,7 @@ pub(super) fn capabilities() -> Value {
     let mut all = json!({});
     for protocol in [OpenaiLive, OpenaiRealtime, GeminiLive, Minicpm] {
         let c = adapter(protocol, true).capabilities();
-        all[protocol.id()] = json!({"vision":c.vision!=Vision::None,"tools":c.context!=ContextSupport::Delegation, "defaultModel":protocol.default_model()});
+        all[protocol.id()] = json!({"vision":c.vision!=Vision::None,"tools":c.context!=ContextSupport::Delegation,"userText":c.user_text,"defaultModel":protocol.default_model()});
     }
     all
 }
@@ -119,12 +119,14 @@ struct Slot {
 struct Active {
     stop: CancellationToken,
     mute: watch::Sender<bool>,
+    call: Arc<OnceLock<(Uuid, bool)>>,
     done: CancellationToken,
 }
 
 struct CallTask {
     slot: Arc<Mutex<Slot>>,
     state: watch::Sender<Snapshot>,
+    call: Arc<OnceLock<(Uuid, bool)>>,
     result: Option<Result<(), String>>,
 }
 
@@ -149,6 +151,7 @@ struct Snapshot {
     level: f32,
     latency_ms: Option<u64>,
     screen: bool,
+    user_text: bool,
     caption: String,
     error: Option<String>,
 }
@@ -167,6 +170,7 @@ impl Snapshot {
         self.caption.clear();
         self.level = 0.;
         self.screen = false;
+        self.user_text = false;
     }
 }
 
@@ -195,18 +199,22 @@ impl Controller {
             level: 0.,
             latency_ms: None,
             screen: false,
+            user_text: false,
             caption: String::new(),
             error: None,
         });
+        let call = Arc::new(OnceLock::new());
         slot.updates = Some(Arc::new(tokio::sync::Mutex::new(rx)));
         slot.active = Some(Active {
             stop,
             mute,
+            call: call.clone(),
             done: CancellationToken::new(),
         });
         Ok(CallTask {
             slot: self.slot.clone(),
             state,
+            call,
             result: None,
         })
     }
@@ -231,6 +239,39 @@ impl Controller {
             .mute
             .send(muted)
             .map_err(|_| "Call has ended".into())
+    }
+
+    pub(super) async fn send_text(&self, owner: &Owner, text: String) -> Result<(), String> {
+        let (id, user_text, stop) = {
+            let slot = self.slot.lock().unwrap();
+            let active = slot.active.as_ref().ok_or("No active call")?;
+            let &(id, user_text) = active.call.get().ok_or("Call is still connecting")?;
+            (id, user_text, active.stop.clone())
+        };
+        if stop.is_cancelled() {
+            return Err("Call has ended".into());
+        }
+        if !user_text {
+            return Err("Realtime model does not support text input".into());
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("Message is empty".into());
+        }
+        owner
+            .client()
+            .query(
+                AGENT,
+                "realtimePush",
+                json!(RealtimePush {
+                    id,
+                    command: Command::Text {
+                        text: trimmed.to_owned(),
+                    },
+                }),
+            )
+            .await?;
+        Ok(())
     }
 
     pub(super) async fn next(&self) -> Result<Value, String> {
@@ -261,7 +302,7 @@ pub(super) fn start(owner: &Arc<Owner>, value: Value) -> Result<(), String> {
     let mut task = owner.realtime.begin(stop.clone(), mute)?;
     let desktop = owner.clone();
     owner.spawn(async move {
-        task.result = Some(run(&desktop, config, muted, stop, &task.state).await);
+        task.result = Some(run(&desktop, config, muted, stop, &task.state, &task.call).await);
         drop(task);
     })?;
     Ok(())
@@ -290,7 +331,7 @@ async fn connect(
     owner: &Owner,
     config: &RealtimeStart,
     stop: &CancellationToken,
-) -> Result<Option<(Subscription, Uuid, u64, bool)>, String> {
+) -> Result<Option<(Subscription, Uuid, u64, bool, bool)>, String> {
     let deadline = tokio::time::Instant::now() + SETUP_LIMIT;
     let open = async {
         let begin = Instant::now();
@@ -309,6 +350,7 @@ async fn connect(
         let Update::Ready {
             id,
             sidecar_user_transcript,
+            user_text,
         } = read(&sub).await?
         else {
             return Err("Realtime service did not complete setup".into());
@@ -317,7 +359,7 @@ async fn connect(
         if config.test && !matches!(read(&sub).await?, Update::Closed) {
             return Err("Unexpected probe response".into());
         }
-        Ok((id, ms, sidecar_user_transcript))
+        Ok((id, ms, sidecar_user_transcript, user_text))
     };
     let result = tokio::select! {
         biased;
@@ -326,7 +368,7 @@ async fn connect(
             result.unwrap_or_else(|_| Err("Realtime setup timed out".into())).map(Some),
     };
     match result {
-        Ok(Some((id, ms, sidecar))) => Ok(Some((sub, id, ms, sidecar))),
+        Ok(Some((id, ms, sidecar, user_text))) => Ok(Some((sub, id, ms, sidecar, user_text))),
         Ok(None) => close_after(&sub, Ok(None)).await,
         Err(error) => close_after(&sub, Err(error)).await,
     }
@@ -338,6 +380,7 @@ async fn run(
     muted: watch::Receiver<bool>,
     stop: CancellationToken,
     state: &watch::Sender<Snapshot>,
+    call: &OnceLock<(Uuid, bool)>,
 ) -> Result<(), String> {
     let is_cascade = config.mode == RealtimeCallMode::Cascade;
     let caps = match config.mode {
@@ -357,12 +400,18 @@ async fn run(
         "granted" | "checkOnStart" => {}
         _ => return Err("Microphone access denied".into()),
     }
-    let Some((sub, id, ms, sidecar_user_transcript)) = connect(owner, &config, &stop).await? else {
+    let Some((sub, id, ms, sidecar_user_transcript, user_text)) =
+        connect(owner, &config, &stop).await?
+    else {
         return Ok(());
     };
+    if !config.test {
+        let _ = call.set((id, user_text));
+    }
     state.send_modify(|s| {
         s.latency_ms = Some(ms);
         s.screen = screen;
+        s.user_text = !config.test && user_text;
         s.phase = "listening"
     });
     let (event_tx, events) = mpsc::channel(32);

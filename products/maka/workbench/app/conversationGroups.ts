@@ -21,6 +21,7 @@ import type {
   AgentProject,
   AgentWorkspaceSelection,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import { isStaleUnreadSnapshot } from './catalogStatus.ts';
 import { descendsFrom, hiddenInConversations, visibleAncestor } from './sessionNesting.ts';
 
 type Groupable = {
@@ -220,8 +221,11 @@ export function desktopSidebarGroups<Project extends Listable>(
 
 type MergeableUnreadSession = {
   id: string;
+  revision?: number;
   kind?: 'agent' | 'room';
   hasUnread?: boolean;
+  tailMessageId?: string | null;
+  lastReadMessageId?: string | null;
   parentSessionId?: string | null;
   ancestorIds?: readonly string[];
   pinned?: boolean;
@@ -255,7 +259,7 @@ export function mergeUnreadSessions<T extends MergeableUnreadSession>(
     const existingIndex = indexById.get(session.id);
     if (existingIndex !== undefined) {
       const existing = (updatedLoaded ?? loaded)[existingIndex]!;
-      if (session.hasUnread && !existing.hasUnread) {
+      if (session.hasUnread && !existing.hasUnread && !isStaleUnreadSnapshot(session, existing)) {
         if (!updatedLoaded) updatedLoaded = [...loaded];
         updatedLoaded[existingIndex] = session;
       }

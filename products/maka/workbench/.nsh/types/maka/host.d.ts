@@ -635,6 +635,7 @@ export declare class ApplicationHost {
   startRealtime(input: unknown): Promise<void>;
   stopRealtime(): Promise<void>;
   muteRealtime(muted: boolean): void;
+  sendRealtimeText(text: string): Promise<void>;
   nextRealtime(): Promise<unknown>;
   legacyDictationKey(): boolean;
   messageDictation(): MessageDictation;

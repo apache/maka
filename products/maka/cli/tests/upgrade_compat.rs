@@ -2399,6 +2399,18 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                         let object = parsed.as_object().unwrap_or_else(|| {
                             panic!("migration 84 left invalid Baka watch {key} on {rel}: {raw}")
                         });
+                        if let Some(remote) = object.get("remote").filter(|v| !v.is_null()) {
+                            let snapshot = &remote["snapshot"];
+                            let restored: maka_agent_api::contract::cross_root::WorkSnapshot =
+                                serde_json::from_value(snapshot.clone()).unwrap_or_else(|error| {
+                                    panic!("invalid remote watch {key} on {rel}: {error}")
+                                });
+                            assert_eq!(
+                                serde_json::to_value(restored.interaction).unwrap(),
+                                snapshot["interaction"],
+                                "changed pending requests in remote watch {key} on {rel}"
+                            );
+                        }
                         assert!(
                             ["model", "thinkingLevel", "workspace", "binding"]
                                 .iter()

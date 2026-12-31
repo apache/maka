@@ -107,10 +107,10 @@ impl BakaRealtimeSettingsHost {
 
     pub fn realtime_capabilities(&self) -> Value {
         json!({
-            "minicpm": { "vision": true, "tools": true, "defaultModel":"MiniCPM-o-5.5" },
-            "openai_live": { "vision": false, "tools": false, "defaultModel":"gpt-live-1.2" },
-            "openai_realtime": { "vision": false, "tools": true, "defaultModel":"gpt-realtime" },
-            "gemini_live": { "vision": true, "tools": true, "defaultModel":"gemini-live-duplex-1" },
+            "minicpm": { "vision": true, "tools": true, "userText": true, "defaultModel":"MiniCPM-o-5.5" },
+            "openai_live": { "vision": false, "tools": false, "userText": false, "defaultModel":"gpt-live-1.2" },
+            "openai_realtime": { "vision": false, "tools": true, "userText": true, "defaultModel":"gpt-realtime" },
+            "gemini_live": { "vision": true, "tools": true, "userText": false, "defaultModel":"gemini-live-duplex-1" },
         })
     }
 }
@@ -770,10 +770,10 @@ impl RealtimeModelSettingsE2eHost {
 
     pub fn realtime_capabilities(&self) -> Value {
         json!({
-            "openai_live": { "vision": true, "tools": true, "defaultModel": "gpt-live-1.2" },
-            "openai_realtime": { "vision": false, "tools": true, "defaultModel": "gpt-realtime" },
-            "gemini_live": { "vision": true, "tools": true, "defaultModel": "gemini-live-duplex-1" },
-            "minicpm": { "vision": true, "tools": false, "defaultModel": "MiniCPM-o-5.5" }
+            "openai_live": { "vision": true, "tools": true, "userText": false, "defaultModel": "gpt-live-1.2" },
+            "openai_realtime": { "vision": false, "tools": true, "userText": true, "defaultModel": "gpt-realtime" },
+            "gemini_live": { "vision": true, "tools": true, "userText": false, "defaultModel": "gemini-live-duplex-1" },
+            "minicpm": { "vision": true, "tools": false, "userText": true, "defaultModel": "MiniCPM-o-5.5" }
         })
     }
 

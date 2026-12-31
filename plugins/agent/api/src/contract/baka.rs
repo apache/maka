@@ -737,6 +737,9 @@ pub enum RealtimeCommand {
         start_ms: u64,
     },
     CancelSpeech,
+    Text {
+        text: String,
+    },
     Interrupt,
     StopActions,
     Hangup,
@@ -750,6 +753,8 @@ pub enum RealtimeUpdate {
         id: uuid::Uuid,
         #[serde(default)]
         sidecar_user_transcript: bool,
+        #[serde(default)]
+        user_text: bool,
     },
     Audio {
         data: String,

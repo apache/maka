@@ -13026,6 +13026,17 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'work_interaction_support',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'work_update',
                       },
                       update: {
@@ -13846,7 +13857,14 @@ export const contracts: {
                     type: ['string', 'null'],
                   },
                   interaction: {
-                    type: ['string', 'null'],
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/WorkInteraction',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
                   },
                 },
                 additionalProperties: false,
@@ -13899,6 +13917,19 @@ export const contracts: {
                   'waiting',
                   'failed',
                   'updatedAt',
+                ],
+              },
+              WorkInteraction: {
+                anyOf: [
+                  {
+                    type: 'string',
+                  },
+                  {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
                 ],
               },
               WorkUserProgress: {
@@ -49510,6 +49541,10 @@ export const contracts: {
                     type: 'boolean',
                     default: false,
                   },
+                  userText: {
+                    type: 'boolean',
+                    default: false,
+                  },
                 },
                 additionalProperties: false,
                 required: ['kind', 'id'],
@@ -49868,6 +49903,20 @@ export const contracts: {
                     },
                     required: ['kind'],
                     additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'text',
+                      },
+                      text: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'text'],
                   },
                   {
                     type: 'object',

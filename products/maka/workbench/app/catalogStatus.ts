@@ -44,7 +44,157 @@ type CatalogRowFields = Partial<
   >
 > & { id: string };
 
-function rowChanged<T extends CatalogRowFields>(prev: T, next: T): boolean {
+export type OptimisticMarkRead = {
+  revision: number;
+  tailMessageId: string | null;
+};
+
+export type ReadFreshnessRow = {
+  revision?: number;
+  updatedAt?: number;
+  hasUnread?: boolean;
+  tailMessageId?: string | null;
+  lastReadMessageId?: string | null;
+};
+
+export type AuthoritativeSessionOptions = {
+  /** Local `tailMessageId` when `markRead` was dispatched, if known. */
+  expectedTailMessageId?: string | null;
+};
+
+export function findKnownSession<T extends { id: string }>(
+  sessionId: string,
+  sources: readonly (readonly T[] | null | undefined)[],
+): T | undefined {
+  for (const source of sources) {
+    if (!source) continue;
+    const found = source.find((session) => session.id === sessionId);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+/**
+ * Returns true when `candidate` is a stale unread snapshot relative to an already-read `current`
+ * row: either a strictly older `revision`, a strictly older `updatedAt` at the same `revision`,
+ * or the same `revision` where `current` has already acknowledged the exact same
+ * `tailMessageId` (`lastReadMessageId === tailMessageId`) while `candidate` still reports that
+ * tail as unread.
+ */
+export function isStaleUnreadSnapshot(
+  candidate: ReadFreshnessRow,
+  current: ReadFreshnessRow,
+): boolean {
+  if (!candidate.hasUnread || current.hasUnread) return false;
+  if (candidate.revision !== undefined && current.revision !== undefined) {
+    if (candidate.revision < current.revision) return true;
+    if (candidate.revision > current.revision) return false;
+  }
+  if (
+    candidate.updatedAt !== undefined &&
+    current.updatedAt !== undefined &&
+    candidate.updatedAt < current.updatedAt
+  ) {
+    return true;
+  }
+  return (
+    current.tailMessageId != null &&
+    current.lastReadMessageId === current.tailMessageId &&
+    candidate.tailMessageId === current.tailMessageId &&
+    candidate.lastReadMessageId !== current.lastReadMessageId
+  );
+}
+
+/**
+ * Returns true when an authoritative session writeback (such as a `markRead` reply) may replace
+ * `existing` without regressing `revision` or overwriting a concurrent newer unread message.
+ * When manual `markRead` settles a newer server tail while `existing` is still at the baseline
+ * `expectedTailMessageId` (or has a strictly older `updatedAt`), the reply is accepted.
+ */
+export function shouldApplyAuthoritativeSession(
+  existing: ReadFreshnessRow,
+  incoming: ReadFreshnessRow,
+  options?: AuthoritativeSessionOptions,
+): boolean {
+  if (
+    existing.revision !== undefined &&
+    incoming.revision !== undefined &&
+    incoming.revision < existing.revision
+  ) {
+    return false;
+  }
+  if (
+    existing.revision === incoming.revision &&
+    existing.hasUnread &&
+    !incoming.hasUnread &&
+    existing.tailMessageId != null &&
+    existing.tailMessageId !== incoming.tailMessageId
+  ) {
+    if (
+      existing.updatedAt !== undefined &&
+      incoming.updatedAt !== undefined &&
+      incoming.updatedAt < existing.updatedAt
+    ) {
+      return false;
+    }
+    if (
+      options?.expectedTailMessageId != null &&
+      existing.tailMessageId === options.expectedTailMessageId
+    ) {
+      return true;
+    }
+    if (
+      existing.updatedAt !== undefined &&
+      incoming.updatedAt !== undefined &&
+      incoming.updatedAt > existing.updatedAt
+    ) {
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
+
+export function resolveAuthoritativeCatalogRow<T extends CatalogRowFields>(
+  incoming: T,
+  authoritative: T | undefined,
+): { row: T; superseded: boolean } {
+  if (authoritative === undefined) {
+    return { row: incoming, superseded: false };
+  }
+  if (
+    authoritative.revision !== undefined &&
+    incoming.revision !== undefined &&
+    incoming.revision < authoritative.revision
+  ) {
+    return { row: authoritative, superseded: false };
+  }
+  if (isStaleUnreadSnapshot(incoming, authoritative)) {
+    return { row: authoritative, superseded: false };
+  }
+  return { row: incoming, superseded: true };
+}
+
+export function applyOptimisticMarkRead<T extends CatalogRowFields>(
+  row: T,
+  optimistic: OptimisticMarkRead | undefined,
+): T {
+  if (
+    optimistic === undefined ||
+    !row.hasUnread ||
+    row.revision !== optimistic.revision ||
+    (optimistic.tailMessageId !== null && row.tailMessageId !== optimistic.tailMessageId)
+  ) {
+    return row;
+  }
+  return {
+    ...row,
+    hasUnread: false,
+    ...(row.unreadCount !== undefined ? { unreadCount: 0 } : {}),
+  };
+}
+
+export function catalogRowChanged<T extends CatalogRowFields>(prev: T, next: T): boolean {
   return (
     prev.revision !== next.revision ||
     prev.title !== next.title ||
@@ -75,7 +225,7 @@ export function updateMountedCatalogStatus<T extends CatalogRowFields>(
   let changed = false;
   for (const next of incoming) {
     const row = mounted.get(next.id);
-    if (row && rowChanged(row, next)) {
+    if (row && catalogRowChanged(row, next)) {
       mounted.set(next.id, next);
       changed = true;
     }
@@ -153,7 +303,7 @@ export function mergeMountedCatalogHead<T extends CatalogRowFields>(
     let i = 0;
     for (const [id, row] of mounted) {
       const [nextId, nextRow] = nextEntries[i]!;
-      if (id !== nextId || rowChanged(row, nextRow)) {
+      if (id !== nextId || catalogRowChanged(row, nextRow)) {
         changed = true;
         break;
       }

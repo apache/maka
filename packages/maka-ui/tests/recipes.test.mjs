@@ -39,8 +39,10 @@ import {
   resolveFloatingSurfaceStyle,
   resolveFocusRingStyle,
   resolveInteractiveTransition,
+  resolveControlStyle,
   resolveMenuRowStyle,
   resolveSegmentedThumbStyle,
+  resolveSelectedRowStyle,
 } from '../src/components/recipes.ts';
 
 test('7-level surface hierarchy defines fills, borders, elevations, foregrounds, and state layers cleanly', () => {
@@ -189,4 +191,31 @@ test('shared focus, disabled, transition, floating, menu-row, and thumb recipes 
   assert.equal(thumbHc.backgroundColor, hc.surfaces.sheet.background);
   assert.equal(thumbHc.borderWidth, hc.geometry.lineWidth);
   assert.equal(thumbHc.borderColor, hc.colors.line);
+
+  // Wave 4 shared control geometry & surface-aware selected row recipes
+  const ctrlDesktop = resolveControlStyle(gui);
+  assert.equal(ctrlDesktop.minHeight, 32);
+  assert.equal(ctrlDesktop.paddingHorizontal, 10);
+  assert.equal(ctrlDesktop.paddingVertical, 6);
+  assert.equal(ctrlDesktop.borderRadius > 0, true);
+  const ctrlTouch = resolveControlStyle(gui, { touch: true, radius: 8 });
+  assert.equal(ctrlTouch.minHeight, 36);
+  assert.equal(ctrlTouch.borderRadius, 8);
+  const ctrlTerm = resolveControlStyle(term);
+  assert.equal(ctrlTerm.paddingVertical, 8);
+  assert.equal(ctrlTerm.borderRadius, 0);
+
+  assert.equal(
+    resolveSelectedRowStyle(gui, 'panel').backgroundColor,
+    gui.surfaces.panel.states.selected,
+  );
+  assert.equal(
+    resolveSelectedRowStyle(gui, 'canvas').backgroundColor,
+    gui.surfaces.canvas.states.selected,
+  );
+  assert.equal(
+    resolveSelectedRowStyle(gui, 'inline').backgroundColor,
+    gui.surfaces.inline.states.selected,
+  );
+  assert.equal(resolveSelectedRowStyle(term, 'panel').backgroundColor, term.colors.raised);
 });

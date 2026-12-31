@@ -83,6 +83,7 @@ pub fn cascade_capabilities() -> RealtimeCapabilities {
         context: ContextSupport::StandaloneEvent,
         user_endpoint: false,
         emits_user_transcript: true,
+        user_text: true,
         silence_interval: None,
         window: WindowSpec {
             policy: WindowPolicy::ServerManaged,
