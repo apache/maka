@@ -1031,7 +1031,7 @@ impl Desktop {
                             ));
                             #[cfg(windows)]
                             if monitor.is_none() {
-                                monitor = Some(os::listen(cancel.clone())?);
+                                monitor = Some(PhysicalStopMonitor::start(cancel.clone())?);
                             }
                         }
                         use cursor_overlay::CursorAction as Cue;
@@ -1122,16 +1122,15 @@ impl Desktop {
         drop(held);
         drop(lock);
         #[cfg(windows)]
-        let (stopped, physical_stop) = match monitor {
-            Some((monitor, state)) => (Some(monitor.close()), state.get()),
-            None => (None, None),
-        };
+        let stopped = monitor.map(PhysicalStopMonitor::close).transpose();
         if let Err(e) = rt.block_on(self.cursor.remove(&cursor.id)) {
             tracing::warn!("Cursor cleanup failed: {e}")
         }
         releases.map_err(|e| ToolError::CleanupUnconfirmed(e.to_string()))?;
         #[cfg(windows)]
-        stopped.transpose().map_err(ToolError::CleanupUnconfirmed)?;
+        let physical_stop = stopped
+            .map_err(|e| ToolError::CleanupUnconfirmed(e.to_string()))?
+            .flatten();
         #[cfg(windows)]
         let interrupt_stop = super::cancel_stop_reason(physical_stop, cancel.is_cancelled());
         #[cfg(not(windows))]

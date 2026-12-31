@@ -2562,6 +2562,7 @@ export type SettingsConnectionDetail =
 export type ApiProtocol = 'openai-chat-completions' | 'openai-responses' | 'anthropic-messages';
 export type ModelModality = 'text' | 'image' | 'audio' | 'pdf' | 'video';
 export type RelayServiceTier = 'fast';
+export type RealtimeProtocol = 'openai_live' | 'openai_realtime' | 'gemini_live' | 'minicpm';
 export type UsageAuthentication = 'provider' | 'access_key' | 'team_access_key';
 export type SettingsCredentialLoginResult =
   | {
@@ -4062,7 +4063,7 @@ export type AgentSessionChanged =
       kind: 'rejected';
       reason: AgentRejection;
     };
-export type AgentOnComplete = 'notify_caller';
+export type AgentOnComplete = 'notify_caller' | 'deliver_to_user';
 export type AgentSendDelivery = 'steer' | 'queue';
 export type AgentExecutionResult =
   | {
@@ -4277,6 +4278,10 @@ export type PermissionApproval = {
   scope: PermissionScope;
 };
 export type AuthorizationObligation =
+  | {
+      kind: 'call';
+      operation_id: string;
+    }
   | {
       kind: 'external';
       task: ExternalTaskId;
@@ -5449,6 +5454,15 @@ export type AgentRoomDeliveryState =
       reason: string;
     };
 export type AgentRoomParticipantActivity = 'idle' | 'working' | 'waiting';
+/**
+ * An explicitly selected canonical transcript field, never an execution grant.
+ */
+export type SourceField =
+  | ('body' | 'thinking' | 'tool_name' | 'failure_message' | 'error_class' | 'arguments' | 'result')
+  | 'receipt'
+  | 'provider_metadata'
+  | 'original';
+export type AgentHistorySearchChatMode = 'ordinary' | 'baka';
 export type AgentHistorySearchPage = {
   kind: 'ready';
   through: number;
@@ -5616,14 +5630,6 @@ export type AgentHistorySearchPage = {
    */
   nextAfter: HistoryRowAddress | null;
 };
-/**
- * An explicitly selected canonical transcript field, never an execution grant.
- */
-export type SourceField =
-  | ('body' | 'thinking' | 'tool_name' | 'failure_message' | 'error_class' | 'arguments' | 'result')
-  | 'receipt'
-  | 'provider_metadata'
-  | 'original';
 export type AgentHistorySourceReference =
   | {
       kind: 'row';
@@ -7987,6 +7993,7 @@ export interface SettingsConnectionSummary {
   enabled: boolean;
   enabledModelCount: number;
   usageLimits: boolean;
+  discovery: boolean;
 }
 /**
  * Durable recipient, not a registration lease. Re-loading the same package can
@@ -8118,6 +8125,7 @@ export interface SettingsProviderSummary {
   identity: Identity;
   label: string;
   authentication: SettingsProviderAuthenticationSummary[];
+  realtime?: RealtimeProtocol[];
 }
 export interface SettingsProviderAuthenticationSummary {
   label: string;
@@ -8494,6 +8502,10 @@ export interface AgentList {
    * Only conversations without a parent and explicitly pinned ones; omitted queries still include all children.
    */
   rootsOnly?: boolean;
+  /**
+   * Leave out conversations a schedule started. Its run history lists them.
+   */
+  excludeScheduled?: boolean;
   position: AgentSessionPosition;
   scope?: AgentSessionListScope;
   /**
@@ -8814,6 +8826,10 @@ export interface AgentSession {
    */
   parentSessionId: string | null;
   /**
+   * Whether a Baka descendant belongs in Chats.
+   */
+  bakaChat?: boolean | null;
+  /**
    * Ordered live ancestor session ids from immediate parent to top-level root.
    */
   ancestorIds?: string[];
@@ -8841,9 +8857,21 @@ export interface AgentSession {
   groupId?: string | null;
   hasUnread: boolean;
   /**
+   * Number of unread Room messages for Room sessions; zero for other sessions.
+   */
+  unreadCount?: number;
+  /**
+   * Whether notifications for this Room are muted.
+   */
+  muted?: boolean;
+  /**
    * Whether an unarchived descendant conversation is currently working.
    */
   hasActiveChildren?: boolean;
+  /**
+   * How many Agents are in this Room; absent for a conversation.
+   */
+  roomAgents?: number | null;
   /**
    * Exact durable visible tail accepted by markRead; independent of preview clocks.
    */
@@ -10245,10 +10273,18 @@ export interface AgentRoomMember {
   unavailable?: boolean;
   addedAt?: number | null;
   avatarId?: string | null;
+  /**
+   * Set on a check of a scheduled plan. All checks of one plan share one place in the roster.
+   */
+  plan?: AgentRoomMemberPlan | null;
 }
 export interface AgentRoomSharedRoom {
   sessionId: string;
   title: string;
+}
+export interface AgentRoomMemberPlan {
+  id: string;
+  checkedAt: number;
 }
 export interface AgentHistorySearch {
   sessionId: string;
@@ -10274,6 +10310,14 @@ export interface AgentHistorySearch {
    */
   wholeWord: boolean;
   includeInternal: boolean;
+  /**
+   * Optional allow-list of canonical fields to match during backend pagination.
+   */
+  fields?: SourceField[] | null;
+  /**
+   * Optional chat projection filter so in-conversation find only returns rows visible in chat.
+   */
+  chatMode?: AgentHistorySearchChatMode | null;
 }
 export interface AgentHistoryMatch {
   order: HistoryOrder;

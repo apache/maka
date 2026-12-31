@@ -37,7 +37,7 @@ import {
 } from '../app/screens/chats/chatListSelection.ts';
 
 import {
-  agentLookupInput,
+  lookupInput,
   chatTabMembership,
   catalogInput,
   catalogWatchGate,
@@ -45,7 +45,7 @@ import {
   mergeUnreadRows,
   readConfirmation,
   unreadCatalogReady,
-  isUnreadProjectSession,
+  isUnreadChat,
   roomRemovalPlan,
 } from '../app/state/sessionCatalogCore.ts';
 
@@ -80,7 +80,14 @@ const child = row('a', 'child', { parentSessionId: 'shared' });
 const archived = row('b', 'archived', { archived: true });
 
 test('waiting is shown on the room in All and on the dedicated member in Pending', () => {
-  const member = { kind: 'agent', activity: 'waiting', archived: false, hasUnread: true } as const;
+  const member = {
+    id: 'member',
+    pinned: false,
+    kind: 'agent',
+    activity: 'waiting',
+    archived: false,
+    hasUnread: true,
+  } as const;
   for (const homeRoom of [
     { kind: 'local', roomSessionId: 'room' },
     { kind: 'joined', membershipId: 'guest' },
@@ -108,8 +115,53 @@ test('waiting is shown on the room in All and on the dedicated member in Pending
   });
 });
 
+test('only visible chats contribute to the unread tab and project dot', () => {
+  const chat = {
+    kind: 'agent',
+    pinned: false,
+    activity: 'idle',
+    archived: false,
+    hasUnread: true,
+  } as const;
+  const member = { ...chat, homeRoom: { kind: 'local', roomSessionId: 'room' } } as const;
+  const rows = [
+    { ...member, id: 'member' },
+    { ...chat, id: 'chat' },
+    { ...chat, id: 'room', kind: 'room', unreadCount: 2 },
+    { ...chat, id: 'archived', archived: true },
+    { ...chat, id: 'historical', bakaChat: false },
+  ] as const;
+  const unread = rows.filter((row) => chatTabMembership(row, true).unread);
+  assert.deepEqual(
+    unread.map((row) => row.id),
+    ['chat', 'room'],
+  );
+  assert.deepEqual(
+    rows.filter((row) => row.kind === 'agent' && isUnreadChat(row)).map((row) => row.id),
+    ['chat'],
+  );
+});
+
+test('Chats and search keep Baka work out until the host gives the user the conversation', () => {
+  const child = { ...row('a', 'worker').session, parentSessionId: 'baka', hasUnread: true };
+  for (const searching of [false, true]) {
+    for (const activity of ['working', 'idle'] as const) {
+      const worker = { ...child, activity };
+      assert.equal(chatTabMembership(worker, searching, 'baka').all, false);
+      assert.equal(
+        chatTabMembership({ ...worker, bakaChat: false }, searching, 'replacement').unread,
+        false,
+      );
+      assert.equal(chatTabMembership({ ...worker, bakaChat: true }, searching, 'baka').all, true);
+    }
+  }
+  assert.equal(chatTabMembership({ ...child, archived: true }, false, 'baka').all, true);
+});
+
 test('an individually archived room agent remains visible for restore without a search', () => {
   const member = {
+    id: 'member',
+    pinned: false,
     kind: 'agent',
     activity: 'idle',
     homeRoom: { kind: 'local', roomSessionId: 'room' },
@@ -127,8 +179,8 @@ test('search and Pending can surface a room agent without duplicating an already
   assert.equal(catalogInput('all').rootsOnly, true);
   assert.equal(catalogInput('active_or_unread').rootsOnly, true);
   assert.equal(catalogInput('needs_you').rootsOnly, false);
-  assert.equal(agentLookupInput('Agent').rootsOnly, false);
-  assert.equal(agentLookupInput('Agent').titleQuery, 'Agent');
+  assert.equal(lookupInput('agent', 'Agent').rootsOnly, false);
+  assert.equal(lookupInput('agent', 'Agent').titleQuery, 'Agent');
   const matches = includeRoomAgents(roots, [row('a', 'agent', { activity: 'waiting' }), waiting]);
   assert.deepEqual(matches, [room, promoted, waiting]);
   assert.deepEqual(roots, [room, promoted]);
@@ -490,7 +542,7 @@ test('unread project groups exclude read sessions without losing the Pending cou
   const unread = item('unread', '/unread', true, 'idle');
   const rows = mergeUnreadRows([pending, readInProject], new Map([['a', [unread]]]));
   const projectRows = rows
-    .filter(({ session }) => isUnreadProjectSession(session))
+    .filter(({ session }) => isUnreadChat(session))
     .map(({ rootId, session }) => ({
       ref: { rootId, sessionId: session.id, kind: session.kind },
       session,
@@ -503,8 +555,11 @@ test('unread project groups exclude read sessions without losing the Pending cou
     [['/unread', ['unread']]],
   );
   assert.equal(rows.filter(({ session }) => chatTabMembership(session, false).attention).length, 1);
-  assert.equal(isUnreadProjectSession({ hasUnread: true, archived: true }), false);
-  assert.equal(isUnreadProjectSession({ hasUnread: true, homeRoom: {} }), false);
+  assert.equal(isUnreadChat({ ...unread.session, archived: true }), false);
+  assert.equal(
+    isUnreadChat({ ...unread.session, homeRoom: { kind: 'local', roomSessionId: 'room' } }),
+    false,
+  );
 });
 
 test('agentless cached unread rows are not submitted while online agents remain writable', () => {

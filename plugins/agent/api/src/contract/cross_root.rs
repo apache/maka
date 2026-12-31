@@ -39,6 +39,8 @@ pub struct WorkSnapshot {
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkUpdate {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<WorkerAnswer>,
     pub manager_session_id: String,
     pub binding_id: uuid::Uuid,
     pub version: u64,
@@ -54,9 +56,38 @@ pub struct WorkUpdate {
     deny_unknown_fields
 )]
 pub enum WorkBinding {
+    DeliverySupport,
     Bind,
     Unbind { binding_id: uuid::Uuid },
     MarkRead { binding_id: uuid::Uuid, run: RunId },
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkerDelivery {
+    pub binding_id: uuid::Uuid,
+    pub authorization: String,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkerAnswer {
+    pub original_op_id: uuid::Uuid,
+    pub run_id: RunId,
+    pub outcome: WorkerOutcome,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkerOutcome {
+    Deliver {
+        text: String,
+        row: maka_agent_facts::history::HistoryRowAddress,
+        through: u64,
+    },
+    Review {
+        terminal: Terminal,
+    },
 }
 
 pub const ENDPOINT: &str = "agent";
@@ -120,6 +151,8 @@ pub enum Action {
         update: Box<WorkUpdate>,
     },
     Send {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_delivery: Option<WorkerDelivery>,
         input: Box<SessionSendInput>,
         caller: Option<ExecutionIdentity>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

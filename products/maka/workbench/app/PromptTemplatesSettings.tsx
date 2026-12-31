@@ -19,7 +19,7 @@
 
 import { effect, platform, signal, Text, untracked, View } from 'nsh';
 import type { GeneralSettingsOwner } from './generalSettingsState';
-import { Icon } from './Icon';
+import { FONT_WEIGHTS, Pill, useResolvedTheme } from '@maka-agent/ui';
 import { tr } from './locale';
 import { LoadingIndicator } from './Loading';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
@@ -48,7 +48,6 @@ import {
   SettingsSwitch,
 } from './SettingsPage';
 import { errorText, renderText } from './text';
-import { C, captionTextStyle, fontSizes, fontWeights, lineWidth, PILL, radius } from './ui';
 
 type TemplateDraft = {
   id: string | null;
@@ -70,6 +69,7 @@ export function PromptTemplatesSettings(props: {
   reservedSlashTriggers: () => ReadonlySet<string>;
   createTrigger?: () => number;
 }) {
+  const theme = () => useResolvedTheme();
   const query = signal('');
   const editor = signal<TemplateDraft | null>(null);
   const deleting = signal<PromptTemplate | null>(null);
@@ -314,27 +314,16 @@ export function PromptTemplatesSettings(props: {
                     }
                     trailing={
                       <If when={item().pinAction != null}>
-                        <View
-                          style={{
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            gap: 4,
-                            paddingHorizontal: 7,
-                            paddingVertical: 2,
-                            borderRadius: radius(PILL),
-                            backgroundColor: C.cardRaised,
-                            borderWidth: lineWidth(),
-                            borderColor: C.lineSoft,
-                            flexShrink: 0,
-                          }}
-                        >
-                          <Icon name="pin" size={11} color={C.accentText} />
-                          <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                            {item().pinAction === 'insert'
+                        <Pill
+                          icon="pin"
+                          size="sm"
+                          surface="group"
+                          label={
+                            item().pinAction === 'insert'
                               ? tr('Pinned · Insert')
-                              : tr('Pinned · Send')}
-                          </Text>
-                        </View>
+                              : tr('Pinned · Send')
+                          }
+                        />
                       </If>
                     }
                     accessibilityLabel={tr('Edit /{name}', { name: item().name })}
@@ -386,9 +375,9 @@ export function PromptTemplatesSettings(props: {
           <View style={{ flex: 1, minHeight: 160, gap: 8 }}>
             <Text
               style={{
-                color: C.secondary,
-                fontSize: fontSizes.secondary,
-                fontWeight: fontWeights.medium,
+                color: theme().surfaces.modal.foregrounds.secondary,
+                fontSize: theme().typography.fontSizes.secondary,
+                fontWeight: FONT_WEIGHTS.medium,
               }}
             >
               {tr('Prompt')}
@@ -424,7 +413,7 @@ export function PromptTemplatesSettings(props: {
             </If>
           </SettingsSection>
           <If when={saveError() !== null}>
-            <SettingsProblem message={saveError() ?? undefined} />
+            <SettingsProblem message={saveError() ?? undefined} surface="modal" />
           </If>
           <DialogFooter>
             <If when={Boolean(editor()?.id)}>

@@ -24,7 +24,7 @@ import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import { providerLabel } from './settingsLabels';
 import { SettingsButton, SettingsRow, SettingsSection } from './SettingsPage';
-import { C, fontWeights, fontSizes } from './ui';
+import { FONT_SIZES, FONT_WEIGHTS, useResolvedTheme } from '@maka-agent/ui';
 
 export function ConnectionLogin(props: { owner: ModelSettingsOwner; disabled: boolean }) {
   const owner = props.owner;
@@ -97,10 +97,10 @@ export function ConnectionLogin(props: { owner: ModelSettingsOwner; disabled: bo
                 <Text
                   style={[
                     {
-                      color: C.text,
-                      fontSize: fontSizes.title,
+                      color: useResolvedTheme().surfaces.group.foregrounds.text,
+                      fontSize: FONT_SIZES.title,
                       lineHeight: 24,
-                      fontWeight: fontWeights.medium,
+                      fontWeight: FONT_WEIGHTS.medium,
                       fontFamily: 'monospace',
                     },
                     { userSelect: 'text' },

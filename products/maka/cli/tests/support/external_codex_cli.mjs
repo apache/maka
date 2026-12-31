@@ -334,7 +334,7 @@ async function initializeTools() {
   await rpc('notifications/initialized', {});
   const tools = await rpc('tools/list', {}, 102);
   const names = tools.tools.map((tool) => tool.name);
-  const baka = antigravity && existsSync('expect-baka-tools');
+  const baka = existsSync('expect-baka-tools');
   if (
     !names.includes('exec') ||
     !names.includes('wait') ||
@@ -512,6 +512,22 @@ async function acp(id, method, params) {
       );
       return job.label === 'ACP-nested' ? nested : Promise.all([nested, exec(hold)]);
     }
+    if (job.label === 'ACP-baka-nudge') {
+      const sleep = (messageId, text) =>
+        rpc(
+          'tools/call',
+          {
+            name: 'sleep',
+            arguments: { reply: { messageId, messages: [{ text }] } },
+          },
+          callId++,
+        );
+      const first = await sleep('nudge-first', '好的，我马上开 worker 检查。');
+      await record('first_sleep', { result: first });
+      const second = await sleep('nudge-second', '本轮已结束，等待下次定时检查。');
+      await record('second_sleep', { result: second });
+      return reply(id, { stopReason: 'end_turn' });
+    }
     if (
       [
         'ACP-baka-choice',
@@ -687,6 +703,16 @@ async function acp(id, method, params) {
         });
       `);
       await record('history_read', { thread, historyUri, ...readReport });
+      return reply(id, { stopReason: 'end_turn' });
+    }
+    if (job.label === 'ACP-history-skip-read') {
+      const match = text.match(/maka:\/\/runtime\/external-history\/[0-9a-f-]+/);
+      if (!match)
+        throw Error('Missing external-history resource URI in ACP prompt: ' + text.slice(0, 300));
+      await record('history_skip_read', {
+        thread,
+        historyUri: match[0],
+      });
       return reply(id, { stopReason: 'end_turn' });
     }
     if (job.label === 'ACP-history-after-confirmed') {
@@ -993,7 +1019,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         if (turn || params.threadId !== thread) throw Error('Duplicate or wrong turn');
         const text = params.input.find((part) => part.type === 'text').text;
         job = submittedJob(text);
-        if (!['A', 'B', 'C', 'D', 'E', 'F', 'lost-wait'].includes(job.label))
+        if (
+          !['A', 'B', 'C', 'D', 'E', 'F', 'lost-wait', 'Baka-sleep', 'Baka-sleep-empty'].includes(
+            job.label,
+          )
+        )
           throw Error('Unknown test scenario');
         turn = randomUUID();
         await reply(id, { turn: { id: turn } });
@@ -1017,6 +1047,27 @@ createInterface({ input: process.stdin }).on('line', (line) => {
           item: { type: 'agentMessage', id: 'answer-' + turn, text: checkpoint },
         });
         await record('ready', { thread, turn, checkpoint, text });
+        if (job.label === 'Baka-sleep') {
+          await initializeTools();
+          const result = await callTool('sleep', {
+            reply: { messageId: 'baka-codex-sleep', messages: [{ text: 'All done.' }] },
+          });
+          await record('slept', { text: result.content[0].text });
+          return terminal('completed');
+        }
+        if (job.label === 'Baka-sleep-empty') {
+          await initializeTools();
+          const result = await callTool('sleep', {
+            reply: { messageId: 'baka-codex-sleep-empty', messages: [{ text: 'All done.' }] },
+          });
+          await record('slept', { text: result.content[0].text });
+          await event('item/started', {
+            threadId: thread,
+            turnId: turn,
+            item: { type: 'agentMessage', id: 'msg-empty-' + turn, text: '' },
+          });
+          return;
+        }
         return;
       }
       if (method === 'turn/interrupt') {

@@ -34,6 +34,7 @@ struct DictationHostState {
     revision: u64,
     include_loopback_choice: bool,
     include_openai_choice: bool,
+    created_openai_choice: bool,
     include_proprietary_choices: bool,
     fail_connections_query: bool,
     created_connection_credential_configured: bool,
@@ -44,6 +45,9 @@ struct DictationHostState {
     language: Option<String>,
     prompt: Option<String>,
     target_is_local: bool,
+    target_local_model_id: Option<String>,
+    qwen3_acceleration: Option<String>,
+    ort_not_installed: bool,
     polish_enabled: bool,
     polish_connection_id: Option<String>,
     polish_model_id: Option<String>,
@@ -260,7 +264,7 @@ impl DictationTestHost {
                         "OpenAI"
                     },
                     "customEndpoint": is_compat,
-                    "anonymous": false,
+                    "anonymous": true,
                     "authentication": [{ "id": "api-key", "label": "API Key", "interactive": false }],
                     "configurationSchema": {
                         "type": "object",
@@ -339,15 +343,192 @@ impl DictationTestHost {
                 }
             }));
         }
-        if endpoint == "settings" && method == "voiceAssets" {
+        if endpoint == "settings" && (method == "voiceAssets" || method == "voiceAssetsStatus") {
+            let state = self.state.lock().unwrap();
+            let model_id = state
+                .target_local_model_id
+                .as_deref()
+                .unwrap_or("whisper-base-int8");
+            let ort_missing = state.ort_not_installed;
             return Ok(json!({
-                "localAsr": {
-                    "ready": true,
-                    "blockedReason": null,
-                    "engine": "whisper",
-                    "modelId": "whisper-base-int8"
+                "assetsDir": "/tmp/maka-voice-assets",
+                "totalDiskBytes": 160_609_290u64,
+                "installedBytes": 160_609_290u64,
+                "stagingBytes": 0u64,
+                "ortRuntime": if ort_missing {
+                    json!({
+                        "state": "missing",
+                        "ready": false,
+                        "loaded": false,
+                        "source": "missing",
+                        "managedAssetId": "onnxruntime",
+                        "detail": "ONNX Runtime library is not installed"
+                    })
+                } else {
+                    json!({
+                        "state": "configured",
+                        "ready": true,
+                        "loaded": false,
+                        "source": "asset",
+                        "managedAssetId": "onnxruntime",
+                        "detail": null
+                    })
                 },
-                "assets": []
+                "localAsr": {
+                    "ready": !ort_missing,
+                    "assetsReady": true,
+                    "ortReady": !ort_missing,
+                    "blockedReason": if ort_missing { json!("local_runtime_missing") } else { Value::Null },
+                    "detail": null,
+                    "engine": "whisper",
+                    "modelId": model_id
+                },
+                "qwen3Acceleration": state.qwen3_acceleration,
+                "assets": [
+                    {
+                        "id": "whisper-base-int8-encoder",
+                        "kind": "asr_model",
+                        "displayName": "Whisper Base INT8 Encoder",
+                        "version": "openai-whisper-base-int8-bb53ee20",
+                        "license": "MIT",
+                        "expectedBytes": 29_120_534u64,
+                        "installedBytes": 29_120_534u64,
+                        "downloadedBytes": 29_120_534u64,
+                        "state": "installed",
+                        "verified": true,
+                        "error": null
+                    },
+                    {
+                        "id": "whisper-base-int8-decoder",
+                        "kind": "asr_model",
+                        "displayName": "Whisper Base INT8 Decoder",
+                        "version": "openai-whisper-base-int8-bb53ee20",
+                        "license": "MIT",
+                        "expectedBytes": 130_672_026u64,
+                        "installedBytes": 130_672_026u64,
+                        "downloadedBytes": 130_672_026u64,
+                        "state": "installed",
+                        "verified": true,
+                        "error": null
+                    },
+                    {
+                        "id": "whisper-base-int8-tokens",
+                        "kind": "asr_model",
+                        "displayName": "Whisper Base Tokens",
+                        "version": "openai-whisper-base-int8-bb53ee20",
+                        "license": "MIT",
+                        "expectedBytes": 816_730u64,
+                        "installedBytes": 816_730u64,
+                        "downloadedBytes": 816_730u64,
+                        "state": "installed",
+                        "verified": true,
+                        "error": null
+                    },
+                    {
+                        "id": "whisper-small-int8-encoder",
+                        "kind": "asr_model",
+                        "displayName": "Whisper Small INT8 Encoder",
+                        "version": "openai-whisper-small-int8-8f3c18b3",
+                        "license": "MIT",
+                        "expectedBytes": 112_442_483u64,
+                        "installedBytes": 0u64,
+                        "downloadedBytes": 0u64,
+                        "state": "not_installed",
+                        "verified": false,
+                        "error": null
+                    },
+                    {
+                        "id": "whisper-small-int8-decoder",
+                        "kind": "asr_model",
+                        "displayName": "Whisper Small INT8 Decoder",
+                        "version": "openai-whisper-small-int8-8f3c18b3",
+                        "license": "MIT",
+                        "expectedBytes": 262_226_114u64,
+                        "installedBytes": 0u64,
+                        "downloadedBytes": 0u64,
+                        "state": "not_installed",
+                        "verified": false,
+                        "error": null
+                    },
+                    {
+                        "id": "whisper-small-int8-tokens",
+                        "kind": "asr_model",
+                        "displayName": "Whisper Small Tokens",
+                        "version": "openai-whisper-small-int8-8f3c18b3",
+                        "license": "MIT",
+                        "expectedBytes": 816_730u64,
+                        "installedBytes": 0u64,
+                        "downloadedBytes": 0u64,
+                        "state": "not_installed",
+                        "verified": false,
+                        "error": null
+                    },
+                    {
+                        "id": "qwen3-asr-0.6b-config",
+                        "kind": "asr_model",
+                        "displayName": "Qwen3-ASR 0.6B Config",
+                        "version": "qwen3-asr-0.6b-5eb14417",
+                        "license": "Apache-2.0",
+                        "expectedBytes": 2_255u64,
+                        "installedBytes": 0u64,
+                        "downloadedBytes": 0u64,
+                        "state": "not_installed",
+                        "verified": false,
+                        "error": null
+                    },
+                    {
+                        "id": "qwen3-asr-0.6b-vocab",
+                        "kind": "asr_model",
+                        "displayName": "Qwen3-ASR 0.6B Vocab",
+                        "version": "qwen3-asr-0.6b-5eb14417",
+                        "license": "Apache-2.0",
+                        "expectedBytes": 2_776_833u64,
+                        "installedBytes": 0u64,
+                        "downloadedBytes": 0u64,
+                        "state": "not_installed",
+                        "verified": false,
+                        "error": null
+                    },
+                    {
+                        "id": "qwen3-asr-0.6b-merges",
+                        "kind": "asr_model",
+                        "displayName": "Qwen3-ASR 0.6B Merges",
+                        "version": "qwen3-asr-0.6b-5eb14417",
+                        "license": "Apache-2.0",
+                        "expectedBytes": 1_671_853u64,
+                        "installedBytes": 0u64,
+                        "downloadedBytes": 0u64,
+                        "state": "not_installed",
+                        "verified": false,
+                        "error": null
+                    },
+                    {
+                        "id": "qwen3-asr-0.6b-weights",
+                        "kind": "asr_model",
+                        "displayName": "Qwen3-ASR 0.6B Weights",
+                        "version": "qwen3-asr-0.6b-5eb14417",
+                        "license": "Apache-2.0",
+                        "expectedBytes": 1_876_091_704u64,
+                        "installedBytes": 0u64,
+                        "downloadedBytes": 0u64,
+                        "state": "not_installed",
+                        "verified": false,
+                        "error": null
+                    },
+                    {
+                        "id": "onnxruntime",
+                        "kind": "onnx_runtime",
+                        "displayName": "ONNX Runtime",
+                        "version": "1.22.0",
+                        "license": "MIT",
+                        "expectedBytes": 18_000_000u64,
+                        "installedBytes": if ort_missing { 0u64 } else { 18_000_000u64 },
+                        "downloadedBytes": if ort_missing { 0u64 } else { 18_000_000u64 },
+                        "state": if ort_missing { "not_installed" } else { "installed" },
+                        "verified": !ort_missing,
+                        "error": null
+                    }
+                ]
             }));
         }
         if endpoint == "settings" && method == "dictationStatus" {
@@ -392,6 +573,8 @@ impl DictationTestHost {
             }
 
             if state.include_openai_choice {
+                let has_credential =
+                    !state.created_openai_choice || state.created_connection_credential_configured;
                 choices.push(json!({
                     "name": "OpenAI",
                     "providerName": "openai",
@@ -401,10 +584,10 @@ impl DictationTestHost {
                     "defaultModel": "gpt-4o-mini-transcribe",
                     "audioDestination": "remote_endpoint",
                     "endpointHost": "api.openai.com",
-                    "hasCredential": true,
+                    "hasCredential": has_credential,
                     "apiKeyRequired": true,
-                    "ready": true,
-                    "blockedReason": null
+                    "ready": has_credential,
+                    "blockedReason": if has_credential { Value::Null } else { json!("missing_credential") }
                 }));
             }
 
@@ -533,11 +716,14 @@ impl DictationTestHost {
                 })
             };
 
+            let local_model_id = state
+                .target_local_model_id
+                .as_deref()
+                .unwrap_or("whisper-base-int8");
             let target_json = if state.target_is_local {
                 json!({
                     "kind": "local_native",
-                    "engine": "whisper",
-                    "model": "whisper-base-int8"
+                    "modelId": local_model_id
                 })
             } else {
                 json!({
@@ -596,9 +782,11 @@ impl DictationTestHost {
                 "localNative": if state.target_is_local {
                     json!({
                         "ready": true,
+                        "assetsReady": true,
+                        "ortReady": true,
                         "blockedReason": null,
-                        "engine": "whisper",
-                        "modelId": "whisper-base-int8"
+                        "detail": null,
+                        "modelId": local_model_id
                     })
                 } else {
                     Value::Null
@@ -631,6 +819,7 @@ impl DictationTestHost {
                 "conn-local"
             } else {
                 state.include_openai_choice = true;
+                state.created_openai_choice = true;
                 "conn-openai"
             };
             return Ok(json!({
@@ -700,16 +889,27 @@ impl DictationTestHost {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if let Some(target) = value.get("target") {
-                if let Some(id) = target.get("connectionId").and_then(Value::as_str) {
-                    state.target_connection_id = id.to_owned();
+                if target.get("kind").and_then(Value::as_str) == Some("local_native") {
+                    state.target_is_local = true;
+                    state.target_local_model_id = target
+                        .get("modelId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                } else {
+                    if target.get("kind").and_then(Value::as_str) == Some("connection") {
+                        state.target_is_local = false;
+                    }
+                    if let Some(id) = target.get("connectionId").and_then(Value::as_str) {
+                        state.target_connection_id = id.to_owned();
+                    }
+                    if let Some(proto) = target.get("protocol").and_then(Value::as_str) {
+                        state.target_protocol = proto.to_owned();
+                    }
+                    state.target_model = target
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
                 }
-                if let Some(proto) = target.get("protocol").and_then(Value::as_str) {
-                    state.target_protocol = proto.to_owned();
-                }
-                state.target_model = target
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
             }
             state.language = value
                 .get("language")
@@ -1104,6 +1304,38 @@ fn quick_tools_add_connection_saves_cloud_with_key_and_selects_it() {
     let final_state = state.lock().unwrap();
     assert_eq!(final_state.target_connection_id, "conn-openai");
     assert!(final_state.created_connection_credential_configured);
+}
+
+#[test]
+fn quick_tools_add_connection_without_key_keeps_existing_working_dictation_target() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("quick-cloud-nokey:".into()),
+        revision: 1,
+        include_openai_choice: false,
+        target_connection_id: "conn-ds".into(),
+        target_protocol: "deepseek_tools_asr".into(),
+        ..Default::default()
+    }));
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Add a connection").unwrap();
+
+    app.press("text:Add a connection").unwrap();
+    app.wait_for("text:OpenAI").unwrap();
+    app.press("text:OpenAI").unwrap();
+    app.wait_for("label:API key").unwrap();
+    // Save official cloud connection with empty API key.
+    app.press("role:button[Save connection]").unwrap();
+
+    // Returns to Quick Tools Dictation without overwriting the working DeepSeek target.
+    app.wait_for("text:quick-title:Dictation").unwrap();
+    app.wait_for("text:Cloud · api.deepseek.com").unwrap();
+    let final_state = state.lock().unwrap();
+    assert_eq!(final_state.target_connection_id, "conn-ds");
+    assert_eq!(final_state.revision, 1);
+    assert!(final_state.include_openai_choice);
+    assert!(!final_state.created_connection_credential_configured);
 }
 
 #[test]
@@ -1538,4 +1770,154 @@ fn dictation_polish_disabled_selected_model_refresh_downgrades_dropdown_and_call
         .unwrap();
     app.wait_for("text:· Unavailable").unwrap();
     assert!(!app.shows("GPT-4o mini"));
+}
+
+#[test]
+fn dictation_settings_distinguishes_qwen3_metal_gpu_and_cross_platform_cpu_modes() {
+    // 1. Apple Silicon Metal GPU view
+    let metal_state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("qwen3-metal-ui:".into()),
+        revision: 1,
+        target_is_local: true,
+        target_local_model_id: Some("qwen3-asr-0.6b-q8".into()),
+        qwen3_acceleration: Some("metal".into()),
+        ..Default::default()
+    }));
+    let mut metal_app = dictation_settings_app(metal_state);
+    metal_app.wait_for("text:Enable dictation").unwrap();
+    metal_app.press("role:switch[Enable dictation]").unwrap();
+    metal_app
+        .wait_for("text:Qwen3-ASR 0.6B (Apple Silicon GPU · High quality)")
+        .unwrap();
+    metal_app
+        .wait_for("text:High-quality offline recognition accelerated by Apple Silicon Metal GPU.")
+        .unwrap();
+    metal_app
+        .wait_for(
+            "text:Apple Silicon Metal GPU (~1.75 GB download, ~950 MB on disk) · Not installed",
+        )
+        .unwrap();
+
+    // 2. Cross-platform CPU view (Windows / Linux / Intel Mac)
+    let cpu_state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("qwen3-cpu-ui:".into()),
+        revision: 1,
+        target_is_local: true,
+        target_local_model_id: Some("qwen3-asr-0.6b-q8".into()),
+        qwen3_acceleration: Some("cpu".into()),
+        ..Default::default()
+    }));
+    let mut cpu_app = dictation_settings_app_for_os(cpu_state, Os::Windows);
+    cpu_app.wait_for("text:Enable dictation").unwrap();
+    cpu_app.press("role:switch[Enable dictation]").unwrap();
+    cpu_app
+        .wait_for("text:Qwen3-ASR 0.6B (CPU · High quality, slower)")
+        .unwrap();
+    cpu_app
+        .wait_for(
+            "text:High-quality cross-platform CPU offline recognition. Slower on CPU; 8+ cores recommended.",
+        )
+        .unwrap();
+    cpu_app
+        .wait_for(
+            "text:Cross-platform CPU (~1.75 GB download, ~950 MB on disk · slower, 8+ cores recommended) · Not installed",
+        )
+        .unwrap();
+}
+
+#[test]
+fn dictation_on_device_whisper_small_tier_selects_and_displays_assets_and_ort() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("whisper-small-tier-test:".into()),
+        revision: 1,
+        target_is_local: true,
+        target_local_model_id: Some("whisper-base-int8".into()),
+        ..Default::default()
+    }));
+
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Whisper Base (CPU · Fast)").unwrap();
+    app.wait_for("text:Whisper Base (INT8)").unwrap();
+    app.wait_for("text:Whisper Small (INT8)").unwrap();
+    app.wait_for("text:Qwen3-ASR 0.6B (Q8_0)").unwrap();
+    let rendered_texts = app.screen().texts();
+    assert!(
+        !rendered_texts
+            .iter()
+            .any(|text| text.contains("Apache-2.0") || text.contains("MIT"))
+    );
+    app.wait_for("text:ONNX Runtime").unwrap();
+
+    // Select the balanced high-quality Whisper Small INT8 tier.
+    app.press("label:Local model").unwrap();
+    app.wait_for("text:Whisper Small (CPU · Balanced quality)")
+        .unwrap();
+    app.press("text:Whisper Small (CPU · Balanced quality)")
+        .unwrap();
+
+    app.wait_for(
+        "text:Balanced high-quality cross-platform CPU offline recognition via ONNX Runtime, better for Chinese and English mixed speech.",
+    )
+    .unwrap();
+    assert_eq!(
+        state.lock().unwrap().target_local_model_id.as_deref(),
+        Some("whisper-small-int8")
+    );
+    // ONNX Runtime row must remain visible for Whisper Small (same ORT backend as Whisper Base).
+    assert!(app.shows("ONNX Runtime"));
+}
+
+#[test]
+fn dictation_on_device_whisper_small_shows_ort_install_entry_when_ort_missing() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("whisper-small-ort-missing-test:".into()),
+        revision: 1,
+        target_is_local: true,
+        target_local_model_id: Some("whisper-small-int8".into()),
+        ort_not_installed: true,
+        ..Default::default()
+    }));
+
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Whisper Small (CPU · Balanced quality)")
+        .unwrap();
+    // Even when ONNX Runtime is missing/unconfigured, selecting Whisper Small must keep
+    // the ONNX Runtime row and its Install entry visible (verifying isOnnxWhisperModelId).
+    app.wait_for("text:ONNX Runtime").unwrap();
+    app.wait_for(
+        "text:Not installed · Install the platform ONNX Runtime library or set ORT_DYLIB_PATH.",
+    )
+    .unwrap();
+    assert!(app.shows("Install"));
+}
+
+#[test]
+fn download_local_model_cta_navigates_to_connections_and_highlights_builtin_local_models_anchor() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("download-local-anchor-test:".into()),
+        revision: 1,
+        target_is_local: true,
+        target_local_model_id: Some("qwen3-asr-0.6b-q8".into()),
+        polish_enabled: true,
+        polish_target_connection_name: Some("OpenAI".into()),
+        polish_target_is_loopback: false,
+        ..Default::default()
+    }));
+
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Post-processing").unwrap();
+    app.wait_for("role:button[Download local model]").unwrap();
+
+    // Clicking "Download local model" navigates to Settings -> Models (connections)
+    // and activates the #builtin-local-models SettingsAnchor scroll & highlight ring.
+    app.press("role:button[Download local model]").unwrap();
+    app.wait_for("text:Built-in Local Models").unwrap();
+    app.wait_for("id:settings-highlight-builtin-local-models")
+        .unwrap();
 }

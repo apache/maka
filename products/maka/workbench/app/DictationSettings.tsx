@@ -24,6 +24,10 @@ import type {
   SettingsModelChoice,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { BrandIcon } from './BrandIcon';
+import {
+  resolveBuiltinLocalPolishNoticeKind,
+  resolveLocalDictationPolishAction,
+} from './builtinLocalModelsCore';
 import { DictationMicrophoneSelect } from './DictationMicrophoneSelect';
 import {
   dictationPreferences as dictation,
@@ -36,9 +40,17 @@ import {
   DEFAULT_LOCAL_VOICE_MODEL_ID,
   defaultLanguagePlaceholder,
   hasQwen3AsrAssets,
+  isOnnxWhisperModelId,
   QWEN3_ASR_BUNDLE_IDS,
   QWEN3_ASR_LOCAL_VOICE_MODEL_ID,
+  qwen3AssetDescriptionKey,
+  qwen3ModelDescriptionKey,
+  qwen3ModelOptionTitleKey,
+  resolveQwen3Acceleration,
   selectedLocalVoiceModelId,
+  WHISPER_BASE_BUNDLE_IDS,
+  WHISPER_SMALL_BUNDLE_IDS,
+  WHISPER_SMALL_LOCAL_VOICE_MODEL_ID,
   defaultModelPlaceholder,
   encodePolishModelChoice,
   hasRelevantLoopback,
@@ -89,13 +101,7 @@ import {
   SettingsSwitch,
   SettingsTextArea,
 } from './SettingsPage';
-import { C, fontSizes } from './ui';
-
-const WHISPER_BUNDLE_IDS = [
-  'whisper-base-int8-encoder',
-  'whisper-base-int8-decoder',
-  'whisper-base-int8-tokens',
-] as const;
+import { resolveSurfaceStatusForeground, useResolvedTheme } from '@maka-agent/ui';
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -180,7 +186,11 @@ export function createDictationDraft() {
       };
       const wasDirty =
         isTextDraftDirty(
-          { model: untracked(model), language: untracked(language), prompt: untracked(prompt) },
+          {
+            model: untracked(model),
+            language: untracked(language),
+            prompt: untracked(prompt),
+          },
           prevParsed,
         ) ||
         (isPolishEnabled() &&
@@ -281,7 +291,7 @@ export type DictationDraft = ReturnType<typeof createDictationDraft>;
 
 const voiceAssetsRegistrySymbol = Symbol.for('maka.dictation.voiceAssets');
 
-function getSharedVoiceAssetsController(): VoiceAssetsController {
+export function getSharedVoiceAssetsController(): VoiceAssetsController {
   const globals = globalThis as Record<symbol, Map<string, VoiceAssetsController> | undefined>;
   const registry = (globals[voiceAssetsRegistrySymbol] ??= new Map());
   const rootKey = host.rootId || 'local';
@@ -307,8 +317,10 @@ export function DictationSettings(props: {
   operations?: SettingsOperations;
   voiceAssets?: VoiceAssetsController;
   addConnection?: () => void;
+  openBuiltinLocalModels?: () => void;
   managedLifecycle?: boolean;
 }): JSX.Element {
+  const theme = () => useResolvedTheme();
   const draft = props.draft ?? createDictationDraft();
   const operations = props.operations ?? createSettingsOperations(createHost(uiHost));
   const advancedOpen = signal(false);
@@ -448,6 +460,7 @@ export function DictationSettings(props: {
 
   const selectedLocalModelId = () => selectedLocalVoiceModelId(policy().target);
   const qwen3Supported = () => hasQwen3AsrAssets(voiceAssets());
+  const qwen3Acceleration = () => resolveQwen3Acceleration(voiceAssets());
 
   const localModelChoices = () => {
     const list = [
@@ -455,20 +468,32 @@ export function DictationSettings(props: {
         value: DEFAULT_LOCAL_VOICE_MODEL_ID,
         title: tr('Whisper Base (CPU · Fast)'),
       },
+      {
+        value: WHISPER_SMALL_LOCAL_VOICE_MODEL_ID,
+        title: tr('Whisper Small (CPU · Balanced quality)'),
+      },
     ];
     if (qwen3Supported() || selectedLocalModelId() === QWEN3_ASR_LOCAL_VOICE_MODEL_ID) {
       list.push({
         value: QWEN3_ASR_LOCAL_VOICE_MODEL_ID,
-        title: tr('Qwen3-ASR 0.6B (Apple Silicon GPU · High quality)'),
+        title: tr(qwen3ModelOptionTitleKey(qwen3Acceleration())),
       });
     }
     return list;
   };
 
-  const localModelDescription = () =>
-    selectedLocalModelId() === QWEN3_ASR_LOCAL_VOICE_MODEL_ID
-      ? tr('High-quality offline recognition accelerated by Apple Silicon Metal GPU.')
-      : tr('Fast cross-platform CPU offline recognition via ONNX Runtime.');
+  const localModelDescription = () => {
+    const modelId = selectedLocalModelId();
+    if (modelId === QWEN3_ASR_LOCAL_VOICE_MODEL_ID) {
+      return tr(qwen3ModelDescriptionKey(qwen3Acceleration()));
+    }
+    if (modelId === WHISPER_SMALL_LOCAL_VOICE_MODEL_ID) {
+      return tr(
+        'Balanced high-quality cross-platform CPU offline recognition via ONNX Runtime, better for Chinese and English mixed speech.',
+      );
+    }
+    return tr('Fast cross-platform CPU offline recognition via ONNX Runtime.');
+  };
 
   const blockedMessage = (): string | null => {
     if (isLocalMode()) {
@@ -494,7 +519,14 @@ export function DictationSettings(props: {
 
   const whisperGroup = (): SummarizedAssetGroup => {
     const items = (voiceAssets()?.assets ?? []).filter((item) =>
-      (WHISPER_BUNDLE_IDS as readonly string[]).includes(item.id),
+      (WHISPER_BASE_BUNDLE_IDS as readonly string[]).includes(item.id),
+    );
+    return summarizeVoiceAssetGroup(items);
+  };
+
+  const whisperSmallGroup = (): SummarizedAssetGroup => {
+    const items = (voiceAssets()?.assets ?? []).filter((item) =>
+      (WHISPER_SMALL_BUNDLE_IDS as readonly string[]).includes(item.id),
     );
     return summarizeVoiceAssetGroup(items);
   };
@@ -517,7 +549,7 @@ export function DictationSettings(props: {
   };
 
   const showOrtRuntimeRow = (): boolean => {
-    if (selectedLocalModelId() === DEFAULT_LOCAL_VOICE_MODEL_ID) return true;
+    if (isOnnxWhisperModelId(selectedLocalModelId())) return true;
     if (assetsController.installingId() === ONNX_RUNTIME_ASSET_ID) return true;
     if (ortGroup().state !== 'not_installed') return true;
     const rtState = voiceAssets()?.ortRuntime.state;
@@ -531,9 +563,13 @@ export function DictationSettings(props: {
       case 'installed':
         return group.verified
           ? tr('Verified · {size}', { size: formatBytes(group.installedBytes) })
-          : tr('Installed · {size}', { size: formatBytes(group.installedBytes) });
+          : tr('Installed · {size}', {
+              size: formatBytes(group.installedBytes),
+            });
       case 'partial':
-        return tr('Partially installed · {size}', { size: formatBytes(group.installedBytes) });
+        return tr('Partially installed · {size}', {
+          size: formatBytes(group.installedBytes),
+        });
       case 'corrupted':
         return group.installedBytes > 0
           ? tr('Corrupted') + ' · ' + formatBytes(group.installedBytes)
@@ -613,6 +649,12 @@ export function DictationSettings(props: {
     const add = props.addConnection;
     if (!add) return;
     draft.confirm.leave(add);
+  };
+
+  const openLocalModels = () => {
+    const open = props.openBuiltinLocalModels;
+    if (!open) return;
+    draft.confirm.leave(open);
   };
 
   const previewProvider = (): string | null =>
@@ -745,13 +787,61 @@ export function DictationSettings(props: {
     return match?.providerId ?? null;
   };
   const selectedPolishProvider = () => polishModelProviderForValue(selectedPolishModelValue());
-  const polishRoutingNotice = (): { tone: 'warning' | 'info'; message: string } | null => {
+  const polishRoutingNotice = (): {
+    tone: 'warning' | 'info';
+    message: string;
+    action?: { label: string; disabled?: boolean; onPress: () => void };
+  } | null => {
     if (!isLocalMode() || !polishPolicy().enabled) return null;
     const target = polishTarget();
+    const isFollowingDefault =
+      polishPolicy().connectionId === null || polishPolicy().modelId === null;
+    const localAction = resolveLocalDictationPolishAction({
+      isLocalMode: isLocalMode(),
+      polishEnabled: Boolean(polishPolicy().enabled),
+      polishTarget: target,
+      voiceAssetsStatus: assetsController.status(),
+      isFollowingDefault,
+    });
+    const resolvedAction =
+      localAction?.kind === 'use_installed'
+        ? {
+            label: tr('Use {model}', { model: localAction.displayName }),
+            disabled: busy(),
+            onPress: () =>
+              runPolicyWrite(async () => {
+                const outcome = await dictation.setPolishModel({
+                  connectionId: localAction.connectionId,
+                  modelId: localAction.modelId,
+                });
+                draft.adoptLocalDiscreteCommit(outcome);
+              }),
+          }
+        : localAction?.kind === 'download_local' && props.openBuiltinLocalModels
+          ? {
+              label: tr('Download local model'),
+              disabled: busy(),
+              onPress: openLocalModels,
+            }
+          : undefined;
     if (!target) {
       return {
         tone: 'info',
         message: tr('No polish model is available yet. Raw transcripts will be kept as-is.'),
+        action: resolvedAction,
+      };
+    }
+    if (target.isBuiltinLocal) {
+      const noticeKind = resolveBuiltinLocalPolishNoticeKind(localAction);
+      return {
+        tone: 'info',
+        message:
+          noticeKind === 'skipped_raw_fallback'
+            ? tr('No polish model is available yet. Raw transcripts will be kept as-is.')
+            : tr(
+                'Audio and transcript polishing both run locally on this device. Nothing leaves your machine.',
+              ),
+        action: resolvedAction,
       };
     }
     if (target.isLoopback) {
@@ -769,6 +859,7 @@ export function DictationSettings(props: {
         'Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.',
         { connection: target.connectionName },
       ),
+      action: resolvedAction,
     };
   };
 
@@ -826,7 +917,13 @@ export function DictationSettings(props: {
         <If when={dictation.enabled()}>
           <SettingsSection title={tr('Transcription')}>
             <If when={blockedMessage() !== null}>
-              <View style={{ paddingHorizontal: 12, paddingTop: 10, paddingBottom: 4 }}>
+              <View
+                style={{
+                  paddingHorizontal: 12,
+                  paddingTop: 10,
+                  paddingBottom: 4,
+                }}
+              >
                 <InlineCallout tone="warning" message={blockedMessage() ?? ''} />
               </View>
             </If>
@@ -880,7 +977,10 @@ export function DictationSettings(props: {
                       runPolicyWrite(async () => {
                         const outcome = await dictation.selectLocalNative(nextModelId);
                         draft.adoptLocalDiscreteCommit(outcome);
-                        await assetsController.refresh({ verify: false, force: true });
+                        await assetsController.refresh({
+                          verify: false,
+                          force: true,
+                        });
                       }),
                     );
                   }}
@@ -1059,7 +1159,10 @@ export function DictationSettings(props: {
                       const decoded = decodePolishModelChoice(value);
                       const nextSelection =
                         decoded.connectionId && decoded.modelId
-                          ? { connectionId: decoded.connectionId, modelId: decoded.modelId }
+                          ? {
+                              connectionId: decoded.connectionId,
+                              modelId: decoded.modelId,
+                            }
                           : null;
                       runPolicyWrite(async () => {
                         const outcome = await dictation.setPolishModel(nextSelection);
@@ -1069,10 +1172,17 @@ export function DictationSettings(props: {
                   />
                 </SettingsAnchor>
                 <If when={polishRoutingNotice() !== null}>
-                  <View style={{ paddingHorizontal: 14, paddingTop: 8, paddingBottom: 10 }}>
+                  <View
+                    style={{
+                      paddingHorizontal: 14,
+                      paddingTop: 8,
+                      paddingBottom: 10,
+                    }}
+                  >
                     <InlineCallout
                       tone={polishRoutingNotice()?.tone ?? 'info'}
                       message={polishRoutingNotice()?.message ?? ''}
+                      action={polishRoutingNotice()?.action}
                     />
                   </View>
                 </If>
@@ -1089,8 +1199,11 @@ export function DictationSettings(props: {
                     trailing={
                       <Text
                         style={{
-                          fontSize: fontSizes.caption,
-                          color: draft.dictionaryError() ? C.danger : C.muted,
+                          fontSize: theme().typography.fontSizes.caption,
+                          color: draft.dictionaryError()
+                            ? resolveSurfaceStatusForeground(theme(), 'group', 'danger')
+                            : theme().surfaces.group.foregrounds.muted,
+                          fontVariant: ['tabular-nums'],
                           alignSelf: 'flex-start',
                         }}
                       >
@@ -1126,13 +1239,19 @@ export function DictationSettings(props: {
                 )}
               >
                 <If when={!!assetsController.displayError()}>
-                  <View style={{ paddingHorizontal: 12, paddingTop: 10, paddingBottom: 4 }}>
+                  <View
+                    style={{
+                      paddingHorizontal: 12,
+                      paddingTop: 10,
+                      paddingBottom: 4,
+                    }}
+                  >
                     <InlineCallout tone="warning" message={assetsController.displayError()} />
                   </View>
                 </If>
 
                 <SettingsRow
-                  label={tr('Whisper Base (INT8 · MIT)')}
+                  label={tr('Whisper Base (INT8)')}
                   description={joinMeta(
                     whisperGroup().state === 'not_installed'
                       ? tr('Multilingual on-device recognition (~153 MB).')
@@ -1215,13 +1334,107 @@ export function DictationSettings(props: {
                   }
                 />
 
+                <SettingsRow
+                  label={tr('Whisper Small (INT8)')}
+                  description={joinMeta(
+                    whisperSmallGroup().state === 'not_installed'
+                      ? tr('Balanced high-quality multilingual on-device recognition (~358 MB).')
+                      : tr('Balanced high-quality multilingual on-device recognition'),
+                    formatAssetStatus(whisperSmallGroup()),
+                  )}
+                  trailing={
+                    <If
+                      when={
+                        whisperSmallGroup().state === 'downloading' ||
+                        assetsController.installingId() === WHISPER_SMALL_LOCAL_VOICE_MODEL_ID
+                      }
+                      else={
+                        <If
+                          when={whisperSmallGroup().state === 'installed'}
+                          else={
+                            <View
+                              style={{
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 8,
+                              }}
+                            >
+                              <If
+                                when={
+                                  whisperSmallGroup().state === 'partial' ||
+                                  whisperSmallGroup().installedBytes > 0
+                                }
+                              >
+                                <SettingsButton
+                                  label={tr('Remove')}
+                                  tone="danger"
+                                  disabled={busy()}
+                                  loading={
+                                    assetsController.removingId() ===
+                                    WHISPER_SMALL_LOCAL_VOICE_MODEL_ID
+                                  }
+                                  onPress={() =>
+                                    void assetsController.remove(WHISPER_SMALL_LOCAL_VOICE_MODEL_ID)
+                                  }
+                                />
+                              </If>
+                              <SettingsButton
+                                label={
+                                  whisperSmallGroup().state === 'corrupted'
+                                    ? tr('Reinstall')
+                                    : tr('Install')
+                                }
+                                tone={
+                                  selectedLocalModelId() === WHISPER_SMALL_LOCAL_VOICE_MODEL_ID
+                                    ? 'primary'
+                                    : undefined
+                                }
+                                disabled={busy()}
+                                onPress={() =>
+                                  void assetsController.install(WHISPER_SMALL_LOCAL_VOICE_MODEL_ID)
+                                }
+                              />
+                            </View>
+                          }
+                        >
+                          <SettingsButton
+                            label={tr('Remove')}
+                            tone="danger"
+                            disabled={busy()}
+                            loading={
+                              assetsController.removingId() === WHISPER_SMALL_LOCAL_VOICE_MODEL_ID
+                            }
+                            onPress={() =>
+                              void assetsController.remove(WHISPER_SMALL_LOCAL_VOICE_MODEL_ID)
+                            }
+                          />
+                        </If>
+                      }
+                    >
+                      <SettingsButton
+                        label={tr('Cancel')}
+                        disabled={!assetsController.canCancel(WHISPER_SMALL_LOCAL_VOICE_MODEL_ID)}
+                        loading={
+                          assetsController.cancellingId() === WHISPER_SMALL_LOCAL_VOICE_MODEL_ID
+                        }
+                        onPress={() =>
+                          void assetsController.cancel(WHISPER_SMALL_LOCAL_VOICE_MODEL_ID)
+                        }
+                      />
+                    </If>
+                  }
+                />
+
                 <If when={qwen3Supported()}>
                   <SettingsRow
-                    label={tr('Qwen3-ASR 0.6B (Q8_0 · Apache-2.0)')}
+                    label={tr('Qwen3-ASR 0.6B (Q8_0)')}
                     description={joinMeta(
-                      qwen3Group().state === 'not_installed'
-                        ? tr('Apple Silicon Metal GPU (~1.75 GB download, ~950 MB on disk)')
-                        : tr('Apple Silicon Metal GPU high-quality recognition'),
+                      tr(
+                        qwen3AssetDescriptionKey(
+                          qwen3Acceleration(),
+                          qwen3Group().state === 'not_installed',
+                        ),
+                      ),
                       formatAssetStatus(qwen3Group()),
                     )}
                     trailing={
@@ -1400,7 +1613,10 @@ export function DictationSettings(props: {
                       loading={assetsController.loading()}
                       onPress={() => {
                         assetsController.clearMutationError();
-                        void assetsController.refresh({ verify: true, force: true });
+                        void assetsController.refresh({
+                          verify: true,
+                          force: true,
+                        });
                       }}
                     />
                   }

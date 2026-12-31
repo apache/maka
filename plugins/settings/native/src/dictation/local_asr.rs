@@ -34,16 +34,22 @@ use super::assets::{
     QWEN3_ASR_0_6B_Q8_MODEL_ID, QWEN3_ASR_0_6B_VERSION, VoiceAssetManager,
     WHISPER_BASE_INT8_ASSET_IDS, WHISPER_BASE_INT8_DECODER_ASSET_ID,
     WHISPER_BASE_INT8_ENCODER_ASSET_ID, WHISPER_BASE_INT8_LICENSE, WHISPER_BASE_INT8_MODEL_ID,
-    WHISPER_BASE_INT8_TOKENS_ASSET_ID, WHISPER_BASE_INT8_VERSION,
+    WHISPER_BASE_INT8_TOKENS_ASSET_ID, WHISPER_BASE_INT8_VERSION, WHISPER_SMALL_INT8_ASSET_IDS,
+    WHISPER_SMALL_INT8_DECODER_ASSET_ID, WHISPER_SMALL_INT8_ENCODER_ASSET_ID,
+    WHISPER_SMALL_INT8_LICENSE, WHISPER_SMALL_INT8_MODEL_ID, WHISPER_SMALL_INT8_TOKENS_ASSET_ID,
+    WHISPER_SMALL_INT8_VERSION,
 };
-use super::qwen3_asr::probe_qwen3_metal_support;
+use super::qwen3_asr::{Qwen3DeviceMode, probe_qwen3_device};
 use super::silero_vad::{
-    OrtRuntimeSource, ensure_ort_environment, inspect_ort_runtime, resolve_ort_dylib_path,
+    OrtRuntimeSource, ensure_ort_environment, inspect_ort_runtime,
+    resolve_ort_dylib_path_with_verification,
 };
+#[cfg(test)]
+use super::streaming::PCM16_BYTES_PER_SAMPLE;
 use super::streaming::{
-    AudioChunk, PCM16_BYTES_PER_SAMPLE, TranscriptEvent, UtteranceRangeMs, VOICE_SAMPLE_RATE_HZ,
-    VoiceBackendTier, VoiceEngine, VoiceEngineCapabilities, VoiceError, VoiceSession,
-    VoiceSessionConfig, VoiceSessionState, VoiceSessionStateMachine,
+    AudioChunk, TranscriptEvent, UtteranceRangeMs, VOICE_SAMPLE_RATE_HZ, VoiceBackendTier,
+    VoiceEngine, VoiceEngineCapabilities, VoiceError, VoiceSession, VoiceSessionConfig,
+    VoiceSessionState, VoiceSessionStateMachine,
 };
 
 use base64::Engine as _;
@@ -86,7 +92,7 @@ pub const DEFAULT_STREAMING_PARTIAL_STEP_SAMPLES: usize = WHISPER_SAMPLE_RATE * 
 const MIN_STREAMING_PRE_ROLL_SAMPLES: usize = WHISPER_SAMPLE_RATE * 400 / 1000;
 /// Extra safety margin added on top of `VadConfig::min_speech_ms` so speech onset is never clipped.
 const STREAMING_PRE_ROLL_PADDING_MS: u64 = 200;
-/// Maximum audio duration accepted in a single local dictation session (10 minutes @ 16 kHz).
+/// Maximum audio duration for one batch decode (10 minutes @ 16 kHz).
 pub const MAX_LOCAL_ASR_SESSION_SAMPLES: usize = WHISPER_SAMPLE_RATE * 600;
 pub const MAX_LOCAL_ASR_SESSION_DURATION_MS: u64 =
     ((MAX_LOCAL_ASR_SESSION_SAMPLES as u64) * 1000) / (VOICE_SAMPLE_RATE_HZ as u64);
@@ -102,8 +108,9 @@ const MAX_NGRAM_REPEAT_COUNT: usize = 4;
 pub enum LocalAsrBackendKind {
     /// Dynamically loaded ONNX Runtime Whisper encoder-decoder model (cross-platform CPU fast tier).
     OnnxWhisper,
-    /// Candle Metal Q8_0 Qwen3-ASR encoder-decoder model (Apple Silicon GPU high-quality tier).
-    CandleQwen3Metal,
+    /// Cross-platform Candle Q8_0 Qwen3-ASR encoder-decoder model (Apple Silicon Metal GPU or CPU quality tier).
+    #[serde(alias = "candle_qwen3_metal")]
+    CandleQwen3,
 }
 
 /// Declarative descriptor for a registered local ASR model.
@@ -131,9 +138,26 @@ impl Default for LocalAsrRegistry {
     }
 }
 
+/// Returns `true` when `model_id` is a built-in cross-platform ONNX Whisper INT8 model.
+pub fn is_onnx_whisper_model_id(model_id: &str) -> bool {
+    matches!(
+        model_id,
+        WHISPER_BASE_INT8_MODEL_ID | WHISPER_SMALL_INT8_MODEL_ID
+    )
+}
+
+/// Short user-facing name for a built-in ONNX Whisper model tier.
+pub fn whisper_model_display_label(model_id: &str) -> &'static str {
+    match model_id {
+        WHISPER_SMALL_INT8_MODEL_ID => "Whisper Small",
+        _ => "Whisper Base",
+    }
+}
+
 impl LocalAsrRegistry {
-    /// Construct the built-in registry containing MIT Whisper Base INT8 (CPU fast tier)
-    /// and Apache-2.0 Qwen3-ASR 0.6B Q8_0 (Apple Silicon Metal GPU quality tier).
+    /// Construct the built-in registry containing MIT Whisper Base INT8 (CPU fast tier),
+    /// MIT Whisper Small INT8 (CPU balanced quality tier), and Apache-2.0 Qwen3-ASR 0.6B Q8_0
+    /// (Apple Silicon Metal GPU flagship tier).
     pub fn builtin() -> Self {
         Self {
             models: vec![
@@ -150,11 +174,26 @@ impl LocalAsrRegistry {
                     supports_language_hint: true,
                 },
                 LocalAsrModelDescriptor {
+                    id: WHISPER_SMALL_INT8_MODEL_ID.into(),
+                    display_name: "Whisper Small (INT8)".into(),
+                    version: WHISPER_SMALL_INT8_VERSION.into(),
+                    license: WHISPER_SMALL_INT8_LICENSE.into(),
+                    backend: LocalAsrBackendKind::OnnxWhisper,
+                    required_asset_ids: WHISPER_SMALL_INT8_ASSET_IDS
+                        .iter()
+                        .map(|id| (*id).to_owned())
+                        .collect(),
+                    supports_language_hint: true,
+                },
+                LocalAsrModelDescriptor {
                     id: QWEN3_ASR_0_6B_Q8_MODEL_ID.into(),
-                    display_name: "Qwen3-ASR 0.6B (Q8_0 Metal)".into(),
+                    display_name: match probe_qwen3_device() {
+                        Qwen3DeviceMode::Metal => "Qwen3-ASR 0.6B (Q8_0 Metal)".into(),
+                        Qwen3DeviceMode::Cpu => "Qwen3-ASR 0.6B (Q8_0 CPU)".into(),
+                    },
                     version: QWEN3_ASR_0_6B_VERSION.into(),
                     license: QWEN3_ASR_0_6B_LICENSE.into(),
-                    backend: LocalAsrBackendKind::CandleQwen3Metal,
+                    backend: LocalAsrBackendKind::CandleQwen3,
                     required_asset_ids: QWEN3_ASR_0_6B_ASSET_IDS
                         .iter()
                         .map(|id| (*id).to_owned())
@@ -252,19 +291,6 @@ pub(crate) fn inspect_local_asr_readiness_from_statuses(
         }
     };
 
-    if descriptor.backend == LocalAsrBackendKind::CandleQwen3Metal
-        && let Err(metal_reason) = probe_qwen3_metal_support()
-    {
-        return LocalAsrReadiness {
-            model_id: resolved_model_id,
-            ready: false,
-            assets_ready: false,
-            ort_ready,
-            blocked_reason: Some("local_metal_unsupported".into()),
-            detail: Some(metal_reason),
-        };
-    }
-
     if assets.is_none() && prefetched.is_none() {
         return LocalAsrReadiness {
             model_id: resolved_model_id,
@@ -341,15 +367,61 @@ pub(crate) fn inspect_local_asr_readiness_from_statuses(
 pub fn resolve_whisper_asset_paths(
     assets: &VoiceAssetManager,
 ) -> Result<WhisperAssetPaths, VoiceError> {
-    let resolve_verified = |asset_id: &str| -> Result<PathBuf, VoiceError> {
-        match assets.status(asset_id, true) {
+    resolve_whisper_asset_paths_for_model(assets, WHISPER_BASE_INT8_MODEL_ID)
+}
+
+/// Resolve SHA-256-verified local paths for the selected ONNX Whisper model tier
+/// (`whisper-base-int8` or `whisper-small-int8`) and the ONNX Runtime dylib.
+pub fn resolve_whisper_asset_paths_for_model(
+    assets: &VoiceAssetManager,
+    model_id: &str,
+) -> Result<WhisperAssetPaths, VoiceError> {
+    resolve_whisper_asset_paths_for_model_checked(assets, model_id, true)
+}
+
+/// Resolve local paths for the selected ONNX Whisper model tier, optionally skipping
+/// full SHA-256 reads (`verify_hashes = false`) so callers with a `FileStamp` cache
+/// can inspect metadata cheaply on hot paths and run full SHA-256 only on cold load
+/// or file change.
+pub fn resolve_whisper_asset_paths_for_model_checked(
+    assets: &VoiceAssetManager,
+    model_id: &str,
+    verify_hashes: bool,
+) -> Result<WhisperAssetPaths, VoiceError> {
+    let (encoder_id, decoder_id, tokens_id, model_label) = match model_id {
+        WHISPER_BASE_INT8_MODEL_ID => (
+            WHISPER_BASE_INT8_ENCODER_ASSET_ID,
+            WHISPER_BASE_INT8_DECODER_ASSET_ID,
+            WHISPER_BASE_INT8_TOKENS_ASSET_ID,
+            "Whisper Base",
+        ),
+        WHISPER_SMALL_INT8_MODEL_ID => (
+            WHISPER_SMALL_INT8_ENCODER_ASSET_ID,
+            WHISPER_SMALL_INT8_DECODER_ASSET_ID,
+            WHISPER_SMALL_INT8_TOKENS_ASSET_ID,
+            "Whisper Small",
+        ),
+        other => {
+            return Err(VoiceError::InvalidConfig(format!(
+                "Unsupported local Whisper model '{other}'"
+            )));
+        }
+    };
+
+    let resolve_asset = |asset_id: &str| -> Result<PathBuf, VoiceError> {
+        match assets.status(asset_id, verify_hashes) {
             Ok(AssetInstallStatus::Installed {
                 path,
                 verified: true,
                 ..
             }) => Ok(path),
+            Ok(AssetInstallStatus::Installed {
+                path,
+                verified: false,
+                ..
+            }) if !verify_hashes => Ok(path),
             Ok(AssetInstallStatus::NotInstalled) => Err(VoiceError::Backend(format!(
-                "Local voice asset '{asset_id}' is not installed. Download Whisper Base in Dictation settings."
+                "Local voice asset '{asset_id}' is not installed. Download {model_label} in Dictation settings."
             ))),
             Ok(AssetInstallStatus::Corrupted { reason, .. }) => Err(VoiceError::Backend(format!(
                 "Local voice asset '{asset_id}' failed SHA-256 verification: {reason}"
@@ -365,10 +437,11 @@ pub fn resolve_whisper_asset_paths(
         }
     };
 
-    let encoder_path = resolve_verified(WHISPER_BASE_INT8_ENCODER_ASSET_ID)?;
-    let decoder_path = resolve_verified(WHISPER_BASE_INT8_DECODER_ASSET_ID)?;
-    let tokens_path = resolve_verified(WHISPER_BASE_INT8_TOKENS_ASSET_ID)?;
-    let ort_dylib_path = resolve_ort_dylib_path(assets).map_err(VoiceError::Backend)?;
+    let encoder_path = resolve_asset(encoder_id)?;
+    let decoder_path = resolve_asset(decoder_id)?;
+    let tokens_path = resolve_asset(tokens_id)?;
+    let ort_dylib_path = resolve_ort_dylib_path_with_verification(assets, verify_hashes)
+        .map_err(VoiceError::Backend)?;
 
     Ok(WhisperAssetPaths {
         encoder_path,
@@ -1750,12 +1823,27 @@ pub struct LocalAsrWorker {
 }
 
 impl LocalAsrWorker {
-    /// Spawn a worker backed by a lazy `VoiceAssetManager` loader (loads sessions on first call).
+    /// Spawn a worker backed by a lazy `VoiceAssetManager` loader for Whisper Base INT8.
     pub fn from_asset_manager(assets: VoiceAssetManager) -> Self {
+        Self::from_asset_manager_for_model(assets, WHISPER_BASE_INT8_MODEL_ID)
+    }
+
+    /// Spawn a worker backed by a lazy `VoiceAssetManager` loader for the requested ONNX Whisper model.
+    pub fn from_asset_manager_for_model(
+        assets: VoiceAssetManager,
+        model_id: impl Into<String>,
+    ) -> Self {
+        let model_id = model_id.into();
         Self::spawn_with_loader(move || {
-            let paths = resolve_whisper_asset_paths(&assets)?;
+            let paths = resolve_whisper_asset_paths_for_model(&assets, &model_id)?;
             WhisperTranscriber::from_paths(&paths)
         })
+    }
+
+    /// Spawn a worker directly from SHA-256-verified `WhisperAssetPaths`, avoiding a
+    /// duplicate full-file hash scan when the caller already verified the assets on cold load.
+    pub fn from_verified_paths(paths: WhisperAssetPaths) -> Self {
+        Self::spawn_with_loader(move || WhisperTranscriber::from_paths(&paths))
     }
 
     /// Spawn a worker backed by a retryable transcriber loader so transient
@@ -2021,9 +2109,32 @@ pub struct LocalWhisperEngine {
 
 impl LocalWhisperEngine {
     pub fn from_asset_manager(assets: VoiceAssetManager) -> Self {
+        Self::from_asset_manager_for_model(assets, WHISPER_BASE_INT8_MODEL_ID)
+    }
+
+    pub fn from_asset_manager_for_model(
+        assets: VoiceAssetManager,
+        model_id: impl Into<String>,
+    ) -> Self {
+        let model_id = model_id.into();
+        let worker = LocalAsrWorker::from_asset_manager_for_model(assets, model_id.clone());
         Self {
-            model_id: WHISPER_BASE_INT8_MODEL_ID.into(),
-            worker: LocalAsrWorker::from_asset_manager(assets),
+            model_id,
+            worker,
+            partial_min_samples: DEFAULT_STREAMING_PARTIAL_MIN_SAMPLES,
+            partial_step_samples: DEFAULT_STREAMING_PARTIAL_STEP_SAMPLES,
+            async_partials: true,
+        }
+    }
+
+    /// Construct an engine from already SHA-256-verified paths so cold initialization
+    /// hashes model weights exactly once instead of repeating verification inside the worker.
+    pub fn from_verified_paths(model_id: impl Into<String>, paths: WhisperAssetPaths) -> Self {
+        let model_id = model_id.into();
+        let worker = LocalAsrWorker::from_verified_paths(paths);
+        Self {
+            model_id,
+            worker,
             partial_min_samples: DEFAULT_STREAMING_PARTIAL_MIN_SAMPLES,
             partial_step_samples: DEFAULT_STREAMING_PARTIAL_STEP_SAMPLES,
             async_partials: true,
@@ -2083,16 +2194,7 @@ impl VoiceEngine for LocalWhisperEngine {
     }
 
     fn capabilities(&self) -> VoiceEngineCapabilities {
-        VoiceEngineCapabilities {
-            tier: VoiceBackendTier::FastCpu,
-            streaming: true,
-            built_in_vad: false,
-            second_pass_refinement: false,
-            vocabulary_biasing: false,
-            on_demand_runtime: true,
-            max_audio_bytes: MAX_LOCAL_ASR_SESSION_SAMPLES * PCM16_BYTES_PER_SAMPLE,
-            max_duration_ms: MAX_LOCAL_ASR_SESSION_DURATION_MS,
-        }
+        VoiceEngineCapabilities::local_stream(VoiceBackendTier::FastCpu, false)
     }
 
     fn start_session(
@@ -4011,6 +4113,57 @@ mod tests {
     }
 
     #[test]
+    fn builtin_registry_and_whisper_small_asset_paths_work_independently() {
+        let registry = LocalAsrRegistry::builtin();
+        let small = registry
+            .get(WHISPER_SMALL_INT8_MODEL_ID)
+            .expect("whisper-small-int8 registered");
+        assert_eq!(small.backend, LocalAsrBackendKind::OnnxWhisper);
+        assert_eq!(small.license, WHISPER_SMALL_INT8_LICENSE);
+        assert_eq!(small.required_asset_ids.len(), 3);
+        assert!(is_onnx_whisper_model_id(WHISPER_BASE_INT8_MODEL_ID));
+        assert!(is_onnx_whisper_model_id(WHISPER_SMALL_INT8_MODEL_ID));
+        assert!(!is_onnx_whisper_model_id(QWEN3_ASR_0_6B_Q8_MODEL_ID));
+        assert_eq!(
+            whisper_model_display_label(WHISPER_SMALL_INT8_MODEL_ID),
+            "Whisper Small"
+        );
+        assert_eq!(
+            whisper_model_display_label(WHISPER_BASE_INT8_MODEL_ID),
+            "Whisper Base"
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let manager = VoiceAssetManager::for_local_reads(root.path().to_path_buf());
+        let missing_err =
+            resolve_whisper_asset_paths_for_model(&manager, WHISPER_SMALL_INT8_MODEL_ID)
+                .unwrap_err();
+        assert!(
+            missing_err.to_string().contains("Download Whisper Small"),
+            "expected Whisper Small missing message, got: {missing_err}"
+        );
+        let unknown_err =
+            resolve_whisper_asset_paths_for_model(&manager, "unknown-whisper-model").unwrap_err();
+        assert!(matches!(unknown_err, VoiceError::InvalidConfig(_)));
+
+        // Whisper Small 12-layer / 768-dim self-attention cache allocates cleanly.
+        let small_cfg = WhisperModelConfig {
+            n_mels: WHISPER_N_MELS,
+            n_text_layer: 12,
+            n_text_ctx: 448,
+            n_text_state: 768,
+            n_vocab: 51_865,
+            ..WhisperModelConfig::default()
+        };
+        let cache = WhisperSelfCache::zeros(&small_cfg).expect("whisper-small self cache");
+        assert_eq!(cache.layers, 12);
+        assert_eq!(cache.text_ctx, 448);
+        assert_eq!(cache.state_dim, 768);
+        assert_eq!(cache.k.len(), 12 * 448 * 768);
+        assert_eq!(cache.v.len(), 12 * 448 * 768);
+    }
+
+    #[test]
     #[ignore = "requires local ORT_DYLIB_PATH, downloaded Whisper Base INT8 ONNX assets, and MAKA_SMOKE_WAV"]
     fn real_ort_whisper_base_int8_smoke_test() {
         let ort_dylib =
@@ -4036,5 +4189,61 @@ mod tests {
         let elapsed_ms = started.elapsed().as_millis();
         eprintln!("REAL_WHISPER_OUTPUT ({elapsed_ms} ms): {text}");
         assert!(!text.trim().is_empty(), "transcript should be non-empty");
+    }
+
+    #[test]
+    #[ignore = "requires local ORT_DYLIB_PATH, downloaded Whisper Small INT8 ONNX assets, and MAKA_SMOKE_WAV"]
+    fn real_ort_whisper_small_int8_smoke_test() {
+        let ort_dylib =
+            PathBuf::from(std::env::var("ORT_DYLIB_PATH").expect("ORT_DYLIB_PATH must be set"));
+        let dir = PathBuf::from(
+            std::env::var("MAKA_WHISPER_SMALL_DIR")
+                .or_else(|_| std::env::var("MAKA_WHISPER_DIR"))
+                .expect("MAKA_WHISPER_SMALL_DIR or MAKA_WHISPER_DIR must be set"),
+        );
+        let wav_path =
+            PathBuf::from(std::env::var("MAKA_SMOKE_WAV").expect("MAKA_SMOKE_WAV must be set"));
+        let lang_hint = std::env::var("MAKA_SMOKE_LANG").ok();
+        let paths = WhisperAssetPaths {
+            encoder_path: dir.join("small-encoder.int8.onnx"),
+            decoder_path: dir.join("small-decoder.int8.onnx"),
+            tokens_path: dir.join("small-tokens.txt"),
+            ort_dylib_path: ort_dylib,
+        };
+        let wav = fs::read(&wav_path).expect("read smoke wav");
+        let pcm16 = decode_wav_to_16khz_mono_pcm16(&wav).expect("decode smoke wav");
+
+        let load_started = std::time::Instant::now();
+        let mut transcriber =
+            WhisperTranscriber::from_paths(&paths).expect("load OrtWhisperBackend (Small)");
+        let load_ms = load_started.elapsed().as_millis();
+
+        assert_eq!(transcriber.backend.config().n_text_layer, 12);
+        assert_eq!(transcriber.backend.config().n_text_state, 768);
+        assert_eq!(transcriber.backend.config().n_mels, 80);
+
+        let cold_infer_started = std::time::Instant::now();
+        let cold_text = transcriber
+            .transcribe_pcm16(&pcm16, lang_hint.as_deref(), &CancellationToken::new())
+            .expect("real whisper small cold transcription");
+        let cold_infer_ms = cold_infer_started.elapsed().as_millis();
+
+        let warm_infer_started = std::time::Instant::now();
+        let warm_text = transcriber
+            .transcribe_pcm16(&pcm16, lang_hint.as_deref(), &CancellationToken::new())
+            .expect("real whisper small warm transcription");
+        let warm_infer_ms = warm_infer_started.elapsed().as_millis();
+
+        eprintln!(
+            "REAL_WHISPER_SMALL_SMOKE: load={load_ms}ms, cold_infer={cold_infer_ms}ms, warm_infer={warm_infer_ms}ms, text={cold_text}"
+        );
+        assert!(
+            !cold_text.trim().is_empty(),
+            "transcript should be non-empty"
+        );
+        assert_eq!(
+            cold_text, warm_text,
+            "deterministic greedy decode must match on warm pass"
+        );
     }
 }

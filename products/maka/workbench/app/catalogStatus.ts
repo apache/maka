@@ -31,9 +31,13 @@ type CatalogRowFields = Partial<
     | 'parentTitle'
     | 'homeRoomTitle'
     | 'homeRoomSessionId'
+    | 'bakaChat'
     | 'activity'
     | 'hasActiveChildren'
+    | 'roomAgents'
     | 'hasUnread'
+    | 'unreadCount'
+    | 'muted'
     | 'tailMessageId'
     | 'lastReadMessageId'
     | 'lastRunTerminal'
@@ -51,9 +55,13 @@ function rowChanged<T extends CatalogRowFields>(prev: T, next: T): boolean {
     prev.parentTitle !== next.parentTitle ||
     prev.homeRoomTitle !== next.homeRoomTitle ||
     prev.homeRoomSessionId !== next.homeRoomSessionId ||
+    prev.bakaChat !== next.bakaChat ||
     prev.activity !== next.activity ||
     prev.hasActiveChildren !== next.hasActiveChildren ||
+    prev.roomAgents !== next.roomAgents ||
     prev.hasUnread !== next.hasUnread ||
+    prev.unreadCount !== next.unreadCount ||
+    prev.muted !== next.muted ||
     prev.tailMessageId !== next.tailMessageId ||
     prev.lastReadMessageId !== next.lastReadMessageId ||
     prev.lastRunTerminal !== next.lastRunTerminal
@@ -158,3 +166,7 @@ export function mergeMountedCatalogHead<T extends CatalogRowFields>(
   for (const [id, row] of nextEntries) mounted.set(id, row);
   return true;
 }
+
+/** A computer on an earlier version rejects `excludeScheduled`. */
+export const rejectsExcludeScheduled = (reason: unknown): boolean =>
+  /excludeScheduled|agent_input_invalid/.test(String(reason));

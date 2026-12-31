@@ -157,8 +157,12 @@ import {
   loadDraft,
   searchSessions,
   type Host,
+  type Output,
   type RecentModel,
 } from '../../../../products/maka/workbench/app/host';
+import type { FloatingSessionInput } from '../../../../packages/plugin-sdk/src/workbench-views.js';
+import { FloatingOutbox } from '../../../../products/maka/workbench/app/floating/FloatingOutbox';
+import { watchFloating } from '../../../../products/maka/workbench/app/floating/watchFloating';
 import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
 import {
   bodyTextStyle,
@@ -304,11 +308,30 @@ import {
 } from '../../../../products/maka/workbench/app/Workbench';
 import {
   WorkspaceBrowser,
+  type ChatDropTarget,
   type WorkspaceBrowserProps,
 } from '../../../../products/maka/workbench/app/WorkspaceBrowser';
 import { needsStandaloneBakaSelfCatalog } from '../../../../products/maka/workbench/app/bakaAvatarState';
 import { createBakaWorkers } from '../../../../products/maka/workbench/app/bakaWorkers';
-import { activeWorkers } from '../../../../products/maka/workbench/app/bakaTranscriptCore';
+import { BakaReply } from '../../../../products/maka/workbench/app/BakaReply';
+import { MessageRow } from '../../../../products/maka/workbench/app/MessageRow';
+import {
+  HistoryRows,
+  mergeHistoryPage,
+  historyTurnKey,
+  roomOnlyTurns,
+  type Row,
+} from '../../../../products/maka/workbench/app/history';
+import {
+  orderProcessRows,
+  projectProcessGroups,
+} from '../../../../products/maka/workbench/app/processGroups';
+import { createBakaTranscript } from '../../../../products/maka/workbench/app/bakaTranscript';
+import {
+  activeWorkers,
+  bakaChatHidesRow,
+  isVisibleBakaMessage,
+} from '../../../../products/maka/workbench/app/bakaTranscriptCore';
 import { BakaComposerActions } from '../../../../products/maka/workbench/app/BakaComposerActions';
 import {
   deriveBakaWorkerPills,
@@ -379,7 +402,7 @@ type OverlayTarget = {
       initialSessions?: readonly AgentSession[];
     }
   // `within`: the search starts in the open conversation only.
-  | { kind: 'search'; within?: boolean }
+  | { kind: 'search'; within?: boolean; initialQuery?: string }
   | { kind: 'models'; focusOnClose?: 'composer' }
   | { kind: 'settings'; model?: ModelSelection; page?: string }
   | {
@@ -468,6 +491,8 @@ export type ConversationWindow = {
   workspace: Signal<WorkspaceViewHandle | null>;
   forwardTarget: ForwardDestinations['target'];
   fileDropTarget(sessionId: string): WorkspaceFileDropTarget | null;
+  /** The conversations on screen that take a reference to another one. */
+  chatDropTargets(): readonly ChatDropTarget[];
   sessions(): readonly string[];
   sideViewing(id: string): boolean;
   selectionAskMode?(id: string): SelectionAskMode;
@@ -2536,13 +2561,18 @@ export function createConversationUi(
     if (closeCommand(context)) open({ kind: 'search', sessionId: context.sessionId });
   };
   const commandFind = (context: ActionContext) => {
+    if (!closeCommand(context)) return;
+    const owner = handle();
+    if (owner?.openFind) {
+      owner.openFind();
+      return;
+    }
     // With no conversation open, Find searches them all.
-    if (closeCommand(context))
-      open({
-        kind: 'search',
-        sessionId: context.sessionId,
-        within: handle() !== null,
-      });
+    open({
+      kind: 'search',
+      sessionId: context.sessionId,
+      within: false,
+    });
   };
   const commandNew = (context: ActionContext) => {
     if (!closeCommand(context) || tryRouteRootCreation()) return;
@@ -2702,21 +2732,14 @@ export function createConversationUi(
     });
   };
   const measureComposerCard = signal<(() => Promise<ComposerDropBounds | null>) | null>(null);
-  const draggedReferenceLabel = signal<string | null>(null);
-  effect(() => {
-    selected();
-    draggedReferenceLabel.set(null);
-  });
+  let pane: ViewRef | undefined;
+  // The whole conversation takes a reference: nobody has to aim at the message box.
+  const measureChat = async (): Promise<ComposerDropBounds | null> => {
+    const box = await pane?.measure().catch(() => null);
+    return box ? { ...box.pagePosition, ...box.bounds.size } : null;
+  };
   const referenceTarget: WorkspaceFileDropTarget = {
-    async measure() {
-      try {
-        return (await measureComposerCard()?.()) ?? null;
-      } catch (reason) {
-        report(reason);
-        return null;
-      }
-    },
-    highlight: (label) => draggedReferenceLabel.set(label),
+    measure: measureChat,
     insert(path) {
       if (holdingPrevious()) return;
       const name = decodeFilePath(path);
@@ -2738,6 +2761,20 @@ export function createConversationUi(
     measureComposerCard()
       ? referenceTarget
       : null;
+  const chatDropTarget = (): ChatDropTarget | null => {
+    const sessionId = selected();
+    if (sessionId === null || fileDropTarget() === null) return null;
+    return {
+      sessionId,
+      measure: measureChat,
+      insert(session) {
+        const { rootId, ...local } = session;
+        void composerEditor()
+          ?.insertReference?.(sessionInvocation(rootId === host.rootId ? local : session))
+          .catch(report);
+      },
+    };
+  };
   // Memoized boolean keeps the waiting subscription steady when needsYouCount changes (e.g. 1 -> 2).
   const hasWaitingSessions = computed(
     () =>
@@ -2776,27 +2813,21 @@ export function createConversationUi(
     (bakaSession()
       ? { isBaka: false, sessionId: bakaSession()!, through: 0, readThrough: 0 }
       : null);
+  const nativeWorkers = () => effectiveFleet()?.bakaWorkbench?.nativeWorkers(host.rootId);
   const unreadSummary = computed<UnreadSummary>(() => {
     const appSessions = notificationSessionsSource();
     const head = resolvedBakaHead();
-    return collectUnread(appSessions ?? browsing.sessions(), head);
+    return collectUnread(appSessions ?? browsing.sessions(), head, nativeWorkers());
   });
+  const conversationUnreadSessions = computed(() =>
+    unreadSummary().sessions.filter((session) => session.kind !== 'room'),
+  );
   const unreadReady = computed(
     () =>
       !ownTitleBar ||
       Boolean(side) ||
       (notificationSessionsSource() !== null && notificationBakaHead() !== null),
   );
-  const unreadIds = computed(() => {
-    const ids = new Set<string>();
-    for (const session of unreadSummary().sessions) {
-      if (!session.archived && session.hasUnread) ids.add(session.id);
-    }
-    for (const session of browsing.sessions()) {
-      if (!session.archived && session.hasUnread) ids.add(session.id);
-    }
-    return ids;
-  });
   const sortByGroup = computed(
     () =>
       platform.idiom !== 'terminal' &&
@@ -2814,7 +2845,7 @@ export function createConversationUi(
     const lineage = notificationSessionsSource();
     const waitingById = new Map<string, AgentSession>();
     for (const session of waitingChildren()) waitingById.set(session.id, session);
-    for (const session of unreadSummary().sessions) {
+    for (const session of conversationUnreadSessions()) {
       if (session.activity !== 'waiting' || session.parentSessionId === null) continue;
       const existing = waitingById.get(session.id);
       if (!existing || session.revision >= existing.revision) waitingById.set(session.id, session);
@@ -2825,6 +2856,7 @@ export function createConversationUi(
       known,
       bakaSession() ?? null,
       stickyBubble(),
+      nativeWorkers(),
     );
   });
   const visibleWorkspaceSessions = computed(() => {
@@ -2833,7 +2865,7 @@ export function createConversationUi(
       browsing.filter() === 'all' && browsing.scope().kind === 'all'
         ? mergeUnreadSessions(
             sortByGroup() ? mergeGroupedSessions(loaded, browsing.groupedSessions()) : loaded,
-            unreadSummary().sessions,
+            conversationUnreadSessions(),
             bubbledChildren(),
           )
         : loaded;
@@ -2842,7 +2874,18 @@ export function createConversationUi(
       bakaSession() ?? null,
       browsing.filter(),
       platform.idiom !== 'terminal',
+      nativeWorkers(),
     );
+  });
+  const unreadIds = computed(() => {
+    const ids = new Set<string>();
+    for (const session of conversationUnreadSessions()) {
+      if (!session.archived && session.hasUnread) ids.add(session.id);
+    }
+    for (const session of visibleWorkspaceSessions()) {
+      if (!session.archived && session.hasUnread) ids.add(session.id);
+    }
+    return ids;
   });
   // Explicit ancestor ids of the selected conversation, resolved once per selection change
   // rather than re-querying on every catalog revision.
@@ -3363,7 +3406,6 @@ export function createConversationUi(
     if (ownTitleBar) {
       // Track only active or unread sessions app-wide instead of paginating every idle root.
       const activeOrUnread = createScopedCatalog(host, () => ({ kind: 'all' }), {
-        kind: 'agent',
         filter: 'active_or_unread',
         rootsOnly: false,
       });
@@ -3380,8 +3422,10 @@ export function createConversationUi(
       notificationSessionsRef.set(notificationSessions);
       watchNotifications({
         sessions: notificationSessions,
+        nativeWorkers,
         baka: bakaHead,
-        viewing: (id) => viewing(id) || window.sideViewing(id),
+        viewing: (id) =>
+          viewing(id) || window.sideViewing(id) || (shell()?.roomViewing?.(id) ?? false),
         rootId: host.rootId,
         async readSession(sessionId) {
           const detail = await host.query('agent', 'sessionRead', {
@@ -3960,11 +4004,7 @@ export function createConversationUi(
     removingProject.set(true);
     void (async () => {
       try {
-        const active = await listActiveGroupSessions(
-          host,
-          target,
-          effectiveFleet()?.bakaWorkbench?.nativeWorkers(host.rootId),
-        );
+        const active = await listActiveGroupSessions(host, target, nativeWorkers());
         if (!alive) return;
         if (active.length > 0) {
           openLocalOverlay(() => ({
@@ -4066,6 +4106,7 @@ export function createConversationUi(
   const bakaOpenChoicesCount = () => bakaOpenChoices().length + localWaitingBakaWorkersCount();
   const browserProps: WorkspaceBrowserProps = {
     connectionLost,
+    chats: () => window.chatDropTargets(),
     docked: navigationDocked,
     browsing,
     selected,
@@ -4830,6 +4871,7 @@ export function createConversationUi(
     },
     viewing,
     fileDropTarget,
+    chatDropTarget,
     selectionAskMode,
     deliverPrompt,
     focused: paneFocused,
@@ -5280,7 +5322,6 @@ export function createConversationUi(
           for (const unbind of cleanups) unbind();
         };
       });
-      let pane: ViewRef | undefined;
       let previousInset = untracked(() => capsule()?.inset);
       effect(() => {
         const inset = capsule()?.inset;
@@ -5414,6 +5455,14 @@ export function createConversationUi(
                 const renderConversation = (id: () => string) => (
                   <Conversation
                     chooseModel={() => open({ kind: 'models', sessionId: id() })}
+                    openRecall={(initialQuery) =>
+                      open({
+                        kind: 'search',
+                        sessionId: id(),
+                        within: false,
+                        initialQuery,
+                      })
+                    }
                     openAutomations={side ? undefined : (sessionId) => openAutomations(sessionId)}
                     bakaPanel={id() === selected() ? panelWork()?.panel : undefined}
                     bakaCapsuleInset={capsule()?.inset}
@@ -5831,14 +5880,6 @@ export function createConversationUi(
                   }}
                   fileDragging={fileDragging}
                   measureComposerCard={measureComposerCard.set}
-                  dropHighlight={() => {
-                    const label = draggedReferenceLabel();
-                    if (!label) return null;
-                    return {
-                      active: true,
-                      label: tr('Drop to reference {label}', { label }),
-                    };
-                  }}
                   aboveTray={
                     <BakaComposerActions
                       pinnedTemplates={pinnedBakaTemplates}
@@ -6203,6 +6244,7 @@ export function createConversationUi(
                   return (
                     <RecallSearch
                       fleet={effectiveFleet()}
+                      initialQuery={current.initialQuery}
                       origin={current.sessionId}
                       within={current.within}
                       open={(origin, target) =>
@@ -6299,7 +6341,7 @@ export function createConversationUi(
                     <ProjectRemoveDialog
                       target={current.target}
                       initialSessions={current.initialSessions}
-                      nativeWorkers={effectiveFleet()?.bakaWorkbench?.nativeWorkers(host.rootId)}
+                      nativeWorkers={nativeWorkers()}
                       blocked={() => connectionLost() || recovering()}
                       archiveSession={async (session) => {
                         await performSessionAction(control, { kind: 'archive', session });
@@ -6721,4 +6763,159 @@ function projectComposerSession(
     sendRendered: owner.sendRendered,
     stop: owner.stop,
   };
+}
+
+export function SessionSurface(props: {
+  input: FloatingSessionInput;
+  host: Host;
+  workspace: ConversationWindow['workspace'];
+}) {
+  const { host, input, workspace } = props;
+  const { target, editNote } = input;
+  const { sessionId } = target;
+  const actions = createBakaChoiceDispatcher((method, payload) => host.control(method, payload));
+  const sharedActions = {
+    editNote,
+    onSubmitChoice: actions.submit,
+    onDismissChoice: actions.dismiss,
+    previewImage: (image: ImagePreview) => workspace()?.openImage(image, false),
+    openAttachment: (attachment: AttachmentFilePreview) =>
+      workspace()?.openAttachment?.(attachment, false),
+  };
+  if (target.kind !== 'session')
+    return <FloatingOutbox target={target} engage={input.engage} {...sharedActions} />;
+  type Page = Extract<Output<'agent', 'history'>, { kind: 'ready' }>;
+  const page = signal<Page | null | undefined>(undefined);
+  const transcript = createBakaTranscript(host, sessionId);
+  let generation = 0;
+  cleanup(() => {
+    generation++;
+    transcript.close();
+  });
+  const load = async () => {
+    const current = ++generation;
+    const next = await host.query('agent', 'history', {
+      sessionId,
+      position: { kind: 'tail' },
+      view: 'chat',
+    });
+    if (current === generation) page.set(next.kind === 'ready' ? next : null);
+    return next;
+  };
+  watchFloating(
+    load().then((initial) =>
+      host.subscribe('agent', 'watch', {
+        sessionId,
+        after: initial.kind === 'ready' ? (initial.through ?? 0) : 0,
+      }),
+    ),
+    async (delta) => {
+      if (
+        delta.kind === 'events' &&
+        delta.events.some(
+          ({ fact }) =>
+            fact.kind === 'opened' ||
+            fact.kind === 'ended' ||
+            fact.kind === 'part_committed' ||
+            fact.kind === 'transcript_changed',
+        )
+      )
+        await load();
+    },
+    () => {
+      generation++;
+      page.set(null);
+    },
+  );
+  const projection = computed(() => {
+    const current = page();
+    if (!current) return null;
+    const history = new HistoryRows();
+    history.put(
+      mergeHistoryPage(current.chunks, (key) => history.byKey.get(key), false, current.through),
+    );
+    return {
+      history,
+      section: projectProcessGroups({
+        rows: orderProcessRows(history.ordered),
+        toolActivity: [],
+        activeTurnId: null,
+      }),
+    };
+  });
+  type Entry = { key: string; row: Row } | { key: string; turnId: string };
+  const messages = (turn: string) =>
+    transcript.forTurn(turn).filter((message) => isVisibleBakaMessage(message, sessionId));
+  const entries = computed(() => {
+    const projected = projection();
+    const identity = transcript.identity();
+    const result: Entry[] = [];
+    if (!projected || identity === 'unknown') return result;
+    const { history, section } = projected;
+    const rooms = roomOnlyTurns(history.ordered);
+    const baka = identity === 'baka';
+    let turn: string | undefined;
+    const publish = () => {
+      if (baka && turn && messages(turn).length) result.push({ key: 'baka/' + turn, turnId: turn });
+    };
+    for (const entry of section.entries) {
+      const row = entry.kind === 'message' ? history.byId.get(entry.rowId) : undefined;
+      const next = entry.kind === 'process' ? entry.turnKey : historyTurnKey(row);
+      if (next !== turn) {
+        publish();
+        turn = next;
+      }
+      if (!row || entry.kind !== 'message' || row.sourceCitation || (turn && rooms.has(turn)))
+        continue;
+      if (baka && bakaChatHidesRow(row)) continue;
+      if (
+        entry.processTurnKey &&
+        !section.turns.get(entry.processTurnKey)?.answerOutputIds.includes(entry.rowId)
+      )
+        continue;
+      if (row.role === 'user' || row.role === 'assistant' || row.role === 'failure')
+        result.push({ key: entry.key, row });
+    }
+    publish();
+    return result;
+  });
+  const scrollTick = signal(0);
+  const shared = {
+    sessionId,
+    scrollTick,
+    userScroll: () => scrollTick.update((n) => n + 1),
+    ...sharedActions,
+    openLink: async (target: string, restore: () => boolean) => {
+      await workspace()?.openLink(sessionId, target, restore);
+    },
+  };
+  return (
+    <View style={{ gap: 10 }}>
+      <If when={!entries().length}>
+        <Text style={{ color: C.text }}>
+          {page() === null
+            ? tr('Unavailable')
+            : page() === undefined || transcript.identity() === 'unknown'
+              ? tr('Loading…')
+              : tr('Nothing here yet')}
+        </Text>
+      </If>
+      <Each of={entries()} key={(item) => item.key}>
+        {(item) => {
+          const entry = item();
+          if ('turnId' in entry)
+            return <BakaReply floating {...shared} messages={() => messages(entry.turnId)} />;
+          return (
+            <MessageRow
+              {...shared}
+              compactChat
+              item={() => (item() as { row: Row }).row}
+              through={() => page()?.through ?? 0}
+              toolMaxHeight={() => windowSize().height}
+            />
+          );
+        }}
+      </Each>
+    </View>
+  );
 }

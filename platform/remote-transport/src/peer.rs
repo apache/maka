@@ -992,6 +992,19 @@ pub struct PathSummary {
     pub remote_addr: TransportAddr,
 }
 
+impl PathSummary {
+    /// Never expose relay userinfo, path, query or fragment to diagnostics.
+    pub fn remote_authority(&self) -> Option<String> {
+        match &self.remote_addr {
+            TransportAddr::Ip(addr) => Some(addr.to_string()),
+            TransportAddr::Relay(url) => {
+                Some(format!("{}:{}", url.host()?, url.port_or_known_default()?))
+            }
+            _ => None,
+        }
+    }
+}
+
 pub type PeerStream = Join<RecvStream, SendStream>;
 
 impl PeerConnection {

@@ -470,6 +470,7 @@ impl Owner {
                     },
                     include_archived,
                     roots_only: false,
+                    exclude_scheduled: false,
                     position,
                     scope: list_scope.clone(),
                     title_query: String::new(),
@@ -1067,8 +1068,8 @@ impl Owner {
         } else if is_room {
             let rooms = self.rooms()?;
             if let Some(query) = search_query {
-                let matches = rooms
-                    .search(&session_id, query, 32)
+                let page = rooms
+                    .search(&session_id, query, 32, None)
                     .await
                     .map_err(|e| humanize_agent_error(e.to_string()))?;
                 let names = participant_name_map(
@@ -1080,7 +1081,8 @@ impl Owner {
                         .as_ref()
                         .and_then(|s| s.owner_display_name.as_deref()),
                 );
-                let items = matches
+                let items = page
+                    .items
                     .into_iter()
                     .map(|m| fact_to_room_post_entry(m.message, &names))
                     .collect();
@@ -1675,6 +1677,12 @@ impl Owner {
     ) -> Result<NativeMutation<SendResult>, String> {
         let (root, session) = cross_root::session_target(input.root_id.take(), &input.session_id)?;
         input.session_id = session;
+        if matches!(input.on_complete, Some(SessionNotifyMode::DeliverToUser)) {
+            if matches!(input.delivery, Some(SendDelivery::Steer)) {
+                return Err("Delivering a worker answer requires a separate queued task".into());
+            }
+            input.delivery = Some(SendDelivery::Queue);
+        }
         let automation = scope
             .identity
             .agent()
@@ -1690,6 +1698,9 @@ impl Owner {
                     .await?;
             }
             if let Some(member) = self.joined(&target, &input.session_id, scope).await? {
+                if matches!(input.on_complete, Some(SessionNotifyMode::DeliverToUser)) {
+                    return Err("Room posts cannot deliver worker answers".into());
+                }
                 if input.backend.is_some() || input.expected_run_id.is_some() {
                     return Err("Room posts have no backend or run".into());
                 }
@@ -1711,6 +1722,7 @@ impl Owner {
             .await
             .map_err(|e| e.to_string())?;
         let on_complete = match input.on_complete {
+            Some(SessionNotifyMode::DeliverToUser) => Some(OnComplete::DeliverToUser),
             Some(SessionNotifyMode::NotifyCaller) => Some(OnComplete::NotifyCaller),
             Some(SessionNotifyMode::None) => None,
             None => {

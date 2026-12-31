@@ -308,7 +308,7 @@ impl Protocol<'_> {
         if matches!(outcome, Outcome::Completed { .. })
             || (matches!(outcome, Outcome::Cancelled { .. }) && self.bridge.finish.is_cancelled())
         {
-            self.journal.confirm_deferred_delivery_if_read().await?;
+            self.journal.confirm_deferred_delivery().await?;
             if let Some(update) = instruction_update {
                 self.journal.confirm_instructions(update).await?;
             }

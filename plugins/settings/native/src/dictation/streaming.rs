@@ -45,10 +45,10 @@ pub const PCM16_BYTES_PER_SAMPLE: usize = 2;
 pub const DEFAULT_MAX_CHUNK_SAMPLES: usize = (VOICE_SAMPLE_RATE_HZ as usize) * 10;
 pub const DEFAULT_MAX_CHUNK_BYTES: usize = DEFAULT_MAX_CHUNK_SAMPLES * PCM16_BYTES_PER_SAMPLE;
 
-/// Default maximum recording duration per session (120 seconds, matching workbench PCM capture).
+/// Default duration budget for bounded transcription sessions.
 pub const DEFAULT_MAX_SESSION_DURATION_MS: u64 = 120_000;
-/// Hard ceiling for configurable session duration (10 minutes).
-pub const MAX_ALLOWED_SESSION_DURATION_MS: u64 = 600_000;
+// samples_for_duration_ms multiplies by the sample rate before dividing by 1000.
+pub const MAX_ALLOWED_SESSION_DURATION_MS: u64 = u64::MAX / VOICE_SAMPLE_RATE_HZ as u64;
 /// Default per-session PCM byte budget (32 MiB; engines clamp to their own capability ceiling).
 pub const DEFAULT_MAX_SESSION_AUDIO_BYTES: usize = 32 * 1024 * 1024;
 
@@ -338,6 +338,14 @@ impl Default for VoiceSessionConfig {
 }
 
 impl VoiceSessionConfig {
+    pub fn continuous() -> Self {
+        Self {
+            max_duration_ms: MAX_ALLOWED_SESSION_DURATION_MS,
+            max_audio_bytes: usize::MAX,
+            ..Self::default()
+        }
+    }
+
     pub fn validate(&self) -> Result<(), VoiceError> {
         self.format.validate()?;
         if self.max_duration_ms == 0 || self.max_duration_ms > MAX_ALLOWED_SESSION_DURATION_MS {
@@ -419,6 +427,8 @@ impl VoiceSessionConfig {
 pub enum VoiceBackendTier {
     /// Local GPU-accelerated quality tier (e.g. Candle + Qwen3-ASR Metal / optional dynamic CUDA).
     QualityGpu,
+    /// Local CPU quality tier (e.g. Candle + Qwen3-ASR Q8_0 cross-platform CPU fallback).
+    QualityCpu,
     /// Local CPU-optimized fast tier (e.g. ort + Apache-2.0 ONNX ASR).
     FastCpu,
     /// Remote cloud or authorized loopback STT endpoint.
@@ -437,6 +447,23 @@ pub struct VoiceEngineCapabilities {
     pub on_demand_runtime: bool,
     pub max_audio_bytes: usize,
     pub max_duration_ms: u64,
+}
+
+impl VoiceEngineCapabilities {
+    pub(super) fn local_stream(tier: VoiceBackendTier, second_pass_refinement: bool) -> Self {
+        Self {
+            tier,
+            streaming: true,
+            built_in_vad: false,
+            second_pass_refinement,
+            vocabulary_biasing: false,
+            on_demand_runtime: true,
+            max_duration_ms: MAX_ALLOWED_SESSION_DURATION_MS,
+            max_audio_bytes: AudioFormat::PCM_16KHZ_MONO
+                .samples_for_duration_ms(MAX_ALLOWED_SESSION_DURATION_MS)
+                .saturating_mul(PCM16_BYTES_PER_SAMPLE),
+        }
+    }
 }
 
 /// Half-open utterance timestamp interval in milliseconds from session start.

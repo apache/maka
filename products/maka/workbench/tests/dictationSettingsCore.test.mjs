@@ -24,6 +24,7 @@ import {
   applyLegacyConnectionFallback,
   blockedReasonMessageKey,
   buildConnectionTarget,
+  canAutoSelectDictationChoice,
   defaultLanguagePlaceholder,
   defaultModelPlaceholder,
   proprietaryProtocolLabelKey,
@@ -32,11 +33,18 @@ import {
   createVoiceAssetsController,
   summarizeVoiceAssetGroup,
   hasQwen3AsrAssets,
+  isOnnxWhisperModelId,
   QWEN3_ASR_BUNDLE_IDS,
   QWEN3_ASR_LOCAL_VOICE_MODEL_ID,
+  qwen3AssetDescriptionKey,
+  qwen3ModelDescriptionKey,
+  qwen3ModelOptionTitleKey,
+  resolveQwen3Acceleration,
   selectedLocalVoiceModelId,
+  WHISPER_BASE_BUNDLE_IDS,
+  WHISPER_SMALL_BUNDLE_IDS,
+  WHISPER_SMALL_LOCAL_VOICE_MODEL_ID,
   hasRelevantLoopback,
-  isLoopbackBaseUrl,
   isTextDraftDirty,
   nextBaselineAfterLocalDiscreteCommit,
   resolveExpectedTextRevision,
@@ -772,32 +780,6 @@ test('Scenario 4: retiring the legacy device key happens only after Host records
   assert.deepEqual(basis, openai.basis);
   assert.deepEqual(storageFromHost.removed, ['dictation:connection']);
   assert.equal(storageFromHost.map.has('dictation:connection'), false);
-});
-
-test('isLoopbackBaseUrl matches loopback HTTP(S) endpoints and rejects remote or malformed URLs', () => {
-  for (const ok of [
-    'http://127.0.0.1:8000/v1',
-    'http://127.0.0.1/v1',
-    'http://127.1.2.3:9000',
-    'http://localhost:8080/v1',
-    'https://LOCALHOST:8443/v1',
-    'http://[::1]:8000/v1',
-  ]) {
-    assert.equal(isLoopbackBaseUrl(ok), true, `expected loopback: ${ok}`);
-  }
-  for (const bad of [
-    '',
-    '   ',
-    null,
-    undefined,
-    'not a url',
-    'ftp://127.0.0.1/v1',
-    'https://api.openai.com/v1',
-    'https://127.0.0.1.evil.com/v1',
-    'http://localhost.evil.com/v1',
-  ]) {
-    assert.equal(isLoopbackBaseUrl(bad), false, `expected non-loopback: ${String(bad)}`);
-  }
 });
 
 test('selectConnection refreshes stale cached choices so a newly created connection is selected', async () => {
@@ -2050,6 +2032,22 @@ test('createDictationPreferences persists polish settings and fails open on poli
     dictionaryTerms: ['Maka', 'Qwen3-ASR'],
   });
 
+  // One-click enablePolishWithModel commits { enabled: true, connectionId, modelId } atomically in one write.
+  await prefs.setPolishEnabled(false);
+  const revBeforeAtomic = serverStatus.revision;
+  const atomicOutcome = await prefs.enablePolishWithModel({
+    connectionId: 'conn-builtin-local',
+    modelId: 'qwen3-0.6b-q4km',
+  });
+  assert.equal(atomicOutcome?.committedRevision, revBeforeAtomic + 1);
+  assert.equal(serverStatus.revision, revBeforeAtomic + 1);
+  assert.deepEqual(serverStatus.policy.polish, {
+    enabled: true,
+    connectionId: 'conn-builtin-local',
+    modelId: 'qwen3-0.6b-q4km',
+    dictionaryTerms: ['Maka', 'Qwen3-ASR'],
+  });
+
   // Enabled polish succeeds and returns { text, rawText, polished: true }.
   const okRes = await prefs.polishTranscript('呃 请帮我运行 maka 测试');
   assert.deepEqual(okRes, polishReply);
@@ -2159,15 +2157,11 @@ test('createPolishEpochTracker bounds tracked composers and clears idle entries'
   assert.equal(tracker.isCurrent('c', c1), true);
 });
 
-test('Qwen3-ASR Metal tier helpers resolve model ID, bundle states, and unsupported platform block', () => {
+test('Qwen3-ASR tier helpers resolve model ID, bundle states, and cross-platform acceleration modes', () => {
   assert.equal(selectedLocalVoiceModelId(null), 'whisper-base-int8');
   assert.equal(
     selectedLocalVoiceModelId({ kind: 'local_native', modelId: QWEN3_ASR_LOCAL_VOICE_MODEL_ID }),
     'qwen3-asr-0.6b-q8',
-  );
-  assert.equal(
-    blockedReasonMessageKey('local_metal_unsupported'),
-    'Qwen3-ASR Metal requires Apple Silicon. Choose Whisper Base on this device.',
   );
 
   const qwenAssets = QWEN3_ASR_BUNDLE_IDS.map((id, idx) => ({
@@ -2214,18 +2208,231 @@ test('Qwen3-ASR Metal tier helpers resolve model ID, bundle states, and unsuppor
     modelId: 'qwen3-asr-0.6b-q8',
   });
 
-  const unsupportedStatus = {
+  const missingAssetsStatus = {
     ...readyStatus,
     localNative: {
       ...readyStatus.localNative,
       ready: false,
       assetsReady: false,
-      blockedReason: 'local_metal_unsupported',
-      detail: 'Qwen3-ASR Metal requires Apple Silicon (macOS arm64)',
+      blockedReason: 'local_assets_not_installed',
+      detail: 'Missing required Qwen3-ASR assets',
     },
   };
-  assert.deepEqual(resolveRecordingTarget(unsupportedStatus, false), {
+  assert.deepEqual(resolveRecordingTarget(missingAssetsStatus, false), {
     kind: 'blocked',
-    messageKey: 'Qwen3-ASR Metal requires Apple Silicon. Choose Whisper Base on this device.',
+    messageKey: 'Download the local voice model below to use on-device dictation.',
   });
+
+  // Cross-platform Qwen3-ASR acceleration mode differentiation (Apple Silicon Metal vs CPU)
+  assert.equal(
+    resolveQwen3Acceleration({ qwen3Acceleration: 'metal', assets: qwenAssets }),
+    'metal',
+  );
+  assert.equal(resolveQwen3Acceleration({ qwen3Acceleration: 'cpu', assets: qwenAssets }), 'cpu');
+  assert.equal(resolveQwen3Acceleration({ assets: qwenAssets }), 'cpu');
+  assert.equal(resolveQwen3Acceleration(null), 'cpu');
+
+  assert.equal(
+    qwen3ModelOptionTitleKey('metal'),
+    'Qwen3-ASR 0.6B (Apple Silicon GPU · High quality)',
+  );
+  assert.equal(qwen3ModelOptionTitleKey('cpu'), 'Qwen3-ASR 0.6B (CPU · High quality, slower)');
+  assert.equal(
+    qwen3ModelDescriptionKey('metal'),
+    'High-quality offline recognition accelerated by Apple Silicon Metal GPU.',
+  );
+  assert.equal(
+    qwen3ModelDescriptionKey('cpu'),
+    'High-quality cross-platform CPU offline recognition. Slower on CPU; 8+ cores recommended.',
+  );
+  assert.equal(
+    qwen3AssetDescriptionKey('metal', true),
+    'Apple Silicon Metal GPU (~1.75 GB download, ~950 MB on disk)',
+  );
+  assert.equal(
+    qwen3AssetDescriptionKey('metal', false),
+    'Apple Silicon Metal GPU high-quality recognition',
+  );
+  assert.equal(
+    qwen3AssetDescriptionKey('cpu', true),
+    'Cross-platform CPU (~1.75 GB download, ~950 MB on disk · slower, 8+ cores recommended)',
+  );
+  assert.equal(
+    qwen3AssetDescriptionKey('cpu', false),
+    'Cross-platform CPU high-quality recognition (slower, 8+ cores recommended)',
+  );
+});
+
+test('Whisper Small INT8 tier helpers resolve model ID, bundle states, and ONNX runtime classification', () => {
+  assert.equal(WHISPER_SMALL_LOCAL_VOICE_MODEL_ID, 'whisper-small-int8');
+  assert.equal(WHISPER_BASE_BUNDLE_IDS.length, 3);
+  assert.equal(WHISPER_SMALL_BUNDLE_IDS.length, 3);
+  assert.equal(isOnnxWhisperModelId(null), true);
+  assert.equal(isOnnxWhisperModelId('whisper-base-int8'), true);
+  assert.equal(isOnnxWhisperModelId(WHISPER_SMALL_LOCAL_VOICE_MODEL_ID), true);
+  assert.equal(isOnnxWhisperModelId(QWEN3_ASR_LOCAL_VOICE_MODEL_ID), false);
+  assert.equal(
+    selectedLocalVoiceModelId({
+      kind: 'local_native',
+      modelId: WHISPER_SMALL_LOCAL_VOICE_MODEL_ID,
+    }),
+    'whisper-small-int8',
+  );
+
+  const smallAssets = WHISPER_SMALL_BUNDLE_IDS.map((id, idx) => ({
+    id,
+    kind: 'asr_model',
+    displayName: id,
+    version: 'openai-whisper-small-int8-8f3c18b3',
+    license: 'MIT',
+    expectedBytes: 1000,
+    installedBytes: idx < 2 ? 1000 : 0,
+    downloadedBytes: idx < 2 ? 1000 : 0,
+    state: idx < 2 ? 'installed' : 'not_installed',
+    verified: idx < 2,
+    error: null,
+  }));
+  const partial = summarizeVoiceAssetGroup(smallAssets);
+  assert.equal(partial.state, 'partial');
+  assert.equal(partial.installedBytes, 2000);
+
+  const readyStatus = {
+    revision: 4,
+    policy: {
+      target: { kind: 'local_native', modelId: WHISPER_SMALL_LOCAL_VOICE_MODEL_ID },
+      allowLoopback: false,
+      language: 'zh',
+      prompt: null,
+    },
+    choices: [],
+    resolved: null,
+    localNative: {
+      modelId: WHISPER_SMALL_LOCAL_VOICE_MODEL_ID,
+      ready: true,
+      assetsReady: true,
+      ortReady: true,
+      blockedReason: null,
+      detail: null,
+    },
+  };
+  assert.deepEqual(resolveRecordingTarget(readyStatus, false), {
+    kind: 'local_native',
+    modelId: 'whisper-small-int8',
+  });
+});
+
+test('auto-enable and auto-select refuse connections missing a required dictation credential and keep existing target intact', async () => {
+  const existingWorking = {
+    name: 'Working OpenAI',
+    providerName: 'openai',
+    basis: { connectionId: 'conn-openai', revision: 1 },
+    supportedProtocols: ['openai_audio_transcriptions'],
+    defaultProtocol: 'openai_audio_transcriptions',
+    defaultModel: 'whisper-1',
+    audioDestination: 'remote_endpoint',
+    endpointHost: 'api.openai.com',
+    hasCredential: true,
+    apiKeyRequired: true,
+    ready: true,
+    blockedReason: null,
+  };
+  const keylessDeepSeek = {
+    name: 'DeepSeek',
+    providerName: 'deepseek',
+    basis: { connectionId: 'conn-ds-nokey', revision: 1 },
+    supportedProtocols: ['deepseek_tools_asr'],
+    defaultProtocol: 'deepseek_tools_asr',
+    defaultModel: null,
+    audioDestination: 'remote_endpoint',
+    endpointHost: 'api.deepseek.com',
+    hasCredential: false,
+    apiKeyRequired: true,
+    ready: false,
+    blockedReason: 'missing_credential',
+  };
+  const keylessLoopback = {
+    name: 'Local Whisper',
+    providerName: 'openai-compatible',
+    basis: { connectionId: 'conn-local', revision: 1 },
+    supportedProtocols: ['openai_audio_transcriptions'],
+    defaultProtocol: 'openai_audio_transcriptions',
+    defaultModel: 'whisper-1',
+    audioDestination: 'host_loopback',
+    endpointHost: '127.0.0.1:8080',
+    hasCredential: false,
+    apiKeyRequired: false,
+    ready: true,
+    blockedReason: null,
+  };
+
+  assert.equal(canAutoSelectDictationChoice(existingWorking), true);
+  assert.equal(canAutoSelectDictationChoice(keylessDeepSeek), false);
+  assert.equal(canAutoSelectDictationChoice(keylessLoopback), true);
+  assert.equal(canAutoSelectDictationChoice(null), false);
+
+  let currentPolicy = {
+    target: {
+      kind: 'connection',
+      connectionId: 'conn-openai',
+      protocol: 'openai_audio_transcriptions',
+      model: 'whisper-1',
+    },
+    allowLoopback: true,
+    language: null,
+    prompt: null,
+  };
+  let revision = 3;
+  const committedTargets = [];
+
+  const host = {
+    dictationStoragePrefix: () => 'test-auto-select:',
+    async query(endpoint, method) {
+      assert.equal(endpoint, 'settings');
+      assert.equal(method, 'dictationStatus');
+      return {
+        revision,
+        policy: currentPolicy,
+        choices: [existingWorking, keylessDeepSeek, keylessLoopback],
+        resolved: {
+          connectionId: currentPolicy.target.connectionId,
+          name: 'Working OpenAI',
+          providerName: 'openai',
+          basis: { connectionId: currentPolicy.target.connectionId, revision: 1 },
+          protocol: currentPolicy.target.protocol,
+          model: currentPolicy.target.model,
+          audioDestination: 'remote_endpoint',
+          endpointHost: 'api.openai.com',
+          ready: true,
+          blockedReason: null,
+        },
+      };
+    },
+    async settingsMutation(_endpoint, _method, input) {
+      committedTargets.push(input.mutation.value.target);
+      currentPolicy = input.mutation.value;
+      revision += 1;
+      return { reply: { kind: 'committed', revision } };
+    },
+  };
+  const storage = makeMemoryStorage();
+  const prefs = createDictationPreferences({
+    host,
+    storage,
+    signal: makeSignal,
+    tr: (k) => k,
+    extractMutationValue: (reply) => reply,
+  });
+
+  // Keyless DeepSeek requires a credential in dictation.rs: neither enableForConnection nor autoSelectConnection may overwrite conn-openai or flip enabled.
+  assert.equal(await prefs.enableForConnection('conn-ds-nokey'), false);
+  assert.equal(await prefs.autoSelectConnection('conn-ds-nokey'), false);
+  assert.equal(prefs.enabled(), false);
+  assert.equal(committedTargets.length, 0);
+  assert.equal(currentPolicy.target.connectionId, 'conn-openai');
+
+  // Keyless loopback (apiKeyRequired: false) is accepted by dictation.rs and auto-selected cleanly.
+  assert.equal(await prefs.enableForConnection('conn-local'), true);
+  assert.equal(prefs.enabled(), true);
+  assert.equal(committedTargets.length, 1);
+  assert.equal(committedTargets[0].connectionId, 'conn-local');
 });

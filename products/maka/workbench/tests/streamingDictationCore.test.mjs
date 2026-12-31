@@ -22,10 +22,16 @@ import test from 'node:test';
 import {
   createStreamingDictationTracker,
   emptyLiveDictationPreview,
+  elapsedDictationSeconds,
   joinDictationSegments,
   parseDictationStreamEvent,
   slicePreviewTailForViewport,
 } from '../app/streamingDictationCore.ts';
+
+test('the recording clock advances past two minutes and ten minutes', () => {
+  assert.equal(elapsedDictationSeconds(5000, 126999), 121);
+  assert.equal(elapsedDictationSeconds(5000, 606000), 601);
+});
 
 test('joinDictationSegments applies CJK and punctuation-aware spacing', () => {
   assert.equal(joinDictationSegments(['你好', '世界']), '你好世界');

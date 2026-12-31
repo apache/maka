@@ -389,7 +389,7 @@ fn icon_bounds(hwnd: HWND) -> Option<Bounds<Points>> {
     };
     // SAFETY: a complete structure of its own size.
     let rect = unsafe { Shell_NotifyIconGetRect(&id) }.ok()?;
-    crate::window_state::screen_bounds(rect)
+    crate::window_state::screen_bounds(rect).map(|(_, bounds)| bounds)
 }
 
 /// The message Explorer broadcasts when the taskbar is made: when it

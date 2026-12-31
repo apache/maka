@@ -65,6 +65,9 @@ export function insetLayout(
   };
 }
 
+/** How far an edge gives when the hand pulls it `by` points past its limit: less and less. */
+export const edgeGive = (by: number) => Math.sign(by) * 60 * (1 - 1 / (Math.abs(by) / 110 + 1));
+
 export const SIDE_CARD_EDGE_INSET = 12;
 export const SIDE_CARD_MIN_HEIGHT = 280;
 /** Above the main conversation stream, below the hover sidebar (20) and modal dialogs. */

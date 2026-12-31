@@ -1266,7 +1266,7 @@ function LazyJsonNode(props: {
   const entries = computed<[string, unknown][]>(() => {
     if (!open()) return [];
     if (isArray) {
-      return (props.value as unknown[]).map((v, i) => [String(i), v]);
+      return (props.value as unknown[]).map((v, i): [string, unknown] => [String(i), v]);
     }
     return Object.entries(props.value as Record<string, unknown>);
   });

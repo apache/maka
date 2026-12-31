@@ -71,11 +71,7 @@ pub struct Track {
     pub muted: bool,
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct Microphone {
-    pub id: String,
-    pub name: String,
-}
+pub use maka_audio_duplex::Microphone;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -119,7 +115,7 @@ pub struct MediaPacket {
 }
 
 const HEADER: usize = 34;
-pub const PCM_SAMPLES: usize = 320;
+pub use maka_audio_duplex::FRAME_SAMPLES as PCM_SAMPLES;
 pub const MAX_PACKET: usize = HEADER + 8 + 1920 * 1080 * 4;
 
 impl MediaPacket {

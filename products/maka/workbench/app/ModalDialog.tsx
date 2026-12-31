@@ -34,26 +34,21 @@ import {
   type ViewStyle,
 } from 'nsh';
 import { Dialog, Presence, type DialogProps, type DialogChangeReason } from 'nsh/base';
+import {
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  IconButton,
+  lookRadius,
+  MODAL_RADIUS,
+  MOTION_TOKENS,
+  Tooltip,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { dialogTop } from './chrome';
 import { hasActiveHoldDictation, holdDictation } from './holdDictation';
-import { Icon } from './Icon';
 import { tr } from './locale';
-import {
-  Button,
-  C,
-  controlStyle,
-  dialogElevation,
-  fontSizes,
-  prettyTextClass,
-  fontWeights,
-  lineWidth,
-  motion,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  textTooltip,
-} from './ui';
+
+const prettyTextClass = platform.idiom === 'terminal' ? undefined : 'text-pretty';
 
 /**
  * Shared enter/exit classes for modal dialogs and full-screen overlays.
@@ -62,8 +57,8 @@ import {
 export function dialogMotionProps(): { startingClass?: string; endingClass?: string } {
   if (platform.idiom === 'terminal') return {};
   return {
-    startingClass: `opacity-0 scale-[${motion.scaleModal}]`,
-    endingClass: `opacity-0 scale-[${motion.scaleModal}] duration-${motion.overlayExit}`,
+    startingClass: `opacity-0 scale-[${MOTION_TOKENS.scaleModal}]`,
+    endingClass: `opacity-0 scale-[${MOTION_TOKENS.scaleModal}] duration-${MOTION_TOKENS.overlayExit}`,
   };
 }
 
@@ -140,10 +135,12 @@ export function WindowDialog(
         <If when={body.backdropClass != null || body.backdropStyle != null}>
           <Presence
             when={phase() === 'open'}
-            class={`absolute inset-0 transition-opacity duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)]`}
+            class={`absolute inset-0 transition-opacity duration-${MOTION_TOKENS.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)]`}
             startingClass={anim.startingClass == null ? undefined : 'opacity-0'}
             endingClass={
-              anim.endingClass == null ? undefined : `opacity-0 duration-${motion.overlayExit}`
+              anim.endingClass == null
+                ? undefined
+                : `opacity-0 duration-${MOTION_TOKENS.overlayExit}`
             }
             style={phase() === 'open' ? undefined : { pointerEvents: 'none' }}
           >
@@ -162,7 +159,7 @@ export function WindowDialog(
         </If>
         <Presence
           when={phase() === 'open'}
-          class={`transition-[opacity,transform] duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] ${body.class ?? ''}`}
+          class={`transition-[opacity,transform] duration-${MOTION_TOKENS.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] ${body.class ?? ''}`}
           style={[body.style, phase() === 'open' ? undefined : { pointerEvents: 'none' }]}
           startingClass={anim.startingClass}
           endingClass={anim.endingClass}
@@ -180,12 +177,20 @@ export function WindowDialog(
   );
 }
 
-function MountedDialog(props: DialogProps) {
+/** Registers an open modal surface in the window's modal counter; returns an idempotent disposer. */
+export function trackOpenModalSurface(): () => void {
   const modals = openModalSurfaces();
   modals.set(untracked(modals) + 1);
-  cleanup(() => {
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
     modals.set(Math.max(0, untracked(modals) - 1));
-  });
+  };
+}
+
+function MountedDialog(props: DialogProps) {
+  cleanup(trackOpenModalSurface());
   return <Dialog {...props} />;
 }
 
@@ -218,10 +223,11 @@ export function ModalDialog(props: {
   outside?: JSX.Element;
   children: JSX.Element;
 }) {
+  const theme = () => useResolvedTheme();
   const insets = () => safeArea();
   const bottomInset = () => Math.max(insets().bottom, keyboardFrame().height);
   const dismissOnBackdrop = () => props.dismissOnBackdrop ?? Boolean(props.launcher);
-  const terminal = platform.idiom === 'terminal';
+  const terminal = () => theme().terminal;
   return (
     <WindowDialog
       open={props.open}
@@ -245,7 +251,9 @@ export function ModalDialog(props: {
         props.onCancel();
       }}
       backdropTestID={props.backdropTestID}
-      backdropStyle={!terminal || dismissOnBackdrop() ? { backgroundColor: C.scrim } : undefined}
+      backdropStyle={
+        !terminal() || dismissOnBackdrop() ? { backgroundColor: theme().colors.scrim } : undefined
+      }
       style={{
         flex: 1,
         justifyContent: props.launcher ? 'flex-start' : 'center',
@@ -257,9 +265,9 @@ export function ModalDialog(props: {
           (props.launcher && windowSize().height >= 480
             ? Math.round(windowSize().height / 8)
             : dialogTop(16)) + insets().top,
-        ...(!terminal || dismissOnBackdrop()
+        ...(!terminal() || dismissOnBackdrop()
           ? { pointerEvents: 'box-none' }
-          : { backgroundColor: C.scrim }),
+          : { backgroundColor: theme().colors.scrim }),
       }}
     >
       <View
@@ -283,17 +291,24 @@ export function ModalDialog(props: {
 }
 
 /** The card of a dialog that lays out its own scrim: `ModalDialog` uses it too. */
-export const dialogCardStyle = () => ({
-  ...(platform.idiom === 'terminal'
-    ? { backgroundColor: C.surface, borderColor: C.line, borderRadius: radius(12) }
-    : {
-        backgroundColor: C.floating,
-        borderColor: C.lineSoft,
-        borderRadius: radius(24),
-        boxShadow: dialogElevation(),
-      }),
-  borderWidth: lineWidth(),
-});
+export const dialogCardStyle = () => {
+  const theme = useResolvedTheme();
+  return {
+    ...(theme.terminal
+      ? {
+          backgroundColor: theme.surfaces.modal.background,
+          borderColor: theme.colors.line,
+          borderRadius: 0,
+        }
+      : {
+          backgroundColor: theme.surfaces.modal.background,
+          borderColor: theme.colors.lineSoft,
+          borderRadius: lookRadius(theme.look, MODAL_RADIUS),
+          ...(theme.surfaces.modal.boxShadow ? { boxShadow: theme.surfaces.modal.boxShadow } : {}),
+        }),
+    borderWidth: theme.geometry.lineWidth,
+  };
+};
 
 /** The decision and its object as the title; `detail` adds only what changes it. */
 export function DialogHeader(props: {
@@ -303,6 +318,11 @@ export function DialogHeader(props: {
   detail?: string;
   wrapTitle?: boolean;
 }) {
+  const theme = () => useResolvedTheme();
+  const headerTextStyle = () => ({
+    fontSize: FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
   return (
     <View style={{ gap: 8 }}>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -311,9 +331,9 @@ export function DialogHeader(props: {
           role="header"
           style={[
             {
-              ...textStyle,
-              fontWeight: fontWeights.semibold,
-              color: C.text,
+              ...headerTextStyle(),
+              fontWeight: FONT_WEIGHTS.semibold,
+              color: theme().surfaces.modal.foregrounds.text,
               flexGrow: 1,
               flexShrink: 1,
             },
@@ -325,7 +345,10 @@ export function DialogHeader(props: {
         {props.trailing}
       </View>
       <If when={props.detail}>
-        <Text class={prettyTextClass} style={{ ...textStyle, color: C.secondary }}>
+        <Text
+          class={prettyTextClass}
+          style={{ ...headerTextStyle(), color: theme().surfaces.modal.foregrounds.secondary }}
+        >
           {props.detail}
         </Text>
       </If>
@@ -336,24 +359,15 @@ export function DialogHeader(props: {
 /** Ends the title row of a dialog with nothing to submit, in place of a footer. */
 export function DialogClose(props: { disabled?: boolean; onPress(): void }) {
   return (
-    <Button
-      accessibilityLabel={tr('Close')}
-      tooltip={textTooltip(() => tr('Close · Esc'))}
+    <IconButton
+      icon="close"
+      label={tr('Close')}
+      emphasis="quiet"
+      tooltip={<Tooltip content={tr('Close · Esc')} />}
       disabled={props.disabled}
       onPress={props.onPress}
-      style={{
-        ...controlStyle(),
-        width: 32,
-        paddingHorizontal: 0,
-        alignItems: 'center',
-        flexShrink: 0,
-      }}
-      hoverStyle={quietHoverStyle()}
-      activeStyle={quietActiveStyle()}
-      focusStyle={quietFocusStyle()}
-    >
-      <Icon name="close" color={C.secondary} />
-    </Button>
+      style={{ flexShrink: 0 }}
+    />
   );
 }
 
@@ -373,5 +387,3 @@ export function DialogFooter(props: { children: JSX.Element }) {
     </View>
   );
 }
-
-const textStyle = { fontSize: fontSizes.body, lineHeight: platform.idiom === 'terminal' ? 16 : 20 };

@@ -350,6 +350,11 @@ impl RunView {
                     && matches!(spec.backend, BackendSpec::Historical {})),
             "historical source trigger requires a non-local non-executable source installation",
         )?;
+        require(
+            matches!(spec.backend, BackendSpec::Realtime { .. })
+                == matches!(spec.trigger, Trigger::Realtime),
+            "realtime trigger and backend must agree",
+        )?;
         require(!spec.owner.deployment.is_nil(), "nil run owner deployment")?;
         spec.owner
             .namespace
@@ -1839,6 +1844,23 @@ impl RunView {
                 }
             }
             Fact::ToolsLoaded { .. } => {}
+            Fact::CallToolAdmitted { .. } | Fact::CallToolSettled { .. } => {
+                require(
+                    matches!(self.spec.backend, BackendSpec::Realtime { .. }),
+                    "call tool outside realtime run",
+                )?;
+            }
+            Fact::CallUtterance(line) => {
+                require(
+                    matches!(self.spec.backend, BackendSpec::Realtime { .. })
+                        && line.call_id == self.run
+                        && line.sequence == recorded.revision
+                        && (0..=recorded.at.0).contains(&line.occurred_at.0)
+                        && !line.text.trim().is_empty()
+                        && !self.stopped,
+                    "invalid sealed call utterance",
+                )?;
+            }
             Fact::SessionTitleFailed { cause } => {
                 cause
                     .validate()

@@ -42,6 +42,17 @@ export type DictationRecordingTarget =
   | { localNative: true; modelId: string; language?: string };
 
 export const DEFAULT_LOCAL_VOICE_MODEL_ID = 'whisper-base-int8';
+export const WHISPER_BASE_BUNDLE_IDS = [
+  'whisper-base-int8-encoder',
+  'whisper-base-int8-decoder',
+  'whisper-base-int8-tokens',
+] as const;
+export const WHISPER_SMALL_LOCAL_VOICE_MODEL_ID = 'whisper-small-int8';
+export const WHISPER_SMALL_BUNDLE_IDS = [
+  'whisper-small-int8-encoder',
+  'whisper-small-int8-decoder',
+  'whisper-small-int8-tokens',
+] as const;
 export const QWEN3_ASR_LOCAL_VOICE_MODEL_ID = 'qwen3-asr-0.6b-q8';
 export const QWEN3_ASR_BUNDLE_IDS = [
   'qwen3-asr-0.6b-config',
@@ -293,9 +304,66 @@ export function selectedLocalVoiceModelId(target?: DictationTarget | null): stri
   return DEFAULT_LOCAL_VOICE_MODEL_ID;
 }
 
+export function isOnnxWhisperModelId(modelId?: string | null): boolean {
+  const normalized = normalizeOptionalText(modelId) ?? DEFAULT_LOCAL_VOICE_MODEL_ID;
+  return (
+    normalized === DEFAULT_LOCAL_VOICE_MODEL_ID || normalized === WHISPER_SMALL_LOCAL_VOICE_MODEL_ID
+  );
+}
+
 export function hasQwen3AsrAssets(status?: VoiceAssetsStatus | null): boolean {
   const assets = status?.assets ?? [];
   return assets.some((item) => (QWEN3_ASR_BUNDLE_IDS as readonly string[]).includes(item.id));
+}
+
+export type Qwen3Acceleration = 'metal' | 'cpu';
+
+export function resolveQwen3Acceleration(status?: VoiceAssetsStatus | null): Qwen3Acceleration {
+  return status?.qwen3Acceleration === 'metal' ? 'metal' : 'cpu';
+}
+
+export type Qwen3ModelOptionTitleKey =
+  | 'Qwen3-ASR 0.6B (Apple Silicon GPU · High quality)'
+  | 'Qwen3-ASR 0.6B (CPU · High quality, slower)';
+
+export function qwen3ModelOptionTitleKey(
+  acceleration: Qwen3Acceleration,
+): Qwen3ModelOptionTitleKey {
+  return acceleration === 'metal'
+    ? 'Qwen3-ASR 0.6B (Apple Silicon GPU · High quality)'
+    : 'Qwen3-ASR 0.6B (CPU · High quality, slower)';
+}
+
+export type Qwen3ModelDescriptionKey =
+  | 'High-quality offline recognition accelerated by Apple Silicon Metal GPU.'
+  | 'High-quality cross-platform CPU offline recognition. Slower on CPU; 8+ cores recommended.';
+
+export function qwen3ModelDescriptionKey(
+  acceleration: Qwen3Acceleration,
+): Qwen3ModelDescriptionKey {
+  return acceleration === 'metal'
+    ? 'High-quality offline recognition accelerated by Apple Silicon Metal GPU.'
+    : 'High-quality cross-platform CPU offline recognition. Slower on CPU; 8+ cores recommended.';
+}
+
+export type Qwen3AssetDescriptionKey =
+  | 'Apple Silicon Metal GPU (~1.75 GB download, ~950 MB on disk)'
+  | 'Apple Silicon Metal GPU high-quality recognition'
+  | 'Cross-platform CPU (~1.75 GB download, ~950 MB on disk · slower, 8+ cores recommended)'
+  | 'Cross-platform CPU high-quality recognition (slower, 8+ cores recommended)';
+
+export function qwen3AssetDescriptionKey(
+  acceleration: Qwen3Acceleration,
+  isNotInstalled: boolean,
+): Qwen3AssetDescriptionKey {
+  if (acceleration === 'metal') {
+    return isNotInstalled
+      ? 'Apple Silicon Metal GPU (~1.75 GB download, ~950 MB on disk)'
+      : 'Apple Silicon Metal GPU high-quality recognition';
+  }
+  return isNotInstalled
+    ? 'Cross-platform CPU (~1.75 GB download, ~950 MB on disk · slower, 8+ cores recommended)'
+    : 'Cross-platform CPU high-quality recognition (slower, 8+ cores recommended)';
 }
 
 export function normalizeDictationPolicy(policy?: DictationPolicy | null): DictationPolicy {
@@ -365,30 +433,6 @@ export function isLoopbackDestination(
   return destination === 'host_loopback';
 }
 
-const IPV4_LOOPBACK_RE =
-  /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
-
-/**
- * Returns true when `baseUrl` is an HTTP(S) URL targeting the local loopback
- * interface (`localhost`, `127.0.0.0/8`, or `::1`), matching backend
- * `is_loopback_url` so keyless local endpoints can be saved and selected.
- */
-export function isLoopbackBaseUrl(baseUrl: string | null | undefined): boolean {
-  if (typeof baseUrl !== 'string') return false;
-  const trimmed = baseUrl.trim();
-  if (!trimmed) return false;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    const host = parsed.hostname.toLowerCase();
-    return (
-      host === 'localhost' || host === '::1' || host === '[::1]' || IPV4_LOOPBACK_RE.test(host)
-    );
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Progressive disclosure: show the local-connection authorization toggle only when
  * a loopback connection exists in the catalog, the pinned target is loopback, or
@@ -399,6 +443,12 @@ export function hasRelevantLoopback(status: DictationStatus | null): boolean {
   if (status.policy.allowLoopback) return true;
   if (isLoopbackDestination(status.resolved?.audioDestination)) return true;
   return status.choices.some((choice) => isLoopbackDestination(choice.audioDestination));
+}
+
+export function canAutoSelectDictationChoice(
+  choice: Pick<DictationChoice, 'apiKeyRequired' | 'hasCredential'> | null | undefined,
+): boolean {
+  return Boolean(choice && (!choice.apiKeyRequired || choice.hasCredential));
 }
 
 export function buildConnectionTarget(
@@ -436,7 +486,6 @@ export type DictationBlockedMessageKey =
   | 'Download the local voice model below to use on-device dictation.'
   | 'Local voice model failed verification. Reinstall it below.'
   | 'Install ONNX Runtime or configure ORT_DYLIB_PATH to use on-device dictation.'
-  | 'Qwen3-ASR Metal requires Apple Silicon. Choose Whisper Base on this device.'
   | 'The selected local voice model is not supported.';
 
 export function blockedReasonMessageKey(
@@ -464,8 +513,6 @@ export function blockedReasonMessageKey(
       return 'Local voice model failed verification. Reinstall it below.';
     case 'local_runtime_missing':
       return 'Install ONNX Runtime or configure ORT_DYLIB_PATH to use on-device dictation.';
-    case 'local_metal_unsupported':
-      return 'Qwen3-ASR Metal requires Apple Silicon. Choose Whisper Base on this device.';
     case 'local_model_unknown':
       return 'The selected local voice model is not supported.';
     case null:
@@ -916,6 +963,23 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
     });
 
   /**
+   * Atomically enable dictation polishing and bind a specific target model in one
+   * revision-checked write so concurrent edits cannot enable a cloud model unexpectedly.
+   */
+  const enablePolishWithModel = (selection: { connectionId: string; modelId: string }) =>
+    patchDiscreteField((latest) => {
+      const currentPolish = normalizeDictationPolishPolicy(latest.policy.polish);
+      return {
+        polish: {
+          ...currentPolish,
+          enabled: true,
+          connectionId: selection.connectionId,
+          modelId: selection.modelId,
+        },
+      };
+    });
+
+  /**
    * Multi-field text save (model, language, prompt, optional polish dictionary)
    * against the revision the user edited from. Never blindly replays on
    * revision_conflict: refreshes the latest snapshot and returns { kind: 'conflict' }
@@ -1004,14 +1068,23 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
     }
   };
 
-  const enableForConnection = async (connectionId: string) => {
+  const autoSelectConnection = async (connectionId: string): Promise<boolean> => {
+    const latest = await refresh({ force: true });
+    const choice = latest?.choices.find((item) => item.basis.connectionId === connectionId);
+    if (!canAutoSelectDictationChoice(choice)) return false;
+    return (await selectConnection(connectionId)) !== null;
+  };
+
+  const enableForConnection = async (connectionId: string): Promise<boolean> => {
     await initialize();
+    const latest = await refresh({ force: true });
+    const choice = latest?.choices.find((item) => item.basis.connectionId === connectionId);
+    if (!canAutoSelectDictationChoice(choice)) return false;
     if (!enabled()) {
       await storage.setItem(prefix() + 'enabled', 'true');
       enabled.set(true);
     }
-    await refresh({ force: true });
-    await selectConnection(connectionId);
+    return (await selectConnection(connectionId)) !== null;
   };
 
   const policy = (): DictationPolicy => status()?.policy ?? emptyDictationPolicy();
@@ -1070,7 +1143,16 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
         setError(String(e), 'save');
         return null;
       }),
+    enablePolishWithModel: (selection: {
+      connectionId: string;
+      modelId: string;
+    }): Promise<DiscreteCommitOutcome | null> =>
+      enablePolishWithModel(selection).catch((e) => {
+        setError(String(e), 'save');
+        return null;
+      }),
     saveTextFields,
+    autoSelectConnection,
     enableForConnection,
     /**
      * Post-processes a raw speech-to-text transcript using the configured polish

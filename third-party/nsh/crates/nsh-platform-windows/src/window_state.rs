@@ -966,11 +966,12 @@ pub(crate) fn bounds_of(hwnd: HWND) -> Option<Bounds<Points>> {
     with_screens(|screens| Some(screen_of(screens, hwnd, rect)?.bounds(rect)))
 }
 
-/// `rect` (screen pixels) in screen points, converted on the monitor with
-/// most of it: a tray icon's, whose taskbar may be on another monitor than
-/// the app's window.
-pub(crate) fn screen_bounds(rect: RECT) -> Option<Bounds<Points>> {
-    with_screens(|screens| Some(screens.native_screen(rect)?.bounds(rect)))
+/// The monitor covering most of `rect` in pixels, and the rectangle in screen points.
+pub fn screen_bounds(rect: RECT) -> Option<(DisplayId, Bounds<Points>)> {
+    with_screens(|screens| {
+        let screen = screens.native_screen(rect)?;
+        Some((screen.display.id, screen.bounds(rect)))
+    })
 }
 
 #[cfg(test)]

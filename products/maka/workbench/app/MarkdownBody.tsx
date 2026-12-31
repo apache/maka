@@ -22,10 +22,16 @@ import { cleanup, computed, effect, platform, signal, Text, untracked, View } fr
 import type { TextViewHeadingsEvent, TextViewRef, TextViewVisibleBlocksEvent } from 'nsh/base';
 import { SourceChip } from './AnswerSources';
 import { citationOffsets, type InlineCitation, type AnswerSource } from './answerCitations';
+import {
+  EMPTY_FIND_RANGES,
+  type BindSearchHighlight,
+  type FindTextRange,
+} from './conversationFindCore';
 import { hasTextPrefix, messageBytes, type Row } from './history';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { MermaidView } from './MermaidView';
 import { MarkdownImageView } from './MarkdownImage';
+import { markdownImageId } from './bodyImageGalleryCore';
 import { SpecView, markdownExtensions } from './SpecView';
 import { RoomInviteCard, withRoomInvitations } from './RoomInviteCard';
 import { ThemeCard } from './ThemeCard';
@@ -208,6 +214,7 @@ export function MarkdownBody(props: {
   retrySpec?: SpecRetryControl;
   citations?(): readonly InlineCitation[] | undefined;
   bindToc?: BindTextViewToc;
+  bindSearch?: BindSearchHighlight;
   sourceId: string;
   sessionId: string;
   compact?: boolean;
@@ -235,6 +242,7 @@ export function MarkdownBody(props: {
   fillingPrefix?(): boolean;
   /** Disable parent-viewport virtualization so the body sizes to its content inside shrink-to-fit bubbles. */
   virtualized?: boolean;
+  galleryOwner?: string | (() => string | undefined);
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   userScroll(): void;
 }) {
@@ -346,6 +354,11 @@ export function MarkdownBody(props: {
   const readingStyle = () => (props.compact ? secondaryTextStyle : readingTextStyle());
   const color = () => (props.compact && !props.fullColor ? C.muted : C.text);
   const blockGap = chatMarkdownBlockGap(props.compact);
+  const plainSearch = computed(() => {
+    const bound = props.bindSearch?.('plain');
+    if (bound) cleanup(() => bound.dispose());
+    return bound;
+  });
 
   const deferPrefixlessSource = () => {
     if (props.text !== undefined || !props.fillingPrefix?.()) return false;
@@ -392,7 +405,11 @@ export function MarkdownBody(props: {
             when={deferPrefixlessSource() && !prefixFallbackExpired()}
             else={
               <Text style={{ ...readingStyle(), color: color() }}>
-                <SourceText row={props.row} sourceId={props.sourceId} />
+                <SourceText
+                  row={props.row}
+                  sourceId={props.sourceId}
+                  highlight={() => plainSearch()?.highlight() ?? null}
+                />
               </Text>
             }
           >
@@ -431,6 +448,7 @@ export function MarkdownBody(props: {
               }
               const textViewNode = signal<TextViewRef | null>(null);
               const currentBindToc = computed(() => props.bindToc);
+              const currentBindSearch = computed(() => props.bindSearch);
               const segKind = computed(() => seg().kind);
               const segStart = computed(() => {
                 const current = seg();
@@ -443,6 +461,14 @@ export function MarkdownBody(props: {
                 const bind = currentBindToc();
                 if (!bind) return undefined;
                 const bound = bind(segKey, segStart());
+                cleanup(() => bound.dispose());
+                return bound;
+              });
+              const searchPart = computed(() => {
+                if (segKind() !== 'markdown') return undefined;
+                const bind = currentBindSearch();
+                if (!bind) return undefined;
+                const bound = bind(segKey);
                 cleanup(() => bound.dispose());
                 return bound;
               });
@@ -460,6 +486,14 @@ export function MarkdownBody(props: {
                   if (lastVisibleBlocksEvent !== null) {
                     bound.onVisibleBlocksChange(lastVisibleBlocksEvent);
                   }
+                });
+              });
+              effect(() => {
+                const bound = searchPart();
+                const node = textViewNode();
+                if (!bound) return;
+                untracked(() => {
+                  bound.onRef(node);
                 });
               });
               const extensions = () => {
@@ -489,6 +523,11 @@ export function MarkdownBody(props: {
                             }
                           : undefined
                       }
+                      searchMatches={
+                        (searchPart()?.ranges() ?? EMPTY_FIND_RANGES) as FindTextRange[]
+                      }
+                      searchMatchesVersion={searchPart()?.version() ?? null}
+                      currentSearchMatch={searchPart()?.current() ?? null}
                       markdown={(() => {
                         const s = seg();
                         return s.kind === 'markdown' ? s.text : '';
@@ -571,15 +610,32 @@ export function MarkdownBody(props: {
                             return target.focus();
                           });
                       }}
-                      renderImage={(image, context) => (
-                        <MarkdownImageView
-                          image={() => image}
-                          sessionId={props.sessionId}
-                          linked={context.link != null}
-                          flow={context.flow}
-                          lineHeight={context.lineHeight}
-                        />
-                      )}
+                      renderImage={(image, context) => {
+                        const linked = context.link != null;
+                        const imageIndex = typeof context.index === 'number' ? context.index : -1;
+                        const galleryId =
+                          !linked && imageIndex >= 0
+                            ? () => {
+                                const owner =
+                                  typeof props.galleryOwner === 'function'
+                                    ? props.galleryOwner()
+                                    : props.galleryOwner;
+                                return owner
+                                  ? markdownImageId(owner, segKey, imageIndex, image.src)
+                                  : undefined;
+                              }
+                            : undefined;
+                        return (
+                          <MarkdownImageView
+                            image={() => image}
+                            sessionId={props.sessionId}
+                            linked={linked}
+                            flow={context.flow}
+                            lineHeight={context.lineHeight}
+                            galleryId={galleryId}
+                          />
+                        );
+                      }}
                       renderCodeBlockAction={(action) => <CodeBlockAction action={action} />}
                       codeBlockActions={codeBlockActions()}
                       styles={chatMarkdownStyles({

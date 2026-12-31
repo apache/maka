@@ -428,6 +428,7 @@ export function buildNotesEditorConfig(callbacks: {
 
   const agentReviewPlugin = new RichEditorPlugin('agent-review');
   const findPlugin = new RichEditorPlugin('notes-find');
+  const linksPlugin = new RichEditorPlugin('notes-links');
 
   return {
     extensions: [
@@ -446,6 +447,6 @@ export function buildNotesEditorConfig(callbacks: {
       MakaMermaidExtension,
       MakaMathExtension,
     ],
-    plugins: [markdown(), agentReviewPlugin, findPlugin],
+    plugins: [markdown(), agentReviewPlugin, findPlugin, linksPlugin],
   };
 }

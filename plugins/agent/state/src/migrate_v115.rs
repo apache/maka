@@ -3798,6 +3798,8 @@ mod tests {
             },
             summary_repair_of: None,
             compaction_recovery: None,
+            required_tool_choice: false,
+            required_tool_fallback_of: None,
             source_capture: src_cap1_blob.reference().clone(),
             source_digest: src_cap1.cut.digest.clone(),
             effective_source_digest: proj1_blob.reference().digest.clone(),
@@ -3900,6 +3902,8 @@ mod tests {
             composition: req1_spec.composition.clone(),
             summary_repair_of: None,
             compaction_recovery: None,
+            required_tool_choice: false,
+            required_tool_fallback_of: None,
             source_capture: src_cap2_blob.reference().clone(),
             source_digest: src_cap2.cut.digest.clone(),
             effective_source_digest: src_cap2.current.digest.clone(),
@@ -5703,5 +5707,196 @@ mod tests {
         assert_eq!(blobs[2].1, user_cell_bytes);
         assert_eq!(blobs[4].0, f2_sha);
         assert_eq!(blobs[4].1, f2_bytes);
+    }
+
+    #[test]
+    fn migrate_v115_normalizes_legacy_excluded_queue_admission_consistent_with_history() {
+        use maka_agent_facts::{
+            durable::{BackendSpec, Budget, RunOrigin, RunOwner, RunSpec, SCHEMA_VERSION, Trigger},
+            execution::CollaborationMode,
+            input::{DeliveredMessage, MessageInput, RunInput},
+            language::Language,
+            memory::MemoryAdmission,
+            message::{MessageDisposition, MessageOrigin, Placement, RootSourceMessage},
+        };
+
+        let db = setup_pre_115_db();
+        let owner = RunOwner {
+            deployment: Uuid::new_v4(),
+            namespace: serde_json::from_value(json!([Uuid::new_v4()])).unwrap(),
+        };
+        let session = "s-legacy-excluded-v115";
+        let dummy_blob = ContentBlob::json(&json!({})).unwrap();
+        let dummy_ref = dummy_blob.reference().clone();
+        let _ = dummy_blob.store(&db).unwrap();
+
+        let make_pending_event = |req_id: &str, msg_id: &str, admission_in_body: &str| {
+            let content = MessageInput::from(format!("pending {req_id}"));
+            let digest = content.content_digest().unwrap();
+            let rsm = RootSourceMessage {
+                message: DeliveredMessage {
+                    message_id: msg_id.into(),
+                    content: content.clone(),
+                    submitted_content_digest: digest,
+                    origin: Some(MessageOrigin::BakaWorker {
+                        session_id: "w-1".into(),
+                        run_id: None,
+                    }),
+                },
+                unprepared_content: content.clone(),
+                submitted_placement: Placement::NextTurn,
+                disposition: MessageDisposition::TurnStarted,
+                submitted_intent: None,
+                from_channel: false,
+            };
+            let mut src_json = serde_json::to_value(&rsm).unwrap();
+            src_json["origin"]["kind"] = json!("bot_worker");
+            let src_blob = ContentBlob::json(&src_json).unwrap();
+            let src_cid = src_blob.store(&db).unwrap();
+
+            let mut inp_json = serde_json::to_value(RunInput::Message {
+                content,
+                request_fingerprint: Some(format!("fp-{req_id}")),
+                source_messages: Vec::new(),
+            })
+            .unwrap();
+            inp_json["source_messages"] = json!([src_json]);
+            let inp_blob = ContentBlob::json(&inp_json).unwrap();
+            let inp_cid = inp_blob.store(&db).unwrap();
+
+            let spec = RunSpec {
+                schema_version: SCHEMA_VERSION,
+                session_id: session.into(),
+                owner: owner.clone(),
+                turn_id: format!("t-{req_id}"),
+                origin: RunOrigin::Local,
+                trigger: Trigger::Message {
+                    message_id: msg_id.into(),
+                },
+                workspace: "/tmp".into(),
+                permission_basis: maka_sandbox::workspace::PermissionBasis {
+                    boundary_revision: 1,
+                    binding: maka_sandbox::workspace::BindingStamp {
+                        id: Uuid::new_v4(),
+                        permission_epoch: 1,
+                    },
+                },
+                permission_ceiling: maka_sandbox::Permissions {
+                    sandbox: maka_sandbox::Sandbox::Disabled,
+                    approval: maka_sandbox::Approval::Never,
+                },
+                host_capabilities: Default::default(),
+                network_approval_ceiling: None,
+                filesystem_approval_ceiling: None,
+                backend: BackendSpec::Historical {},
+                collaboration: CollaborationMode::Agent,
+                language: Language::EN,
+                tool_discovery: false,
+                allowed_tools: None,
+                mcp_revision: None,
+                compaction_prompt: None,
+                memory_projection: None,
+                work_facts_delta: None,
+                memory_admission: MemoryAdmission::Disabled,
+                automatic_memory_epoch: None,
+                system_prompt: dummy_ref.clone(),
+                tool_selection: dummy_ref.clone(),
+                input: inp_blob.reference().clone(),
+                budget: Budget {
+                    tokens: None,
+                    retries: 0,
+                    deadline: None,
+                },
+                budget_basis: None,
+            };
+            let ev = crate::queue::Event::Command {
+                expected_revision: 0,
+                resume_after_interrupt: None,
+                edit: crate::queue::QueueEdit::Enqueue {
+                    request: Box::new(crate::queue::PreparedRequest {
+                        id: crate::queue::RequestId(req_id.into()),
+                        message_id: msg_id.into(),
+                        spec,
+                        enqueue_memory_epoch: None,
+                        source: src_blob.reference().clone(),
+                        resources: dummy_ref.clone(),
+                        required_tools: BTreeSet::new(),
+                    }),
+                    placement: crate::queue::Placement::Followup,
+                },
+            };
+            let mut ev_json = serde_json::to_value(&ev).unwrap();
+            ev_json["edit"]["request"]["spec"]["memoryAdmission"] = json!(admission_in_body);
+            let ev_blob = ContentBlob::json(&ev_json).unwrap();
+            let ev_cid = ev_blob.store(&db).unwrap();
+            (ev_cid, src_cid, inp_cid)
+        };
+
+        // Case 1: memoryAdmission='excluded' inside body JSON, column NULL.
+        let (ev1_cid, src1_cid, inp1_cid) =
+            make_pending_event("req-excluded-body", "m-excluded-body", "excluded");
+        // Case 2: memory_admission='excluded' override column (from v57), body has 'enabled'.
+        let (ev2_cid, src2_cid, inp2_cid) =
+            make_pending_event("req-excluded-col", "m-excluded-col", "enabled");
+
+        db.execute(
+            "INSERT INTO agent_queue_events(session, revision, id, at, body_content_id, memory_admission)
+             VALUES (?1, 1, 'qe-1', 100, ?2, NULL), (?1, 2, 'qe-2', 101, ?3, 'excluded')",
+            params![session, ev1_cid, ev2_cid],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO agent_queue_content_pins(session, request, content_id) VALUES
+             (?1, 'req-excluded-body', ?2), (?1, 'req-excluded-body', ?3),
+             (?1, 'req-excluded-col', ?4), (?1, 'req-excluded-col', ?5)",
+            params![session, src1_cid, inp1_cid, src2_cid, inp2_cid],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO agent_queue_heads(session, revision) VALUES (?1, 2)",
+            [session],
+        )
+        .unwrap();
+
+        migrate(&db).expect("v115 migration with legacy excluded queue entries must succeed");
+
+        // Exact consistency invariant from upgrade_compat.rs.
+        let inconsistent: i64 = db
+            .query_row(
+                "WITH pending AS (
+                   SELECT session,request,coalesce(entry_json->>'$.request.spec.memoryAdmission','unknown') AS admission
+                   FROM agent_queue_items WHERE state='pending'
+                 ), last_edit AS (
+                   SELECT p.session,p.request,max(e.revision) AS revision
+                   FROM (SELECT DISTINCT session FROM pending) affected
+                   CROSS JOIN agent_queue_events e ON e.session=affected.session
+                   CROSS JOIN contents b ON b.id=e.body_content_id
+                   CROSS JOIN pending p ON p.session=e.session AND p.request=maka_content_text(b.payload,b.encoding)->>'$.edit.request.id'
+                   WHERE maka_content_text(b.payload,b.encoding)->>'$.kind'='command'
+                     AND maka_content_text(b.payload,b.encoding)->>'$.edit.kind' IN ('enqueue','update')
+                   GROUP BY p.session,p.request
+                 )
+                 SELECT count(*) FROM pending p LEFT JOIN last_edit l USING(session,request)
+                 LEFT JOIN agent_queue_events e ON e.session=l.session AND e.revision=l.revision
+                 LEFT JOIN contents b ON b.id=e.body_content_id
+                 WHERE l.revision IS NULL OR p.admission IS NOT coalesce(
+                   e.memory_admission,maka_content_text(b.payload,b.encoding)->>'$.edit.request.spec.memoryAdmission','unknown')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            inconsistent, 0,
+            "rebuilt queue admission must match queue history"
+        );
+
+        let snapshot = crate::queue::read_queue(&db, session, None).unwrap();
+        assert_eq!(snapshot.entries.len(), 2);
+        for item in &snapshot.entries {
+            assert_eq!(
+                item.request.spec.memory_admission,
+                MemoryAdmission::Disabled
+            );
+        }
     }
 }

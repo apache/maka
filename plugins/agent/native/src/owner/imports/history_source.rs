@@ -108,7 +108,7 @@ impl Owner {
             mcp_revision: None,
             compaction_prompt: None,
             automatic_memory_epoch: None,
-            memory_admission: maka_agent_facts::memory::MemoryAdmission::Excluded,
+            memory_admission: maka_agent_facts::memory::MemoryAdmission::Unknown,
             memory_projection: None,
             work_facts_delta: None,
             system_prompt: system.reference().clone(),

@@ -19,6 +19,7 @@
 
 import { createHash } from 'crypto';
 import {
+  batch,
   type Bounds,
   untracked,
   Clipboard,
@@ -55,11 +56,27 @@ import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import { host as nativeHost, MarkdownFileEditor } from 'maka/host';
 import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './LinkContextMenu';
 import { settingsValue } from './settingsOperations';
-import type { AgentFileChange, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
+import type {
+  AgentFileChange,
+  QuoteRef,
+  WorkspacePath,
+} from '../../../../packages/plugin-sdk/src/index.js';
 import type { FileView, Host, Output } from './host';
 import { chatMarkdownStyles } from './MarkdownBody';
 import { MermaidView } from './MermaidView';
 import { InlineCallout, RegionEmptyError } from './Feedback';
+import { NativeFileTree } from './NativeFileTree';
+import {
+  MAX_DIRECTORY_PREVIEW_DEPTH,
+  buildChildFileTarget,
+  buildDirectoryPreviewTree,
+  createDirectoryRecoveryState,
+  previewPathKey,
+  type DirectorySnapshot,
+  type PreviewDirectoryEntry,
+  type PreviewFileReadPath,
+} from './directoryPreviewCore';
+import { readPreviewDirectory, type PreviewDirectoryReader } from './workspaceDirectory';
 import { Icon } from './Icon';
 import { hasOpenModalSurface } from './ModalDialog';
 import { PreviewImageCanvas, ImageViewerButton, type OpenImageViewer } from './ImageViewer';
@@ -67,10 +84,12 @@ import { diskFileActions, isMacOsAppBundlePath, type FileActions } from './fileA
 import { revealLabel, runFileAction } from './FileActionMenu';
 import { toast } from './toastStore';
 import { tr } from './locale';
+import { readingPlace } from './readingPlace';
 import { formatCount } from './numberFormat';
 import { reviewNoteToQuote, InlineReviewComposer, InlineReviewNoteCard } from './ReviewComposer';
 import {
   basenameLabel,
+  parentPathOf,
   type CodeDefinitionResult as AgentCodeDefinitionResult,
   type CodeHoverResult as AgentCodeHoverResult,
   type ReviewNote,
@@ -209,6 +228,9 @@ export type CurrentFileModel = FileActions & {
   readRange?: PdfRangeReader;
   pdfViewerUrl?: () => Promise<string>;
   pdfViewerOrigin?: () => Promise<string>;
+  browseDirectory?: (path: PreviewFileReadPath) => PreviewDirectoryReader;
+  directorySupported?: () => boolean | null;
+  pathLabel?: (path: WorkspacePath) => string;
   refresh(): void;
   dispose(): void;
 };
@@ -290,6 +312,30 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     return b !== null && b.original !== b.text;
   };
   const stale = signal(false);
+  const hasMethodProbe = typeof host.hasMethod === 'function';
+  const directorySupported = signal<boolean | null>(
+    isAttachment ? false : hasMethodProbe ? null : typeof host.query === 'function',
+  );
+  let directoryProbe: Promise<void> | undefined;
+  function probeDirectorySupport(force = false) {
+    if (isAttachment || !hasMethodProbe) return;
+    if (!force && (directorySupported() !== null || directoryProbe)) return;
+    const run = host
+      .hasMethod('agent', 'listDirectory')
+      .then(
+        (supported) => {
+          if (alive) directorySupported.set(supported);
+        },
+        () => {
+          // Do not mask transport failures behind legacy fallback; let listDirectory surface errors.
+          if (alive) directorySupported.set(true);
+        },
+      )
+      .finally(() => {
+        if (directoryProbe === run) directoryProbe = undefined;
+      });
+    directoryProbe = run;
+  }
   const anchor = signal<WorkspaceFileAnchor | undefined>(target.anchor);
   let alive = true;
   let active = false;
@@ -759,6 +805,15 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
       : undefined,
     pdfViewerUrl: host.pdfViewerUrl,
     pdfViewerOrigin: host.pdfViewerOrigin,
+    browseDirectory:
+      typeof host.query === 'function' && !isAttachmentFilePath(target.path)
+        ? (path) => readPreviewDirectory(host, target.sessionId, path)
+        : undefined,
+    directorySupported: () => {
+      if (directorySupported() === null) probeDirectorySupport();
+      return directorySupported();
+    },
+    pathLabel: typeof host.pathLabel === 'function' ? (path) => host.pathLabel(path) : undefined,
     setAnchor(next) {
       anchor.set(next);
     },
@@ -829,6 +884,7 @@ export function CurrentFile(props: {
   navigation?: FileCodeNavigation;
   canAsk?: () => boolean;
   onAsk?(quote: QuoteRef): boolean;
+  openFile?: (target: WorkspaceFileTarget) => void;
 }) {
   const model = props.model;
   const question = model.selectionQuestion;
@@ -911,6 +967,19 @@ export function CurrentFile(props: {
       ? receipt
       : null;
   };
+  const isDirectoryCapability = () => {
+    if (!model.browseDirectory) return false;
+    return model.directorySupported ? model.directorySupported() : true;
+  };
+  const isDirectoryPreview = () => {
+    const value = view();
+    return (
+      value?.kind === 'unsupported' &&
+      value.fileKind === 'directory' &&
+      !isMacOsAppBundlePath(model.externalPath ?? model.target.title, platform.os) &&
+      isDirectoryCapability() === true
+    );
+  };
   const readable = () => {
     const value = view();
     return (
@@ -919,7 +988,8 @@ export function CurrentFile(props: {
       value?.kind === 'docx' ||
       value?.kind === 'spreadsheet' ||
       value?.kind === 'pdf' ||
-      value?.kind === 'media'
+      value?.kind === 'media' ||
+      isDirectoryPreview()
     );
   };
   const emptyHeight = signal(0);
@@ -971,6 +1041,13 @@ export function CurrentFile(props: {
             return tr('This spreadsheet could not be parsed. It may be corrupted or incomplete.');
         }
       case 'unsupported':
+        if (
+          value.fileKind === 'directory' &&
+          !isMacOsAppBundlePath(model.externalPath ?? model.target.title, platform.os) &&
+          isDirectoryCapability() === null
+        ) {
+          return tr('Loading files…');
+        }
         return tr('This {kind} cannot be previewed.', {
           kind:
             value.fileKind === 'symlink'
@@ -1159,8 +1236,11 @@ export function CurrentFile(props: {
           </If>
         </Scroll>
       </If>
+      <If when={isDirectoryPreview()}>
+        <DirectoryPreview model={model} openFile={props.openFile} />
+      </If>
       <Each
-        of={readable() && view() ? [view()!] : []}
+        of={!isDirectoryPreview() && readable() && view() ? [view()!] : []}
         key={(value) =>
           value.kind === 'text'
             ? 'editor'
@@ -1489,6 +1569,233 @@ function SvgPreview(props: { source: () => string; title: string; onOpenSource: 
   );
 }
 
+function DirectoryPreview(props: {
+  model: CurrentFileModel;
+  openFile?: (target: WorkspaceFileTarget) => void;
+}) {
+  const model = props.model;
+  if (isAttachmentFilePath(model.target.path)) return null;
+  const rootPath: PreviewFileReadPath = model.target.path;
+  const rootKey = previewPathKey(rootPath);
+  const expanded = signal<string[]>([]);
+  const readers = signal(new Map<string, PreviewDirectoryReader>());
+  const readerEpoch = signal(0);
+  const recovery = createDirectoryRecoveryState();
+
+  const isAppBundleEntry = (entry: PreviewDirectoryEntry) =>
+    entry.kind === 'directory' &&
+    isMacOsAppBundlePath('absolute' in entry.path ? entry.path.absolute : entry.name, platform.os);
+
+  function closeAll() {
+    for (const reader of readers().values()) reader.close();
+    readers.set(new Map());
+  }
+
+  effect(() => {
+    readerEpoch();
+    const browse = model.browseDirectory;
+    if (!browse) return;
+    const opened = new Set(expanded());
+    const previous = untracked(readers);
+    const keep = new Map<string, PreviewDirectoryReader>();
+    const visited = new Set<string>();
+    function visit(
+      path: PreviewFileReadPath,
+      ancestorKeys: ReadonlySet<string>,
+      ancestorIdentities: ReadonlySet<string>,
+      depth: number,
+    ) {
+      const key = previewPathKey(path);
+      if (ancestorKeys.has(key) || visited.has(key)) return;
+      visited.add(key);
+      const reader = previous.get(key) ?? untracked(() => browse!(path));
+      keep.set(key, reader);
+      if (depth >= MAX_DIRECTORY_PREVIEW_DEPTH) return;
+      const identity = reader.identity();
+      if (identity && ancestorIdentities.has(identity)) return;
+      const nextAncestorKeys = new Set(ancestorKeys);
+      nextAncestorKeys.add(key);
+      const nextAncestorIdentities = new Set(ancestorIdentities);
+      if (identity) nextAncestorIdentities.add(identity);
+      for (const entry of reader.entries()) {
+        if (entry.kind === 'directory' && !isAppBundleEntry(entry)) {
+          const childKey = previewPathKey(entry.path);
+          if (opened.has(childKey)) {
+            visit(entry.path, nextAncestorKeys, nextAncestorIdentities, depth + 1);
+          }
+        }
+      }
+    }
+    visit(rootPath, new Set(), new Set(), 0);
+    for (const [key, reader] of previous) {
+      if (!keep.has(key)) reader.close();
+    }
+    if (previous.size !== keep.size || [...keep.keys()].some((key) => !previous.has(key))) {
+      readers.set(keep);
+    }
+  });
+
+  cleanup(() => untracked(closeAll));
+
+  const rootReader = () => readers().get(rootKey);
+  effect(() => {
+    const reader = rootReader();
+    if (!reader) return;
+    const code = reader.errorCode();
+    const loading = reader.loading();
+    if (recovery.onRootState(code, loading) === 'recover') {
+      untracked(() => {
+        closeAll();
+        readerEpoch.set(readerEpoch() + 1);
+        model.refresh();
+      });
+    }
+  });
+
+  const tree = computed(() => {
+    const snapshots = new Map<string, DirectorySnapshot>();
+    for (const [key, reader] of readers()) {
+      snapshots.set(key, {
+        directoryIdentity: reader.identity(),
+        entries: reader.entries(),
+        loading: reader.loading(),
+        error: reader.error(),
+        next: reader.next(),
+        hasOmittedEntries: reader.hasOmittedEntries(),
+      });
+    }
+    return buildDirectoryPreviewTree({
+      rootKey,
+      snapshots,
+      expanded: new Set(expanded()),
+      isAppBundle: isAppBundleEntry,
+      labels: {
+        loading: tr('Loading files…'),
+        empty: tr('This directory is empty.'),
+        omitted: tr('Some items in this directory cannot be displayed.'),
+        link: tr('Link'),
+        unsupported: tr('Unsupported'),
+        appBundle: tr('Application'),
+        cycle: tr('Circular folder reference'),
+        depthLimit: tr('Maximum folder depth reached'),
+      },
+    });
+  });
+
+  const rootError = () => rootReader()?.error() ?? '';
+  const rootLoading = () => rootReader()?.loading() ?? false;
+  const emptyStatus = () =>
+    rootError() ||
+    (tree().items.length
+      ? ''
+      : rootLoading()
+        ? tr('Loading files…')
+        : rootReader()?.hasOmittedEntries()
+          ? tr('Some items in this directory cannot be displayed.')
+          : tr('This directory is empty.'));
+
+  const refresh = () => {
+    recovery.reset();
+    model.refresh();
+    const active = readers();
+    if (!active.has(rootKey)) {
+      readerEpoch.set(readerEpoch() + 1);
+      return;
+    }
+    batch(() => {
+      for (const reader of active.values()) reader.refresh();
+    });
+  };
+
+  const open = (id: string) => {
+    const entry = tree().files.get(id);
+    if (!entry || !props.openFile) return;
+    props.openFile(
+      buildChildFileTarget({
+        sessionId: model.target.sessionId,
+        entry,
+        parentPathOf,
+        pathLabel: (path) => model.pathLabel?.(path) ?? entry.name,
+      }),
+    );
+  };
+
+  const demand = (id: string) => {
+    const dirKey = tree().moreTargets.get(id);
+    if (dirKey) readers().get(dirKey)?.more();
+  };
+
+  return (
+    <View style={{ flex: 1, minHeight: 0, gap: 6 }}>
+      <View
+        style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}
+      >
+        <ExternalPathLabel path={model.externalPath ?? model.target.title} />
+        <FileAction label={tr('Refresh')} icon="refresh" onPress={refresh} />
+        <RevealFile model={model} />
+      </View>
+      <If
+        when={Boolean(rootError()) && tree().items.length === 0}
+        else={
+          <>
+            <If when={Boolean(rootError() || tree().childError)}>
+              <InlineCallout
+                tone="danger"
+                message={rootError() || tree().childError}
+                action={{ label: tr('Refresh'), onPress: refresh }}
+              />
+            </If>
+            <If when={!rootError() && Boolean(emptyStatus())}>
+              <Text style={{ ...captionTextStyle, padding: 6, color: C.muted }}>
+                {emptyStatus()}
+              </Text>
+            </If>
+            <NativeFileTree
+              label={model.target.title}
+              items={tree().items}
+              expanded={expanded()}
+              setExpanded={(ids) => expanded.set(ids)}
+              open={open}
+              demand={demand}
+              detail={(id) => (
+                <If when={Boolean(tree().notes.get(id))}>
+                  <Text style={{ ...captionTextStyle, color: C.muted }}>
+                    {tree().notes.get(id)}
+                  </Text>
+                </If>
+              )}
+            />
+          </>
+        }
+      >
+        <RegionEmptyError
+          tone="danger"
+          icon="folder"
+          title={rootError()}
+          action={
+            model.reveal
+              ? {
+                  label: revealLabel(),
+                  onPress: inputAction(() => runFileAction('reveal', model.reveal!), null),
+                }
+              : undefined
+          }
+          secondaryAction={
+            model.reveal
+              ? {
+                  label: tr('Retry'),
+                  onPress: inputAction(refresh, null),
+                }
+              : undefined
+          }
+          retry={model.reveal ? undefined : inputAction(refresh, null)}
+          style={{ flex: 1 }}
+        />
+      </If>
+    </View>
+  );
+}
+
 function SourceEditorView(props: {
   tableAsk?: SelectionAsk;
   model: CurrentFileModel;
@@ -1518,6 +1825,8 @@ function SourceEditorView(props: {
     if (ask) ask.leave(next);
     else next();
   };
+  const previewPlace = readingPlace(model, 'preview');
+  const sourcePlace = readingPlace(model, 'source');
   const softWrap = signal(false);
   const finding = signal(false);
   const findQuery = signal('');
@@ -1762,7 +2071,10 @@ function SourceEditorView(props: {
   const calloutMessage = () =>
     model.saveError() ||
     readError() ||
-    (model.stale() ? tr('The workspace may have changed. Refresh for current contents.') : '');
+    // Coming back to a file reads it again by itself.
+    (model.stale() && model.state().kind !== 'loading'
+      ? tr('The workspace may have changed. Refresh for current contents.')
+      : '');
 
   const fileAsk = () => (
     <If when={Boolean(props.onAsk && (props.canAsk ? props.canAsk() : true))}>
@@ -2109,7 +2421,11 @@ function SourceEditorView(props: {
           <If
             when={!model.readOnly}
             else={
-              <Scroll style={{ flex: 1, minHeight: 0 }}>
+              <Scroll
+                contentOffset={previewPlace.start()}
+                onScroll={({ offset }) => previewPlace.keep(offset)}
+                style={{ flex: 1, minHeight: 0 }}
+              >
                 <View style={{ padding: 12 }}>
                   <TextView
                     markdown={fullText()}
@@ -2128,6 +2444,8 @@ function SourceEditorView(props: {
             <MarkdownFileEditor
               renderDiagram={(source) => <MermaidView editable source={() => source} />}
               initialValue={fullText()}
+              initialScrollY={previewPlace.start()?.y ?? 0}
+              onScroll={({ y }) => previewPlace.keep({ x: 0, y })}
               linkColor={C.accentText}
               accessibilityLabel={tr('Markdown document')}
               styles={{
@@ -2186,7 +2504,9 @@ function SourceEditorView(props: {
               <Editor
                 ref={(node) => {
                   editorRef = node;
-                  if (node) consumePendingAnchor();
+                  const start = sourcePlace.start();
+                  if (pendingAnchor) consumePendingAnchor();
+                  else if (start) node?.setScrollOffset(start);
                   cleanup(() => {
                     if (editorRef === node) editorRef = undefined;
                   });
@@ -2218,6 +2538,7 @@ function SourceEditorView(props: {
                   wholeWord: wholeWord(),
                 }}
                 accessibilityLabel={tr('Captured file text')}
+                onScroll={({ offset }) => sourcePlace.keep(offset)}
                 onSelectionChange={({ selections: next }) => selections.set(next)}
                 onSearchChange={({ result }) => searchResult.set(result)}
                 onFindWithSelection={({ query }) => {

@@ -211,7 +211,7 @@ function Fixture() {
   });
   nshHost.on('many-tasks', () => {
     const extra: WorkItem[] = [];
-    for (let i = 1; i <= 8; i++) extra.push(task(`wait-${i}`, `Waiting task ${i}`, 'needs_you'));
+    for (let i = 1; i <= 30; i++) extra.push(task(`wait-${i}`, `Waiting task ${i}`, 'needs_you'));
     for (let i = 1; i <= 6; i++) extra.push(task(`run-${i}`, `Running task ${i}`, 'in_progress'));
     items = [...items, ...extra];
     notify({ sessionId: 'baka-root', items });
@@ -292,6 +292,8 @@ function Fixture() {
   });
   let preferences = { revision: 1, bakaAppearance: defaultBakaAppearance };
   let pushPreferences: ((value: typeof preferences | null) => void) | undefined;
+  let publishChats: (() => void) | undefined;
+  const moved = new Set<string>();
   const stubHost = {
     hasMethod: async () => true,
     rootId: 'local',
@@ -356,34 +358,42 @@ function Fixture() {
         };
       }
       if (endpoint === 'agent' && method === 'catalog') {
-        const childScope =
-          input.scope?.kind === 'children' && input.scope.sessionId === 'baka-root';
-        const rows =
-          input.kind === 'room'
-            ? [room]
-            : input.filter === 'archived'
-              ? sessions.filter((row) => row.archived)
-              : childScope && input.filter === 'all' && !input.rootsOnly
-                ? bakaWorkers.filter((row) => !row.archived)
+        const chats = input.kind === 'agent' && input.filter === 'all' && input.rootsOnly;
+        let revision = 0;
+        const page = () => {
+          const rows =
+            input.kind === 'room'
+              ? [room]
+              : input.filter === 'archived'
+                ? sessions.filter((row) => row.archived)
                 : sessions.filter((s) => !s.parentSessionId);
-        let first = true;
-        let finish: (value: null) => void;
+          if (chats) {
+            for (const worker of bakaWorkers) {
+              if (
+                moved.has(worker.id) ||
+                items.some(
+                  (item) =>
+                    item.mode === 'direct' &&
+                    item.members.some((member) => member.sessionId === worker.id),
+                )
+              ) {
+                rows.push({ ...worker, bakaChat: true });
+              }
+            }
+          }
+          return { sessions: rows, after: null, revision: String(++revision), needsYouCount: 1 };
+        };
+        let finish: (value: ReturnType<typeof page> | null) => void;
         return {
           async next() {
-            if (first) {
-              first = false;
-              return {
-                sessions: rows,
-                after: null,
-                revision: '1',
-                needsYouCount: 1,
-              };
-            }
-            return new Promise<null>((resolve) => {
+            if (!revision) return page();
+            return new Promise<ReturnType<typeof page> | null>((resolve) => {
               finish = resolve;
+              if (chats) publishChats = () => resolve(page());
             });
           },
           async close() {
+            if (chats) publishChats = undefined;
             finish?.(null);
           },
         };
@@ -425,6 +435,7 @@ function Fixture() {
       if (endpoint !== 'agent' || method !== 'changeBakaWorkItem')
         throw new Error('Unexpected method');
       if (input.kind === 'detach_item' && input.id === 'notes') {
+        moved.add('session-notes');
         items = items.filter((item) => item.id !== 'notes');
       } else if (
         input.kind === 'adopt' &&
@@ -439,6 +450,7 @@ function Fixture() {
         items = items.map((item) => (item.id === input.id ? { ...item, mode: input.mode } : item));
       } else throw new Error('Unexpected work change ' + JSON.stringify(input));
       notify({ sessionId: 'baka-root', items });
+      publishChats?.();
       return reply({ id: 'sessionId' in input ? input.sessionId : input.id });
     },
   } as unknown as Host;
@@ -468,6 +480,7 @@ function Fixture() {
     selection.set(typeof id === 'string' ? { rootId: 'local', sessionId: id, kind: 'agent' } : id);
   };
   const work: BakaWorkbench = {
+    desktopCapsule: () => false,
     ...workCatalog,
     panel,
     visualState: () => visualState(work.avatar()),

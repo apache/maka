@@ -25,7 +25,8 @@ import {
   defaultBakaAppearance,
 } from './bakaAppearance';
 import { maxBakaAvatarBytes, readBakaAvatarImage } from './bakaAvatarImage';
-import { AvatarStillImage, BakaAvatarView, avatarPalettes } from './BakaSidebarAvatar';
+import { AvatarStillImage, avatarPalettes } from './BakaAvatarArt';
+import { BakaAvatarView } from './BakaSidebarAvatar';
 import type { BakaWorkbench } from './bakaWorkbench';
 import { Icon } from './Icon';
 import { tr } from './locale';

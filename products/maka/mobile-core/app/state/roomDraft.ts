@@ -74,6 +74,7 @@ export function historyRoomParticipants(
   for (const message of messages) {
     const sender = roomAuthorSession(message);
     if (sender) ids.add(sender);
+    for (const mention of message.mentions ?? []) ids.add(mention);
     for (const delivery of message.deliveryStates ?? []) ids.add(delivery.sessionId);
   }
   return participants.filter((member) => ids.has(roomMemberId(member)));

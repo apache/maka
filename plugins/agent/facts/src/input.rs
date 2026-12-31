@@ -29,7 +29,7 @@ pub use references::{
     SessionReferenceKind, StageContextRef, TurnRecommendations, extract_note_references,
     extract_room_session_references, extract_session_references, render_directory_references,
     render_note_references, render_quotes, render_session_references, render_stage_context,
-    render_turn_recommendations,
+    render_turn_recommendations, rewrite_room_explicit_mention_uris,
 };
 pub use selections::{Selections, validate_selections};
 pub use sources::{
@@ -42,6 +42,10 @@ pub use transcript::{ForwardedMessage, ForwardedRole, ForwardedTranscript, valid
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum RunInput {
+    Realtime {
+        provider: String,
+        model: String,
+    },
     HistorySource {
         source: crate::durable::ContentRef,
         /// Only a managed handoff projects discovery from the pinned source.
@@ -83,7 +87,10 @@ impl RunInput {
             | Self::ContextCompact {
                 request_fingerprint,
             } => Some(request_fingerprint),
-            Self::CheckpointHandoff { .. } | Self::Code { .. } | Self::HistorySource { .. } => None,
+            Self::Realtime { .. }
+            | Self::CheckpointHandoff { .. }
+            | Self::Code { .. }
+            | Self::HistorySource { .. } => None,
         }
     }
 

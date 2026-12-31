@@ -75,7 +75,7 @@ export const accessLabel = (access: AgentWorkspaceAccess) =>
 const accessDetail = (access: AgentWorkspaceAccess) =>
   ({
     read_only: tr('Read files without changing the workspace.'),
-    workspace_write: tr('Read and write within the workspace.'),
+    workspace_write: tr('Read and write within the workspace, with network access.'),
     danger_full_access: tr('No sandbox; reads and writes any file.'),
   })[access];
 const accessIcon = {

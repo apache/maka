@@ -1,0 +1,1725 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::adapter::collect_chat_messages_with_budget;
+use super::qwen3_gguf::{
+    BoundedKvCache, GenerationOptions, GenerationStopReason, LoadedQwen3Model,
+    budget_chat_prompt_tokens, sample_greedy_with_penalty,
+};
+use super::tokenizer::{
+    ChatMessage, EncodedChatPrompt, GgufBpeTokenizer, ThinkBlockFilter, Utf8StreamDecoder,
+};
+use super::{
+    LocalAccelerationMode, LocalModelRuntime, detect_acceleration_mode,
+    relative_gguf_path_for_model,
+};
+use crate::{
+    ModelError, ModelEvent, ModelExecutor, ModelRequest, ProviderAuth, ProviderConfig,
+    ProviderKind, RequestCompression, StepBuilder, ToolChoiceMode, prompt,
+};
+use candle_core::{Device, Tensor};
+use maka_agent_facts::context::ModelOperation;
+use maka_agent_facts::language::Language;
+use maka_agent_facts::model::ModelFinishReason;
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Write a tiny valid GGUF v3 Qwen3 causal LM fixture (~12 KB) to `path`.
+///
+/// Dimensions: 1 layer, hidden=8, ffn=16, q_heads=2, kv_heads=1, head_dim=4,
+/// vocab=16 (including ChatML + <think> tokens + multi-byte UTF-8 pieces).
+/// Weights are deterministic F32 tensors designed so `output.weight` strongly
+/// favors a predictable non-EOS token, ensuring deterministic multi-token generation.
+fn write_synthetic_qwen3_gguf(path: &Path) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create gguf parent");
+    }
+
+    const HIDDEN: usize = 8;
+    const FFN: usize = 16;
+    const Q_HEADS: usize = 2;
+    const KV_HEADS: usize = 1;
+    const HEAD_DIM: usize = 4;
+    const VOCAB: usize = 16;
+
+    // 16 tokens: ASCII words, multi-byte UTF-8 piece, and Qwen3 special tokens.
+    let vocab: [&str; VOCAB] = [
+        "hello",
+        "Ġworld",
+        "!",
+        "Ċ",
+        "Ġ",
+        "a",
+        "b",
+        "user",
+        "system",
+        "assistant",
+        "ok",
+        "<|endoftext|>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<think>",
+        "</think>",
+    ];
+    let token_types: [u32; VOCAB] = [
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // normal
+        3, 3, 3, 4, 4, // control / user-defined
+    ];
+
+    let mut hdr = Vec::new();
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    let push_kv_str = |buf: &mut Vec<u8>, k: &str, v: &str| {
+        push_str(buf, k);
+        buf.extend_from_slice(&8u32.to_le_bytes()); // STRING
+        push_str(buf, v);
+    };
+    let push_kv_u32 = |buf: &mut Vec<u8>, k: &str, v: u32| {
+        push_str(buf, k);
+        buf.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+        buf.extend_from_slice(&v.to_le_bytes());
+    };
+    let push_kv_f32 = |buf: &mut Vec<u8>, k: &str, v: f32| {
+        push_str(buf, k);
+        buf.extend_from_slice(&6u32.to_le_bytes()); // FLOAT32
+        buf.extend_from_slice(&v.to_le_bytes());
+    };
+
+    // Build tensors (14 tensors: token_embd, output_norm, output, + 11 layer-0 tensors)
+    let mut tensors: Vec<(&str, Vec<u64>, Vec<f32>)> = Vec::new();
+    let mut emb = vec![0.1f32; VOCAB * HIDDEN];
+    // Give token 10 ("ok") a distinct positive direction along dim 0
+    for r in 0..VOCAB {
+        emb[r * HIDDEN] = 0.5;
+    }
+    tensors.push(("token_embd.weight", vec![HIDDEN as u64, VOCAB as u64], emb));
+    tensors.push(("output_norm.weight", vec![HIDDEN as u64], vec![1.0; HIDDEN]));
+
+    let mut out_w = vec![0.0f32; VOCAB * HIDDEN];
+    // Strongly favor token 0 ("hello") and token 10 ("ok") so greedy decode emits visible text
+    for c in 0..HIDDEN {
+        out_w[10 * HIDDEN + c] = 3.0;
+        out_w[c] = 2.0;
+    }
+    tensors.push(("output.weight", vec![HIDDEN as u64, VOCAB as u64], out_w));
+
+    // Layer 0
+    tensors.push((
+        "blk.0.attn_norm.weight",
+        vec![HIDDEN as u64],
+        vec![1.0; HIDDEN],
+    ));
+    tensors.push((
+        "blk.0.attn_q.weight",
+        vec![HIDDEN as u64, (Q_HEADS * HEAD_DIM) as u64],
+        vec![0.05; HIDDEN * Q_HEADS * HEAD_DIM],
+    ));
+    tensors.push((
+        "blk.0.attn_k.weight",
+        vec![HIDDEN as u64, (KV_HEADS * HEAD_DIM) as u64],
+        vec![0.05; HIDDEN * KV_HEADS * HEAD_DIM],
+    ));
+    tensors.push((
+        "blk.0.attn_v.weight",
+        vec![HIDDEN as u64, (KV_HEADS * HEAD_DIM) as u64],
+        vec![0.05; HIDDEN * KV_HEADS * HEAD_DIM],
+    ));
+    tensors.push((
+        "blk.0.attn_output.weight",
+        vec![(Q_HEADS * HEAD_DIM) as u64, HIDDEN as u64],
+        vec![0.05; Q_HEADS * HEAD_DIM * HIDDEN],
+    ));
+    tensors.push((
+        "blk.0.attn_q_norm.weight",
+        vec![HEAD_DIM as u64],
+        vec![1.0; HEAD_DIM],
+    ));
+    tensors.push((
+        "blk.0.attn_k_norm.weight",
+        vec![HEAD_DIM as u64],
+        vec![1.0; HEAD_DIM],
+    ));
+    tensors.push((
+        "blk.0.ffn_norm.weight",
+        vec![HIDDEN as u64],
+        vec![1.0; HIDDEN],
+    ));
+    tensors.push((
+        "blk.0.ffn_gate.weight",
+        vec![HIDDEN as u64, FFN as u64],
+        vec![0.05; HIDDEN * FFN],
+    ));
+    tensors.push((
+        "blk.0.ffn_up.weight",
+        vec![HIDDEN as u64, FFN as u64],
+        vec![0.05; HIDDEN * FFN],
+    ));
+    tensors.push((
+        "blk.0.ffn_down.weight",
+        vec![FFN as u64, HIDDEN as u64],
+        vec![0.05; FFN * HIDDEN],
+    ));
+
+    let kv_count = 14u64;
+    hdr.extend_from_slice(b"GGUF");
+    hdr.extend_from_slice(&3u32.to_le_bytes()); // version 3
+    hdr.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    hdr.extend_from_slice(&kv_count.to_le_bytes());
+
+    push_kv_str(&mut hdr, "general.architecture", "qwen3");
+    push_kv_u32(&mut hdr, "qwen3.block_count", 1);
+    push_kv_u32(&mut hdr, "qwen3.context_length", 256);
+    push_kv_u32(&mut hdr, "qwen3.embedding_length", HIDDEN as u32);
+    push_kv_u32(&mut hdr, "qwen3.feed_forward_length", FFN as u32);
+    push_kv_u32(&mut hdr, "qwen3.attention.head_count", Q_HEADS as u32);
+    push_kv_u32(&mut hdr, "qwen3.attention.head_count_kv", KV_HEADS as u32);
+    push_kv_u32(&mut hdr, "qwen3.attention.key_length", HEAD_DIM as u32);
+    push_kv_f32(&mut hdr, "qwen3.rope.freq_base", 1_000_000.0);
+    push_kv_f32(&mut hdr, "qwen3.attention.layer_norm_rms_epsilon", 1e-6);
+    push_kv_u32(&mut hdr, "tokenizer.ggml.eos_token_id", 13);
+
+    // tokenizer.ggml.tokens (array of strings)
+    push_str(&mut hdr, "tokenizer.ggml.tokens");
+    hdr.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+    hdr.extend_from_slice(&8u32.to_le_bytes()); // element STRING
+    hdr.extend_from_slice(&(VOCAB as u64).to_le_bytes());
+    for tok in vocab {
+        push_str(&mut hdr, tok);
+    }
+
+    // tokenizer.ggml.token_type (array of u32)
+    push_str(&mut hdr, "tokenizer.ggml.token_type");
+    hdr.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+    hdr.extend_from_slice(&4u32.to_le_bytes()); // element UINT32
+    hdr.extend_from_slice(&(VOCAB as u64).to_le_bytes());
+    for ty in token_types {
+        hdr.extend_from_slice(&ty.to_le_bytes());
+    }
+
+    // tokenizer.ggml.merges (empty string array)
+    push_str(&mut hdr, "tokenizer.ggml.merges");
+    hdr.extend_from_slice(&9u32.to_le_bytes());
+    hdr.extend_from_slice(&8u32.to_le_bytes());
+    hdr.extend_from_slice(&0u64.to_le_bytes());
+
+    // Tensor directory + 32-byte aligned data buffer
+    let mut data_buf = Vec::new();
+    for (name, dims, values) in &tensors {
+        let offset = data_buf.len() as u64;
+        push_str(&mut hdr, name);
+        hdr.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in dims {
+            hdr.extend_from_slice(&d.to_le_bytes());
+        }
+        hdr.extend_from_slice(&0u32.to_le_bytes()); // GGML_TYPE_F32 = 0
+        hdr.extend_from_slice(&offset.to_le_bytes());
+
+        for &v in values {
+            data_buf.extend_from_slice(&v.to_le_bytes());
+        }
+        while !data_buf.len().is_multiple_of(32) {
+            data_buf.push(0);
+        }
+    }
+
+    // Align header end to 32 bytes before tensor data block
+    while !hdr.len().is_multiple_of(32) {
+        hdr.push(0);
+    }
+    hdr.extend_from_slice(&data_buf);
+    fs::write(path, hdr).expect("write synthetic gguf");
+}
+
+#[test]
+fn utf8_stream_decoder_preserves_split_multibyte_cjk() {
+    let mut decoder = Utf8StreamDecoder::default();
+    let bytes = "你好世界".as_bytes();
+    let mut combined = String::new();
+    for byte in bytes {
+        combined.push_str(&decoder.push(&[*byte]));
+    }
+    combined.push_str(&decoder.finish());
+    assert_eq!(combined, "你好世界");
+}
+
+#[test]
+fn think_block_filter_strips_leading_think_block_across_chunks() {
+    let mut filter = ThinkBlockFilter::new(true);
+    let mut out = String::new();
+    for chunk in [
+        "<thi",
+        "nk>internal",
+        " reasoning</th",
+        "ink>
+
+",
+        "Cleaned ",
+        "text.",
+    ] {
+        out.push_str(&filter.push(chunk));
+    }
+    out.push_str(&filter.finish());
+    assert_eq!(out, "Cleaned text.");
+}
+
+#[test]
+fn synthetic_qwen3_gguf_loads_and_generates_on_cpu_and_preferred_device() {
+    let tmp = TempDirGuard::new("maka-qwen3-gguf");
+    let gguf = tmp.path().join("tiny.gguf");
+    write_synthetic_qwen3_gguf(&gguf);
+
+    let model = LoadedQwen3Model::load_from_gguf(&gguf, Device::Cpu, LocalAccelerationMode::Cpu)
+        .expect("load synthetic gguf on CPU");
+    assert_eq!(model.config.num_layers, 1);
+    assert_eq!(model.tokenizer.vocab_size(), 16);
+
+    let messages = vec![
+        ChatMessage {
+            role: "system",
+            content: "ok".into(),
+        },
+        ChatMessage {
+            role: "user",
+            content: "hello".into(),
+        },
+    ];
+    let opts = GenerationOptions {
+        max_new_tokens: 4,
+        disable_thinking: true,
+        repeat_penalty: 1.0,
+        repeat_last_n: 0,
+    };
+    let mut streamed = String::new();
+    let summary = model
+        .generate_chat_stream(&messages, &opts, &CancellationToken::new(), |delta| {
+            streamed.push_str(delta);
+            Ok(())
+        })
+        .expect("generate on CPU");
+
+    assert!(summary.input_tokens > 0);
+    assert_eq!(summary.output_tokens, 4);
+    assert_eq!(summary.stop_reason, GenerationStopReason::Length);
+    assert!(!streamed.is_empty(), "expected non-empty streamed output");
+
+    // Also verify preferred device (Metal GPU on Apple Silicon, CPU elsewhere)
+    let (pref_dev, pref_mode) = super::select_device();
+    assert_eq!(pref_mode, detect_acceleration_mode());
+    let pref_model = LoadedQwen3Model::load_from_gguf(&gguf, pref_dev, pref_mode)
+        .expect("load synthetic gguf on preferred device");
+    let mut pref_out = String::new();
+    let pref_summary = pref_model
+        .generate_chat_stream(&messages, &opts, &CancellationToken::new(), |delta| {
+            pref_out.push_str(delta);
+            Ok(())
+        })
+        .expect("generate on preferred device");
+    assert_eq!(pref_summary.output_tokens, 4);
+    assert_eq!(pref_out, streamed);
+}
+
+#[tokio::test]
+async fn model_executor_streams_builtin_local_end_to_end_and_supports_cancel_and_unload() {
+    let tmp = TempDirGuard::new("maka-local-exec");
+    let model_id = maka_providers::builtin_local::QWEN3_0_6B_MODEL_ID;
+    let rel = relative_gguf_path_for_model(model_id).expect("known builtin model");
+    let gguf_path = tmp.path().join(rel);
+    write_synthetic_qwen3_gguf(&gguf_path);
+
+    let runtime = LocalModelRuntime::with_root_and_ttl(tmp.path(), Duration::from_millis(40), true);
+    let executor = ModelExecutor::new(Duration::from_secs(10))
+        .expect("executor")
+        .with_local_runtime(runtime.clone());
+
+    let make_request = |max_tokens: u64| ModelRequest {
+        operation: ModelOperation::default(),
+        language: Language::default(),
+        provider: ProviderConfig {
+            connection_id: Some(maka_providers::builtin_local::CONNECTION_ID.into()),
+            kind: ProviderKind::BuiltinLocal,
+            adapter: Some(maka_providers::builtin_local::ADAPTER.into()),
+            model: model_id.into(),
+            base_url: maka_providers::builtin_local::BASE_URL.into(),
+            auth: ProviderAuth::RequestHeaders(BTreeMap::new()),
+            remote: None,
+            capabilities: Default::default(),
+            input_modalities: Default::default(),
+            media_transport: Default::default(),
+            image_input: None,
+            network: Default::default(),
+            headers: BTreeMap::new(),
+            body_overlay: None,
+            request_compression: RequestCompression::None,
+        },
+        prompt: prompt::Prompt::from_messages(vec![prompt::Message::user("hello")]),
+        tools: Vec::new(),
+        tool_choice: ToolChoiceMode::Auto,
+        provider_options: json!({ "builtinLocal": { "disableThinking": true } }),
+        max_output_tokens: Some(max_tokens),
+    };
+
+    // 1. Streaming execution through ModelExecutor
+    let mut stream = executor
+        .stream(make_request(3), CancellationToken::new())
+        .await
+        .expect("open builtin local stream");
+    let mut builder = StepBuilder::default();
+    let mut saw_delta = false;
+    while let Some(item) = stream.next().await {
+        let emission = item.expect("next event");
+        if matches!(emission.event, ModelEvent::PartDelta { .. }) {
+            saw_delta = true;
+        }
+        builder.push(emission.event).expect("push event");
+    }
+    stream.cancel_and_wait().await.expect("stream cleanup");
+    let step = builder.finish().expect("finish step");
+    assert!(saw_delta, "expected streaming PartDelta events");
+    assert_eq!(step.finish_reason, ModelFinishReason::Length);
+    assert!(step.usage.input_tokens.unwrap_or(0) > 0);
+    assert_eq!(step.usage.output_tokens, Some(3));
+    assert_eq!(runtime.cached_model_count(), 1);
+
+    // 2. Cooperative cancellation
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let cancel_res = executor.stream(make_request(8), cancelled).await;
+    match cancel_res {
+        Err(ModelError::Cancelled) => {}
+        Ok(mut s) => {
+            let mut got_cancelled = false;
+            while let Some(res) = s.next().await {
+                if matches!(res, Err(ModelError::Cancelled)) {
+                    got_cancelled = true;
+                    break;
+                }
+            }
+            let _ = s.cancel_and_wait().await;
+            assert!(got_cancelled, "expected ModelError::Cancelled");
+        }
+        Err(other) => panic!("unexpected error on cancelled local stream: {other:?}"),
+    }
+
+    // 3. Synchronous unload_model_and_wait waits for active lease to drop
+    let lease = runtime.acquire(model_id).await.expect("acquire lease");
+    let rt_unload = runtime.clone();
+    let unload_task = tokio::spawn(async move {
+        rt_unload.unload_model_and_wait(model_id).await;
+    });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert!(
+        !unload_task.is_finished(),
+        "unload must wait for active lease"
+    );
+    drop(lease);
+    unload_task
+        .await
+        .expect("unload completes after lease drop");
+    assert_eq!(runtime.cached_model_count(), 0);
+
+    // 4. Idle TTL eviction automatically drops cached model after idle window
+    {
+        let _lease = runtime.acquire(model_id).await.expect("re-acquire");
+        assert_eq!(runtime.cached_model_count(), 1);
+    }
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    assert_eq!(
+        runtime.cached_model_count(),
+        0,
+        "idle reaper should evict unused built-in local model"
+    );
+}
+
+#[test]
+fn wire_encoding_supports_builtin_local_for_prepare_wire_and_chat_paths() {
+    let provider = ProviderConfig {
+        connection_id: Some(maka_providers::builtin_local::CONNECTION_ID.into()),
+        kind: ProviderKind::BuiltinLocal,
+        adapter: Some(maka_providers::builtin_local::ADAPTER.into()),
+        model: maka_providers::builtin_local::QWEN3_0_6B_MODEL_ID.into(),
+        base_url: maka_providers::builtin_local::BASE_URL.into(),
+        auth: ProviderAuth::RequestHeaders(BTreeMap::new()),
+        remote: None,
+        capabilities: Default::default(),
+        input_modalities: Default::default(),
+        media_transport: Default::default(),
+        image_input: None,
+        network: Default::default(),
+        headers: BTreeMap::new(),
+        body_overlay: None,
+        request_compression: RequestCompression::None,
+    };
+
+    let encoding = crate::WireEncoding::new(
+        Language::default(),
+        &provider,
+        &json!({ "builtinLocal": { "disableThinking": true } }),
+        &[],
+    )
+    .expect("WireEncoding::new must succeed for ProviderKind::BuiltinLocal");
+    assert_eq!(encoding.format(), prompt::WireFormat::ChatCompletions);
+    assert!(
+        encoding
+            .codec()
+            .contains(maka_providers::builtin_local::NAME),
+        "codec should encode builtin-local namespace: {}",
+        encoding.codec()
+    );
+}
+
+#[tokio::test]
+async fn concurrent_cold_acquire_deduplicates_load_and_unload_prevents_stale_cache_reinsert() {
+    let tmp = TempDirGuard::new("maka-local-singleflight");
+    let model_id = maka_providers::builtin_local::QWEN3_0_6B_MODEL_ID;
+    let rel = relative_gguf_path_for_model(model_id).expect("known builtin model");
+    let gguf_path = tmp.path().join(rel);
+    write_synthetic_qwen3_gguf(&gguf_path);
+
+    // 1. Single-flight deduplication: two concurrent cold acquires load weights only ONCE.
+    let runtime = LocalModelRuntime::with_root_ttl_and_delay(
+        tmp.path(),
+        Duration::from_secs(60),
+        true,
+        Duration::from_millis(60),
+    );
+    let (lease_a, lease_b) = tokio::join!(runtime.acquire(model_id), runtime.acquire(model_id));
+    let lease_a = lease_a.expect("first concurrent acquire");
+    let lease_b = lease_b.expect("second concurrent acquire");
+    assert_eq!(
+        runtime.load_count(),
+        1,
+        "concurrent cold acquires must share one single-flight load"
+    );
+    assert!(
+        std::sync::Arc::ptr_eq(lease_a.model(), lease_b.model()),
+        "both leases should share the same loaded model Arc"
+    );
+    drop(lease_a);
+    drop(lease_b);
+
+    // 2. Concurrent unload_model_and_wait during an in-flight cold load must wait
+    //    for the load to finish and prevent stale weights from repopulating cache.
+    runtime.unload_model_and_wait(model_id).await;
+    assert_eq!(runtime.cached_model_count(), 0);
+
+    let rt_load = runtime.clone();
+    let load_task = tokio::spawn(async move { rt_load.acquire(model_id).await });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    // Two concurrent unloaders keep ref-counted barrier active until the load settles.
+    let ((), ()) = tokio::join!(
+        runtime.unload_model_and_wait(model_id),
+        runtime.unload_model_and_wait(model_id),
+    );
+
+    let load_res = load_task.await.expect("load task join");
+    assert!(
+        load_res.is_err(),
+        "in-flight load superseded by unload must fail rather than hand out stale weights"
+    );
+    assert_eq!(
+        runtime.cached_model_count(),
+        0,
+        "stale load must never repopulate cache after unload"
+    );
+
+    // 3. Holding ModelMutationGuard across file delete/replace blocks concurrent acquire()
+    //    until the guard is dropped, even across overlapping unload_model_and_wait calls.
+    let mutation_guard = runtime.lock_model_for_mutation(model_id).await;
+    assert!(
+        runtime.acquire(model_id).await.is_err(),
+        "acquire() must fail closed while ModelMutationGuard is held across disk mutation"
+    );
+    tokio::join!(
+        runtime.unload_model_and_wait(model_id),
+        runtime.unload_model_and_wait(model_id),
+    );
+    assert!(
+        runtime.acquire(model_id).await.is_err(),
+        "held ModelMutationGuard barrier must survive concurrent unloads"
+    );
+    drop(mutation_guard);
+    let after = runtime
+        .acquire(model_id)
+        .await
+        .expect("acquire must succeed once ModelMutationGuard drops");
+    drop(after);
+}
+
+#[test]
+fn repeat_penalty_applies_at_most_once_per_unique_token_and_context_budget_preserves_required_turns()
+ {
+    // Repeat penalty deduplication: token 0 appears 10x in recent_tokens.
+    // With penalty 1.5, score 3.0 -> 3.0 / 1.5 = 2.0 (still beats token 1's 1.8).
+    // If penalty were compounded 10x (1.5^10 = 57.7), token 0 would drop to 0.05 and lose!
+    let logits = candle_core::Tensor::from_vec(vec![3.0f32, 1.8, 0.5], 3, &Device::Cpu).unwrap();
+    let repeated = vec![0u32; 10];
+    let picked = sample_greedy_with_penalty(&logits, &repeated, 1.5).unwrap();
+    assert_eq!(
+        picked, 0,
+        "unique repeat penalty must not compound per occurrence"
+    );
+
+    // Turn-aware budgeting: drops oldest middle history turns first while preserving
+    // leading system instructions, latest user turn, and assistant generation prefix intact.
+    let budgeted = budget_chat_prompt_tokens(
+        EncodedChatPrompt {
+            system_tokens: vec![1, 2, 3, 4],
+            history_turns: vec![vec![10, 11, 12], vec![20, 21, 22]],
+            latest_user_turn: Some(vec![30, 31, 32]),
+            generation_prefix: vec![90, 91],
+        },
+        12,
+    )
+    .expect("fits system + newest history turn + latest user + assistant prefix");
+    assert_eq!(budgeted, vec![1, 2, 3, 4, 20, 21, 22, 30, 31, 32, 90, 91]);
+
+    // Long system prompt + latest user turn + generation prefix exceeding max_tokens
+    // MUST return an explicit context-limit error rather than silently dropping the user query.
+    let err = budget_chat_prompt_tokens(
+        EncodedChatPrompt {
+            system_tokens: vec![1; 10],
+            history_turns: vec![],
+            latest_user_turn: Some(vec![30, 31, 32]),
+            generation_prefix: vec![90, 91],
+        },
+        11,
+    )
+    .expect_err("required segments exceeding context limit must fail explicitly");
+    assert!(
+        err.contains("context limit"),
+        "expected explicit context-limit error, got: {err}"
+    );
+}
+
+#[test]
+fn bounded_kv_cache_caps_capacity_within_context_length_for_long_prompts() {
+    // 1. Long-context capacity calculation (36,864 prompt + 4,096 output within 40,960 context):
+    //    initial capacity starts compact (+256) and hard ceiling never exceeds context_length (40,960).
+    let long_cache = BoundedKvCache::new(2, 36_864, 4_096, 40_960);
+    assert_eq!(long_cache.capacity(), 36_864 + 256);
+    assert_eq!(long_cache.hard_max_seq_len(), 40_960);
+
+    // 2. Real tensor append across growth boundaries: prompt_len=600, max_new_tokens=600,
+    //    context_length=1000 -> hard cap = min(1200, 1000) = 1000 (never doubles to 1712!).
+    let mut cache = BoundedKvCache::new(2, 600, 600, 1_000);
+    assert_eq!(cache.hard_max_seq_len(), 1_000);
+    assert_eq!(cache.capacity(), 856);
+
+    let prefill =
+        candle_core::Tensor::zeros((1, 1, 600, 2), candle_core::DType::F32, &Device::Cpu).unwrap();
+    let (k, _) = cache.append(&prefill, &prefill).unwrap();
+    assert_eq!(k.dims(), &[1, 1, 600, 2]);
+    assert_eq!(cache.capacity(), 856);
+
+    let step =
+        candle_core::Tensor::zeros((1, 1, 1, 2), candle_core::DType::F32, &Device::Cpu).unwrap();
+    for step_idx in 1..=400 {
+        let (k, _) = cache.append(&step, &step).unwrap();
+        assert_eq!(k.dims(), &[1, 1, 600 + step_idx, 2]);
+        assert!(
+            cache.capacity() <= 1_000,
+            "KV cache capacity {} exceeded hard context cap 1000 at step {step_idx}",
+            cache.capacity()
+        );
+    }
+    assert_eq!(cache.capacity(), 1_000);
+
+    // Appending past hard_max_seq_len fails closed rather than allocating past context_length.
+    assert!(
+        cache.append(&step, &step).is_err(),
+        "append past hard context cap must fail closed"
+    );
+}
+
+#[tokio::test]
+async fn recipe_prompt_source_enforces_byte_budget_and_cancellation() {
+    use maka_agent_facts::context::PreparedContextBreakdown;
+    use maka_agent_facts::model::prompt_source::source::{
+        ByteCursor, ByteSource, ChargedBuffer, ContentRecipe, MessageMetadata, MessageRecipe,
+        MessageSource, NextRecipe, ReadSource, RecipeCursor, RecipeSource, SourceBudget,
+        SourceBytes, SourceRead, TextEncoding, TextSource,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct VecRecipeSource<T>(Vec<T>);
+    struct VecRecipeCursor<T>(std::collections::VecDeque<T>);
+    impl<T: Send + 'static> RecipeCursor<T> for VecRecipeCursor<T> {
+        fn next(&mut self) -> NextRecipe<'_, T> {
+            let item = self.0.pop_front();
+            Box::pin(async move { Ok(item) })
+        }
+    }
+    impl<T: Clone + Send + Sync + 'static> RecipeSource<T> for VecRecipeSource<T> {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn open(&self, start: usize) -> Box<dyn RecipeCursor<T>> {
+            Box::new(VecRecipeCursor(self.0[start..].iter().cloned().collect()))
+        }
+    }
+    impl MessageSource for VecRecipeSource<MessageRecipe> {
+        fn open_metadata(&self, _start: usize) -> Box<dyn RecipeCursor<MessageMetadata>> {
+            Box::new(VecRecipeCursor(std::collections::VecDeque::new()))
+        }
+    }
+
+    // Streaming ByteSource that yields chunks of 'a' and tracks if read past the budget.
+    struct RepeatingByteSource {
+        total_bytes: usize,
+        block_forever: bool,
+        started: Arc<AtomicBool>,
+    }
+    struct RepeatingByteCursor {
+        remaining: usize,
+        block_forever: bool,
+        started: Arc<AtomicBool>,
+    }
+    impl ByteCursor for RepeatingByteCursor {
+        fn read_chunk(&mut self, mut buf: ChargedBuffer) -> ReadSource<'_> {
+            self.started.store(true, Ordering::SeqCst);
+            let block_forever = self.block_forever;
+            let to_read = self.remaining.min(buf.as_mut().len());
+            self.remaining = self.remaining.saturating_sub(to_read);
+            let eof = self.remaining == 0;
+            Box::pin(async move {
+                if block_forever {
+                    std::future::pending::<()>().await;
+                }
+                buf.as_mut()[..to_read].fill(b'a');
+                Ok(SourceRead {
+                    buffer: buf,
+                    bytes_read: to_read,
+                    eof,
+                })
+            })
+        }
+    }
+    impl ByteSource for RepeatingByteSource {
+        fn len(&self) -> Option<u64> {
+            Some(self.total_bytes as u64)
+        }
+        fn open(&self, _budget: Arc<dyn SourceBudget>) -> Box<dyn ByteCursor> {
+            Box::new(RepeatingByteCursor {
+                remaining: self.total_bytes,
+                block_forever: self.block_forever,
+                started: Arc::clone(&self.started),
+            })
+        }
+    }
+
+    let make_recipe_prompt = |total_bytes: usize, block_forever: bool, started: Arc<AtomicBool>| {
+        let byte_src: Arc<dyn ByteSource> = Arc::new(RepeatingByteSource {
+            total_bytes,
+            block_forever,
+            started,
+        });
+        let text = TextSource::new(SourceBytes::Source(byte_src), TextEncoding::Utf8);
+        let content: Arc<dyn RecipeSource<ContentRecipe>> =
+            Arc::new(VecRecipeSource(vec![ContentRecipe::Text {
+                text,
+                provider_options: None,
+            }]));
+        let messages: Arc<dyn MessageSource> =
+            Arc::new(VecRecipeSource(vec![MessageRecipe::User {
+                is_pinned_memory: false,
+                degradable_media: false,
+                content,
+                provider_options: None,
+            }]));
+        prompt::Prompt::from_recipes(
+            messages,
+            "test-recipe-budget",
+            1,
+            PreparedContextBreakdown::default(),
+        )
+    };
+
+    // 1. Source exceeding configured byte budget fails closed instead of reading unbounded bytes.
+    let p_over = make_recipe_prompt(64 * 1024, false, Arc::new(AtomicBool::new(false)));
+    let budget_err = collect_chat_messages_with_budget(&p_over, 1024, &CancellationToken::new())
+        .await
+        .expect_err("source exceeding byte budget must fail closed");
+    assert!(
+        matches!(budget_err, ModelError::Adapter(ref msg) if msg.contains("budget")),
+        "expected budget error, got: {budget_err:?}"
+    );
+
+    // 2. Cancellation during an active recipe ByteCursor::read_chunk returns Err(Cancelled) promptly.
+    let started = Arc::new(AtomicBool::new(false));
+    let p_hang = make_recipe_prompt(1024, true, Arc::clone(&started));
+    let cancel = CancellationToken::new();
+    let cancel_bg = cancel.clone();
+    let started_bg = Arc::clone(&started);
+    tokio::spawn(async move {
+        while !started_bg.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        cancel_bg.cancel();
+    });
+    let cancel_res = tokio::time::timeout(
+        Duration::from_secs(3),
+        collect_chat_messages_with_budget(&p_hang, 4096, &cancel),
+    )
+    .await
+    .expect("cancellation during recipe source read must not hang");
+    assert!(
+        matches!(cancel_res, Err(ModelError::Cancelled)),
+        "expected Err(Cancelled), got: {cancel_res:?}"
+    );
+}
+
+#[test]
+fn bpe_encode_handles_16k_unspaced_cjk_in_nlogn_and_byte_fallback_without_double_encoding() {
+    // Build a synthetic GGUF with full 256 GPT-2 byte tokens + CJK BPE merges.
+    let (byte_to_char, _) = super::tokenizer::gpt2_byte_unicode_tables();
+    let mut vocab: Vec<String> = (0..256).map(|b| byte_to_char[b].to_string()).collect();
+
+    // Add merged pieces for UTF-8 bytes of "你" (E4 BD A0) and "好" (E5 A5 BD)
+    let ni_01 = format!("{}{}", byte_to_char[0xE4], byte_to_char[0xBD]);
+    let ni_full = format!("{ni_01}{}", byte_to_char[0xA0]);
+    let hao_01 = format!("{}{}", byte_to_char[0xE5], byte_to_char[0xA5]);
+    let hao_full = format!("{hao_01}{}", byte_to_char[0xBD]);
+    let nihao = format!("{ni_full}{hao_full}");
+    vocab.push(ni_01.clone());
+    vocab.push(ni_full.clone());
+    vocab.push(hao_01.clone());
+    vocab.push(hao_full.clone());
+    vocab.push(nihao);
+
+    let merges = vec![
+        format!("{} {}", byte_to_char[0xE4], byte_to_char[0xBD]),
+        format!("{ni_01} {}", byte_to_char[0xA0]),
+        format!("{} {}", byte_to_char[0xE5], byte_to_char[0xA5]),
+        format!("{hao_01} {}", byte_to_char[0xBD]),
+        format!("{ni_full} {hao_full}"),
+    ];
+
+    let mut metadata = std::collections::HashMap::new();
+    metadata.insert(
+        "tokenizer.ggml.tokens".to_owned(),
+        candle_core::quantized::gguf_file::Value::Array(
+            vocab
+                .into_iter()
+                .map(candle_core::quantized::gguf_file::Value::String)
+                .collect(),
+        ),
+    );
+    metadata.insert(
+        "tokenizer.ggml.merges".to_owned(),
+        candle_core::quantized::gguf_file::Value::Array(
+            merges
+                .into_iter()
+                .map(candle_core::quantized::gguf_file::Value::String)
+                .collect(),
+        ),
+    );
+    let content = candle_core::quantized::gguf_file::Content {
+        magic: candle_core::quantized::gguf_file::VersionedMagic::GgufV3,
+        metadata,
+        tensor_infos: std::collections::HashMap::new(),
+        tensor_data_offset: 0,
+    };
+
+    let tok = GgufBpeTokenizer::from_gguf(&content).expect("build BPE tokenizer");
+
+    // 1. Exact round-trip on multi-byte CJK + ASCII space (GPT-2 'Ġ')
+    let sample = "你好 世界";
+    let ids = tok.encode(sample);
+    assert_eq!(tok.decode(&ids, true), sample);
+    // "你好" merged into a single token (id 260)
+    assert_eq!(ids[0], 260);
+
+    // 2. Performance regression guard: 16,000 unspaced CJK characters (48,000 UTF-8 bytes)
+    let long_cjk = "你好".repeat(8_000);
+    let start = std::time::Instant::now();
+    let long_ids = tok.encode(&long_cjk);
+    let elapsed = start.elapsed();
+    assert_eq!(long_ids.len(), 8_000);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "16k unspaced CJK BPE encoding took too long: {elapsed:?}"
+    );
+}
+
+#[test]
+fn qwen2_pretokenizer_and_byte_unicode_bpe_match_golden_token_ids() {
+    use super::tokenizer::split_qwen2_pretoken_chunks;
+
+    // 1. Exact Qwen2 pre-tokenizer chunking invariants
+    assert_eq!(split_qwen2_pretoken_chunks("\n\n"), vec!["\n\n"]);
+    assert_eq!(split_qwen2_pretoken_chunks("\nhello"), vec!["\n", "hello"]);
+    assert_eq!(
+        split_qwen2_pretoken_chunks("    def foo():\n        return 1\n"),
+        vec![
+            "   ", " def", " foo", "():\n", "       ", " return", " ", "1", "\n"
+        ]
+    );
+    assert_eq!(
+        split_qwen2_pretoken_chunks("hello ! world"),
+        vec!["hello", " !", " world"]
+    );
+    assert_eq!(
+        split_qwen2_pretoken_chunks("don't won't I've we'll"),
+        vec!["don", "'t", " won", "'t", " I", "'ve", " we", "'ll"]
+    );
+    assert_eq!(
+        split_qwen2_pretoken_chunks("2026年12月31日"),
+        vec!["2", "0", "2", "6", "年", "1", "2", "月", "3", "1", "日"]
+    );
+    assert_eq!(
+        split_qwen2_pretoken_chunks("a\r\nb"),
+        vec!["a", "\r\n", "b"]
+    );
+    assert_eq!(
+        split_qwen2_pretoken_chunks("foo...\n\nbar"),
+        vec!["foo", "...\n\n", "bar"]
+    );
+
+    // 2. Byte-unicode collision & golden merge tests (matching Qwen3 vocab layout)
+    let (byte_to_char, _) = super::tokenizer::gpt2_byte_unicode_tables();
+    let mut vocab: Vec<String> = (0u8..=255u8)
+        .map(|b| byte_to_char[b as usize].to_string())
+        .collect();
+    let id_double_nl = vocab.len() as u32;
+    vocab.push(format!(
+        "{}{}",
+        byte_to_char[b'\n' as usize], byte_to_char[b'\n' as usize]
+    ));
+    let id_e_acute = vocab.len() as u32;
+    vocab.push(format!("{}{}", byte_to_char[0xC3], byte_to_char[0xA9]));
+    let id_g_dot = vocab.len() as u32;
+    vocab.push(format!("{}{}", byte_to_char[0xC4], byte_to_char[0xA0]));
+    let id_c_dot = vocab.len() as u32;
+    vocab.push(format!("{}{}", byte_to_char[0xC4], byte_to_char[0x8A]));
+    let id_a_macron = vocab.len() as u32;
+    vocab.push(format!("{}{}", byte_to_char[0xC4], byte_to_char[0x81]));
+    let id_im_start = vocab.len() as u32;
+    vocab.push("<|im_start|>".to_owned());
+    let id_im_end = vocab.len() as u32;
+    vocab.push("<|im_end|>".to_owned());
+    let id_think_open = vocab.len() as u32;
+    vocab.push("<think>".to_owned());
+    let id_think_close = vocab.len() as u32;
+    vocab.push("</think>".to_owned());
+
+    let merges = vec![
+        format!(
+            "{} {}",
+            byte_to_char[b'\n' as usize], byte_to_char[b'\n' as usize]
+        ),
+        format!("{} {}", byte_to_char[0xC3], byte_to_char[0xA9]),
+        format!("{} {}", byte_to_char[0xC4], byte_to_char[0xA0]),
+        format!("{} {}", byte_to_char[0xC4], byte_to_char[0x8A]),
+        format!("{} {}", byte_to_char[0xC4], byte_to_char[0x81]),
+    ];
+
+    let mut metadata = std::collections::HashMap::new();
+    metadata.insert(
+        "tokenizer.ggml.tokens".to_owned(),
+        candle_core::quantized::gguf_file::Value::Array(
+            vocab
+                .into_iter()
+                .map(candle_core::quantized::gguf_file::Value::String)
+                .collect(),
+        ),
+    );
+    metadata.insert(
+        "tokenizer.ggml.merges".to_owned(),
+        candle_core::quantized::gguf_file::Value::Array(
+            merges
+                .into_iter()
+                .map(candle_core::quantized::gguf_file::Value::String)
+                .collect(),
+        ),
+    );
+    let content = candle_core::quantized::gguf_file::Content {
+        magic: candle_core::quantized::gguf_file::VersionedMagic::GgufV3,
+        metadata,
+        tensor_infos: std::collections::HashMap::new(),
+        tensor_data_offset: 0,
+    };
+    let tok = GgufBpeTokenizer::from_gguf(&content).expect("build tokenizer");
+
+    // Non-ASCII UTF-8 characters must map through GPT-2 byte-unicode first and never hit single-byte slots.
+    assert_eq!(tok.encode("é"), vec![id_e_acute]);
+    assert_ne!(tok.encode("é"), vec![0xE9]);
+    assert_eq!(tok.decode(&[id_e_acute], true), "é");
+
+    assert_eq!(tok.encode("Ġ"), vec![id_g_dot]);
+    assert_ne!(tok.encode("Ġ"), vec![0x20]);
+    assert_eq!(tok.decode(&[id_g_dot], true), "Ġ");
+
+    assert_eq!(tok.encode("Ċ"), vec![id_c_dot]);
+    assert_ne!(tok.encode("Ċ"), vec![0x0A]);
+    assert_eq!(tok.decode(&[id_c_dot], true), "Ċ");
+
+    assert_eq!(tok.encode("ā"), vec![id_a_macron]);
+    assert_ne!(tok.encode("ā"), vec![0x01]);
+    assert_eq!(tok.decode(&[id_a_macron], true), "ā");
+
+    // Adjacent newlines collapse to the single ĊĊ token.
+    assert_eq!(tok.encode("\n\n"), vec![id_double_nl]);
+
+    // Qwen3 no-think suffix must match '<|im_start|>assistant\n<think>\n\n</think>\n\n'.
+    let prompt_ids = tok.encode_chat_prompt(
+        &[ChatMessage {
+            role: "user",
+            content: "hi".into(),
+        }],
+        true,
+    );
+    let expected_suffix = [id_think_open, id_double_nl, id_think_close, id_double_nl];
+    assert!(
+        prompt_ids.ends_with(&expected_suffix),
+        "expected Qwen3 no-think suffix ending with two trailing newlines, got tail {:?}",
+        &prompt_ids[prompt_ids.len().saturating_sub(8)..]
+    );
+    assert!(prompt_ids.contains(&id_im_start));
+    assert!(prompt_ids.contains(&id_im_end));
+}
+
+#[tokio::test]
+async fn streaming_cancel_with_full_bounded_channel_never_deadlocks_and_releases_lease() {
+    let tmp = TempDirGuard::new("maka-local-cancel-deadlock");
+    let model_id = maka_providers::builtin_local::QWEN3_0_6B_MODEL_ID;
+    let rel = relative_gguf_path_for_model(model_id).expect("known builtin model");
+    write_synthetic_qwen3_gguf(&tmp.path().join(rel));
+
+    let runtime = LocalModelRuntime::with_root_and_ttl(tmp.path(), Duration::from_secs(60), true);
+    let executor = ModelExecutor::new(Duration::from_secs(10))
+        .expect("executor")
+        .with_local_runtime(runtime.clone());
+
+    let request = ModelRequest {
+        operation: ModelOperation::default(),
+        language: Language::default(),
+        provider: ProviderConfig {
+            connection_id: Some(maka_providers::builtin_local::CONNECTION_ID.into()),
+            kind: ProviderKind::BuiltinLocal,
+            adapter: Some(maka_providers::builtin_local::ADAPTER.into()),
+            model: model_id.into(),
+            base_url: maka_providers::builtin_local::BASE_URL.into(),
+            auth: ProviderAuth::RequestHeaders(BTreeMap::new()),
+            remote: None,
+            capabilities: Default::default(),
+            input_modalities: Default::default(),
+            media_transport: Default::default(),
+            image_input: None,
+            network: Default::default(),
+            headers: BTreeMap::new(),
+            body_overlay: None,
+            request_compression: RequestCompression::None,
+        },
+        prompt: prompt::Prompt::from_messages(vec![prompt::Message::user("hello")]),
+        tools: Vec::new(),
+        tool_choice: ToolChoiceMode::Auto,
+        provider_options: json!({ "builtinLocal": { "disableThinking": true } }),
+        max_output_tokens: Some(256), // far larger than bounded channel capacity (32)
+    };
+
+    let cancel = CancellationToken::new();
+    let mut stream = executor
+        .stream(request, cancel.clone())
+        .await
+        .expect("open builtin local stream");
+
+    // Read the first event, then pause long enough for the fast synthetic worker
+    // to fill the 32-item bounded channel and block inside tx.blocking_send.
+    let _first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("first event should not hang");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Cancel while channel is full and drain stream; drop(rx) before gen_handle.await
+    // must unblock the worker immediately instead of deadlocking.
+    cancel.cancel();
+    let drained = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(item) = stream.next().await {
+            if matches!(item, Err(ModelError::Cancelled)) {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        drained.is_ok(),
+        "stream cancellation deadlocked while bounded channel was full"
+    );
+
+    // Drop stream and confirm unload_model_and_wait finishes immediately (ActiveModelLease released).
+    drop(stream);
+    let unloaded = tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.unload_model_and_wait(model_id),
+    )
+    .await;
+    assert!(
+        unloaded.is_ok(),
+        "unload_model_and_wait hung because ActiveModelLease remained pinned after cancel"
+    );
+}
+
+#[test]
+fn grouped_gqa_attention_matches_reference_repeat_kv_for_prefill_and_decode() {
+    use super::qwen3_gguf::{BoundedKvCache, create_causal_mask, grouped_gqa_attention};
+
+    fn ref_attention(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        mask: Option<&Tensor>,
+    ) -> Tensor {
+        let n_rep = num_q_heads / num_kv_heads;
+        let repeat = |x: &Tensor| -> Tensor {
+            if n_rep == 1 {
+                return x.contiguous().unwrap();
+            }
+            let (b, kv_h, s, d) = x.dims4().unwrap();
+            x.unsqueeze(2)
+                .unwrap()
+                .expand((b, kv_h, n_rep, s, d))
+                .unwrap()
+                .contiguous()
+                .unwrap()
+                .reshape((b, kv_h * n_rep, s, d))
+                .unwrap()
+        };
+        let kr = repeat(k);
+        let vr = repeat(v);
+        let scale = 1.0 / (head_dim as f64).sqrt();
+        let mut scores = (q.matmul(&kr.transpose(2, 3).unwrap()).unwrap() * scale).unwrap();
+        if let Some(m) = mask {
+            scores = scores.broadcast_add(m).unwrap();
+        }
+        let probs = candle_nn::ops::softmax_last_dim(&scores).unwrap();
+        probs.matmul(&vr).unwrap()
+    }
+
+    let mut devices = vec![("cpu", Device::Cpu)];
+    let (pref_dev, pref_mode) = super::select_device();
+    if pref_mode == LocalAccelerationMode::MetalGpu {
+        devices.push(("metal", pref_dev));
+    }
+
+    for (dev_name, device) in devices {
+        // Test MHA (n_rep=1), Qwen3-0.6B/1.7B GQA (n_rep=2), and Qwen3-4B GQA (n_rep=4)
+        for &(num_q_heads, num_kv_heads) in &[(4usize, 4usize), (8, 4), (16, 4)] {
+            let head_dim = 8usize;
+            let prefill_len = 5usize;
+            let mut kv = BoundedKvCache::new(2, prefill_len, 8, 64);
+
+            let make_vals = |n: usize, seed: usize| -> Vec<f32> {
+                (0..n)
+                    .map(|i| (((i * 37 + seed * 13) % 97) as f32 - 48.0) * 0.02)
+                    .collect()
+            };
+
+            let q_pre = Tensor::from_vec(
+                make_vals(num_q_heads * prefill_len * head_dim, 1),
+                (1, num_q_heads, prefill_len, head_dim),
+                &device,
+            )
+            .unwrap();
+            let k_pre = Tensor::from_vec(
+                make_vals(num_kv_heads * prefill_len * head_dim, 2),
+                (1, num_kv_heads, prefill_len, head_dim),
+                &device,
+            )
+            .unwrap();
+            let v_pre = Tensor::from_vec(
+                make_vals(num_kv_heads * prefill_len * head_dim, 3),
+                (1, num_kv_heads, prefill_len, head_dim),
+                &device,
+            )
+            .unwrap();
+
+            let (k_cached, v_cached) = kv.append(&k_pre, &v_pre).unwrap();
+            let mut mask_vals = vec![0.0f32; prefill_len * prefill_len];
+            for r in 0..prefill_len {
+                for c in (r + 1)..prefill_len {
+                    mask_vals[r * prefill_len + c] = f32::NEG_INFINITY;
+                }
+            }
+            let mask =
+                Tensor::from_vec(mask_vals, (1, 1, prefill_len, prefill_len), &device).unwrap();
+
+            let actual_pre = grouped_gqa_attention(
+                &q_pre,
+                &k_cached,
+                &v_cached,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                Some(&mask),
+            )
+            .unwrap();
+            let expected_pre = ref_attention(
+                &q_pre,
+                &k_cached,
+                &v_cached,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                Some(&mask),
+            );
+            let diff_pre: f32 = (&actual_pre - &expected_pre)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .into_iter()
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff_pre < 1e-5,
+                "[{dev_name}] prefill GQA mismatch (q={num_q_heads}, kv={num_kv_heads}): max_diff={diff_pre}"
+            );
+
+            // Decode step (seq_len = 1 against narrowed multi-slot BoundedKvCache)
+            let q_dec = Tensor::from_vec(
+                make_vals(num_q_heads * head_dim, 4),
+                (1, num_q_heads, 1, head_dim),
+                &device,
+            )
+            .unwrap();
+            let k_dec = Tensor::from_vec(
+                make_vals(num_kv_heads * head_dim, 5),
+                (1, num_kv_heads, 1, head_dim),
+                &device,
+            )
+            .unwrap();
+            let v_dec = Tensor::from_vec(
+                make_vals(num_kv_heads * head_dim, 6),
+                (1, num_kv_heads, 1, head_dim),
+                &device,
+            )
+            .unwrap();
+            let (k_all, v_all) = kv.append(&k_dec, &v_dec).unwrap();
+
+            let actual_dec = grouped_gqa_attention(
+                &q_dec,
+                &k_all,
+                &v_all,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                None,
+            )
+            .unwrap();
+            let expected_dec = ref_attention(
+                &q_dec,
+                &k_all,
+                &v_all,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                None,
+            );
+            let diff_dec: f32 = (&actual_dec - &expected_dec)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .into_iter()
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff_dec < 1e-5,
+                "[{dev_name}] decode GQA mismatch (q={num_q_heads}, kv={num_kv_heads}): max_diff={diff_dec}"
+            );
+
+            // Chunked-prefill step (offset > 0 && seq_len > 1 using production create_causal_mask)
+            let chunk_len = 3usize;
+            let chunk_offset = prefill_len + 1;
+            let q_chunk = Tensor::from_vec(
+                make_vals(num_q_heads * chunk_len * head_dim, 7),
+                (1, num_q_heads, chunk_len, head_dim),
+                &device,
+            )
+            .unwrap();
+            let k_chunk = Tensor::from_vec(
+                make_vals(num_kv_heads * chunk_len * head_dim, 8),
+                (1, num_kv_heads, chunk_len, head_dim),
+                &device,
+            )
+            .unwrap();
+            let v_chunk = Tensor::from_vec(
+                make_vals(num_kv_heads * chunk_len * head_dim, 9),
+                (1, num_kv_heads, chunk_len, head_dim),
+                &device,
+            )
+            .unwrap();
+            let (k_chunk_all, v_chunk_all) = kv.append(&k_chunk, &v_chunk).unwrap();
+            let chunk_mask = create_causal_mask(chunk_len, chunk_offset, &device).unwrap();
+
+            let actual_chunk = grouped_gqa_attention(
+                &q_chunk,
+                &k_chunk_all,
+                &v_chunk_all,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                Some(&chunk_mask),
+            )
+            .unwrap();
+            let expected_chunk = ref_attention(
+                &q_chunk,
+                &k_chunk_all,
+                &v_chunk_all,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                Some(&chunk_mask),
+            );
+            let diff_chunk: f32 = (&actual_chunk - &expected_chunk)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .into_iter()
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff_chunk < 1e-5,
+                "[{dev_name}] chunked-prefill GQA mismatch (q={num_q_heads}, kv={num_kv_heads}, offset={chunk_offset}, seq_len={chunk_len}): max_diff={diff_chunk}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn switching_models_evicts_inactive_cached_model_while_preserving_active_lease() {
+    let dir = TempDirGuard::new("maka-local-switch");
+    for model_id in [
+        maka_providers::builtin_local::QWEN3_0_6B_MODEL_ID,
+        maka_providers::builtin_local::QWEN3_1_7B_MODEL_ID,
+        maka_providers::builtin_local::QWEN3_4B_MODEL_ID,
+    ] {
+        let rel = super::relative_gguf_path_for_model(model_id).expect("known built-in model");
+        let gguf_path = dir.path().join(rel);
+        std::fs::create_dir_all(gguf_path.parent().unwrap()).expect("mkdir");
+        write_synthetic_qwen3_gguf(&gguf_path);
+    }
+
+    let runtime = LocalModelRuntime::with_root_and_ttl(dir.path(), Duration::from_secs(300), true);
+
+    // 1. Load 0.6B and release lease -> remains cached as the single resident model.
+    let lease_06b = runtime
+        .acquire(maka_providers::builtin_local::QWEN3_0_6B_MODEL_ID)
+        .await
+        .expect("acquire 0.6b");
+    assert_eq!(runtime.cached_model_count(), 1);
+    drop(lease_06b);
+    assert_eq!(runtime.cached_model_count(), 1);
+
+    // 2. Switch to 1.7B -> inactive 0.6B is evicted immediately so only 1 model is resident.
+    let lease_17b = runtime
+        .acquire(maka_providers::builtin_local::QWEN3_1_7B_MODEL_ID)
+        .await
+        .expect("acquire 1.7b");
+    assert_eq!(
+        runtime.cached_model_count(),
+        1,
+        "switching to 1.7B must evict inactive 0.6B immediately"
+    );
+
+    // 3. While 1.7B STILL holds an active lease, acquire 4B -> 1.7B stays resident until idle.
+    let lease_4b = runtime
+        .acquire(maka_providers::builtin_local::QWEN3_4B_MODEL_ID)
+        .await
+        .expect("acquire 4b");
+    assert_eq!(
+        runtime.cached_model_count(),
+        2,
+        "actively leased 1.7B must not be evicted mid-inference"
+    );
+
+    // 4. Release 1.7B, then re-acquire 4B (cache hit) -> now-inactive 1.7B is evicted.
+    drop(lease_17b);
+    let lease_4b_hit = runtime
+        .acquire(maka_providers::builtin_local::QWEN3_4B_MODEL_ID)
+        .await
+        .expect("cache hit 4b");
+    assert_eq!(
+        runtime.cached_model_count(),
+        1,
+        "cache hit on 4B must evict inactive 1.7B"
+    );
+    drop(lease_4b_hit);
+    drop(lease_4b);
+}
+
+#[tokio::test]
+async fn waiter_acquire_evicts_inactive_other_cached_model() {
+    let dir = TempDirGuard::new("maka-local-waiter-evict");
+    let model_a = maka_providers::builtin_local::QWEN3_0_6B_MODEL_ID;
+    let model_b = maka_providers::builtin_local::QWEN3_1_7B_MODEL_ID;
+    for model_id in [model_a, model_b] {
+        let rel = super::relative_gguf_path_for_model(model_id).expect("known built-in model");
+        let gguf_path = dir.path().join(rel);
+        std::fs::create_dir_all(gguf_path.parent().unwrap()).expect("mkdir");
+        write_synthetic_qwen3_gguf(&gguf_path);
+    }
+
+    let runtime = LocalModelRuntime::with_root_and_ttl(dir.path(), Duration::from_secs(300), true);
+
+    // 1. Load model A and drop its lease so A stays cached as an inactive resident model.
+    let lease_a = runtime.acquire(model_a).await.expect("acquire model A");
+    let loaded_a = Arc::clone(lease_a.model());
+    drop(lease_a);
+    assert_eq!(runtime.cached_model_count(), 1);
+
+    // 2. Register an in-flight load for model B so the next acquire(B) enters AcquireAction::Wait.
+    let path_b = runtime.resolve_model_path(model_b).expect("resolve B");
+    let stamp_b = super::FileStamp::from_path(&path_b).expect("stamp B");
+    let flight = Arc::new(super::InFlightLoad::new(path_b.clone(), stamp_b.clone(), 0));
+    {
+        let mut state = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .in_flight_loads
+            .insert(model_b.to_owned(), Arc::clone(&flight));
+    }
+
+    let rt_waiter = Arc::clone(&runtime);
+    let waiter = tokio::spawn(async move { rt_waiter.acquire(model_b).await });
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // 3. Simulate leader completing model B into cache (leaving inactive A still in cache),
+    //    then wake the AcquireAction::Wait task and verify it evicts inactive A immediately.
+    {
+        let mut state = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight_loads.remove(model_b);
+        state.cached.insert(
+            model_b.to_owned(),
+            super::CachedModel {
+                path: path_b,
+                stamp: stamp_b,
+                model: Arc::clone(&loaded_a),
+                last_used: std::time::Instant::now(),
+            },
+        );
+        assert_eq!(
+            state.cached.len(),
+            2,
+            "both inactive A and newly inserted B are cached before waiter wakes"
+        );
+    }
+    flight.finish(Ok(loaded_a));
+
+    let lease_b = waiter
+        .await
+        .expect("waiter join")
+        .expect("waiter acquire B");
+    assert_eq!(
+        runtime.cached_model_count(),
+        1,
+        "AcquireAction::Wait must evict inactive model A upon acquiring B"
+    );
+    drop(lease_b);
+}
+
+#[tokio::test]
+async fn cold_load_evicts_and_drops_previous_model_before_loading_new_model_and_sweeps_post_load() {
+    let dir = TempDirGuard::new("maka-local-preload-evict");
+    let model_a = maka_providers::builtin_local::QWEN3_1_7B_MODEL_ID;
+    let model_b = maka_providers::builtin_local::QWEN3_4B_MODEL_ID;
+    for model_id in [model_a, model_b] {
+        let rel = super::relative_gguf_path_for_model(model_id).expect("known built-in model");
+        let gguf_path = dir.path().join(rel);
+        std::fs::create_dir_all(gguf_path.parent().unwrap()).expect("mkdir");
+        write_synthetic_qwen3_gguf(&gguf_path);
+    }
+
+    let runtime = LocalModelRuntime::with_root_ttl_and_delay(
+        dir.path(),
+        Duration::from_secs(300),
+        true,
+        Duration::from_millis(120),
+    );
+
+    // 1. Pre-load eviction: load A, release its lease so only the cache owns it.
+    let lease_a = runtime.acquire(model_a).await.expect("acquire A");
+    let weak_a = Arc::downgrade(lease_a.model());
+    drop(lease_a);
+    assert_eq!(runtime.cached_model_count(), 1);
+    assert!(weak_a.upgrade().is_some());
+
+    // Start cold-loading B; before B's load_delay finishes, A must ALREADY be removed
+    // from the cache and dropped inside spawn_blocking (freeing VRAM before load_from_gguf).
+    let rt_b = Arc::clone(&runtime);
+    let load_b = tokio::spawn(async move { rt_b.acquire(model_b).await });
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    assert_eq!(
+        runtime.cached_model_count(),
+        0,
+        "inactive model A must be removed from cache before B finishes loading"
+    );
+    assert!(
+        weak_a.upgrade().is_none(),
+        "inactive model A weights must be dropped before B loads"
+    );
+    let lease_b = load_b.await.expect("join B").expect("acquire B");
+    assert_eq!(runtime.cached_model_count(), 1);
+
+    // 2. Post-load sweep: keep B actively leased while A starts cold-loading, then drop
+    //    B's lease mid-load; post-load sweep must evict & drop B outside the lock.
+    let weak_b = Arc::downgrade(lease_b.model());
+    let rt_a = Arc::clone(&runtime);
+    let load_a = tokio::spawn(async move { rt_a.acquire(model_a).await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        runtime.cached_model_count(),
+        1,
+        "actively leased model B must remain cached while A starts loading"
+    );
+    drop(lease_b);
+    let lease_a2 = load_a.await.expect("join A2").expect("acquire A2");
+    assert_eq!(
+        runtime.cached_model_count(),
+        1,
+        "post-load sweep must evict B once its lease ended mid-load"
+    );
+    // Allow spawn_blocking off-executor drop of B to settle.
+    for _ in 0..20 {
+        if weak_b.upgrade().is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        weak_b.upgrade().is_none(),
+        "post-load evicted model B must be dropped off-executor"
+    );
+    drop(lease_a2);
+}
+
+#[test]
+#[ignore = "Requires locally downloaded Qwen3 GGUF weight set via MAKA_LOCAL_BENCH_GGUF"]
+fn real_qwen3_gguf_golden_tokenizer_and_metal_cpu_benchmark() {
+    let path = std::env::var("MAKA_LOCAL_BENCH_GGUF")
+        .expect("set MAKA_LOCAL_BENCH_GGUF to a downloaded Qwen3 GGUF weight path");
+    let gguf_path = Path::new(&path);
+    assert!(gguf_path.exists(), "GGUF path does not exist: {path}");
+
+    let run_backend = |label: &str, device: Device, mode: LocalAccelerationMode| {
+        let t_load = std::time::Instant::now();
+        let model = LoadedQwen3Model::load_from_gguf(gguf_path, device, mode)
+            .unwrap_or_else(|e| panic!("load on {label} failed: {e}"));
+        let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(model.config.context_length, 40_960);
+
+        // Golden token-ID verification against reference Qwen2/Qwen3 tokenizer on real 151,936 vocab
+        let golden_cases: &[(&str, &[u32])] = &[
+            ("é", &[963]),
+            ("café", &[924, 58858]),
+            ("Ġ", &[144242]),
+            ("Ċ", &[148848]),
+            ("ā", &[30657]),
+            ("\n\n", &[271]),
+            ("\nhello", &[198, 14990]),
+            (
+                "    def foo():\n        return 1\n",
+                &[262, 707, 15229, 3932, 286, 470, 220, 16, 198],
+            ),
+            ("hello ! world", &[14990, 753, 1879]),
+            (
+                "don't won't I've we'll",
+                &[15007, 944, 2765, 944, 358, 3003, 582, 3278],
+            ),
+            (
+                "2026年12月31日",
+                &[17, 15, 17, 21, 7948, 16, 17, 9754, 18, 16, 8903],
+            ),
+            (
+                "今天天气不错，我们来测试一下本地模型！",
+                &[
+                    100644, 104307, 100832, 3837, 97639, 36407, 81705, 100158, 104603, 104949, 6313,
+                ],
+            ),
+            ("a\r\nb", &[64, 319, 65]),
+            ("foo...\n\nbar", &[7975, 2146, 2257]),
+        ];
+        for &(input, expected) in golden_cases {
+            let actual = model.tokenizer.encode(input);
+            assert_eq!(
+                actual.as_slice(),
+                expected,
+                "[{label}] golden token-ID mismatch for {input:?}"
+            );
+            assert_eq!(
+                model.tokenizer.decode(&actual, true),
+                input,
+                "[{label}] decode round-trip mismatch for {input:?}"
+            );
+        }
+
+        let prompts: &[(&str, Vec<ChatMessage>)] = &[
+            (
+                "zh_dictation_polish",
+                vec![
+                    ChatMessage {
+                        role: "system",
+                        content: "你是语音听写润色助手。请修正口语停顿、错别字和标点，保持原意不变，只输出润色后的文本。".into(),
+                    },
+                    ChatMessage {
+                        role: "user",
+                        content: "呃那个今天下午三点咱们开个会啊主要讨论一下那个本地模型接入的进度然后把性能数据也整理一下".into(),
+                    },
+                ],
+            ),
+            (
+                "en_dictation_polish",
+                vec![
+                    ChatMessage {
+                        role: "system",
+                        content: "You are a voice dictation polisher. Fix filler words, grammar, and punctuation while preserving meaning. Output only the polished text.".into(),
+                    },
+                    ChatMessage {
+                        role: "user",
+                        content: "um so like lets ship the local model pull request tomorrow morning after all the benchmarks pass okay".into(),
+                    },
+                ],
+            ),
+            (
+                "dictation_polish_with_dictionary",
+                vec![
+                    ChatMessage {
+                        role: "system",
+                        content: "You are a speech-to-text transcript post-processor. Your ONLY job is to clean up raw dictated text wrapped inside <transcript>...</transcript>. Remove spoken filler words, resolve self-corrections, apply preferred spellings, add natural punctuation, and output ONLY the cleaned transcript text with no XML tags or commentary.
+
+Preferred custom dictionary spellings:
+- Maka
+- Qwen3-ASR
+- AppKit
+- TypeScript".into(),
+                    },
+                    ChatMessage {
+                        role: "user",
+                        content: "<transcript>呃那个我们今天把 maka 的本地 qwen3 asr 和 appkit 截图还有 typescript 检查都跑通一下嗯不对应该是全部门禁都验证完再提交</transcript>".into(),
+                    },
+                ],
+            ),
+            (
+                "general_qa",
+                vec![
+                    ChatMessage {
+                        role: "system",
+                        content: "Answer concisely in 1-2 sentences.".into(),
+                    },
+                    ChatMessage {
+                        role: "user",
+                        content: "Why is an incremental KV cache faster than concatenating tensors every token?".into(),
+                    },
+                ],
+            ),
+        ];
+
+        println!("=== Backend: {label} (load={load_ms:.1} ms, accel={mode:?}) ===");
+        let opts = GenerationOptions {
+            max_new_tokens: 96,
+            disable_thinking: true,
+            repeat_penalty: 1.08,
+            repeat_last_n: 64,
+        };
+        for (name, msgs) in prompts {
+            let t0 = std::time::Instant::now();
+            let mut ttft_ms: Option<f64> = None;
+            let mut output = String::new();
+            let summary = model
+                .generate_chat_stream(msgs, &opts, &CancellationToken::new(), |delta| {
+                    if ttft_ms.is_none() && !delta.is_empty() {
+                        ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    output.push_str(delta);
+                    Ok(())
+                })
+                .unwrap_or_else(|e| panic!("[{label}/{name}] generation failed: {e}"));
+            let total_s = t0.elapsed().as_secs_f64();
+            let tok_s = if total_s > 0.0 {
+                summary.output_tokens as f64 / total_s
+            } else {
+                0.0
+            };
+            println!(
+                "  [{name}] in={} out={} stop={:?} ttft={:.1}ms total={:.2}s speed={:.1} tok/s\n    output: {}",
+                summary.input_tokens,
+                summary.output_tokens,
+                summary.stop_reason,
+                ttft_ms.unwrap_or(-1.0),
+                total_s,
+                tok_s,
+                output.replace('\n', "\\n"),
+            );
+            assert!(
+                !output.trim().is_empty(),
+                "[{label}/{name}] expected non-empty generated text"
+            );
+            assert!(
+                !output.contains("<think>") && !output.contains("</think>"),
+                "[{label}/{name}] leaked think tags: {output:?}"
+            );
+        }
+    };
+
+    // 1. Metal GPU (preferred on Apple Silicon)
+    let (pref_dev, pref_mode) = super::select_device();
+    run_backend("Metal/Preferred", pref_dev, pref_mode);
+
+    // 2. CPU fallback
+    run_backend("CPU", Device::Cpu, LocalAccelerationMode::Cpu);
+}

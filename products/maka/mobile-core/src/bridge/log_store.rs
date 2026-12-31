@@ -1,0 +1,789 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::*;
+use crate::attachments::DIAGNOSTICS_FILE;
+use std::{
+    collections::VecDeque,
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    path::Path,
+    sync::mpsc::{self, RecvTimeoutError, SyncSender},
+};
+use uuid::Uuid;
+
+// Each volume is independently viewable and exportable below the 1 MiB
+// text-sharing limit. A launch always starts a new volume on its first write.
+const VOLUME: usize = 256 * 1024;
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Policy {
+    enabled: bool,
+    hours: u64,
+    mb: usize,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hours: 24,
+            mb: 5,
+        }
+    }
+}
+
+impl Policy {
+    fn validate(self) -> io::Result<Self> {
+        if matches!(self.hours, 1 | 6 | 24 | 72) && matches!(self.mb, 1 | 5 | 10) {
+            Ok(self)
+        } else {
+            Err(io::Error::other("Invalid diagnostics limits"))
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Volume {
+    id: String,
+    first: u64,
+    bytes: usize,
+    current: bool,
+}
+
+struct Store {
+    dir: PathBuf,
+    policy: Policy,
+    volumes: VecDeque<Volume>,
+    bytes: usize,
+}
+
+fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut tmp = tempfile::Builder::new()
+        .suffix(".writing")
+        .tempfile_in(path.parent().unwrap())?;
+    tmp.write_all(data)?;
+    tmp.as_file().sync_data()?;
+    tmp.persist(path).map_err(|err| err.error)?;
+    Ok(())
+}
+
+fn timestamp(line: &[u8]) -> io::Result<u64> {
+    serde_json::from_slice::<Value>(line)?["at"]
+        .as_u64()
+        .ok_or_else(|| io::Error::other("Missing diagnostic time"))
+}
+
+const SHARE_PREFIX: &str = ".diagnostic-share-";
+
+// Earlier iOS builds used the general share directory. Do not remove other
+// documents, follow symlinks or inspect the contents of exported files.
+#[cfg(any(target_os = "ios", test))]
+fn clean_previous_exports(tmp: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(tmp)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("maka-export-")
+            && entry.file_type()?.is_dir()
+        {
+            match fs::remove_file(entry.path().join(DIAGNOSTICS_FILE)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Store {
+    fn open(dir: PathBuf) -> io::Result<Self> {
+        #[cfg(target_os = "ios")]
+        clean_previous_exports(&std::env::temp_dir())?;
+        let mut store = Self {
+            dir,
+            policy: Policy::default(),
+            volumes: VecDeque::new(),
+            bytes: 0,
+        };
+        if !store.dir.try_exists()? {
+            return Ok(store);
+        }
+        store.prepare()?;
+        store.clean_exports()?;
+        let settings = store.dir.join("policy.json");
+        if settings.try_exists()? {
+            store.policy = serde_json::from_slice::<Policy>(&fs::read(settings)?)?.validate()?;
+        }
+        for item in fs::read_dir(&store.dir)? {
+            let path = item?.path();
+            match path.extension().and_then(|s| s.to_str()) {
+                Some("writing") => {
+                    fs::remove_file(path)?;
+                    continue;
+                }
+                Some("jsonl") => {}
+                _ => continue,
+            }
+            let data = fs::read(&path)?;
+            // A killed writer can leave a torn final line. Never parse it as a fact.
+            let Some(end) = data.iter().rposition(|c| *c == b'\n') else {
+                fs::remove_file(path)?;
+                continue;
+            };
+            let bytes = end + 1;
+            if bytes != data.len() {
+                OpenOptions::new()
+                    .write(true)
+                    .open(&path)?
+                    .set_len(bytes as u64)?
+            }
+            let first = timestamp(data.split(|c| *c == b'\n').next().unwrap())?;
+            store.volumes.push_back(Volume {
+                id: path.file_name().unwrap().to_string_lossy().into_owned(),
+                first,
+                bytes,
+                current: false,
+            });
+            store.bytes += bytes;
+        }
+        store.volumes.make_contiguous().sort_by_key(|v| v.first);
+        Ok(store)
+    }
+
+    fn clean_exports(&self) -> io::Result<()> {
+        if self.dir.try_exists()? {
+            for item in fs::read_dir(&self.dir)? {
+                let item = item?;
+                if item.file_name().to_string_lossy().starts_with(SHARE_PREFIX)
+                    && item.file_type()?.is_dir()
+                {
+                    fs::remove_dir_all(item.path())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            if !self.dir.try_exists()? {
+                fs::DirBuilder::new().mode(0o700).create(&self.dir)?;
+            }
+            fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
+        }
+        #[cfg(not(unix))]
+        fs::create_dir_all(&self.dir)?;
+        #[cfg(target_os = "ios")]
+        crate::platform::platform()
+            .protect_diagnostics(&self.dir)
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+
+    fn configure(&mut self, next: Policy, now: u64) -> io::Result<()> {
+        next.validate()?;
+        // Increasing retention must not revive rows that expired during suspension.
+        self.prune(now, 0)?;
+        self.prepare()?;
+        replace(&self.dir.join("policy.json"), &serde_json::to_vec(&next)?)?;
+        self.policy = next;
+        self.prune(now, 0)
+    }
+
+    fn remove_first(&mut self) -> io::Result<()> {
+        let v = &self.volumes[0];
+        fs::remove_file(self.dir.join(&v.id))?;
+        self.bytes -= v.bytes;
+        self.volumes.pop_front();
+        Ok(())
+    }
+
+    fn prune(&mut self, now: u64, extra: usize) -> io::Result<()> {
+        let cutoff = now.saturating_sub(self.policy.hours * 3600000);
+        while let Some(v) = self.volumes.front() {
+            if self.bytes + extra > self.policy.mb * 1_000_000 {
+                self.remove_first()?;
+                continue;
+            }
+            if v.first > cutoff {
+                break;
+            }
+            let path = self.dir.join(&v.id);
+            let data = fs::read(&path)?;
+            let mut expired = 0;
+            let mut first = None;
+            for line in data.split_inclusive(|c| *c == b'\n') {
+                let at = timestamp(line)?;
+                if at > cutoff {
+                    first = Some(at);
+                    break;
+                }
+                expired += line.len();
+            }
+            if let Some(at) = first {
+                let kept = &data[expired..];
+                replace(&path, kept)?;
+                let v = self.volumes.front_mut().unwrap();
+                self.bytes -= v.bytes - kept.len();
+                v.bytes = kept.len();
+                v.first = at;
+                break;
+            }
+            self.remove_first()?;
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, event: &Value, now: u64) -> io::Result<()> {
+        if !self.policy.enabled {
+            return Ok(());
+        }
+
+        let mut line = serde_json::to_vec(event)?;
+        line.push(b'\n');
+        if line.len() > VOLUME {
+            return Err(io::Error::other("Oversized diagnostic record"));
+        }
+        self.prune(now, line.len())?;
+        if let Some(v) = self.volumes.back_mut()
+            && v.current
+            && v.bytes + line.len() <= VOLUME
+        {
+            let mut file = OpenOptions::new().append(true).open(self.dir.join(&v.id))?;
+            if let Err(err) = file.write_all(&line).and_then(|()| file.sync_data()) {
+                if let Err(rollback) = file.set_len(v.bytes as u64) {
+                    log::error!(
+                        "Failed to truncate incomplete diagnostic append: {}",
+                        rollback.kind()
+                    );
+                }
+                return Err(err);
+            }
+            v.bytes += line.len();
+        } else {
+            let id = format!("{}.jsonl", Uuid::now_v7());
+            // Publish the first complete line atomically, then expose the volume.
+            replace(&self.dir.join(&id), &line)?;
+            self.volumes.push_back(Volume {
+                id,
+                first: now,
+                bytes: line.len(),
+                current: true,
+            });
+        }
+        self.bytes += line.len();
+        Ok(())
+    }
+
+    // Snapshot on the writer so retention and clear cannot change files mid-copy.
+    // The full export never sends the archive or any file path through JS.
+    fn export(&mut self, filtered: Option<String>) -> io::Result<tempfile::TempDir> {
+        self.prune(now(), 0)?;
+        if self.volumes.is_empty() {
+            return Err(io::Error::other("No connection logs"));
+        }
+        // Inherit iOS protection and backup exclusion from the log directory.
+        let dir = crate::attachments::export_directory(&self.dir, SHARE_PREFIX)?;
+        let mut out = fs::File::create(dir.path().join(DIAGNOSTICS_FILE))?;
+        if let Some(text) = filtered {
+            out.write_all(text.as_bytes())?;
+            out.sync_data()?;
+            return Ok(dir);
+        }
+        for (index, v) in self.volumes.iter().enumerate() {
+            writeln!(out, "--- Volume {} | {} ---", index + 1, v.first)?;
+            let mut source = fs::File::open(self.dir.join(&v.id))?;
+            if io::copy(&mut source, &mut out)? != v.bytes as u64 {
+                return Err(io::Error::other("Incomplete diagnostic volume"));
+            }
+        }
+        out.sync_data()?;
+        Ok(dir)
+    }
+
+    fn read(&self, id: &str) -> io::Result<Vec<Value>> {
+        let Some(v) = self.volumes.iter().find(|v| v.id == id) else {
+            return Ok(vec![]);
+        };
+        let text = fs::read_to_string(self.dir.join(&v.id))?;
+        let mut seen = BTreeSet::new();
+        let mut rows = vec![];
+        for line in text.lines().rev() {
+            let row: Value = serde_json::from_str(line)?;
+            if let Some(id) = row["attempt"].as_u64()
+                && !seen.insert(id)
+            {
+                continue;
+            }
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+enum Request {
+    List,
+    Preview,
+    Read { id: String },
+    Configure { policy: Policy },
+    Clear,
+}
+
+enum Message {
+    Export(
+        Option<String>,
+        oneshot::Sender<io::Result<tempfile::TempDir>>,
+    ),
+    Record(u64, Value),
+    Request(Request, oneshot::Sender<Result<Value, String>>),
+}
+
+#[derive(Clone)]
+pub(super) struct Recorder {
+    tx: SyncSender<Message>,
+    epoch: Arc<AtomicU64>,
+}
+
+struct Worker {
+    store: Store,
+    channel: HostChannel,
+    epoch: Arc<AtomicU64>,
+    generation: u64,
+    fault: bool,
+}
+
+impl Worker {
+    fn notify(&self, value: Value) {
+        self.channel
+            .send("ios.connectionDiagnostic", value)
+            .expect("valid event");
+    }
+
+    fn request(&mut self, request: Request, at: u64) -> io::Result<Value> {
+        let barrier = match request {
+            Request::Configure { policy } => {
+                let changed = self.store.policy.enabled != policy.enabled;
+                self.store.configure(policy, at)?;
+                changed
+            }
+            Request::Clear => {
+                self.store.clean_exports()?;
+                while !self.store.volumes.is_empty() {
+                    self.store.remove_first()?;
+                }
+                self.fault = false;
+                true
+            }
+            Request::List => {
+                self.store.prune(at, 0)?;
+                false
+            }
+            Request::Preview => {
+                self.store.prune(at, 0)?;
+                let Some(volume) = self.store.volumes.back().filter(|v| v.current) else {
+                    return Ok(json!([]));
+                };
+                let mut rows = self.store.read(&volume.id)?;
+                rows.truncate(4);
+                return Ok(Value::Array(rows));
+            }
+            Request::Read { id } => {
+                self.store.prune(at, 0)?;
+                return Ok(Value::Array(self.store.read(&id)?));
+            }
+        };
+        // Invalidate outstanding measurements, including callbacks queued after clear.
+        if barrier {
+            self.generation += 1;
+            let epoch = if self.store.policy.enabled && !self.fault {
+                self.generation
+            } else {
+                0
+            };
+            self.epoch.store(epoch, Ordering::Release);
+        }
+        Ok(
+            json!({"policy":self.store.policy,"epoch":self.epoch.load(Ordering::Acquire),
+            "volumes":self.store.volumes,"fault":self.fault}),
+        )
+    }
+
+    fn run(mut self, rx: mpsc::Receiver<Message>) {
+        loop {
+            let command = if self.store.volumes.is_empty() {
+                rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else {
+                rx.recv_timeout(Duration::from_secs(30))
+            };
+            let result = match command {
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    let before = self.store.bytes;
+                    self.store.prune(now(), 0).map(|_| {
+                        if before != self.store.bytes {
+                            self.notify(json!({"changed":true}))
+                        }
+                    })
+                }
+                Ok(Message::Record(ticket, event)) => {
+                    if ticket == 0 || ticket != self.epoch.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let at = event["at"].as_u64().expect("record time");
+                    self.store.append(&event, at).map(|_| {
+                        // No identifying fields in the HostChannel inbox. Details
+                        // are requested only while a log view is open.
+                        self.notify(json!({"at":at,"stage":event["stage"],"source":event["source"],"outcome":event["outcome"]}));
+                    })
+                }
+                Ok(Message::Export(filtered, reply)) => {
+                    let _ = reply.send(self.store.export(filtered));
+                    continue;
+                }
+                Ok(Message::Request(request, reply)) => {
+                    let result = self.request(request, now());
+                    // The caller can detach while this command is in the queue.
+                    let _ = reply.send(result.map_err(error));
+                    continue;
+                }
+            };
+            if let Err(err) = result {
+                log::error!("Connection log write failed: {}", err.kind());
+                self.fault = true;
+                self.epoch.store(0, Ordering::Release);
+                self.notify(json!({"fault":true}));
+            }
+        }
+    }
+}
+
+impl Recorder {
+    pub(super) fn open(dir: PathBuf, channel: HostChannel) -> io::Result<Self> {
+        let mut store = Store::open(dir)?;
+        store.prune(now(), 0)?;
+        let epoch = Arc::new(AtomicU64::new(u64::from(store.policy.enabled)));
+        let (tx, rx) = mpsc::sync_channel(256);
+        let recorder = Self {
+            tx,
+            epoch: epoch.clone(),
+        };
+        let worker = Worker {
+            store,
+            channel,
+            epoch,
+            generation: 1,
+            fault: false,
+        };
+        std::thread::Builder::new()
+            .name("connection-log".into())
+            .spawn(move || worker.run(rx))?;
+        Ok(recorder)
+    }
+
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    pub(super) fn push(&self, ticket: u64, mut event: Value) {
+        event["at"] = json!(now());
+        if ticket != 0
+            && ticket == self.epoch()
+            && self.tx.try_send(Message::Record(ticket, event)).is_err()
+        {
+            log::warn!("Connection diagnostic writer unavailable; event not recorded");
+        }
+    }
+
+    pub(super) async fn export(
+        &self,
+        filtered: Option<String>,
+    ) -> Result<tempfile::TempDir, String> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .try_send(Message::Export(filtered, tx))
+            .map_err(error)?;
+        rx.await.map_err(error)?.map_err(error)
+    }
+
+    pub(super) async fn request(&self, data: Value) -> Result<Value, String> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .try_send(Message::Request(decode(data)?, tx))
+            .map_err(error)?;
+        rx.await.map_err(error)?
+    }
+}
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock before epoch")
+        .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn append(s: &mut Store, mut event: Value, at: u64) -> io::Result<()> {
+        event["at"] = json!(at);
+        s.append(&event, at)
+    }
+    fn event() -> Value {
+        json!({"source":"saved","stage":"waitConnected","outcome":"observed","attempt":1})
+    }
+
+    #[test]
+    fn disabled_by_default_and_restart_recovers_last_complete_stage() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("logs");
+        let mut s = Store::open(dir.clone()).unwrap();
+        let at = now();
+        append(&mut s, event(), at).unwrap();
+        assert!(!dir.exists());
+        s.configure(
+            Policy {
+                enabled: true,
+                ..Policy::default()
+            },
+            at,
+        )
+        .unwrap();
+        append(&mut s, json!({"stage":"channel","attempt":1}), at).unwrap();
+        append(&mut s, event(), at + 1).unwrap();
+        let file = s.volumes[0].id.clone();
+        OpenOptions::new()
+            .append(true)
+            .open(dir.join(&file))
+            .unwrap()
+            .write_all(b"{\"partial")
+            .unwrap();
+        let mut s = Store::open(dir).unwrap();
+        let rows = s.read(&file).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["stage"], "waitConnected");
+        assert_eq!(rows[0]["outcome"], "observed");
+        append(&mut s, event(), at + 2).unwrap();
+        assert_eq!(s.volumes.len(), 2);
+        s.configure(
+            Policy {
+                enabled: false,
+                hours: 1,
+                mb: 1,
+            },
+            at + 3,
+        )
+        .unwrap();
+        append(&mut s, event(), at + 4).unwrap();
+        s.prune(at + 3600001, 0).unwrap();
+        assert!(s.read(&file).unwrap().is_empty());
+        s.prune(at + 3600002, 0).unwrap();
+        assert!(s.volumes.is_empty());
+    }
+
+    #[test]
+    fn export_preserves_every_volume_above_one_mib_and_rejects_short_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(temp.path().join("logs")).unwrap();
+        let at = now();
+        store
+            .configure(
+                Policy {
+                    enabled: true,
+                    ..Policy::default()
+                },
+                at,
+            )
+            .unwrap();
+        for n in 0..12 {
+            append(&mut store, json!({"name":"x".repeat(100000),"n":n}), at + n).unwrap();
+        }
+        store.configure(Policy::default(), at + 12).unwrap();
+        let dir = store.export(None).unwrap();
+        let text = fs::read_to_string(dir.path().join("Maka-Diagnostics.txt")).unwrap();
+        assert!(text.len() > nsh_extra::share::MAX_TEXT_BYTES);
+        let records: Vec<_> = text
+            .lines()
+            .filter(|s| !s.starts_with("---"))
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 12);
+        for (n, row) in records.iter().enumerate() {
+            assert_eq!(
+                row,
+                &json!({"name":"x".repeat(100000),"n":n,"at":at+n as u64})
+            );
+        }
+        fs::write(store.dir.join(&store.volumes[1].id), b"short").unwrap();
+        assert!(store.export(None).is_err());
+    }
+
+    #[test]
+    fn failed_new_volume_preserves_previous_launch_for_read_and_export() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("logs");
+        let at = now();
+        let mut s = Store::open(dir.clone()).unwrap();
+        s.configure(
+            Policy {
+                enabled: true,
+                ..Policy::default()
+            },
+            at,
+        )
+        .unwrap();
+        append(&mut s, event(), at).unwrap();
+        let mut s = Store::open(dir.clone()).unwrap();
+        let saved = temp.path().join("saved");
+        fs::rename(&dir, &saved).unwrap();
+        assert!(append(&mut s, event(), at + 1).is_err());
+        fs::rename(saved, dir).unwrap();
+        let id = &s.volumes[0].id;
+        let rows = s.read(id).unwrap();
+        assert_eq!(rows.len(), 1);
+        let exported = s.export(None).unwrap();
+        let text = fs::read_to_string(exported.path().join(DIAGNOSTICS_FILE)).unwrap();
+        assert_eq!(text, format!("--- Volume 1 | {at} ---\n{}\n", rows[0]));
+    }
+
+    #[tokio::test]
+    async fn restart_and_clear_sweep_interrupted_full_and_filtered_exports() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("logs");
+        let mut s = Store::open(dir.clone()).unwrap();
+        s.configure(
+            Policy {
+                enabled: true,
+                ..Policy::default()
+            },
+            now(),
+        )
+        .unwrap();
+        append(&mut s, event(), now()).unwrap();
+        let full = s.export(None).unwrap().keep();
+        let filtered = s.export(Some("filtered".into())).unwrap().keep();
+        assert_eq!(
+            fs::read_to_string(filtered.join(DIAGNOSTICS_FILE)).unwrap(),
+            "filtered"
+        );
+        drop(s);
+        let r = Recorder::open(dir.clone(), HostChannel::new()).unwrap();
+        assert!(!full.exists() && !filtered.exists());
+        let full = r.export(None).await.unwrap().keep();
+        let filtered = r.export(Some("filtered".into())).await.unwrap().keep();
+        r.request(json!({"kind":"clear"})).await.unwrap();
+        assert!(!full.exists() && !filtered.exists());
+        assert!(dir.join("policy.json").is_file());
+    }
+
+    #[test]
+    fn old_share_cleanup_only_removes_diagnostics() {
+        let temp = tempfile::tempdir().unwrap();
+        let old = temp.path().join("maka-export-fixture");
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join(DIAGNOSTICS_FILE), b"fixture").unwrap();
+        fs::write(old.join("message.txt"), b"other").unwrap();
+        fs::write(temp.path().join(DIAGNOSTICS_FILE), b"unrelated").unwrap();
+        clean_previous_exports(temp.path()).unwrap();
+        assert!(!old.join(DIAGNOSTICS_FILE).exists());
+        assert!(old.join("message.txt").exists());
+        assert!(temp.path().join(DIAGNOSTICS_FILE).exists());
+    }
+
+    #[test]
+    fn smaller_budget_evicts_oldest_files_even_while_disabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut s = Store::open(temp.path().join("logs")).unwrap();
+        let at = now();
+        s.configure(
+            Policy {
+                enabled: true,
+                ..Policy::default()
+            },
+            at,
+        )
+        .unwrap();
+        for n in 0..12 {
+            append(&mut s, json!({"name":"x".repeat(100000),"n":n}), at + n).unwrap();
+        }
+        let first = s.volumes[0].id.clone();
+        s.configure(
+            Policy {
+                enabled: false,
+                mb: 1,
+                hours: 24,
+            },
+            at + 12,
+        )
+        .unwrap();
+        assert!(s.bytes <= 1_000_000);
+        assert!(!s.dir.join(first).exists());
+        assert_eq!(s.read(&s.volumes.back().unwrap().id).unwrap()[0]["n"], 11);
+        assert!(
+            s.configure(
+                Policy {
+                    hours: 0,
+                    ..Policy::default()
+                },
+                at
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_is_a_barrier_for_queued_and_in_flight_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("logs");
+        let r = Recorder::open(dir.clone(), HostChannel::new()).unwrap();
+        let configure =
+            |enabled| json!({"kind":"configure","policy":{"enabled":enabled,"hours":6,"mb":1}});
+        r.request(configure(true)).await.unwrap();
+        let epoch = r.epoch();
+        r.push(epoch, event());
+        r.request(json!({"kind":"clear"})).await.unwrap();
+        r.push(epoch, event());
+        assert_eq!(
+            r.request(json!({"kind":"list"})).await.unwrap()["volumes"],
+            json!([])
+        );
+        let active = r.epoch();
+        r.push(active, event());
+        r.request(configure(false)).await.unwrap();
+        r.push(active, json!({"stage":"discard"}));
+        let snapshot = r.request(json!({"kind":"list"})).await.unwrap();
+        let rows = r
+            .request(json!({"kind":"read","id":snapshot["volumes"][0]["id"]}))
+            .await
+            .unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["stage"], "waitConnected");
+        drop(r);
+        let s = Store::open(dir).unwrap();
+        assert!(!s.policy.enabled);
+        assert_eq!((s.policy.hours, s.policy.mb), (6, 1));
+    }
+}

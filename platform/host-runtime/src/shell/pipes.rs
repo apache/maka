@@ -33,7 +33,10 @@ use maka_plugin_core::shell_run::ShellPatch;
 use maka_plugin_core::shell_run::ShellRun;
 use maka_plugin_core::shell_run::ShellState;
 use maka_process::{ObservedProcess, PipeEvent, ProcessOutcome, Termination};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -43,7 +46,7 @@ pub(super) async fn run(
     mut process: ObservedProcess,
     updates: &watch::Sender<Update>,
     cancellation: &CancellationToken,
-    drain: &CancellationToken,
+    cleanup_unconfirmed: &AtomicBool,
     stop: &Mutex<StopState>,
 ) -> Result<()> {
     if cancellation.is_cancelled() {
@@ -56,7 +59,7 @@ pub(super) async fn run(
                 error,
                 StoreError::CommitUnknown(_) | StoreError::OperationUnknown
             ) {
-                drain.cancel();
+                cleanup_unconfirmed.store(true, Ordering::Relaxed);
             }
             return Err(error.into());
         }
@@ -81,7 +84,7 @@ pub(super) async fn run(
                 }
                 if running {
                     if let Err(error) = persist(&log, &mut record, Some(ShellState::Running), updates).await {
-                        drain.cancel();
+                        cleanup_unconfirmed.store(true, Ordering::Relaxed);
                         cancellation.cancel();
                         persistence_error = Some(error);
                     }
@@ -97,6 +100,12 @@ pub(super) async fn run(
     let mut running = false;
     while let Ok(event) = process.events.try_recv() {
         observe(event, &mut record, &mut stdout, &mut stderr, &mut running);
+    }
+    if let Err(ToolError::CleanupUnconfirmed(mut message)) = result {
+        if let Some(error) = persistence_error {
+            message = format!("{message}; failed to persist Running: {error}");
+        }
+        return Err(ToolError::CleanupUnconfirmed(message).into());
     }
     if let Some(error) = persistence_error {
         return Err(error); // Never repair commit uncertainty with a guessed T2.
@@ -129,20 +138,16 @@ pub(super) async fn run(
                 } => ShellOutcome::TimedOut { message: None },
             }
         }
-        Err(error @ ToolError::CleanupUnconfirmed(_)) => {
-            drain.cancel();
-            return Err(error.into());
-        }
         Err(error) => failed(&error),
     };
     if running && record.state == ShellState::Starting {
         persist(&log, &mut record, Some(ShellState::Running), updates)
             .await
-            .inspect_err(|_| drain.cancel())?;
+            .inspect_err(|_| cleanup_unconfirmed.store(true, Ordering::Relaxed))?;
     }
     persist(&log, &mut record, Some(finished(outcome)?), updates)
         .await
-        .inspect_err(|_| drain.cancel())
+        .inspect_err(|_| cleanup_unconfirmed.store(true, Ordering::Relaxed))
 }
 
 fn observe(

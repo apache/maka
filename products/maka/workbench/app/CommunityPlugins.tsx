@@ -46,16 +46,19 @@ import {
 import { nextSettingsTabKey, rovingTabKey } from './settingsTabsCore';
 import {
   Button,
-  C,
-  captionTextStyle,
-  fontWeights,
-  motion,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
   PILL,
-  quietActiveStyle,
-  quietFocusStyle,
-  radius,
-  stateLayer,
-} from './ui';
+  resolveFocusRingStyle,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+
+const communityCaptionStyle = () => ({
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: platform.idiom === 'terminal' ? 16 : 20,
+});
+const communityFocusStyle = () => resolveFocusRingStyle(useResolvedTheme());
 import { communityRoomAction } from './roomSpacesCore';
 import { currentLocale, tr } from './locale';
 
@@ -68,7 +71,8 @@ import {
 import type { CommunityPluginRepo } from './community';
 import type { CommunityPluginCategory, PluginSettingsOwner } from './pluginSettingsState';
 function SearchPlaceholder() {
-  const bar = { height: 9, borderRadius: 5, backgroundColor: C.pressed };
+  const theme = () => useResolvedTheme();
+  const bar = () => ({ height: 9, borderRadius: 5, backgroundColor: theme().colors.pressed });
   return (
     <View role="progressbar" accessibilityLabel={tr('Reading plugins…')}>
       <If
@@ -83,28 +87,35 @@ function SearchPlaceholder() {
               alignItems: 'center',
               gap: 24,
               animationName: reduceMotion() ? 'none' : 'pulse',
-              animationDuration: motion.pulse,
+              animationDuration: theme().motion.pulse,
               animationTimingFunction: 'ease-in-out',
               animationIterationCount: 'infinite',
               animationFrameRate: 30,
             }}
           >
             <View style={{ flex: 1, minWidth: 0, gap: 7 }}>
-              <View style={{ ...bar, width: '32%', maxWidth: 140 }} />
-              <View style={{ ...bar, width: '72%', maxWidth: 320 }} />
+              <View style={{ ...bar(), width: '32%', maxWidth: 140 }} />
+              <View style={{ ...bar(), width: '72%', maxWidth: 320 }} />
             </View>
             <View
               style={{
                 width: 52,
                 height: 24,
-                borderRadius: radius(8),
-                backgroundColor: C.cardRaised,
+                borderRadius: lookRadius(theme().look, 8),
+                backgroundColor: theme().surfaces.inline.background,
               }}
             />
           </View>
         }
       >
-        <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Reading plugins…')}</Text>
+        <Text
+          style={{
+            ...communityCaptionStyle(),
+            color: theme().surfaces.group.foregrounds.secondary,
+          }}
+        >
+          {tr('Reading plugins…')}
+        </Text>
       </If>
     </View>
   );
@@ -217,6 +228,8 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
               const selected = () => category() === item().key;
               return (
                 <Button
+                  emphasis="quiet"
+                  surface="panel"
                   role="tab"
                   ref={(node) => {
                     const key = item().key;
@@ -233,30 +246,46 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
                     minHeight: terminal ? 16 : 28,
                     paddingHorizontal: terminal ? 4 : 10,
                     paddingVertical: terminal ? 0 : 4,
-                    borderRadius: terminal ? 0 : radius(PILL),
+                    borderRadius: terminal ? 0 : lookRadius(useResolvedTheme().look, PILL),
                     backgroundColor: selected()
                       ? terminal
-                        ? C.cardRaised
-                        : stateLayer('selected')
+                        ? useResolvedTheme().surfaces.inline.background
+                        : useResolvedTheme().states.selected
                       : 'transparent',
                     justifyContent: 'center',
                     alignItems: 'center',
                   }}
                   hoverStyle={
                     terminal
-                      ? { backgroundColor: selected() ? C.cardRaised : C.raised }
-                      : { backgroundColor: stateLayer(selected() ? 'selected' : 'hover') }
+                      ? {
+                          backgroundColor: selected()
+                            ? useResolvedTheme().surfaces.inline.background
+                            : useResolvedTheme().colors.raised,
+                        }
+                      : {
+                          backgroundColor: selected()
+                            ? useResolvedTheme().states.selected
+                            : useResolvedTheme().states.hover,
+                        }
                   }
-                  activeStyle={terminal ? { backgroundColor: C.pressed } : quietActiveStyle()}
+                  activeStyle={
+                    terminal
+                      ? { backgroundColor: useResolvedTheme().colors.pressed }
+                      : { backgroundColor: useResolvedTheme().states.press }
+                  }
                   focusVisibleStyle={
-                    terminal && selected() ? { backgroundColor: C.pressed } : quietFocusStyle()
+                    terminal && selected()
+                      ? { backgroundColor: useResolvedTheme().colors.pressed }
+                      : communityFocusStyle()
                   }
                 >
                   <Text
                     style={{
-                      ...captionTextStyle,
-                      color: selected() ? C.text : C.secondary,
-                      fontWeight: fontWeights.medium,
+                      ...communityCaptionStyle(),
+                      color: selected()
+                        ? useResolvedTheme().surfaces.panel.foregrounds.text
+                        : useResolvedTheme().surfaces.panel.foregrounds.secondary,
+                      fontWeight: FONT_WEIGHTS.medium,
                     }}
                   >
                     {item().label()}
@@ -322,7 +351,12 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
                           >
                             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                               <LoadingIndicator size={14} label={tr('Installing…')} />
-                              <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                              <Text
+                                style={{
+                                  ...communityCaptionStyle(),
+                                  color: useResolvedTheme().surfaces.group.foregrounds.secondary,
+                                }}
+                              >
                                 {tr('Installing…')}
                               </Text>
                             </View>
@@ -357,12 +391,26 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
                         trailing={
                           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                             <If when={installedVersionLabel()}>
-                              <Text style={{ ...captionTextStyle, color: C.muted }}>
+                              <Text
+                                style={{
+                                  ...communityCaptionStyle(),
+                                  color: useResolvedTheme().surfaces.group.foregrounds.muted,
+                                }}
+                              >
                                 {installedVersionLabel()!}
                               </Text>
                             </If>
-                            <Icon name="check" color={C.secondary} size={14} />
-                            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                            <Icon
+                              name="check"
+                              color={useResolvedTheme().surfaces.group.foregrounds.secondary}
+                              size={14}
+                            />
+                            <Text
+                              style={{
+                                ...communityCaptionStyle(),
+                                color: useResolvedTheme().surfaces.group.foregrounds.secondary,
+                              }}
+                            >
                               {tr('Installed')}
                             </Text>
                           </View>
@@ -417,7 +465,12 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
                         >
                           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                             <LoadingIndicator size={14} label={tr('Updating…')} />
-                            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                            <Text
+                              style={{
+                                ...communityCaptionStyle(),
+                                color: useResolvedTheme().surfaces.group.foregrounds.secondary,
+                              }}
+                            >
                               {tr('Updating…')}
                             </Text>
                           </View>
@@ -433,7 +486,7 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
             <SearchPlaceholder />
           </If>
           <If when={error() !== ''}>
-            <SettingsProblem message={error()} retry={reload} />
+            <SettingsProblem message={error()} retry={reload} surface="group" />
           </If>
           <If when={!busy() && !error() && !filtered().length && !more()}>
             <SettingsRow label={tr('No matching plugins.')} tone="muted" />

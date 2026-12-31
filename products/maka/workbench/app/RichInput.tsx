@@ -275,7 +275,16 @@ export function RichInput(props: Props) {
       onTouchMoveCapture={holdEnabled() ? hold.onTouchMoveCapture : undefined}
       onTouchEndCapture={holdEnabled() ? hold.onTouchEndCapture : undefined}
       onTouchCancelCapture={holdEnabled() ? hold.onTouchCancelCapture : undefined}
-      onKeyDown={holdEnabled() ? (event) => hold.onKeyPress(event.key) : undefined}
+      captureKeys={holdEnabled() && hold.shortcut() ? [hold.shortcut()!] : undefined}
+      onKeyDown={
+        holdEnabled()
+          ? (event) => {
+              hold.onKeyPress(event.key);
+              hold.onKeyDown(event);
+            }
+          : undefined
+      }
+      onKeyUp={holdEnabled() ? hold.onKeyUp : undefined}
     >
       <ComposerInput
         ref={(node) => native.set(node)}

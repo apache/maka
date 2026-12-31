@@ -615,17 +615,14 @@ impl Socket for Connection {
                             .reset(tokio::time::Instant::now() + self.keepalive_interval);
                     }
                     Ok(Some(Wire::Close(close))) => {
-                        let interrupted = close.as_ref().is_none_or(|close| {
-                            matches!(u16::from(close.code), 1000 | 1001 | 1009 | 1011..=1014)
-                        });
-                        let detail = close.map_or_else(
-                            || "without a close status".into(),
-                            |close| {
-                                format!("with code {}: {}", u16::from(close.code), close.reason)
-                            },
-                        );
-                        let message = format!("model WebSocket closed {detail}");
-                        if !interrupted {
+                        let Some(close) = close else { return Ok(None) };
+                        let code = u16::from(close.code);
+                        if code == 1000 {
+                            return Ok(None);
+                        }
+                        let message =
+                            format!("model WebSocket closed with code {code}: {}", close.reason);
+                        if !matches!(code, 1001 | 1009 | 1011..=1014) {
                             return Err(Error::Adapter(message));
                         }
                         return Err(Error::Provider(ProviderFailure::new(

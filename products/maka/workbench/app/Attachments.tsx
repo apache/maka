@@ -74,15 +74,14 @@ import {
 import { Icon } from './Icon';
 import { useHost } from './host';
 import { immutableAsset } from './immutableAsset';
-import { openMediaInStage, type MediaPreview } from './viewers/MediaViewer';
+import { useBodyImageGallery } from './bodyImageGallery';
+import { attachmentImageId, isImageAttachment } from './bodyImageGalleryCore';
+import { currentWindow, isAvailable } from 'nsh/desktop';
+import { openMediaInStage, type MediaPreview } from './viewers/mediaOpener';
 import { desktopLeaseHost, openDesktopLeaseSystemPermissions } from './desktopLeaseHost';
 import { offersSystemPermissions } from './systemPermissionsCore';
 
-const image = (mime?: string, kind?: string) =>
-  ['image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/webp', 'image/avif'].includes(
-    (mime ?? '').toLowerCase(),
-  ) ||
-  (kind === 'image' && (!mime || mime === 'image/*'));
+const image = isImageAttachment;
 const playableMedia = (mime?: string, kind?: string): boolean =>
   kind === 'audio' ||
   kind === 'video' ||
@@ -270,12 +269,13 @@ function FileTile(props: {
   }
   if (props.media) {
     const target = props.media;
+    const windowId = isAvailable && platform.idiom !== 'terminal' ? currentWindow().id : undefined;
     return (
       <Button
         accessibilityLabel={tr('Open attachment {name}', { name: props.name })}
         tooltip={textTooltip(() => `${props.name}\n${detail()}`)}
         onPress={inputAction(() => {
-          openMediaInStage(target);
+          openMediaInStage(target, windowId);
         }, target)}
         style={fileTileStyle(false)}
         hoverStyle={{ borderColor: C.line }}
@@ -837,12 +837,16 @@ export function HistoryAttachments(props: {
   position?: HistoryRowAddress;
   roomMessageId?: string;
   messageKey?: string;
+  galleryOwner?: string | (() => string | undefined);
   attachments: AgentHistoryAttachment[];
   preview(image: ImagePreview): void;
   openAttachment?(attachment: AttachmentFilePreview): void;
   userScroll(): void;
 }) {
   const host = useHost();
+  const gallery = useBodyImageGallery();
+  const resolveGalleryOwner = () =>
+    typeof props.galleryOwner === 'function' ? props.galleryOwner() : props.galleryOwner;
   const hasSource = () => props.position !== undefined || props.roomMessageId !== undefined;
   const sourceIdentity = () => {
     if (props.roomMessageId !== undefined) return 'room:' + props.roomMessageId;
@@ -893,6 +897,50 @@ export function HistoryAttachments(props: {
                 offset: 0,
                 source: attachmentSource(),
               });
+              const ownerToken = {};
+              let reportedId: string | null = null;
+              cleanup(() => {
+                if (reportedId) gallery?.clearLoaded(reportedId, ownerToken);
+                reportedId = null;
+              });
+              const previewAttachment = (previewed: ImagePreview) => {
+                const owner = resolveGalleryOwner();
+                const galleryId =
+                  gallery && owner ? attachmentImageId(owner, attachment().index) : undefined;
+                if (gallery && galleryId) {
+                  if (reportedId && reportedId !== galleryId) {
+                    gallery.clearLoaded(reportedId, ownerToken);
+                  }
+                  reportedId = galleryId;
+                  gallery.reportLoaded(
+                    galleryId,
+                    {
+                      uri: previewed.uri,
+                      width: previewed.width,
+                      height: previewed.height,
+                    },
+                    ownerToken,
+                  );
+                }
+                const resolveGallery =
+                  gallery && galleryId
+                    ? () => {
+                        gallery.reportLoaded(
+                          galleryId,
+                          {
+                            uri: previewed.uri,
+                            width: previewed.width,
+                            height: previewed.height,
+                          },
+                          ownerToken,
+                        );
+                        const acquired = gallery.acquire(galleryId);
+                        if (!acquired) gallery.clearLoaded(galleryId, ownerToken);
+                        return acquired;
+                      }
+                    : undefined;
+                props.preview(resolveGallery ? { ...previewed, resolveGallery } : previewed);
+              };
               return (
                 <ImageThumbnail
                   compact
@@ -901,7 +949,7 @@ export function HistoryAttachments(props: {
                   title={attachment().name}
                   label={tr('Open attachment {name}', { name: attachment().name })}
                   tooltip={`${attachment().name}\n${size(attachment().bytes)}`}
-                  preview={props.preview}
+                  preview={previewAttachment}
                 />
               );
             };
@@ -954,12 +1002,16 @@ export function HistoryAttachments(props: {
 
 export function ArtifactAttachments(props: {
   sessionId: string;
+  galleryOwner?: string | (() => string | undefined);
   attachments: Readonly<NonNullable<BakaTranscriptMessage['attachments']>>;
   preview?(image: ImagePreview): void;
   openAttachment?(attachment: AttachmentFilePreview): void;
   userScroll(): void;
 }) {
   const host = useHost();
+  const gallery = useBodyImageGallery();
+  const resolveGalleryOwner = () =>
+    typeof props.galleryOwner === 'function' ? props.galleryOwner() : props.galleryOwner;
   return (
     <Scroll
       horizontal
@@ -981,6 +1033,56 @@ export function ArtifactAttachments(props: {
                 offset: 0,
                 source,
               };
+              const ownerToken = {};
+              let reportedId: string | null = null;
+              cleanup(() => {
+                if (reportedId) gallery?.clearLoaded(reportedId, ownerToken);
+                reportedId = null;
+              });
+              const previewArtifact = (previewed: ImagePreview) => {
+                const owner = resolveGalleryOwner();
+                const galleryId =
+                  gallery && owner ? attachmentImageId(owner, original.id) : undefined;
+                if (gallery && galleryId) {
+                  if (reportedId && reportedId !== galleryId) {
+                    gallery.clearLoaded(reportedId, ownerToken);
+                  }
+                  reportedId = galleryId;
+                  gallery.reportLoaded(
+                    galleryId,
+                    {
+                      uri: previewed.uri,
+                      width: previewed.width,
+                      height: previewed.height,
+                    },
+                    ownerToken,
+                  );
+                }
+                const resolveGallery =
+                  gallery && galleryId
+                    ? () => {
+                        gallery.reportLoaded(
+                          galleryId,
+                          {
+                            uri: previewed.uri,
+                            width: previewed.width,
+                            height: previewed.height,
+                          },
+                          ownerToken,
+                        );
+                        const acquired = gallery.acquire(galleryId);
+                        if (!acquired) gallery.clearLoaded(galleryId, ownerToken);
+                        return acquired;
+                      }
+                    : undefined;
+                if (props.preview) {
+                  props.preview(resolveGallery ? { ...previewed, resolveGallery } : previewed);
+                  return;
+                }
+                if (gallery && galleryId) {
+                  gallery.open(galleryId, previewed.restoreFocus);
+                }
+              };
               return (
                 <ImageThumbnail
                   compact
@@ -990,7 +1092,7 @@ export function ArtifactAttachments(props: {
                   title={original.name}
                   label={tr('Open attachment {name}', { name: original.name })}
                   tooltip={`${original.name}\n${size(original.bytes)} · ${original.kind}`}
-                  preview={(img) => props.preview?.(img)}
+                  preview={previewArtifact}
                 />
               );
             };

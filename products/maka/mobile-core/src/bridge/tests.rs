@@ -1217,6 +1217,7 @@ async fn progress_fixture(
     let bundle = nsh_engine::Bundle::source(
         r#"
         import { host } from 'nsh';
+        host.on('ios.connectionDiagnostic', event => { if(event.source==='background'&&event.outcome!=='observed')host.post('test.event', event); });
         host.on('ios.mutationProgress', event => host.post('test.event', event));
         host.on('test.ack', ack => host.post('ios.ackMutationProgress', ack));
         import { randomUUID } from 'crypto';
@@ -2302,4 +2303,73 @@ async fn ensure_intent_connected_timeout_does_not_abort_in_flight_admission_or_r
 
     server_task.abort();
     attached.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn background_refresh_reports_waiting_for_connected_on_deadline() {
+    let (_dir, host, _app, mut events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+    host.bridge
+        .diagnostic_request(json!({"kind":"configure","policy":{"enabled":true,"hours":24,"mb":5}}))
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}/runtime-host", listener.local_addr().unwrap());
+    let dial = host.bridge.background_dial(
+        host.bridge.trace("background", "root"),
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        RemoteHostConnection::connect_websocket(
+            &endpoint,
+            TlsTrust::System,
+            "fixture".into(),
+            "root",
+            "test".into(),
+        ),
+    );
+    let (result, _anchor) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(dial, open_anchor(&listener))
+    })
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event["stage"], "waitConnected");
+    assert_eq!(event["outcome"], "timedOut");
+    assert!(event["at"].as_u64().is_some());
+}
+
+#[tokio::test]
+async fn diagnostics_require_opt_in_and_reject_payloads_before_writing() {
+    let (dir, host, _app, _events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+    let bridge = &host.bridge;
+    let input = json!({"uri":"maka://invalid/fixture-secret"});
+    assert!(
+        bridge
+            .dispatch("ios.beginPairing", input.clone())
+            .await
+            .is_err()
+    );
+    let list = bridge
+        .diagnostic_request(json!({"kind":"list"}))
+        .await
+        .unwrap();
+    assert_eq!(list["epoch"], 0);
+    assert!(!dir.path().join("Diagnostics").exists());
+    let enabled = bridge
+        .diagnostic_request(json!({"kind":"configure","policy":{"enabled":true,"hours":24,"mb":5}}))
+        .await
+        .unwrap();
+    let raw = json!({"kind":"record","step":{"stage":"qr","outcome":"invalid","epoch":enabled["epoch"],"ms":12,"uri":"fixture-secret"}});
+    assert!(bridge.diagnostic_request(raw).await.is_err());
+    assert!(bridge.dispatch("ios.beginPairing", input).await.is_err());
+    let index = bridge
+        .diagnostic_request(json!({"kind":"list"}))
+        .await
+        .unwrap();
+    let file = index["volumes"][0]["id"].as_str().unwrap();
+    let data = std::fs::read_to_string(dir.path().join("Diagnostics").join(file)).unwrap();
+    assert!(data.contains("ticket"));
+    assert!(!data.contains("fixture-secret"));
 }

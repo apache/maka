@@ -33,6 +33,7 @@ export type ScopedCatalogOptions = {
   kind?: AgentSessionKind;
   filter?: AgentSessionFilter;
   rootsOnly?: boolean;
+  excludeScheduled?: boolean;
 };
 
 /** One-shot read of every page in a catalog scope (used for on-demand actions like sibling stepping). */
@@ -43,11 +44,13 @@ export async function loadScopedCatalog(
 ): Promise<AgentSession[]> {
   const filter = options?.filter ?? 'all';
   const rootsOnly = options?.rootsOnly;
+  const excludeScheduled = options?.excludeScheduled;
   const first = await host.query('agent', 'list', {
     ...(options?.kind && { kind: options.kind }),
     filter,
     includeArchived: false,
     ...(rootsOnly !== undefined ? { rootsOnly } : {}),
+    ...(excludeScheduled && { excludeScheduled }),
     scope,
     position: { kind: 'start' },
   });
@@ -57,6 +60,7 @@ export async function loadScopedCatalog(
       filter,
       includeArchived: false,
       ...(rootsOnly !== undefined ? { rootsOnly } : {}),
+      ...(excludeScheduled && { excludeScheduled }),
       scope,
       position: {
         kind: 'after',
@@ -77,6 +81,7 @@ export function createScopedCatalog(
 ) {
   const filter = options?.filter ?? 'all';
   const rootsOnly = options?.rootsOnly;
+  const excludeScheduled = options?.excludeScheduled;
   const children = signal<readonly AgentSession[]>([]);
   const totalCount = signal<number | null>(null);
   const ready = signal(false);
@@ -106,6 +111,7 @@ export function createScopedCatalog(
             filter,
             includeArchived: false,
             ...(rootsOnly !== undefined ? { rootsOnly } : {}),
+            ...(excludeScheduled && { excludeScheduled }),
             scope,
             position: { kind: 'start' },
           });
@@ -131,6 +137,7 @@ export function createScopedCatalog(
                       filter,
                       includeArchived: false,
                       ...(rootsOnly !== undefined ? { rootsOnly } : {}),
+                      ...(excludeScheduled && { excludeScheduled }),
                       scope,
                       position: {
                         kind: 'after',

@@ -5810,6 +5810,340 @@ async fn desktop_new_conversation_leaves_the_direct_draft() {
     fixture.finish().await;
 }
 
+async fn desktop_room_notifications_reach_badge_and_honor_mute() {
+    use nsh_core::{
+        Command, EventKind, EventPayload, MountBatch, MountItem, PayloadValue, ROOT_ID,
+        notifications::{NotificationCommand, NotificationEvent},
+        platform::{Idiom, Os},
+    };
+
+    fn notifications(screen: &nsh_testing::Screen) -> Vec<NotificationCommand> {
+        screen
+            .commands()
+            .iter()
+            .filter_map(|(_, command)| match command {
+                Command::Notification(command) => Some(command.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn room_shows(screen: &nsh_testing::Screen) -> Vec<(String, String)> {
+        notifications(screen)
+            .into_iter()
+            .filter_map(|command| match command {
+                NotificationCommand::Show { notification, .. }
+                    if notification.title == "Probe room" =>
+                {
+                    Some((notification.title, notification.body))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn badge(screen: &nsh_testing::Screen) -> Option<u32> {
+        notifications(screen)
+            .into_iter()
+            .rev()
+            .find_map(|command| match command {
+                NotificationCommand::SetBadge(count) => Some(count),
+                _ => None,
+            })
+    }
+
+    fn wait(
+        app: &mut nsh_testing::Headless,
+        label: &str,
+        ready: impl Fn(&nsh_testing::Screen) -> bool,
+    ) {
+        app.wait_until(label, super::support::WAIT_TIMEOUT, ready)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{label}: {error}; notifications={:?}",
+                    notifications(app.screen())
+                )
+            });
+    }
+
+    async fn agent_room_message(
+        fixture: &mut Fixture,
+        client: &Client,
+        room_id: &str,
+        member: &str,
+        text: &str,
+        payload: &str,
+    ) {
+        let sent = mutate(
+            client,
+            "send",
+            json!({"sessionId": room_id, "message": text, "mentions": [member]}),
+        )
+        .await;
+        assert_eq!(sent["kind"], "posted", "{sent}");
+        let request = fixture.next_request().await;
+        request
+            .tool_call(
+                "SessionSend",
+                json!({"sessionId": room_id, "message": payload}),
+            )
+            .await;
+        let finish = fixture.next_request().await;
+        finish.finish().await;
+        fixture.idle(client, member).await;
+    }
+
+    async fn room_unread_count(client: &Client, room_id: &str) -> u64 {
+        let page = client
+            .query(
+                "agent",
+                "list",
+                json!({"filter": "all", "position": {"kind": "start"}}),
+            )
+            .await
+            .unwrap();
+        page["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == room_id)
+            .and_then(|row| row["unreadCount"].as_u64())
+            .unwrap()
+    }
+
+    async fn wait_room_unread(client: &Client, room_id: &str, expected: u64) {
+        tokio::time::timeout(super::support::WAIT_TIMEOUT, async {
+            while room_unread_count(client, room_id).await != expected {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("Room unread count did not reach {expected}"));
+    }
+
+    let mut fixture = Fixture::open_with_configuration(
+        Options {
+            session_tools: true,
+            ..Options::default()
+        },
+        |config, _| config["agent"]["toolDiscovery"] = json!(false),
+    )
+    .await;
+    let client = fixture.client().await;
+    let room = mutate(
+        &client,
+        "create",
+        json!({
+            "kind": "room",
+            "title": "Probe room",
+            "labels": [],
+            "workspace": {"kind": "session", "sessionId": fixture.session},
+        }),
+    )
+    .await;
+    assert_eq!(room["kind"], "created", "{room}");
+    let room_id = room["session"]["id"].as_str().unwrap().to_owned();
+    let created = mutate(
+        &client,
+        "create",
+        json!({
+            "title": "Probe responder",
+            "labels": [],
+            "workspace": {"kind": "session", "sessionId": fixture.session},
+            "backend": {
+                "kind": "model",
+                "connectionId": fixture.selection["connectionId"],
+                "modelId": fixture.selection["modelId"],
+            },
+        }),
+    )
+    .await;
+    let member = created["session"]["id"].as_str().unwrap().to_owned();
+    let added = mutate(
+        &client,
+        "roomManage",
+        json!({
+            "sessionId": room_id,
+            "action": {"kind": "add_members", "memberSessionIds": [member]},
+        }),
+    )
+    .await;
+    assert_eq!(added["kind"], "members_added", "{added}");
+
+    let workbench_client = fixture.client_at(&fixture.address).await;
+    let bindings = Bindings::new(workbench_client.clone(), tokio::runtime::Handle::current());
+    let mut config = maka_workbench::configuration(
+        bindings.registry(Some(fixture.session.clone())),
+        tokio::runtime::Handle::current(),
+    );
+    config.assets = Some(bindings.assets());
+    config.chunk_loader = Some(bindings.chunk_loader());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    config.environment.lifecycle = nsh_core::platform::Lifecycle::Active;
+    config.environment.notifications = true;
+    config.viewport = size(px(960.), px(640.));
+    config
+        .host
+        .set_params(json!({"locale": "en"}).as_object().unwrap().clone());
+    let (_foreground, receiver) = watch::channel(true);
+    config.context = config
+        .context
+        .with(bindings.reload())
+        .with(maka_workbench::Foreground(receiver));
+    let mut app = nsh_testing::Headless::start(config).unwrap();
+    let control = app.engine().control();
+    let answered = Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let seen_permissions = answered.clone();
+    app.observe(move |_, batch: &MountBatch| {
+        for item in &batch.items {
+            let MountItem::Command {
+                id: ROOT_ID,
+                command: Command::Notification(NotificationCommand::Permission { id, .. }),
+            } = item
+            else {
+                continue;
+            };
+            if !seen_permissions.lock().unwrap().insert(*id) {
+                continue;
+            }
+            control.dispatch_event(
+                ROOT_ID,
+                EventKind::Notification,
+                EventPayload::Map(vec![
+                    (NotificationEvent::ID, PayloadValue::Number(*id as f64)),
+                    (
+                        NotificationEvent::PERMISSION,
+                        PayloadValue::Str("granted".into()),
+                    ),
+                ]),
+            );
+        }
+    });
+    wait(&mut app, "Workbench with Room sidebar", |screen| {
+        screen.matches("role:button[Probe room]").unwrap()
+    });
+    wait(&mut app, "initial zero badge", |screen| {
+        badge(screen) == Some(0)
+    });
+    wait(&mut app, "English settings label", |screen| {
+        screen.matches("role:button[Open settings]").unwrap()
+    });
+
+    agent_room_message(
+        &mut fixture,
+        &client,
+        &room_id,
+        &member,
+        "Probe ping",
+        "Agent probe reply",
+    )
+    .await;
+    wait_room_unread(&client, &room_id, 1).await;
+    wait(&mut app, "Room notification shown", |screen| {
+        !room_shows(screen).is_empty()
+    });
+    let room_notices = room_shows(app.screen());
+    assert_eq!(room_notices.len(), 1, "{:?}", notifications(app.screen()));
+    assert_eq!(room_notices[0].1, "New messages");
+
+    // A human self-post advances the tail while unread stays the same: no new notice.
+    let shown_before = room_shows(app.screen()).len();
+    let sent = mutate(
+        &client,
+        "send",
+        json!({"sessionId": room_id, "message": "Self post while unread"}),
+    )
+    .await;
+    assert_eq!(sent["kind"], "posted", "{sent}");
+    wait_room_unread(&client, &room_id, 1).await;
+    let _ = app.wait_until("quiet after self post", Duration::from_millis(700), |_| {
+        false
+    });
+    assert_eq!(room_shows(app.screen()).len(), shown_before);
+
+    // Muting removes the Room from the badge and suppresses later messages.
+    wait(&mut app, "notification badge includes the Room", |screen| {
+        badge(screen).is_some_and(|count| count >= 1)
+    });
+    let badge_before_mute = badge(app.screen()).unwrap();
+    let muted = mutate(
+        &client,
+        "roomManage",
+        json!({"sessionId": room_id, "action": {"kind": "set_muted", "muted": true}}),
+    )
+    .await;
+    assert_eq!(muted["kind"], "muted_updated", "{muted}");
+    wait(&mut app, "badge drops on mute", |screen| {
+        badge(screen) == Some(badge_before_mute - 1)
+    });
+    agent_room_message(
+        &mut fixture,
+        &client,
+        &room_id,
+        &member,
+        "Probe ping while muted",
+        "Agent muted reply",
+    )
+    .await;
+    wait_room_unread(&client, &room_id, 2).await;
+    let _ = app.wait_until("quiet while muted", Duration::from_millis(700), |_| false);
+    assert_eq!(room_shows(app.screen()).len(), shown_before);
+    assert_eq!(badge(app.screen()), Some(badge_before_mute - 1));
+
+    let unmuted = mutate(
+        &client,
+        "roomManage",
+        json!({"sessionId": room_id, "action": {"kind": "set_muted", "muted": false}}),
+    )
+    .await;
+    assert_eq!(unmuted["kind"], "muted_updated", "{unmuted}");
+    wait(&mut app, "badge returns on unmute", |screen| {
+        badge(screen) == Some(badge_before_mute)
+    });
+    let _ = app.wait_until("quiet after unmute", Duration::from_millis(700), |_| false);
+    assert_eq!(
+        room_shows(app.screen()).len(),
+        shown_before,
+        "unmuting must not replay old unread notifications"
+    );
+
+    // Foreground Room: opening it suppresses notifications for new messages.
+    app.press("role:button[Probe room, unread]").unwrap();
+    wait(&mut app, "Room view visible", |screen| {
+        screen.matches("text:Agent muted reply").unwrap()
+    });
+    wait_room_unread(&client, &room_id, 0).await;
+    agent_room_message(
+        &mut fixture,
+        &client,
+        &room_id,
+        &member,
+        "Probe ping while viewing",
+        "Agent viewed reply",
+    )
+    .await;
+    wait(&mut app, "Room shows the viewed message", |screen| {
+        screen.matches("text:Agent viewed reply").unwrap()
+    });
+    let _ = app.wait_until(
+        "quiet while viewing Room",
+        Duration::from_millis(700),
+        |_| false,
+    );
+    assert_eq!(
+        room_shows(app.screen()).len(),
+        shown_before,
+        "a foreground Room must not notify for its own new messages"
+    );
+
+    drop(app);
+    bindings.close().await.unwrap();
+    workbench_client.close().await.unwrap();
+    client.close().await.unwrap();
+    fixture.finish().await;
+}
+
 pub(crate) const CASES: &[&str] = &[
     "desktop_baka_panel_guards_unsaved_discovery_navigation",
     "desktop_baka_panel_defers_read_until_the_message_is_revealed",
@@ -5818,7 +6152,9 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_external_agent_satisfies_new_session_connection_prompt",
     "desktop_room_mention_keys_preserve_editor_focus",
     "desktop_room_reply_wakes_an_agent_without_mixing_drafts",
+    "desktop_room_notifications_reach_badge_and_honor_mute",
     "desktop_room_scheduled_messages_panel_and_editor",
+    "desktop_room_default_responder_switches_routes_and_renders",
     "desktop_settings_page_shell_preserves_state_and_overlays",
     "desktop_remembers_folders_without_restoring_unsent_drafts",
     "desktop_remembers_home_model_across_reopen_and_unavailable_fallback",
@@ -5886,8 +6222,14 @@ pub(crate) fn run(name: &str) {
         "desktop_room_reply_wakes_an_agent_without_mixing_drafts" => {
             runtime.block_on(rooms::desktop_room_reply_wakes_an_agent_without_mixing_drafts())
         }
+        "desktop_room_notifications_reach_badge_and_honor_mute" => {
+            runtime.block_on(desktop_room_notifications_reach_badge_and_honor_mute())
+        }
         "desktop_room_scheduled_messages_panel_and_editor" => {
             runtime.block_on(rooms::desktop_room_scheduled_messages_panel_and_editor())
+        }
+        "desktop_room_default_responder_switches_routes_and_renders" => {
+            runtime.block_on(rooms::desktop_room_default_responder_switches_routes_and_renders())
         }
         "desktop_settings_page_shell_preserves_state_and_overlays" => {
             runtime.block_on(settings::desktop_settings_page_shell_preserves_state_and_overlays())

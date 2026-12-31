@@ -141,6 +141,7 @@ function durationLabel(seconds: number) {
 }
 
 export function AttachmentMenu(props: {
+  disabled?: boolean;
   name: string;
   detail?: string;
   identity?: string;
@@ -178,7 +179,12 @@ export function AttachmentMenu(props: {
   let shown: { name: string; key?: string } | undefined;
   const select = ({ id }: { id: string }) => {
     const file = props.file;
-    if (!shown || shown.key !== identity() || (!props.identity && shown.name !== props.name))
+    if (
+      props.disabled ||
+      !shown ||
+      shown.key !== identity() ||
+      (!props.identity && shown.name !== props.name)
+    )
       return;
     if (id === 'open') return props.open();
     if (!file) return;
@@ -194,6 +200,7 @@ export function AttachmentMenu(props: {
   };
   return (
     <ContextMenu
+      disabled={props.disabled}
       items={items()}
       onSelect={select}
       onOpen={() => {

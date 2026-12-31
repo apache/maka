@@ -59,13 +59,23 @@ import {
   SettingsSelect,
 } from './SettingsPage';
 import { sameValue } from '../../../../plugins/shared/value';
+import { BuiltinLocalModelsSection } from './BuiltinLocalModelsSection';
+import { isBuiltinLocalConnectionEntry } from './builtinLocalModelsCore';
+import type { DictationPolishPolicy, VoiceAssetsController } from './dictationSettingsCore';
+import type { RealtimeBackendId } from '../../../../packages/plugin-sdk/src/workbench-views.js';
+import type { SettingsOperations } from './settingsOperations';
 
 export function ConnectionSettings(props: {
   owner: ModelSettingsOwner;
+  operations?: SettingsOperations;
+  voiceAssets?: VoiceAssetsController;
+  polishPolicy?: () => DictationPolishPolicy | null;
+  onSelectDictationPolish?: (connectionId: string, modelId: string) => Promise<void>;
   externalAgents?: ExternalAgentSettingsOwner;
   decisionModel?: DecisionModelSettingsOwner;
   imageGeneration?: ImageGenerationSettingsOwner;
   modelShares?: ModelShareSettingsOwner;
+  realtimeBackend?: () => RealtimeBackendId | null;
 }) {
   const owner = props.owner;
   const editingDecision = () => !!props.decisionModel?.editing();
@@ -82,6 +92,10 @@ export function ConnectionSettings(props: {
       <If when={!subEditor() && owner.page() === 'connections'}>
         <ConnectionList
           owner={owner}
+          operations={props.operations}
+          voiceAssets={props.voiceAssets}
+          polishPolicy={props.polishPolicy}
+          onSelectDictationPolish={props.onSelectDictationPolish}
           externalAgents={props.externalAgents}
           decisionModel={props.decisionModel}
           imageGeneration={props.imageGeneration}
@@ -93,6 +107,7 @@ export function ConnectionSettings(props: {
           owner={owner}
           externalAgents={props.externalAgents}
           modelShares={props.modelShares}
+          realtimeBackend={props.realtimeBackend}
         />
       </If>
       <If when={!subEditor() && owner.page() === 'connection' && owner.editor()}>
@@ -132,6 +147,10 @@ export function ConnectionSettings(props: {
 
 function ConnectionList(props: {
   owner: ModelSettingsOwner;
+  operations?: SettingsOperations;
+  voiceAssets?: VoiceAssetsController;
+  polishPolicy?: () => DictationPolishPolicy | null;
+  onSelectDictationPolish?: (connectionId: string, modelId: string) => Promise<void>;
   externalAgents?: ExternalAgentSettingsOwner;
   decisionModel?: DecisionModelSettingsOwner;
   imageGeneration?: ImageGenerationSettingsOwner;
@@ -183,6 +202,12 @@ function ConnectionList(props: {
         source.note.toLowerCase().includes(query),
     );
   });
+  const editableConnections = computed(() =>
+    owner.filteredConnections().filter((item) => !isBuiltinLocalConnectionEntry(item)),
+  );
+  const hasEditableConnections = () =>
+    owner.connections().some((item) => !isBuiltinLocalConnectionEntry(item)) ||
+    (props.modelShares?.sources().length ?? 0) > 0;
   const hasAnyConnections = () =>
     owner.connections().length > 0 || (props.modelShares?.sources().length ?? 0) > 0;
   const empty = () =>
@@ -291,10 +316,10 @@ function ConnectionList(props: {
           change={owner.searchConnections}
         />
       </If>
-      <If when={hasAnyConnections()}>
+      <If when={hasEditableConnections()}>
         <SettingsAnchor id="connections">
           <SettingsSection title={tr('Connections')}>
-            <Each of={owner.filteredConnections()} key={(item) => item.basis.connectionId}>
+            <Each of={editableConnections()} key={(item) => item.basis.connectionId}>
               {(item) => (
                 <If
                   when={props.modelShares}
@@ -304,12 +329,16 @@ function ConnectionList(props: {
                       accessibilityLabel={tr('Edit connection {name}', { name: item().name })}
                       tone={item().enabled ? undefined : 'muted'}
                       description={
-                        item().enabled
-                          ? tr('{count} models', { count: item().enabledModelCount })
-                          : tr('Disabled')
+                        !item().enabled
+                          ? tr('Disabled')
+                          : item().discovery !== false || item().enabledModelCount > 0
+                            ? tr('{count} models', { count: item().enabledModelCount })
+                            : undefined
                       }
                       status={
-                        item().enabled && item().enabledModelCount === 0
+                        item().enabled &&
+                        item().discovery !== false &&
+                        item().enabledModelCount === 0
                           ? tr('No models')
                           : undefined
                       }
@@ -342,12 +371,16 @@ function ConnectionList(props: {
                           accessibilityLabel={tr('Edit connection {name}', { name: item().name })}
                           tone={item().enabled ? undefined : 'muted'}
                           description={
-                            item().enabled
-                              ? tr('{count} models', { count: item().enabledModelCount })
-                              : tr('Disabled')
+                            !item().enabled
+                              ? tr('Disabled')
+                              : item().discovery !== false || item().enabledModelCount > 0
+                                ? tr('{count} models', { count: item().enabledModelCount })
+                                : undefined
                           }
                           status={
-                            item().enabled && item().enabledModelCount === 0
+                            item().enabled &&
+                            item().discovery !== false &&
+                            item().enabledModelCount === 0
                               ? tr('No models')
                               : undefined
                           }
@@ -401,9 +434,7 @@ function ConnectionList(props: {
               )}
             </Each>
             <If
-              when={
-                !owner.filteredConnections().length && !filteredSources().length && !owner.loading()
-              }
+              when={!editableConnections().length && !filteredSources().length && !owner.loading()}
             >
               <SettingsRow label={tr('No matching connections.')} tone="muted" />
             </If>
@@ -417,6 +448,16 @@ function ConnectionList(props: {
             </If>
           </SettingsSection>
         </SettingsAnchor>
+      </If>
+      <If when={!owner.connectionQuery().trim()}>
+        <BuiltinLocalModelsSection
+          operations={props.operations}
+          voiceAssets={props.voiceAssets}
+          polishPolicy={props.polishPolicy}
+          onSelectDictationPolish={props.onSelectDictationPolish}
+          disabled={unavailable}
+          onModelsChanged={() => void owner.loadConnections()}
+        />
       </If>
       <If when={props.modelShares && !owner.connectionQuery().trim()}>
         <SharedByMeSection shares={props.modelShares!} disabled={unavailable()} />

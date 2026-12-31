@@ -24,6 +24,7 @@ mod fleet;
 mod journal;
 mod link;
 mod pairing;
+mod progress;
 mod root;
 mod server_read;
 mod store;
@@ -35,6 +36,7 @@ pub use client::{
 pub use fleet::{FleetRouter, PreparedRootMutation, RootTransport};
 pub use journal::{OperationState, PendingOperation, PendingOperationJournal};
 pub use pairing::{PendingPairing, RedeemedPairing, RelayAuthorization};
+pub use progress::DialStage;
 pub use root::{InvalidRootId, RootId};
 pub use server_read::{
     MakaServerReadClient, MirrorReadFilter, MirrorRequest, ServerConnection, ServerDeviceDenial,

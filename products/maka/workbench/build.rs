@@ -30,9 +30,7 @@ fn main() {
             "ApplicationServices",
             "AVFoundation",
             "AppKit",
-            "AudioToolbox",
             "Carbon",
-            "CoreAudio",
             "CoreFoundation",
             "Security",
         ] {

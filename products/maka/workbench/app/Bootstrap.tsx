@@ -19,6 +19,7 @@
 
 import {
   Canvas,
+  cleanup,
   colorScheme,
   computed,
   effect,
@@ -29,6 +30,7 @@ import {
   Text,
   View,
 } from 'nsh';
+import { MakaUiProvider, registerHostUiRuntime } from '@maka-agent/ui';
 import { Window } from 'nsh/desktop';
 import { mainWindowTitleBar, WINDOW_MIN_SIZE } from './chrome';
 import { resolveBootPhase } from './plugins/bootTargets';
@@ -44,6 +46,7 @@ import { initializeSidebarPreferences, sidebarPreferences } from './sidebarPrefe
 import { initializeInputSourcePreferences } from './inputSourcePreferences';
 import { initializeTrayMenuPreferences } from './trayMenuPreferences';
 import { Button, C, controlStyle, lineWidth, motion, quietFocusStyle, fontSizes } from './ui';
+import { workbenchUiRuntime } from './uiRuntime';
 import { DesktopLeaseDialog } from './DesktopLeaseDialog';
 import { openDesktopLeaseSystemPermissions } from './desktopLeaseHost';
 import { LoadingState } from './Loading';
@@ -93,6 +96,7 @@ function BrandBootState() {
 }
 
 function Bootstrap() {
+  cleanup(registerHostUiRuntime(workbenchUiRuntime));
   installWorkbenchLocaleCatalog();
   appUpdater.init();
   nativeDesktop();
@@ -182,15 +186,18 @@ function Bootstrap() {
   );
 }
 mount(() => (
-  <Window
-    id="main"
-    title="Maka"
-    titleBar={mainWindowTitleBar()}
-    minSize={WINDOW_MIN_SIZE}
-    defaultPosition="center"
-    restoreBounds
-    closeOnPress={false}
-  >
-    <Bootstrap />
-  </Window>
+  <MakaUiProvider runtime={workbenchUiRuntime}>
+    <Window
+      id="main"
+      title="Maka"
+      backgroundColor={C.chrome}
+      titleBar={mainWindowTitleBar()}
+      minSize={WINDOW_MIN_SIZE}
+      defaultPosition="center"
+      restoreBounds
+      closeOnPress={false}
+    >
+      <Bootstrap />
+    </Window>
+  </MakaUiProvider>
 ));
