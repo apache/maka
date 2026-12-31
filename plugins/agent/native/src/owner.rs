@@ -2077,9 +2077,12 @@ impl Owner {
         if settings != self.settings {
             return false;
         }
+        let Ok(root) = self.store.owned_root() else {
+            return false;
+        };
         match self.executors.enable_runtimes(&self.data_source, external) {
             Ok(true) => {
-                self.wake_notify.notify_one();
+                root.capability_source_changed();
                 true
             }
             Ok(false) => false,

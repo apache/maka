@@ -4942,6 +4942,63 @@ async fn antigravity_recovers_after_front_supervisor_sigkill_without_closure_rec
     }
 }
 
+async fn set_runtime_enabled(
+    sdk: &Client,
+    revision: u64,
+    runtime: &str,
+    enabled: bool,
+) -> Result<u64> {
+    let catalogue: maka_plugin_core::deployment::management::UiCatalog =
+        serde_json::from_value(query(sdk, "management", "readUi", json!({})).await?)
+            .map_err(|error| error.to_string())?;
+    let settings = catalogue
+        .instances
+        .into_iter()
+        .find(|instance| instance.package.id == "maka.agent.settings")
+        .ok_or("settings UI missing")?;
+    let external = query(sdk, "agent", "externalAgents", json!({"inspect":true})).await?;
+    let target = &external["target"];
+    let mut path = target["path"]
+        .as_array()
+        .ok_or("missing configuration path")?
+        .clone();
+    path.extend([json!("runtimes"), json!(runtime)]);
+    let changed = mutate(
+        sdk,
+        "management",
+        "configureBatch",
+        json!({
+            "expectedRevision": revision,
+            "edits":[{"instance":target["source"]["namespace"],"changes":[
+                {"path":path,"value":{"kind":"boolean","value":enabled}}
+            ]}]
+        }),
+    )
+    .await?;
+    assert_eq!(changed["status"], "committed", "{changed}");
+    let committed: DeploymentRef =
+        serde_json::from_value(changed["value"].clone()).map_err(|error| error.to_string())?;
+    let (ui, imports) = sdk.bind_ui(committed.clone(), settings.instance).await?;
+    let current = query(
+        &ui,
+        &imports["agent"][0],
+        "externalAgents",
+        json!({"inspect":true}),
+    )
+    .await;
+    ui.close().await?;
+    let state = current?;
+    assert!(
+        state["runtimes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == runtime && item["enabled"] == enabled),
+        "{state}"
+    );
+    Ok(committed.revision)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn enabling_runtimes_keeps_native_requests_and_the_original_external_process() {
     use maka_mock_ai::{MockAiBuilder, TurnPlan};
@@ -4957,63 +5014,10 @@ async fn enabling_runtimes_keeps_native_requests_and_the_original_external_proce
         bootstrap.close().await?;
         rig.clients.pop();
         let sdk = connect_sdk(&mut rig, &anchor).await?;
-        let catalogue: maka_plugin_core::deployment::management::UiCatalog =
-            serde_json::from_value(query(&sdk, "management", "readUi", json!({})).await?)
-                .map_err(|error| error.to_string())?;
-        let settings = catalogue
-            .instances
-            .into_iter()
-            .find(|instance| instance.package.id == "maka.agent.settings")
-            .ok_or("settings UI missing")?;
-        let external = query(&sdk, "agent", "externalAgents", json!({"inspect":true})).await?;
-        let target = &external["target"];
-        let toggle = async |revision: u64, runtime: &str, enabled: bool| -> Result<u64> {
-            let mut path = target["path"]
-                .as_array()
-                .ok_or("missing configuration path")?
-                .clone();
-            path.extend([json!("runtimes"), json!(runtime)]);
-            let changed = mutate(
-                &sdk,
-                "management",
-                "configureBatch",
-                json!({
-                    "expectedRevision": revision,
-                    "edits":[{"instance":target["source"]["namespace"],"changes":[
-                        {"path":path,"value":{"kind":"boolean","value":enabled}}
-                    ]}]
-                }),
-            )
-            .await?;
-            assert_eq!(changed["status"], "committed", "{changed}");
-            let committed: DeploymentRef = serde_json::from_value(changed["value"].clone())
-                .map_err(|error| error.to_string())?;
-            let (ui, imports) = sdk
-                .bind_ui(committed.clone(), settings.instance.clone())
-                .await?;
-            let current = query(
-                &ui,
-                &imports["agent"][0],
-                "externalAgents",
-                json!({"inspect":true}),
-            )
-            .await;
-            ui.close().await?;
-            let state = current?;
-            assert!(
-                state["runtimes"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|item| item["id"] == runtime && item["enabled"] == enabled),
-                "{state}"
-            );
-            Ok(committed.revision)
-        };
 
         let (revision, epoch) = phase("disable the configured Codex runtime", async {
             let first = anchor.catalogue().describe("agent")?.registration_epoch;
-            let revision = toggle(source.revision, "codex", false).await?;
+            let revision = set_runtime_enabled(&sdk, source.revision, "codex", false).await?;
             sdk.refresh().await?;
             anchor.refresh().await?;
             let epoch = anchor.catalogue().describe("agent")?.registration_epoch;
@@ -5087,7 +5091,7 @@ async fn enabling_runtimes_keeps_native_requests_and_the_original_external_proce
 
         let (revision, session, run, ready) =
             phase("enable Codex and start the external task", async {
-                let revision = toggle(revision, "codex", true).await?;
+                let revision = set_runtime_enabled(&sdk, revision, "codex", true).await?;
                 anchor.refresh().await?;
                 assert_eq!(
                     anchor.catalogue().describe("agent")?.registration_epoch,
@@ -5116,7 +5120,7 @@ async fn enabling_runtimes_keeps_native_requests_and_the_original_external_proce
         phase(
             "enable Claude and complete the original Codex task",
             async {
-                toggle(revision, "claude", true).await?;
+                set_runtime_enabled(&sdk, revision, "claude", true).await?;
                 anchor.refresh().await?;
                 assert_eq!(
                     anchor.catalogue().describe("agent")?.registration_epoch,
@@ -5162,10 +5166,70 @@ async fn enabling_runtimes_keeps_native_requests_and_the_original_external_proce
     }
 }
 
+enum RecoveryChange {
+    Locale,
+    ReenableCodex,
+}
+
+async fn configure_offline(
+    sandbox: &Sandbox,
+    deployment: &DeploymentRef,
+    target: &Value,
+    field: ConfigurationField,
+) -> Result<()> {
+    let directory = sandbox.directory.path();
+    let owner = RootOwner::open(
+        &sandbox.root,
+        &RootNamespaces {
+            ownership: directory.join("recovery-owners"),
+            control: directory.join("recovery-control"),
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let store =
+        maka_transport::open_store(Arc::new(owner), &maka_product_native::root_migrations())
+            .await
+            .map_err(|e| e.to_string())?;
+    let loaded = store
+        .load_application_at(deployment)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("deployment missing")?;
+    let (mut source, packages, plan, _) = loaded.into_parts();
+    let namespace =
+        serde_json::from_value(target["source"]["namespace"].clone()).map_err(|e| e.to_string())?;
+    let instance = plan
+        .instances()
+        .get(&namespace)
+        .ok_or("agent instance missing")?;
+    source
+        .input
+        .configure(&instance.path, vec![field])
+        .map_err(|e| e.to_string())?;
+    store
+        .commit_application(
+            deployment.deployment,
+            deployment.revision,
+            source.input,
+            source.remote_exports,
+            packages,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    store.shutdown().await.map_err(|e| e.to_string())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn external_recovery_survives_unrelated_agent_configuration_change() {
-    use maka_event_log::root::{RootNamespaces, RootOwner};
+    check_external_recovery(RecoveryChange::Locale).await;
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn re_enabling_codex_resumes_an_admitted_run_waiting_for_authority() {
+    check_external_recovery(RecoveryChange::ReenableCodex).await;
+}
+
+async fn check_external_recovery(change: RecoveryChange) {
     let mut rig = Rig::new()
         .await
         .expect("isolated Host and external fixture");
@@ -5181,7 +5245,7 @@ async fn external_recovery_survives_unrelated_agent_configuration_change() {
         let sdk = connect_sdk(&mut rig, &anchor).await?;
         let external = query(&sdk, "agent", "externalAgents", json!({"inspect":true})).await?;
         let target = external["target"].clone();
-        let title = format!("external-unrelated-config-{}", Uuid::new_v4().simple());
+        let title = format!("external-recovery-{}", Uuid::new_v4().simple());
         let (session, run) = phase(
             "launch original external task",
             launch(&sdk, &rig.sandbox.workspace, "C", &title, true, "codex"),
@@ -5201,65 +5265,57 @@ async fn external_recovery_survives_unrelated_agent_configuration_change() {
             pid,
             json!({"action":"root_reaped","pid":rig.root_pid.ok_or("original Root PID missing")?}),
         )?;
-        phase("original process observes Root death", rig.controller.event("C", "root_gone")).await?;
+        phase(
+            "original process observes Root death",
+            rig.controller.event("C", "root_gone"),
+        )
+        .await?;
         let _ = phase("original helper closed", rig.transcript(pid)).await?;
 
-        let directory = rig.sandbox.directory.path();
-        let owner = RootOwner::open(
-            &rig.sandbox.root,
-            &RootNamespaces {
-                ownership: directory.join("unrelated-config-owners"),
-                control: directory.join("unrelated-config-control"),
+        let field = match change {
+            RecoveryChange::Locale => ConfigurationField {
+                path: vec!["locale".into()],
+                value: Some(json!("zh-CN")),
             },
-        )
-        .map_err(|e| e.to_string())?;
-        let store =
-            maka_transport::open_store(Arc::new(owner), &maka_product_native::root_migrations())
-                .await
-                .map_err(|e| e.to_string())?;
-        let loaded = store
-            .load_application_at(&deployment)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or("deployment missing")?;
-        let (mut source, packages, plan, _) = loaded.into_parts();
-        let namespace = serde_json::from_value(target["source"]["namespace"].clone())
-            .map_err(|e| e.to_string())?;
-        let instance = plan
-            .instances()
-            .get(&namespace)
-            .ok_or("agent instance missing")?;
-        source
-            .input
-            .configure(
-                &instance.path,
-                vec![ConfigurationField {
-                    path: vec!["locale".into()],
-                    value: Some(json!("zh-CN")),
-                }],
+            RecoveryChange::ReenableCodex => {
+                let mut path: Vec<String> = serde_json::from_value(target["path"].clone())
+                    .map_err(|error| error.to_string())?;
+                path.extend(["runtimes", "codex"].map(str::to_owned));
+                ConfigurationField {
+                    path,
+                    value: Some(json!(false)),
+                }
+            }
+        };
+        configure_offline(&rig.sandbox, &deployment, &target, field).await?;
+        let (mut reopened, recovery) = phase("reopen Host", rig.start()).await?;
+        if matches!(change, RecoveryChange::ReenableCodex) {
+            let waiting = phase(
+                "original run waits for its disabled runtime",
+                terminal_state(&recovery, &session, &run, "waiting"),
             )
-            .map_err(|e| e.to_string())?;
-        store
-            .commit_application(
-                deployment.deployment,
-                deployment.revision,
-                source.input,
-                source.remote_exports,
-                packages,
+            .await?;
+            assert_eq!(waiting["state"]["authorityUnavailable"], true, "{waiting}");
+            let epoch = reopened.catalogue().describe("agent")?.registration_epoch;
+            phase(
+                "re-enable Codex in place",
+                set_runtime_enabled(&recovery, reopened.source().revision, "codex", true),
             )
-            .await
-            .map_err(|e| e.to_string())?;
-        store.shutdown().await.map_err(|e| e.to_string())?;
-        drop(store);
-
-        let (mut reopened, recovery) = phase("reopen Host with unrelated agent config", rig.start()).await?;
+            .await?;
+            reopened.refresh().await?;
+            assert!(epoch.is_some());
+            assert_eq!(
+                reopened.catalogue().describe("agent")?.registration_epoch,
+                epoch
+            );
+        }
         phase(
             "original run settles without executor-changed retirement",
             terminal_state(&recovery, &session, &run, "cancelled"),
         )
         .await?;
         let after = phase(
-            "same canonical output prefix after unrelated config change",
+            "same canonical output prefix after recovery",
             checkpoint(&recovery, &session, &run, &ready["checkpoint"]),
         )
         .await?;
@@ -5270,6 +5326,22 @@ async fn external_recovery_survives_unrelated_agent_configuration_change() {
         phase("quit reopened Host", rig.hosts[1].quit(&mut reopened)).await?;
 
         let recovered = phase("inspect reconciled facts", rig.inspect(&session, &run)).await?;
+        if matches!(change, RecoveryChange::ReenableCodex) {
+            let blocked = recovered
+                .iter()
+                .find(|f| {
+                    f["kind"] == "blocked"
+                        && f["reason"]["kind"] == "current_authority_unavailable"
+                        && f["reason"]["stage"] == "backend_scope"
+                })
+                .expect("original run blocked on the external backend");
+            assert!(
+                recovered.iter().any(|f| {
+                    f["kind"] == "blocker_resolved" && f["blocker"] == blocked["blocker"]
+                }),
+                "{recovered:?}"
+            );
+        }
         assert!(
             recovered
                 .iter()
@@ -5282,7 +5354,7 @@ async fn external_recovery_survives_unrelated_agent_configuration_change() {
                     .as_str()
                     .is_some_and(|d| d.contains("external executor changed"))
             }),
-            "unrelated agent configuration must not trigger replaced-executor retirement: {recovered:?}"
+            "unchanged Codex must not trigger replaced-executor retirement: {recovered:?}"
         );
         Ok::<_, String>(())
     })
