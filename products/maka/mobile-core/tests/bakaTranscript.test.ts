@@ -26,6 +26,7 @@ import {
   missingWorkerSequence,
   pendingWorkerReply,
   prependBakaPage,
+  retainedBakaPage,
   visibleBakaRead,
   watchBakaTail,
   type BakaWindow,
@@ -139,6 +140,22 @@ test('coalesced watches bridge gaps without removing the old anchor or duplicati
   assert.deepEqual(bridged.messages, publications(51, 320).messages);
   const all = prependBakaPage(bridged, 121, publications(21, 120, 320));
   assert.deepEqual(all.messages, publications(21, 320).messages);
+});
+
+test('loaded Baka publications survive disconnect and only replacement clears them', () => {
+  const loaded = { generation: 7, outbox: publications(1, 3) };
+  assert.equal(retainedBakaPage(loaded, 'baka'), loaded);
+  assert.deepEqual(
+    bakaRows(loaded.generation, retainedBakaPage(loaded, 'baka')!.outbox.messages)
+      .get('t3')
+      ?.map(({ text }) => text),
+    ['message 3'],
+  );
+  const replacement = {
+    ...loaded,
+    outbox: { ...loaded.outbox, sessionId: 'replacement' },
+  };
+  assert.equal(retainedBakaPage(replacement, 'baka'), undefined);
 });
 
 test('a sparse outbox follows the host cursor and rejects a stuck page or replaced Baka', () => {

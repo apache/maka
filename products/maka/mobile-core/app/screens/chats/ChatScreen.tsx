@@ -312,6 +312,7 @@ import {
   missingWorkerSequence,
   pendingWorkerReply,
   prependBakaPage,
+  retainedBakaPage,
   visibleBakaRead,
   watchBakaTail,
   type BakaOutbox,
@@ -1333,11 +1334,7 @@ export function ChatScreen(
   const accessoryId = 'maka-chat-accessory:' + conversationKey(rootId, sessionId);
   const generation = computed(() => activeHostInfo(rootId)?.generation);
   const bakaPage = signal<{ generation: number; outbox: BakaWindow }>();
-  const baka = computed(() => {
-    const page = bakaPage();
-    if (page && page.generation === generation() && page.outbox.sessionId === sessionId)
-      return page;
-  });
+  const baka = computed(() => retainedBakaPage(bakaPage(), sessionId));
   const bakaConnection = computed(() =>
     props.active() && lifecycle() === 'active' && network().online && isBaka()
       ? generation()
