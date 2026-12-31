@@ -95,6 +95,7 @@ struct Element {
     secure: bool,
     focused: bool,
     enabled: bool,
+    has_interactive_action: bool,
     bounds: [i32; 4],
 }
 impl Element {
@@ -386,48 +387,34 @@ impl Desktop {
         };
         self.refs.clear();
         if include != Include::Screenshot && id.id != 0 {
-            let mut elements = vec![];
-            let mut readonly_text = 0usize;
-            for el in os::elements(id)? {
+            let raw = os::elements(id)?.into_iter().filter_map(|el| {
                 let point = g.local(el.center());
                 if !el.enabled || el.bounds[2] <= 0 || el.bounds[3] <= 0 || g.screen(point).is_err()
                 {
-                    continue;
+                    return None;
                 }
-                let mut entry = serde_json::Map::new();
-                if let Some(handle) = el.handle {
-                    self.next += 1;
-                    self.refs.insert(self.next, handle);
-                    entry.insert("id".into(), json!(format!("@{}", self.next)));
-                } else {
-                    if readonly_text >= 40 {
-                        continue;
-                    }
-                    readonly_text += 1;
-                }
-                entry.insert("role".into(), json!(el.role));
-                entry.insert("name".into(), json!(el.name));
-                entry.insert("point".into(), json!(point));
-                if let Some(v) = el.value.filter(|v| !v.is_empty() && v != &el.name) {
-                    entry.insert("value".into(), json!(v));
-                }
-                if let Some(c) = el.checked {
-                    entry.insert("checked".into(), json!(c));
-                }
-                if el.focused {
-                    entry.insert("focused".into(), json!(true));
-                }
-                entry.insert(
-                    "bounds".into(),
-                    json!([
+                Some(compact::RawElement {
+                    handle: el.handle,
+                    role: el.role,
+                    name: el.name,
+                    point,
+                    value: el.value,
+                    checked: el.checked,
+                    focused: el.focused,
+                    has_interactive_action: el.has_interactive_action,
+                    bounds: [
                         ((el.bounds[0] - g.origin[0]) as f64 / g.scale).round() as i32,
                         ((el.bounds[1] - g.origin[1]) as f64 / g.scale).round() as i32,
                         (el.bounds[2] as f64 / g.scale).round() as i32,
-                        (el.bounds[3] as f64 / g.scale).round() as i32
-                    ]),
-                );
-                elements.push(Value::Object(entry))
-            }
+                        (el.bounds[3] as f64 / g.scale).round() as i32,
+                    ],
+                })
+            });
+            let elements = compact::compact_elements(raw, |handle| {
+                self.next += 1;
+                self.refs.insert(self.next, handle);
+                format!("@{}", self.next)
+            });
             reply["elements"] = Value::Array(elements);
         }
         self.geometry = Some(g);
@@ -1209,6 +1196,18 @@ impl Desktop {
                 }
                 self.current = Some(id)
             }
+        }
+        if stop == Some("window_unavailable") {
+            let summaries = os::windows(None)
+                .map(|ws| {
+                    compact::summarize_windows(
+                        ws.into_iter()
+                            .filter(|w| w.visible)
+                            .map(|w| (w.owner.id, w.owner.app, w.title)),
+                    )
+                })
+                .unwrap_or_default();
+            reply["windows"] = json!(summaries);
         }
         reply["stop"] = json!(stop.map(
             |reason| json!({"reason":reason,"nextStep":executed+usize::from(unknown.is_some())})

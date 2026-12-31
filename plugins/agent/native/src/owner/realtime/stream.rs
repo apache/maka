@@ -16,7 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-use super::{DelegateToMainModel, Owner, action, cascade, connection, driver, sidecar_asr};
+use super::{Owner, cascade, connection, delegate_to_main_model_action, driver, sidecar_asr};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use maka_agent_api::contract::{
     RealtimeCallMode, RealtimeCommand, RealtimeConnection, RealtimeConnections, RealtimePush,
@@ -306,10 +306,7 @@ pub(crate) async fn call(
                             model,
                             system: "Streaming Duplex Conversation!".into(),
                             bootstrap: Default::default(),
-                            tools: vec![action::<DelegateToMainModel>(
-                                "DelegateToMainModel",
-                                "Queue work in this conversation.",
-                            )],
+                            tools: vec![delegate_to_main_model_action()],
                         },
                         None,
                         false,
@@ -356,10 +353,7 @@ pub(crate) async fn call(
                             model,
                             system: "Cascade Voice Conversation".into(),
                             bootstrap: Default::default(),
-                            tools: vec![action::<DelegateToMainModel>(
-                                "DelegateToMainModel",
-                                "Queue work in this conversation.",
-                            )],
+                            tools: vec![delegate_to_main_model_action()],
                         },
                         None,
                         false,

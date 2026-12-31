@@ -134,7 +134,10 @@ impl RealtimeModelAdapter for GeminiLive {
         if !self.ready {
             return Err("Gemini session not connected".into());
         }
-        let Context::ToolResult { id, text, is_error } = c else {
+        let Context::ToolResult {
+            id, text, is_error, ..
+        } = c
+        else {
             if matches!(c, Context::UserText(_)) {
                 return Err("Gemini Live does not support typed user text".into());
             }

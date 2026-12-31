@@ -729,7 +729,15 @@ pub(crate) async fn run_with_brain(
                             )
                             .await?;
                         }
-                        Some(Input::Context(Context::ToolResult { id, text, is_error })) => {
+                        Some(Input::Context(Context::ToolResult {
+                            id,
+                            text,
+                            is_error,
+                            background,
+                        })) => {
+                            if let Some(bg) = background {
+                                push_background_update(&mut pending_background, bg);
+                            }
                             if let Some(pos) = pending_tool_batches
                                 .iter()
                                 .position(|batch| batch.calls.iter().any(|c| c.id == id))
@@ -1810,6 +1818,7 @@ mod tests {
                 id: "tc-1".into(),
                 text: "queued".into(),
                 is_error: false,
+                background: None,
             }))
             .await
             .unwrap();
@@ -2185,6 +2194,7 @@ mod tests {
                 id: "tc-slow".into(),
                 text: "benchmark_done".into(),
                 is_error: false,
+                background: None,
             }))
             .await
             .unwrap();

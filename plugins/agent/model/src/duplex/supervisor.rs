@@ -31,6 +31,270 @@ const AGE_FORCE_ROLL_LEAD: Duration = Duration::from_secs(10);
 const PREWARM_EVERY_TURNS: u32 = 6;
 const MAX_RECOVERY_RETRIES: u32 = 3;
 const BACKOFF_BASE_MS: u64 = 200;
+const TOOL_RESULT_MAX_CHARS: usize = 8_000;
+const TOOL_RESULT_MIN_CHARS: usize = 1_024;
+const TOOL_RESULT_BG_RESERVE_MIN_CHARS: usize = 256;
+const TOOL_RESULT_CHARS_PER_TOKEN: u64 = 3;
+const TOOL_RESULT_MIN_ARRAY_CHARS: usize = 64;
+const TOOL_ERROR_PREFIX: &str = "Tool error: ";
+
+#[derive(Clone)]
+enum JsonPathSeg {
+    Key(String),
+    Index(usize),
+}
+
+struct ArrayCandidate {
+    path: Vec<JsonPathSeg>,
+    size: usize,
+    len: usize,
+}
+
+fn format_json_path(path: &[JsonPathSeg]) -> String {
+    let mut out = String::new();
+    for seg in path {
+        match seg {
+            JsonPathSeg::Key(k) => {
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                out.push_str(k);
+            }
+            JsonPathSeg::Index(i) => {
+                out.push('[');
+                out.push_str(&i.to_string());
+                out.push(']');
+            }
+        }
+    }
+    out
+}
+
+fn find_trimmable_array(
+    value: &serde_json::Value,
+    path: &mut Vec<JsonPathSeg>,
+) -> Option<ArrayCandidate> {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut best: Option<ArrayCandidate> = None;
+            for (k, child) in map {
+                if path.is_empty() && k == "omitted" {
+                    continue;
+                }
+                path.push(JsonPathSeg::Key(k.clone()));
+                if let Some(cand) = find_trimmable_array(child, path)
+                    && best.as_ref().is_none_or(|b| cand.size > b.size)
+                {
+                    best = Some(cand);
+                }
+                path.pop();
+            }
+            best
+        }
+        serde_json::Value::Array(arr) => {
+            if arr.is_empty() {
+                return None;
+            }
+            let arr_size = serde_json::to_string(value)
+                .map(|s| s.chars().count())
+                .unwrap_or(0);
+            if arr_size <= TOOL_RESULT_MIN_ARRAY_CHARS {
+                return None;
+            }
+            // Prefer drilling into a dominant nested array (e.g. results: [[60 windows]])
+            // rather than dropping an entire outer wrapper entry.
+            let mut best_child: Option<ArrayCandidate> = None;
+            for (idx, child) in arr.iter().enumerate() {
+                path.push(JsonPathSeg::Index(idx));
+                if let Some(cand) = find_trimmable_array(child, path)
+                    && best_child.as_ref().is_none_or(|b| cand.size > b.size)
+                {
+                    best_child = Some(cand);
+                }
+                path.pop();
+            }
+            if let Some(child) = best_child
+                && (child.size * 2 >= arr_size || (arr.len() <= 4 && child.len > arr.len()))
+            {
+                return Some(child);
+            }
+            Some(ArrayCandidate {
+                path: path.clone(),
+                size: arr_size,
+                len: arr.len(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn value_at_path_mut<'a>(
+    mut current: &'a mut serde_json::Value,
+    path: &[JsonPathSeg],
+) -> Option<&'a mut serde_json::Value> {
+    for seg in path {
+        current = match (current, seg) {
+            (serde_json::Value::Object(map), JsonPathSeg::Key(k)) => map.get_mut(k)?,
+            (serde_json::Value::Array(arr), JsonPathSeg::Index(i)) => arr.get_mut(*i)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+fn tool_result_char_budget(effective_limit: Option<u32>, used_tokens: u32) -> usize {
+    let Some(limit) = effective_limit.filter(|&n| n > 0) else {
+        return TOOL_RESULT_MAX_CHARS;
+    };
+    let remaining = u64::from(limit.saturating_sub(used_tokens));
+    // Cap a single tool result at 25% of the remaining token window.
+    let dynamic =
+        usize::try_from(remaining * TOOL_RESULT_CHARS_PER_TOKEN / 4).unwrap_or(usize::MAX);
+    dynamic.clamp(TOOL_RESULT_MIN_CHARS, TOOL_RESULT_MAX_CHARS)
+}
+
+fn truncate_utf8_with_notice(text: &str, max_chars: usize) -> String {
+    let orig_chars = text.chars().count();
+    if orig_chars <= max_chars {
+        return text.to_owned();
+    }
+    let notice = format!("\n[truncated: original {orig_chars} chars, limit {max_chars} chars]");
+    let notice_chars = notice.chars().count();
+    if max_chars <= notice_chars {
+        return text.chars().take(max_chars).collect();
+    }
+    let mut out: String = text.chars().take(max_chars - notice_chars).collect();
+    out.push_str(&notice);
+    out
+}
+
+fn compact_tool_result(text: &str, max_chars: usize) -> String {
+    if text.len() <= max_chars || text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let (prefix, body) = match text.strip_prefix(TOOL_ERROR_PREFIX) {
+        Some(rest) => (TOOL_ERROR_PREFIX, rest),
+        None => ("", text),
+    };
+    let json_budget = max_chars.saturating_sub(prefix.chars().count());
+    if json_budget > 0
+        && let Ok(mut root) = serde_json::from_str::<serde_json::Value>(body)
+        && root.is_object()
+    {
+        let mut omitted = serde_json::Map::new();
+        loop {
+            let mut path_buf = Vec::new();
+            let Some(candidate) = find_trimmable_array(&root, &mut path_buf) else {
+                break;
+            };
+            let path = candidate.path;
+            let path_label = format_json_path(&path);
+            let Some(serde_json::Value::Array(slot)) = value_at_path_mut(&mut root, &path) else {
+                break;
+            };
+            let orig_items = std::mem::take(slot);
+            let orig_len = orig_items.len();
+
+            let render_with = |keep: usize,
+                               root: &mut serde_json::Value,
+                               omitted: &mut serde_json::Map<String, serde_json::Value>|
+             -> Option<String> {
+                let dropped = orig_len - keep;
+                if let Some(serde_json::Value::Array(arr)) = value_at_path_mut(root, &path) {
+                    *arr = orig_items[..keep].to_vec();
+                }
+                if dropped > 0
+                    && let Some(top) = root.as_object_mut()
+                {
+                    omitted.insert(path_label.clone(), serde_json::json!(dropped));
+                    top.insert("truncated".into(), serde_json::Value::Bool(true));
+                    top.insert("omitted".into(), serde_json::Value::Object(omitted.clone()));
+                }
+                serde_json::to_string(root).ok()
+            };
+
+            let mut lo = 0usize;
+            let mut hi = orig_len;
+            let mut best: Option<String> = None;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if let Some(rendered) = render_with(mid, &mut root, &mut omitted)
+                    && rendered.chars().count() <= json_budget
+                {
+                    best = Some(rendered);
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if let Some(fitted) = best {
+                return if prefix.is_empty() {
+                    fitted
+                } else {
+                    format!("{prefix}{fitted}")
+                };
+            }
+            let _ = render_with(0, &mut root, &mut omitted);
+        }
+    }
+    truncate_utf8_with_notice(text, max_chars)
+}
+
+fn guard_tool_result(ctx: Context, tracker: &WindowTracker) -> Context {
+    match ctx {
+        Context::ToolResult {
+            id,
+            text,
+            is_error,
+            background,
+        } => {
+            let budget = tool_result_char_budget(tracker.effective_limit(), tracker.used_tokens);
+            let bg = background.filter(|s| !s.is_empty());
+            let (compacted_any, guarded) = match bg {
+                Some(bg) => {
+                    let text_chars = text.chars().count();
+                    let bg_chars = bg.chars().count();
+                    if text_chars + 1 + bg_chars <= budget {
+                        (false, format!("{text}\n{bg}"))
+                    } else {
+                        let protected_body = (budget / 2).max(
+                            TOOL_RESULT_MIN_CHARS
+                                .min(budget.saturating_sub(TOOL_RESULT_BG_RESERVE_MIN_CHARS)),
+                        );
+                        let body_floor = text_chars.min(protected_body);
+                        let bg_budget = budget.saturating_sub(body_floor + 1);
+                        let bounded_bg = truncate_utf8_with_notice(&bg, bg_budget);
+                        let body_budget = budget.saturating_sub(bounded_bg.chars().count() + 1);
+                        let compacted_body = compact_tool_result(&text, body_budget);
+                        let changed =
+                            compacted_body.len() != text.len() || bounded_bg.len() != bg.len();
+                        (changed, format!("{compacted_body}\n{bounded_bg}"))
+                    }
+                }
+                None => {
+                    let compacted_body = compact_tool_result(&text, budget);
+                    (compacted_body.len() != text.len(), compacted_body)
+                }
+            };
+            if compacted_any {
+                tracing::info!(
+                    tool_call_id = %id,
+                    original_chars = text.chars().count(),
+                    guarded_chars = guarded.chars().count(),
+                    budget_chars = budget,
+                    "compacted oversized duplex tool result"
+                );
+            }
+            Context::ToolResult {
+                id,
+                text: guarded,
+                is_error,
+                background: None,
+            }
+        }
+        other => other,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SupervisorState {
@@ -438,13 +702,17 @@ where
 
 fn untag_tool_context(tool_epoch: u64, ctx: Context) -> Option<Context> {
     match ctx {
-        Context::ToolResult { id, text, is_error } => {
-            untag_id(tool_epoch, id).map(|raw_id| Context::ToolResult {
-                id: raw_id,
-                text,
-                is_error,
-            })
-        }
+        Context::ToolResult {
+            id,
+            text,
+            is_error,
+            background,
+        } => untag_id(tool_epoch, id).map(|raw_id| Context::ToolResult {
+            id: raw_id,
+            text,
+            is_error,
+            background,
+        }),
         Context::Commentary { id, text } => {
             untag_id(tool_epoch, id).map(|raw_id| Context::Commentary { id: raw_id, text })
         }
@@ -1171,6 +1439,7 @@ pub(super) async fn run(
                                     {
                                         in_flight_actions.remove(id);
                                     }
+                                    let deferred = guard_tool_result(deferred, &tracker);
                                     match adapter.append_context(deferred) {
                                         Ok(ctx_batch) => {
                                             received.send.extend(ctx_batch.send);
@@ -1293,7 +1562,12 @@ pub(super) async fn run(
                                     continue 'session;
                                 }
                                 let mapped = match update {
-                                    Context::ToolResult { id, text, is_error } => {
+                                    Context::ToolResult {
+                                        id,
+                                        text,
+                                        is_error,
+                                        background,
+                                    } => {
                                         let Some(raw_id) = untag_id(tool_epoch, id) else {
                                             continue 'session;
                                         };
@@ -1302,6 +1576,7 @@ pub(super) async fn run(
                                             id: raw_id,
                                             text,
                                             is_error,
+                                            background,
                                         }
                                     }
                                     Context::Commentary { id, text } => {
@@ -1320,6 +1595,7 @@ pub(super) async fn run(
                                     other if active => other,
                                     _ => continue 'session,
                                 };
+                                let mapped = guard_tool_result(mapped, &tracker);
                                 adapter.append_context(mapped).unwrap_or_else(|message| {
                                     Batch::event(Event::ActivityHint(ActivityHint::Rejected(message)))
                                 })
@@ -1386,4 +1662,318 @@ pub(super) async fn run(
         ws.close().await.map_err(|e| e.to_string())?;
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn tool_result_budget_applies_hard_cap_and_dynamic_remaining_window() {
+        assert_eq!(tool_result_char_budget(None, 0), TOOL_RESULT_MAX_CHARS);
+        assert_eq!(
+            tool_result_char_budget(Some(32_768), 4_000),
+            TOOL_RESULT_MAX_CHARS
+        );
+        // Remaining 4,384 tokens -> 25% * 3 chars/token = 3,288 chars.
+        assert_eq!(tool_result_char_budget(Some(16_384), 12_000), 3_288);
+        // Near-full window floors at TOOL_RESULT_MIN_CHARS so errors stay readable.
+        assert_eq!(
+            tool_result_char_budget(Some(8_192), 7_500),
+            TOOL_RESULT_MIN_CHARS
+        );
+        assert_eq!(
+            tool_result_char_budget(Some(8_192), 9_000),
+            TOOL_RESULT_MIN_CHARS
+        );
+    }
+
+    #[test]
+    fn compact_tool_result_trims_largest_json_array_into_valid_json_with_metadata() {
+        let elements: Vec<Value> = (0..300)
+            .map(|i| {
+                json!({
+                    "id": format!("@{i}"),
+                    "role": "AXStaticText",
+                    "name": format!("Item {i}: {}", "payload ".repeat(20)),
+                    "point": [100.0, i as f64 * 12.0],
+                    "bounds": [0, i * 12, 200, 12]
+                })
+            })
+            .collect();
+        let raw = json!({
+            "target": "w99",
+            "executed": 0,
+            "results": [],
+            "elements": elements
+        })
+        .to_string();
+        assert!(raw.chars().count() > TOOL_RESULT_MAX_CHARS);
+
+        let compacted = compact_tool_result(&raw, TOOL_RESULT_MAX_CHARS);
+        assert!(compacted.chars().count() <= TOOL_RESULT_MAX_CHARS);
+
+        let parsed: Value = serde_json::from_str(&compacted).expect("compacted JSON must be valid");
+        assert_eq!(parsed["target"], "w99");
+        assert_eq!(parsed["truncated"], true);
+        let kept = parsed["elements"].as_array().unwrap().len();
+        let omitted = parsed["omitted"]["elements"].as_u64().unwrap() as usize;
+        assert!(kept > 0);
+        assert_eq!(kept + omitted, 300);
+    }
+
+    #[test]
+    fn compact_tool_result_trims_any_array_field_name_and_falls_back_to_utf8_truncation() {
+        // Generic non-Desktop array field ("items").
+        let items: Vec<Value> = (0..120)
+            .map(|i| json!({"idx": i, "summary": "中文摘要内容测试".repeat(12)}))
+            .collect();
+        let raw_json = json!({"status": "ok", "items": items}).to_string();
+        let compacted_json = compact_tool_result(&raw_json, 2_000);
+        assert!(compacted_json.chars().count() <= 2_000);
+        let parsed: Value = serde_json::from_str(&compacted_json).expect("valid JSON");
+        assert_eq!(parsed["truncated"], true);
+        let kept = parsed["items"].as_array().unwrap().len();
+        let omitted = parsed["omitted"]["items"].as_u64().unwrap() as usize;
+        assert_eq!(kept + omitted, 120);
+
+        // Plain long UTF-8 text falls back to char-boundary truncation with notice.
+        let plain = "这是一段超长的多字节中文日志输出。".repeat(200);
+        let orig_chars = plain.chars().count();
+        let truncated = compact_tool_result(&plain, 1_500);
+        assert!(truncated.chars().count() <= 1_500);
+        assert!(truncated.contains(&format!(
+            "[truncated: original {orig_chars} chars, limit 1500 chars]"
+        )));
+    }
+
+    #[test]
+    fn compact_tool_result_trims_nested_windows_matrix_without_emptying_results() {
+        let windows: Vec<Value> = (0..60)
+            .map(|i| {
+                json!({
+                    "windowId": 100 + i,
+                    "app": format!("BrowserApp{i}"),
+                    "title": format!("Quarterly Planning Document Number {i} - Workspace View"),
+                    "target": format!("w{}", 100 + i),
+                    "visible": true,
+                    "bounds": [i * 10, i * 10, 1280, 800]
+                })
+            })
+            .collect();
+        let raw = json!({
+            "executed": 1,
+            "results": [windows],
+            "elements": []
+        })
+        .to_string();
+        assert!(raw.chars().count() > TOOL_RESULT_MAX_CHARS);
+
+        let compacted = compact_tool_result(&raw, TOOL_RESULT_MAX_CHARS);
+        assert!(compacted.chars().count() <= TOOL_RESULT_MAX_CHARS);
+
+        let parsed: Value = serde_json::from_str(&compacted).expect("valid JSON");
+        assert_eq!(parsed["truncated"], true);
+        let outer = parsed["results"].as_array().unwrap();
+        assert_eq!(outer.len(), 1, "outer results wrapper must not be emptied");
+        let kept = outer[0].as_array().unwrap().len();
+        let omitted = parsed["omitted"]["results[0]"].as_u64().unwrap() as usize;
+        assert!(kept > 0, "leading windows must be preserved");
+        assert_eq!(kept + omitted, 60);
+    }
+
+    #[test]
+    fn compact_tool_result_preserves_tool_error_prefix_and_error_fields() {
+        let elements: Vec<Value> = (0..250)
+            .map(|i| {
+                json!({
+                    "id": format!("@{i}"),
+                    "role": "AXStaticText",
+                    "name": format!("Noise {i}: {}", "detail ".repeat(15)),
+                    "point": [10.0, 20.0],
+                    "bounds": [0, 0, 20, 40]
+                })
+            })
+            .collect();
+        let payload = json!({
+            "settlement": "returned",
+            "output": {
+                "executed": 0,
+                "stop": { "reason": "window_unavailable", "nextStep": 0 },
+                "results": [],
+                "elements": elements,
+                "windows": [{"id": "w42", "app": "Notes", "title": "Scratch"}],
+                "error": "Window closed"
+            }
+        });
+        let raw = format!("{TOOL_ERROR_PREFIX}{payload}");
+        assert!(raw.chars().count() > TOOL_RESULT_MAX_CHARS);
+
+        let compacted = compact_tool_result(&raw, TOOL_RESULT_MAX_CHARS);
+        assert!(compacted.chars().count() <= TOOL_RESULT_MAX_CHARS);
+        let body = compacted
+            .strip_prefix(TOOL_ERROR_PREFIX)
+            .expect("Tool error prefix must stay intact");
+        let parsed: Value = serde_json::from_str(body).expect("error JSON must stay valid");
+        assert_eq!(parsed["truncated"], true);
+        assert_eq!(parsed["output"]["error"], "Window closed");
+        assert_eq!(parsed["output"]["stop"]["reason"], "window_unavailable");
+        assert_eq!(parsed["output"]["windows"][0]["id"], "w42");
+        let kept = parsed["output"]["elements"].as_array().unwrap().len();
+        let omitted = parsed["omitted"]["output.elements"].as_u64().unwrap() as usize;
+        assert_eq!(kept + omitted, 250);
+    }
+
+    #[test]
+    fn guard_tool_result_preserves_background_updates_alongside_large_json_body() {
+        let tracker = WindowTracker::new(Some(32_768));
+        let elements: Vec<Value> = (0..300)
+            .map(|i| {
+                json!({
+                    "id": format!("@{i}"),
+                    "role": "AXButton",
+                    "name": format!("Button {i}: {}", "label ".repeat(18)),
+                    "point": [10.0, 20.0],
+                    "bounds": [0, 0, 20, 40]
+                })
+            })
+            .collect();
+        let body = json!({
+            "target": "w7",
+            "executed": 1,
+            "results": [null],
+            "elements": elements
+        })
+        .to_string();
+        let bg = [
+            json!({"sequence": 12, "text": "Background task finished"}).to_string(),
+            json!({"worker": "w-1", "runId": "r-9", "terminal": "completed"}).to_string(),
+        ]
+        .join("\n");
+
+        let Context::ToolResult {
+            text: guarded,
+            background,
+            ..
+        } = guard_tool_result(
+            Context::ToolResult {
+                id: "c-bg".into(),
+                text: body,
+                is_error: false,
+                background: Some(bg.clone()),
+            },
+            &tracker,
+        )
+        else {
+            panic!("expected ToolResult");
+        };
+
+        assert!(background.is_none());
+        assert!(guarded.chars().count() <= TOOL_RESULT_MAX_CHARS);
+        let (json_part, bg_part) = guarded
+            .split_once('\n')
+            .expect("background updates must follow compacted tool body");
+        let parsed: Value =
+            serde_json::from_str(json_part).expect("tool JSON must remain valid JSON");
+        assert_eq!(parsed["truncated"], true);
+        assert_eq!(parsed["target"], "w7");
+        assert_eq!(bg_part, bg);
+    }
+
+    #[test]
+    fn guard_tool_result_enforces_total_budget_when_background_is_oversized() {
+        let tracker = WindowTracker::new(Some(32_768));
+        let elements: Vec<Value> = (0..180)
+            .map(|i| {
+                json!({
+                    "id": format!("@{i}"),
+                    "role": "AXStaticText",
+                    "name": format!("Item {i}: {}", "detail ".repeat(12)),
+                    "point": [10.0, 20.0],
+                    "bounds": [0, 0, 20, 40]
+                })
+            })
+            .collect();
+        let err_body = format!(
+            "{TOOL_ERROR_PREFIX}{}",
+            json!({
+                "settlement": "returned",
+                "output": {
+                    "executed": 0,
+                    "stop": { "reason": "window_unavailable", "nextStep": 0 },
+                    "results": [],
+                    "elements": elements,
+                    "windows": [{"id": "w9", "app": "Finder", "title": "Home"}],
+                    "error": "Window closed"
+                }
+            })
+        );
+        let huge_bg = json!({
+            "sequence": 99,
+            "text": "超长后台通知内容".repeat(1_200)
+        })
+        .to_string();
+        assert!(huge_bg.chars().count() > TOOL_RESULT_MAX_CHARS);
+
+        let Context::ToolResult {
+            text: guarded,
+            background,
+            ..
+        } = guard_tool_result(
+            Context::ToolResult {
+                id: "c-huge-bg".into(),
+                text: err_body,
+                is_error: true,
+                background: Some(huge_bg),
+            },
+            &tracker,
+        )
+        else {
+            panic!("expected ToolResult");
+        };
+
+        assert!(background.is_none());
+        assert!(guarded.chars().count() <= TOOL_RESULT_MAX_CHARS);
+        let (first_line, bg_tail) = guarded.split_once('\n').expect("background attached");
+        let err_json = first_line
+            .strip_prefix(TOOL_ERROR_PREFIX)
+            .expect("Tool error prefix preserved");
+        let parsed: Value = serde_json::from_str(err_json).expect("error JSON remains valid");
+        assert_eq!(parsed["output"]["error"], "Window closed");
+        assert_eq!(parsed["output"]["windows"][0]["id"], "w9");
+        assert!(bg_tail.contains("[truncated:"));
+    }
+
+    #[test]
+    fn guard_tool_result_uses_tracker_window_and_leaves_small_results_untouched() {
+        let mut tracker = WindowTracker::new(Some(12_000));
+        tracker.record_usage(9_000, None); // remaining 3,000 -> budget 2,250 chars
+
+        let small = Context::ToolResult {
+            id: "c1".into(),
+            text: r#"{"ok":true}"#.into(),
+            is_error: false,
+            background: None,
+        };
+        let Context::ToolResult {
+            text: out_small, ..
+        } = guard_tool_result(small, &tracker)
+        else {
+            panic!("expected ToolResult");
+        };
+        assert_eq!(out_small, r#"{"ok":true}"#);
+
+        let big = Context::ToolResult {
+            id: "c2".into(),
+            text: "x".repeat(5_000),
+            is_error: false,
+            background: None,
+        };
+        let Context::ToolResult { text: out_big, .. } = guard_tool_result(big, &tracker) else {
+            panic!("expected ToolResult");
+        };
+        assert!(out_big.chars().count() <= 2_250);
+        assert!(out_big.contains("[truncated: original 5000 chars, limit 2250 chars]"));
+    }
 }

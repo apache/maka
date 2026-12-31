@@ -223,7 +223,10 @@ async fn post_choice_card(call: &mut super::Call, fx: &Boundary, id: &str) -> (u
 }
 
 fn tool_result_payload(item: Input) -> (String, String, bool) {
-    let Input::Context(DuplexContext::ToolResult { id, text, is_error }) = item else {
+    let Input::Context(DuplexContext::ToolResult {
+        id, text, is_error, ..
+    }) = item
+    else {
         panic!("expected ToolResult context");
     };
     (id, text, is_error)
@@ -1331,7 +1334,9 @@ async fn sidecar_speech_and_typed_text_interleave_preserves_evidence_attribution
                 .expect("timed out waiting for tool result")
                 .expect("input channel closed")
             {
-                Input::Context(DuplexContext::ToolResult { id, text, is_error }) => {
+                Input::Context(DuplexContext::ToolResult {
+                    id, text, is_error, ..
+                }) => {
                     return (id, text, is_error);
                 }
                 _ => continue,

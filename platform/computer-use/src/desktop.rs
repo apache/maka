@@ -22,6 +22,8 @@ use maka_capabilities::computer::{BrowserConnection, Desktop as Destination};
 use std::{path::PathBuf, sync::OnceLock};
 #[cfg(any(target_os = "linux", all(windows, feature = "native-desktop")))]
 mod bridge;
+#[cfg(any(test, feature = "native-desktop"))]
+mod compact;
 #[cfg(all(feature = "native-desktop", target_os = "macos"))]
 pub(crate) mod worker;
 

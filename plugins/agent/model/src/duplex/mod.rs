@@ -225,6 +225,7 @@ pub enum Context {
         id: String,
         text: String,
         is_error: bool,
+        background: Option<String>,
     },
     Thinking {
         id: String,
