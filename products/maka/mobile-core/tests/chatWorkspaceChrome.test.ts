@@ -151,3 +151,18 @@ test('a Windows workspace keeps its host and leaf without exposing parent direct
     'Win · ServerTools',
   );
 });
+
+test('workspace subtitles distinguish a literal POSIX backslash from a UNC separator', () => {
+  const subtitle = (workspacePath: string) =>
+    resolveChatSubtitleLine({
+      forking: false,
+      side: false,
+      isBaka: false,
+      hostName: 'Lab',
+      workspacePath,
+      multiHost: true,
+      labels,
+    });
+  assert.equal(subtitle('/home/demo/release\\weekly'), 'Lab · release\\weekly');
+  assert.equal(subtitle('\\\\server\\share\\weekly'), 'Lab · weekly');
+});
