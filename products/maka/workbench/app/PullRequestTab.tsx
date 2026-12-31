@@ -60,6 +60,7 @@ import {
   resolveInteractiveTransition,
   resolveMenuDetailTextStyle,
   resolveMenuRowStyle,
+  resolveOpaqueLayer,
   resolveReadingTextStyle,
   resolveSecondaryTextStyle,
   resolveSheetStyle,
@@ -349,6 +350,8 @@ export function PullRequestTab(props: {
   const theme = () => useResolvedTheme();
   const panelText = () =>
     resolveInteractiveSurfaceTextColors(theme(), 'panel', { includeSelected: true });
+  const selectedTabBg = () =>
+    resolveOpaqueLayer(theme().surfaces.panel.states.selected, theme().surfaces.panel.background);
   const groupText = () =>
     resolveInteractiveSurfaceTextColors(theme(), 'group', { includeSelected: true });
   const sheetText = () =>
@@ -421,12 +424,12 @@ export function PullRequestTab(props: {
             }}
             hoverStyle={
               subTab() === 'summary'
-                ? undefined
+                ? { backgroundColor: selectedTabBg() }
                 : { backgroundColor: theme().surfaces.panel.states.hover }
             }
             activeStyle={
               subTab() === 'summary'
-                ? undefined
+                ? { backgroundColor: selectedTabBg() }
                 : { backgroundColor: theme().surfaces.panel.states.press }
             }
             focusVisibleStyle={resolveFocusRingStyle(theme())}
@@ -458,12 +461,12 @@ export function PullRequestTab(props: {
             }}
             hoverStyle={
               subTab() === 'changes'
-                ? undefined
+                ? { backgroundColor: selectedTabBg() }
                 : { backgroundColor: theme().surfaces.panel.states.hover }
             }
             activeStyle={
               subTab() === 'changes'
-                ? undefined
+                ? { backgroundColor: selectedTabBg() }
                 : { backgroundColor: theme().surfaces.panel.states.press }
             }
             focusVisibleStyle={resolveFocusRingStyle(theme())}
@@ -797,7 +800,7 @@ export function PullRequestTab(props: {
                         }}
                       >
                         {tr('Remove token')}
-                      </Text>
+                      </Text>{' '}
                     </Button>
                   </If>
                   <Button

@@ -401,6 +401,11 @@ function QuickChip(props: {
   onPress(): void;
 }) {
   const theme = () => useResolvedTheme();
+  const chipText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'panel', {
+      includeSelected: true,
+      backdrop: theme().colors.background,
+    });
   return (
     <Button
       emphasis="default"
@@ -433,7 +438,7 @@ function QuickChip(props: {
       <Text
         style={{
           ...resolveSecondaryTextStyle(theme()),
-          color: props.active ? theme().colors.text : theme().colors.secondary,
+          color: props.active ? chipText().text : chipText().secondary,
           fontWeight: props.active ? FONT_WEIGHTS.medium : undefined,
         }}
       >
@@ -458,6 +463,12 @@ function SessionPicker(props: {
   change(sessionId: string): void;
 }) {
   const theme = () => useResolvedTheme();
+  const fieldText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'panel', {
+      backdrop: theme().colors.background,
+    });
+  const floatingText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'floating', { includeSelected: true });
   const open = signal(false);
   const query = signal('');
   const choices = computed(() => props.sessions().filter(isAutomationTargetSession));
@@ -547,7 +558,7 @@ function SessionPicker(props: {
                 style={[
                   {
                     ...resolveReadingTextStyle(theme()),
-                    color: current() ? theme().colors.text : theme().colors.muted,
+                    color: current() ? fieldText().text : fieldText().muted,
                     flexShrink: 1,
                     minWidth: 0,
                   },
@@ -562,7 +573,7 @@ function SessionPicker(props: {
                   style={[
                     {
                       ...resolveSecondaryTextStyle(theme()),
-                      color: theme().colors.muted,
+                      color: fieldText().muted,
                       flexShrink: 0,
                     },
                     { numberOfLines: 1 },
@@ -572,7 +583,7 @@ function SessionPicker(props: {
                 </Text>
               </If>
             </View>
-            <Icon name="down" color={theme().colors.muted} size={14} />
+            <Icon name="down" color={fieldText().muted} size={14} />
           </Button>
         }
       >
@@ -635,7 +646,7 @@ function SessionPicker(props: {
                       style={[
                         {
                           ...resolveReadingTextStyle(theme()),
-                          color: theme().colors.text,
+                          color: floatingText().text,
                           fontWeight: selected() ? FONT_WEIGHTS.medium : undefined,
                         },
                         { numberOfLines: 1, textOverflow: 'ellipsis' },
@@ -645,7 +656,7 @@ function SessionPicker(props: {
                     </Text>
                     <Text
                       style={[
-                        { ...resolveSecondaryTextStyle(theme()), color: theme().colors.muted },
+                        { ...resolveSecondaryTextStyle(theme()), color: floatingText().muted },
                         { numberOfLines: 1, textOverflow: 'ellipsis' },
                       ]}
                     >
@@ -654,7 +665,7 @@ function SessionPicker(props: {
                   </View>
                   <RoomHomeLabel title={() => item().homeRoomTitle} />
                   <If when={selected()}>
-                    <Icon name="check" color={theme().colors.accentText} size={14} />
+                    <Icon name="check" color={floatingText().accent} size={14} />
                   </If>
                 </Button>
               );
@@ -701,6 +712,12 @@ function TimeZonePicker(props: {
   change(tz: string): void;
 }) {
   const theme = () => useResolvedTheme();
+  const fieldText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'panel', {
+      backdrop: theme().colors.background,
+    });
+  const floatingText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'floating', { includeSelected: true });
   const open = signal(false);
   const query = signal('');
   const allZones = supportedTimeZones();
@@ -754,7 +771,7 @@ function TimeZonePicker(props: {
                 style={[
                   {
                     ...resolveReadingTextStyle(theme()),
-                    color: theme().colors.text,
+                    color: fieldText().text,
                     flex: 1,
                     minWidth: 0,
                   },
@@ -763,7 +780,7 @@ function TimeZonePicker(props: {
               >
                 {props.value}
               </Text>
-              <Icon name="down" color={theme().colors.muted} size={14} />
+              <Icon name="down" color={fieldText().muted} size={14} />
             </Button>
           }
         >
@@ -807,12 +824,12 @@ function TimeZonePicker(props: {
                     focusStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
                   >
                     <Text
-                      style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.text }}
+                      style={{ ...resolveSecondaryTextStyle(theme()), color: floatingText().text }}
                     >
                       {zone()}
                     </Text>
                     <If when={active()}>
-                      <Icon name="check" color={theme().colors.accentText} size={13} />
+                      <Icon name="check" color={floatingText().accent} size={13} />
                     </If>
                   </Button>
                 );
@@ -977,6 +994,8 @@ export function AutomationEditor(props: {
   room?: RoomScheduleEditorTarget;
 }) {
   const theme = () => useResolvedTheme();
+  const panelText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'panel', { includeSelected: true });
   const host = useHost();
   const localTz = localTimeZone();
   const focused = signal(false);
@@ -1922,13 +1941,13 @@ export function AutomationEditor(props: {
           >
             <Icon
               name={advancedOpen() ? 'down' : 'right'}
-              color={theme().colors.secondary}
+              color={panelText().secondary}
               size={14}
             />
             <Text
               style={{
                 ...resolveSecondaryTextStyle(theme()),
-                color: theme().colors.secondary,
+                color: panelText().secondary,
                 fontWeight: FONT_WEIGHTS.medium,
               }}
             >
@@ -2397,7 +2416,7 @@ function AutomationDetailPane(props: {
                 <Text style={{ ...resolveReadingTextStyle(theme()), color: theme().colors.text }}>
                   {task()?.maxFires != null
                     ? `${summary().fireCount} / ${task()!.maxFires}`
-                    : String(summary().fireCount)}
+                    : String(summary().fireCount)}{' '}
                 </Text>
               }
             />
@@ -2679,6 +2698,8 @@ function AutomationDetailPane(props: {
 /** Quiet conversation-header badge: shown only when this conversation owns active/paused automations. */
 export function SessionAutomationsBadge(props: { sessionId: string; open(): void }) {
   const theme = () => useResolvedTheme();
+  const panelText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'panel', { includeSelected: true });
   const host = useHost();
   const activeCount = signal(0);
   const hasError = signal(false);
@@ -2758,13 +2779,13 @@ export function SessionAutomationsBadge(props: { sessionId: string; open(): void
       >
         <Icon
           name="activity"
-          color={hasError() ? theme().colors.danger : theme().colors.secondary}
+          color={hasError() ? panelText().danger : panelText().secondary}
           size={14}
         />
         <Text
           style={{
             ...resolveSecondaryTextStyle(theme()),
-            color: hasError() ? theme().colors.danger : theme().colors.secondary,
+            color: hasError() ? panelText().danger : panelText().secondary,
             fontWeight: FONT_WEIGHTS.medium,
             fontVariant: ['tabular-nums'],
           }}
@@ -2778,6 +2799,8 @@ export function SessionAutomationsBadge(props: { sessionId: string; open(): void
 
 export function Automations(props: AutomationsProps) {
   const theme = () => useResolvedTheme();
+  const panelText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'panel', { includeSelected: true });
   const host = useHost();
   const localTz = localTimeZone();
   const tasks = signal<AgentScheduledSummary[]>([]);
@@ -3843,7 +3866,7 @@ export function Automations(props: AutomationsProps) {
                             style={[
                               {
                                 ...resolveReadingTextStyle(theme()),
-                                color: finished() ? theme().colors.secondary : theme().colors.text,
+                                color: finished() ? panelText().secondary : panelText().text,
                                 fontWeight: active() ? FONT_WEIGHTS.medium : undefined,
                                 flex: 1,
                                 minWidth: 0,
@@ -3859,7 +3882,7 @@ export function Automations(props: AutomationsProps) {
                           style={[
                             {
                               ...resolveSecondaryTextStyle(theme()),
-                              color: theme().colors.secondary,
+                              color: panelText().secondary,
                               paddingLeft: 15,
                             },
                             { numberOfLines: 1, textOverflow: 'ellipsis' },
@@ -3874,10 +3897,10 @@ export function Automations(props: AutomationsProps) {
                               paddingLeft: 15,
                               color:
                                 statusLine().tone === 'danger'
-                                  ? theme().colors.danger
+                                  ? panelText().danger
                                   : statusLine().tone === 'accent'
-                                    ? theme().colors.accentText
-                                    : theme().colors.muted,
+                                    ? panelText().accent
+                                    : panelText().muted,
                             },
                             { numberOfLines: 1, textOverflow: 'ellipsis' },
                           ]}
@@ -4033,8 +4056,8 @@ export function Automations(props: AutomationsProps) {
                                 {
                                   ...resolveReadingTextStyle(theme()),
                                   color: isFinishedStatus(task().status)
-                                    ? theme().colors.secondary
-                                    : theme().colors.text,
+                                    ? panelText().secondary
+                                    : panelText().text,
                                   flex: 1,
                                   minWidth: 0,
                                 },
@@ -4047,7 +4070,7 @@ export function Automations(props: AutomationsProps) {
                               style={[
                                 {
                                   ...resolveSecondaryTextStyle(theme()),
-                                  color: theme().colors.secondary,
+                                  color: panelText().secondary,
                                 },
                                 { numberOfLines: 1, textOverflow: 'ellipsis' },
                               ]}
@@ -4060,10 +4083,10 @@ export function Automations(props: AutomationsProps) {
                                   ...resolveSecondaryTextStyle(theme()),
                                   color:
                                     statusLine().tone === 'danger'
-                                      ? theme().colors.danger
+                                      ? panelText().danger
                                       : statusLine().tone === 'accent'
-                                        ? theme().colors.accentText
-                                        : theme().colors.muted,
+                                        ? panelText().accent
+                                        : panelText().muted,
                                 },
                                 { numberOfLines: 2, textOverflow: 'ellipsis' },
                               ]}

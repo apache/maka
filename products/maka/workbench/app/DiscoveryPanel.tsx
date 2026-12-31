@@ -269,6 +269,7 @@ function DiscoveryModelField(props: {
 
 export function DiscoveryPanel(props: Props) {
   const theme = () => useResolvedTheme();
+  const panelText = () => resolveInteractiveSurfaceTextColors(theme(), 'panel');
   const navigation = useBakaNavigation();
   const open = signal(false);
   return (
@@ -287,8 +288,8 @@ export function DiscoveryPanel(props: Props) {
         onPress={inputAction(() => open.set(true), null)}
         focusStyle={resolveFocusRingStyle(theme())}
       >
-        <Icon name="activity" color={theme().colors.secondary} />
-        <Text style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.secondary }}>
+        <Icon name="activity" color={panelText().secondary} />
+        <Text style={{ ...resolveSecondaryTextStyle(theme()), color: panelText().secondary }}>
           {tr('Proactive discovery')}
         </Text>
       </Button>
@@ -797,8 +798,7 @@ export function DiscoveryDialog(
         }
         throw new Error(result.reason);
       }
-      // Without the watch stream no newer revision arrives to release the switch.
-      if (alive && !watching()) void watch();
+      // Without the watch stream no newer revision arrives to release the switch.      if (alive && !watching()) void watch();
     } catch (reason) {
       if (!alive || !releaseSwitch(plan)) return;
       error.set(errorText(reason, 'Could not update the discovery plan.'));
@@ -1073,7 +1073,7 @@ export function DiscoveryDialog(
                         style={[
                           {
                             ...resolveReadingTextStyle(theme()),
-                            color: theme().colors.text,
+                            color: panelText().text,
                             fontWeight: current() ? FONT_WEIGHTS.medium : undefined,
                           },
                           { numberOfLines: 1, textOverflow: 'ellipsis' },
@@ -1086,8 +1086,8 @@ export function DiscoveryDialog(
                           ...resolveSecondaryTextStyle(theme()),
                           fontVariant: ['tabular-nums'],
                           color: awaitingApproval(plan())
-                            ? theme().colors.accentText
-                            : theme().colors.secondary,
+                            ? panelText().accent
+                            : panelText().secondary,
                         }}
                       >
                         {planStatus(plan())}
@@ -1166,7 +1166,7 @@ export function DiscoveryDialog(
                     style={resolveHeaderControlStyle(theme())}
                     focusStyle={resolveFocusRingStyle(theme())}
                   >
-                    <Icon name="more" color={theme().colors.secondary} />
+                    <Icon name="more" color={panelText().secondary} />
                   </Button>
                 }
               >
@@ -1598,6 +1598,7 @@ export function DiscoveryDialog(
           <If when={!deleting()}>
             <If when={!watching()}>{action('Refresh', () => void watch())}</If>
             <If when={editing()}>
+              {' '}
               <SettingsButton
                 label={tr('Cancel')}
                 tone="quiet"
@@ -1664,7 +1665,7 @@ export function DiscoveryDialog(
                 flexShrink: 0,
               }}
             >
-              <Icon name="plus" size={16} color={theme().colors.secondary} />
+              <Icon name="plus" size={16} color={panelText().secondary} />
             </Button>
           </If>,
         )}

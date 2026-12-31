@@ -113,6 +113,7 @@ import {
   SegmentedControl,
   Tooltip,
   dropdownMotionConfig,
+  resolveButtonRecipe,
   resolveControlFocusStyle,
   resolveControlStyle,
   resolveDisabledStyle,
@@ -1429,6 +1430,8 @@ function FileAction(props: {
   onPress(): void;
 }) {
   const theme = () => useResolvedTheme();
+  const actionText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), props.iconInMenu ? 'floating' : 'panel');
   return (
     <Button
       emphasis="quiet"
@@ -1453,10 +1456,10 @@ function FileAction(props: {
       focusStyle={resolveControlFocusStyle(theme())}
     >
       <If when={props.icon || props.iconInMenu}>
-        <Icon name={(props.icon ?? props.iconInMenu)!} size={14} color={theme().colors.secondary} />
+        <Icon name={(props.icon ?? props.iconInMenu)!} size={14} color={actionText().secondary} />
       </If>
       <If when={!props.icon}>
-        <Text style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.text }}>
+        <Text style={{ ...resolveSecondaryTextStyle(theme()), color: actionText().text }}>
           {props.label}
         </Text>
       </If>
@@ -1500,6 +1503,7 @@ function RevealFile(props: { model: CurrentFileModel; primary?: boolean }) {
 
 function AskFileAction(props: { fileLabel?: boolean; hasSelection: boolean; onPress(): void }) {
   const theme = () => useResolvedTheme();
+  const panelText = () => resolveInteractiveSurfaceTextColors(theme(), 'panel');
   const tooltipText = () =>
     props.hasSelection ? tr('Ask about selection') : tr('Ask about this file');
   return (
@@ -1521,8 +1525,8 @@ function AskFileAction(props: { fileLabel?: boolean; hasSelection: boolean; onPr
       }}
       focusStyle={resolveControlFocusStyle(theme())}
     >
-      <Icon name="snippet" size={14} color={theme().colors.secondary} />
-      <Text style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.text }}>
+      <Icon name="snippet" size={14} color={panelText().secondary} />
+      <Text style={{ ...resolveSecondaryTextStyle(theme()), color: panelText().text }}>
         {props.fileLabel ? tr('Ask about this file') : tr('Ask')}
       </Text>
     </Button>
@@ -1835,6 +1839,10 @@ function SourceEditorView(props: {
   onAsk?(quote: QuoteRef): boolean;
 }) {
   const theme = () => useResolvedTheme();
+  const panelText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'panel', { includeSelected: true });
+  const floatingBtnFg = () =>
+    resolveButtonRecipe(theme(), { emphasis: 'default', surface: 'floating' }).foregroundColor;
   const model = props.model;
   const fileMenu = signal(false);
   const tabular = isCsvFileName(model.target.title);
@@ -2210,7 +2218,7 @@ function SourceEditorView(props: {
               }}
               focusStyle={resolveFocusRingStyle(theme())}
             >
-              <Icon name="more" size={15} color={theme().colors.secondary} />
+              <Icon name="more" size={15} color={panelText().secondary} />
             </Button>
           }
         >
@@ -2341,7 +2349,7 @@ function SourceEditorView(props: {
               style={{
                 ...resolveCodeTextStyle(theme()),
                 fontSize: FONT_SIZES.caption,
-                color: theme().colors.secondary,
+                color: panelText().secondary,
               }}
             >
               Aa
@@ -2367,7 +2375,7 @@ function SourceEditorView(props: {
               style={{
                 ...resolveCodeTextStyle(theme()),
                 fontSize: FONT_SIZES.caption,
-                color: theme().colors.secondary,
+                color: panelText().secondary,
               }}
             >
               W
@@ -2390,7 +2398,7 @@ function SourceEditorView(props: {
             }}
             focusStyle={resolveFocusRingStyle(theme())}
           >
-            <Icon name="up" size={13} color={theme().colors.secondary} />
+            <Icon name="up" size={13} color={panelText().secondary} />
           </Button>
           <Button
             accessibilityLabel={tr('Next match')}
@@ -2409,7 +2417,7 @@ function SourceEditorView(props: {
             }}
             focusStyle={resolveFocusRingStyle(theme())}
           >
-            <Icon name="down" size={13} color={theme().colors.secondary} />
+            <Icon name="down" size={13} color={panelText().secondary} />
           </Button>
           <Button
             accessibilityLabel={tr('Close find')}
@@ -2428,7 +2436,7 @@ function SourceEditorView(props: {
             }}
             focusStyle={resolveFocusRingStyle(theme())}
           >
-            <Icon name="close" size={13} color={theme().colors.muted} />
+            <Icon name="close" size={13} color={panelText().muted} />
           </Button>
         </View>
       </If>
@@ -2854,7 +2862,7 @@ function SourceEditorView(props: {
                 }}
                 focusStyle={resolveControlFocusStyle(theme())}
               >
-                <Text style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.text }}>
+                <Text style={{ ...resolveSecondaryTextStyle(theme()), color: floatingBtnFg() }}>
                   {tr('Definition')}
                 </Text>
               </Button>
@@ -2875,7 +2883,7 @@ function SourceEditorView(props: {
                 }}
                 focusStyle={resolveControlFocusStyle(theme())}
               >
-                <Text style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.text }}>
+                <Text style={{ ...resolveSecondaryTextStyle(theme()), color: floatingBtnFg() }}>
                   {tr('References')}
                 </Text>
               </Button>
@@ -2889,6 +2897,7 @@ function SourceEditorView(props: {
 
 function RetryCurrentFile(props: { model: CurrentFileModel }) {
   const theme = () => useResolvedTheme();
+  const groupText = () => resolveInteractiveSurfaceTextColors(theme(), 'group');
   return (
     <Button
       accessibilityLabel={tr('Retry current file')}
@@ -2907,8 +2916,8 @@ function RetryCurrentFile(props: { model: CurrentFileModel }) {
       focusStyle={resolveControlFocusStyle(theme())}
       disabledStyle={resolveDisabledStyle(theme())}
     >
-      <Icon name="refresh" color={theme().colors.secondary} />
-      <Text style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.secondary }}>
+      <Icon name="refresh" color={groupText().secondary} />
+      <Text style={{ ...resolveSecondaryTextStyle(theme()), color: groupText().secondary }}>
         {tr('Retry')}
       </Text>
     </Button>

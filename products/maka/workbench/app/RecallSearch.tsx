@@ -79,6 +79,7 @@ import {
   resolveFocusRingStyle,
   resolveInteractiveSurfaceTextColors,
   resolveMenuRowStyle,
+  resolveOpaqueLayer,
   resolveSecondaryTextStyle,
   resolveThemeNominalRadius,
   useResolvedTheme,
@@ -162,6 +163,15 @@ export function RecallSearch(props: {
   const compact = () => windowSize().height < 480;
   const floatingText = () =>
     resolveInteractiveSurfaceTextColors(theme(), 'floating', { includeSelected: true });
+  const groupText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'group', { includeSelected: true });
+  const highlightText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'floating', {
+      backdrop: resolveOpaqueLayer(
+        withAlpha(theme().colors.accent, 0.2),
+        theme().surfaces.floating.background,
+      ),
+    });
   const captionTextStyle = () => resolveSecondaryTextStyle(theme());
 
   const host = useHost();
@@ -1019,10 +1029,10 @@ export function RecallSearch(props: {
                                       size={14}
                                       color={
                                         active()
-                                          ? theme().colors.accent
+                                          ? floatingText().accent
                                           : isSelected()
-                                            ? theme().colors.text
-                                            : theme().colors.muted
+                                            ? floatingText().text
+                                            : floatingText().muted
                                       }
                                     />
                                     <Text
@@ -1032,7 +1042,7 @@ export function RecallSearch(props: {
                                           lineHeight: 18,
                                           flex: 1,
                                           minWidth: 0,
-                                          color: theme().colors.text,
+                                          color: floatingText().text,
                                           fontWeight: FONT_WEIGHTS.medium,
                                         },
                                         {
@@ -1058,7 +1068,7 @@ export function RecallSearch(props: {
                                           style={{
                                             fontSize: FONT_SIZES.caption,
                                             lineHeight: 14,
-                                            color: theme().colors.muted,
+                                            color: floatingText().muted,
                                           }}
                                         >
                                           {tr('Archived')}
@@ -1072,7 +1082,7 @@ export function RecallSearch(props: {
                                           {
                                             fontSize: FONT_SIZES.small,
                                             lineHeight: 16,
-                                            color: theme().colors.muted,
+                                            color: floatingText().muted,
                                             maxWidth: 120,
                                             flexShrink: 0,
                                           },
@@ -1090,7 +1100,7 @@ export function RecallSearch(props: {
                                         style={{
                                           fontSize: FONT_SIZES.small,
                                           lineHeight: 16,
-                                          color: theme().colors.muted,
+                                          color: floatingText().muted,
                                           minWidth: 28,
                                           textAlign: 'right',
                                           flexShrink: 0,
@@ -1107,7 +1117,7 @@ export function RecallSearch(props: {
                                       {
                                         fontSize: FONT_SIZES.small,
                                         lineHeight: 17,
-                                        color: theme().colors.secondary,
+                                        color: floatingText().secondary,
                                         paddingLeft: row().within ? 0 : 22,
                                       },
                                       {
@@ -1127,7 +1137,7 @@ export function RecallSearch(props: {
                                                     theme().colors.accent,
                                                     0.2,
                                                   ),
-                                                  color: theme().colors.text,
+                                                  color: highlightText().text,
                                                   fontWeight: FONT_WEIGHTS.medium,
                                                 }
                                               : {}
@@ -1255,13 +1265,13 @@ export function RecallSearch(props: {
                   minWidth: 0,
                 }}
               >
-                <Icon name="download" size={13} color={theme().colors.muted} />
+                <Icon name="download" size={13} color={floatingText().muted} />
                 <Text
                   style={[
                     {
                       fontSize: FONT_SIZES.small,
                       lineHeight: 16,
-                      color: theme().colors.secondary,
+                      color: floatingText().secondary,
                     },
                     { numberOfLines: 1, textOverflow: 'ellipsis' },
                   ]}

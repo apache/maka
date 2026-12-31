@@ -2673,5 +2673,105 @@ test('PR 14 Wave 10 WCAG matrix: Feedback surfaces, QuickLauncher/Discovery/Auto
         );
       }
     }
+
+    // 4. Wave 10 R1 P1: ChangesStudio floating quiet (muted) & floating quiet danger (Clear review notes),
+    // plus tinted pill / QuickLauncher scope pill / RecallSearch highlight / Automations QuickChip
+    const floatingHostBg = theme.surfaces.floating.background;
+    const floatingQuietBtn = resolveButtonRecipe(theme, {
+      emphasis: 'quiet',
+      surface: 'floating',
+    });
+    const floatingQuietRow = resolveInteractiveSurfaceTextColors(theme, 'floating', {
+      includeSelected: true,
+    });
+    for (const [st, rawBg] of [
+      ['rest', floatingQuietBtn.backgroundColor ?? floatingHostBg],
+      ['hover', floatingQuietBtn.hoverBackgroundColor ?? floatingHostBg],
+      ['press', floatingQuietBtn.pressBackgroundColor ?? floatingHostBg],
+      ['selected', theme.surfaces.floating.states.selected],
+    ]) {
+      const bg = resolveOpaqueLayer(rawBg, floatingHostBg);
+      assert.ok(
+        contrast(floatingQuietRow.muted, bg) >= minText,
+        `${label}: ChangesStudio floating quiet muted on ${st} (${contrast(floatingQuietRow.muted, bg).toFixed(2)} < ${minText})`,
+      );
+    }
+
+    const clearNotesDanger = resolveButtonRecipe(theme, {
+      emphasis: 'quiet',
+      tone: 'danger',
+      surface: 'floating',
+    });
+    for (const [st, rawBg] of [
+      ['rest', clearNotesDanger.backgroundColor ?? floatingHostBg],
+      ['hover', clearNotesDanger.hoverBackgroundColor ?? floatingHostBg],
+      ['press', clearNotesDanger.pressBackgroundColor ?? floatingHostBg],
+    ]) {
+      const bg = resolveOpaqueLayer(rawBg, floatingHostBg);
+      assert.ok(
+        contrast(clearNotesDanger.foregroundColor, bg) >= minText,
+        `${label}: ChangesStudio floating quiet danger (Clear review notes) on ${st} (${contrast(clearNotesDanger.foregroundColor, bg).toFixed(2)} < ${minText})`,
+      );
+    }
+
+    // Tinted pill, QuickLauncher scope pill, RecallSearch highlight, and Automations QuickChip backdrops
+    const customBackdrops = [
+      [
+        'ChangesStudio accent pill',
+        resolveInteractiveSurfaceTextColors(theme, 'panel', {
+          backdrop: resolveOpaqueLayer(
+            withAlpha(theme.colors.accent, 0.13),
+            theme.surfaces.panel.background,
+          ),
+        }),
+        ['accent'],
+      ],
+      [
+        'ChangesStudio viewed pill',
+        resolveInteractiveSurfaceTextColors(theme, 'group', {
+          backdrop: resolveOpaqueLayer(
+            withAlpha(theme.colors.success, 0.13),
+            theme.surfaces.group.background,
+          ),
+        }),
+        ['success'],
+      ],
+      [
+        'QuickLauncher scope pill',
+        resolveInteractiveSurfaceTextColors(theme, 'floating', {
+          backdrop: theme.colors.pressed,
+        }),
+        ['text', 'secondary', 'muted'],
+      ],
+      [
+        'RecallSearch highlight span',
+        resolveInteractiveSurfaceTextColors(theme, 'floating', {
+          backdrop: resolveOpaqueLayer(
+            withAlpha(theme.colors.accent, 0.2),
+            theme.surfaces.floating.background,
+          ),
+        }),
+        ['text'],
+      ],
+      [
+        'Automations QuickChip',
+        resolveInteractiveSurfaceTextColors(theme, 'panel', {
+          includeSelected: true,
+          backdrop: theme.colors.background,
+        }),
+        ['text', 'secondary'],
+      ],
+    ];
+    for (const [name, solved, roles] of customBackdrops) {
+      const bgs = [solved.restBg, solved.hoverBg, solved.pressBg];
+      for (const role of roles) {
+        for (const bg of bgs) {
+          assert.ok(
+            contrast(solved[role], bg) >= minText,
+            `${label}: ${name} ${role} contrast (${contrast(solved[role], bg).toFixed(2)} < ${minText})`,
+          );
+        }
+      }
+    }
   }
 });

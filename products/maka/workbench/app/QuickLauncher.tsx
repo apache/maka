@@ -430,6 +430,8 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
 /** A tool's settings in place of the results; Escape or the back button returns to them. */
 function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back(): void }) {
   const theme = () => useResolvedTheme();
+  const floatingText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'floating', { includeSelected: true });
   const navigation = createToolNavigation();
   const busy = () => navigation.inner()?.busy?.() ?? false;
   const back = () => {
@@ -472,7 +474,7 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
             justifyContent: 'center',
           }}
         >
-          <Icon name="back" color={theme().colors.muted} size={16} />
+          <Icon name="back" color={floatingText().muted} size={16} />
         </Button>
         <Text
           style={[
@@ -508,7 +510,7 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
                 fontSize: FONT_SIZES.secondary,
                 lineHeight: 18,
                 fontWeight: FONT_WEIGHTS.medium,
-                color: theme().colors.accentText,
+                color: floatingText().accent,
               }}
             >
               {action()!.label}
@@ -598,6 +600,10 @@ export function Launcher(props: {
   const theme = () => useResolvedTheme();
   const floatingText = () =>
     resolveInteractiveSurfaceTextColors(theme(), 'floating', { includeSelected: true });
+  const scopePillText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'floating', {
+      backdrop: theme().colors.pressed,
+    });
   const popup = desktopAvailable ? currentWindow() : null;
   const shortcut = (index: number) =>
     props.commandHeld() && index < 9 ? keymap.label(`mod+${index + 1}`) : undefined;
@@ -1264,7 +1270,7 @@ export function Launcher(props: {
                           <Icon
                             name={props.scope()!.entry.icon as QuickIcon}
                             size={14}
-                            color={theme().colors.secondary}
+                            color={scopePillText().secondary}
                           />
                         }
                       >
@@ -1290,12 +1296,12 @@ export function Launcher(props: {
                       fontSize: FONT_SIZES.small,
                       lineHeight: 16,
                       fontWeight: FONT_WEIGHTS.medium,
-                      color: theme().colors.text,
+                      color: scopePillText().text,
                     }}
                   >
                     {props.scope()!.entry.title}
                   </Text>
-                  <Icon name="close" size={12} color={theme().colors.muted} />
+                  <Icon name="close" size={12} color={scopePillText().muted} />
                 </Button>
               </View>
             </If>
@@ -1389,13 +1395,13 @@ export function Launcher(props: {
                     size={16}
                     filled={voice.phase() === 'recording'}
                     color={
-                      voice.phase() === 'recording' ? theme().colors.danger : theme().colors.muted
+                      voice.phase() === 'recording' ? floatingText().danger : floatingText().muted
                     }
                   />
                   <If when={voice.phase() !== 'idle'}>
                     <Text
                       style={{
-                        color: theme().colors.text,
+                        color: floatingText().text,
                         fontSize: FONT_SIZES.small,
                         lineHeight: 16,
                         fontWeight: FONT_WEIGHTS.medium,
@@ -1429,7 +1435,7 @@ export function Launcher(props: {
                     >
                       <Text
                         style={{
-                          color: theme().colors.secondary,
+                          color: floatingText().secondary,
                           fontSize: FONT_SIZES.small,
                           lineHeight: 16,
                           fontWeight: FONT_WEIGHTS.medium,
@@ -1597,7 +1603,7 @@ export function Launcher(props: {
                   }}
                 />
               </View>
-            </View>
+            </View>{' '}
           </If>
           <QuickFooter
             menuOpen={menuOpen()}
@@ -1637,7 +1643,7 @@ export function Launcher(props: {
                     >
                       <Text
                         style={{
-                          color: theme().colors.secondary,
+                          color: floatingText().secondary,
                           fontSize: FONT_SIZES.small,
                           lineHeight: 16,
                           fontWeight: FONT_WEIGHTS.medium,
