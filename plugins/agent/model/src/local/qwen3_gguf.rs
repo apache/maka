@@ -423,17 +423,15 @@ impl Qwen3Attention {
         let k = apply_rotary_emb(&k, cos, sin)?;
 
         let (k, v) = kv.append(&k.contiguous()?, &v.contiguous()?)?;
-        let n_rep = self.num_q_heads / self.num_kv_heads;
-        let k = repeat_kv(k, n_rep)?;
-        let v = repeat_kv(v, n_rep)?;
-
-        let scale = 1.0 / (self.head_dim as f64).sqrt();
-        let mut scores = (q.matmul(&k.transpose(2, 3)?)? * scale)?;
-        if let Some(mask) = mask {
-            scores = scores.broadcast_add(mask)?;
-        }
-        let probs = candle_nn::ops::softmax_last_dim(&scores)?;
-        let ctx = probs.matmul(&v)?;
+        let ctx = grouped_gqa_attention(
+            &q,
+            &k,
+            &v,
+            self.num_q_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            mask,
+        )?;
         let ctx = ctx.transpose(1, 2)?.contiguous()?.reshape((
             b,
             seq_len,
@@ -1008,15 +1006,53 @@ fn apply_rotary_emb(x: &Tensor, cos: &Tensor, sin: &Tensor) -> candle_core::Resu
     Tensor::cat(&[rot_first, rot_second], D::Minus1)
 }
 
-fn repeat_kv(x: Tensor, n_rep: usize) -> candle_core::Result<Tensor> {
+/// Grouped-Query Attention without expanding or copying the historical K/V cache.
+///
+/// Regroups queries from `(b, num_kv_heads * n_rep, seq_len, head_dim)` into
+/// `(b, num_kv_heads, n_rep * seq_len, head_dim)` (zero-copy on contiguous Q) so
+/// every query group attends directly against its shared `(b, num_kv_heads, total_len, head_dim)`
+/// K/V cache slice without materializing `n_rep` copies of past K/V tensors.
+pub(crate) fn grouped_gqa_attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    mask: Option<&Tensor>,
+) -> candle_core::Result<Tensor> {
+    let (b, q_heads, seq_len, _) = q.dims4()?;
+    debug_assert_eq!(q_heads, num_q_heads);
+    let n_rep = num_q_heads / num_kv_heads;
+    let scale = 1.0 / (head_dim as f64).sqrt();
+
     if n_rep == 1 {
-        return x.contiguous();
+        let mut scores = (q.matmul(&k.transpose(2, 3)?)? * scale)?;
+        if let Some(mask) = mask {
+            scores = scores.broadcast_add(mask)?;
+        }
+        let probs = candle_nn::ops::softmax_last_dim(&scores)?;
+        return probs.matmul(v);
     }
-    let (b, num_kv_heads, seq_len, head_dim) = x.dims4()?;
-    x.unsqueeze(2)?
-        .expand((b, num_kv_heads, n_rep, seq_len, head_dim))?
+
+    let total_len = k.dim(2)?;
+    let q_grouped = q
         .contiguous()?
-        .reshape((b, num_kv_heads * n_rep, seq_len, head_dim))
+        .reshape((b, num_kv_heads, n_rep * seq_len, head_dim))?;
+    let mut scores = (q_grouped.matmul(&k.transpose(2, 3)?)? * scale)?;
+    if let Some(mask) = mask {
+        let scores_5d = scores.reshape((b, num_kv_heads, n_rep, seq_len, total_len))?;
+        let mask_5d = mask.unsqueeze(2)?;
+        scores = scores_5d.broadcast_add(&mask_5d)?.reshape((
+            b,
+            num_kv_heads,
+            n_rep * seq_len,
+            total_len,
+        ))?;
+    }
+    let probs = candle_nn::ops::softmax_last_dim(&scores)?;
+    let ctx_grouped = probs.matmul(v)?;
+    ctx_grouped.reshape((b, num_q_heads, seq_len, head_dim))
 }
 
 fn create_causal_mask(

@@ -5482,5 +5482,8 @@
   "Mute microphone": "静音麦克风",
   "Unmute microphone": "取消麦克风静音",
   "Share screen": "共享屏幕",
-  "Stop sharing screen": "停止共享屏幕"
+  "Stop sharing screen": "停止共享屏幕",
+  "Download local model": "下载本地模型",
+  "Offline Q&A, private summarization, and high-accuracy polishing": "离线问答、私密摘要与高精度听写润色",
+  "Use {model}": "改用 {model}"
 }

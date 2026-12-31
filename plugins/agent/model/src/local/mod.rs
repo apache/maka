@@ -169,6 +169,19 @@ impl InFlightLoad {
     }
 }
 
+/// Release any other cached models that have no active inference leases so
+/// switching tiers (0.6B / 1.7B / 4B) frees inactive VRAM/RAM immediately.
+fn evict_other_inactive_models(state: &mut RuntimeState, keep_model_id: &str) {
+    let RuntimeState {
+        cached,
+        active_inferences,
+        ..
+    } = state;
+    cached.retain(|cached_id, _| {
+        cached_id == keep_model_id || active_inferences.get(cached_id).copied().unwrap_or(0) > 0
+    });
+}
+
 #[derive(Default)]
 struct RuntimeState {
     cached: HashMap<String, CachedModel>,
@@ -392,6 +405,7 @@ impl LocalModelRuntime {
                         .active_inferences
                         .entry(model_id.to_owned())
                         .or_insert(0) += 1;
+                    evict_other_inactive_models(&mut state, model_id);
                     AcquireAction::Hit(ActiveModelLease {
                         runtime: Arc::clone(self),
                         model_id: model_id.to_owned(),
@@ -490,6 +504,7 @@ impl LocalModelRuntime {
                         } else {
                             match load_result {
                                 Ok(loaded) => {
+                                    evict_other_inactive_models(&mut state, model_id);
                                     state.cached.insert(
                                         model_id.to_owned(),
                                         CachedModel {

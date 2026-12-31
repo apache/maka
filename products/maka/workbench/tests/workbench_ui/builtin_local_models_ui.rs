@@ -98,15 +98,16 @@ fn builtin_local_models_section_renders_acceleration_install_polish_linkage_and_
     app.wait_for("text:Metal GPU").unwrap();
     app.wait_for("text:Qwen3 0.6B (Fast)").unwrap();
     app.wait_for("text:Qwen3 1.7B (Balanced)").unwrap();
+    app.wait_for("text:Qwen3 4B (Quality)").unwrap();
     app.wait_for("text:Dictation polish").unwrap();
 
     // Remote editable Connections list shows OpenAI without duplicating Built-in Local as a remote connection.
     app.wait_for("text:OpenAI").unwrap();
-    assert_eq!(app.screen().count("role:button[Download]").unwrap(), 1);
+    assert_eq!(app.screen().count("role:button[Download]").unwrap(), 2);
     assert_eq!(app.screen().count("role:button[Delete]").unwrap(), 1);
 
     // Downloading Qwen3 1.7B (Balanced) transitions it to Installed and exposes "Use for dictation polish".
-    app.press("role:button[Download]").unwrap();
+    app.press("role:button[Download] >> nth=0").unwrap();
     app.wait_for("role:button[Use for dictation polish]")
         .unwrap();
     assert_eq!(app.screen().count("role:button[Delete]").unwrap(), 2);

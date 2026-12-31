@@ -378,7 +378,8 @@ impl Owner {
                     polish_cancel.cancel();
                     tracing::warn!(
                         stage = "dictation_polish",
-                        timeout_ms = DEFAULT_POLISH_TIMEOUT.as_millis() as u64,
+                        timeout_ms = polish_timeout.as_millis() as u64,
+                        is_builtin_local,
                         "Dictation polish timed out; falling back to raw transcript"
                     );
                 }

@@ -151,10 +151,22 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     (context.application === uiHost || !host.rootId || !localRootId || host.rootId === localRootId);
   const localDictation = () => isLocalHost && supportsDictation();
   const operations = createSettingsOperations(host);
-  const defaultRoute: SettingsRoute = { instance: context.instance, id: 'general' };
-  const connectionsRoute: SettingsRoute = { instance: context.instance, id: 'connections' };
-  const dictationRoute: SettingsRoute = { instance: context.instance, id: 'dictation' };
-  const pluginsRoute: SettingsRoute = { instance: context.instance, id: 'plugins' };
+  const defaultRoute: SettingsRoute = {
+    instance: context.instance,
+    id: 'general',
+  };
+  const connectionsRoute: SettingsRoute = {
+    instance: context.instance,
+    id: 'connections',
+  };
+  const dictationRoute: SettingsRoute = {
+    instance: context.instance,
+    id: 'dictation',
+  };
+  const pluginsRoute: SettingsRoute = {
+    instance: context.instance,
+    id: 'plugins',
+  };
   const isOwnExternalAgents = (candidate: SettingsRoute | null | undefined) =>
     candidate?.id === 'external-agents' && sameValue(candidate.instance, context.instance);
   const isOwnMarketplace = (candidate: SettingsRoute | null | undefined) =>
@@ -541,7 +553,10 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 route.set(defaultRoute);
                 openTrayMenu.set(true);
               } else if (input.page) {
-                route.set({ instance: context.instance, id: input.page.split('#')[0]! });
+                route.set({
+                  instance: context.instance,
+                  id: input.page.split('#')[0]!,
+                });
               } else if (input.model) {
                 route.set(connectionsRoute);
                 decisionModel.close();
@@ -727,6 +742,19 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 addConnection={() => {
                   openNewConnection.set(true);
                   returnToDictation.set(true);
+                  route.set(connectionsRoute);
+                }}
+                openBuiltinLocalModels={() => {
+                  openNewConnection.set(false);
+                  returnToDictation.set(false);
+                  decisionModel.close();
+                  if (externalAgents.confirmation()) {
+                    externalAgents.cancel(externalAgents.action());
+                  }
+                  connections.leave(() => {
+                    connections.connectionQuery.set('');
+                    connections.reset();
+                  });
                   route.set(connectionsRoute);
                 }}
               />
@@ -953,7 +981,11 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                     : tr('Skills'),
               action: () =>
                 skills.screen() === 'library' && skills.page()?.writable
-                  ? { label: tr('Add skills'), run: skills.add, disabled: skills.loading() }
+                  ? {
+                      label: tr('Add skills'),
+                      run: skills.add,
+                      disabled: skills.loading(),
+                    }
                   : null,
               nested: () => skills.screen() !== 'library',
               navigation: skills.navigation,

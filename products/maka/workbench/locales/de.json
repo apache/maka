@@ -5482,5 +5482,8 @@
   "Mute microphone": "Mikrofon stummschalten",
   "Unmute microphone": "Mikrofon einschalten",
   "Share screen": "Bildschirm teilen",
-  "Stop sharing screen": "Freigabe beenden"
+  "Stop sharing screen": "Freigabe beenden",
+  "Download local model": "Lokales Modell herunterladen",
+  "Offline Q&A, private summarization, and high-accuracy polishing": "Offline-Q&A, private Zusammenfassungen und präzises Nachbearbeiten",
+  "Use {model}": "{model} verwenden"
 }

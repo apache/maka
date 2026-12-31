@@ -19,6 +19,7 @@
 
 import type {
   DictationPolishPolicy,
+  DictationStatus,
   VoiceAssetItemSummary,
   VoiceAssetsStatus,
 } from './dictationSettingsCore';
@@ -27,13 +28,16 @@ export const BUILTIN_LOCAL_PROVIDER_PACKAGE_ID = 'maka.builtin-local';
 export const BUILTIN_LOCAL_PROVIDER_NAME = 'builtin-local';
 export const QWEN3_0_6B_Q4KM_ASSET_ID = 'qwen3-0.6b-q4km';
 export const QWEN3_1_7B_Q4KM_ASSET_ID = 'qwen3-1.7b-q4km';
+export const QWEN3_4B_Q4KM_ASSET_ID = 'qwen3-4b-q4km';
 
 export type LocalLlmAcceleration = 'metal' | 'cpu';
+
+export type BuiltinLocalModelTier = 'fast' | 'balanced' | 'quality';
 
 export type BuiltinLocalModelView = {
   id: string;
   displayName: string;
-  tierKey: 'fast' | 'balanced' | null;
+  tierKey: BuiltinLocalModelTier | null;
   license: string | null;
   state: VoiceAssetItemSummary['state'];
   expectedBytes: number;
@@ -71,8 +75,8 @@ export function formatModelBytes(bytes: number): string {
   return `${Math.max(1, Math.round(bytes / mib))} MB`;
 }
 
-function resolveTierKey(asset: VoiceAssetItemSummary): 'fast' | 'balanced' | null {
-  if (asset.tier === 'fast' || asset.tier === 'balanced') {
+function resolveTierKey(asset: VoiceAssetItemSummary): BuiltinLocalModelTier | null {
+  if (asset.tier === 'fast' || asset.tier === 'balanced' || asset.tier === 'quality') {
     return asset.tier;
   }
   return null;
@@ -137,4 +141,66 @@ export function isBuiltinLocalConnectionEntry(entry: {
     entry.provider.packageId === BUILTIN_LOCAL_PROVIDER_PACKAGE_ID &&
     entry.provider.name === BUILTIN_LOCAL_PROVIDER_NAME
   );
+}
+
+export type LocalDictationPolishAction =
+  | {
+      kind: 'use_installed';
+      connectionId: string;
+      modelId: string;
+      displayName: string;
+    }
+  | {
+      kind: 'download_local';
+    };
+
+/**
+ * Pick the recommended installed built-in local LLM for low-latency offline
+ * dictation polishing (prefers fast -> balanced -> quality in catalog order).
+ */
+export function pickRecommendedInstalledBuiltinModel(
+  status: VoiceAssetsStatus | null,
+): { connectionId: string; model: BuiltinLocalModelView } | null {
+  const connectionId = status?.builtinLocalConnectionId?.trim() ?? '';
+  if (!connectionId) return null;
+  const installed = extractBuiltinLocalModelViews(status).filter(
+    (item) => item.state === 'installed',
+  );
+  if (installed.length === 0) return null;
+  const preferredOrder: BuiltinLocalModelTier[] = ['fast', 'balanced', 'quality'];
+  for (const tier of preferredOrder) {
+    const match = installed.find((item) => item.tierKey === tier);
+    if (match) return { connectionId, model: match };
+  }
+  return { connectionId, model: installed[0]! };
+}
+
+/**
+ * Determine whether the Dictation Post-processing callout should offer a direct
+ * action to close the on-device privacy loop (either one-click switch to an
+ * already-installed built-in local model or a direct link to download one).
+ */
+export function resolveLocalDictationPolishAction(input: {
+  isLocalMode: boolean;
+  polishEnabled: boolean;
+  polishTarget: DictationStatus['polishTarget'] | null;
+  voiceAssetsStatus: VoiceAssetsStatus | null;
+}): LocalDictationPolishAction | null {
+  if (!input.isLocalMode || !input.polishEnabled) return null;
+  if (input.polishTarget?.isBuiltinLocal || input.polishTarget?.isLoopback) {
+    return null;
+  }
+  const installed = pickRecommendedInstalledBuiltinModel(input.voiceAssetsStatus);
+  if (installed) {
+    return {
+      kind: 'use_installed',
+      connectionId: installed.connectionId,
+      modelId: installed.model.id,
+      displayName: installed.model.displayName,
+    };
+  }
+  if (input.voiceAssetsStatus === null) {
+    return null;
+  }
+  return { kind: 'download_local' };
 }

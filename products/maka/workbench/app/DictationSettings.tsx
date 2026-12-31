@@ -24,6 +24,7 @@ import type {
   SettingsModelChoice,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { BrandIcon } from './BrandIcon';
+import { resolveLocalDictationPolishAction } from './builtinLocalModelsCore';
 import { DictationMicrophoneSelect } from './DictationMicrophoneSelect';
 import {
   dictationPreferences as dictation,
@@ -182,7 +183,11 @@ export function createDictationDraft() {
       };
       const wasDirty =
         isTextDraftDirty(
-          { model: untracked(model), language: untracked(language), prompt: untracked(prompt) },
+          {
+            model: untracked(model),
+            language: untracked(language),
+            prompt: untracked(prompt),
+          },
           prevParsed,
         ) ||
         (isPolishEnabled() &&
@@ -309,6 +314,7 @@ export function DictationSettings(props: {
   operations?: SettingsOperations;
   voiceAssets?: VoiceAssetsController;
   addConnection?: () => void;
+  openBuiltinLocalModels?: () => void;
   managedLifecycle?: boolean;
 }): JSX.Element {
   const theme = () => useResolvedTheme();
@@ -554,9 +560,13 @@ export function DictationSettings(props: {
       case 'installed':
         return group.verified
           ? tr('Verified · {size}', { size: formatBytes(group.installedBytes) })
-          : tr('Installed · {size}', { size: formatBytes(group.installedBytes) });
+          : tr('Installed · {size}', {
+              size: formatBytes(group.installedBytes),
+            });
       case 'partial':
-        return tr('Partially installed · {size}', { size: formatBytes(group.installedBytes) });
+        return tr('Partially installed · {size}', {
+          size: formatBytes(group.installedBytes),
+        });
       case 'corrupted':
         return group.installedBytes > 0
           ? tr('Corrupted') + ' · ' + formatBytes(group.installedBytes)
@@ -636,6 +646,12 @@ export function DictationSettings(props: {
     const add = props.addConnection;
     if (!add) return;
     draft.confirm.leave(add);
+  };
+
+  const openLocalModels = () => {
+    const open = props.openBuiltinLocalModels;
+    if (!open) return;
+    draft.confirm.leave(open);
   };
 
   const previewProvider = (): string | null =>
@@ -768,13 +784,45 @@ export function DictationSettings(props: {
     return match?.providerId ?? null;
   };
   const selectedPolishProvider = () => polishModelProviderForValue(selectedPolishModelValue());
-  const polishRoutingNotice = (): { tone: 'warning' | 'info'; message: string } | null => {
+  const polishRoutingNotice = (): {
+    tone: 'warning' | 'info';
+    message: string;
+    action?: { label: string; disabled?: boolean; onPress: () => void };
+  } | null => {
     if (!isLocalMode() || !polishPolicy().enabled) return null;
     const target = polishTarget();
+    const localAction = resolveLocalDictationPolishAction({
+      isLocalMode: isLocalMode(),
+      polishEnabled: Boolean(polishPolicy().enabled),
+      polishTarget: target,
+      voiceAssetsStatus: assetsController.status(),
+    });
+    const resolvedAction =
+      localAction?.kind === 'use_installed'
+        ? {
+            label: tr('Use {model}', { model: localAction.displayName }),
+            disabled: busy(),
+            onPress: () =>
+              runPolicyWrite(async () => {
+                const outcome = await dictation.setPolishModel({
+                  connectionId: localAction.connectionId,
+                  modelId: localAction.modelId,
+                });
+                draft.adoptLocalDiscreteCommit(outcome);
+              }),
+          }
+        : localAction?.kind === 'download_local' && props.openBuiltinLocalModels
+          ? {
+              label: tr('Download local model'),
+              disabled: busy(),
+              onPress: openLocalModels,
+            }
+          : undefined;
     if (!target) {
       return {
         tone: 'info',
         message: tr('No polish model is available yet. Raw transcripts will be kept as-is.'),
+        action: resolvedAction,
       };
     }
     if (target.isBuiltinLocal) {
@@ -800,6 +848,7 @@ export function DictationSettings(props: {
         'Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.',
         { connection: target.connectionName },
       ),
+      action: resolvedAction,
     };
   };
 
@@ -857,7 +906,13 @@ export function DictationSettings(props: {
         <If when={dictation.enabled()}>
           <SettingsSection title={tr('Transcription')}>
             <If when={blockedMessage() !== null}>
-              <View style={{ paddingHorizontal: 12, paddingTop: 10, paddingBottom: 4 }}>
+              <View
+                style={{
+                  paddingHorizontal: 12,
+                  paddingTop: 10,
+                  paddingBottom: 4,
+                }}
+              >
                 <InlineCallout tone="warning" message={blockedMessage() ?? ''} />
               </View>
             </If>
@@ -911,7 +966,10 @@ export function DictationSettings(props: {
                       runPolicyWrite(async () => {
                         const outcome = await dictation.selectLocalNative(nextModelId);
                         draft.adoptLocalDiscreteCommit(outcome);
-                        await assetsController.refresh({ verify: false, force: true });
+                        await assetsController.refresh({
+                          verify: false,
+                          force: true,
+                        });
                       }),
                     );
                   }}
@@ -1090,7 +1148,10 @@ export function DictationSettings(props: {
                       const decoded = decodePolishModelChoice(value);
                       const nextSelection =
                         decoded.connectionId && decoded.modelId
-                          ? { connectionId: decoded.connectionId, modelId: decoded.modelId }
+                          ? {
+                              connectionId: decoded.connectionId,
+                              modelId: decoded.modelId,
+                            }
                           : null;
                       runPolicyWrite(async () => {
                         const outcome = await dictation.setPolishModel(nextSelection);
@@ -1100,10 +1161,17 @@ export function DictationSettings(props: {
                   />
                 </SettingsAnchor>
                 <If when={polishRoutingNotice() !== null}>
-                  <View style={{ paddingHorizontal: 14, paddingTop: 8, paddingBottom: 10 }}>
+                  <View
+                    style={{
+                      paddingHorizontal: 14,
+                      paddingTop: 8,
+                      paddingBottom: 10,
+                    }}
+                  >
                     <InlineCallout
                       tone={polishRoutingNotice()?.tone ?? 'info'}
                       message={polishRoutingNotice()?.message ?? ''}
+                      action={polishRoutingNotice()?.action}
                     />
                   </View>
                 </If>
@@ -1160,7 +1228,13 @@ export function DictationSettings(props: {
                 )}
               >
                 <If when={!!assetsController.displayError()}>
-                  <View style={{ paddingHorizontal: 12, paddingTop: 10, paddingBottom: 4 }}>
+                  <View
+                    style={{
+                      paddingHorizontal: 12,
+                      paddingTop: 10,
+                      paddingBottom: 4,
+                    }}
+                  >
                     <InlineCallout tone="warning" message={assetsController.displayError()} />
                   </View>
                 </If>
@@ -1528,7 +1602,10 @@ export function DictationSettings(props: {
                       loading={assetsController.loading()}
                       onPress={() => {
                         assetsController.clearMutationError();
-                        void assetsController.refresh({ verify: true, force: true });
+                        void assetsController.refresh({
+                          verify: true,
+                          force: true,
+                        });
                       }}
                     />
                   }

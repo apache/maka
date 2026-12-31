@@ -5482,5 +5482,8 @@
   "Mute microphone": "Disattiva microfono",
   "Unmute microphone": "Attiva microfono",
   "Share screen": "Condividi schermo",
-  "Stop sharing screen": "Interrompi condivisione"
+  "Stop sharing screen": "Interrompi condivisione",
+  "Download local model": "Scarica modello locale",
+  "Offline Q&A, private summarization, and high-accuracy polishing": "Domande offline, riassunti privati e rifinitura ad alta precisione",
+  "Use {model}": "Usa {model}"
 }

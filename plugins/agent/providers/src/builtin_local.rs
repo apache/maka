@@ -72,6 +72,7 @@ pub struct BuiltinLocalModelEntry {
 
 pub const QWEN3_0_6B_MODEL_ID: &str = "qwen3-0.6b-q4km";
 pub const QWEN3_1_7B_MODEL_ID: &str = "qwen3-1.7b-q4km";
+pub const QWEN3_4B_MODEL_ID: &str = "qwen3-4b-q4km";
 
 pub const BUILTIN_LOCAL_MODELS: &[BuiltinLocalModelEntry] = &[
     BuiltinLocalModelEntry {
@@ -99,6 +100,20 @@ pub const BUILTIN_LOCAL_MODELS: &[BuiltinLocalModelEntry] = &[
         download_url: "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/d7f544eead698dbd1f15126ef60b45a1e1933222/Qwen3-1.7B-Q4_K_M.gguf",
         sha256: "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897",
         expected_bytes: 1_107_409_472,
+        context_window: 40_960,
+        max_output_tokens: 4_096,
+    },
+    BuiltinLocalModelEntry {
+        id: QWEN3_4B_MODEL_ID,
+        display_name: "Qwen3 4B (Quality)",
+        description: "High-accuracy Apache-2.0 local Q4_K_M model for offline Q&A, private summarization, and complex dictation polishing.",
+        tier: "quality",
+        version: "qwen3-4b-q4km-22c9fc8a",
+        license: "Apache-2.0",
+        relative_path: "llm/qwen3-4b-q4km/Qwen3-4B-Q4_K_M.gguf",
+        download_url: "https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/22c9fc8a8c7700b76a1789366280a6a5a1ad1120/Qwen3-4B-Q4_K_M.gguf",
+        sha256: "f6f851777709861056efcdad3af01da38b31223a3ba26e61a4f8bf3a2195813a",
+        expected_bytes: 2_497_281_312,
         context_window: 40_960,
         max_output_tokens: 4_096,
     },
