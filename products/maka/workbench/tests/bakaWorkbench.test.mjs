@@ -22,7 +22,6 @@ import { bakaCapsuleLayout } from '../app/bakaCapsuleLayout.ts';
 import { workbenchAvatar, bakaAvatarStatusKey } from '../app/bakaAvatarState.ts';
 import {
   browserOrder,
-  mergeBakaChildren,
   mergeGroupedSessions,
   desktopSidebarGroups,
 } from '../app/conversationGroups.ts';
@@ -488,41 +487,38 @@ test('an idle native child absent from root pages returns on handoff or detach, 
   const worker = { ...row('child', 'baka', 3), ancestorIds: ['baka'], groupId: 'docs' };
   const ordinary = row('main', null, 1);
   const roots = [row('baka', null, 2), ordinary];
+  const legacy = Array.from({ length: 500 }, (_, i) => ({
+    ...row('review-' + i, 'baka', i),
+    activity: i % 2 ? 'working' : 'idle',
+    pinned: i === 0,
+  }));
   const adopted = { rootId: 'local', sessionId: 'main', adopted: true };
-  const before = indexWorkMembers({
-    items: [
-      {
-        members: [adopted, { rootId: 'local', sessionId: 'child', adopted: false }],
-      },
-    ],
-  });
-  const direct = indexWorkMembers({
-    items: [
-      {
-        mode: 'direct',
-        members: [adopted, { rootId: 'local', sessionId: 'child', adopted: false }],
-      },
-    ],
-  });
-  const after = indexWorkMembers({ items: [{ members: [adopted] }] });
-  for (const [ownership, expected] of [
-    [before, ['main']],
-    [direct, ['child', 'main']],
-    [after, ['child', 'main']],
+  const native = { rootId: 'local', sessionId: 'child', adopted: false };
+  for (const [mode, chat, expected] of [
+    ['delegated', false, ['main']],
+    ['direct', true, ['child', 'main']],
+    ['delegated', false, ['main']],
+    [null, true, ['child', 'main']],
+    [null, undefined, ['main']],
   ]) {
-    const native = ownership.native.get('local') ?? new Set();
-    const chats = mergeBakaChildren(roots, [worker], native);
-    const grouped = mergeGroupedSessions(
-      chats,
-      workspaceSessions([worker], 'baka', 'all', true, native),
+    const ownership = indexWorkMembers({
+      items: [{ mode, members: mode ? [adopted, native] : [adopted] }],
+    });
+    const workers = ownership.native.get('local');
+    const group = [{ ...worker, bakaChat: chat }, ...legacy];
+    const visible = workspaceSessions(
+      mergeGroupedSessions(roots, group),
+      'baka',
+      'all',
+      true,
+      workers,
     );
-    const visible = workspaceSessions(grouped, 'baka', 'all', true);
     assert.deepEqual(
       visible.map((row) => row.id),
       expected,
     );
     assert.deepEqual(
-      workspaceSessions([...roots, worker], 'baka', 'all', true, native)
+      workspaceSessions([...roots, ...group], 'baka', 'all', true, workers)
         .map((row) => row.id)
         .sort(),
       expected,
@@ -562,24 +558,16 @@ test('fleet merging respects each root watch even for matching child ids', () =>
     updatedAt: 2,
   };
   const ordinary = { id: 'ordinary', kind: 'agent', pinned: false, updatedAt: 1 };
-  const managed = indexWorkMembers({
-    items: [{ members: [{ rootId: 'local', sessionId: child.id, adopted: false }] }],
-  });
-  const detached = indexWorkMembers({ items: [] });
   const merged = mergeCatalogHeads(
     [
       {
         rootId: 'local',
-        sessions: mergeBakaChildren([ordinary], [child], managed.native.get('local')),
+        sessions: workspaceSessions([ordinary, child], 'baka', 'all', true),
         after: null,
       },
       {
         rootId: 'remote',
-        sessions: mergeBakaChildren(
-          [ordinary],
-          [child],
-          detached.native.get('remote') ?? new Set(),
-        ),
+        sessions: workspaceSessions([ordinary, { ...child, bakaChat: true }], 'baka', 'all', true),
         after: null,
       },
     ],

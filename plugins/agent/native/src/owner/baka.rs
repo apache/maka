@@ -3273,7 +3273,7 @@ impl Owner {
             .await
             .map_err(|error| error.to_string())?
             .map(|record| record.revision);
-        let mutations = vec![
+        let mut mutations = vec![
             Baka::mutation(RECORD_KEY.into(), revision, &Record { session_id: mine })
                 .map_err(|error| error.to_string())?,
             Mutation {
@@ -3282,6 +3282,18 @@ impl Owner {
                 data: Data::Present(serde_json::json!({})),
             },
         ];
+        if let Some(previous) = registered {
+            let key = former_key(&previous);
+            let (rev, _) = self
+                .baka
+                .read::<serde::de::IgnoredAny>(&key)
+                .await
+                .map_err(|e| e.to_string())?;
+            mutations.push(
+                Baka::mutation(key, rev, &serde_json::json!({"replacedAt":now()}))
+                    .map_err(|e| e.to_string())?,
+            );
+        }
         let create = Create {
             baka_work_mode: None,
             home_room: None,

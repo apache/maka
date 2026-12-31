@@ -31,6 +31,7 @@ type CatalogRowFields = Partial<
     | 'parentTitle'
     | 'homeRoomTitle'
     | 'homeRoomSessionId'
+    | 'bakaChat'
     | 'activity'
     | 'hasActiveChildren'
     | 'roomAgents'
@@ -54,6 +55,7 @@ function rowChanged<T extends CatalogRowFields>(prev: T, next: T): boolean {
     prev.parentTitle !== next.parentTitle ||
     prev.homeRoomTitle !== next.homeRoomTitle ||
     prev.homeRoomSessionId !== next.homeRoomSessionId ||
+    prev.bakaChat !== next.bakaChat ||
     prev.activity !== next.activity ||
     prev.hasActiveChildren !== next.hasActiveChildren ||
     prev.roomAgents !== next.roomAgents ||

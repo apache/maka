@@ -338,6 +338,7 @@ pub(crate) fn summary_for(data_source: &DataSource, record: Record) -> Result<Se
         home_room_title,
         home_room_session_id,
         parent_session_id: session.configuration.parent_session_id,
+        baka_chat: record.baka_chat,
         ancestor_ids: record.ancestor_ids,
         parent_title: record.parent_title,
         branch,

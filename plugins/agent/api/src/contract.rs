@@ -1022,6 +1022,9 @@ pub struct Session {
     /// Session that initiated creation, independent of fork ancestry and task ownership.
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
     pub parent_session_id: Option<String>,
+    /// Whether a Baka descendant belongs in Chats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baka_chat: Option<bool>,
     /// Ordered live ancestor session ids from immediate parent to top-level root.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ancestor_ids: Vec<String>,

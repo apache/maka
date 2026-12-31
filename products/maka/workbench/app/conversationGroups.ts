@@ -599,12 +599,3 @@ export function groupWorkspace(
   const seed = group.sessions[0];
   return seed ? { kind: 'session', sessionId: seed } : null;
 }
-
-export function mergeBakaChildren<
-  T extends { id: string; pinned: boolean; updatedAt?: number; archived?: boolean },
->(sessions: readonly T[], children: readonly T[], nativeWorkers: ReadonlySet<string>) {
-  return mergeGroupedSessions(
-    sessions.filter((row) => !hiddenInConversations(row, nativeWorkers)),
-    children.filter((row) => !row.archived && !hiddenInConversations(row, nativeWorkers)),
-  );
-}

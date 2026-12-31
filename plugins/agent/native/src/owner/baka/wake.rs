@@ -730,11 +730,12 @@ impl Owner {
                 continue;
             }
             let stored = sessions.remove(&worker);
-            if stored.as_ref().is_some_and(|s| s.archived) && watch.work_item_id.is_some() {
+            let archived = stored.as_ref().is_some_and(|s| s.archived);
+            if archived && watch.work_item_id.is_some() {
                 continue;
             }
             let Some(stored) = stored.filter(|s| !s.archived) else {
-                self.forget_work(&worker, revision, watch.work_item_id.as_deref())
+                self.forget_work(&worker, revision, &watch, archived)
                     .await?;
                 continue;
             };
@@ -3072,6 +3073,119 @@ mod tests {
         .expect("armed POLL retry must deliver notification after busy clears");
 
         fx.owner.runs.lock().await.preparing.remove(&w_running);
+        fx.close().await;
+    }
+
+    async fn chats(fx: &WakeFixture, baka: &str) -> Vec<String> {
+        let input = serde_json::from_value(json!({
+            "kind":"agent", "filter":"all", "rootsOnly":true, "position":{"kind":"start"}
+        }))
+        .unwrap();
+        let page = crate::service::catalog_page_for_tool(
+            &fx.owner,
+            &input,
+            false,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let mut titles = Vec::new();
+        for row in page.sessions {
+            if row.id == baka {
+                continue;
+            }
+            assert_eq!(row.parent_session_id.as_deref(), Some(baka));
+            assert_eq!(row.baka_chat, Some(true));
+            titles.push(row.title);
+        }
+        titles.sort();
+        titles
+    }
+
+    #[tokio::test]
+    async fn baka_chats_follow_takeover_handback_and_detach_across_reopen() {
+        let mut fx = WakeFixture::open().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("worker");
+        let adopted = fx.session_id("adopted");
+        let running = fx.session_id("running");
+        for (id, title) in [
+            (&fx.session_id("legacy"), "Review #123"),
+            (&running, "Watch PRs"),
+            (&worker, "Release"),
+            (&adopted, "Docs"),
+        ] {
+            fx.create_worker_from(&baka, id, title, Some(&baka)).await;
+        }
+        fx.admit_run(&running, 100).await;
+        fx.watch_worker(&worker, None).await;
+        let change = "changeBakaWorkItem";
+        fx.mutate(change, json!({"kind":"adopt","sessionId":adopted}))
+            .await;
+        assert_eq!(chats(&fx, &baka).await, ["Docs"]);
+        fx.mutate(
+            change,
+            json!({"kind":"set_mode","id":worker,"mode":"direct"}),
+        )
+        .await;
+        assert_eq!(chats(&fx, &baka).await, ["Docs", "Release"]);
+        fx.mutate(
+            change,
+            json!({"kind":"set_mode","id":worker,"mode":"delegated"}),
+        )
+        .await;
+        assert_eq!(chats(&fx, &baka).await, ["Docs"]);
+        fx.mutate(change, json!({"kind":"detach_item","id":worker}))
+            .await;
+        fx.mutate(change, json!({"kind":"detach","sessionId":adopted}))
+            .await;
+        assert_eq!(chats(&fx, &baka).await, ["Docs", "Release"]);
+        fx.reopen_owner(true).await;
+        assert_eq!(chats(&fx, &baka).await, ["Docs", "Release"]);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn archived_baka_workers_keep_only_user_chats_after_wake_and_restore() {
+        let fx = WakeFixture::open().await;
+        fx.owner.stop_baka_wake().await;
+        let baka = fx.open_baka().await;
+        let direct = fx.session_id("direct");
+        let adopted = fx.session_id("adopted");
+        let delegated = fx.session_id("delegated");
+        let workers = [&direct, &adopted, &delegated];
+        for (id, title) in workers.into_iter().zip(["Release", "Docs", "Review"]) {
+            fx.create_worker_from(&baka, id, title, Some(&baka)).await;
+        }
+        fx.watch_worker(&direct, None).await;
+        fx.watch_worker(&delegated, None).await;
+        fx.mutate(
+            "changeBakaWorkItem",
+            json!({"kind":"set_mode","id":direct,"mode":"direct"}),
+        )
+        .await;
+        fx.mutate(
+            "changeBakaWorkItem",
+            json!({"kind":"adopt","sessionId":adopted}),
+        )
+        .await;
+        assert_eq!(chats(&fx, &baka).await, ["Docs", "Release"]);
+        for worker in workers {
+            fx.store
+                .set_session_archived::<Value>(worker, true, now())
+                .await
+                .unwrap();
+        }
+        fx.owner.wake_baka_pass().await.unwrap();
+        for worker in workers {
+            assert!(!fx.owner.baka.has_watch(worker).await.unwrap());
+            fx.store
+                .set_session_archived::<Value>(worker, false, now())
+                .await
+                .unwrap();
+        }
+        assert!(fx.owner.baka_work_items().await.unwrap().items.is_empty());
+        assert_eq!(chats(&fx, &baka).await, ["Docs", "Release"]);
         fx.close().await;
     }
 

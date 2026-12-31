@@ -8823,6 +8823,10 @@ export interface AgentSession {
    */
   parentSessionId: string | null;
   /**
+   * Whether a Baka descendant belongs in Chats.
+   */
+  bakaChat?: boolean | null;
+  /**
    * Ordered live ancestor session ids from immediate parent to top-level root.
    */
   ancestorIds?: string[];

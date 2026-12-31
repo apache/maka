@@ -839,3 +839,113 @@ async fn checks_of_one_plan_share_a_room_seat_before_and_after_the_upgrade()
     root.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn upgrade_only_promotes_workers_with_a_successful_local_detach_receipt()
+-> Result<(), Box<dyn std::error::Error>> {
+    use maka_agent_facts::artifact::content_digest;
+    use maka_agent_state::session_catalog::SessionCatalog;
+    use maka_event_log::content;
+    use maka_plugin_core::operation::OperationResult;
+
+    let temp = tempfile::tempdir()?;
+    let owner = Arc::new(RootOwner::create(
+        &temp.path().join("root"),
+        &RootNamespaces {
+            ownership: temp.path().join("owners"),
+            control: temp.path().join("control"),
+        },
+    )?);
+    let db = owner.canonical_path().join(ROOT_DATABASE);
+    let mut migrations = [ROOT_MIGRATIONS, MIGRATIONS].concat();
+    migrations.sort_by_key(|m| m.version);
+    let old = RootStore::open(
+        owner.clone(),
+        &migrations[..migrations.partition_point(|m| m.version < 129)],
+    )
+    .await?;
+    old.create_session("ma_a_baka", "baka", &json!({"title":"Baka"}), 1)
+        .await?;
+    for id in ["ma_a_chat", "ma_a_worker", "ma_a_peer"] {
+        old.create_session(
+            id,
+            id,
+            &json!({"title":id,"parentSessionId":"ma_a_baka"}),
+            2,
+        )
+        .await?;
+    }
+    old.create_session("ma_a_next", "next", &json!({"title":"Baka"}), 3)
+        .await?;
+    for (id, parent) in [
+        ("ma_a_ordinary", "ma_a_baka"),
+        ("ma_a_late_worker_child", "ma_a_worker"),
+        ("ma_a_late_ordinary_child", "ma_a_ordinary"),
+        ("ma_a_current_worker", "ma_a_next"),
+    ] {
+        old.create_session(id, id, &json!({"title":id,"parentSessionId":parent}), 4)
+            .await?;
+    }
+    old.shutdown().await?;
+    drop(old);
+    let run_owner: RunOwner = serde_json::from_value(json!({
+        "deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]
+    }))?;
+    {
+        let c = Connection::open(&db)?;
+        c.execute_batch(
+            "INSERT INTO application_operation_contracts(digest,contract_json) VALUES('digest','{}');
+             INSERT INTO plugin_data VALUES('maka.baka','profile','ma_a_former/ma_a_baka',1,'{}'),
+                ('maka.baka','profile','ma_a_former/ma_a_next',1,'{}'),
+                ('maka.baka','profile','ma_a_baka',2,json_object('sessionId','ma_a_next'));",
+        )?;
+        for (id, domain, kind) in [
+            ("ma_a_chat", "local", "detach_item"),
+            ("ma_a_worker", "local", "set_mode"),
+            ("ma_a_peer", "peer", "detach"),
+        ] {
+            let qualified = format!("maka://root/{domain}/session/{id}");
+            let bytes = serde_json::to_vec(&OperationResult::Success {
+                value: json!({"id":qualified}),
+            })?;
+            let result = content::put(&c, &content_digest(&bytes), &bytes)?;
+            c.execute(
+                "INSERT INTO plugin_data VALUES('maka.baka','profile',?1,2,NULL),('maka.baka','profile',?2,2,NULL)",
+                params![format!("ma_a_watch/{id}"),format!("ma_a_cursor/{qualified}")],
+            )?;
+            c.execute(
+                r#"INSERT INTO application_operations(
+                    deployment,namespace,operation,source_revision,request_json,request_encoding,
+                    outcome_content_id,outcome_json,cleanup_json,contract_digest)
+                   VALUES(?1,?2,?3,1,?4,0,?5,'{"kind":"returned","result_version":1}','{"kind":"confirmed"}','digest')"#,
+                params![run_owner.deployment.to_string(), serde_json::to_string(&run_owner.namespace)?, Uuid::new_v4().to_string(),
+                    json!({"method":"changeBakaWorkItem","source":{"stateDomain":"local"},"input":{"kind":kind,"id":qualified}}).to_string(), result],
+            )?;
+        }
+    }
+    let root = RootStore::open(owner, &migrations).await?;
+    let catalog = SessionCatalog::new(root.data_writer()?, run_owner, "ma_a_".into())?;
+    for (id, visible) in [
+        ("ma_a_chat", true),
+        ("ma_a_worker", false),
+        ("ma_a_peer", false),
+    ] {
+        let row = catalog.record(id).await?.unwrap();
+        assert_eq!(row.baka_chat, Some(visible), "{id}");
+        assert_eq!(row.ancestor_ids, ["ma_a_baka"]);
+    }
+    for (id, ownership) in [
+        ("ma_a_ordinary", None),
+        ("ma_a_late_ordinary_child", None),
+        ("ma_a_late_worker_child", Some(false)),
+        ("ma_a_current_worker", Some(false)),
+    ] {
+        assert_eq!(
+            catalog.record(id).await?.unwrap().baka_chat,
+            ownership,
+            "{id}"
+        );
+    }
+    root.shutdown().await?;
+    Ok(())
+}

@@ -19,7 +19,11 @@
 
 import { isNativeWorker } from '../../../workbench/app/bakaWorkbenchCore.ts';
 import type { CatalogSession } from '../../../workbench/app/scopedRoots';
-import { hiddenInConversations } from '../../../workbench/app/sessionNesting.ts';
+import {
+  type ChatLineage,
+  hiddenBakaWorker,
+  hiddenInConversations,
+} from '../../../workbench/app/sessionNesting.ts';
 import type { AgentSession, AgentSessionPage, ServiceMethods } from '../bridge';
 import type { BakaWorkSessionMatch } from './bakaWorkItems';
 
@@ -71,14 +75,18 @@ export function chatTabMembership(
   session: Pick<
     AgentSession,
     'id' | 'kind' | 'activity' | 'archived' | 'pinned' | 'homeRoom' | 'hasUnread'
-  >,
+  > &
+    ChatLineage,
   searching: boolean,
+  baka?: string | null,
+  work?: BakaWorkSessionMatch,
 ) {
+  const worker = !session.archived && hiddenBakaWorker(session, baka, isHiddenWorker(work));
   const hidden = !session.archived && hiddenInConversations(session);
   return {
-    all: searching || !hidden,
+    all: !worker && (searching || !hidden),
     attention: session.kind === 'agent' && session.activity === 'waiting',
-    unread: isUnreadChat(session),
+    unread: !worker && isUnreadChat(session),
     room: session.kind === 'room',
   };
 }
@@ -97,7 +105,8 @@ export function mergeUnreadRows<
 }
 
 export function isUnreadChat(
-  session: Pick<CatalogSession, 'id' | 'hasUnread' | 'archived' | 'homeRoom' | 'pinned'>,
+  session: Pick<CatalogSession, 'id' | 'hasUnread' | 'archived' | 'homeRoom' | 'pinned'> &
+    ChatLineage,
 ) {
   return !!session.hasUnread && !session.archived && !hiddenInConversations(session);
 }

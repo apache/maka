@@ -76,9 +76,9 @@ pub enum DesktopMove {
         position: DesktopPosition,
     },
     Point {
-        #[schemars(range(min = 0.0, max = 1.0))]
+        #[schemars(range(min = 0, max = 1))]
         x: f64,
-        #[schemars(range(min = 0.0, max = 1.0))]
+        #[schemars(range(min = 0, max = 1))]
         y: f64,
     },
 }

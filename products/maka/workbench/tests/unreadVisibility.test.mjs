@@ -414,6 +414,13 @@ test('collectUnread excludes Baka session using fallback identity while Baka out
 test('filterNotificationSessions and collectUnread silence Baka descendants and ordinary unpinned children', () => {
   const sessions = [
     makeSession('s-baka', { activity: 'idle', hasUnread: true }),
+    makeSession('taken', { parentSessionId: 's-baka', bakaChat: true, hasUnread: true }),
+    makeSession('former-worker', {
+      parentSessionId: 'old',
+      bakaChat: false,
+      pinned: true,
+      hasUnread: true,
+    }),
     makeSession('baka-worker', { parentSessionId: 's-baka', activity: 'waiting', hasUnread: true }),
     makeSession('baka-grandchild', {
       parentSessionId: 'baka-worker',
@@ -444,7 +451,7 @@ test('filterNotificationSessions and collectUnread silence Baka descendants and 
 
   assert.deepEqual(
     filterNotificationSessions(sessions, 's-baka').map((s) => s.id),
-    ['s-root', 'child-waiting', 'child-pinned'],
+    ['taken', 's-root', 'child-waiting', 'child-pinned'],
   );
   const summary = collectUnread(sessions, {
     isBaka: true,
@@ -454,7 +461,7 @@ test('filterNotificationSessions and collectUnread silence Baka descendants and 
   });
   assert.deepEqual(
     summary.sessions.map((s) => s.id),
-    ['s-root', 'child-waiting', 'child-grouped', 'child-pinned'],
+    ['taken', 's-root', 'child-waiting', 'child-grouped', 'child-pinned'],
   );
   assert.deepEqual(summary.baka, { sessionId: 's-baka', through: 4 });
 });
