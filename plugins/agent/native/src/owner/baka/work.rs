@@ -334,8 +334,10 @@ impl Owner {
             .collect();
         let mut members = BTreeMap::<String, (bool, Option<u64>, Vec<WorkMember>)>::new();
         for (reference, (_, watch)) in &watches {
-            let (finished, member_created_at, member) = if let Some(remote) = &watch.remote {
+            let (started, finished, member_created_at, member) = if let Some(remote) = &watch.remote
+            {
                 (
+                    true,
                     remote.snapshot.terminal.as_ref().and(remote.snapshot.run),
                     (watch.created_at != 0).then_some(watch.created_at),
                     remote.snapshot.member.clone(),
@@ -348,6 +350,7 @@ impl Owner {
                 let waiting =
                     record.status.blocked || record.status.pending_interaction_since.is_some();
                 let preview = record.last_message.as_ref().and_then(|m| m.preview.clone());
+                let started = record.status.latest.is_some();
                 let finished = record
                     .status
                     .latest
@@ -355,6 +358,7 @@ impl Owner {
                     .and_then(|r| r.terminal.as_ref().map(|_| r.run));
                 let session = crate::service::summary(self, record)?;
                 (
+                    started,
                     finished,
                     (session.created_at != 0).then_some(session.created_at),
                     WorkMember {
@@ -395,7 +399,7 @@ impl Owner {
                     && !member.archived
                     && match finished {
                         Some(run) => !watch.is_settled(run),
-                        None => !watch.adopted,
+                        None => started && !watch.adopted,
                     };
             if let Some(ts) = member_created_at {
                 *created_at = Some(created_at.map_or(ts, |current| current.min(ts)));
