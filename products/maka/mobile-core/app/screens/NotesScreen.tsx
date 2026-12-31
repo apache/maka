@@ -37,6 +37,7 @@ import {
   token,
   untracked,
   View,
+  type InputRef,
   type ScrollRef,
   type Signal,
 } from 'nsh';
@@ -48,7 +49,6 @@ import {
   MenuButton,
   NavPage,
   TextView,
-  type InputRef,
   type TextViewRef,
 } from 'nsh/base';
 import { Share } from 'nsh-extra';
@@ -565,7 +565,7 @@ function NotesList(props: {
   const deleteNote = async (id: string) => {
     const { action } = await AlertDialog.show({
       title: tr('Delete this note?'),
-      message: tr('This action cannot be undone.'),
+      description: tr('This action cannot be undone.'),
       actions: [
         { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
         { id: 'delete', label: tr('Delete note'), role: 'destructive' },
@@ -1064,7 +1064,7 @@ function NoteReaderPage(props: {
     if (!conn) return;
     const { action } = await AlertDialog.show({
       title: tr('Delete this note?'),
-      message: tr('This action cannot be undone.'),
+      description: tr('This action cannot be undone.'),
       actions: [
         { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
         { id: 'delete', label: tr('Delete note'), role: 'destructive' },
@@ -1369,7 +1369,7 @@ function NoteReader(props: {
   let scrollRef: ScrollRef | undefined;
   cleanup(props.onReset);
 
-  const note = resource<ReaderState | null>(props.reloadTick, async (_tick, { signal: abort }) => {
+  const note = resource(props.reloadTick, async (_tick, { signal: abort }): Promise<ReaderState | null> => {
     try {
       const { note: doc } = await queryNotes(props.target, 'read', { id: props.id });
       if (!doc || abort.aborted) {
@@ -2175,7 +2175,7 @@ function NoteEditorPage(props: {
     }
     const { action } = await AlertDialog.show({
       title: tr('Save changes?'),
-      message: tr('Your changes have not been saved to {hostName}.', { hostName: hostName() }),
+      description: tr('Your changes have not been saved to {hostName}.', { hostName: hostName() }),
       actions: [
         { id: 'save', label: tr('Save') },
         { id: 'discard', label: tr('Discard changes'), role: 'destructive' },
@@ -2242,7 +2242,7 @@ function NoteEditorPage(props: {
               />
             </View>
           </If>
-          <If when={online() && errorText()}>
+          <If when={online() ? errorText() : null}>
             {(msg) => (
               <View style={{ paddingHorizontal: spacing.pageX, paddingTop: 8 }}>
                 <BannerNotice tone="destructive" title={msg()} />
