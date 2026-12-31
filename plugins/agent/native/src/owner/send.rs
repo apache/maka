@@ -627,10 +627,13 @@ impl Owner {
         parent: &maka_capabilities::call::Scope,
         caller: Option<&maka_host_runtime::application::Caller>,
     ) -> Result<NativeMutation<SendResult>, String> {
+        let mut input = input;
+        for quote in &mut input.quotes {
+            quote.source_snapshot = None;
+        }
         if maka_agent_facts::input::validate_quotes(&input.quotes).is_err() {
             return Err("agent_message_invalid".into());
         }
-        let mut input = input;
         if matches!(input.on_complete, Some(OnComplete::DeliverToUser)) {
             input.delivery = Some(SendDelivery::Queue);
         }
@@ -699,6 +702,10 @@ impl Owner {
         parent: &maka_capabilities::call::Scope,
         caller: Option<&maka_host_runtime::application::Caller>,
     ) -> Result<PreparedSend, String> {
+        // Source snapshots are Host-owned; never admit caller-provided context as such.
+        for quote in &mut input.quotes {
+            quote.source_snapshot = None;
+        }
         let mut message: MessageInput = std::mem::take(&mut input.message).into();
         message.display_text = display_text.filter(|text| !text.trim().is_empty());
         message.quotes = (!input.quotes.is_empty()).then(|| std::mem::take(&mut input.quotes));
@@ -755,6 +762,7 @@ impl Owner {
         let Some(quotes) = message.quotes.as_deref_mut() else {
             return Ok(());
         };
+        let mut resolved = std::collections::HashSet::new();
         for quote in quotes {
             if quote
                 .source
@@ -771,21 +779,24 @@ impl Owner {
             else {
                 continue;
             };
-            // Outbox snapshots are Host-owned. Direct replies intentionally retain
-            // their compact excerpt instead of expanding the whole source message.
-            quote.source_snapshot = None;
-            if quote.is_reply {
+            // Direct replies intentionally retain their compact excerpt.
+            if quote.is_reply || resolved.contains(&sequence) {
                 continue;
             }
-            let source = self
+            let Some(source) = self
                 .baka
                 .outbox_message(session, sequence)
                 .await
                 .map_err(|error| error.to_string())?
-                .ok_or("quoted_baka_message_unavailable")?;
+            else {
+                continue;
+            };
+            // Quoting already supplies an excerpt. Missing or stale addressing only
+            // skips optional enrichment; it must not reject the user's message.
             if source.turn_id != quote.source_turn_id {
-                return Err("quoted_baka_message_changed".into());
+                continue;
             }
+            resolved.insert(sequence);
             if !source.text.trim().is_empty() && source.text != quote.text {
                 quote.source_snapshot = Some(source.text);
             }

@@ -385,6 +385,7 @@ pub fn render_quotes(
     language: crate::language::Language,
 ) -> Result<String, String> {
     let mut text = String::new();
+    let mut rendered_snapshots = std::collections::HashSet::new();
     for (index, quote) in quotes.iter().enumerate() {
         if index != 0 {
             text.push('\n');
@@ -417,23 +418,31 @@ pub fn render_quotes(
                 escape_xml_json(&provenance, &mut text);
                 text.push('\n');
             }
-            append_source_snapshot(&mut text, quote);
             if let Some(note) = &quote.note {
                 text.push_str("<excerpt>\n");
                 append_escaped_quote(&mut text, &quote.text, false);
                 text.push_str("\n</excerpt>\n<user_comment>\n");
                 append_escaped_quote(&mut text, note.as_str(), false);
                 text.push_str("\n</user_comment>\n</reply_to_message>");
-            } else if quote.source_snapshot.is_some() {
-                text.push_str("<excerpt>\n");
-                append_escaped_quote(&mut text, &quote.text, false);
-                text.push_str("\n</excerpt>\n</reply_to_message>");
             } else {
                 append_escaped_quote(&mut text, &quote.text, false);
                 text.push_str("\n</reply_to_message>");
             }
             continue;
         }
+        let publication = quote.source_message_id.as_deref().map(|message_id| {
+            (
+                quote
+                    .source
+                    .as_ref()
+                    .map(|source| source.session_id.as_str()),
+                message_id,
+            )
+        });
+        let render_snapshot = quote.source_snapshot.is_some()
+            && publication
+                .as_ref()
+                .is_none_or(|key| rendered_snapshots.insert(*key));
         let Some(note) = &quote.note else {
             text.push_str("<quoted_excerpt");
             if let Some(label) = &quote.label {
@@ -448,7 +457,7 @@ pub fn render_quotes(
                 escape_xml_json(&provenance, &mut text);
                 text.push('\n');
             }
-            if quote.source_snapshot.is_some() {
+            if render_snapshot {
                 append_source_snapshot(&mut text, quote);
                 text.push_str("<excerpt>\n");
                 append_escaped_quote(&mut text, &quote.text, false);
@@ -472,7 +481,9 @@ pub fn render_quotes(
             escape_xml_json(&provenance, &mut text);
             text.push('\n');
         }
-        append_source_snapshot(&mut text, quote);
+        if render_snapshot {
+            append_source_snapshot(&mut text, quote);
+        }
         text.push_str("<excerpt>\n");
         append_escaped_quote(&mut text, &quote.text, false);
         text.push_str("\n</excerpt>\n<user_comment>\n");
@@ -920,7 +931,7 @@ mod note_ref_tests {
             text: "## Summary\nSecond build failed on macOS.".into(),
             label: Some("Baka · macOS CI".into()),
             source_turn_id: Some("turn-9".into()),
-            source_snapshot: None,
+            source_snapshot: Some("direct replies never render snapshots".into()),
             source: None,
             note: None,
             transcript: None,
@@ -949,6 +960,7 @@ mod note_ref_tests {
         );
         assert!(rendered.contains("Second build failed on macOS."));
         assert!(rendered.contains("</reply_to_message>"));
+        assert!(!rendered.contains("direct replies never render snapshots"));
         assert!(rendered.contains(r#"<quoted_excerpt label="Baka">"#));
 
         // Multiple is_reply entries must be rejected.
@@ -984,9 +996,16 @@ mod note_ref_tests {
         assert!(rendered.contains(&format!(
             "<quoted_excerpt label=\"Baka\">\n{source}\n</quoted_excerpt>"
         )));
-        assert!(rendered.contains(&format!(
-            "<annotated_excerpt label=\"Baka\">\n{source}\n<user_comment>\nWhy &amp; how?\n</user_comment>\n</annotated_excerpt>"
-        )));
+        assert!(rendered.contains(
+            "<annotated_excerpt label=\"Baka\">\n<excerpt>\nchosen &lt;excerpt&gt;\n</excerpt>\n<user_comment>\nWhy &amp; how?\n</user_comment>\n</annotated_excerpt>"
+        ));
+        assert_eq!(rendered.matches("<source_message").count(), 1);
+        assert_eq!(
+            rendered
+                .matches("Original &lt;summary&gt; &amp; details")
+                .count(),
+            1
+        );
         let mut invalid = annotated;
         invalid.source_snapshot = Some("  ".into());
         assert_eq!(

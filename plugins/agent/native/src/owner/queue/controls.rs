@@ -312,6 +312,9 @@ impl Owner {
                 let (entry, source) = targets.pop().expect("targeted update");
                 let mut source = source;
                 apply_queue_message_edit(&mut source.unprepared_content, message);
+                for quote in source.unprepared_content.quotes.iter_mut().flatten() {
+                    quote.source_snapshot = None;
+                }
                 if !source.unprepared_content.has_content() {
                     return rejected(QueueRejection::InvalidEdit);
                 }
