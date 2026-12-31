@@ -1424,6 +1424,47 @@ impl Baka {
         Ok(labels)
     }
 
+    pub(super) async fn messages_after(
+        &self,
+        session: &str,
+        after: u64,
+        since_at: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<BakaMessage>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let prefix = messages_prefix(session);
+        let mut cursor = (after > 0).then(|| message_key(session, after));
+        let mut messages = Vec::new();
+        loop {
+            let page = self
+                .storage
+                .scan(Scan {
+                    prefix: prefix.clone(),
+                    after: cursor.clone(),
+                })
+                .await?;
+            for entry in page.entries {
+                if let Some(value) = entry.record.data.value() {
+                    let msg = serde_json::from_value::<BakaMessage>(value.clone())
+                        .map_err(|error| StoreError::Unavailable(error.to_string()))?;
+                    if since_at.is_none_or(|floor| msg.at >= floor) {
+                        messages.push(msg);
+                        if messages.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            if messages.len() >= limit || page.next_after.is_none() {
+                break;
+            }
+            cursor = page.next_after;
+        }
+        Ok(messages)
+    }
+
     pub(super) async fn recent_messages(
         &self,
         session: &str,
@@ -6997,6 +7038,7 @@ mod prompt_tests {
             "live".into(),
             false,
             true,
+            None,
             Default::default(),
         )
         .await
@@ -7020,10 +7062,12 @@ mod prompt_tests {
         drop(tx);
         let (input, _output) = mpsc::channel(8);
         let started = maka_agent_facts::durable::UnixMillis(now() as i64 - 800);
+        let (_continuity_tx, continuity_rx) = mpsc::channel(1);
         driver::drive(
             call,
             &request,
             events,
+            continuity_rx,
             input,
             watch::channel(0).1,
             started,
@@ -7229,26 +7273,49 @@ mod prompt_tests {
         assert_eq!(resolved["kind"], "resolved", "{resolved}");
         fx.wait_idle(&session).await;
         use crate::owner::realtime::Boundary as Window;
-        call.finalize(
-            FactId::new(),
-            occurred,
-            FinalSpeech::User {
-                text: "测试长上下文".repeat(1000),
-                backchannel: false,
-            },
-            false,
-        )
-        .await
-        .unwrap();
-        let before = script.calls.load(std::sync::atomic::Ordering::SeqCst);
-        let early = call
-            .project("doc", 16384, Window::Window { used: 12287 })
+        for i in 0..8u64 {
+            call.finalize(
+                FactId::new(),
+                UnixMillis(now() as i64),
+                FinalSpeech::User {
+                    text: format!("轮次{i}: {}", "测试长上下文".repeat(150)),
+                    backchannel: false,
+                },
+                false,
+            )
             .await
             .unwrap();
-        assert!(early.refresh.is_none());
+        }
+        let before = script.calls.load(std::sync::atomic::Ordering::SeqCst);
+        let rebuild = call
+            .project(
+                "doc",
+                Window::Rebuild {
+                    budget: maka_model::duplex::RollBudget {
+                        effective_limit_tokens: Some(16_384),
+                        tighten: false,
+                    },
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(rebuild.refresh.is_none());
         let (full, duplicate) = tokio::try_join!(
-            call.project("doc", 16384, Window::Window { used: 12288 }),
-            call.project("doc", 16384, Window::Open)
+            call.project(
+                "doc",
+                Window::Prewarm {
+                    effective_limit_tokens: Some(16_384),
+                },
+                &[],
+            ),
+            call.project(
+                "doc",
+                Window::Open {
+                    effective_limit_tokens: Some(16_384),
+                },
+                &[],
+            )
         )
         .unwrap();
         assert_ne!(full.refresh.is_some(), duplicate.refresh.is_some());
@@ -7260,7 +7327,16 @@ mod prompt_tests {
             .unwrap()
             .unwrap();
         assert_eq!(digest.digest_text, "The user chose to continue.");
-        let cached = call.project("doc", 16384, Window::Open).await.unwrap();
+        let cached = call
+            .project(
+                "doc",
+                Window::Open {
+                    effective_limit_tokens: Some(16_384),
+                },
+                &[],
+            )
+            .await
+            .unwrap();
         assert!(cached.refresh.is_none());
         assert!(
             cached
@@ -7268,12 +7344,201 @@ mod prompt_tests {
                 .digest
                 .contains("The user chose to continue.")
         );
+        assert!(
+            cached
+                .bootstrap
+                .recent
+                .iter()
+                .any(|line| line.contains("轮次7")),
+            "verbatim tail must keep latest turns intact: {:?}",
+            cached.bootstrap.recent
+        );
         assert_eq!(
             script.calls.load(std::sync::atomic::Ordering::SeqCst),
             before + 1
         );
         call.close().await.unwrap();
         fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn realtime_live_digest_covers_over_256_backlog_without_skipping_oldest() {
+        use super::settings_test_support::{Boundary, Script, mock_ai};
+        use crate::owner::realtime::{Boundary as Window, FinalSpeech, Host};
+        use maka_agent_facts::durable::{FactId, UnixMillis};
+
+        let (script, _, _) = Script::new();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = captured.clone();
+        let mock = mock_ai(script, move |_script, req, _n| {
+            let seen = seen.clone();
+            async move {
+                if req
+                    .system_text
+                    .as_deref()
+                    .is_some_and(|s| s.contains("Summarize the call history"))
+                {
+                    let body = req
+                        .messages
+                        .iter()
+                        .map(|m| m.text.clone())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    seen.lock().await.push(body);
+                    return super::settings_test_support::reply("Covered oldest prefix.");
+                }
+                super::settings_test_support::reply("ok")
+            }
+        })
+        .await;
+        let fx = Boundary::open(mock, true).await;
+        let session = open_baka_on(&fx).await;
+        let sent = send_baka(&fx, &session, "initial").await;
+        fx.wait_done(&session, &sent).await;
+        let scope = maka_capabilities::call::Issuer::default()
+            .issue(
+                maka_capabilities::call::Identity::Native,
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let mut call = Host(Arc::downgrade(&fx.owner))
+            .open(&scope, "minicpm".into(), "o5".into())
+            .await
+            .unwrap();
+        // Record 270 utterances (> 256 single-page window) in monotonic order.
+        let base_ts = now() as i64 - 500_000;
+        let mut seqs = Vec::with_capacity(270);
+        for i in 1..=270u64 {
+            call.finalize(
+                FactId::new(),
+                UnixMillis(base_ts + i as i64),
+                FinalSpeech::User {
+                    text: format!("backlog-turn-{i:03} alpha"),
+                    backchannel: false,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        let all_forward = fx
+            .owner
+            .durable
+            .utterances_after(fx.owner.run_owner(), session.clone(), 0, 300)
+            .await
+            .unwrap();
+        assert_eq!(all_forward.len(), 270);
+        seqs.extend(all_forward.iter().map(|(seq, _)| *seq));
+        let seq_256 = seqs[255];
+
+        let proj = call
+            .project(
+                "voice call",
+                Window::Prewarm {
+                    effective_limit_tokens: Some(16_384),
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        // Verbatim Tail still preserves the very latest turns (270) from the tail page.
+        assert!(
+            proj.bootstrap
+                .recent
+                .iter()
+                .any(|line| line.contains("backlog-turn-270")),
+            "verbatim tail must keep newest turns: {:?}",
+            proj.bootstrap.recent
+        );
+        // Background digest must start from backlog-turn-001 (oldest) and stop at <= seq_256.
+        let digest = proj.refresh.unwrap().await.unwrap().unwrap();
+        assert!(
+            digest.up_to_sequence <= seq_256,
+            "watermark {} must not advance past forward prefix page ceiling {}",
+            digest.up_to_sequence,
+            seq_256
+        );
+        let prompts = captured.lock().await;
+        assert_eq!(prompts.len(), 1);
+        assert!(
+            prompts[0].contains("backlog-turn-001"),
+            "digest input must start from the oldest unsummarized utterance, not skip 1..=14"
+        );
+        assert!(
+            !prompts[0].contains("backlog-turn-270"),
+            "digest input must never swallow the Verbatim Sliding Tail"
+        );
+        call.close().await.unwrap();
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn realtime_outbox_messages_after_skips_over_100_pre_compaction_entries() {
+        let (_dir, _root, baka) = temp_baka_store("baka-compaction-outbox-").await;
+        let storage = baka.storage.clone();
+        let session = "s_outbox_compaction";
+        let baseline_at: i64 = 50_000;
+
+        // 105 pre-compaction outbox messages (at < baseline_at) + 10 post-compaction messages (at >= baseline_at).
+        let mut mutations = Vec::with_capacity(116);
+        for seq in 1..=115u64 {
+            let at = if seq <= 105 {
+                10_000 + seq as i64
+            } else {
+                baseline_at + (seq - 105) as i64 * 100
+            };
+            let msg = BakaMessage {
+                worker_result: None,
+                sequence: seq,
+                message_id: format!("m-{seq}"),
+                index: 0,
+                text: format!("Outbox #{seq}"),
+                attachments: Vec::new(),
+                choices: None,
+                at,
+                turn_id: Some(format!("turn-{seq}")),
+                discovery: None,
+                handoff: None,
+                reply_to_message_id: None,
+            };
+            mutations.push(Mutation {
+                key: message_key(session, seq),
+                expected_revision: None,
+                data: Data::Present(serde_json::to_value(msg).unwrap()),
+            });
+        }
+        mutations.push(Mutation {
+            key: head_key(session),
+            expected_revision: None,
+            data: Data::Present(
+                serde_json::to_value(Head {
+                    through: 115,
+                    ..Head::default()
+                })
+                .unwrap(),
+            ),
+        });
+        storage.batch(mutations).await.unwrap();
+
+        // After compaction, outbox_floor starts at 0 with since_at = Some(baseline_at).
+        // Must skip all 105 pre-compaction entries and return the 10 post-compaction entries (106..=115).
+        let post = baka
+            .messages_after(session, 0, Some(baseline_at), 100)
+            .await
+            .unwrap();
+        assert_eq!(post.len(), 10);
+        assert_eq!(post.first().unwrap().sequence, 106);
+        assert_eq!(post.last().unwrap().sequence, 115);
+
+        // Next incremental call from outbox_through = 110 returns only 111..=115.
+        let delta = baka
+            .messages_after(session, 110, Some(baseline_at), 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            delta.iter().map(|m| m.sequence).collect::<Vec<_>>(),
+            vec![111, 112, 113, 114, 115]
+        );
     }
 
     #[tokio::test]

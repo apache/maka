@@ -23,7 +23,9 @@ mod screen;
 
 use maka_audio_duplex::{FRAME_SAMPLES, Frame, SAMPLE_RATE, Subscription};
 use maka_computer_use::desktop::PhysicalStopMonitor;
-use maka_model::duplex::{Context, Input, Media, RealtimeCapabilities, Vision};
+use maka_model::duplex::{
+    ActivityHint, Context, Event, Input, Media, RealtimeCapabilities, Vision,
+};
 use maka_workbench::bindings::{DeviceSession, UserSpeech};
 use playback::PlaybackQueue;
 use screen::Screen;
@@ -105,6 +107,7 @@ async fn devices(mut config: DeviceSession) -> Result<(), String> {
                     }
                     event = config.events.recv(), if !config.test => {
                         let event = event.ok_or("Realtime device event channel closed")?;
+                        audio.on_event(&event, config.caps);
                         let output = playback.as_mut().unwrap();
                         output.event(event, &config.input, audio.speaking(), fc.as_mut())?;
                     }
@@ -205,6 +208,14 @@ impl Capture {
         self.attack = 0;
         self.hold = 0;
         self.level = 0.0;
+    }
+
+    fn on_event(&mut self, event: &Event, caps: RealtimeCapabilities) {
+        if caps.session_relative_clock && matches!(event, Event::ActivityHint(ActivityHint::Ready))
+        {
+            self.reset();
+            self.through_ms = 0;
+        }
     }
 
     fn measure(&mut self, frame: &Frame, detect: bool) {
@@ -668,5 +679,55 @@ mod tests {
             full_sidecar.push(&[4096; FRAME_SAMPLES], true, false);
             full_sidecar.push(&[0; FRAME_SAMPLES], false, false);
         }
+    }
+
+    #[test]
+    fn session_relative_capture_resets_clock_on_new_epoch_ready_but_not_on_mute() {
+        let live_caps = OpenAiLive::default().capabilities();
+        assert!(live_caps.session_relative_clock);
+        let rt_caps = maka_model::duplex::openai_realtime::OpenAiRealtime::default().capabilities();
+        assert!(!rt_caps.session_relative_clock);
+
+        let mut capture = Capture::default();
+        let speech = [8000; FRAME_SAMPLES];
+        let silence = [0; FRAME_SAMPLES];
+        // Advance clock by 5 frames (100ms).
+        for _ in 0..5 {
+            capture.measure(&speech, true);
+        }
+        assert_eq!(capture.through_ms, 100);
+
+        // Ordinary mute reset within the same epoch preserves the continuous session clock.
+        capture.reset();
+        assert_eq!(capture.through_ms, 100);
+
+        // Non-session-relative protocols ignore Ready clock resets.
+        capture.on_event(&Event::ActivityHint(ActivityHint::Ready), rt_caps);
+        assert_eq!(capture.through_ms, 100);
+
+        // New epoch Ready on a session_relative_clock protocol resets through_ms to 0.
+        capture.on_event(&Event::ActivityHint(ActivityHint::Ready), live_caps);
+        assert_eq!(capture.through_ms, 0);
+        assert!(!capture.speaking());
+
+        // Subsequent turn endpoint in the new epoch is measured from 0ms.
+        let (tx, mut rx) = mpsc::channel(32);
+        for _ in 0..2 {
+            let was = capture.speaking();
+            capture.measure(&speech, true);
+            capture.push(&speech, live_caps, None, was, &tx).unwrap();
+        }
+        let mut endpoint_ms = None;
+        for _ in 0..10 {
+            let was = capture.speaking();
+            capture.measure(&silence, true);
+            capture.push(&silence, live_caps, None, was, &tx).unwrap();
+            while let Ok(item) = rx.try_recv() {
+                if let Input::Context(Context::UserEndpoint { through_ms }) = item {
+                    endpoint_ms = Some(through_ms);
+                }
+            }
+        }
+        assert_eq!(endpoint_ms, Some(200));
     }
 }

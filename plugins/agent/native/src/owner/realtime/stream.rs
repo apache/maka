@@ -23,12 +23,15 @@ use maka_agent_api::contract::{
     RealtimeUpdate,
 };
 use maka_host_runtime::application::{Context, HostCallerAuthority};
-use maka_model::duplex::{ActivityHint, CallSpeaker, Event, Input, Media, Setup, TranscriptEvent};
+use maka_model::duplex::{
+    ActivityHint, CallSpeaker, ContinuityFuture, ContinuitySource, Event, Input, Media, RollBudget,
+    Setup, TranscriptEvent,
+};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 pub(in crate::owner) struct Link {
@@ -37,6 +40,29 @@ pub(in crate::owner) struct Link {
     interrupt: watch::Sender<u64>,
     actions: tokio_util::sync::CancellationToken,
     sidecar: Option<(mpsc::Sender<sidecar_asr::SidecarInput>, Arc<AtomicU64>)>,
+}
+
+struct ContinuityBridge {
+    tx: mpsc::Sender<driver::ContinuityRequest>,
+}
+
+impl ContinuitySource for ContinuityBridge {
+    fn prewarm(&self, effective_limit_tokens: Option<u32>) {
+        let _ = self.tx.try_send(driver::ContinuityRequest::Prewarm {
+            effective_limit_tokens,
+        });
+    }
+
+    fn rebuild_bootstrap(&self, budget: RollBudget) -> ContinuityFuture {
+        let tx = self.tx.clone();
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            tx.send(driver::ContinuityRequest::Rebuild { budget, reply })
+                .await
+                .map_err(|_| "realtime_driver_closed".to_owned())?;
+            rx.await.map_err(|_| "realtime_driver_closed".to_owned())?
+        })
+    }
 }
 
 fn desktop(context: &Context) -> Result<(), String> {
@@ -206,6 +232,7 @@ pub(crate) async fn call(
     let result: Result<RealtimeUpdate, String> = async {
         let adapter = maka_model::duplex::adapter(config.backend, config.screen);
         let caps = adapter.capabilities();
+        let configured_limit = connection::resolve_configured_limit(&owner, &config, &model).await;
         let (call, setup, sidecar_config, sidecar_user_transcript) = if config.test {
             (
                 None,
@@ -247,12 +274,17 @@ pub(crate) async fn call(
                 model,
                 config.screen,
                 allow_voice_choices,
+                configured_limit,
                 interrupt,
             )
             .await?;
             (Some(call), setup, sidecar_config, sidecar_user_transcript)
         };
         let (actions, queue) = mpsc::channel(32);
+        let (continuity_tx, continuity_rx) = mpsc::channel(8);
+        let continuity: Option<Arc<dyn ContinuitySource>> = call
+            .as_ref()
+            .map(|_| Arc::new(ContinuityBridge { tx: continuity_tx }) as Arc<dyn ContinuitySource>);
         let support = caps.context;
         let drive = async {
             if let Some(call) = call {
@@ -260,6 +292,7 @@ pub(crate) async fn call(
                     call,
                     &request,
                     queue,
+                    continuity_rx,
                     input.clone(),
                     interrupted,
                     super::timestamp(),
@@ -270,7 +303,16 @@ pub(crate) async fn call(
             }
             Ok::<_, String>(())
         };
-        let transport = connection::run(&owner, &config, adapter, setup, rx, events, stop.clone());
+        let transport = connection::run(
+            &owner,
+            &config,
+            adapter,
+            setup,
+            rx,
+            events,
+            continuity,
+            stop.clone(),
+        );
         let forward = async {
             let actions = actions;
             while let Some(event) = output.recv().await {
@@ -288,9 +330,18 @@ pub(crate) async fn call(
                         }
                     }
                     Event::ActivityHint(ActivityHint::Rejected(reason)) => return Err(reason),
+                    Event::ActivityHint(ActivityHint::EpochDrained { .. }) => {
+                        if !config.test {
+                            actions
+                                .send(event)
+                                .await
+                                .map_err(|_| "realtime_driver_closed")?;
+                        }
+                        continue;
+                    }
                     Event::Closed(reason) => {
                         request.scope().cancellation.cancel();
-                        tracing::debug!(%reason,"Realtime socket closed");
+                        tracing::debug!(%reason, "Realtime socket closed");
                         continue;
                     }
                     _ if config.test => continue,
@@ -363,6 +414,7 @@ async fn realtime_stop_actions_cancels_host_desktop_while_media_is_still_open() 
         "live".into(),
         true,
         false,
+        None,
         interrupt.clone(),
     )
     .await

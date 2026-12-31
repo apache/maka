@@ -21,14 +21,17 @@ use maka_agent_api::contract::BakaOutboxRead;
 use maka_agent_facts::durable::RunId;
 use maka_event_log::CommitTopic;
 use maka_model::duplex::{
-    ActionRequest, Context, ContextSupport, Event, Input, RealtimeProtocol, Setup, TranscriptEvent,
-    Vision,
+    ActionRequest, ActivityHint, Context, ContextSupport, Event, Input, RealtimeProtocol,
+    RollBudget, Setup, TranscriptEvent, Vision,
 };
 use maka_plugin_core::operation::{
     OperationCleanup, OperationOutcome, OperationReply, OperationResult, Receipt,
 };
 use serde_json::json;
-use tokio::sync::{mpsc, watch};
+use std::collections::VecDeque;
+use tokio::sync::{mpsc, oneshot, watch};
+
+const MAX_ACTION_RECEIPTS: usize = 16;
 
 #[derive(Default)]
 pub(super) struct Updates {
@@ -37,6 +40,80 @@ pub(super) struct Updates {
 }
 
 type Completed = BTreeMap<String, (RunId, Terminal)>;
+
+pub(crate) enum ContinuityRequest {
+    Prewarm {
+        effective_limit_tokens: Option<u32>,
+    },
+    Rebuild {
+        budget: RollBudget,
+        reply: oneshot::Sender<Result<Bootstrap, String>>,
+    },
+}
+
+fn compact_preview(text: &str, max_chars: usize) -> String {
+    let single: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (idx, ch) in single.chars().enumerate() {
+        if idx >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_tool_receipt(
+    name: &str,
+    arguments: &Value,
+    result: &Result<String, String>,
+) -> ActionReceipt {
+    let arg_summary = match name {
+        "DelegateToMainModel" => arguments["message"]
+            .as_str()
+            .map(|m| format!("\"{}\"", compact_preview(m, 80)))
+            .unwrap_or_default(),
+        "RespondBakaChoice" => {
+            let id = arguments["choiceId"]
+                .as_str()
+                .or_else(|| arguments["id"].as_str())
+                .unwrap_or("choice");
+            format!("choice={id}")
+        }
+        _ => compact_preview(&arguments.to_string(), 80),
+    };
+    let outcome = match result {
+        Ok(text) => format!("ok ({})", compact_preview(text, 80)),
+        Err(err) => format!("error ({})", compact_preview(err, 80)),
+    };
+    ActionReceipt {
+        summary: format!("ALREADY COMPLETED: {name}({arg_summary}) -> {outcome}"),
+    }
+}
+
+fn format_delegation_receipt(
+    message: Option<&str>,
+    result: &Result<String, String>,
+) -> ActionReceipt {
+    let preview = message
+        .map(|m| compact_preview(m, 80))
+        .unwrap_or_else(|| "delegation".into());
+    let outcome = match result {
+        Ok(_) => "queued".to_owned(),
+        Err(err) => format!("error ({})", compact_preview(err, 80)),
+    };
+    ActionReceipt {
+        summary: format!("ALREADY COMPLETED: Delegation(\"{preview}\") -> {outcome}"),
+    }
+}
+
+fn record_receipt(ledger: &mut VecDeque<ActionReceipt>, receipt: ActionReceipt) {
+    if ledger.len() >= MAX_ACTION_RECEIPTS {
+        ledger.pop_front();
+    }
+    ledger.push_back(receipt);
+}
 
 async fn completed(owner: &Owner, session: &str) -> Result<Completed, String> {
     if !owner.baka.is(session) {
@@ -103,6 +180,7 @@ pub(crate) async fn open(
     model: String,
     screen: bool,
     allow_voice_choices: bool,
+    configured_limit_tokens: Option<u32>,
     interrupt: watch::Sender<u64>,
 ) -> Result<(Call, Setup), String> {
     let screen_sharing = is_screen_sharing(backend, screen);
@@ -130,8 +208,15 @@ pub(crate) async fn open(
         through: messages.last().map_or(0, |m| m.sequence),
         done,
     };
-    let Projection { bootstrap, refresh } =
-        call.project("voice call", 16_384, Boundary::Open).await?;
+    let Projection { bootstrap, refresh } = call
+        .project(
+            "voice call",
+            Boundary::Open {
+                effective_limit_tokens: configured_limit_tokens,
+            },
+            &[],
+        )
+        .await?;
     if let Some(refresh) = refresh {
         owner.workers.spawn(async move {
             if let Err(error) = refresh.await.map_err(failure).and_then(|result| result) {
@@ -268,15 +353,21 @@ pub(crate) async fn drive(
     mut call: Call,
     request: &NativeRequest,
     mut events: mpsc::Receiver<Event>,
+    mut continuity: mpsc::Receiver<ContinuityRequest>,
     input: mpsc::Sender<Input>,
     mut interrupt: watch::Receiver<u64>,
-    started: UnixMillis,
+    mut epoch_started: UnixMillis,
     support: ContextSupport,
     sidecar: Option<sidecar_asr::SidecarConfig>,
 ) -> Result<(), String> {
     let mut tracker = sidecar_asr::UserTranscriptTracker::default();
     let mut sidecar = sidecar.map(sidecar_asr::SidecarDriver::new);
     let mut delivery = Ok(());
+    let mut receipts: VecDeque<ActionReceipt> = VecDeque::with_capacity(MAX_ACTION_RECEIPTS);
+    let mut drained_ready = false;
+    let mut continuity_open = true;
+    let mut pending_rebuild: Option<(RollBudget, oneshot::Sender<Result<Bootstrap, String>>)> =
+        None;
     let mut changes = call.owner.baka_changes();
     let mut runs = call.owner.store.subscribe_topic(CommitTopic::RunFinished);
     let mut watches = call.owner.store.subscribe_topic(CommitTopic::BakaWatches);
@@ -313,6 +404,54 @@ pub(crate) async fn drive(
                     return delivery;
                 }
             },
+            req = continuity.recv(), if continuity_open => match req {
+                Some(ContinuityRequest::Prewarm { effective_limit_tokens }) => {
+                    let snapshot: Vec<ActionReceipt> = receipts.iter().cloned().collect();
+                    match call
+                        .project(
+                            "voice call",
+                            Boundary::Prewarm {
+                                effective_limit_tokens,
+                            },
+                            &snapshot,
+                        )
+                        .await
+                    {
+                        Ok(Projection { refresh: Some(refresh), .. }) => {
+                            call.owner.workers.spawn(async move {
+                                if let Err(error) =
+                                    refresh.await.map_err(failure).and_then(|result| result)
+                                {
+                                    tracing::error!(%error, "Failed to prewarm live call digest");
+                                }
+                            });
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, "Failed to project live call digest prewarm");
+                        }
+                    }
+                    continue;
+                }
+                Some(ContinuityRequest::Rebuild { budget, reply }) => {
+                    if drained_ready {
+                        drained_ready = false;
+                        let snapshot: Vec<ActionReceipt> = receipts.iter().cloned().collect();
+                        let projected = call
+                            .project("voice call", Boundary::Rebuild { budget }, &snapshot)
+                            .await
+                            .map(|p| p.bootstrap);
+                        let _ = reply.send(projected);
+                    } else {
+                        pending_rebuild = Some((budget, reply));
+                    }
+                    continue;
+                }
+                None => {
+                    continuity_open = false;
+                    continue;
+                }
+            },
             result = changes.changed(), if background => {
                 result.map_err(failure)?;
                 let mut text = String::new();
@@ -340,6 +479,21 @@ pub(crate) async fn drive(
             }
         };
         let context = match event {
+            Event::ActivityHint(ActivityHint::EpochDrained { .. }) => {
+                // FIFO barrier: all finalized utterances and tool settlements for the drained epoch have landed.
+                epoch_started = super::timestamp();
+                if let Some((budget, reply)) = pending_rebuild.take() {
+                    let snapshot: Vec<ActionReceipt> = receipts.iter().cloned().collect();
+                    let projected = call
+                        .project("voice call", Boundary::Rebuild { budget }, &snapshot)
+                        .await
+                        .map(|p| p.bootstrap);
+                    let _ = reply.send(projected);
+                } else {
+                    drained_ready = true;
+                }
+                continue;
+            }
             Event::Transcript(TranscriptEvent::Finalized {
                 id,
                 speaker,
@@ -349,7 +503,7 @@ pub(crate) async fn drive(
             }) => {
                 let occurred = start_ms
                     .map(|ms| {
-                        ms.checked_add_signed(started.0)
+                        ms.checked_add_signed(epoch_started.0)
                             .and_then(|at| i64::try_from(at).ok())
                             .map(UnixMillis)
                             .ok_or("invalid_call_time")
@@ -388,6 +542,8 @@ pub(crate) async fn drive(
                 name,
                 arguments,
             }) => {
+                let receipt_args = arguments.clone();
+                let receipt_name = name.clone();
                 let result = tool(
                     &mut call,
                     request,
@@ -399,6 +555,10 @@ pub(crate) async fn drive(
                     &mut sidecar,
                 )
                 .await;
+                record_receipt(
+                    &mut receipts,
+                    format_tool_receipt(&receipt_name, &receipt_args, &result),
+                );
                 let is_error = result.is_err();
                 let mut text = match result {
                     Ok(text) => text,
@@ -411,12 +571,16 @@ pub(crate) async fn drive(
                 Context::ToolResult { id, text, is_error }
             }
             Event::Action(ActionRequest::Delegation { id, message, .. }) => {
-                let result = match message {
+                let result = match message.clone() {
                     Some(message) => {
                         reply(call.delegate_to_main_model(&id, message, request).await)
                     }
                     None => Err("missing_user_transcript_at_offset".into()),
                 };
+                record_receipt(
+                    &mut receipts,
+                    format_delegation_receipt(message.as_deref(), &result),
+                );
                 Context::Commentary {
                     id,
                     text: result.unwrap_or_else(|error| format!("Delegation failed: {error}")),

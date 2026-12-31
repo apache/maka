@@ -117,6 +117,16 @@ impl Store {
         self.data.query(Recent(owner, session, after, limit)).await
     }
 
+    pub async fn utterances_after(
+        &self,
+        owner: RunOwner,
+        session: String,
+        after: u64,
+        limit: u32,
+    ) -> Result<Vec<(u64, CallUtterance)>, StoreError> {
+        self.data.query(Forward(owner, session, after, limit)).await
+    }
+
     pub async fn check_voice_choice(
         &self,
         owner: RunOwner,
@@ -170,6 +180,31 @@ impl Query for Recent {
             lines.push((row.get(0)?, line));
         }
         lines.reverse();
+        Ok(lines)
+    }
+}
+
+struct Forward(RunOwner, String, u64, u32);
+impl Query for Forward {
+    type Output = Vec<(u64, CallUtterance)>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let Some(namespace) = crate::namespace::find_owner_id(c, &self.0, &self.1)? else {
+            return Ok(vec![]);
+        };
+        let mut statement=c.prepare_cached("SELECT h.sequence,maka_content_bytes(b.payload,b.encoding)
+            FROM agent_session_history h INDEXED BY agent_session_history_kind
+            JOIN agent_facts f ON f.sequence=h.sequence JOIN contents b ON b.id=f.body_content_id
+            WHERE h.namespace_id=?1 AND h.kind='call_utterance' AND h.kind NOT IN ('cell','external_task_observed','external_effect')
+            AND h.sequence>?2 ORDER BY h.sequence ASC LIMIT ?3")?;
+        let mut rows = statement.query(params![namespace, self.2, self.3])?;
+        let mut lines = Vec::new();
+        while let Some(row) = rows.next()? {
+            let record: RecordedFact = serde_json::from_slice(&row.get::<_, Vec<u8>>(1)?)?;
+            let Fact::CallUtterance(line) = record.fact else {
+                return Err(invalid("incorrect utterance index"));
+            };
+            lines.push((row.get(0)?, line));
+        }
         Ok(lines)
     }
 }
