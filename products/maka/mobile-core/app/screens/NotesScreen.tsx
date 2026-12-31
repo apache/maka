@@ -496,11 +496,12 @@ function NotesList(props: {
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}>
               <Icon name="folder" size={14} color={token('primary')} />
               <Text
-                numberOfLines={1}
                 style={{
                   ...type.subheadlineMedium,
                   color: token('foreground'),
                   flexShrink: 1,
+                  numberOfLines: 1,
+                  textOverflow: 'ellipsis',
                 }}
               >
                 {active()}
@@ -588,7 +589,7 @@ function NotesList(props: {
             <>
               <If when={row().kind === 'header'}>
                 <View
-                  accessibilityRole="header"
+                  role="header"
                   style={{
                     paddingHorizontal: spacing.pageX + 16,
                     paddingTop: 14,
@@ -733,8 +734,12 @@ function NoteListRow(props: {
         }}
       >
         <Text
-          numberOfLines={largeType() ? 2 : 1}
-          style={{ ...type.headline, color: token('foreground') }}
+          style={{
+            ...type.headline,
+            color: token('foreground'),
+            numberOfLines: largeType() ? 2 : 1,
+            textOverflow: 'ellipsis',
+          }}
         >
           <Each of={titleParts()} key={(part, i) => `${i}:${part.match ? 1 : 0}:${part.text}`}>
             {(part) => (
@@ -762,11 +767,12 @@ function NoteListRow(props: {
         >
           <If when={compactTime()}>
             <Text
-              numberOfLines={1}
               style={{
                 ...type.subheadline,
                 color: token('muted-foreground'),
                 fontVariant: ['tabular-nums'],
+                numberOfLines: 1,
+                textOverflow: 'ellipsis',
               }}
             >
               {compactTime()}
@@ -780,11 +786,12 @@ function NoteListRow(props: {
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 1 }}>
                 <Icon name="folder" size={12} color={token('muted-foreground')} />
                 <Text
-                  numberOfLines={1}
                   style={{
                     ...type.subheadline,
                     color: token('muted-foreground'),
                     flexShrink: 1,
+                    numberOfLines: 1,
+                    textOverflow: 'ellipsis',
                   }}
                 >
                   {name()}
@@ -1178,10 +1185,24 @@ function NoteReader(props: {
           <Icon name="photo" size={18} color={token('primary')} />
         </View>
         <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-          <Text numberOfLines={1} style={{ ...type.subheadlineMedium, color: token('foreground') }}>
+          <Text
+            style={{
+              ...type.subheadlineMedium,
+              color: token('foreground'),
+              numberOfLines: 1,
+              textOverflow: 'ellipsis',
+            }}
+          >
             {name}
           </Text>
-          <Text numberOfLines={1} style={{ ...type.footnote, color: token('muted-foreground') }}>
+          <Text
+            style={{
+              ...type.footnote,
+              color: token('muted-foreground'),
+              numberOfLines: 1,
+              textOverflow: 'ellipsis',
+            }}
+          >
             {tr('View image')}
           </Text>
         </View>
@@ -1295,8 +1316,13 @@ function NoteReader(props: {
                           }}
                         >
                           <Text
-                            numberOfLines={2}
-                            style={{ ...type.headline, color: token('foreground'), flex: 1 }}
+                            style={{
+                              ...type.headline,
+                              color: token('foreground'),
+                              flex: 1,
+                              numberOfLines: 2,
+                              textOverflow: 'ellipsis',
+                            }}
                           >
                             {sec().text}
                           </Text>
@@ -1325,9 +1351,11 @@ function NoteReader(props: {
                             <If
                               when={chunk().document}
                               else={
-                                <Text selectable style={{ ...type.body, lineHeight: 24, color: token('foreground') }}>
-                                  {chunk().raw}
-                                </Text>
+                                <View selectable>
+                                  <Text style={{ ...type.body, lineHeight: 24, color: token('foreground') }}>
+                                    {chunk().raw}
+                                  </Text>
+                                </View>
                               }
                             >
                               {(doc) => (
@@ -1441,7 +1469,7 @@ function OutlineSheet(props: {
       style={{ flex: 1, backgroundColor: token('grouped-bg') }}
     >
       <View style={{ flex: 1, paddingBottom: insets().bottom }}>
-        <SheetHeader title={tr('Outline')} onClose={props.close} />
+        <SheetHeader title={tr('Outline')} action={tr('Close')} onPress={props.close} />
         <Scroll
           style={{ flex: 1 }}
           contentStyle={{ paddingTop: 8, paddingBottom: spacing.sectionGap }}
@@ -1462,10 +1490,11 @@ function OutlineSheet(props: {
                     }}
                   >
                     <Text
-                      numberOfLines={2}
                       style={{
                         ...(heading().level <= 1 ? type.headline : type.body),
                         color: token('foreground'),
+                        numberOfLines: 2,
+                        textOverflow: 'ellipsis',
                       }}
                     >
                       {heading().text}
@@ -1489,10 +1518,11 @@ function OutlineSheet(props: {
                     }}
                   >
                     <Text
-                      numberOfLines={2}
                       style={{
                         ...(heading().level <= 1 ? type.headline : type.body),
                         color: token('foreground'),
+                        numberOfLines: 2,
+                        textOverflow: 'ellipsis',
                       }}
                     >
                       {heading().text}
@@ -1529,7 +1559,7 @@ function BacklinksSheet(props: {
       style={{ flex: 1, backgroundColor: token('grouped-bg') }}
     >
       <View style={{ flex: 1, paddingBottom: insets().bottom }}>
-        <SheetHeader title={tr('Backlinks')} onClose={props.close} />
+        <SheetHeader title={tr('Backlinks')} action={tr('Close')} onPress={props.close} />
         <Scroll
           style={{ flex: 1 }}
           contentStyle={{ paddingTop: 8, paddingBottom: spacing.sectionGap }}
