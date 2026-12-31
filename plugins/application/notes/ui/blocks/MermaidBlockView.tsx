@@ -22,7 +22,14 @@ import { Editor, type RichNodeViewProps } from 'nsh/base';
 import { Icon } from '../../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../../products/maka/workbench/app/locale';
 import { MermaidView } from '../../../../../products/maka/workbench/app/MermaidView';
-import { Button, FONT_SIZES, FONT_WEIGHTS, lookRadius, useResolvedTheme } from '@maka-agent/ui';
+import {
+  Button,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
+  resolveButtonRecipe,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 export interface MermaidBlockCallbacks {
   quoteDiagram?: (source: string) => void;
@@ -152,7 +159,12 @@ export function createMermaidBlockView(callbacks?: MermaidBlockCallbacks) {
                 style={{
                   ...caption(),
                   color: editing()
-                    ? theme().surfaces.group.foregrounds.accentText
+                    ? resolveButtonRecipe(theme(), {
+                        emphasis: 'quiet',
+                        size: 'sm',
+                        surface: 'group',
+                        selected: true,
+                      }).foregroundColor
                     : theme().surfaces.group.foregrounds.secondary,
                 }}
               >

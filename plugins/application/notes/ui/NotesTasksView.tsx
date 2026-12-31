@@ -29,6 +29,7 @@ import {
   PILL,
   Tooltip,
   lookRadius,
+  resolveButtonRecipe,
   resolveSurfaceStatusForeground,
   useResolvedTheme,
   type ResolvedTheme,
@@ -122,7 +123,7 @@ function chipStyle(theme: ResolvedTheme, active: boolean) {
     borderRadius: r(theme, PILL),
     borderWidth: theme.geometry.lineWidth,
     borderColor: active ? theme.colors.accent : theme.colors.lineSoft,
-    ...(active ? {} : { backgroundColor: theme.surfaces.group.background }),
+    ...(active ? {} : { backgroundColor: theme.surfaces.panel.states.quiet }),
     justifyContent: 'center' as const,
   };
 }
@@ -149,6 +150,8 @@ export function NotesTasksView(props: NotesTasksViewProps) {
     fontSize: FONT_SIZES.body,
     lineHeight: theme().terminal ? 16 : 24,
   });
+  const selectedQuietBtn = (surface: 'panel' | 'group') =>
+    resolveButtonRecipe(theme(), { emphasis: 'quiet', size: 'sm', surface, selected: true });
   const { store } = props;
   const completion = signal<TaskCompletionFilter>('open');
   const query = signal('');
@@ -729,7 +732,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                 <Text
                   style={{
                     ...caption(),
-                    color: theme().surfaces.group.foregrounds.accentText,
+                    color: selectedQuietBtn('group').foregroundColor,
                     fontWeight: FONT_WEIGHTS.medium,
                   }}
                 >
@@ -780,7 +783,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                       ...caption(),
                       color:
                         completion() === value
-                          ? theme().surfaces.group.foregrounds.accentText
+                          ? selectedQuietBtn('group').foregroundColor
                           : theme().surfaces.group.foregrounds.secondary,
                       fontWeight:
                         completion() === value ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
@@ -857,8 +860,8 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                           ...caption(),
                           fontSize: 11,
                           color: active()
-                            ? theme().surfaces.panel.foregrounds.accentText
-                            : theme().surfaces.group.foregrounds.secondary,
+                            ? selectedQuietBtn('panel').foregroundColor
+                            : theme().surfaces.panel.foregrounds.secondary,
                         }}
                       >
                         {formatPriorityLabel(opt().value)}
@@ -885,8 +888,8 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                           ...caption(),
                           fontSize: 11,
                           color: active()
-                            ? theme().surfaces.panel.foregrounds.accentText
-                            : theme().surfaces.group.foregrounds.secondary,
+                            ? selectedQuietBtn('panel').foregroundColor
+                            : theme().surfaces.panel.foregrounds.secondary,
                         }}
                       >
                         {`#${opt().value}`}
@@ -1002,7 +1005,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                 justifyContent: 'center',
               }}
             >
-              <Text style={{ ...caption(), color: theme().surfaces.group.foregrounds.accentText }}>
+              <Text style={{ ...caption(), color: selectedQuietBtn('group').foregroundColor }}>
                 {tr('Retry')}
               </Text>
             </Button>
@@ -1047,9 +1050,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                     justifyContent: 'center',
                   }}
                 >
-                  <Text
-                    style={{ ...caption(), color: theme().surfaces.panel.foregrounds.accentText }}
-                  >
+                  <Text style={{ ...caption(), color: selectedQuietBtn('panel').foregroundColor }}>
                     {tr('Clear filters')}
                   </Text>
                 </Button>

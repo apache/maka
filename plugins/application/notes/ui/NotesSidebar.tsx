@@ -796,9 +796,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                         height: 16,
                         paddingHorizontal: 5,
                         borderRadius: r(theme(), PILL),
-                        backgroundColor: item.selected()
-                          ? surfStates().selected
-                          : surfStates().quiet,
+                        backgroundColor: item.selected() ? 'transparent' : surfStates().quiet,
                         alignItems: 'center',
                         justifyContent: 'center',
                       }}
@@ -807,7 +805,9 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                         style={{
                           ...captionText(theme()),
                           fontSize: 10,
-                          color: item.selected() ? fg().accentText : fg().secondary,
+                          color: item.selected()
+                            ? selectedQuietBtn().foregroundColor
+                            : fg().secondary,
                         }}
                       >
                         {item.trailingText()}
@@ -900,12 +900,13 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
               <Icon
                 name={filtersExpanded() ? 'down' : 'right'}
                 size={10}
-                color={activeMetaCount() > 0 ? fg().accentText : fg().muted}
+                color={activeMetaCount() > 0 ? selectedQuietBtn().iconColor : fg().muted}
               />
               <Text
                 style={{
                   ...captionText(theme()),
-                  color: activeMetaCount() > 0 ? fg().accentText : fg().secondary,
+                  color:
+                    activeMetaCount() > 0 ? selectedQuietBtn().foregroundColor : fg().secondary,
                 }}
               >
                 {tr('Filters')}
@@ -914,7 +915,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                 <Text
                   style={{
                     ...captionText(theme()),
-                    color: fg().accentText,
+                    color: selectedQuietBtn().foregroundColor,
                     fontWeight: FONT_WEIGHTS.medium,
                   }}
                 >
@@ -963,7 +964,10 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                 <Text
                   style={{
                     ...captionText(theme()),
-                    color: filterState().sortBy !== 'updated' ? fg().accentText : fg().muted,
+                    color:
+                      filterState().sortBy !== 'updated'
+                        ? selectedQuietBtn().foregroundColor
+                        : fg().muted,
                   }}
                 >
                   {formatSortLabel(filterState().sortBy)}
@@ -1017,7 +1021,9 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                             <Text
                               style={{
                                 ...captionText(theme()),
-                                color: active() ? fg().accentText : fg().secondary,
+                                color: active()
+                                  ? selectedQuietBtn().foregroundColor
+                                  : fg().secondary,
                               }}
                             >
                               {formatNoteStatusLabel(opt().value)}
@@ -1073,7 +1079,9 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                             <Text
                               style={{
                                 ...captionText(theme()),
-                                color: active() ? fg().accentText : fg().secondary,
+                                color: active()
+                                  ? selectedQuietBtn().foregroundColor
+                                  : fg().secondary,
                               }}
                             >
                               {formatPriorityLabel(opt().value)}
@@ -1130,7 +1138,9 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                             <Text
                               style={{
                                 ...captionText(theme()),
-                                color: active() ? fg().accentText : fg().secondary,
+                                color: active()
+                                  ? selectedQuietBtn().foregroundColor
+                                  : fg().secondary,
                               }}
                             >
                               {`#${opt().value}`}
@@ -1453,7 +1463,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                           <Icon
                             name="note"
                             size={13}
-                            color={selected() ? fg().accentText : fg().muted}
+                            color={selected() ? selectedQuietBtn().iconColor : fg().muted}
                           />
                           <Text
                             style={[
@@ -1665,7 +1675,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                       <Icon
                         name="markdown"
                         size={13}
-                        color={selected() ? fg().accentText : fg().muted}
+                        color={selected() ? selectedQuietBtn().iconColor : fg().muted}
                       />
                       <Text
                         style={[

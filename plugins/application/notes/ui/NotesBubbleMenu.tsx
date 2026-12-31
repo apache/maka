@@ -118,7 +118,14 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
   });
   const fg = () => theme().surfaces.sheet.foregrounds;
   const primaryBtn = () =>
-    resolveButtonRecipe(theme(), { emphasis: 'primary', size: 'sm', surface: 'floating' });
+    resolveButtonRecipe(theme(), { emphasis: 'primary', size: 'sm', surface: 'sheet' });
+  const selectedQuietBtn = () =>
+    resolveButtonRecipe(theme(), {
+      emphasis: 'quiet',
+      size: 'sm',
+      surface: 'sheet',
+      selected: true,
+    });
 
   if (props.slashQuery() !== null && props.slashItems().length > 0) {
     return (
@@ -135,7 +142,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
             {(item, idx) => (
               <Button
                 emphasis="quiet"
-                surface="floating"
+                surface="sheet"
                 size="sm"
                 selected={idx() === props.slashIndex()}
                 accessibilityLabel={tr(item().label)}
@@ -151,7 +158,13 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
                   gap: 8,
                 }}
               >
-                <Icon name={item().icon} size={14} color={fg().accentText} />
+                <Icon
+                  name={item().icon}
+                  size={14}
+                  color={
+                    idx() === props.slashIndex() ? selectedQuietBtn().iconColor : fg().accentText
+                  }
+                />
                 <View style={{ flex: 1, minWidth: 0 }}>
                   <Text
                     style={{
@@ -189,7 +202,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
             {(item, idx) => (
               <Button
                 emphasis="quiet"
-                surface="floating"
+                surface="sheet"
                 size="sm"
                 selected={idx() === props.wikiIndex()}
                 accessibilityLabel={tr('Link to {title}', { title: item().title })}
@@ -205,7 +218,13 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
                   gap: 8,
                 }}
               >
-                <Icon name={item().isNew ? 'plus' : 'link'} size={13} color={fg().accentText} />
+                <Icon
+                  name={item().isNew ? 'plus' : 'link'}
+                  size={13}
+                  color={
+                    idx() === props.wikiIndex() ? selectedQuietBtn().iconColor : fg().accentText
+                  }
+                />
                 <View style={{ flex: 1, minWidth: 0 }}>
                   <Text
                     style={[
@@ -255,7 +274,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
           </Text>
           <Button
             emphasis="primary"
-            surface="floating"
+            surface="sheet"
             size="sm"
             testID="notes-inline-link-open"
             accessibilityLabel={tr('Open link')}
@@ -324,7 +343,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
               {(candidate) => (
                 <Button
                   emphasis="quiet"
-                  surface="floating"
+                  surface="sheet"
                   size="sm"
                   accessibilityLabel={tr('Open linked page {title}', { title: candidate().title })}
                   onPress={() => props.onSelectAmbiguousCandidate?.(candidate())}
@@ -414,7 +433,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
         {exists || canCreate ? (
           <Button
             emphasis={exists ? 'primary' : 'quiet'}
-            surface="floating"
+            surface="sheet"
             size="sm"
             selected={!exists}
             testID={exists ? 'notes-inline-link-open' : 'notes-inline-link-create'}
@@ -438,7 +457,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
             <Text
               style={{
                 ...caption(),
-                color: exists ? primaryBtn().foregroundColor : fg().accentText,
+                color: exists ? primaryBtn().foregroundColor : selectedQuietBtn().foregroundColor,
                 fontWeight: FONT_WEIGHTS.semibold,
               }}
             >
@@ -496,7 +515,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
         />
         <Button
           emphasis="primary"
-          surface="floating"
+          surface="sheet"
           size="sm"
           accessibilityLabel={tr('Send')}
           onPress={props.onSubmitAsk}
@@ -522,7 +541,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
         </Button>
         <Button
           emphasis="quiet"
-          surface="floating"
+          surface="sheet"
           size="sm"
           accessibilityLabel={tr('Close')}
           onPress={props.onCancelAsk}
@@ -555,7 +574,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
     >
       <Button
         emphasis="quiet"
-        surface="floating"
+        surface="sheet"
         size="sm"
         selected={active('bold')}
         accessibilityLabel={tr('Bold')}
@@ -565,7 +584,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
         <Text
           style={{
             ...caption(),
-            color: active('bold') ? fg().accentText : fg().text,
+            color: active('bold') ? selectedQuietBtn().foregroundColor : fg().text,
             fontWeight: FONT_WEIGHTS.bold,
           }}
         >
@@ -574,7 +593,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
       </Button>
       <Button
         emphasis="quiet"
-        surface="floating"
+        surface="sheet"
         size="sm"
         selected={active('italic')}
         accessibilityLabel={tr('Italic')}
@@ -584,7 +603,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
         <Text
           style={{
             ...caption(),
-            color: active('italic') ? fg().accentText : fg().text,
+            color: active('italic') ? selectedQuietBtn().foregroundColor : fg().text,
             fontStyle: 'italic',
           }}
         >
@@ -593,7 +612,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
       </Button>
       <Button
         emphasis="quiet"
-        surface="floating"
+        surface="sheet"
         size="sm"
         selected={active('strike')}
         accessibilityLabel={tr('Strikethrough')}
@@ -603,7 +622,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
         <Text
           style={{
             ...caption(),
-            color: active('strike') ? fg().accentText : fg().text,
+            color: active('strike') ? selectedQuietBtn().foregroundColor : fg().text,
             textDecorationLine: 'line-through',
           }}
         >
@@ -612,28 +631,36 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
       </Button>
       <Button
         emphasis="quiet"
-        surface="floating"
+        surface="sheet"
         size="sm"
         selected={active('code')}
         accessibilityLabel={tr('Inline code')}
         onPress={() => props.editor.run(toggleMark('code'))}
         style={formatBtnStyle()}
       >
-        <Icon name="code" size={14} color={active('code') ? fg().accentText : fg().text} />
+        <Icon
+          name="code"
+          size={14}
+          color={active('code') ? selectedQuietBtn().iconColor : fg().text}
+        />
       </Button>
       <If
         when={props.linkEditing()}
         else={
           <Button
             emphasis="quiet"
-            surface="floating"
+            surface="sheet"
             size="sm"
             selected={active('link')}
             accessibilityLabel={tr('Add or edit link')}
             onPress={props.onStartLinkEdit}
             style={formatBtnStyle()}
           >
-            <Icon name="link" size={13} color={active('link') ? fg().accentText : fg().text} />
+            <Icon
+              name="link"
+              size={13}
+              color={active('link') ? selectedQuietBtn().iconColor : fg().text}
+            />
           </Button>
         }
       >
@@ -664,7 +691,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
       />
       <Button
         emphasis="quiet"
-        surface="floating"
+        surface="sheet"
         size="sm"
         selected={active('heading', { level: 1 })}
         accessibilityLabel={tr('Heading 1')}
@@ -674,7 +701,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
         <Text
           style={{
             ...caption(),
-            color: active('heading', { level: 1 }) ? fg().accentText : fg().text,
+            color: active('heading', { level: 1 }) ? selectedQuietBtn().foregroundColor : fg().text,
             fontWeight: FONT_WEIGHTS.semibold,
           }}
         >
@@ -683,7 +710,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
       </Button>
       <Button
         emphasis="quiet"
-        surface="floating"
+        surface="sheet"
         size="sm"
         selected={active('heading', { level: 2 })}
         accessibilityLabel={tr('Heading 2')}
@@ -693,7 +720,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
         <Text
           style={{
             ...caption(),
-            color: active('heading', { level: 2 }) ? fg().accentText : fg().text,
+            color: active('heading', { level: 2 }) ? selectedQuietBtn().foregroundColor : fg().text,
             fontWeight: FONT_WEIGHTS.semibold,
           }}
         >
@@ -702,7 +729,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
       </Button>
       <Button
         emphasis="quiet"
-        surface="floating"
+        surface="sheet"
         size="sm"
         selected={active('heading', { level: 3 })}
         accessibilityLabel={tr('Heading 3')}
@@ -712,7 +739,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
         <Text
           style={{
             ...caption(),
-            color: active('heading', { level: 3 }) ? fg().accentText : fg().text,
+            color: active('heading', { level: 3 }) ? selectedQuietBtn().foregroundColor : fg().text,
             fontWeight: FONT_WEIGHTS.semibold,
           }}
         >
@@ -729,7 +756,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
       />
       <Button
         emphasis="quiet"
-        surface="floating"
+        surface="sheet"
         size="sm"
         accessibilityLabel={tr('Quote to Session')}
         tooltip={<Tooltip content={tr('Quote to Session · ⌘L')} />}
@@ -753,7 +780,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
       </Button>
       <Button
         emphasis="quiet"
-        surface="floating"
+        surface="sheet"
         size="sm"
         selected
         accessibilityLabel={tr('Ask Agent')}
@@ -771,8 +798,14 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
           gap: 4,
         }}
       >
-        <Icon name="ask" size={14} color={fg().accentText} />
-        <Text style={{ ...caption(), color: fg().accentText, fontWeight: FONT_WEIGHTS.medium }}>
+        <Icon name="ask" size={14} color={selectedQuietBtn().iconColor} />
+        <Text
+          style={{
+            ...caption(),
+            color: selectedQuietBtn().foregroundColor,
+            fontWeight: FONT_WEIGHTS.medium,
+          }}
+        >
           {tr('Ask Agent')}
         </Text>
       </Button>

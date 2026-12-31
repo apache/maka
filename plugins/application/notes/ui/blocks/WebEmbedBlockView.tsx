@@ -26,6 +26,7 @@ import {
   FONT_SIZES,
   FONT_WEIGHTS,
   lookRadius,
+  resolveButtonRecipe,
   resolveSurfaceStatusForeground,
   useResolvedTheme,
 } from '@maka-agent/ui';
@@ -185,7 +186,12 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
                       style={{
                         ...caption(),
                         color: live()
-                          ? theme().surfaces.group.foregrounds.accentText
+                          ? resolveButtonRecipe(theme(), {
+                              emphasis: 'quiet',
+                              size: 'sm',
+                              surface: 'group',
+                              selected: true,
+                            }).foregroundColor
                           : theme().surfaces.group.foregrounds.secondary,
                       }}
                     >

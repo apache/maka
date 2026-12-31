@@ -1073,27 +1073,30 @@ test('PR 9 Wave 5 contrast matrix holds across all 36 themes + Paper Light dark 
       `${label}: sheet accentText contrast below ${minText}`,
     );
 
-    // 2. NotesFullscreenSidebar / NotesOutlinePanel canvas-surface text & selected quiet button recipe
+    // 2. Selected quiet button recipes across all migrated surfaces (NotesSidebar, NotesBubbleMenu, NotesTasksView, NotesStageView, NotesStorageView, Live Blocks)
     const canvasBg = theme.surfaces.canvas.background;
-    const canvasSelectedBtn = resolveButtonRecipe(theme, {
-      emphasis: 'quiet',
-      size: 'sm',
-      surface: 'canvas',
-      selected: true,
-    });
-    const canvasSelectedBg = resolveOpaqueLayer(canvasSelectedBtn.backgroundColor, canvasBg);
     assert.ok(
       contrast(theme.surfaces.canvas.foregrounds.text, canvasBg) >= minText,
       `${label}: canvas text contrast below ${minText}`,
     );
-    assert.ok(
-      contrast(canvasSelectedBtn.foregroundColor, canvasSelectedBg) >= minText,
-      `${label}: canvas selected button foreground contrast below ${minText}`,
-    );
-    assert.ok(
-      contrast(canvasSelectedBtn.iconColor, canvasSelectedBg) >= minText,
-      `${label}: canvas selected button icon contrast below ${minText}`,
-    );
+    for (const surface of ['canvas', 'panel', 'group', 'sheet', 'floating']) {
+      const hostBg = theme.surfaces[surface].background;
+      const selectedQuiet = resolveButtonRecipe(theme, {
+        emphasis: 'quiet',
+        size: 'sm',
+        surface,
+        selected: true,
+      });
+      const selectedBg = resolveOpaqueLayer(selectedQuiet.backgroundColor, hostBg);
+      assert.ok(
+        contrast(selectedQuiet.foregroundColor, selectedBg) >= minText,
+        `${label}: ${surface} selected quiet button foreground contrast below ${minText}`,
+      );
+      assert.ok(
+        contrast(selectedQuiet.iconColor, selectedBg) >= minText,
+        `${label}: ${surface} selected quiet button icon contrast below ${minText}`,
+      );
+    }
 
     // 3. web-nsh App compact Back button (subtle on canvas) & authError danger text on group
     const backBtn = resolveButtonRecipe(theme, {

@@ -2742,6 +2742,8 @@ export function NotesStageView(props: {
     resolveButtonRecipe(theme(), { emphasis: 'primary', size: 'sm', surface: 'panel' });
   const primaryGroupBtn = () =>
     resolveButtonRecipe(theme(), { emphasis: 'primary', size: 'sm', surface: 'group' });
+  const selectedQuietBtn = (surface: 'panel' | 'group' | 'floating') =>
+    resolveButtonRecipe(theme(), { emphasis: 'quiet', size: 'sm', surface, selected: true });
   const dangerFloatingBtn = () =>
     resolveButtonRecipe(theme(), {
       emphasis: 'primary',
@@ -2824,7 +2826,13 @@ export function NotesStageView(props: {
                           : 'note'
                     }
                     size={14}
-                    color={stageMode() === 'tasks' ? pFg().accentText : pFg().secondary}
+                    color={
+                      switcherOpen()
+                        ? selectedQuietBtn('panel').iconColor
+                        : stageMode() === 'tasks'
+                          ? pFg().accentText
+                          : pFg().secondary
+                    }
                   />
                   <Text
                     style={[
@@ -2928,14 +2936,19 @@ export function NotesStageView(props: {
             <Icon
               name="statusSuccess"
               size={13}
-              color={stageMode() === 'tasks' ? pFg().accentText : pFg().secondary}
+              color={
+                stageMode() === 'tasks' ? selectedQuietBtn('panel').iconColor : pFg().secondary
+              }
             />
             <If when={visibleOpenTaskCount() > 0}>
               <Text
                 style={{
                   ...caption(),
                   fontSize: 10,
-                  color: stageMode() === 'tasks' ? pFg().accentText : pFg().muted,
+                  color:
+                    stageMode() === 'tasks'
+                      ? selectedQuietBtn('panel').foregroundColor
+                      : pFg().muted,
                 }}
               >
                 {String(visibleOpenTaskCount())}
@@ -2988,8 +3001,23 @@ export function NotesStageView(props: {
                   gap: 3,
                 }}
               >
-                <Icon name="link" size={11} color={pFg().accentText} />
-                <Text style={{ ...caption(), color: pFg().secondary }}>{totalLinksCount()}</Text>
+                <Icon
+                  name="link"
+                  size={11}
+                  color={
+                    linksPopoverOpen() ? selectedQuietBtn('panel').iconColor : pFg().accentText
+                  }
+                />
+                <Text
+                  style={{
+                    ...caption(),
+                    color: linksPopoverOpen()
+                      ? selectedQuietBtn('panel').foregroundColor
+                      : pFg().secondary,
+                  }}
+                >
+                  {totalLinksCount()}
+                </Text>
               </Button>
             }
           >
@@ -3239,7 +3267,7 @@ export function NotesStageView(props: {
               <Icon
                 name="queue"
                 size={14}
-                color={outlineOpen() ? pFg().accentText : pFg().secondary}
+                color={outlineOpen() ? selectedQuietBtn('panel').iconColor : pFg().secondary}
               />
             </Button>
           </If>
@@ -3265,7 +3293,11 @@ export function NotesStageView(props: {
               justifyContent: 'center',
             }}
           >
-            <Icon name="search" size={14} color={findOpen() ? pFg().accentText : pFg().secondary} />
+            <Icon
+              name="search"
+              size={14}
+              color={findOpen() ? selectedQuietBtn('panel').iconColor : pFg().secondary}
+            />
           </Button>
         </If>
 
@@ -3295,7 +3327,11 @@ export function NotesStageView(props: {
               justifyContent: 'center',
             }}
           >
-            <Icon name="code" size={14} color={sourceMode() ? pFg().accentText : pFg().secondary} />
+            <Icon
+              name="code"
+              size={14}
+              color={sourceMode() ? selectedQuietBtn('panel').iconColor : pFg().secondary}
+            />
           </Button>
         </If>
 
@@ -3432,7 +3468,11 @@ export function NotesStageView(props: {
                   justifyContent: 'center',
                 }}
               >
-                <Icon name="send" size={14} color={pFg().accentText} />
+                <Icon
+                  name="send"
+                  size={14}
+                  color={sendMenuOpen() ? selectedQuietBtn('panel').iconColor : pFg().accentText}
+                />
               </Button>
             }
           >
@@ -3882,11 +3922,11 @@ export function NotesStageView(props: {
                         gap: 6,
                       }}
                     >
-                      <Icon name="note" size={12} color={gFg().accentText} />
+                      <Icon name="note" size={12} color={selectedQuietBtn('group').iconColor} />
                       <Text
                         style={{
                           ...caption(),
-                          color: gFg().text,
+                          color: selectedQuietBtn('group').foregroundColor,
                           fontWeight: FONT_WEIGHTS.medium,
                         }}
                       >
@@ -4029,14 +4069,20 @@ export function NotesStageView(props: {
                           <Text
                             style={{
                               ...caption(),
-                              color: active() ? fFg().accentText : fFg().text,
+                              color: active()
+                                ? selectedQuietBtn('floating').foregroundColor
+                                : fFg().text,
                               fontWeight: active() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
                             }}
                           >
                             {formatNoteStatusLabel(statusOption())}
                           </Text>
                           <If when={active()}>
-                            <Icon name="check" size={12} color={fFg().accentText} />
+                            <Icon
+                              name="check"
+                              size={12}
+                              color={selectedQuietBtn('floating').iconColor}
+                            />
                           </If>
                         </Button>
                       );

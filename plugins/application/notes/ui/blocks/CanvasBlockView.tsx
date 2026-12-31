@@ -29,7 +29,13 @@ import {
 import { Input, type RichNodeViewProps } from 'nsh/base';
 import { Icon } from '../../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../../products/maka/workbench/app/locale';
-import { Button, FONT_SIZES, lookRadius, useResolvedTheme } from '@maka-agent/ui';
+import {
+  Button,
+  FONT_SIZES,
+  lookRadius,
+  resolveButtonRecipe,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import type { CanvasStroke } from '../markdownCodec';
 
 const PALETTE = ['#3B82F6', '#10B981', '#F59E0B', '#EF4444', '#8B5CF6', '#94A3B8'] as const;
@@ -392,7 +398,12 @@ export function createCanvasBlockView(callbacks?: CanvasBlockCallbacks) {
                       size={12}
                       color={
                         active()
-                          ? theme().surfaces.group.foregrounds.accentText
+                          ? resolveButtonRecipe(theme(), {
+                              emphasis: 'quiet',
+                              size: 'sm',
+                              surface: 'group',
+                              selected: true,
+                            }).iconColor
                           : theme().surfaces.group.foregrounds.secondary
                       }
                     />

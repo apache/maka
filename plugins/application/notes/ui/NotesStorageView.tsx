@@ -325,6 +325,13 @@ export function NotesStorageView(props: {
   });
   const primaryCheckBtn = () =>
     resolveButtonRecipe(theme(), { emphasis: 'primary', size: 'sm', surface: 'panel' });
+  const selectedQuietBtn = () =>
+    resolveButtonRecipe(theme(), {
+      emphasis: 'quiet',
+      size: 'sm',
+      surface: 'panel',
+      selected: true,
+    });
 
   const filters: readonly { id: AssetFilter; label: () => string }[] = [
     { id: 'all', label: () => tr('All ({count})', { count: stats().all }) },
@@ -440,7 +447,7 @@ export function NotesStorageView(props: {
                         ...caption(),
                         fontWeight: active() ? FONT_WEIGHTS.semibold : FONT_WEIGHTS.regular,
                         color: active()
-                          ? theme().surfaces.panel.foregrounds.accentText
+                          ? selectedQuietBtn().foregroundColor
                           : theme().surfaces.panel.foregrounds.muted,
                       }}
                     >
