@@ -24,7 +24,10 @@ import type {
   SettingsModelChoice,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { BrandIcon } from './BrandIcon';
-import { resolveLocalDictationPolishAction } from './builtinLocalModelsCore';
+import {
+  resolveBuiltinLocalPolishNoticeKind,
+  resolveLocalDictationPolishAction,
+} from './builtinLocalModelsCore';
 import { DictationMicrophoneSelect } from './DictationMicrophoneSelect';
 import {
   dictationPreferences as dictation,
@@ -829,11 +832,15 @@ export function DictationSettings(props: {
       };
     }
     if (target.isBuiltinLocal) {
+      const noticeKind = resolveBuiltinLocalPolishNoticeKind(localAction);
       return {
         tone: 'info',
-        message: tr(
-          'Audio and transcript polishing both run locally on this device. Nothing leaves your machine.',
-        ),
+        message:
+          noticeKind === 'skipped_raw_fallback'
+            ? tr('No polish model is available yet. Raw transcripts will be kept as-is.')
+            : tr(
+                'Audio and transcript polishing both run locally on this device. Nothing leaves your machine.',
+              ),
         action: resolvedAction,
       };
     }

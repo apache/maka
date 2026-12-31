@@ -32,6 +32,7 @@ import {
   QWEN3_0_6B_Q4KM_ASSET_ID,
   QWEN3_1_7B_Q4KM_ASSET_ID,
   QWEN3_4B_Q4KM_ASSET_ID,
+  resolveBuiltinLocalPolishNoticeKind,
   resolveLocalDictationPolishAction,
   resolveLocalLlmAcceleration,
 } from '../app/builtinLocalModelsCore.ts';
@@ -499,16 +500,28 @@ test('pickRecommendedInstalledBuiltinModel and resolveLocalDictationPolishAction
       displayName: 'Qwen3 0.6B (Fast)',
     },
   );
-  assert.deepEqual(
-    resolveLocalDictationPolishAction({
-      isLocalMode: true,
-      polishEnabled: true,
-      polishTarget: builtin4bTarget,
-      voiceAssetsStatus: cpuOnlyWith4bAnd17b,
-      isFollowingDefault: true,
-    }),
-    { kind: 'download_local' },
+  const cpuDefault4bMissingFastAction = resolveLocalDictationPolishAction({
+    isLocalMode: true,
+    polishEnabled: true,
+    polishTarget: builtin4bTarget,
+    voiceAssetsStatus: cpuOnlyWith4bAnd17b,
+    isFollowingDefault: true,
+  });
+  assert.deepEqual(cpuDefault4bMissingFastAction, { kind: 'download_local' });
+  assert.equal(
+    resolveBuiltinLocalPolishNoticeKind(cpuDefault4bMissingFastAction),
+    'skipped_raw_fallback',
   );
+  assert.equal(
+    resolveBuiltinLocalPolishNoticeKind({
+      kind: 'use_installed',
+      connectionId: 'conn-local-1',
+      modelId: QWEN3_0_6B_Q4KM_ASSET_ID,
+      displayName: 'Qwen3 0.6B (Fast)',
+    }),
+    'running_locally',
+  );
+  assert.equal(resolveBuiltinLocalPolishNoticeKind(null), 'running_locally');
   assert.equal(
     resolveLocalDictationPolishAction({
       isLocalMode: true,

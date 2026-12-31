@@ -155,6 +155,19 @@ export type LocalDictationPolishAction =
       kind: 'download_local';
     };
 
+export type BuiltinLocalPolishNoticeKind = 'running_locally' | 'skipped_raw_fallback';
+
+/**
+ * Determine whether an active built-in local polish target will polish locally
+ * or fall back to keeping raw transcripts as-is (e.g., CPU-only follow-default
+ * on an unsuitable tier like 4B when no fast tier is installed).
+ */
+export function resolveBuiltinLocalPolishNoticeKind(
+  localAction: LocalDictationPolishAction | null,
+): BuiltinLocalPolishNoticeKind {
+  return localAction?.kind === 'download_local' ? 'skipped_raw_fallback' : 'running_locally';
+}
+
 /**
  * Whether a built-in local LLM tier can reliably finish on-device dictation
  * polishing within the 12s local timeout on the detected hardware backend.
