@@ -18,14 +18,35 @@
  */
 
 declare module 'nsh-extra' {
+  export type SpeechErrorCode =
+    | 'not-allowed'
+    | 'no-speech'
+    | 'audio-capture'
+    | 'network'
+    | 'language-not-supported'
+    | 'model-unavailable'
+    | 'unavailable'
+    | 'failed';
+
+  export interface SpeechOptions {
+    lang?: string;
+    interim?: boolean;
+  }
+
   export interface SpeechSession {
     on(event: 'start', listener: () => void): () => void;
     on(event: 'result', listener: (result: { text: string; isFinal: boolean }) => void): () => void;
-    on(event: 'end', listener: (end: { text: string; error?: string }) => void): () => void;
+    on(
+      event: 'end',
+      listener: (end: { text: string; error?: SpeechErrorCode | string }) => void,
+    ): () => void;
     stop(): void;
     abort(): void;
   }
-  export const Speech: { start(): SpeechSession };
+  export const Speech: {
+    available?(): Promise<boolean>;
+    start(options?: SpeechOptions): SpeechSession;
+  };
 }
 
 declare module 'maka/ios' {

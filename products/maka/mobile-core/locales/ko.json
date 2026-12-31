@@ -1449,5 +1449,14 @@
   "Mute notifications": "알림 음소거",
   "Muted": "음소거됨",
   "{count} unread": "{count}개 안 읽음",
-  "No models were discovered from this endpoint. You can add a model manually.": "이 엔드포인트에서 모델을 자동으로 찾지 못했습니다. 모델을 수동으로 추가할 수 있습니다."
+  "No models were discovered from this endpoint. You can add a model manually.": "이 엔드포인트에서 모델을 자동으로 찾지 못했습니다. 모델을 수동으로 추가할 수 있습니다.",
+  "This Device": "이 기기",
+  "Dictation Language": "받아쓰기 언어",
+  "Polishing dictation…": "받아쓰기 다듬는 중…",
+  "Allow microphone access in Android Settings to dictate.": "받아쓰기를 사용하려면 Android 설정에서 마이크 접근을 허용하세요.",
+  "Offline speech pack is not downloaded. Download this language in iOS Settings.": "오프라인 음성 팩이 다운로드되지 않았습니다. iOS 설정에서 이 언어를 다운로드하세요.",
+  "Offline speech pack is not downloaded. Download this language in Android speech settings.": "오프라인 음성 팩이 다운로드되지 않았습니다. Android 음성 설정에서 이 언어를 다운로드하세요.",
+  "This language is not supported for on-device dictation. Try switching Dictation Language in Settings.": "이 언어는 기기 내 받아쓰기를 지원하지 않습니다. 설정에서 받아쓰기 언어를 변경해 보세요.",
+  "Network error during dictation. Check your connection or download the offline speech pack.": "받아쓰기 중 네트워크 오류가 발생했습니다. 연결을 확인하거나 오프라인 음성 팩을 다운로드하세요.",
+  "Speech recognition service is unavailable on this device. Install or enable a system speech service.": "이 기기에서 음성 인식 서비스를 사용할 수 없습니다. 시스템 음성 서비스를 설치하거나 활성화하세요."
 }

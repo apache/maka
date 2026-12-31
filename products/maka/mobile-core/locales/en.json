@@ -1449,5 +1449,14 @@
   "Mute notifications": "Mute notifications",
   "Muted": "Muted",
   "{count} unread": "{count} unread",
-  "No models were discovered from this endpoint. You can add a model manually.": "No models were discovered from this endpoint. You can add a model manually."
+  "No models were discovered from this endpoint. You can add a model manually.": "No models were discovered from this endpoint. You can add a model manually.",
+  "This Device": "This Device",
+  "Dictation Language": "Dictation Language",
+  "Polishing dictation…": "Polishing dictation…",
+  "Allow microphone access in Android Settings to dictate.": "Allow microphone access in Android Settings to dictate.",
+  "Offline speech pack is not downloaded. Download this language in iOS Settings.": "Offline speech pack is not downloaded. Download this language in iOS Settings.",
+  "Offline speech pack is not downloaded. Download this language in Android speech settings.": "Offline speech pack is not downloaded. Download this language in Android speech settings.",
+  "This language is not supported for on-device dictation. Try switching Dictation Language in Settings.": "This language is not supported for on-device dictation. Try switching Dictation Language in Settings.",
+  "Network error during dictation. Check your connection or download the offline speech pack.": "Network error during dictation. Check your connection or download the offline speech pack.",
+  "Speech recognition service is unavailable on this device. Install or enable a system speech service.": "Speech recognition service is unavailable on this device. Install or enable a system speech service."
 }

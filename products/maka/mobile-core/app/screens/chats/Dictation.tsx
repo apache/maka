@@ -21,8 +21,9 @@ import {
   computed,
   createMotion,
   effect,
-  reduceMotion,
   lifecycle,
+  platform,
+  reduceMotion,
   signal,
   Text,
   token,
@@ -31,8 +32,20 @@ import {
 } from 'nsh';
 import { Speech, type SpeechSession } from 'nsh-extra';
 import { iosDictation } from 'maka/ios';
-import { dictationSource } from '../../state/dictation';
-import { tr } from '../../locale';
+import { languagePreference, tr } from '../../locale';
+import {
+  cachedHostDictationPolicy,
+  canAttemptHostPolish,
+  dictationSource,
+  polishMobileDictation,
+  prefetchHostDictationPolicy,
+} from '../../state/dictation';
+import {
+  buildSpeechStartOptions,
+  dictationErrorKey,
+  resolveDictationLang,
+} from '../../state/dictationPolicy';
+import { dictationLanguagePreference } from '../../state/preferences';
 import { motion, type } from '../../theme/tokens';
 import { Icon } from '../../ui';
 
@@ -45,7 +58,17 @@ type Recording =
       generation: number;
       text: string;
       cloud: boolean;
+    }
+  | {
+      phase: 'polishing';
+      generation: number;
+      text: string;
+      cloud: boolean;
     };
+
+function isCurrentSession(current: Recording | null, session: Session): boolean {
+  return Boolean(current && 'session' in current && current.session === session);
+}
 
 export function createDictation(
   rootId: string,
@@ -57,11 +80,12 @@ export function createDictation(
   function cancel() {
     const current = recording();
     recording.set(null);
-    current?.session?.abort();
+    if (current && 'session' in current) current.session?.abort();
   }
   const owner = computed(() => (lifecycle() === 'background' ? undefined : generation()));
   effect(() => {
-    owner();
+    const id = owner();
+    if (id !== undefined) prefetchHostDictationPolicy(rootId, id);
     return cancel;
   });
 
@@ -72,6 +96,32 @@ export function createDictation(
       untracked(cancel);
     }
   });
+
+  async function completeTranscript(id: number, rawText: string, cloud: boolean) {
+    const trimmed = rawText.trim();
+    if (!trimmed) {
+      recording.set(null);
+      report(tr('No speech detected.'));
+      return;
+    }
+    if (!canAttemptHostPolish(rootId, id, trimmed)) {
+      recording.set(null);
+      append(trimmed);
+      return;
+    }
+    const polishing: Recording = {
+      phase: 'polishing',
+      generation: id,
+      text: trimmed,
+      cloud,
+    };
+    recording.set(polishing);
+    const finalText = await polishMobileDictation(rootId, id, trimmed);
+    if (recording() !== polishing) return;
+    recording.set(null);
+    if (owner() !== id) return;
+    append(finalText);
+  }
 
   async function start() {
     const id = owner();
@@ -107,7 +157,8 @@ export function createDictation(
         text = (await opened.run(() => listen(opened, true))).trim();
       } catch (cause) {
         const current = recording();
-        if (!current || (session ? current.session !== session : current !== pending)) return;
+        if (!current || (session ? !isCurrentSession(current, session) : current !== pending))
+          return;
         recording.set(null);
         if (owner() !== id) return;
         const error = cause instanceof Error ? cause.message : String(cause);
@@ -120,42 +171,49 @@ export function createDictation(
         else report(tr('Dictation stopped. Try again.'));
         return;
       }
-      if (recording()?.session !== session) return;
+      if (!isCurrentSession(recording(), session)) return;
       if (owner() !== id) return cancel();
-      recording.set(null);
-      if (text) append(text);
-      else report(tr('No speech detected.'));
+      await completeTranscript(id, text, true);
       return;
     }
+
+    const lang = resolveDictationLang({
+      preference: dictationLanguagePreference(),
+      hostLanguage: cachedHostDictationPolicy(rootId, id)?.language,
+      appLanguage: languagePreference(),
+    });
+    const startOptions = buildSpeechStartOptions(lang);
     let session: SpeechSession;
     try {
-      session = Speech.start();
+      session = startOptions ? Speech.start(startOptions) : Speech.start();
     } catch {
       recording.set(null);
-      report(tr('On-device dictation is unavailable. You can still type.'));
+      report(tr(dictationErrorKey('unavailable', platform.os)));
       return;
     }
     recording.set({ session, phase: 'starting' });
     session.on('start', () => listen(session, false));
     session.on('result', ({ text }) => {
       const current = recording();
-      if (current?.session === session && current.phase !== 'starting')
+      if (
+        current &&
+        (current.phase === 'listening' || current.phase === 'finishing') &&
+        current.session === session
+      ) {
         recording.set({ ...current, text });
+      }
     });
     session.on('end', ({ text, error }) => {
-      if (recording()?.session !== session) return;
-      recording.set(null);
-      if (owner() !== id) return;
-      if (error === 'not-allowed') {
-        report(tr('Allow microphone and speech recognition access in iOS Settings to dictate.'));
-      } else if (error === 'no-speech' || (!error && !text.trim())) {
-        report(tr('No speech detected.'));
-      } else if (error === 'audio-capture' || error === 'failed') {
-        report(tr('Dictation stopped. Try again.'));
-      } else if (error) {
-        report(tr('On-device dictation is unavailable. You can still type.'));
+      if (!isCurrentSession(recording(), session)) return;
+      if (owner() !== id) {
+        recording.set(null);
+        return;
+      }
+      if (error) {
+        recording.set(null);
+        report(tr(dictationErrorKey(error, platform.os)));
       } else {
-        append(text.trim());
+        void completeTranscript(id, text, false);
       }
     });
   }
@@ -174,6 +232,7 @@ export function createDictation(
 
 function status(current: Recording) {
   if (current.phase === 'starting') return tr('Starting dictation…');
+  if (current.phase === 'polishing') return tr('Polishing dictation…');
   if (current.phase === 'finishing')
     return current.cloud ? tr('Transcribing with DeepSeek…') : tr('Finishing dictation…');
   return current.cloud ? tr('Recording for DeepSeek…') : tr('Listening…');

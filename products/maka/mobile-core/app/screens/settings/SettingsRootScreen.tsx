@@ -33,11 +33,16 @@ import {
 } from '../../state/hostPool';
 import {
   appearancePreference,
+  dictationLanguagePreference,
   hapticsEnabled,
+  hapticSelection,
   saveAppearancePreference,
+  saveDictationLanguagePreference,
   saveHapticsEnabled,
   type AppearancePreference,
+  type DictationLanguagePreference,
 } from '../../state/preferences';
+import { isDictationLanguagePreference } from '../../state/dictationPolicy';
 import {
   connectionCatalog,
   modelConnectionLabels,
@@ -71,6 +76,17 @@ function appearanceLabel(pref: AppearancePreference): string {
       return tr('Dark');
     default:
       return tr('System');
+  }
+}
+
+function dictationLanguageLabel(pref: DictationLanguagePreference): string {
+  switch (pref) {
+    case 'zh-CN':
+      return '简体中文';
+    case 'en-US':
+      return 'English';
+    default:
+      return tr('Automatic');
   }
 }
 
@@ -160,6 +176,20 @@ export function SettingsRootScreen(props: {
     ];
   };
 
+  const dictationLanguageMenuItems = (): MenuButtonItem[] => {
+    const current = dictationLanguagePreference();
+    return [
+      {
+        id: 'auto',
+        label: tr('Automatic (System)'),
+        checked: current === 'auto',
+        singleSelection: true,
+      },
+      { id: 'zh-CN', label: '简体中文', checked: current === 'zh-CN', singleSelection: true },
+      { id: 'en-US', label: 'English', checked: current === 'en-US', singleSelection: true },
+    ];
+  };
+
   return (
     <NavPage
       style={{ flex: 1 }}
@@ -229,7 +259,7 @@ export function SettingsRootScreen(props: {
             />
           </InsetGroup>
 
-          <InsetGroup header={tr('This iPhone')}>
+          <InsetGroup header={platform.os === 'ios' ? tr('This iPhone') : tr('This Device')}>
             <If when={platform.os === 'ios'}>
               <GroupRow
                 leading={
@@ -254,6 +284,30 @@ export function SettingsRootScreen(props: {
                 }
                 title={tr('Language')}
                 value={currentLanguageDisplayName()}
+                chevron
+                divider
+              />
+            </MenuButton>
+
+            <MenuButton
+              accessibilityLabel={tr('Dictation Language')}
+              title={tr('Dictation Language')}
+              items={dictationLanguageMenuItems()}
+              onSelect={({ id }) => {
+                if (isDictationLanguagePreference(id)) {
+                  const previous = dictationLanguagePreference();
+                  void saveDictationLanguagePreference(id).then(() => {
+                    hapticSelection(previous, id);
+                  });
+                }
+              }}
+            >
+              <GroupRow
+                leading={
+                  <IconBadge name="mic" background={token('primary')} size={28} iconSize={16} />
+                }
+                title={tr('Dictation Language')}
+                value={dictationLanguageLabel(dictationLanguagePreference())}
                 chevron
                 divider
               />

@@ -1449,5 +1449,14 @@
   "Mute notifications": "Benachrichtigungen stummschalten",
   "Muted": "Stumm",
   "{count} unread": "{count} ungelesen",
-  "No models were discovered from this endpoint. You can add a model manually.": "Von diesem Endpunkt wurden keine Modelle automatisch erkannt. Du kannst ein Modell manuell hinzufügen."
+  "No models were discovered from this endpoint. You can add a model manually.": "Von diesem Endpunkt wurden keine Modelle automatisch erkannt. Du kannst ein Modell manuell hinzufügen.",
+  "This Device": "Dieses Gerät",
+  "Dictation Language": "Diktiersprache",
+  "Polishing dictation…": "Diktat wird verfeinert…",
+  "Allow microphone access in Android Settings to dictate.": "Erlaube den Mikrofonzugriff in den Android-Einstellungen, um zu diktieren.",
+  "Offline speech pack is not downloaded. Download this language in iOS Settings.": "Das Offline-Sprachpaket wurde nicht heruntergeladen. Lade diese Sprache in den iOS-Einstellungen herunter.",
+  "Offline speech pack is not downloaded. Download this language in Android speech settings.": "Das Offline-Sprachpaket wurde nicht heruntergeladen. Lade diese Sprache in den Android-Spracheinstellungen herunter.",
+  "This language is not supported for on-device dictation. Try switching Dictation Language in Settings.": "Diese Sprache wird für das Diktieren auf dem Gerät nicht unterstützt. Wechsle die Diktiersprache in den Einstellungen.",
+  "Network error during dictation. Check your connection or download the offline speech pack.": "Netzwerkfehler beim Diktieren. Prüfe deine Verbindung oder lade das Offline-Sprachpaket herunter.",
+  "Speech recognition service is unavailable on this device. Install or enable a system speech service.": "Der Spracherkennungsdienst ist auf diesem Gerät nicht verfügbar. Installiere oder aktiviere einen System-Sprachdienst."
 }
