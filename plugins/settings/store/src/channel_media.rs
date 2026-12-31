@@ -460,24 +460,26 @@ pub(crate) fn delete_account_media(tx: &Connection, account_id: &str) -> Result<
 fn sweep_expired_media(tx: &Connection, account_id: &str, now: i64) -> Result<Vec<Uuid>> {
     let cutoff = now.saturating_sub(STAGED_MEDIA_TTL_MS);
     let mut stmt = tx.prepare_cached(
-        "SELECT m.id
-         FROM channel_media m
-         WHERE m.account_id = ?1
-           AND m.created_at < ?2
-           AND NOT EXISTS (
-               SELECT 1
-               FROM channel_inbox i, json_each(i.attachments_json) j
-               WHERE i.account_id = ?1
-                 AND i.status IN ('queued', 'dispatched')
-                 AND json_extract(j.value, '$.mediaId') = m.id
-           )
-           AND NOT EXISTS (
-               SELECT 1
-               FROM channel_outbox o, json_each(o.attachments_json) j
-               WHERE o.account_id = ?1
-                 AND o.status = 'pending'
-                 AND json_extract(j.value, '$.mediaId') = m.id
-           )
+        // Keep short-circuit lookups for a single batch. With a backlog, build the
+        // live ID set once instead of expanding both queues for each expired file.
+        "WITH expired AS NOT MATERIALIZED (
+             SELECT id, created_at FROM channel_media
+             WHERE account_id = ?1 AND created_at < ?2
+         ), active_refs(media_id) AS NOT MATERIALIZED (
+             SELECT json_extract(j.value, '$.mediaId')
+             FROM channel_inbox i, json_each(i.attachments_json) j
+             WHERE i.account_id = ?1 AND i.status IN ('queued', 'dispatched')
+             UNION ALL
+             SELECT json_extract(j.value, '$.mediaId')
+             FROM channel_outbox o, json_each(o.attachments_json) j
+             WHERE o.account_id = ?1 AND o.status = 'pending'
+         )
+         SELECT m.id
+         FROM expired m
+         WHERE CASE WHEN EXISTS (SELECT 1 FROM expired LIMIT 1 OFFSET 64)
+           THEN m.id NOT IN (SELECT media_id FROM active_refs WHERE media_id IS NOT NULL)
+           ELSE NOT EXISTS (SELECT 1 FROM active_refs WHERE media_id = m.id)
+           END
          ORDER BY m.created_at ASC
          LIMIT 64",
     )?;

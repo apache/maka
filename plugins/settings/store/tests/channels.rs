@@ -3744,6 +3744,61 @@ async fn channels_summary_aggregates_counts_and_redacts_secrets_and_pii() {
 }
 
 #[tokio::test]
+async fn channel_media_sweep_preserves_queued_media_and_limits_expired_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, dep, ch, _, generation, seq) = opted_in_channel(dir.path(), false).await;
+    let mut db =
+        rusqlite::Connection::open(dir.path().join("root/configuration-rust.sqlite")).unwrap();
+    let tx = db.transaction().unwrap();
+    let ids: Vec<_> = (0..66).map(|_| Uuid::new_v4().to_string()).collect();
+    for (created_at, id) in ids.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO channel_media(id, account_id, generation, direction, name, mime_type, bytes, kind, created_at)
+             VALUES (?1, ?2, ?3, 'inbound', 'a', 'text/plain', 1, 'file', ?4)",
+            rusqlite::params![id, ch.to_string(), generation as i64, created_at as i64],
+        )
+        .unwrap();
+    }
+    // Keep the oldest item referenced. A missing media ID must not inhibit the sweep.
+    tx.execute(
+        "UPDATE channel_inbox SET attachments_json = ?1 WHERE sequence = ?2",
+        rusqlite::params![
+            json!([{"mediaId": ids[0]}, {"mediaId": null}]).to_string(),
+            seq
+        ],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    let mut expired = db
+        .prepare("SELECT created_at FROM channel_media WHERE created_at < 66 ORDER BY created_at")
+        .unwrap();
+    for remaining in [vec![0, 65], vec![0]] {
+        let staged = store
+            .channel_media_stage_outbound(
+                dep,
+                ch,
+                generation,
+                "new.txt".into(),
+                "text/plain".into(),
+                vec![1],
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            staged,
+            maka_config::channel_media::StageOutboundMedia::Staged(_)
+        ));
+        let kept: Vec<i64> = expired
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(kept, remaining);
+    }
+}
+
+#[tokio::test]
 async fn channel_media_attachment_roundtrip_fencing_and_cleanup() {
     let dir = tempfile::tempdir().unwrap();
     let store = ConfigurationStore::for_root(support::root(dir.path()))
