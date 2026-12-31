@@ -194,6 +194,7 @@ function RemoteErrorCallout(props: { raw: string; retry?: () => void; openAdvanc
             style={{
               ...raBodyTextStyle(),
               color: resolveSurfaceStatusForeground(useResolvedTheme(), 'group', 'danger'),
+              userSelect: 'text',
             }}
           >
             {copy().summary}
@@ -202,6 +203,7 @@ function RemoteErrorCallout(props: { raw: string; retry?: () => void; openAdvanc
             style={{
               ...raCaptionTextStyle(),
               color: useResolvedTheme().surfaces.group.foregrounds.secondary,
+              userSelect: 'text',
             }}
           >
             {copy().nextStep}
