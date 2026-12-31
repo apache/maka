@@ -65,6 +65,10 @@ pub struct QuoteRef {
     pub label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_turn_id: Option<String>,
+    /// Complete source text for outbox-backed messages whose quoted excerpt may be partial.
+    /// The Host fills this from the canonical Baka outbox before persisting the user input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_snapshot: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<SessionQuoteSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -356,6 +360,26 @@ pub(super) fn append_escaped_quote(output: &mut String, value: &str, attribute: 
     }
 }
 
+fn append_source_snapshot(output: &mut String, quote: &QuoteRef) {
+    let Some(snapshot) = &quote.source_snapshot else {
+        return;
+    };
+    output.push_str("<source_message");
+    if let Some(message_id) = &quote.source_message_id {
+        output.push_str(" message_id=\"");
+        append_escaped_quote(output, message_id, true);
+        output.push('"');
+    }
+    if let Some(turn_id) = &quote.source_turn_id {
+        output.push_str(" turn_id=\"");
+        append_escaped_quote(output, turn_id, true);
+        output.push('"');
+    }
+    output.push_str(">\n");
+    append_escaped_quote(output, snapshot, false);
+    output.push_str("\n</source_message>\n");
+}
+
 pub fn render_quotes(
     quotes: &[QuoteRef],
     language: crate::language::Language,
@@ -393,12 +417,17 @@ pub fn render_quotes(
                 escape_xml_json(&provenance, &mut text);
                 text.push('\n');
             }
+            append_source_snapshot(&mut text, quote);
             if let Some(note) = &quote.note {
                 text.push_str("<excerpt>\n");
                 append_escaped_quote(&mut text, &quote.text, false);
                 text.push_str("\n</excerpt>\n<user_comment>\n");
                 append_escaped_quote(&mut text, note.as_str(), false);
                 text.push_str("\n</user_comment>\n</reply_to_message>");
+            } else if quote.source_snapshot.is_some() {
+                text.push_str("<excerpt>\n");
+                append_escaped_quote(&mut text, &quote.text, false);
+                text.push_str("\n</excerpt>\n</reply_to_message>");
             } else {
                 append_escaped_quote(&mut text, &quote.text, false);
                 text.push_str("\n</reply_to_message>");
@@ -419,7 +448,14 @@ pub fn render_quotes(
                 escape_xml_json(&provenance, &mut text);
                 text.push('\n');
             }
-            append_escaped_quote(&mut text, &quote.text, false);
+            if quote.source_snapshot.is_some() {
+                append_source_snapshot(&mut text, quote);
+                text.push_str("<excerpt>\n");
+                append_escaped_quote(&mut text, &quote.text, false);
+                text.push_str("\n</excerpt>");
+            } else {
+                append_escaped_quote(&mut text, &quote.text, false);
+            }
             text.push_str("\n</quoted_excerpt>");
             continue;
         };
@@ -436,6 +472,7 @@ pub fn render_quotes(
             escape_xml_json(&provenance, &mut text);
             text.push('\n');
         }
+        append_source_snapshot(&mut text, quote);
         text.push_str("<excerpt>\n");
         append_escaped_quote(&mut text, &quote.text, false);
         text.push_str("\n</excerpt>\n<user_comment>\n");
@@ -883,6 +920,7 @@ mod note_ref_tests {
             text: "## Summary\nSecond build failed on macOS.".into(),
             label: Some("Baka · macOS CI".into()),
             source_turn_id: Some("turn-9".into()),
+            source_snapshot: None,
             source: None,
             note: None,
             transcript: None,
@@ -893,6 +931,7 @@ mod note_ref_tests {
             text: "Ordinary excerpt".into(),
             label: Some("Baka".into()),
             source_turn_id: Some("turn-9".into()),
+            source_snapshot: None,
             source: None,
             note: None,
             transcript: None,
@@ -915,6 +954,45 @@ mod note_ref_tests {
         // Multiple is_reply entries must be rejected.
         let err = super::super::validate_quotes(&[reply.clone(), reply]).unwrap_err();
         assert_eq!(err, "at most one reply target is allowed");
+    }
+
+    #[test]
+    fn render_quotes_separates_outbox_source_from_selected_excerpt_and_comment() {
+        let plain = QuoteRef {
+            source_message_id: Some("baka/7".into()),
+            text: "chosen <excerpt>".into(),
+            label: Some("Baka".into()),
+            source_turn_id: Some("turn-7".into()),
+            source_snapshot: Some("Original <summary> & details".into()),
+            source: None,
+            note: None,
+            transcript: None,
+            is_reply: false,
+        };
+        let mut annotated = plain.clone();
+        annotated.note = Some(QuoteNote::try_from("Why & how?".to_owned()).unwrap());
+        let rendered = render_quotes(&[plain, annotated.clone()], crate::language::Language::EN)
+            .expect("render quotes");
+        let source = concat!(
+            "<source_message message_id=\"baka/7\" turn_id=\"turn-7\">\n",
+            "Original &lt;summary&gt; &amp; details\n",
+            "</source_message>\n",
+            "<excerpt>\n",
+            "chosen &lt;excerpt&gt;\n",
+            "</excerpt>"
+        );
+        assert!(rendered.contains(&format!(
+            "<quoted_excerpt label=\"Baka\">\n{source}\n</quoted_excerpt>"
+        )));
+        assert!(rendered.contains(&format!(
+            "<annotated_excerpt label=\"Baka\">\n{source}\n<user_comment>\nWhy &amp; how?\n</user_comment>\n</annotated_excerpt>"
+        )));
+        let mut invalid = annotated;
+        invalid.source_snapshot = Some("  ".into());
+        assert_eq!(
+            super::super::validate_quotes(&[invalid]),
+            Err("invalid draft quotes")
+        );
     }
 
     #[test]

@@ -9491,6 +9491,126 @@ mod prompt_tests {
     }
 
     #[tokio::test]
+    async fn send_user_quotes_include_the_original_outbox_message_and_annotation() {
+        use super::settings_test_support::{
+            Boundary, Script, last_tool, last_user, mock_ai, tool_call,
+        };
+        const ORIGINAL: &str =
+            "Release palette: amber.\nVerification: keep the existing checklist.";
+        let seen_quote_prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let prompt_capture = seen_quote_prompts.clone();
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let prompt_capture = prompt_capture.clone();
+            async move {
+                if last_tool(&req).is_none() {
+                    let prompt = last_user(&req).to_owned();
+                    if prompt.contains("Start the synthetic exchange") {
+                        tool_call(
+                            format!("call-send-{n}"),
+                            SEND_USER,
+                            serde_json::json!({
+                                "messageId": "synthetic-publication",
+                                "messages": [{"text": ORIGINAL}]
+                            }),
+                        )
+                    } else {
+                        prompt_capture.lock().unwrap().push(prompt);
+                        tool_call(format!("call-sleep-{n}"), SLEEP, serde_json::json!({}))
+                    }
+                } else {
+                    tool_call(format!("call-sleep-{n}"), SLEEP, serde_json::json!({}))
+                }
+            }
+        })
+        .await;
+        let fx = Boundary::open_baka_with_decisions(mock, None).await;
+        let baka_id = open_baka_on(&fx).await;
+        let first = send_baka(&fx, &baka_id, "Start the synthetic exchange").await;
+        fx.wait_done(&baka_id, &first).await;
+        let outbox = fx
+            .query(
+                "bakaOutbox",
+                serde_json::json!({"sessionId": baka_id, "tail": true}),
+            )
+            .await;
+        assert_eq!(outbox["messages"][0]["text"], ORIGINAL);
+        let source_turn_id = outbox["messages"][0]["turnId"].clone();
+
+        for (index, note) in [None, Some("Explain the colour")].into_iter().enumerate() {
+            let mut quote = serde_json::json!({
+                "text": "amber",
+                "label": "Baka",
+                "sourceMessageId": "baka/1",
+                "sourceTurnId": source_turn_id,
+                "source": {
+                    "sessionId": baka_id,
+                    "sessionName": "Synthetic chat",
+                    "capturedAt": 1,
+                    "truncated": false
+                }
+            });
+            if let Some(note) = note {
+                quote["note"] = serde_json::json!(note);
+            }
+            let sent = fx
+                .send(
+                    &baka_id,
+                    serde_json::json!({
+                        "message": "Follow up on the marked phrase",
+                        "backend": fx.backend(),
+                        "quotes": [quote]
+                    }),
+                )
+                .await;
+            fx.wait_done(&baka_id, &sent).await;
+
+            let entry = fx
+                .owner
+                .durable
+                .queue()
+                .message_entry(
+                    baka_id.clone(),
+                    sent["messageId"].as_str().unwrap().to_owned(),
+                )
+                .await
+                .unwrap()
+                .expect("delivered quoted message");
+            let bytes = fx
+                .owner
+                .durable
+                .queue()
+                .content(baka_id.clone(), entry.request.id, entry.request.source)
+                .await
+                .unwrap();
+            let source: maka_agent_facts::message::RootSourceMessage =
+                serde_json::from_slice(&bytes).unwrap();
+            let persisted = serde_json::to_value(source).unwrap();
+            assert_eq!(
+                persisted["content"]["quotes"][0]["sourceSnapshot"], ORIGINAL,
+                "quote {index} must retain the durable outbox source"
+            );
+        }
+
+        let prompts = seen_quote_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[0].contains("<quoted_excerpt"));
+        assert!(prompts[1].contains("<annotated_excerpt"));
+        assert!(prompts[1].contains("<user_comment>\nExplain the colour\n</user_comment>"));
+        for prompt in prompts.iter() {
+            assert!(
+                prompt.contains(&format!(
+                    "<source_message message_id=\"baka/1\" turn_id=\"{}\">\n{ORIGINAL}\n</source_message>",
+                    source_turn_id.as_str().unwrap()
+                )),
+                "quoted prompt must contain the complete original publication: {prompt:?}"
+            );
+            assert!(prompt.contains("<excerpt>\namber\n</excerpt>"));
+        }
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn send_user_reply_to_message_id_projects_cleanly_accepts_delivered_and_rejects_undelivered()
      {
         use super::settings_test_support::{

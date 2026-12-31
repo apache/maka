@@ -385,6 +385,8 @@ impl Owner {
                     } => (*message, required_tools, available_skills),
                     skills::Input::Rejected { .. } => return rejected(QueueRejection::InvalidEdit),
                 };
+                self.prepare_baka_quote_sources(&input.session_id, &mut message)
+                    .await?;
                 if let (Some(model), Some(decisions_policy)) =
                     (frozen_model.as_ref(), decisions_policy)
                 {

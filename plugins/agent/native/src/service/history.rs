@@ -4361,6 +4361,7 @@ mod readable_context_tail_tests {
             text: "quoted snippet".into(),
             label: Some("Baka".into()),
             source_turn_id: None,
+            source_snapshot: None,
             is_reply: false,
             source: None,
             note: None,

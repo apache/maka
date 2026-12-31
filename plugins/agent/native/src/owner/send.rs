@@ -744,6 +744,55 @@ impl Owner {
         Ok(prepared)
     }
 
+    pub(super) async fn prepare_baka_quote_sources(
+        &self,
+        session: &str,
+        message: &mut MessageInput,
+    ) -> Result<(), String> {
+        if !self.settings.baka || !self.baka.is(session) {
+            return Ok(());
+        }
+        let Some(quotes) = message.quotes.as_deref_mut() else {
+            return Ok(());
+        };
+        for quote in quotes {
+            if quote
+                .source
+                .as_ref()
+                .is_some_and(|source| source.session_id != session)
+            {
+                continue;
+            }
+            let Some(sequence) = quote
+                .source_message_id
+                .as_deref()
+                .and_then(|id| id.strip_prefix("baka/"))
+                .and_then(|id| id.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            // Outbox snapshots are Host-owned. Direct replies intentionally retain
+            // their compact excerpt instead of expanding the whole source message.
+            quote.source_snapshot = None;
+            if quote.is_reply {
+                continue;
+            }
+            let source = self
+                .baka
+                .outbox_message(session, sequence)
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or("quoted_baka_message_unavailable")?;
+            if source.turn_id != quote.source_turn_id {
+                return Err("quoted_baka_message_changed".into());
+            }
+            if !source.text.trim().is_empty() && source.text != quote.text {
+                quote.source_snapshot = Some(source.text);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn send_key(
         &self,
         operation: &maka_plugin_core::operation::RecoveryRef,
@@ -943,6 +992,7 @@ impl Owner {
                 }));
             }
         };
+        self.prepare_baka_quote_sources(&id, &mut message).await?;
         if let (Some(model), Some(decisions_policy)) = (&basis.model, decisions_policy) {
             let initial_interrupt_target = matches!(
                 followup,
