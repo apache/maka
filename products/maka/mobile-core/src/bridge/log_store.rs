@@ -105,6 +105,7 @@ fn timeline(
         ("from", &ctx["fromAddress"]),
         ("iroh", &row["iroh"]),
         ("requests", &ctx["requests"]),
+        ("keepalive", &ctx["keepalive"]),
         ("path", &row["systemPath"]),
         ("causes", &row["errorChain"]),
     ] {
@@ -816,6 +817,19 @@ impl Recorder {
         let live = active.hosts.get_mut(&id)?;
         Some(TimedTrace {
             trace: live.trace.update_path(path)?,
+            started: live.started,
+        })
+    }
+
+    pub(super) fn observe_keepalive(
+        &self,
+        id: u64,
+        stats: maka_remote_client::ConnectionStats,
+    ) -> Option<TimedTrace> {
+        let mut active = self.recording.active.lock().unwrap();
+        let live = active.hosts.get_mut(&id)?;
+        Some(TimedTrace {
+            trace: live.trace.update_keepalive(stats)?,
             started: live.started,
         })
     }

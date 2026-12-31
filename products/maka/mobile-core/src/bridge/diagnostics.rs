@@ -18,7 +18,7 @@
  */
 
 use super::*;
-use maka_remote_client::{MakaServerReadClient, RelayEndpoint, ServerDirectory};
+use maka_remote_client::{ConnectionStats, MakaServerReadClient, RelayEndpoint, ServerDirectory};
 use maka_remote_client::{PathSummary, ServerReadError};
 use serde_json::json;
 use std::error::Error;
@@ -205,6 +205,23 @@ impl Trace {
         change.context["fromRoute"] = json!(previous.1.or(previous.0));
         change.context["fromAddress"] = json!(previous.2);
         Some(change)
+    }
+
+    pub fn update_keepalive(&mut self, stats: ConnectionStats) -> Option<Self> {
+        if self.epoch == 0 {
+            return None;
+        }
+        let next = json!({
+            "pingTx": stats.frame_tx.ping,
+            "pingRx": stats.frame_rx.ping,
+            "udpTx": stats.udp_tx.datagrams,
+            "udpRx": stats.udp_rx.datagrams,
+        });
+        if self.context["keepalive"] == next {
+            return None;
+        }
+        self.context["keepalive"] = next;
+        Some(self.clone())
     }
 
     pub fn with_path(mut self, path: Option<PathSummary>) -> Self {

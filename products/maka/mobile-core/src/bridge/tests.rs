@@ -2703,6 +2703,48 @@ async fn diagnostics_relay_gap_restores_same_address_and_loss_has_only_last_know
 }
 
 #[tokio::test]
+async fn diagnostics_keepalive_counts_change_only_when_enabled() {
+    let (_dir, host, _app, _events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+    let bridge = &host.bridge;
+    bridge
+        .diagnostic_request(json!({"kind":"configure","policy":{"enabled":true,"hours":24,"mb":5}}))
+        .await
+        .unwrap();
+    let mut trace = bridge.trace("automatic", "root");
+    let mut stats = ConnectionStats::default();
+    assert!(trace.update_keepalive(stats).is_some());
+    assert!(trace.update_keepalive(stats).is_none());
+
+    stats.frame_tx.ping = 5;
+    stats.frame_rx.ping = 4;
+    stats.udp_tx.datagrams = 20;
+    stats.udp_rx.datagrams = 19;
+    let change = trace.update_keepalive(stats).unwrap();
+    assert_eq!(
+        change.context["keepalive"],
+        json!({"pingTx":5,"pingRx":4,"udpTx":20,"udpRx":19})
+    );
+    let recorder = bridge.logs.as_ref().unwrap();
+    recorder.track(42, trace);
+    let change = recorder.observe_keepalive(42, stats).unwrap();
+    bridge.record_step(change.trace, "path", change.started, "ok");
+    let rows = bridge
+        .diagnostic_request(json!({"kind":"preview"}))
+        .await
+        .unwrap();
+    assert!(rows.as_array().unwrap().iter().any(|row| {
+        row["context"]["keepalive"] == json!({"pingTx":5,"pingRx":4,"udpTx":20,"udpRx":19})
+    }));
+
+    let mut disabled = Trace {
+        source: "automatic",
+        ..Trace::default()
+    };
+    assert!(disabled.update_keepalive(stats).is_none());
+    assert!(disabled.context["keepalive"].is_null());
+}
+
+#[tokio::test]
 async fn diagnostics_record_distinct_targets_and_route_entry_even_without_channel() {
     let (_dir, host, _app, _events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
     let bridge = &host.bridge;

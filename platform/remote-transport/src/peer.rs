@@ -24,7 +24,7 @@ use iroh::{
     dns::DnsResolver,
     endpoint::{
         ConnectError, ConnectOptions, ConnectingError, Connection, ConnectionError,
-        QuicTransportConfig, RecvStream, SendStream, VarInt, presets,
+        ConnectionStats, QuicTransportConfig, RecvStream, SendStream, VarInt, presets,
     },
 };
 use iroh_relay::{
@@ -1086,6 +1086,10 @@ impl PeerConnection {
                 rtt: path.rtt(),
                 remote_addr: path.remote_addr().clone(),
             })
+    }
+
+    pub fn stats(&self) -> ConnectionStats {
+        self.conn.stats()
     }
 
     pub fn close(&self) {
