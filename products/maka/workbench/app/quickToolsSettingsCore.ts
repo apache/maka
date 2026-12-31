@@ -44,6 +44,7 @@ import {
   updateQuickToolsAgentBridge,
 } from './quickToolsSettingsBus.ts';
 import {
+  interceptGlobalShortcut,
   MAX_ALIAS_LENGTH,
   migrateChoices,
   normalAlias,
@@ -502,6 +503,11 @@ export function createShortcutCoordinator(adapter: GlobalShortcutAdapter) {
   const sameTarget = (a: ShortcutBindingTarget, b: ShortcutBindingTarget) =>
     a.shortcut === b.shortcut && a.ownerId === b.ownerId;
 
+  const dispatch = (target: ShortcutBindingTarget) => () => {
+    if (interceptGlobalShortcut(target.shortcut)) return;
+    target.onPress();
+  };
+
   return {
     activeShortcuts(): ReadonlyMap<string, ShortcutBindingTarget> {
       return new Map(active);
@@ -526,7 +532,7 @@ export function createShortcutCoordinator(adapter: GlobalShortcutAdapter) {
         for (const [shortcut, next] of desired.entries()) {
           if (active.has(shortcut)) continue;
           try {
-            const ok = await adapter.register(shortcut, next.onPress);
+            const ok = await adapter.register(shortcut, dispatch(next));
             if (ok) {
               active.set(shortcut, next);
               onStatus?.(shortcut, null);
@@ -571,7 +577,7 @@ export function createShortcutCoordinator(adapter: GlobalShortcutAdapter) {
           if (active.has(shortcut)) continue;
           const isRequired = !requiredFields || requiredFields.has(next.field);
           try {
-            const ok = await adapter.register(shortcut, next.onPress);
+            const ok = await adapter.register(shortcut, dispatch(next));
             if (ok) {
               active.set(shortcut, next);
               added.push(next);
@@ -605,7 +611,7 @@ export function createShortcutCoordinator(adapter: GlobalShortcutAdapter) {
           }
           for (const item of removed) {
             try {
-              const ok = await adapter.register(item.shortcut, item.onPress);
+              const ok = await adapter.register(item.shortcut, dispatch(item));
               if (ok) {
                 active.set(item.shortcut, item);
               } else {
