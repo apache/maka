@@ -199,6 +199,11 @@ impl Default for PromptHandoffMap {
 pub(in crate::owner) struct PromptHandoffs(Mutex<PromptHandoffMap>);
 
 impl PromptHandoffs {
+    #[cfg(test)]
+    pub(in crate::owner) fn entry_count(&self) -> usize {
+        self.0.lock().unwrap().entries.len()
+    }
+
     pub(super) fn put(
         &self,
         mut prompt: Option<maka_capabilities::model_preparation::ResidentCache<StepPromptPrefix>>,

@@ -2176,6 +2176,12 @@ export type AgentReadRemoteImageOutput_AgentFileContent =
       mimeType: string;
     };
 export type AgentReadRemoteImageOutput_AgentFileKind = 'file' | 'directory' | 'symlink' | 'other';
+export type AgentRealtimeCallInput_RealtimeCallMode = 'realtime' | 'cascade';
+export type AgentRealtimeCallInput_RealtimeProtocol =
+  | 'openai_live'
+  | 'openai_realtime'
+  | 'gemini_live'
+  | 'minicpm';
 export type AgentRealtimeCallOutput_Output =
   | {
       Fc: {
@@ -2215,6 +2221,14 @@ export type AgentRealtimePushInput_RealtimeCommand =
       kind: 'userSpeechFailed';
       turnId: number;
       reason: string;
+    }
+  | {
+      kind: 'userUtterance';
+      text: string;
+      startMs: number;
+    }
+  | {
+      kind: 'cancelSpeech';
     }
   | {
       kind: 'text';
@@ -7660,7 +7674,8 @@ export interface ServiceMethods {
     realtimeCall: {
       mode: 'subscription';
       input: {
-        backend: Runtime.RealtimeProtocol;
+        mode?: AgentRealtimeCallInput_RealtimeCallMode;
+        backend?: AgentRealtimeCallInput_RealtimeProtocol | null;
         connectionId?: string | null;
         model?: string | null;
         endpoint?: string | null;
@@ -7678,6 +7693,12 @@ export interface ServiceMethods {
             kind: 'audio';
             data: string;
             output: AgentRealtimeCallOutput_Output;
+          }
+        | {
+            kind: 'speakClause';
+            id: string;
+            output: AgentRealtimeCallOutput_Output;
+            text: string;
           }
         | {
             kind: 'stopAudio';
@@ -12793,6 +12814,7 @@ export interface AgentRealtimePushInput_Playout {
   from_ms: number;
   through_ms: number;
   state: AgentRealtimePushInput_Playback;
+  aligned_prefix?: string | null;
   [k: string]: unknown | undefined;
 }
 export interface AgentRequestSystemPermissionOutput_AgentSystemPermissionState {

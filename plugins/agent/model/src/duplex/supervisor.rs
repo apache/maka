@@ -425,7 +425,12 @@ where
                         push_bounded(buf, raw);
                     }
                 }
-                Some(Input::Media(_) | Input::Playout(_)) => {}
+                Some(
+                    Input::Media(_)
+                    | Input::Playout(_)
+                    | Input::UserUtterance { .. }
+                    | Input::CancelSpeech,
+                ) => {}
             },
         }
     }
@@ -809,6 +814,7 @@ pub(super) async fn run(
                                     from_ms: 0,
                                     through_ms: 0,
                                     state: Playback::Interrupted,
+                                    aligned_prefix: None,
                                 });
                                 for frame in cut.send {
                                     send(transport, ws, frame).await?;
@@ -1317,6 +1323,9 @@ pub(super) async fn run(
                                 adapter.append_context(mapped).unwrap_or_else(|message| {
                                     Batch::event(Event::ActivityHint(ActivityHint::Rejected(message)))
                                 })
+                            }
+                            Some(Input::UserUtterance { .. } | Input::CancelSpeech) => {
+                                continue 'session;
                             }
                         }
                     }

@@ -135,7 +135,8 @@ fn fc_commit_barrier_late_audio_and_static_prefix() {
             transcript_id: None,
             from_ms: 0,
             through_ms: 100,
-            state: Playback::Interrupted
+            state: Playback::Interrupted,
+            aligned_prefix: None,
         })
         .events,
         [Event::StopAudio]
@@ -245,7 +246,8 @@ fn client_delegation_and_provable_playout() {
             transcript_id: None,
             from_ms: 900,
             through_ms: 1120,
-            state: Playback::Interrupted
+            state: Playback::Interrupted,
+            aligned_prefix: None,
         })
         .events,
         [
@@ -488,6 +490,7 @@ fn playback(output: Output, state: Playback) -> Playout {
         through_ms: 200,
         transcript_id: None,
         state,
+        aligned_prefix: None,
     }
 }
 
@@ -1008,6 +1011,7 @@ fn openai_realtime_user_text_stops_trailing_playout_after_response_done() {
         through_ms: 350,
         transcript_id: None,
         state: Playback::Interrupted,
+        aligned_prefix: None,
     });
     assert_eq!(
         truncated.send,

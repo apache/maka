@@ -674,10 +674,21 @@ pub struct RealtimeConnection {
     pub base_url: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RealtimeCallMode {
+    #[default]
+    Realtime,
+    Cascade,
+}
+
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RealtimeStart {
-    pub backend: maka_agent_facts::duplex::RealtimeProtocol,
+    #[serde(default)]
+    pub mode: RealtimeCallMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<maka_agent_facts::duplex::RealtimeProtocol>,
     pub connection_id: Option<String>,
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -720,6 +731,12 @@ pub enum RealtimeCommand {
         turn_id: u64,
         reason: String,
     },
+    #[serde(rename_all = "camelCase")]
+    UserUtterance {
+        text: String,
+        start_ms: u64,
+    },
+    CancelSpeech,
     Text {
         text: String,
     },
@@ -742,6 +759,11 @@ pub enum RealtimeUpdate {
     Audio {
         data: String,
         output: maka_agent_facts::duplex::Output,
+    },
+    SpeakClause {
+        id: String,
+        output: maka_agent_facts::duplex::Output,
+        text: String,
     },
     StopAudio,
     FcDecision {

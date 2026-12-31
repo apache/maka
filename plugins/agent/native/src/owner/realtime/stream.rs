@@ -16,16 +16,16 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-use super::{DelegateToMainModel, Owner, action, connection, driver, sidecar_asr};
+use super::{DelegateToMainModel, Owner, action, cascade, connection, driver, sidecar_asr};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use maka_agent_api::contract::{
-    RealtimeCommand, RealtimeConnection, RealtimeConnections, RealtimePush, RealtimeStart,
-    RealtimeUpdate,
+    RealtimeCallMode, RealtimeCommand, RealtimeConnection, RealtimeConnections, RealtimePush,
+    RealtimeStart, RealtimeUpdate,
 };
 use maka_host_runtime::application::{Context, HostCallerAuthority};
 use maka_model::duplex::{
-    ActivityHint, CallSpeaker, ContinuityFuture, ContinuitySource, Event, Input, Media, RollBudget,
-    Setup, TranscriptEvent,
+    ActivityHint, CallSpeaker, ContextSupport, ContinuityFuture, ContinuitySource, Event, Input,
+    Media, RollBudget, Setup, TranscriptEvent,
 };
 use std::sync::{
     Arc,
@@ -179,7 +179,9 @@ async fn send(owner: &Owner, packet: RealtimePush) -> Result<(), String> {
             }
             RealtimeCommand::Media { .. }
             | RealtimeCommand::Playout { .. }
-            | RealtimeCommand::UserEndpoint { .. } => {}
+            | RealtimeCommand::UserEndpoint { .. }
+            | RealtimeCommand::UserUtterance { .. }
+            | RealtimeCommand::CancelSpeech => {}
             RealtimeCommand::Text { .. } => unreachable!(),
         }
         link.input.clone()
@@ -199,6 +201,10 @@ async fn send(owner: &Owner, packet: RealtimePush) -> Result<(), String> {
         RealtimeCommand::UserEndpoint { through_ms } => {
             Input::Context(maka_model::duplex::Context::UserEndpoint { through_ms })
         }
+        RealtimeCommand::UserUtterance { text, start_ms } => {
+            Input::UserUtterance { text, start_ms }
+        }
+        RealtimeCommand::CancelSpeech => Input::CancelSpeech,
         RealtimeCommand::Hangup => Input::Close,
         RealtimeCommand::Text { .. }
         | RealtimeCommand::Interrupt
@@ -226,17 +232,40 @@ pub(crate) async fn call(
     context: Context,
 ) -> Result<RealtimeUpdate, String> {
     desktop(&context)?;
-    let model = config
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| config.backend.default_model())
-        .to_owned();
-    let adapter = maka_model::duplex::adapter(config.backend, config.screen);
-    let caps = adapter.capabilities();
-    let support = caps.context;
-    let user_text = caps.user_text;
+    let (model, realtime_backend, adapter, support, user_text, emits_user_transcript) =
+        match config.mode {
+            RealtimeCallMode::Realtime => {
+                let backend = config.backend.ok_or("Missing realtime protocol backend")?;
+                let model = config
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| backend.default_model())
+                    .to_owned();
+                let adapter = maka_model::duplex::adapter(backend, config.screen);
+                let caps = adapter.capabilities();
+                (
+                    model,
+                    Some(backend),
+                    Some(adapter),
+                    caps.context,
+                    caps.user_text,
+                    caps.emits_user_transcript,
+                )
+            }
+            RealtimeCallMode::Cascade => {
+                let selection = cascade::resolve_selection(&config)?;
+                (
+                    selection.model_id,
+                    None,
+                    None,
+                    ContextSupport::StandaloneEvent,
+                    true,
+                    true,
+                )
+            }
+        };
     let id = Uuid::new_v4();
     let (input, rx) = mpsc::channel(16);
     let (typed, typed_rx) = mpsc::channel(16);
@@ -264,59 +293,91 @@ pub(crate) async fn call(
         .services
         .request(context.scope().identity.clone(), actions)?;
     let result: Result<RealtimeUpdate, String> = async {
-        let configured_limit = connection::resolve_configured_limit(&owner, &config, &model).await;
-        let (call, setup, sidecar_config, sidecar_user_transcript) = if config.test {
-            (
-                None,
-                Setup {
-                    interrupt,
-                    model,
-                    system: "Streaming Duplex Conversation!".into(),
-                    bootstrap: Default::default(),
-                    tools: vec![action::<DelegateToMainModel>(
-                        "DelegateToMainModel",
-                        "Queue work in this conversation.",
-                    )],
-                },
-                None,
-                false,
-            )
-        } else {
-            let transcript_cap = sidecar_asr::UserTranscriptCapability::resolve(
-                caps.emits_user_transcript,
-                &request,
-            )
-            .await;
-            let allow_voice_choices = transcript_cap.allows_voice_choices();
-            let sidecar_user_transcript = transcript_cap.uses_sidecar();
-            let sidecar_config = transcript_cap.into_sidecar_target().map(|target| {
-                let (sidecar_tx, sidecar_rx) = mpsc::channel(32);
-                let dropped_turn = Arc::new(AtomicU64::new(0));
-                if let Some(link) = owner.baka.realtime.lock().unwrap().as_mut()
-                    && link.id == id
-                {
-                    link.sidecar = Some((sidecar_tx, dropped_turn.clone()));
+        let (call, setup, sidecar_config, sidecar_user_transcript) = match config.mode {
+            RealtimeCallMode::Realtime => {
+                let backend = realtime_backend.expect("validated realtime backend");
+                let configured_limit =
+                    connection::resolve_configured_limit(&owner, &config, &model).await;
+                if config.test {
+                    (
+                        None,
+                        Setup {
+                            interrupt,
+                            model,
+                            system: "Streaming Duplex Conversation!".into(),
+                            bootstrap: Default::default(),
+                            tools: vec![action::<DelegateToMainModel>(
+                                "DelegateToMainModel",
+                                "Queue work in this conversation.",
+                            )],
+                        },
+                        None,
+                        false,
+                    )
+                } else {
+                    let transcript_cap = sidecar_asr::UserTranscriptCapability::resolve(
+                        emits_user_transcript,
+                        &request,
+                    )
+                    .await;
+                    let allow_voice_choices = transcript_cap.allows_voice_choices();
+                    let sidecar_user_transcript = transcript_cap.uses_sidecar();
+                    let sidecar_config = transcript_cap.into_sidecar_target().map(|target| {
+                        let (sidecar_tx, sidecar_rx) = mpsc::channel(32);
+                        let dropped_turn = Arc::new(AtomicU64::new(0));
+                        if let Some(link) = owner.baka.realtime.lock().unwrap().as_mut()
+                            && link.id == id
+                        {
+                            link.sidecar = Some((sidecar_tx, dropped_turn.clone()));
+                        }
+                        sidecar_asr::SidecarConfig::new(target, sidecar_rx, dropped_turn)
+                    });
+                    let (call, setup) = driver::open(
+                        &owner,
+                        &request,
+                        backend,
+                        model,
+                        config.screen,
+                        allow_voice_choices,
+                        configured_limit,
+                        interrupt,
+                    )
+                    .await?;
+                    (Some(call), setup, sidecar_config, sidecar_user_transcript)
                 }
-                sidecar_asr::SidecarConfig::new(target, sidecar_rx, dropped_turn)
-            });
-            let (call, setup) = driver::open(
-                &owner,
-                &request,
-                config.backend,
-                model,
-                config.screen,
-                allow_voice_choices,
-                configured_limit,
-                interrupt,
-            )
-            .await?;
-            (Some(call), setup, sidecar_config, sidecar_user_transcript)
+            }
+            RealtimeCallMode::Cascade => {
+                let configured_limit = cascade::resolve_configured_limit(&owner, &config).await;
+                if config.test {
+                    (
+                        None,
+                        Setup {
+                            interrupt,
+                            model,
+                            system: "Cascade Voice Conversation".into(),
+                            bootstrap: Default::default(),
+                            tools: vec![action::<DelegateToMainModel>(
+                                "DelegateToMainModel",
+                                "Queue work in this conversation.",
+                            )],
+                        },
+                        None,
+                        false,
+                    )
+                } else {
+                    let (call, setup) =
+                        driver::open_cascade(&owner, &request, model, configured_limit, interrupt)
+                            .await?;
+                    (Some(call), setup, None, false)
+                }
+            }
         };
         let (actions, queue) = mpsc::channel(32);
         let (continuity_tx, continuity_rx) = mpsc::channel(8);
         let continuity: Option<Arc<dyn ContinuitySource>> = call
             .as_ref()
             .map(|_| Arc::new(ContinuityBridge { tx: continuity_tx }) as Arc<dyn ContinuitySource>);
+        let cascade_language = call.as_ref().map(|c| c.spec.language).unwrap_or_default();
         let drive = async {
             if let Some(call) = call {
                 driver::drive(
@@ -335,16 +396,35 @@ pub(crate) async fn call(
             }
             Ok::<_, String>(())
         };
-        let transport = connection::run(
-            &owner,
-            &config,
-            adapter,
-            setup,
-            rx,
-            events,
-            continuity,
-            stop.clone(),
-        );
+        let transport = async {
+            match config.mode {
+                RealtimeCallMode::Realtime => {
+                    connection::run(
+                        &owner,
+                        &config,
+                        adapter.expect("realtime adapter"),
+                        setup,
+                        rx,
+                        events,
+                        continuity,
+                        stop.clone(),
+                    )
+                    .await
+                }
+                RealtimeCallMode::Cascade => {
+                    cascade::run(
+                        &owner,
+                        &config,
+                        setup,
+                        cascade_language,
+                        rx,
+                        events,
+                        stop.clone(),
+                    )
+                    .await
+                }
+            }
+        };
         let forward = async {
             let actions = actions;
             while let Some(event) = output.recv().await {
@@ -405,6 +485,9 @@ pub(crate) async fn call(
                         data: STANDARD.encode(bytes),
                         output,
                     },
+                    Event::SpeakClause { id, output, text } => {
+                        RealtimeUpdate::SpeakClause { id, output, text }
+                    }
                     Event::StopAudio => RealtimeUpdate::StopAudio,
                     Event::ActivityHint(ActivityHint::FcDecision { unit, listen }) => {
                         RealtimeUpdate::FcDecision { unit, listen }

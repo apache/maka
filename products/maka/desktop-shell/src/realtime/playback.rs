@@ -60,6 +60,7 @@ impl Segment {
             from_ms: self.from_ms,
             through_ms: self.from_ms + samples * 1000 / u64::from(rate),
             state,
+            aligned_prefix: None,
         })
     }
 }
@@ -133,6 +134,10 @@ impl PlaybackQueue {
 
     pub(super) fn queued_ms(&self) -> u64 {
         ((self.submitted - self.played) * 1000).div_ceil(u64::from(self.caps.output_hz))
+    }
+
+    pub(super) fn played_samples(&self) -> u64 {
+        self.played
     }
 
     fn append(&mut self, i: usize, pcm: &[i16]) -> Result<(), String> {
@@ -369,6 +374,7 @@ fn only_discard_tail_reports_when_both_session_and_input_are_closed() {
             from_ms: 0,
             through_ms: 50,
             state: Playback::Interrupted,
+            aligned_prefix: None,
         })
     };
     drop(rx);

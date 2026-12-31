@@ -142,7 +142,7 @@ pub(super) async fn candidates(
     Ok(catalog.connections)
 }
 
-fn configured_context_limit_from_row(
+pub(super) fn configured_context_limit_from_row(
     row: &ConnectionCatalogEntry,
     snapshot: &maka_providers::catalog::Snapshot,
     model: &str,
@@ -190,13 +190,14 @@ pub(crate) async fn resolve_configured_limit(
     config: &RealtimeStart,
     model: &str,
 ) -> Option<u32> {
+    let backend = config.backend?;
     let id = config.connection_id.as_ref()?;
     let material = owner
         .configuration
         .observe_enabled_connection(id.clone())
         .await
         .ok()??;
-    if !maka_providers::supports_realtime(&material.connection.provider, config.backend) {
+    if !maka_providers::supports_realtime(&material.connection.provider, backend) {
         return None;
     }
     let snapshot = owner.catalog.snapshot.read().await.clone().ok()?;
@@ -213,6 +214,7 @@ pub(crate) async fn run(
     continuity: Option<Arc<dyn ContinuitySource>>,
     stop: CancellationToken,
 ) -> Result<(), String> {
+    let backend = config.backend.ok_or("Missing realtime protocol backend")?;
     let session = if config.test {
         None
     } else {
@@ -229,7 +231,7 @@ pub(crate) async fn run(
         .await
         .map_err(failure)?
         .filter(|material| {
-            maka_providers::supports_realtime(&material.connection.provider, config.backend)
+            maka_providers::supports_realtime(&material.connection.provider, backend)
         })
         .ok_or("Choose a model connection")?;
     let row = material.connection;
@@ -242,7 +244,7 @@ pub(crate) async fn run(
         .to_owned();
     let url = endpoint(
         &base_url,
-        config.backend,
+        backend,
         &setup.model,
         config.screen,
         config.endpoint.as_deref(),
@@ -270,7 +272,7 @@ pub(crate) async fn run(
     let credentials = credentials_for_endpoint(&base_url, &url, credentials);
     let connect = Connect {
         url,
-        headers: headers(config.backend, credentials),
+        headers: headers(backend, credentials),
     };
     let policy = Policy::from_host_settings(
         &material.network.proxy,
@@ -602,9 +604,10 @@ async fn realtime_connects_to_the_selected_keyless_gateway() {
         "connectionId":basis.connection_id,"backend":"openai_realtime","screen":false,"test":true
     }))
     .unwrap();
+    let backend = config.backend.unwrap();
     let setup = || Setup {
         interrupt: Default::default(),
-        model: config.backend.default_model().into(),
+        model: backend.default_model().into(),
         system: "test".into(),
         tools: vec![],
         bootstrap: Default::default(),
@@ -614,7 +617,7 @@ async fn realtime_connects_to_the_selected_keyless_gateway() {
     let client = run(
         &fx.owner,
         &config,
-        adapter(config.backend, false),
+        adapter(backend, false),
         setup(),
         rx,
         tx,
@@ -660,13 +663,13 @@ async fn realtime_connects_to_the_selected_keyless_gateway() {
         .remove_connection(RemoveCatalogConnectionInput { expected: basis })
         .await
         .unwrap();
-    let remaining = candidates(&fx.owner, config.backend).await.unwrap();
+    let remaining = candidates(&fx.owner, backend).await.unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].basis.connection_id, fx.connection_id);
     let stale = run(
         &fx.owner,
         &config,
-        adapter(config.backend, false),
+        adapter(backend, false),
         setup(),
         mpsc::channel(1).1,
         mpsc::channel(1).0,

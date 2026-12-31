@@ -16,10 +16,14 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+pub mod cascade;
+pub use cascade::{CascadeDevice, CascadeMicFrame};
+
 use super::{AGENT, ApplicationClient, ApplicationHost, Owner, permission_settings};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use maka_agent_api::contract::{
-    RealtimeCommand as Command, RealtimePush, RealtimeStart, RealtimeUpdate as Update,
+    RealtimeCallMode, RealtimeCommand as Command, RealtimePush, RealtimeStart,
+    RealtimeUpdate as Update,
 };
 use maka_app_client::{Subscription, SubscriptionEvent};
 use maka_model::duplex::{
@@ -51,6 +55,7 @@ pub struct DeviceSession {
     pub events: mpsc::Receiver<Event>,
     pub input: mpsc::Sender<Input>,
     pub user_speech: Option<mpsc::Sender<UserSpeech>>,
+    pub cascade: Option<CascadeDevice>,
     pub interrupt: watch::Sender<u64>,
     pub meter: watch::Sender<(f32, bool)>,
 }
@@ -377,8 +382,15 @@ async fn run(
     state: &watch::Sender<Snapshot>,
     call: &OnceLock<(Uuid, bool)>,
 ) -> Result<(), String> {
-    let caps = adapter(config.backend, config.screen).capabilities();
-    let screen = config.screen && !config.test && caps.vision != Vision::None;
+    let is_cascade = config.mode == RealtimeCallMode::Cascade;
+    let caps = match config.mode {
+        RealtimeCallMode::Realtime => {
+            let backend = config.backend.ok_or("Missing realtime protocol backend")?;
+            adapter(backend, config.screen).capabilities()
+        }
+        RealtimeCallMode::Cascade => cascade::cascade_capabilities(),
+    };
+    let screen = !is_cascade && config.screen && !config.test && caps.vision != Vision::None;
     let client = owner.client();
     match permission_settings::dictation_microphone_status() {
         "notDetermined" => tokio::select! {
@@ -393,6 +405,7 @@ async fn run(
     else {
         return Ok(());
     };
+    let call_epoch = Instant::now();
     if !config.test {
         let _ = call.set((id, user_text));
     }
@@ -404,12 +417,61 @@ async fn run(
     });
     let (event_tx, events) = mpsc::channel(32);
     let (input, mut incoming) = mpsc::channel(32);
-    let (user_speech, speech_rx) = if sidecar_user_transcript && !config.test {
+    let (user_speech, speech_rx) = if !is_cascade && sidecar_user_transcript && !config.test {
         let (tx, rx) = mpsc::channel(16);
         (Some(tx), Some(rx))
     } else {
         (None, None)
     };
+
+    let (
+        cascade_device,
+        cascade_shared,
+        cascade_stop_barge_tx,
+        mut cascade_control_rx,
+        cascade_vad_setup,
+        cascade_tts_setup,
+    ) = if is_cascade && !config.test {
+        // Load Silero ONNX Runtime / assets off the async executor.
+        let (asr, tracker) = tokio::task::spawn_blocking(|| {
+            let (asr, assets) = cascade::Qwen3CascadeAsr::from_default_assets()?;
+            let (tracker, _vad_info) = cascade::build_cascade_vad(Some(&assets))?;
+            Ok::<_, String>((asr, tracker))
+        })
+        .await
+        .map_err(|err| format!("Cascade local speech initialization failed: {err}"))??;
+        let shared = Arc::new(cascade::CascadeSharedState::new(stop.clone()));
+        let (mic_tx, mic_rx) = mpsc::channel(64);
+        let (barge_in_tx, barge_in_rx) = mpsc::channel(8);
+        let (control_tx, control_rx) = mpsc::channel(32);
+        let asr: Arc<dyn cascade::CascadeAsr> = Arc::new(asr);
+        let tts: Arc<dyn cascade::CascadeTts> = Arc::new(cascade::SystemCascadeTts::default());
+        (
+            Some(CascadeDevice {
+                mic_frames: mic_tx,
+                barge_in: barge_in_rx,
+                suppressed_through_turn: shared.suppressed_turn_atomic(),
+                highest_seen_turn: shared.highest_seen_turn_atomic(),
+                backpressure: shared.backpressure(),
+            }),
+            Some(Arc::clone(&shared)),
+            Some(barge_in_tx.clone()),
+            Some(control_rx),
+            Some((
+                mic_rx,
+                tracker,
+                asr,
+                Arc::clone(&shared),
+                barge_in_tx,
+                control_tx.clone(),
+                call_epoch,
+            )),
+            Some((tts, shared, event_tx.clone(), control_tx)),
+        )
+    } else {
+        (None, None, None, None, None, None)
+    };
+
     let (interrupt, mut takeover) = watch::channel(0);
     let (meter, mut levels) = watch::channel((0., false));
     let devices = owner.realtime.run.get().unwrap()(DeviceSession {
@@ -421,6 +483,7 @@ async fn run(
         events,
         input,
         user_speech,
+        cascade: cascade_device,
         interrupt,
         meter,
     });
@@ -428,6 +491,38 @@ async fn run(
         let result = devices.await;
         stop.cancel();
         result
+    };
+    let cascade_vad_asr = async {
+        let Some((mic_rx, tracker, asr, shared, barge_in_tx, control_tx, call_epoch)) =
+            cascade_vad_setup
+        else {
+            return Ok::<_, String>(());
+        };
+        let res = cascade::run_vad_asr_loop(
+            mic_rx,
+            tracker,
+            asr,
+            shared,
+            barge_in_tx,
+            control_tx,
+            call_epoch,
+            stop.clone(),
+        )
+        .await;
+        if res.is_err() {
+            stop.cancel();
+        }
+        res
+    };
+    let cascade_tts = async {
+        let Some((tts, shared, event_tx, control_tx)) = cascade_tts_setup else {
+            return Ok::<_, String>(());
+        };
+        let res = cascade::run_tts_loop(tts, shared, event_tx, control_tx, stop.clone()).await;
+        if res.is_err() {
+            stop.cancel();
+        }
+        res
     };
     let display = async {
         while levels.changed().await.is_ok() {
@@ -445,7 +540,17 @@ async fn run(
             });
         }
     };
+    let receive_shared = cascade_shared.clone();
     let receive = async {
+        struct CloseClauseQueueGuard(Option<Arc<cascade::CascadeSharedState>>);
+        impl Drop for CloseClauseQueueGuard {
+            fn drop(&mut self) {
+                if let Some(shared) = &self.0 {
+                    shared.close_clause_queue();
+                }
+            }
+        }
+        let _close_queue = CloseClauseQueueGuard(receive_shared.clone());
         if config.test {
             tokio::select! {
                 _ = stop.cancelled() => {}
@@ -460,7 +565,23 @@ async fn run(
                     bytes: STANDARD.decode(data).map_err(|e| e.to_string())?,
                     output,
                 },
+                Update::SpeakClause { id, output, text } => {
+                    if let Some(shared) = &receive_shared
+                        && !stop.is_cancelled()
+                    {
+                        // Synchronously check/update turn watermarks and buffer without
+                        // blocking `receive` under playout backpressure.
+                        shared.enqueue_clause(cascade::ClauseJob { id, output, text });
+                    }
+                    continue;
+                }
                 Update::StopAudio => {
+                    if let Some(shared) = &receive_shared {
+                        let floor = shared.on_stop_audio();
+                        if let Some(barge_tx) = &cascade_stop_barge_tx {
+                            let _ = barge_tx.try_send(floor);
+                        }
+                    }
                     state.send_modify(|s| {
                         s.phase = "listening";
                         s.caption.clear();
@@ -471,9 +592,17 @@ async fn run(
                     Event::ActivityHint(ActivityHint::FcDecision { unit, listen })
                 }
                 Update::AwaitPlayout { id, output } => {
+                    if is_cascade {
+                        // Cascade TTS worker emits AwaitPlayout strictly AFTER pushing each
+                        // clause's full PCM so PlaybackQueue never sees out-of-order segments.
+                        continue;
+                    }
                     Event::ActivityHint(ActivityHint::AwaitPlayout { id, output })
                 }
                 Update::Caption { text, thinking } => {
+                    if let Some(shared) = &receive_shared {
+                        shared.set_thinking(thinking);
+                    }
                     state.send_modify(|s| {
                         s.caption = text;
                         if s.phase != "speaking" {
@@ -556,11 +685,38 @@ async fn run(
             }
         }
     };
+    let transmit_shared = cascade_shared.clone();
     let transmit = async {
+        let mut control_open = cascade_control_rx.is_some();
         loop {
+            let mut extra_cancel_speech = false;
             let command = tokio::select! {
                 biased;
-                Ok(()) = takeover.changed() => Command::Interrupt,
+                Ok(()) = takeover.changed() => {
+                    if let Some(shared) = &transmit_shared {
+                        shared.on_cancel_speech_sent();
+                        extra_cancel_speech = true;
+                    }
+                    Command::Interrupt
+                }
+                ctrl = async {
+                    match cascade_control_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if control_open && !stop.is_cancelled() => match ctrl {
+                    Some(cascade::CascadeControl::UserUtterance { text, start_ms }) => {
+                        Command::UserUtterance { text, start_ms }
+                    }
+                    Some(cascade::CascadeControl::CancelSpeech) => Command::CancelSpeech,
+                    Some(cascade::CascadeControl::SyntheticPlayout(report)) => {
+                        Command::Playout { report }
+                    }
+                    None => {
+                        control_open = false;
+                        continue;
+                    }
+                },
                 msg = incoming.recv() => match msg {
                     Some(Input::Media(m)) if !stop.is_cancelled() => Command::Media {
                         audio: STANDARD.encode(m.audio),
@@ -568,13 +724,30 @@ async fn run(
                         force_listen: m.force_listen,
                     },
                     Some(Input::Media(_)) => continue,
-                    Some(Input::Playout(report)) => Command::Playout { report },
+                    Some(Input::Playout(mut report)) => {
+                        if let Some(shared) = &transmit_shared {
+                            shared.annotate_playout(&mut report);
+                        }
+                        Command::Playout { report }
+                    }
                     Some(Input::Context(Context::UserEndpoint { through_ms })) => Command::UserEndpoint { through_ms },
                     None => break,
                     _ => return Err("Unexpected device command".into()),
+                },
+                unplayed = async {
+                    match transmit_shared.as_ref() {
+                        Some(shared) => shared.next_unplayed_receipt(&stop).await,
+                        None => std::future::pending().await,
+                    }
+                }, if transmit_shared.is_some() && !stop.is_cancelled() => match unplayed {
+                    Some(report) => Command::Playout { report },
+                    None => continue,
                 }
             };
             post(command).await?;
+            if extra_cancel_speech && !stop.is_cancelled() {
+                post(Command::CancelSpeech).await?;
+            }
         }
         if !config.test {
             post(Command::Hangup).await?;
@@ -602,11 +775,27 @@ async fn run(
         }
         result
     };
-    let (device, network, (), ()) = tokio::join!(device, network, display, sidecar);
-    match (device, network) {
+    let (device, network, (), (), vad_res, tts_res) = tokio::join!(
+        device,
+        network,
+        display,
+        sidecar,
+        cascade_vad_asr,
+        cascade_tts
+    );
+    let mut final_res = match (device, network) {
         (Err(error), Err(other)) => Err(format!("{error}. {other}")),
         (result, Ok(())) | (Ok(()), result) => result,
+    };
+    for extra in [vad_res, tts_res] {
+        if let Err(err) = extra {
+            final_res = match final_res {
+                Ok(()) => Err(err),
+                Err(existing) => Err(format!("{existing}. {err}")),
+            };
+        }
     }
+    final_res
 }
 
 async fn drain_on_stop(
