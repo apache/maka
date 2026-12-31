@@ -24,9 +24,7 @@ import {
   desktopSidebarGroups,
   mergeUnreadSessions,
   selectBubbledChildren,
-  projectSessionLimit,
   projectUnreadSessions,
-  withinLimit,
 } from '../app/conversationGroups.ts';
 import { collectUnread, filterNotificationSessions } from '../app/unread.ts';
 import { workspaceSessions } from '../app/sessionNesting.ts';
@@ -217,55 +215,11 @@ test('mergeUnreadSessions keeps Rooms out of the conversation list', () => {
   );
 });
 
-test('withinLimit keeps unread sessions past the project fold visible along with nested children', () => {
-  const projects = [makeProject('proj-1', 'Maka')];
-  const sessions = Array.from({ length: 10 }, (_, index) =>
-    makeSession(`s-${index + 1}`, { hasUnread: index === 7 || index === 9 }),
-  );
-  const bubbles = [
-    {
-      id: 'child-8',
-      parentSessionId: 's-8',
-      pinned: false,
-      archived: false,
-    },
-  ];
-  const [group] = desktopSidebarGroups(sessions, projects, bubbles, {
-    mode: 'project',
-    withEmpty: false,
-    attachBubbles: true,
-  });
-  const keep = new Set(['s-8', 's-10']);
-
-  const shown = withinLimit(group, group.sessions, projectSessionLimit(group), keep);
-  assert.deepEqual(shown, ['s-1', 's-2', 's-3', 's-4', 's-5', 's-8', 'child-8', 's-10']);
-  assert.equal(group.sessions.length - shown.length, 3);
-});
-
-test('withinLimit leaves zero hidden rows when all overflow rows are unread', () => {
-  const projects = [makeProject('proj-1', 'Maka')];
-  const sessions = Array.from({ length: 9 }, (_, index) =>
-    makeSession(`s-${index + 1}`, { hasUnread: index >= 5 }),
-  );
-  const [group] = desktopSidebarGroups(sessions, projects, [], {
-    mode: 'project',
-    withEmpty: false,
-    attachBubbles: false,
-  });
-
-  const shown = withinLimit(
-    group,
-    group.sessions,
-    projectSessionLimit(group),
-    new Set(['s-6', 's-7', 's-8', 's-9']),
-  );
-  assert.equal(shown.length, group.sessions.length);
-});
-
-test('browserOrder steps through unread rows above the fold but still skips collapsed groups', () => {
+test('browserOrder steps through every row of an open project and skips collapsed ones', () => {
   const projects = [makeProject('proj-1', 'Maka'), makeProject('proj-2', 'Other')];
+  const rows = Array.from({ length: 9 }, (_, index) => `a-${index + 1}`);
   const sessions = [
-    ...Array.from({ length: 9 }, (_, index) => makeSession(`a-${index + 1}`)),
+    ...rows.map((id) => makeSession(id)),
     makeSession('b-1', { workspace: { projectId: 'proj-2', path: '/work/proj-2' } }),
   ];
   const groups = desktopSidebarGroups(sessions, projects, [], {
@@ -273,20 +227,9 @@ test('browserOrder steps through unread rows above the fold but still skips coll
     withEmpty: false,
     attachBubbles: false,
   });
-  const unread = new Set(['a-8', 'b-1']);
 
-  assert.deepEqual(browserOrder(groups, new Set(), 'a-1', new Set(), unread), [
-    'a-1',
-    'a-2',
-    'a-3',
-    'a-4',
-    'a-5',
-    'a-8',
-    'b-1',
-  ]);
-  assert.deepEqual(browserOrder(groups, new Set(['project:proj-1']), 'b-1', new Set(), unread), [
-    'b-1',
-  ]);
+  assert.deepEqual(browserOrder(groups, new Set(), 'a-1'), [...rows, 'b-1']);
+  assert.deepEqual(browserOrder(groups, new Set(['project:proj-1']), 'b-1'), ['b-1']);
 });
 
 test('mergeUnreadSessions appends off-page unread sessions without duplicating loaded rows', () => {
@@ -302,33 +245,6 @@ test('mergeUnreadSessions appends off-page unread sessions without duplicating l
     ['s-1', 's-2', 's-old-unread'],
   );
   assert.equal(mergeUnreadSessions(loaded, [makeSession('s-2')]), loaded);
-});
-
-test('withinLimit surfaces an older parent when its nested waiting child is unread without unnesting it', () => {
-  const projects = [makeProject('proj-1', 'Maka')];
-  const sessions = Array.from({ length: 9 }, (_, index) => makeSession(`s-${index + 1}`));
-  const bubbles = [
-    {
-      id: 'child-8',
-      parentSessionId: 's-8',
-      pinned: false,
-      archived: false,
-    },
-  ];
-  const [group] = desktopSidebarGroups(sessions, projects, bubbles, {
-    mode: 'project',
-    withEmpty: false,
-    attachBubbles: true,
-  });
-
-  assert.equal(group.nested.has('child-8'), true);
-  const shown = withinLimit(
-    group,
-    group.sessions,
-    projectSessionLimit(group),
-    new Set(['child-8']),
-  );
-  assert.deepEqual(shown, ['s-1', 's-2', 's-3', 's-4', 's-5', 's-8', 'child-8']);
 });
 
 test('projectUnreadSessions includes pinned unread sessions owned by the project and respects path groups', () => {

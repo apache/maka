@@ -2877,16 +2877,6 @@ export function createConversationUi(
       nativeWorkers(),
     );
   });
-  const unreadIds = computed(() => {
-    const ids = new Set<string>();
-    for (const session of conversationUnreadSessions()) {
-      if (!session.archived && session.hasUnread) ids.add(session.id);
-    }
-    for (const session of visibleWorkspaceSessions()) {
-      if (!session.archived && session.hasUnread) ids.add(session.id);
-    }
-    return ids;
-  });
   // Explicit ancestor ids of the selected conversation, resolved once per selection change
   // rather than re-querying on every catalog revision.
   const selectedAncestors = signal<readonly string[]>([]);
@@ -3717,7 +3707,6 @@ export function createConversationUi(
   // Kept here so the browser's collapsed workspaces outlive its unmounting
   // and stepping between conversations skips them as the browser does.
   const collapsedGroups = signal<ReadonlySet<string>>(new Set());
-  const expandedProjects = signal<ReadonlySet<string>>(new Set());
   const stepSession = (step: 1 | -1) => {
     const current = overlay();
     if (current && current.kind !== 'sessions') return;
@@ -3735,13 +3724,7 @@ export function createConversationUi(
     const rendered = new Set(groups.flatMap((group) => group.sessions));
     const currentId = switchCoordinator.targetId() ?? selected();
     const anchor = rendered.has(currentId ?? '') ? currentId : selectedRoot();
-    const rows = browserOrder(
-      groups,
-      collapsedGroups(),
-      anchor,
-      platform.idiom === 'terminal' ? undefined : expandedProjects(),
-      unreadIds(),
-    );
+    const rows = browserOrder(groups, collapsedGroups(), anchor);
     // A side question opens beside its conversation, so stepping onto one would step back.
     const sides = new Set(visible.filter((session) => session.branch?.side).map(({ id }) => id));
     const index = rows.indexOf(anchor ?? '');
@@ -3955,11 +3938,6 @@ export function createConversationUi(
       const next = new Set(collapsedGroups());
       next.delete(groupKey);
       collapsedGroups.set(next);
-    }
-    if (expandedProjects().has(groupKey)) {
-      const next = new Set(expandedProjects());
-      next.delete(groupKey);
-      expandedProjects.set(next);
     }
   };
   const removingProject = signal(false);
@@ -4215,7 +4193,6 @@ export function createConversationUi(
     markAllRead,
     markingRead,
     collapsedGroups,
-    expandedProjects,
   };
   let wasDocked = shell()?.sidebarDocked();
   let previousWidth = windowSize().width;

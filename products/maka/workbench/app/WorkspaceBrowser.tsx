@@ -91,7 +91,7 @@ import { defaultBakaAppearance } from './bakaAppearance';
 import { BakaSidebarAvatar } from './BakaSidebarAvatar';
 import { allocateSidebarSectionHeights, canHandOff } from './bakaWorkbenchCore';
 import { createSidebarWorkSection } from './BakaTaskBoard';
-import { SidebarFoldRow, SidebarSectionChevron } from './SidebarFoldRow';
+import { SidebarSectionChevron } from './SidebarFoldRow';
 import {
   SIDEBAR_MARK_GAP,
   SIDEBAR_MARK_SLOT,
@@ -157,7 +157,6 @@ import {
   mergeGroupedSessions,
   mergeUnreadSessions,
   projectUnreadSessions,
-  foldSessions,
   holdOrder,
   type ConversationGroup,
 } from './conversationGroups';
@@ -300,7 +299,6 @@ export type WorkspaceBrowserProps = {
   /** Whether a bulk mark-read action is currently in flight. */
   markingRead?(): boolean;
   collapsedGroups?: Signal<ReadonlySet<string>>;
-  expandedProjects?: Signal<ReadonlySet<string>>;
 };
 
 type WorkspaceGroup = ConversationGroup<BrowserProject> & { name: string };
@@ -521,25 +519,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       platform.idiom !== 'terminal',
       work?.nativeWorkers(host.rootId),
     );
-  });
-  const unreadIds = computed(() => {
-    const ids = new Set<string>();
-    for (const session of visibleSessions()) {
-      if (!session.archived && session.hasUnread) ids.add(session.id);
-    }
-    for (const session of unreadSummary().sessions) {
-      if (session.kind !== 'room' && !session.archived && session.hasUnread) ids.add(session.id);
-    }
-    const fleet = props.fleet;
-    if (fleet) {
-      for (const row of fleet.catalog.merged().rows) {
-        if (!row.session.archived && row.session.hasUnread) ids.add(remoteRowKey(row.ref));
-      }
-      for (const row of fleet.catalog.unreadSessions()) {
-        if (!row.session.archived && row.session.hasUnread) ids.add(remoteRowKey(row.ref));
-      }
-    }
-    return ids;
   });
   const pendingCount = computed(() => {
     if (work) return work.attentionCount();
@@ -793,7 +772,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const firstUnpinned = computed(() => visibleSessions().find((session) => !session.pinned)?.id);
   const hasPinned = () => visibleSessions()[0]?.pinned === true;
   const collapsed = props.collapsedGroups ?? signal<ReadonlySet<string>>(new Set());
-  const expanded = props.expandedProjects ?? signal<ReadonlySet<string>>(new Set());
   const projectsById = computed(
     () => new Map(browser.projects().map((project) => [project.reference.id, project])),
   );
@@ -1372,8 +1350,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       props.fleet.localRootId === null ||
       props.fleet.computerFilter() !== null);
   const duplicateProjectNames = computed(() => duplicateProjectNameCounts(groups()));
-  // While the pointer is on the sidebar nothing under it may change places: the order holds, and
-  // reading a conversation does not fold it away.
+  // While the pointer is on the sidebar nothing under it may change places.
   const sessionOrder = computed((previous?: ReadonlyMap<string, readonly string[]>) => {
     const hold = hovered() && !sessionDrop.state() ? previous : undefined;
     return new Map<string, readonly string[]>(
@@ -1390,17 +1367,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       }),
     );
   });
-  const keptIds = computed((previous?: ReadonlySet<string>) =>
-    hovered() && previous ? previous : unreadIds(),
-  );
-  const foldedSessions = (group: UnifiedSidebarGroup) =>
-    foldSessions(
-      group,
-      sessionOrder().get(group.key) ?? group.sessions,
-      expanded().has(group.key),
-      keptIds(),
-      highlightedId(),
-    );
   const rowIds = computed(() => {
     if (platform.idiom === 'terminal') {
       return choosingWorkspace()
@@ -1437,9 +1403,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         items.push(heading);
         continue;
       }
-      const { above, below, hidden } = foldedSessions(group);
-      items.push(heading, ...above);
-      if (hidden > 0 || below.length > 0) items.push(`show-more:${group.key}`, ...below);
+      items.push(heading, ...all);
     }
     if (items.length === 0 && browser.loading()) return items;
     if (needsGroupHeader) appendGroupHeader();
@@ -1468,25 +1432,31 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     const first = Math.min(
       ...visible.map((row) => row.index).filter((index) => !ids[index]?.startsWith('group:')),
     );
-    const above = Number.isFinite(first) ? ids.slice(0, first) : [];
-    const covered = above.at(-1);
-    coveringGroup.set(
-      covered === undefined || covered.startsWith('group:') || covered.startsWith('gap:')
-        ? null
-        : (above.findLast((id) => id.startsWith('group:')) ?? null),
-    );
+    const covered = ids[first - 1];
+    if (covered === undefined || covered.startsWith('group:') || covered.startsWith('gap:')) {
+      coveringGroup.set(null);
+      return;
+    }
+    const headers = stickyGroups();
+    let lo = 0;
+    let hi = headers.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (headers[mid]! < first) lo = mid + 1;
+      else hi = mid;
+    }
+    coveringGroup.set(lo > 0 ? ids[headers[lo - 1]!]! : null);
   };
   const toggleGroup = (key: string) => {
     animateDisclosure();
     const next = new Set(collapsed());
-    if (!next.delete(key)) next.add(key);
+    const folds = !next.delete(key);
+    if (folds) next.add(key);
+    const covering = folds && untracked(coveringGroup) === key;
     collapsed.set(next);
-  };
-  const toggleProjectSessions = (key: string) => {
-    animateDisclosure();
-    const next = new Set(expanded());
-    if (!next.delete(key)) next.add(key);
-    expanded.set(next);
+    // Its rows above the view are gone: keep the pressed name where it is.
+    if (covering)
+      list?.scrollToIndex({ index: untracked(rowIds).indexOf(`group:${key}`), animated: false });
   };
   const showLoadingMore = delayed(() => browser.loading() && rowIds().length > 0, LOADING_DELAY_MS);
   let selectSequence = 0;
@@ -2535,7 +2505,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     | 'empty-projects'
                     | 'section-groups'
                     | 'empty-groups'
-                    | 'show-more'
                     | 'gap'
                     | 'group-time'
                     | 'group-ungrouped'
@@ -2553,7 +2522,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     if (currentKey.startsWith('gap:')) return 'gap';
                     if (currentKey === 'section:groups') return 'section-groups';
                     if (currentKey === 'empty:groups') return 'empty-groups';
-                    if (currentKey.startsWith('show-more:')) return 'show-more';
                     if (currentKey.startsWith('group:')) {
                       const g = groupsById().get(currentKey.slice('group:'.length));
                       if (!g) return 'empty';
@@ -3280,33 +3248,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             </Text>
                           </View>
                         ))()}
-                      </If>
-                      <If when={rowKind() === 'show-more'}>
-                        {(() => {
-                          const groupKey = () => key().slice('show-more:'.length);
-                          const open = () => expanded().has(groupKey());
-                          const hiddenCount = () => {
-                            const group = groupsById().get(groupKey());
-                            return group ? foldedSessions(group).hidden : 0;
-                          };
-                          return (
-                            <SidebarFoldRow
-                              open={open()}
-                              toggle={() => toggleProjectSessions(groupKey())}
-                              accessibilityLabel={tr(
-                                open()
-                                  ? 'Show fewer conversations in {name}'
-                                  : 'Show more conversations in {name}',
-                                { name: groupsById().get(groupKey())?.name ?? '' },
-                              )}
-                              label={
-                                open()
-                                  ? tr('Show less')
-                                  : tr('{count} more conversations', { count: hiddenCount() })
-                              }
-                            />
-                          );
-                        })()}
                       </If>
                       <If when={rowKind() === 'group-time'}>
                         <If when={currentGroup()} else={<View />}>
