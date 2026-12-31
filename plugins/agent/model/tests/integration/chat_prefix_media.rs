@@ -924,7 +924,7 @@ async fn anthropic_ephemeral_effort_directive_reuses_committed_prefix() {
             provider_options: None,
         },
         Message::user("Rename variable foo to bar."),
-        effort_low,
+        effort_low.clone(),
     ];
     let step1_recipes = Arc::new(GeneratedMessages::new(&step1));
     let (prefix1, wire1) = ChatWirePrefix::prepare_with_ephemeral_tail(
@@ -932,12 +932,12 @@ async fn anthropic_ephemeral_effort_directive_reuses_committed_prefix() {
         step1_recipes.clone(),
         res.clone(),
         None,
-        1,
+        0,
     )
     .await
     .unwrap()
     .expect("step1 anthropic prefix");
-    assert_eq!(prefix1.messages(), 2);
+    assert_eq!(prefix1.messages(), 3);
     let ref1 = encoding
         .prepare_source(step1_recipes, res.clone())
         .await
@@ -950,6 +950,7 @@ async fn anthropic_ephemeral_effort_directive_reuses_committed_prefix() {
             provider_options: None,
         },
         Message::user("Rename variable foo to bar."),
+        effort_low,
         Message::Assistant {
             content: vec![AssistantPart::Text {
                 text: "Done.".into(),
@@ -969,6 +970,6 @@ async fn anthropic_ephemeral_effort_directive_reuses_committed_prefix() {
     .await
     .unwrap()
     .expect("step2 should reuse anthropic prefix");
-    assert_eq!(prefix2.reused_messages(), 2);
-    assert_eq!(prefix2.messages(), 3);
+    assert_eq!(prefix2.reused_messages(), 3);
+    assert_eq!(prefix2.messages(), 4);
 }

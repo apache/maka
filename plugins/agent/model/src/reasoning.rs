@@ -188,6 +188,11 @@ pub fn supports_ephemeral_effort(kind: &ProviderKind) -> bool {
     )
 }
 
+/// Claude rejects its later thinking once a directive sent before it is gone.
+pub fn keeps_effort_directives(kind: &ProviderKind) -> bool {
+    matches!(kind, ProviderKind::Anthropic)
+}
+
 /// Reads the top-level reasoning effort anchor encoded in `options`, if any.
 pub fn anchor_thinking_level(
     kind: &ProviderKind,
@@ -206,7 +211,7 @@ pub fn anchor_thinking_level(
 /// Build an ephemeral mid-conversation effort directive message for protocols
 /// that support cache-safe effort changes without mutating top-level options.
 /// Returns `None` when the protocol lacks mid-conversation effort support or
-/// when `level` already matches the top-level anchor in `options`.
+/// when `level` already matches the effort in `options`.
 fn configured_responses_effort<'a>(options: &'a Value, namespace: &str) -> Option<&'a str> {
     let space = options.get(namespace)?;
     space

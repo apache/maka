@@ -17,21 +17,30 @@
  * under the License.
  */
 
+use crate::model::AcceptedModel;
 use maka_agent_engine::{PreparedModel, RunError, preparation};
 use maka_agent_facts::{
     context::{CodexRequestProvenance, ModelOperation, codex_replay_allowed},
+    execution::ThinkingLevel,
     model::{ModelPart, PlaintextReasoningReplay, TextKind, prompt_source::source::*},
 };
-use maka_model::{ProviderKind, prompt::AssistantPart};
+use maka_model::{
+    ProviderKind,
+    prompt::{AssistantPart, Message},
+    reasoning::{ephemeral_effort_directive, keeps_effort_directives},
+};
+use serde::Serialize;
+use serde_json::Value;
 use std::sync::Arc;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize)]
 pub(in crate::owner) struct ReplayTarget<'a> {
     pub model: &'a str,
     pub codex: Option<&'a CodexRequestProvenance>,
     provider: &'a ProviderKind,
     operation: ModelOperation,
     conversion: bool,
+    keeps_effort: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -52,7 +61,22 @@ impl<'a> ReplayTarget<'a> {
             provider: &model.provider.kind,
             operation,
             conversion: false,
+            keeps_effort: false,
         }
+    }
+
+    pub fn keeping_effort(mut self, accepted: &AcceptedModel) -> Self {
+        self.keeps_effort = accepted.ephemeral_effort && keeps_effort_directives(self.provider);
+        self
+    }
+
+    pub fn effort_directive(
+        self,
+        level: Option<ThinkingLevel>,
+        in_force: Option<&Value>,
+    ) -> Option<Message> {
+        let level = level.filter(|_| self.keeps_effort)?;
+        ephemeral_effort_directive(self.provider, in_force.unwrap_or(&Value::Null), level)
     }
 
     pub fn converting(mut self) -> Self {
@@ -158,12 +182,16 @@ impl<'a> ReplayTarget<'a> {
 
     /// New requests use each opaque leaf's producer, never the enclosing request's certificate.
     pub async fn recipe(self, recipe: MessageRecipe) -> Result<Option<MessageRecipe>, RunError> {
-        let MessageRecipe::Assistant {
-            content,
-            provider_options,
-        } = recipe
-        else {
-            return Ok(Some(recipe));
+        let (content, provider_options) = match recipe {
+            MessageRecipe::Assistant {
+                content,
+                provider_options,
+            } => (content, provider_options),
+            MessageRecipe::System {
+                provider_options: Some(_),
+                ..
+            } if !self.keeps_effort => return Ok(None),
+            recipe => return Ok(Some(recipe)),
         };
         let admission = RecipeAdmission {
             target: ReplayOrigin::observed(self.model, self.codex),

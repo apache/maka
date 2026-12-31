@@ -182,6 +182,10 @@ fn anthropic(
     json!({"anthropic": options})
 }
 
+pub(super) fn accepts_effort_updates(model: &str) -> bool {
+    Profile::for_model(&claude_family(model)).effort_updates
+}
+
 fn claude_family(model: &str) -> Cow<'_, str> {
     let family = model.rsplit('/').next().unwrap_or(model);
     for prefix in [

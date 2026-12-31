@@ -32,6 +32,7 @@ pub struct Profile {
     pub reject_budget: bool,
     pub reject_forced: bool,
     pub between_tools: bool,
+    pub effort_updates: bool,
 }
 impl Default for Profile {
     fn default() -> Self {
@@ -47,6 +48,7 @@ impl Default for Profile {
             reject_budget: false,
             reject_forced: false,
             between_tools: false,
+            effort_updates: false,
         }
     }
 }
@@ -56,25 +58,25 @@ macro_rules! profile {
 impl Profile {
     pub fn for_model(id: &str) -> Self {
         if id.contains("claude-sonnet-5-5") {
-            return profile!(128000; structured, adaptive, reject_sampling, xhigh, cap_disabled_effort, reject_disabled, reject_budget, reject_forced, between_tools);
+            return profile!(128000; structured, adaptive, reject_sampling, xhigh, cap_disabled_effort, reject_disabled, reject_budget, reject_forced, between_tools, effort_updates);
         }
         if ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5"]
             .iter()
             .any(|name| id.contains(name))
         {
-            return profile!(128000; structured, adaptive, reject_sampling, xhigh, cap_disabled_effort, reject_disabled, reject_budget, reject_forced);
+            return profile!(128000; structured, adaptive, reject_sampling, xhigh, cap_disabled_effort, reject_disabled, reject_budget, reject_forced, effort_updates);
         }
         if id.contains("claude-haiku-5-5") {
-            return profile!(128000; structured, adaptive, reject_sampling, xhigh, cap_disabled_effort, reject_budget);
+            return profile!(128000; structured, adaptive, reject_sampling, xhigh, cap_disabled_effort, reject_budget, effort_updates);
         }
         if id.contains("claude-opus-5") {
-            return profile!(128000; structured, adaptive, reject_sampling, xhigh, cap_disabled_effort);
+            return profile!(128000; structured, adaptive, reject_sampling, xhigh, cap_disabled_effort, effort_updates);
         }
         if ["claude-fable-5-2", "claude-fable-5-1"]
             .iter()
             .any(|name| id.contains(name))
         {
-            return profile!(128000; structured, adaptive, reject_sampling, xhigh, reject_disabled, reject_budget, reject_forced);
+            return profile!(128000; structured, adaptive, reject_sampling, xhigh, reject_disabled, reject_budget, reject_forced, effort_updates);
         }
         if id.contains("claude-fable-5") {
             return profile!(128000; structured, adaptive, reject_sampling, xhigh, reject_disabled, reject_budget);

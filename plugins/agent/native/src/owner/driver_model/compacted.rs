@@ -48,16 +48,15 @@ impl CoveredPrefix {
         let mut count = 0;
         let mut end = 0;
         while let Some(message) = cursor.next().await? {
-            if message.role == MessageRole::System || message.is_pinned_memory {
-                continue;
+            if message.role != MessageRole::System && !message.is_pinned_memory {
+                if limit == Some(count) {
+                    break;
+                }
+                hash.update((message.logical_identity.len() as u64).to_le_bytes());
+                hash.update(message.logical_identity.as_bytes());
+                count += 1;
             }
-            hash.update((message.logical_identity.len() as u64).to_le_bytes());
-            hash.update(message.logical_identity.as_bytes());
-            count += 1;
             end = message.message_index + 1;
-            if limit == Some(count) {
-                break;
-            }
         }
         Ok((
             Self {
@@ -306,10 +305,19 @@ impl DriverModel {
             }
             None => false,
         };
+        let target =
+            ReplayTarget::new(&model, frozen.operation).keeping_effort(&self.source.accepted);
         let result=async{
             let start = Self::compaction_tail_start(&original, &frozen, &summary_input).await?;
-            let bound = driver.bind_step_tools(view, &model, adoption.is_some()).await?;
             let directory=original.recipes().ok_or_else(||unsupported("pending-main-directory"))?;
+            // Replay may still send an effort update found right behind a background summary.
+            if current_purpose == ModelPurpose::Main
+                && start < directory.len()
+                && matches!(directory.open(start - 1).next().await?, Some(MessageRecipe::System { .. }))
+            {
+                return Err(RunError::CompactionMismatch);
+            }
+            let bound = driver.bind_step_tools(view, &model, adoption.is_some()).await?;
             let mut provenance:Value=reader.decode(view.run,&request.provenance).await?;
             let context = current_context(&mut provenance, &model, frozen.operation)?;
             let provider_options = request
@@ -339,7 +347,6 @@ impl DriverModel {
                         | maka_model::ProviderKind::Anthropic
                         | maka_model::ProviderKind::BuiltinLocal
                 );
-            let target = ReplayTarget::new(&model, frozen.operation);
             let mut builder=preparation::PromptBuilder::new(self.preparation_io()?,self.resources.clone(),&self.cancellation).await?;
             let built=async{
                 if !use_dispatch && frozen.instructions.is_none(){
@@ -357,12 +364,19 @@ impl DriverModel {
                 let summary_capture = self.append_compacted_material(&reader,view.run,compacted,target,frozen.language,&mut builder).await?;
                 let mut tail=directory.open(start);
                 while let Some(recipe) = tail.next().await? {
-                    if recipe.is_pinned_memory() || matches!(recipe, MessageRecipe::System { .. }) {
+                    if recipe.is_pinned_memory()
+                        || matches!(recipe, MessageRecipe::System { provider_options: None, .. })
+                    {
                         continue;
                     }
                     if let Some(recipe) = target.recipe(recipe).await? {
                         builder.append_recipe(&recipe).await?;
                     }
+                }
+                if start == directory.len()
+                    && let Some(directive) = target.effort_directive(frozen.kept_effort, None)
+                {
+                    builder.append(directive).await?;
                 }
                 if cut_off{builder.append(maka_model::prompt::Message::user(cut_off_note(frozen.language))).await?;}
                 Ok::<RequestSource,RunError>(summary_capture)
@@ -532,8 +546,7 @@ impl DriverModel {
                 &reader,
                 view,
                 &model,
-                ReplayTarget::new(&model, frozen.operation),
-                frozen.operation,
+                target,
                 baseline,
                 &checkpoint,
                 compacted,
@@ -691,7 +704,6 @@ impl DriverModel {
         view: &RunView,
         model: &maka_agent_engine::PreparedModel,
         target: ReplayTarget<'_>,
-        operation: ModelOperation,
         baseline: &ContentRef,
         checkpoint: &str,
         compacted: &CompactedContext,
@@ -783,13 +795,7 @@ impl DriverModel {
             let Some(prompt_bytes) = seed_builder.prefix_snapshot_bytes().await else {
                 return Ok(None);
             };
-            let target_digest = maka_agent_engine::digest(&(
-                target.model,
-                target.codex,
-                &model.provider.kind,
-                operation,
-                false,
-            ))?;
+            let target_digest = maka_agent_engine::digest(&target)?;
             let pinned = self.pinned_digest(Some(baseline))?;
             let stable_when_sealed = capture_view
                 .tools

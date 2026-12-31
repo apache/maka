@@ -17,10 +17,14 @@
  * under the License.
  */
 
-use super::{DriverModel, FrozenCellKnowledge, FrozenNotification, HistorySource, RunError};
+use super::{
+    DriverModel, FrozenCellKnowledge, FrozenNotification, HistorySource, ReplayFrozenFields,
+    RunError,
+};
 use maka_agent_facts::{
     context::ModelPurpose,
     durable::{ContentRef, FactId, RecordedFact, RunId, StepId},
+    execution::ThinkingLevel,
     model::prompt::{ContentPart, Message, ToolOutput},
 };
 use maka_agent_state::fold::RunView;
@@ -586,6 +590,7 @@ pub(super) struct ReplayStep {
     pub steering: Vec<ContentRef>,
     pub notifications: Vec<FrozenNotification>,
     pub recovered_cells: Vec<FrozenCellKnowledge>,
+    pub kept_effort: Option<ThinkingLevel>,
     pub producer: Option<(
         String,
         Option<maka_agent_facts::context::CodexRequestProvenance>,
@@ -1091,26 +1096,29 @@ impl DriverModel {
                 steering: Vec::new(),
                 notifications: Vec::new(),
                 recovered_cells: Vec::new(),
+                kept_effort: None,
                 producer: None,
             });
         }
         let request = reader.request(run, step).await?;
-        let (notifications, recovered_cells) = if request.accounting.purpose == ModelPurpose::Main {
+        let frozen = if request.accounting.purpose == ModelPurpose::Main {
             self.replay_frozen_fields(reader, run, &request).await?
         } else {
-            (Vec::new(), Vec::new())
+            ReplayFrozenFields::default()
         };
         let replay = ReplayStep {
             purpose: request.accounting.purpose,
             steering: request.steering,
-            notifications,
-            recovered_cells,
+            notifications: frozen.notifications,
+            recovered_cells: frozen.recovered_cells,
+            kept_effort: frozen.kept_effort,
             producer: None,
         };
         if live
             && replay.steering.is_empty()
             && replay.notifications.is_empty()
             && replay.recovered_cells.is_empty()
+            && replay.kept_effort.is_none()
         {
             self.replay_cache
                 .cache_step_purpose(&self.resources, step, replay.purpose);
@@ -1138,10 +1146,10 @@ impl DriverModel {
     pub(super) fn decode_batched_step(
         step: &maka_agent_state::session_history::RunReplayStep,
     ) -> Result<ReplayStep, RunError> {
-        let (notifications, recovered_cells) = if let Some(bytes) = &step.frozen_bytes {
+        let frozen = if let Some(bytes) = &step.frozen_bytes {
             Self::decode_replay_frozen_bytes(&step.protocol, step.protocol_version, bytes)?
         } else {
-            (Vec::new(), Vec::new())
+            ReplayFrozenFields::default()
         };
         let producer = if let Some(bytes) = &step.provenance_bytes {
             let evidence: maka_agent_facts::context::RequestContextEvidence =
@@ -1156,8 +1164,9 @@ impl DriverModel {
         Ok(ReplayStep {
             purpose: step.purpose,
             steering: step.steering.clone(),
-            notifications,
-            recovered_cells,
+            notifications: frozen.notifications,
+            recovered_cells: frozen.recovered_cells,
+            kept_effort: frozen.kept_effort,
             producer,
         })
     }

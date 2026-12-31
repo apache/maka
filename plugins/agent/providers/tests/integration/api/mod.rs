@@ -1502,20 +1502,22 @@ async fn ephemeral_effort_requires_canonical_official_endpoints() {
     assert_eq!(openai_relay.protocol, ProviderKind::OpenaiResponses);
     assert!(!openai_relay.ephemeral_effort);
 
-    // Official Anthropic canonical endpoint enables ephemeral_effort.
+    // Official Anthropic enables ephemeral_effort where the model accepts effort updates.
     let anthropic = binding("anthropic");
-    let anthropic_canonical = anthropic
-        .prepare(canonical_request(&anthropic, "claude-opus-4-6", None))
-        .await
-        .unwrap();
-    assert_eq!(anthropic_canonical.protocol, ProviderKind::Anthropic);
-    assert!(anthropic_canonical.ephemeral_effort);
+    for (model, expected) in [("claude-opus-5", true), ("claude-opus-4-6", false)] {
+        let prepared = anthropic
+            .prepare(canonical_request(&anthropic, model, None))
+            .await
+            .unwrap();
+        assert_eq!(prepared.protocol, ProviderKind::Anthropic);
+        assert_eq!(prepared.ephemeral_effort, expected, "{model}");
+    }
 
     // Official Anthropic with a custom relay baseUrl disables ephemeral_effort.
     let anthropic_relay = anthropic
         .prepare(request(
             &anthropic,
-            "claude-opus-4-6",
+            "claude-opus-5",
             ModelOverride::default(),
         ))
         .await

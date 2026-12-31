@@ -4075,20 +4075,17 @@ async fn responses_ephemeral_effort_tail_preserves_prompt_prefix_wire_handoff_an
 fn select_step_effort_skips_attempt_and_signal_scans_when_inactive() {
     use crate::owner::decisions::effort::StepEscalationSignals;
     use maka_agent_facts::execution::ThinkingLevel;
-    use maka_agent_facts::model::request::ProviderKind;
 
     let full = [
         ThinkingLevel::Low,
         ThinkingLevel::Medium,
         ThinkingLevel::High,
     ];
-    let openai_high = json!({ "openai": { "reasoningEffort": "high" } });
     // Inactive (requested = None) must return early without scanning attempts or tools.
     assert!(
         select_step_effort(
             None,
             true,
-            (&ProviderKind::OpenaiResponses, &openai_high),
             Some(ThinkingLevel::High),
             &full,
             || panic!("attempt steering scan must not run when requested is None"),
@@ -4102,7 +4099,6 @@ fn select_step_effort_skips_attempt_and_signal_scans_when_inactive() {
         select_step_effort(
             Some(ThinkingLevel::Low),
             false,
-            (&ProviderKind::OpenaiResponses, &openai_high),
             Some(ThinkingLevel::High),
             &full,
             || panic!("attempt steering scan must not run when ephemeral_effort is false"),
@@ -4116,10 +4112,6 @@ fn select_step_effort_skips_attempt_and_signal_scans_when_inactive() {
         select_step_effort(
             Some(ThinkingLevel::Low),
             true,
-            (
-                &ProviderKind::OpenaiResponses,
-                &json!({ "openai": { "reasoningEffort": "none" } }),
-            ),
             Some(ThinkingLevel::Off),
             &full,
             || panic!("attempt steering scan must not run when anchor is Off"),
@@ -4133,7 +4125,6 @@ fn select_step_effort_skips_attempt_and_signal_scans_when_inactive() {
         select_step_effort(
             Some(ThinkingLevel::Low),
             true,
-            (&ProviderKind::OpenaiResponses, &openai_high),
             None,
             &[],
             || panic!("attempt steering scan must not run when model declares no thinking levels"),
@@ -4147,7 +4138,6 @@ fn select_step_effort_skips_attempt_and_signal_scans_when_inactive() {
         select_step_effort(
             Some(ThinkingLevel::Low),
             true,
-            (&ProviderKind::OpenaiResponses, &openai_high),
             Some(ThinkingLevel::High),
             &full,
             || false,
@@ -4156,11 +4146,10 @@ fn select_step_effort_skips_attempt_and_signal_scans_when_inactive() {
         .is_none()
     );
 
-    // Active canonical request computes signals and returns the expected directive.
-    let (level, _) = select_step_effort(
+    // Active canonical request computes signals and returns the expected level.
+    let level = select_step_effort(
         Some(ThinkingLevel::Low),
         true,
-        (&ProviderKind::OpenaiResponses, &openai_high),
         Some(ThinkingLevel::High),
         &full,
         || true,

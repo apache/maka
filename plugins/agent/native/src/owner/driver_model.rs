@@ -34,7 +34,7 @@ use maka_agent_facts::{
     composition::{CompositionSurface, RequestComposition, SourceRevision},
     context::{CompactionOptions, ModelOperation, ModelPurpose},
     durable::*,
-    execution::SystemPrompt,
+    execution::{SystemPrompt, ThinkingLevel},
     input::{DeliveredMessage, RunInput},
     model::prompt::Message,
 };
@@ -222,13 +222,15 @@ pub(super) enum PrepareStepFor {
     Dispatch,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReplayFrozenFields {
     #[serde(default)]
     notifications: Vec<FrozenNotification>,
     #[serde(default)]
     recovered_cells: Vec<FrozenCellKnowledge>,
+    #[serde(default)]
+    kept_effort: Option<ThinkingLevel>,
 }
 
 #[derive(Default)]
@@ -298,24 +300,15 @@ fn render_system_text(system: Option<&str>, view: &RunView) -> String {
 fn select_step_effort(
     requested: Option<maka_agent_facts::execution::ThinkingLevel>,
     ephemeral_effort: bool,
-    (provider_kind, model_options): (
-        &maka_agent_facts::model::request::ProviderKind,
-        &serde_json::Value,
-    ),
-    accepted_thinking_level: Option<maka_agent_facts::execution::ThinkingLevel>,
+    anchor: Option<maka_agent_facts::execution::ThinkingLevel>,
     supported_levels: &[maka_agent_facts::execution::ThinkingLevel],
     eligible_for_turn: impl FnOnce() -> bool,
     build_signals: impl FnOnce() -> super::decisions::effort::StepEscalationSignals,
-) -> Option<(
-    maka_agent_facts::execution::ThinkingLevel,
-    maka_model::prompt::Message,
-)> {
+) -> Option<maka_agent_facts::execution::ThinkingLevel> {
     if !ephemeral_effort {
         return None;
     }
     let requested = requested?;
-    let anchor = maka_model::reasoning::anchor_thinking_level(provider_kind, model_options)
-        .or(accepted_thinking_level);
     if anchor == Some(maka_agent_facts::execution::ThinkingLevel::Off) {
         return None;
     }
@@ -325,14 +318,35 @@ fn select_step_effort(
     if !eligible_for_turn() {
         return None;
     }
-    let level = super::decisions::effort::resolve_step_effort(
+    super::decisions::effort::resolve_step_effort(
         requested,
         anchor,
         supported_levels,
         build_signals(),
+    )
+}
+
+fn effort_anchor(
+    model: &maka_agent_engine::PreparedModel,
+    accepted: &AcceptedModel,
+) -> Option<ThinkingLevel> {
+    maka_model::reasoning::anchor_thinking_level(&model.provider.kind, &model.options)
+        .or(accepted.thinking_level)
+}
+
+fn effort_update(
+    messages: &preparation::PromptBuilder,
+    model: &maka_agent_engine::PreparedModel,
+    anchor: Option<ThinkingLevel>,
+    routed: Option<ThinkingLevel>,
+) -> Option<(ThinkingLevel, Message)> {
+    let in_force = messages.effort_in_force();
+    let level = routed.or_else(|| in_force.map(|_| anchor.unwrap_or(ThinkingLevel::High)))?;
+    let directive = maka_model::reasoning::ephemeral_effort_directive(
+        &model.provider.kind,
+        in_force.unwrap_or(&model.options),
+        level,
     )?;
-    let directive =
-        maka_model::reasoning::ephemeral_effort_directive(provider_kind, model_options, level)?;
     Some((level, directive))
 }
 
@@ -403,6 +417,8 @@ pub(crate) struct FrozenInput {
     pub(crate) instructions_text: Option<ContentRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) system_text: Option<FrozenSystem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) kept_effort: Option<ThinkingLevel>,
 }
 
 /// Each Step repeats the same system text; storing it as content keeps one copy.
@@ -1226,10 +1242,14 @@ impl DriverModel {
         }
         let manual_continuation_admission =
             matches!(input.as_ref(), RunInput::Continuation { .. }) && view.steps.is_empty();
+        let keeps_directives = maka_model::reasoning::keeps_effort_directives(&model.provider.kind);
+        let fresh_steering = !steering_refs.is_empty();
+        // Claude applies a new effort only from the next user input.
+        let effort_change_takes_effect =
+            !keeps_directives || fresh_steering || last_emitted_attempt.is_none();
         let step_effort =
-            if !summary && !manual_continuation_admission && source.accepted.ephemeral_effort {
-                let fresh_steering = !steering_refs.is_empty();
-                let requested = if fresh_steering {
+            if !summary && effort_change_takes_effect && source.accepted.ephemeral_effort {
+                let requested = if fresh_steering && !manual_continuation_admission {
                     steering_thinking_level
                 } else if !prior_steering && let RunInput::Message { content, .. } = input.as_ref()
                 {
@@ -1240,11 +1260,11 @@ impl DriverModel {
                 } else {
                     None
                 };
-                if let Some((level, directive)) = select_step_effort(
+                let anchor = effort_anchor(model, &source.accepted);
+                let routed = select_step_effort(
                     requested,
                     source.accepted.ephemeral_effort,
-                    (&model.provider.kind, &model.options),
-                    source.accepted.thinking_level,
+                    anchor,
                     source.accepted.declared_thinking_levels(),
                     || fresh_steering || !view.attempts.keys().any(|id| view.model_steered(*id)),
                     || super::decisions::effort::StepEscalationSignals {
@@ -1264,7 +1284,8 @@ impl DriverModel {
                                 attempt.has_provider_failure_evidence() || attempt.retry.is_some()
                             }),
                     },
-                ) {
+                );
+                if let Some((level, directive)) = effort_update(&messages, model, anchor, routed) {
                     messages.append(directive).await?;
                     Some(level)
                 } else {
@@ -1473,7 +1494,7 @@ impl DriverModel {
                             &settings,
                             &definitions,
                             prior,
-                            usize::from(step_effort.is_some()),
+                            usize::from(step_effort.is_some() && !keeps_directives),
                             &self.cancellation,
                         )
                         .await?
@@ -1672,6 +1693,7 @@ impl DriverModel {
                 tool_choice: request.request.tool_choice,
                 instructions_text: None,
                 system_text: None,
+                kept_effort: step_effort.filter(|_| keeps_directives),
             };
             let (body, texts) = frozen.seal()?;
             let recovery_value = FrozenRecovery {
@@ -2062,8 +2084,10 @@ impl DriverModel {
             let target = ReplayTarget::new(model, operation);
             let target = if conversion {
                 target.converting()
-            } else {
+            } else if summary {
                 target
+            } else {
+                target.keeping_effort(&self.source.accepted)
             };
             let mut has_main_attempt = false;
             if summary {
@@ -2167,15 +2191,7 @@ impl DriverModel {
                         && view.external.is_none()
                         && view.replans.is_empty();
                     let target_digest = prompt_prefix_eligible
-                        .then(|| {
-                            maka_agent_engine::digest(&(
-                                target.model,
-                                target.codex,
-                                &model.provider.kind,
-                                operation,
-                                conversion,
-                            ))
-                        })
+                        .then(|| maka_agent_engine::digest(&target))
                         .transpose()?;
                     let prefetched_slice = prefetched_delta
                         .as_ref()
@@ -2368,15 +2384,7 @@ impl DriverModel {
                         && view.external.is_none()
                         && view.replans.is_empty();
                     let target_digest = prompt_prefix_eligible
-                        .then(|| {
-                            maka_agent_engine::digest(&(
-                                target.model,
-                                target.codex,
-                                &model.provider.kind,
-                                operation,
-                                conversion,
-                            ))
-                        })
+                        .then(|| maka_agent_engine::digest(&target))
                         .transpose()?;
                     let prefetched_slice = prefetched_delta
                         .as_ref()
@@ -3403,13 +3411,11 @@ impl DriverModel {
         protocol: &str,
         protocol_version: u32,
         bytes: &[u8],
-    ) -> Result<(Vec<FrozenNotification>, Vec<FrozenCellKnowledge>), RunError> {
+    ) -> Result<ReplayFrozenFields, RunError> {
         if protocol != PROTOCOL || protocol_version != VERSION {
             return Err(unsupported("frozen-input-protocol-version"));
         }
-        let fields: ReplayFrozenFields = serde_json::from_slice(bytes)
-            .map_err(|_| unsupported("frozen-input-manifest-schema"))?;
-        Ok((fields.notifications, fields.recovered_cells))
+        serde_json::from_slice(bytes).map_err(|_| unsupported("frozen-input-manifest-schema"))
     }
 
     async fn replay_frozen_fields(
@@ -3417,19 +3423,17 @@ impl DriverModel {
         reader: &HistorySource<'_>,
         run: RunId,
         request: &RequestSpec,
-    ) -> Result<(Vec<FrozenNotification>, Vec<FrozenCellKnowledge>), RunError> {
+    ) -> Result<ReplayFrozenFields, RunError> {
         if request.protocol != PROTOCOL || request.protocol_version != VERSION {
             return Err(unsupported("frozen-input-protocol-version"));
         }
-        let fields: ReplayFrozenFields =
-            reader
-                .decode(run, &request.request)
-                .await
-                .map_err(|error| match error {
-                    RunError::Json(_) => unsupported("frozen-input-manifest-schema"),
-                    other => other,
-                })?;
-        Ok((fields.notifications, fields.recovered_cells))
+        reader
+            .decode(run, &request.request)
+            .await
+            .map_err(|error| match error {
+                RunError::Json(_) => unsupported("frozen-input-manifest-schema"),
+                other => other,
+            })
     }
 
     async fn frozen_input(
@@ -3639,6 +3643,7 @@ impl DriverModel {
             ReplayTarget::new(&model, ModelOperation::CodexCompaction).converting()
         } else {
             ReplayTarget::new(&model, ModelOperation::Inference)
+                .keeping_effort(&self.source.accepted)
         };
         let mut messages = preparation::PromptBuilder::new(
             self.preparation_io()?,
@@ -3665,6 +3670,10 @@ impl DriverModel {
             )
             .await?;
             append_continuation_cue(original.spec.language, &mut messages).await?;
+            let anchor = effort_anchor(&model, &self.source.accepted);
+            if let Some((_, directive)) = effort_update(&messages, &model, anchor, None) {
+                messages.append(directive).await?;
+            }
             if !messages.has_non_system_messages() {
                 return Err(RunError::InvalidInput(
                     "continuation source has no user prompt".into(),
