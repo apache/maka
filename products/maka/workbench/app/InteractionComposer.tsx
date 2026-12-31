@@ -76,7 +76,7 @@ import {
   nextQuestionStep,
   type QuestionAnswerDraft,
 } from './interactionQuestion';
-import { ChoiceIndicator } from './ChoiceIndicator';
+import { SegmentedControl, type SegmentedOption } from '@maka-agent/ui';
 import { Icon } from './Icon';
 import { CapabilityRequest, computerCapability } from './CapabilityRequest';
 import {
@@ -114,9 +114,7 @@ export function InteractionAction(props: {
   accessibilityLabel?: string;
   onPress: () => void;
   disabled?: boolean;
-  selected?: boolean;
   primary?: boolean;
-  kind?: 'radio';
   icon?: 'refresh';
   tooltip?: string;
 }) {
@@ -126,7 +124,6 @@ export function InteractionAction(props: {
     <Button
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       disabled={props.disabled}
-      selected={props.selected}
       onPress={props.onPress}
       tooltip={textTooltip(() => props.tooltip)}
       style={{
@@ -136,19 +133,12 @@ export function InteractionAction(props: {
         flexDirection: 'row',
         alignItems: 'center',
         gap: 8,
-        backgroundColor: primaryFill()
-          ? C.action
-          : props.selected
-            ? layered(C.card, 'selected')
-            : C.card,
+        backgroundColor: primaryFill() ? C.action : C.card,
       }}
       surface={props.primary ? 'action' : 'filled'}
       fill={C.card}
       focusVisibleStyle={props.primary ? actionFocusStyle() : cardFocusStyle()}
     >
-      <If when={props.kind}>
-        <ChoiceIndicator kind="radio" checked={!!props.selected} disabled={props.disabled} />
-      </If>
       <If when={props.icon}>
         <Icon
           name={props.icon!}
@@ -418,6 +408,22 @@ export function InteractionComposer({
   const findNextQuestionStep = (from: number, list: readonly QuestionAnswerDraft[]) =>
     nextQuestionStep(from, questionCount(), list);
   const needsRefresh = () => Boolean(record() && !record()!.outcome && !pending() && !loading());
+  const showPermissionScope = () =>
+    !record()?.outcome && Boolean(permissionsRequest()) && !sessionApprovalRequest();
+  const permissionScopeOptions = (): readonly SegmentedOption<PermissionScope>[] => {
+    const durations: readonly PermissionScope[] =
+      permissionsRequest()?.toolUseId === null ? ['run', 'session'] : ['once', 'run', 'session'];
+    return durations.map((duration) => ({
+      value: duration,
+      label:
+        duration === 'once'
+          ? tr('This call')
+          : duration === 'run'
+            ? tr('This run')
+            : tr('This session'),
+      testID: `approval-grant-scope-${duration}`,
+    }));
+  };
   const hasFooterActions = () =>
     !record()?.outcome &&
     !compactQuestion() &&
@@ -998,6 +1004,7 @@ export function InteractionComposer({
           </If>
         </View>
         <Scroll
+          testID="interaction-request-scroll"
           accessibilityLabel={tr('Request content')}
           style={{ flexShrink: 1, minHeight: 0, maxHeight: compactQuestion() ? 240 : 336 }}
           contentStyle={{
@@ -1318,42 +1325,6 @@ export function InteractionComposer({
                         : ''}
                     </Text>
                   </View>
-                  <If when={!sessionApprovalRequest()}>
-                    <View style={{ gap: 8 }}>
-                      <Text style={{ ...bodyTextStyle, color: C.secondary }}>
-                        {tr('Allow exactly these paths and network destinations for:')}
-                      </Text>
-                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
-                        <Each
-                          of={
-                            permissionsRequest()?.toolUseId === null
-                              ? ['run', 'session']
-                              : ['once', 'run', 'session']
-                          }
-                        >
-                          {(duration) => (
-                            <InteractionAction
-                              label={
-                                duration() === 'once'
-                                  ? tr('This call')
-                                  : duration() === 'run'
-                                    ? tr('This run')
-                                    : tr('This session')
-                              }
-                              kind="radio"
-                              disabled={blocked()}
-                              selected={scope() === duration()}
-                              onPress={inputAction(chooseScope, {
-                                sessionId,
-                                requestId,
-                                value: duration() as PermissionScope,
-                              })}
-                            />
-                          )}
-                        </Each>
-                      </View>
-                    </View>
-                  </If>
                 </If>
                 <If when={request()?.kind === 'question' && currentQuestion() !== null}>
                   <View style={{ gap: 2 }}>
@@ -1683,97 +1654,138 @@ export function InteractionComposer({
         </If>
         <If when={hasFooterActions()}>
           <View
+            testID="interaction-footer"
             style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 8,
+              gap: showPermissionScope() ? 6 : 0,
               paddingHorizontal: 16,
-              paddingVertical: 12,
+              paddingTop: showPermissionScope() ? 10 : 12,
+              paddingBottom: 12,
               borderTopWidth: 1,
               borderTopColor: C.lineSoft,
               flexShrink: 0,
             }}
           >
+            <If when={showPermissionScope()}>
+              <Text
+                testID="approval-grant-scope-label"
+                style={{
+                  ...captionTextStyle,
+                  color: C.secondary,
+                }}
+              >
+                {tr('Allow exactly these paths and network destinations for:')}
+              </Text>
+            </If>
             <View
               style={{
-                flex: 1,
                 flexDirection: 'row',
                 flexWrap: 'wrap',
-                justifyContent: 'flex-end',
-                gap: 8,
+                alignItems: 'center',
+                rowGap: 10,
+                columnGap: 12,
+                minWidth: 0,
               }}
             >
-              <If when={request()?.kind === 'form' && !record()?.outcome}>
-                <InteractionAction
-                  label={tr('Cancel request')}
-                  disabled={blocked()}
-                  onPress={answerBinding({ kind: 'form', action: 'cancel' })}
-                />
-                <InteractionAction
-                  label={tr('Decline')}
-                  tooltip={tr('Decline · D')}
-                  disabled={blocked()}
-                  onPress={answerBinding(denialAnswer())}
-                />
+              <If when={showPermissionScope()}>
+                <View testID="approval-grant-scope" style={{ maxWidth: '100%', minWidth: 0 }}>
+                  <SegmentedControl<PermissionScope>
+                    size="md"
+                    accessibilityLabel={tr(
+                      'Allow exactly these paths and network destinations for:',
+                    )}
+                    value={scope()}
+                    disabled={blocked()}
+                    options={permissionScopeOptions()}
+                    onChange={(value) => chooseScope({ sessionId, requestId, value })}
+                    style={{ maxWidth: '100%' }}
+                    segmentStyle={{ flexShrink: 1, minWidth: 0 }}
+                    textStyle={{ flexShrink: 1, minWidth: 0, textOverflow: 'ellipsis' }}
+                  />
+                </View>
               </If>
-              <If
-                when={
-                  !record()?.outcome &&
-                  (sessionApprovalRequest() ||
-                    approvalRequest() ||
-                    permissionsRequest() ||
-                    (capabilityRequest() && computerCapability(capabilityRequest()!)))
-                }
+              <View
+                style={{
+                  ...(showPermissionScope() ? { flexShrink: 0 } : { flex: 1 }),
+                  flexDirection: 'row',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  justifyContent: 'flex-end',
+                  gap: 8,
+                  marginLeft: 'auto',
+                }}
               >
-                <InteractionAction
-                  label={sessionApprovalRequest() ? tr('Deny child decision') : tr('Deny')}
-                  tooltip={
-                    sessionApprovalRequest()
-                      ? shortcut(tr('Deny child decision'), 'd')
-                      : tr('Deny · D')
+                <If when={request()?.kind === 'form' && !record()?.outcome}>
+                  <InteractionAction
+                    label={tr('Cancel request')}
+                    disabled={blocked()}
+                    onPress={answerBinding({ kind: 'form', action: 'cancel' })}
+                  />
+                  <InteractionAction
+                    label={tr('Decline')}
+                    tooltip={tr('Decline · D')}
+                    disabled={blocked()}
+                    onPress={answerBinding(denialAnswer())}
+                  />
+                </If>
+                <If
+                  when={
+                    !record()?.outcome &&
+                    (sessionApprovalRequest() ||
+                      approvalRequest() ||
+                      permissionsRequest() ||
+                      (capabilityRequest() && computerCapability(capabilityRequest()!)))
                   }
-                  disabled={blocked()}
-                  onPress={answerBinding(denialAnswer())}
-                />
-              </If>
-              <If
-                when={
-                  !record()?.outcome &&
-                  (sessionApprovalRequest() ||
-                    approvalRequest() ||
-                    permissionsRequest() ||
-                    formRequest() ||
-                    (capabilityRequest() && computerCapability(capabilityRequest()!)))
-                }
-              >
-                <InteractionAction
-                  primary
-                  tooltip={
-                    sessionApprovalRequest()
-                      ? shortcut(tr('Approve child decision'), 'mod+enter')
-                      : request()?.kind === 'form'
-                        ? shortcut(tr('Submit form'), 'mod+enter')
-                        : shortcut(tr('Allow'), 'mod+enter')
+                >
+                  <InteractionAction
+                    label={sessionApprovalRequest() ? tr('Deny child decision') : tr('Deny')}
+                    tooltip={
+                      sessionApprovalRequest()
+                        ? shortcut(tr('Deny child decision'), 'd')
+                        : tr('Deny · D')
+                    }
+                    disabled={blocked()}
+                    onPress={answerBinding(denialAnswer())}
+                  />
+                </If>
+                <If
+                  when={
+                    !record()?.outcome &&
+                    (sessionApprovalRequest() ||
+                      approvalRequest() ||
+                      permissionsRequest() ||
+                      formRequest() ||
+                      (capabilityRequest() && computerCapability(capabilityRequest()!)))
                   }
-                  label={
-                    busy()
-                      ? tr('Recording answer…')
-                      : sessionApprovalRequest()
-                        ? tr('Approve child decision')
+                >
+                  <InteractionAction
+                    primary
+                    tooltip={
+                      sessionApprovalRequest()
+                        ? shortcut(tr('Approve child decision'), 'mod+enter')
                         : request()?.kind === 'form'
-                          ? tr('Submit form')
-                          : tr('Allow')
-                  }
-                  disabled={
-                    blocked() ||
-                    (request()?.kind === 'session_approval' && !sessionApprovalReady()) ||
-                    (request()?.kind === 'form' && !form().answer) ||
-                    (request()?.kind === 'service_approval' &&
-                      (!completeArguments() || argumentBusy() || !!argumentError()))
-                  }
-                  onPress={answerBinding(submissionAnswer())}
-                />
-              </If>
+                          ? shortcut(tr('Submit form'), 'mod+enter')
+                          : shortcut(tr('Allow'), 'mod+enter')
+                    }
+                    label={
+                      busy()
+                        ? tr('Recording answer…')
+                        : sessionApprovalRequest()
+                          ? tr('Approve child decision')
+                          : request()?.kind === 'form'
+                            ? tr('Submit form')
+                            : tr('Allow')
+                    }
+                    disabled={
+                      blocked() ||
+                      (request()?.kind === 'session_approval' && !sessionApprovalReady()) ||
+                      (request()?.kind === 'form' && !form().answer) ||
+                      (request()?.kind === 'service_approval' &&
+                        (!completeArguments() || argumentBusy() || !!argumentError()))
+                    }
+                    onPress={answerBinding(submissionAnswer())}
+                  />
+                </If>
+              </View>
             </View>
           </View>
         </If>
