@@ -1957,6 +1957,20 @@ pub struct HistorySearch {
     /// digits, connector punctuation or join controls); not dictionary segmentation.
     pub whole_word: bool,
     pub include_internal: bool,
+    /// Optional allow-list of canonical fields to match during backend pagination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<maka_agent_ports::session::history::SourceField>>,
+    /// Optional chat projection filter so in-conversation find only returns rows visible in chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_mode: Option<HistorySearchChatMode>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentHistorySearchChatMode")]
+pub enum HistorySearchChatMode {
+    Ordinary,
+    Baka,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -2167,6 +2181,9 @@ pub struct RoomSearchRead {
     #[serde(default)]
     #[schemars(range(min = 1, max = 100))]
     pub limit: Option<u32>,
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 9_007_199_254_740_991u64))]
+    pub before_sequence: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
@@ -2182,6 +2199,8 @@ pub struct RoomSearchMatchView {
 #[schemars(rename = "AgentRoomSearchResult")]
 pub struct RoomSearchResult {
     pub items: Vec<RoomSearchMatchView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before_sequence: Option<u64>,
 }
 
 #[derive(Clone, Deserialize, Serialize, JsonSchema)]

@@ -5453,6 +5453,15 @@ export type AgentRoomDeliveryState =
       reason: string;
     };
 export type AgentRoomParticipantActivity = 'idle' | 'working' | 'waiting';
+/**
+ * An explicitly selected canonical transcript field, never an execution grant.
+ */
+export type SourceField =
+  | ('body' | 'thinking' | 'tool_name' | 'failure_message' | 'error_class' | 'arguments' | 'result')
+  | 'receipt'
+  | 'provider_metadata'
+  | 'original';
+export type AgentHistorySearchChatMode = 'ordinary' | 'baka';
 export type AgentHistorySearchPage = {
   kind: 'ready';
   through: number;
@@ -5620,14 +5629,6 @@ export type AgentHistorySearchPage = {
    */
   nextAfter: HistoryRowAddress | null;
 };
-/**
- * An explicitly selected canonical transcript field, never an execution grant.
- */
-export type SourceField =
-  | ('body' | 'thinking' | 'tool_name' | 'failure_message' | 'error_class' | 'arguments' | 'result')
-  | 'receipt'
-  | 'provider_metadata'
-  | 'original';
 export type AgentHistorySourceReference =
   | {
       kind: 'row';
@@ -10302,6 +10303,14 @@ export interface AgentHistorySearch {
    */
   wholeWord: boolean;
   includeInternal: boolean;
+  /**
+   * Optional allow-list of canonical fields to match during backend pagination.
+   */
+  fields?: SourceField[] | null;
+  /**
+   * Optional chat projection filter so in-conversation find only returns rows visible in chat.
+   */
+  chatMode?: AgentHistorySearchChatMode | null;
 }
 export interface AgentHistoryMatch {
   order: HistoryOrder;

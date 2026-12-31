@@ -70,6 +70,8 @@ export interface RecallAnchor {
   messageId: string;
   position: HistoryRowAddress;
   through: number;
+  query?: string;
+  terms?: readonly string[];
 }
 
 /** Routing and presentation operations owned by the selected workbench root. */

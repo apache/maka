@@ -24,6 +24,7 @@ import {
   createAnimatedValue,
   Easing,
   effect,
+  keymap,
   lifecycle,
   List,
   platform,
@@ -39,9 +40,22 @@ import {
   type InputRef,
   type JSX,
   type ListRef,
+  type Signal,
   type ViewRef,
 } from 'nsh';
-import { Checkbox, Menu, MenuItem, MenuSeparator, Presence } from 'nsh/base';
+import { Checkbox, Menu, MenuItem, MenuSeparator, Presence, TextView } from 'nsh/base';
+import { ConversationFindBar } from './ConversationFindBar';
+import { createConversationFindController } from './conversationFindController';
+import {
+  findQueryRanges,
+  RowFindSegmentCache,
+  type RemoteFindMatch,
+  type SearchableSegment,
+} from './conversationFindCore';
+import { withRoomInvitations } from './RoomInviteCard';
+import { roomInlineSegments } from './roomMessage';
+import { markdownExtensions } from './SpecView';
+import { splitSpecMarkdown } from './spec/session.ts';
 import { host as nativeHost } from 'maka/host';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { draftWriteQueue } from './draftWriteQueue';
@@ -512,6 +526,7 @@ export function createRoomWorkspace(options: {
   const renameTitle = signal('');
   const removing = signal<AgentSession | null>(null);
   const composers = new Map<string, RoomComposerHandle>();
+  const findHandlers = new Map<string, () => boolean>();
   let alive = true;
   let navigation = 0;
   const shown = () => options.active() && options.visible();
@@ -1752,6 +1767,7 @@ export function createRoomWorkspace(options: {
             {(entry) => {
               const { id: roomKey, guest } = entry();
               let attachedHandle: RoomComposerHandle | null = null;
+              let attachedFind: (() => boolean) | null = null;
               const slot = () => sessionSlotPresentation(revealState(), roomKey);
               const roomVisible = () => shown() && selected() === roomKey;
               return (
@@ -1836,6 +1852,16 @@ export function createRoomWorkspace(options: {
                         attachedHandle = null;
                         composers.delete(roomKey);
                       }
+                    }}
+                    attachFind={(handler) => {
+                      attachedFind = handler;
+                      findHandlers.set(roomKey, handler);
+                      return () => {
+                        if (attachedFind === handler && findHandlers.get(roomKey) === handler) {
+                          attachedFind = null;
+                          findHandlers.delete(roomKey);
+                        }
+                      };
                     }}
                   />
                 </View>
@@ -2113,6 +2139,10 @@ export function createRoomWorkspace(options: {
     flushForLeave: () => activeComposer()?.flushForLeave() ?? Promise.resolve(),
     deliverPrompt: (action: RoomComposerPromptAction) =>
       activeComposer()?.deliverPrompt(action) ?? false,
+    openFind: () => {
+      const id = currentRoomId();
+      return id ? (findHandlers.get(id)?.() ?? false) : false;
+    },
     directory: () =>
       selected()
         ? (known().get(selected()!)?.workspace.path ??
@@ -2194,6 +2224,7 @@ export function RoomTimeline(props: {
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   openAttachment?(attachment: AttachmentFilePreview): void;
   attach(handle: RoomComposerHandle | null): void;
+  attachFind?(handler: () => boolean): () => void;
 }) {
   const guest = props.guest;
   const canManageSchedules = () => !guest && Boolean(props.localOwner);
@@ -2497,6 +2528,7 @@ export function RoomTimeline(props: {
     canSelect: props.visible,
     canHandleEscape: () =>
       !hasOpenModalSurface() &&
+      !roomFind.open() &&
       !membersOpen() &&
       !editingTopic() &&
       !viewer() &&
@@ -3184,7 +3216,31 @@ export function RoomTimeline(props: {
     }, 1750);
   };
 
-  const focusMessage = async (messageId: string) => {
+  type RoomRemoteHit = { id: string; sequence: number };
+  const roomRemoteHits = signal<readonly RoomRemoteHit[]>([]);
+  const roomRemoteSearching = signal(false);
+  const roomRemoteHasMore = signal(false);
+  const roomRemoteFailed = signal(false);
+  let roomRemoteSeq = 0;
+  let roomRemoteQuery: string | null = null;
+  let roomRemoteCursor: number | null = null;
+  let roomRemoteTimer: ReturnType<typeof setTimeout> | undefined;
+  const roomSegmentCache = new RowFindSegmentCache();
+  cleanup(() => {
+    roomRemoteSeq += 1;
+    if (roomRemoteTimer !== undefined) {
+      clearTimeout(roomRemoteTimer);
+      roomRemoteTimer = undefined;
+    }
+    roomSegmentCache.clear();
+  });
+
+  const focusMessage = async (
+    messageId: string,
+    searchQuery?: string,
+    isCurrent: () => boolean = () => true,
+  ): Promise<'located' | 'missing' | 'unavailable'> => {
+    if (!isCurrent()) return 'unavailable';
     cancelRoomRestore();
     const revealAction = planRoomMessageReveal(roomLayout(), {
       pluginSpaceActive: pluginSpaceActive(),
@@ -3198,12 +3254,16 @@ export function RoomTimeline(props: {
       localEscapedToChat.set(true);
     }
     try {
+      const outcome: { status: 'located' | 'missing' | 'unavailable' } = {
+        status: 'unavailable',
+      };
       await runTimeline(async () => {
-        if (!alive) return;
+        if (!alive || !isCurrent()) return;
         if (!map().has(messageId)) {
           const page = await read({ kind: 'around_message', messageId });
-          if (!alive) return;
+          if (!alive || !isCurrent()) return;
           const hasTarget = page.items.some((item) => item.id === messageId);
+          outcome.status = hasTarget ? 'located' : 'missing';
           if (hasTarget) {
             pendingScrollId = messageId;
             if (page.after !== null) atEnd.set(false);
@@ -3212,16 +3272,353 @@ export function RoomTimeline(props: {
             if (page.after !== null) atEnd.set(false);
           }
           publish(page, 'replace');
-        } else if (!scrollToMessage(messageId)) {
-          pendingScrollId = messageId;
+        } else {
+          outcome.status = 'located';
+          if (!scrollToMessage(messageId)) {
+            pendingScrollId = messageId;
+          }
         }
       });
-      if (alive) flashHighlight(messageId);
+      if (!alive || !isCurrent()) return 'unavailable';
+      if (outcome.status === 'located') {
+        flashHighlight(messageId);
+        if (searchQuery?.trim()) {
+          roomFind.openFind({
+            initialQuery: searchQuery.trim(),
+            mode: 'literal',
+            preferredEntryKey: messageId,
+            focusInput: false,
+          });
+        }
+      }
+      return outcome.status;
     } catch (reason) {
       if (pendingScrollId === messageId) pendingScrollId = null;
-      if (alive) error.set(reasonText(reason));
+      if (alive && isCurrent()) error.set(reasonText(reason));
+      return 'unavailable';
     }
   };
+
+  const remoteRoomMatches = computed<readonly RemoteFindMatch<string>[]>(() => {
+    const hits = roomRemoteHits();
+    if (hits.length === 0) return [];
+    const loadedMap = map();
+    const firstSequence = messages()[0]?.sequence ?? Number.MAX_SAFE_INTEGER;
+    const out: RemoteFindMatch<string>[] = [];
+    for (const hit of hits) {
+      if (loadedMap.has(hit.id)) continue;
+      out.push({
+        key: hit.id,
+        placement: hit.sequence < firstSequence ? 'before' : 'after',
+        target: hit.id,
+      });
+    }
+    return out;
+  });
+
+  const ROOM_FIND_PAGE_LIMIT = 50;
+  const ROOM_FIND_INITIAL_MAX_PAGES = 4;
+  const ROOM_FIND_LOAD_MORE_MAX_PAGES = 8;
+
+  const fetchRoomRemotePages = async (
+    seq: number,
+    query: string,
+    maxPages: number,
+  ): Promise<boolean> => {
+    const byId = new Map<string, RoomRemoteHit>();
+    for (const hit of roomRemoteHits()) byId.set(hit.id, hit);
+    let cursor = roomRemoteCursor;
+    let addedUnloaded = false;
+    let pages = 0;
+    batch(() => {
+      roomRemoteSearching.set(true);
+      roomRemoteFailed.set(false);
+    });
+    try {
+      while (pages < maxPages) {
+        if (!alive || seq !== roomRemoteSeq) return false;
+        const res = await props.host.query('agent', 'roomSearch', {
+          sessionId: props.sessionId,
+          query,
+          limit: ROOM_FIND_PAGE_LIMIT,
+          beforeSequence: cursor ?? undefined,
+        });
+        if (!alive || seq !== roomRemoteSeq) return false;
+        pages += 1;
+        const loadedMap = map();
+        for (const item of res.items) {
+          const id = item.message.id;
+          if (!byId.has(id)) {
+            byId.set(id, { id, sequence: item.message.sequence });
+            if (!loadedMap.has(id)) addedUnloaded = true;
+          }
+        }
+        cursor = res.nextBeforeSequence ?? null;
+        if (cursor === null || addedUnloaded) break;
+      }
+      if (!alive || seq !== roomRemoteSeq) return false;
+      roomRemoteCursor = cursor;
+      const merged = Array.from(byId.values()).sort((a, b) => a.sequence - b.sequence);
+      batch(() => {
+        roomRemoteHits.set(merged);
+        roomRemoteHasMore.set(cursor !== null);
+        roomRemoteSearching.set(false);
+        roomRemoteFailed.set(false);
+      });
+      return addedUnloaded;
+    } catch {
+      if (!alive || seq !== roomRemoteSeq) return false;
+      batch(() => {
+        roomRemoteSearching.set(false);
+        roomRemoteFailed.set(true);
+      });
+      return false;
+    }
+  };
+
+  const expandedMessages = new Map<string, Signal<boolean>>();
+  const messageExpanded = (messageId: string) => {
+    let state = expandedMessages.get(messageId);
+    if (!state) {
+      state = signal(false);
+      expandedMessages.set(messageId, state);
+    }
+    return state;
+  };
+
+  effect(() => {
+    const current = map();
+    for (const key of expandedMessages.keys()) {
+      if (!current.has(key)) expandedMessages.delete(key);
+    }
+  });
+
+  const roomChatVisible = () =>
+    planRoomMessageReveal(roomLayout(), {
+      pluginSpaceActive: pluginSpaceActive(),
+      chatDrawerOpen: chatDrawerOpen(),
+    }) === 'none';
+
+  const roomFind = createConversationFindController<string>({
+    isAlive: () => alive,
+    isSurfaceActive: () => props.visible() && roomChatVisible(),
+    isTextViewSegment: (segmentKey) => !segmentKey.startsWith('inline:'),
+    collectSegments: (query, mode, terms, plainTextCache) => {
+      roomSegmentCache.prepareQuery(`${mode}\0${query}\0${terms?.join('\x1f') ?? ''}`);
+      const activeKeys = new Set<string>();
+      const segments: SearchableSegment[] = [];
+      const activeEditId = editingMessageId();
+      for (const msg of messages()) {
+        if (msg.deletedAt || !msg.content.text || msg.id === activeEditId) continue;
+        activeKeys.add(msg.id);
+        const cached = roomSegmentCache.getOrCompute(
+          msg.id,
+          msg.author.kind,
+          { text: msg.content.text, streaming: false, now: 0, throttleMs: 0 },
+          () => {
+            const local: SearchableSegment[] = [];
+            const isHuman =
+              msg.author.kind === 'human' ||
+              msg.author.kind === 'guest_human' ||
+              msg.author.kind === 'remote_human';
+            const inline = isHuman ? roomInlineSegments(msg.content.text) : null;
+            if (inline !== null) {
+              inline.forEach((seg, idx) => {
+                const text = seg.kind === 'text' ? seg.text : seg.label;
+                if (!text) return;
+                const ranges = findQueryRanges(text, query, mode, terms);
+                if (ranges.length > 0) {
+                  local.push({
+                    entryKey: msg.id,
+                    segmentKey: `inline:${idx}`,
+                    ranges,
+                  });
+                }
+              });
+              return local;
+            }
+            const baseParts = splitSpecMarkdown(msg.content.text);
+            const parts = msg.content.text.includes('maka://room-invite/v1?')
+              ? withRoomInvitations(baseParts)
+              : baseParts;
+            for (const seg of parts) {
+              if (seg.kind !== 'markdown' || !seg.text) continue;
+              const plain = plainTextCache.getOrCompute(seg.text, true, () =>
+                TextView.plainText(
+                  TextView.parse(seg.text, { preserveLineBreaks: true }, markdownExtensions),
+                ),
+              );
+              const ranges = findQueryRanges(plain, query, mode, terms);
+              if (ranges.length > 0) {
+                local.push({
+                  entryKey: msg.id,
+                  segmentKey: seg.key,
+                  ranges,
+                });
+              }
+            }
+            return local;
+          },
+        );
+        for (const seg of cached) segments.push(seg);
+      }
+      roomSegmentCache.prune(activeKeys);
+      return segments;
+    },
+    remoteMatches: remoteRoomMatches,
+    remoteSearching: roomRemoteSearching,
+    remoteHasMore: roomRemoteHasMore,
+    remoteFailed: roomRemoteFailed,
+    revealLoaded: (match) => {
+      cancelRoomRestore();
+      messageExpanded(match.entryKey).set(true);
+      if (!scrollToMessage(match.entryKey)) pendingScrollId = match.entryKey;
+    },
+    revealRemote: async (messageId, _delta, isCurrent) => {
+      if (!isCurrent()) return { kind: 'unavailable' };
+      const status = await focusMessage(messageId, undefined, isCurrent);
+      if (!isCurrent() || status === 'unavailable') return { kind: 'unavailable' };
+      if (status === 'missing') return { kind: 'not_visible' };
+      messageExpanded(messageId).set(true);
+      return { kind: 'revealed', entryKey: messageId };
+    },
+    loadMoreRemote: async () => {
+      if (!alive || !roomRemoteQuery || roomRemoteCursor === null || roomRemoteSearching()) {
+        return false;
+      }
+      return fetchRoomRemotePages(roomRemoteSeq, roomRemoteQuery, ROOM_FIND_LOAD_MORE_MAX_PAGES);
+    },
+    onClose: (restoreFocus) => {
+      roomRemoteSeq += 1;
+      roomRemoteQuery = null;
+      roomRemoteCursor = null;
+      if (roomRemoteTimer !== undefined) {
+        clearTimeout(roomRemoteTimer);
+        roomRemoteTimer = undefined;
+      }
+      roomSegmentCache.clear();
+      batch(() => {
+        roomRemoteHits.set([]);
+        roomRemoteSearching.set(false);
+        roomRemoteHasMore.set(false);
+        roomRemoteFailed.set(false);
+      });
+      if (restoreFocus && alive && focused()) composer?.focus();
+    },
+  });
+
+  // Search full durable Room history via roomSearch when the timeline has unloaded pages.
+  effect(() => {
+    const isActive = roomFind.active();
+    const rawQuery = roomFind.query();
+    const trimmed = rawQuery.trim();
+    const hasUnloaded = Boolean(before() || after());
+    if (!isActive || !trimmed || guest) {
+      if (roomRemoteTimer !== undefined) {
+        clearTimeout(roomRemoteTimer);
+        roomRemoteTimer = undefined;
+      }
+      roomRemoteSeq += 1;
+      roomRemoteQuery = null;
+      roomRemoteCursor = null;
+      untracked(() => {
+        roomRemoteHits.set([]);
+        roomRemoteSearching.set(false);
+        roomRemoteHasMore.set(false);
+        roomRemoteFailed.set(false);
+      });
+      return;
+    }
+    // Preserve cached roomSearch hits when panning timeline pages for the same query.
+    if (roomRemoteQuery === rawQuery) return;
+    if (!hasUnloaded) {
+      if (roomRemoteTimer !== undefined) {
+        clearTimeout(roomRemoteTimer);
+        roomRemoteTimer = undefined;
+      }
+      roomRemoteSeq += 1;
+      roomRemoteQuery = null;
+      roomRemoteCursor = null;
+      untracked(() => {
+        roomRemoteHits.set([]);
+        roomRemoteSearching.set(false);
+        roomRemoteHasMore.set(false);
+        roomRemoteFailed.set(false);
+      });
+      return;
+    }
+    if (roomRemoteTimer !== undefined) {
+      clearTimeout(roomRemoteTimer);
+      roomRemoteTimer = undefined;
+    }
+    const seq = ++roomRemoteSeq;
+    roomRemoteQuery = rawQuery;
+    roomRemoteCursor = null;
+    untracked(() => {
+      roomRemoteHits.set([]);
+      roomRemoteSearching.set(true);
+      roomRemoteHasMore.set(false);
+      roomRemoteFailed.set(false);
+    });
+    roomRemoteTimer = setTimeout(() => {
+      roomRemoteTimer = undefined;
+      void fetchRoomRemotePages(seq, rawQuery, ROOM_FIND_INITIAL_MAX_PAGES);
+    }, 140);
+  });
+
+  effect(() => {
+    if (!props.visible()) {
+      roomRemoteSeq += 1;
+      if (roomRemoteTimer !== undefined) {
+        clearTimeout(roomRemoteTimer);
+        roomRemoteTimer = undefined;
+      }
+      untracked(() => {
+        roomRemoteSearching.set(false);
+        roomFind.cancelPending();
+        roomFind.clearCache();
+      });
+    }
+  });
+
+  effect(() => {
+    if (!props.visible()) {
+      untracked(() => roomFind.clearCache());
+    }
+  });
+
+  const canOpenRoomFind = () =>
+    alive &&
+    props.visible() &&
+    roomChatVisible() &&
+    !hasOpenModalSurface() &&
+    !membersOpen() &&
+    !editingTopic() &&
+    !viewer();
+
+  const triggerRoomFind = () => {
+    if (!canOpenRoomFind()) return false;
+    roomFind.openFind({ focusInput: true });
+    return true;
+  };
+
+  const detachFind = props.attachFind?.(triggerRoomFind);
+  if (detachFind) cleanup(detachFind);
+
+  effect(() => {
+    if (!focused() || !canOpenRoomFind()) return;
+    return keymap.bind('mod+f', () => void triggerRoomFind(), {
+      when: 'always',
+      overFocused: true,
+    });
+  });
+
+  effect(() => {
+    if (!roomFind.open() || !focused() || !canOpenRoomFind() || editingMessageId() !== null) {
+      return;
+    }
+    return keymap.bind('escape', () => roomFind.close(true), { when: 'always' });
+  });
 
   const closeStream = async () => {
     const current = stream;
@@ -4018,7 +4415,7 @@ export function RoomTimeline(props: {
                   onOpenSpaces={openSpaces}
                   onOpenAgent={toggleAgent}
                   onOpenMembers={() => membersOpen.set(true)}
-                  onJump={(id) => void focusMessage(id)}
+                  onJump={(id, searchText) => void focusMessage(id, searchText)}
                   onUnpin={(id) => togglePin(id, false)}
                   menuItems={props.roomMenuItems?.(roomMenuExtras())}
                 />
@@ -4129,6 +4526,21 @@ export function RoomTimeline(props: {
                     </Text>
                   </Button>
                 </View>
+              </If>
+              <If when={platform.idiom === 'terminal' && roomFind.active()}>
+                <ConversationFindBar
+                  active={roomFind.active}
+                  focusSeq={roomFind.focusSeq}
+                  query={roomFind.query}
+                  count={roomFind.count}
+                  current={roomFind.current}
+                  searching={roomFind.searching}
+                  hasMore={roomFind.hasMore}
+                  failed={roomFind.failed}
+                  onChange={roomFind.setQuery}
+                  onStep={roomFind.step}
+                  onClose={roomFind.close}
+                />
               </If>
               <View style={{ flex: 1, minHeight: 0, position: 'relative' }}>
                 <List
@@ -4408,6 +4820,7 @@ export function RoomTimeline(props: {
                         sameDayAsPrev() &&
                         isSameDayGroupContinuation(prev(), message(), seatId),
                     );
+                    const bindSearch = computed(() => roomFind.bindOwner(message().id));
                     return (
                       <View style={{ width: '100%', maxWidth: 912, alignSelf: 'center' }}>
                         <RoomMessageRow
@@ -4426,6 +4839,13 @@ export function RoomTimeline(props: {
                           isLive={() => liveAddedIds.has(message().id)}
                           isHighlighted={() => highlightedId() === message().id}
                           highlightTick={highlightTick}
+                          bindSearch={bindSearch()}
+                          highlightPreview={roomFind.highlightPreview}
+                          isExpanded={() => messageExpanded(message().id)()}
+                          setExpanded={(value) => {
+                            const state = messageExpanded(message().id);
+                            if (state() !== value) state.set(value);
+                          }}
                           isEditing={() => editingMessageId() === message().id}
                           isSavingEdit={savingEdit}
                           editDraft={editDraft}
@@ -4470,6 +4890,22 @@ export function RoomTimeline(props: {
                     );
                   }}
                 </List>
+
+                <If when={platform.idiom !== 'terminal' && roomFind.active()}>
+                  <ConversationFindBar
+                    active={roomFind.active}
+                    focusSeq={roomFind.focusSeq}
+                    query={roomFind.query}
+                    count={roomFind.count}
+                    current={roomFind.current}
+                    searching={roomFind.searching}
+                    hasMore={roomFind.hasMore}
+                    failed={roomFind.failed}
+                    onChange={roomFind.setQuery}
+                    onStep={roomFind.step}
+                    onClose={roomFind.close}
+                  />
+                </If>
 
                 {/* Floating absolute Latest circular button (never shifts scroll height) */}
                 <Presence

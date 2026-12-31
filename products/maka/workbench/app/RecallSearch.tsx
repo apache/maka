@@ -89,9 +89,12 @@ import {
   fontWeights,
 } from './ui';
 
-export type { SearchScope };
-export type { RecallAnchor } from '../../../../packages/plugin-sdk/src/workbench-views.js';
-export type RecallTarget = ReturnType<typeof searchDestination>;
+import type { RecallAnchor } from '../../../../packages/plugin-sdk/src/workbench-views.js';
+
+export type { RecallAnchor, SearchScope };
+export type RecallTarget = Omit<ReturnType<typeof searchDestination>, 'anchor'> & {
+  anchor?: RecallAnchor;
+};
 type Request = {
   rootId: string;
   id: number;
@@ -152,6 +155,7 @@ export function RecallSearch(props: {
   fleet?: WorkspaceBrowserFleet;
   initialRootId?: string;
   initialScope?: SearchScope;
+  initialQuery?: string;
   origin: string | null;
   within?: boolean;
   open(origin: string | null, target: RecallTarget): Promise<boolean | void>;
@@ -176,7 +180,8 @@ export function RecallSearch(props: {
           title: root.rootId === fleet.localRootId ? tr('This computer') : root.name,
         })) ?? [],
   );
-  const query = signal('');
+  const initialQuery = props.initialQuery?.trim() ?? '';
+  const query = signal(initialQuery);
   const scope = signal<Scope>(
     props.within && origin !== null && rootId() === host.rootId
       ? 'within'
@@ -412,7 +417,7 @@ export function RecallSearch(props: {
         if (alive && currentRequest() === request) void read(request);
       }, SEARCH_PAUSE_MS);
   };
-  untracked(() => search(''));
+  untracked(() => search(initialQuery, Boolean(initialQuery)));
   const failure = () => {
     const current = state();
     return current.kind === 'failed' ? current : null;
@@ -441,7 +446,20 @@ export function RecallSearch(props: {
     const current = answer();
     const row = rows()[rowIndex];
     if (!current || row?.kind !== 'result' || row.id !== id || offline(row.result)) return;
-    const target = searchDestination(current.request.rootId, row.result);
+    const baseTarget = searchDestination(current.request.rootId, row.result);
+    const trimmedQuery = query().trim();
+    const terms = current.request.terms;
+    const target: RecallTarget =
+      baseTarget.anchor && (trimmedQuery || (terms && terms.length > 0))
+        ? {
+            ...baseTarget,
+            anchor: {
+              ...baseTarget.anchor,
+              query: trimmedQuery || (terms ? terms.join(' ') : undefined),
+              terms: terms ? [...terms] : undefined,
+            },
+          }
+        : baseTarget;
     if (row.within) delete target.homeRoomSessionId;
     batch(() => {
       selected.set(rowIndex);

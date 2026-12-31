@@ -86,6 +86,22 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     }[]
   >([]);
   const floating = signal<FloatingSessionInput | null>(null);
+  type RoomFindOwner = {
+    sessionId(): string | null;
+    canFind(): boolean;
+    openFind(): boolean;
+  };
+  const roomFindOwners = signal<RoomFindOwner[]>([]);
+  const registerRoomFind = (entry: RoomFindOwner) => {
+    roomFindOwners.set([...roomFindOwners(), entry]);
+    return () => {
+      roomFindOwners.set(roomFindOwners().filter((candidate) => candidate !== entry));
+    };
+  };
+  const roomFindOwner = (sessionId: string | null) => {
+    if (!sessionId) return undefined;
+    return roomFindOwners().find((entry) => entry.sessionId() === sessionId && entry.canFind());
+  };
   const window: ConversationWindow = {
     workspace: signal<WorkspaceViewHandle | null>(null),
     forwardTarget(sessionId) {
@@ -110,7 +126,19 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       ),
     sideViewing: (id) =>
       sides().some((pane) => pane.viewing(id)) || rooms().some((room) => room.viewing(id)),
-    command: (id) => invokeFocusedConversation([views, ...sides()], id),
+    command: (id) => {
+      const panes = [views, ...sides()];
+      const focusedPane = panes.find((pane) => pane.focused());
+      if (focusedPane) {
+        focusedPane.command(id);
+        return;
+      }
+      if (id === 'find') {
+        const activeRoom = roomFindOwners().find((entry) => entry.canFind());
+        if (activeRoom?.openFind()) return;
+      }
+      invokeFocusedConversation(panes, id);
+    },
     fileDropTarget: (sessionId) => owner(sessionId)?.fileDropTarget() ?? null,
     chatDropTargets: () =>
       [views, ...sides()].flatMap((pane) => {
@@ -275,6 +303,13 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           attach={(handle) => {
             composer = handle;
           }}
+          attachFind={(handler) =>
+            registerRoomFind({
+              sessionId: () => id,
+              canFind: () => (shell.paneVisible ?? shell.visible)() && !shell.blocked(),
+              openFind: handler,
+            })
+          }
         />
       </View>
     );
@@ -407,8 +442,19 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       id,
       {
         kind: 'command' as const,
-        enabled: (input: UiCommandContext) => owner(input.sessionId)?.enabled(id) ?? false,
-        run: (input: UiCommandContext) => owner(input.sessionId)?.run(id, input.argument),
+        enabled: (input: UiCommandContext) => {
+          const pane = owner(input.sessionId);
+          if (pane) return pane.enabled(id);
+          if (id === 'find') return roomFindOwner(input.sessionId) !== undefined;
+          return false;
+        },
+        run: (input: UiCommandContext) => {
+          const pane = owner(input.sessionId);
+          if (pane) return pane.run(id, input.argument);
+          if (id === 'find') {
+            roomFindOwner(input.sessionId)?.openFind();
+          }
+        },
       },
     ]),
   );
@@ -429,6 +475,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               input={input}
               sideAskMode={window.selectionAskMode}
               deliverSidePrompt={(sessionId, action) => window.prompt?.(sessionId, action) ?? false}
+              registerFind={registerRoomFind}
               renderSide={(side) => (
                 <HostProvider value={host}>
                   <Split

@@ -216,7 +216,7 @@ export function RoomHeaderControls(props: {
   onOpenSpaces?: () => void;
   onOpenAgent(id: string): void;
   onOpenMembers(): void;
-  onJump(messageId: string): void;
+  onJump(messageId: string, query?: string): void;
   onUnpin(messageId: string): void;
   menuItems?: JSX.Element;
 }) {
@@ -718,9 +718,9 @@ export function RoomHeaderControls(props: {
             sessionId={props.sessionId}
             host={props.host}
             name={props.name}
-            onJump={(id) => {
+            onJump={(id, searchText) => {
               searchOpen.set(false);
-              props.onJump(id);
+              props.onJump(id, searchText);
             }}
           />
         </Popover>
@@ -814,7 +814,7 @@ function RoomSearchPopoverBody(props: {
   sessionId: string;
   host: Host;
   name(id: string): string;
-  onJump(messageId: string): void;
+  onJump(messageId: string, query?: string): void;
 }) {
   const query = signal('');
   const searchState = signal<RoomSearchState<SearchMatch>>({ kind: 'idle' });
@@ -915,7 +915,7 @@ function RoomSearchPopoverBody(props: {
                 onPress={() => {
                   const state = searchState();
                   if (state.kind === 'results' && state.query === query().trim()) {
-                    props.onJump(match().message.id);
+                    props.onJump(match().message.id, state.query || undefined);
                   }
                 }}
                 style={{

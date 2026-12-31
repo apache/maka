@@ -235,11 +235,15 @@ import {
   isReplyWithActions,
   recentReplyTarget,
   stableRowId,
+  collectHydratedRowTailPages,
   replaceHistoryMetadata,
   pruneConversationWindowStates,
 } from '../../../../products/maka/workbench/app/history';
 import type { Row, Subscription } from '../../../../products/maka/workbench/app/history';
-import { sessionIdFromLink } from '../../../../products/maka/workbench/app/skillTokenText';
+import {
+  sessionIdFromLink,
+  skillTokenVisibleText,
+} from '../../../../products/maka/workbench/app/skillTokenText';
 import {
   specReplyExcerpt,
   type SpecRetryControl,
@@ -383,6 +387,7 @@ import { DiscoveryPanel } from '../../../../products/maka/workbench/app/Discover
 import { pickFallbackNativeModel } from '../../../../products/maka/workbench/app/discoveryCore';
 import { readSettingsModels } from '../../../../products/maka/workbench/app/settingsModels';
 import {
+  bakaPartPrefix,
   bakaRowOutputSources,
   isVisibleBakaMessage,
   bakaTurnRowKey,
@@ -395,6 +400,19 @@ import {
   shouldAcknowledgeBakaReply,
   summarizeTextExcerpt,
 } from '../../../../products/maka/workbench/app/bakaTranscriptCore';
+import { ConversationFindBar } from '../../../../products/maka/workbench/app/ConversationFindBar';
+import { createConversationFindController } from '../../../../products/maka/workbench/app/conversationFindController';
+import {
+  findQueryRanges,
+  RowFindSegmentCache,
+  BoundedPlainTextCache,
+  type FindMatchMode,
+  type RemoteFindMatch,
+  type SearchableSegment,
+} from '../../../../products/maka/workbench/app/conversationFindCore';
+import { withRoomInvitations } from '../../../../products/maka/workbench/app/RoomInviteCard';
+import { markdownExtensions } from '../../../../products/maka/workbench/app/SpecView';
+import { splitSpecMarkdown } from '../../../../products/maka/workbench/app/spec/session.ts';
 import type {
   HistoryQuote,
   QuoteRef,
@@ -426,6 +444,7 @@ import {
 import {
   isStandardBodyUserRow,
   MessageRow,
+  originLabel,
   type MessageViewState,
 } from '../../../../products/maka/workbench/app/MessageRow';
 import { createLiveRowTracker } from '../../../../products/maka/workbench/app/liveMessageMotion';
@@ -582,6 +601,8 @@ import type {
   AgentHistoryAttachment,
   AgentHistoryChunk,
   AgentHistoryLandmark,
+  AgentHistoryMatch,
+  AgentHistorySearchPage,
   AgentMarkReadResult,
   AgentSession,
   AgentRunBackend,
@@ -680,6 +701,7 @@ export type ConversationHandle = Omit<
   workspaceUnavailable(): boolean;
   refreshWorkspace(): Promise<void>;
   reveal(anchor: RecallAnchor, current: () => boolean): Promise<void>;
+  openFind?(initialQuery?: string): void;
   focusHistory(): void;
   focusActivity(turnId: string | null): void;
   stepSibling?(step: -1 | 1): void;
@@ -745,6 +767,7 @@ type ConversationProps = {
     quotes?: readonly QuoteRef[];
   } | null;
   commands(): void;
+  openRecall?(initialQuery?: string): void;
   openRole?(
     role: NonNullable<AgentSession['appliedRole']>,
     backend: AgentSession['backend'] | null | undefined,
@@ -5514,6 +5537,54 @@ export function Conversation(props: ConversationProps) {
   };
   const loadOlder = () => extendHistory('before');
   const loadNewer = () => extendHistory('after');
+  const hydrateHistoryRowTail = async (
+    targetPosition: HistoryRowAddress,
+    targetField: 'body' | 'thinking',
+    isCurrent: () => boolean,
+  ): Promise<boolean> => {
+    if (newerTask) {
+      const settled = await newerTask;
+      if (!settled || !isCurrent()) return false;
+      const afterWait = historyRows().byKey.get(historyRowKey(targetPosition, targetField));
+      if (!afterWait || afterWait.work || hasCompleteBody(afterWait)) return true;
+    }
+    const owner = historyWindow();
+    const edge = owner?.after;
+    if (!owner || !edge || !ownsWindow(owner.identity)) return true;
+    const task = (async () => {
+      const result = await collectHydratedRowTailPages({
+        initialCursor: edge,
+        initialThrough: owner.through,
+        targetPosition,
+        targetField,
+        maxBytes: MAX_LARGE_ROW_HYDRATE_BYTES,
+        isCurrent: () => isCurrent() && ownsWindow(owner.identity),
+        sameRow: sameHistoryRow,
+        fetchPage: (cursor) => history(owner.through, { kind: 'after', cursor }, owner.view),
+      });
+      if (result.kind !== 'ok' || !ownsWindow(owner.identity) || !isCurrent()) return false;
+      if (result.pagesFetched === 0) return true;
+      const current = historyWindow()!;
+      batch(() => {
+        historyWindow.set({ ...current, after: result.after });
+        publishHistory(result.chunks, result.through, false);
+      });
+      if (historyWindow()?.after === null && latestKnown > result.through) {
+        if (result.after === null) reconcilePendingOnTail = true;
+        void follow().catch(report);
+      }
+      return true;
+    })()
+      .catch((reason) => {
+        if (ownsWindow(owner.identity)) report(reason);
+        return false;
+      })
+      .finally(() => {
+        if (newerTask === task) newerTask = null;
+      });
+    newerTask = task;
+    return task;
+  };
   const pagingOwner = (edge: 'before' | 'after') => {
     const owner = historyWindow();
     // A side question's card hides inherited snapshot turns; stop paging back
@@ -5619,7 +5690,7 @@ export function Conversation(props: ConversationProps) {
     };
     if (isBakaChat && bakaChatHidesRow(row)) {
       revealInTrajectory();
-      return;
+      return null;
     }
     const rowTurn = historyTurnKey(row);
     if (
@@ -5629,7 +5700,7 @@ export function Conversation(props: ConversationProps) {
       (!isBakaChat || baka.forTurn(rowTurn).length === 0)
     ) {
       revealInTrajectory();
-      return;
+      return null;
     }
     reading.set('chat');
     if (rowTurn !== undefined) {
@@ -5676,6 +5747,7 @@ export function Conversation(props: ConversationProps) {
       viewOffset: historyInset(),
       animated: false,
     });
+    return entry.key;
   };
   const reveal = async (anchor: RecallAnchor, current: () => boolean) => {
     if (!alive) throw new UiError('This conversation is closed.');
@@ -5736,7 +5808,18 @@ export function Conversation(props: ConversationProps) {
       );
       if (!row) throw new UiError('The original message is no longer available.');
       if (!current()) throw new UiError('History navigation was cancelled.');
-      revealRow(row);
+      const revealedEntryKey = revealRow(row);
+      const recallQuery = anchor.query?.trim() || anchor.terms?.join(' ').trim() || '';
+      if (revealedEntryKey && recallQuery) {
+        find.openFind({
+          initialQuery: recallQuery,
+          mode: 'terms',
+          terms: anchor.terms,
+          preferredEntryKey: revealedEntryKey,
+          preferredRowId: stableRowId(row),
+          focusInput: false,
+        });
+      }
     } catch (reason) {
       if (historyDestination === destination) destination.failed = true;
       if (alive && current() && navigation() === target) report(reason);
@@ -9299,6 +9382,1053 @@ export function Conversation(props: ConversationProps) {
     conversationTitle: () => displayTitle() ?? undefined,
   });
 
+  type DurableFindTarget =
+    | {
+        kind: 'history';
+        position: HistoryRowAddress;
+        field: 'body' | 'thinking' | 'failure_message';
+        through: number;
+      }
+    | {
+        kind: 'baka';
+        turnId: string;
+        sequence: number;
+        at: number;
+      };
+  type DurableBakaHit = {
+    readonly turnId: string;
+    readonly sequence: number;
+    readonly at: number;
+  };
+  const durableSearchHits = signal<readonly AgentHistoryMatch[]>([]);
+  const durableBakaHits = signal<readonly DurableBakaHit[]>([]);
+  const durableSearchThrough = signal(0);
+  const durableSearching = signal(false);
+  const durableHasMore = signal(false);
+  const durableSearchFailed = signal(false);
+  let durableSearchSeq = 0;
+  let durableSearchKey: string | null = null;
+  let durableSearchQuery: string | null = null;
+  let durableNextAfter: HistoryRowAddress | null = null;
+  let durableBakaNextBefore: number | null = null;
+  let durableBakaInitialized = false;
+  let durableHistoryDone = false;
+  let durableSearchTimer: ReturnType<typeof setTimeout> | undefined;
+  const STREAM_FIND_THROTTLE_MS = 150;
+  const rowSegmentCache = new RowFindSegmentCache();
+  const streamingFindTick = signal(0);
+  let streamingFindTimer: ReturnType<typeof setTimeout> | undefined;
+  const scheduleStreamingFind = (delayMs: number) => {
+    if (!alive || streamingFindTimer !== undefined) return;
+    streamingFindTimer = setTimeout(
+      () => {
+        streamingFindTimer = undefined;
+        if (alive) streamingFindTick.set(streamingFindTick() + 1);
+      },
+      Math.max(16, delayMs),
+    );
+  };
+  cleanup(() => {
+    durableSearchSeq += 1;
+    if (durableSearchTimer !== undefined) {
+      clearTimeout(durableSearchTimer);
+      durableSearchTimer = undefined;
+    }
+    if (streamingFindTimer !== undefined) {
+      clearTimeout(streamingFindTimer);
+      streamingFindTimer = undefined;
+    }
+    rowSegmentCache.clear();
+  });
+
+  const collectMarkdownSegments = (
+    entryKey: string,
+    ownerKey: string,
+    rowId: string | undefined,
+    text: string,
+    streaming: boolean,
+    interactive: boolean,
+    useRoomInvitations: boolean,
+    query: string,
+    mode: FindMatchMode,
+    terms: readonly string[] | undefined,
+    plainTextCache: BoundedPlainTextCache,
+    out: SearchableSegment[],
+    keyPrefix = '',
+  ) => {
+    const baseParts = interactive
+      ? splitSpecMarkdown(text)
+      : [{ kind: 'markdown' as const, key: 'markdown', text, start: 0 }];
+    const parts =
+      useRoomInvitations && text.includes('maka://room-invite/v1?')
+        ? withRoomInvitations(baseParts)
+        : baseParts;
+    for (const seg of parts) {
+      if (seg.kind !== 'markdown' || !seg.text) continue;
+      const cacheKey = `${interactive ? '1' : '0'}\0${seg.text}`;
+      const plain = plainTextCache.getOrCompute(cacheKey, !streaming, () =>
+        TextView.plainText(
+          TextView.parse(
+            seg.text,
+            { streaming: interactive && streaming, preserveLineBreaks: true },
+            interactive ? markdownExtensions : [],
+          ),
+        ),
+      );
+      const ranges = findQueryRanges(plain, query, mode, terms);
+      if (ranges.length > 0) {
+        out.push({
+          entryKey,
+          ownerKey,
+          rowId,
+          segmentKey: `${keyPrefix}${seg.key}`,
+          ranges,
+        });
+      }
+    }
+  };
+
+  const collectRowFindSegments = (
+    entryKey: string,
+    row: Row,
+    query: string,
+    mode: FindMatchMode,
+    terms: readonly string[] | undefined,
+    plainTextCache: BoundedPlainTextCache,
+    out: SearchableSegment[],
+  ) => {
+    if (
+      !row.text ||
+      row.tool ||
+      row.role === 'tool_call' ||
+      row.role === 'tool_result' ||
+      row.role === 'compaction' ||
+      row.sourceCitation
+    ) {
+      return;
+    }
+    if (row.role === 'user' && originLabel(row.origin) !== null) {
+      return;
+    }
+    const rowId = stableRowId(row);
+    if (row.role === 'failure') {
+      const displayText = row.text.replace(/^[a-z]/, (letter) => letter.toUpperCase());
+      const ranges = findQueryRanges(displayText, query, mode, terms);
+      if (ranges.length > 0) {
+        out.push({ entryKey, ownerKey: rowId, rowId, segmentKey: 'plain', ranges });
+      }
+      return;
+    }
+    const sourceMode = rowStates.get(rowId)?.sourceMode() ?? false;
+    if (row.role === 'user' && !row.origin) {
+      const pres = userMessagePresentation(row);
+      if (pres.kind === 'markdown' && hasTextPrefix(row)) {
+        collectMarkdownSegments(
+          entryKey,
+          rowId,
+          rowId,
+          row.text,
+          false,
+          false,
+          true,
+          query,
+          mode,
+          terms,
+          plainTextCache,
+          out,
+        );
+        return;
+      }
+      const visibleText = pres.kind === 'tokens' ? skillTokenVisibleText(pres.groups) : row.text;
+      const ranges = findQueryRanges(visibleText, query, mode, terms);
+      if (ranges.length > 0) {
+        out.push({ entryKey, ownerKey: rowId, rowId, segmentKey: 'plain', ranges });
+      }
+      return;
+    }
+    if (row.role === 'user' && row.origin) {
+      const isAgent =
+        !(row.origin.kind === 'room' && row.origin.rootId) && senderSession(row.origin) !== null;
+      if (isAgent && hasTextPrefix(row)) {
+        const streaming = row.closedAt === null || Boolean(row.preview);
+        collectMarkdownSegments(
+          entryKey,
+          rowId,
+          rowId,
+          row.text,
+          streaming,
+          true,
+          true,
+          query,
+          mode,
+          terms,
+          plainTextCache,
+          out,
+        );
+        return;
+      }
+      const ranges = findQueryRanges(row.text, query, mode, terms);
+      if (ranges.length > 0) {
+        out.push({ entryKey, ownerKey: rowId, rowId, segmentKey: 'plain', ranges });
+      }
+      return;
+    }
+    if (
+      (row.role === 'assistant' && row.field === 'body') ||
+      row.role === 'thinking' ||
+      row.field === 'thinking'
+    ) {
+      if (!sourceMode && hasTextPrefix(row)) {
+        const streaming = row.closedAt === null || Boolean(row.preview);
+        collectMarkdownSegments(
+          entryKey,
+          rowId,
+          rowId,
+          row.text,
+          streaming,
+          true,
+          true,
+          query,
+          mode,
+          terms,
+          plainTextCache,
+          out,
+        );
+        return;
+      }
+    }
+    const ranges = findQueryRanges(row.text, query, mode, terms);
+    if (ranges.length > 0) {
+      out.push({ entryKey, ownerKey: rowId, rowId, segmentKey: 'plain', ranges });
+    }
+  };
+
+  type LocalSearchableItem =
+    | { readonly kind: 'row'; readonly entryKey: string; readonly row: Row }
+    | { readonly kind: 'baka'; readonly entryKey: string; readonly turnId: string };
+
+  const EMPTY_INDEXED_HISTORY_KEYS: ReadonlySet<string> = new Set();
+  const findIndexGate = signal(false);
+
+  const locallySearchable = computed<{
+    readonly items: readonly LocalSearchableItem[];
+    readonly indexedHistoryKeys: ReadonlySet<string>;
+  }>(() => {
+    if (!findIndexGate()) {
+      return { items: [], indexedHistoryKeys: EMPTY_INDEXED_HISTORY_KEYS };
+    }
+    const items: LocalSearchableItem[] = [];
+    const indexedHistoryKeys = new Set<string>();
+    const seenRowIds = new Set<string>();
+    const pushRowItem = (entryKey: string, row: Row) => {
+      if (row.work) return;
+      const rowId = stableRowId(row);
+      if (seenRowIds.has(rowId)) return;
+      seenRowIds.add(rowId);
+      items.push({ kind: 'row', entryKey, row });
+      if (row.position && hasCompleteBody(row)) {
+        indexedHistoryKeys.add(historyRowKey(row.position, row.field));
+      }
+    };
+    const isOrdinary = ordinaryChat();
+    for (const item of display()) {
+      if (item.kind === 'row') {
+        const row = currentRow(item.rowId);
+        if (row) pushRowItem(item.key, row);
+      } else if (item.kind === 'baka') {
+        items.push({ kind: 'baka', entryKey: item.key, turnId: item.turnId });
+      } else if (item.kind === 'process') {
+        for (const member of item.group.members) {
+          if (member.kind !== 'row') continue;
+          const row = currentRow(member.rowId);
+          if (row) pushRowItem(item.key, row);
+        }
+      } else if (isOrdinary && item.kind === 'summary') {
+        const section = projectedSection(item.turnKey);
+        const turn = section?.turns.get(item.turnKey);
+        if (!section || !turn || turnExpanded(turn)) continue;
+        for (const entry of section.entries) {
+          if (entry.kind === 'process') {
+            if (entry.turnKey !== item.turnKey) continue;
+            for (const member of entry.members) {
+              if (member.kind !== 'row') continue;
+              const row = currentRow(member.rowId);
+              if (row) pushRowItem(entry.key, row);
+            }
+          } else {
+            const row = currentRow(entry.rowId);
+            if (!row) continue;
+            const rowTurn = historyTurnKey(row);
+            const isFoldedProcessRow =
+              entry.processTurnKey === item.turnKey && !turn.answerOutputIds.includes(entry.rowId);
+            const isFoldedFailure = row.role === 'failure' && rowTurn === item.turnKey;
+            if (!isFoldedProcessRow && !isFoldedFailure) continue;
+            pushRowItem(entry.key, row);
+          }
+        }
+      } else if (
+        !isOrdinary &&
+        (item.kind === 'summary' || item.kind === 'quietSummary' || item.kind === 'quietTurn')
+      ) {
+        const foldedTurnKeys = item.kind === 'quietSummary' ? item.turnKeys : [item.turnKey];
+        for (const turnKey of foldedTurnKeys) {
+          const section = projectedSection(turnKey);
+          const turn = section?.turns.get(turnKey);
+          if (!section || !turn) continue;
+          if (item.kind === 'summary' && turnExpanded(turn)) continue;
+          if (item.kind === 'quietTurn' && turnState(turnKey).expanded() === true) continue;
+          for (const entry of section.entries) {
+            if (entry.kind === 'process') {
+              if (entry.turnKey !== turnKey) continue;
+              for (const member of entry.members) {
+                if (member.kind !== 'row') continue;
+                const row = currentRow(member.rowId);
+                if (row && !bakaChatHidesRow(row)) pushRowItem(entry.key, row);
+              }
+            } else {
+              const row = currentRow(entry.rowId);
+              if (!row || bakaChatHidesRow(row)) continue;
+              const rowTurn = historyTurnKey(row);
+              if (rowTurn !== turnKey && entry.processTurnKey !== turnKey) continue;
+              pushRowItem(entry.key, row);
+            }
+          }
+        }
+      }
+    }
+    return { items, indexedHistoryKeys };
+  });
+
+  const isDurableHistoryHitLoaded = (
+    hit: AgentHistoryMatch,
+    byKey: ReadonlyMap<string, Row>,
+    indexedKeys: ReadonlySet<string>,
+  ): boolean => {
+    if (hit.field !== 'body' && hit.field !== 'thinking' && hit.field !== 'failure_message') {
+      return true;
+    }
+    const targetField = hit.field === 'thinking' ? 'thinking' : 'body';
+    const key = historyRowKey(hit.position, targetField);
+    if (!indexedKeys.has(key)) return false;
+    const loaded = byKey.get(key);
+    if (!loaded || loaded.work) return false;
+    if (hit.field === 'failure_message' && loaded.role !== 'failure') return false;
+    return hasCompleteBody(loaded);
+  };
+
+  const bakaMessageMatchesQuery = (text: string, query: string): boolean => {
+    if (!text) return false;
+    const parts = splitSpecMarkdown(text);
+    for (const seg of parts) {
+      if (seg.kind !== 'markdown' || !seg.text) continue;
+      const plain = TextView.plainText(
+        TextView.parse(seg.text, { preserveLineBreaks: true }, markdownExtensions),
+      );
+      if (findQueryRanges(plain, query, 'literal').length > 0) return true;
+    }
+    return false;
+  };
+
+  const remoteDurableMatches = computed<readonly RemoteFindMatch<DurableFindTarget>[]>(() => {
+    const hits = durableSearchHits();
+    const bakaHits = durableBakaHits();
+    const through = durableSearchThrough();
+    const isBakaChat = bakaView() === 'baka';
+    if (hits.length === 0 && (!isBakaChat || bakaHits.length === 0)) return [];
+    const currentHistory = historyRows();
+    const loadedByKey = currentHistory.byKey;
+    const loadedRows = currentHistory.ordered;
+    const indexedHistoryKeys = locallySearchable().indexedHistoryKeys;
+    let firstOrder: HistoryOrder | null = null;
+    let firstVisibleAt: number | null = null;
+    for (const row of loadedRows) {
+      if (!firstOrder && row.order) firstOrder = row.order;
+      const ts = rowStartTimestamp(row);
+      if (ts !== null && (firstVisibleAt === null || ts < firstVisibleAt)) {
+        firstVisibleAt = ts;
+      }
+      if (firstOrder && firstVisibleAt !== null) break;
+    }
+    const out: RemoteFindMatch<DurableFindTarget>[] = [];
+    if (through > 0) {
+      for (const hit of hits) {
+        if (hit.field !== 'body' && hit.field !== 'thinking' && hit.field !== 'failure_message') {
+          continue;
+        }
+        if (isBakaChat && hit.field === 'thinking') continue;
+        if (isDurableHistoryHitLoaded(hit, loadedByKey, indexedHistoryKeys)) continue;
+        const placement: 'before' | 'after' =
+          firstOrder && compareHistoryOrder(hit.order, firstOrder) < 0 ? 'before' : 'after';
+        out.push({
+          key: `${historyRowKey(hit.position)}:${hit.field}`,
+          placement,
+          target: {
+            kind: 'history',
+            position: hit.position,
+            field: hit.field,
+            through,
+          },
+        });
+      }
+    }
+    if (isBakaChat && bakaHits.length > 0) {
+      const loadedBakaTurns = new Set<string>();
+      for (const entry of display()) {
+        if (entry.kind === 'baka') loadedBakaTurns.add(entry.turnId);
+      }
+      const seenTurns = new Set<string>();
+      for (const hit of bakaHits) {
+        if (loadedBakaTurns.has(hit.turnId) || seenTurns.has(hit.turnId)) continue;
+        seenTurns.add(hit.turnId);
+        const placement: 'before' | 'after' =
+          firstVisibleAt !== null && hit.at < firstVisibleAt ? 'before' : 'after';
+        out.push({
+          key: `baka:${hit.turnId}:${hit.sequence}`,
+          placement,
+          target: {
+            kind: 'baka',
+            turnId: hit.turnId,
+            sequence: hit.sequence,
+            at: hit.at,
+          },
+        });
+      }
+    }
+    return out;
+  });
+
+  // Chat-only reveal used by Cmd+F remote jumps: never steals focus from FindBar,
+  // never switches into Trajectory, and never throws unhandled navigation errors.
+  const expandTurnForReveal = (rowTurn: string) => {
+    if (bakaView() !== 'ordinary') {
+      const quiet = display().find(
+        (item) => item.kind === 'quietSummary' && item.turnKeys.includes(rowTurn),
+      );
+      if (quiet) quietGroupState(quiet.key).set(true);
+      const quietTurn = display().find(
+        (item) => item.kind === 'quietTurn' && item.turnKey === rowTurn,
+      );
+      if (quiet || quietTurn) {
+        turnState(rowTurn).expanded.set(true);
+      }
+    }
+    const turn = projectedTurn(rowTurn);
+    if (turn) unfoldTurn(turn);
+  };
+
+  const revealHistoryRowInChat = (row: Row): { entryKey: string; rowId: string } | null => {
+    const id = stableRowId(row);
+    const isBakaChat = bakaView() !== 'ordinary';
+    if (isBakaChat && bakaChatHidesRow(row)) return null;
+    const rowTurn = historyTurnKey(row);
+    if (
+      rowTurn !== undefined &&
+      row.role !== 'compaction' &&
+      chatTurnVisibility(historyRows().byTurn.get(rowTurn) ?? [row]) === 'room' &&
+      (!isBakaChat || baka.forTurn(rowTurn).length === 0)
+    ) {
+      return null;
+    }
+    if (rowTurn !== undefined) {
+      expandTurnForReveal(rowTurn);
+    }
+    const entry = display().find((item) =>
+      item.kind === 'row'
+        ? item.rowId === id || item.citationRowIds?.includes(id) === true
+        : item.kind === 'sources'
+          ? item.citationRowIds?.includes(id) === true
+          : item.kind === 'process' &&
+            item.group.members.some((member) => member.kind === 'row' && member.rowId === id),
+    );
+    if (!entry) return null;
+    if (row.role === 'user' || row.role === 'thinking' || row.field === 'thinking') {
+      rowState(id).expanded.set(true);
+    }
+    if (entry.kind === 'process') {
+      const innerIndex = Math.max(0, entry.group.rowIds.indexOf(id));
+      const state = groupState(entry.key);
+      state.following.set(false);
+      state.opening = undefined;
+      state.requestFocus = false;
+      if (state.list) {
+        state.revealRow = undefined;
+        state.list.scrollToIndex({
+          index: innerIndex,
+          viewPosition: 0.3,
+          animated: false,
+        });
+      } else {
+        state.revealRow = entry.group.rowIds[innerIndex];
+      }
+      state.open.set(true);
+    }
+    historyFollowPaused.set(true);
+    const outerIndex = displayKeys().indexOf(entry.key);
+    if (outerIndex >= 0) {
+      list?.scrollToIndex({
+        index: outerIndex,
+        viewPosition: 0.3,
+        viewOffset: historyInset(),
+        animated: false,
+      });
+    }
+    return { entryKey: entry.key, rowId: id };
+  };
+
+  const MAX_LARGE_ROW_HYDRATE_BYTES = 16 * 1024 * 1024;
+
+  const find = createConversationFindController<DurableFindTarget>({
+    isAlive: () => alive,
+    isSurfaceActive: () => props.visible() && reading() === 'chat',
+    collectSegments: (query, mode, terms, plainTextCache) => {
+      streamingFindTick();
+      rowSegmentCache.prepareQuery(`${mode}\0${query}\0${terms?.join('\x1f') ?? ''}`);
+      const now = Date.now();
+      const activeKeys = new Set<string>();
+      const segments: SearchableSegment[] = [];
+      const pushRow = (entryKey: string, row: Row) => {
+        const rowId = stableRowId(row);
+        const sourceMode = rowStates.get(rowId)?.sourceMode() ?? false;
+        const streaming = row.closedAt === null || Boolean(row.preview);
+        const cacheKey = `row:${entryKey}:${rowId}`;
+        activeKeys.add(cacheKey);
+        const signature = `${row.role}\0${row.field ?? ''}\0${sourceMode ? '1' : '0'}\0${row.preview ? '1' : '0'}\0${streaming ? '1' : '0'}`;
+        const cached = rowSegmentCache.getOrCompute(
+          cacheKey,
+          signature,
+          {
+            text: row.text,
+            streaming,
+            now,
+            throttleMs: STREAM_FIND_THROTTLE_MS,
+            onThrottleDeferred: scheduleStreamingFind,
+          },
+          () => {
+            const local: SearchableSegment[] = [];
+            collectRowFindSegments(entryKey, row, query, mode, terms, plainTextCache, local);
+            return local;
+          },
+        );
+        for (const seg of cached) segments.push(seg);
+      };
+      for (const item of locallySearchable().items) {
+        if (item.kind === 'row') {
+          pushRow(item.entryKey, item.row);
+        } else {
+          for (const msg of baka.forTurn(item.turnId)) {
+            const cacheKey = `baka:${item.entryKey}:${msg.sequence}`;
+            activeKeys.add(cacheKey);
+            const cached = rowSegmentCache.getOrCompute(
+              cacheKey,
+              'baka',
+              { text: msg.text, streaming: false, now, throttleMs: 0 },
+              () => {
+                const local: SearchableSegment[] = [];
+                collectMarkdownSegments(
+                  item.entryKey,
+                  item.entryKey,
+                  undefined,
+                  msg.text,
+                  false,
+                  true,
+                  false,
+                  query,
+                  mode,
+                  terms,
+                  plainTextCache,
+                  local,
+                  bakaPartPrefix(msg.sequence),
+                );
+                return local;
+              },
+            );
+            for (const seg of cached) segments.push(seg);
+          }
+        }
+      }
+      rowSegmentCache.prune(activeKeys);
+      return segments;
+    },
+    remoteMatches: remoteDurableMatches,
+    remoteSearching: durableSearching,
+    remoteHasMore: durableHasMore,
+    remoteFailed: durableSearchFailed,
+    revealLoaded: (match) => {
+      cancelPendingRestore();
+      if (navigation() === null) cancelNavigation();
+      historyScrollInput = 'idle';
+      historyFollowPaused.set(true);
+      if (match.rowId) {
+        const targetRow = currentRow(match.rowId);
+        if (targetRow) {
+          const rowTurn = historyTurnKey(targetRow);
+          if (rowTurn !== undefined) {
+            expandTurnForReveal(rowTurn);
+          }
+          if (
+            targetRow.role === 'user' ||
+            targetRow.role === 'thinking' ||
+            targetRow.field === 'thinking'
+          ) {
+            rowState(match.rowId).expanded.set(true);
+          }
+        }
+        const entry = displayEntry(match.entryKey);
+        if (entry?.kind === 'process') {
+          const state = groupState(entry.key);
+          const innerIndex = entry.group.rowIds.indexOf(match.rowId);
+          state.following.set(false);
+          state.opening = undefined;
+          state.requestFocus = false;
+          if (innerIndex >= 0) {
+            if (state.list) {
+              state.revealRow = undefined;
+              state.list.scrollToIndex({ index: innerIndex, viewPosition: 0.3, animated: false });
+            } else {
+              state.revealRow = match.rowId;
+            }
+          }
+          state.open.set(true);
+        }
+      }
+      const outerIndex = displayKeys().indexOf(match.entryKey);
+      if (outerIndex >= 0) {
+        list?.scrollToIndex({
+          index: outerIndex,
+          viewPosition: 0.3,
+          viewOffset: historyInset(),
+          animated: false,
+        });
+      }
+    },
+    revealRemote: async (target, _delta, isCurrent) => {
+      if (!isCurrent()) return { kind: 'unavailable' };
+      if (target.kind === 'baka') {
+        try {
+          await baka.ensureTurnLoaded(target.turnId, { isActive: isCurrent });
+        } catch {
+          return { kind: 'unavailable' };
+        }
+        if (!isCurrent() || baka.forTurn(target.turnId).length === 0) {
+          return { kind: 'unavailable' };
+        }
+        const entryKey = bakaTurnRowKey(target.turnId);
+        if (!displayKeys().includes(entryKey)) {
+          const navItem = navigationItems().find((item) => item.turnKey === target.turnId);
+          if (navItem) {
+            const opened = await resetHistory(
+              navigationHistoryPosition(navItem),
+              latestKnown,
+              undefined,
+              isCurrent,
+              'conversation',
+            );
+            if (!opened || !isCurrent()) return { kind: 'unavailable' };
+          } else {
+            const turnFallback = turnFallbackPositions.get(target.turnId);
+            if (turnFallback) {
+              const opened = await resetHistory(
+                { kind: 'row', position: turnFallback.position, field: turnFallback.field },
+                turnFallback.through,
+                undefined,
+                isCurrent,
+                'conversation',
+              );
+              if (!opened || !isCurrent()) return { kind: 'unavailable' };
+            } else {
+              const walkHistory = async (direction: 'before' | 'after'): Promise<boolean> => {
+                while (isCurrent() && !displayKeys().includes(entryKey)) {
+                  const cursorBefore = historyWindow()?.[direction] ?? null;
+                  if (!cursorBefore) return true;
+                  const loaded = direction === 'before' ? await loadOlder() : await loadNewer();
+                  if (!loaded || !isCurrent()) return false;
+                  const cursorAfter = historyWindow()?.[direction] ?? null;
+                  if (cursorAfter === cursorBefore) return false;
+                }
+                return isCurrent();
+              };
+              const firstVisibleAt =
+                historyRows().ordered.find((r) => typeof r.timestamp === 'number')?.timestamp ??
+                null;
+              const directions: readonly ('before' | 'after')[] =
+                firstVisibleAt !== null && target.at >= firstVisibleAt
+                  ? ['after', 'before']
+                  : ['before', 'after'];
+              for (const direction of directions) {
+                if (displayKeys().includes(entryKey)) break;
+                const ok = await walkHistory(direction);
+                if (!ok) return { kind: 'unavailable' };
+              }
+            }
+          }
+        }
+        if (!isCurrent()) return { kind: 'unavailable' };
+        const outerIndex = displayKeys().indexOf(entryKey);
+        if (outerIndex < 0) {
+          const win = historyWindow();
+          if (win?.before !== null || win?.after !== null) {
+            return { kind: 'unavailable' };
+          }
+          return { kind: 'not_visible' };
+        }
+        historyFollowPaused.set(true);
+        list?.scrollToIndex({
+          index: outerIndex,
+          viewPosition: 0.3,
+          viewOffset: historyInset(),
+          animated: false,
+        });
+        return { kind: 'revealed', entryKey };
+      }
+
+      const targetField: 'body' | 'thinking' = target.field === 'thinking' ? 'thinking' : 'body';
+      const targetKey = historyRowKey(target.position, targetField);
+      let row = historyRows().byKey.get(targetKey);
+      if (!row || row.work || !hasCompleteBody(row)) {
+        const opened = await resetHistory(
+          {
+            kind: 'row',
+            position: target.position,
+            field: targetField,
+          },
+          target.through,
+          undefined,
+          isCurrent,
+          'conversation',
+        );
+        if (!opened || !isCurrent()) return { kind: 'unavailable' };
+        row = historyRows().byKey.get(targetKey);
+      }
+      if (isCurrent() && row && !row.work && !hasCompleteBody(row)) {
+        const hydrated = await hydrateHistoryRowTail(target.position, targetField, isCurrent);
+        if (!hydrated || !isCurrent()) return { kind: 'unavailable' };
+        row = historyRows().byKey.get(targetKey);
+      }
+      if (!isCurrent()) return { kind: 'unavailable' };
+      if (!row || row.work) return { kind: 'not_visible' };
+      if (!hasCompleteBody(row)) {
+        const probe: SearchableSegment[] = [];
+        collectRowFindSegments(
+          stableRowId(row),
+          row,
+          find.query(),
+          find.mode(),
+          find.terms(),
+          new BoundedPlainTextCache(8),
+          probe,
+        );
+        if (probe.length === 0) return { kind: 'unavailable' };
+        const revealed = revealHistoryRowInChat(row);
+        if (!revealed) return { kind: 'not_visible' };
+        return { kind: 'revealed', ...revealed, partial: true };
+      }
+      const revealed = revealHistoryRowInChat(row);
+      if (!revealed) return { kind: 'not_visible' };
+      return { kind: 'revealed', ...revealed };
+    },
+    loadMoreRemote: async () => {
+      const through = durableSearchThrough();
+      if (!alive || !durableSearchQuery || durableSearching()) {
+        return false;
+      }
+      const hasMoreHistory = through > 0 && durableNextAfter !== null && !durableHistoryDone;
+      const hasMoreBaka = bakaView() === 'baka' && durableBakaNextBefore !== null;
+      if (!hasMoreHistory && !hasMoreBaka) return false;
+      return fetchDurablePages(
+        durableSearchSeq,
+        durableSearchQuery,
+        through,
+        DURABLE_FIND_MAX_PAGES,
+      );
+    },
+    onClose: (restoreFocus) => {
+      durableSearchSeq += 1;
+      durableSearchKey = null;
+      durableSearchQuery = null;
+      durableNextAfter = null;
+      durableBakaNextBefore = null;
+      durableBakaInitialized = false;
+      durableHistoryDone = false;
+      if (durableSearchTimer !== undefined) {
+        clearTimeout(durableSearchTimer);
+        durableSearchTimer = undefined;
+      }
+      if (streamingFindTimer !== undefined) {
+        clearTimeout(streamingFindTimer);
+        streamingFindTimer = undefined;
+      }
+      rowSegmentCache.clear();
+      batch(() => {
+        durableSearchHits.set([]);
+        durableBakaHits.set([]);
+        durableSearchThrough.set(0);
+        durableSearching.set(false);
+        durableHasMore.set(false);
+        durableSearchFailed.set(false);
+      });
+      if (restoreFocus && alive && focused()) props.focusComposer();
+    },
+  });
+
+  effect(() => {
+    findIndexGate.set(find.active() && find.query().trim().length > 0);
+  });
+
+  // Run full-session durable search via AgentHistorySearch (and bakaOutbox for Baka SendUser
+  // replies) so matches in unloaded history pages are discovered without leaving Cmd+F.
+  const DURABLE_FIND_DEBOUNCE_MS = 140;
+  const DURABLE_FIND_MAX_PAGES = 6;
+  const ORDINARY_FIND_FIELDS: readonly ('body' | 'thinking' | 'failure_message')[] = [
+    'body',
+    'thinking',
+    'failure_message',
+  ];
+  const BAKA_FIND_FIELDS: readonly ('body' | 'failure_message')[] = ['body', 'failure_message'];
+  const BAKA_OUTBOX_FIND_LIMIT = 50;
+
+  const fetchDurablePages = async (
+    seq: number,
+    query: string,
+    through: number,
+    maxPages: number,
+  ): Promise<boolean> => {
+    const isBakaChat = bakaView() === 'baka';
+    const collected = [...durableSearchHits()];
+    const collectedBakaByTurn = new Map<string, DurableBakaHit>();
+    for (const hit of durableBakaHits()) collectedBakaByTurn.set(hit.turnId, hit);
+    let after = durableNextAfter;
+    let historyDone = durableHistoryDone || through <= 0;
+    let bakaBefore = durableBakaNextBefore;
+    let bakaInitialized = durableBakaInitialized;
+    let addedDisplayable = false;
+    batch(() => {
+      durableSearching.set(true);
+      durableSearchFailed.set(false);
+    });
+    try {
+      const loadedBakaTurns = new Set<string>();
+      if (isBakaChat) {
+        for (const entry of display()) {
+          if (entry.kind === 'baka') loadedBakaTurns.add(entry.turnId);
+        }
+      }
+      for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+        if (!alive || seq !== durableSearchSeq) return false;
+        let didWork = false;
+        if (!historyDone) {
+          didWork = true;
+          const page: AgentHistorySearchPage = await host.query('agent', 'search', {
+            sessionId,
+            through,
+            after,
+            query,
+            caseSensitive: false,
+            wholeWord: false,
+            includeInternal: !isBakaChat,
+            fields: isBakaChat ? [...BAKA_FIND_FIELDS] : [...ORDINARY_FIND_FIELDS],
+            chatMode: isBakaChat ? 'baka' : 'ordinary',
+          });
+          if (!alive || seq !== durableSearchSeq) return false;
+          const loadedByKey = historyRows().byKey;
+          const indexedKeys = locallySearchable().indexedHistoryKeys;
+          for (const hit of page.matches) {
+            collected.push(hit);
+            if (!addedDisplayable && !isDurableHistoryHitLoaded(hit, loadedByKey, indexedKeys)) {
+              addedDisplayable = true;
+            }
+          }
+          after = page.nextAfter;
+          if (after === null) historyDone = true;
+        }
+        if (isBakaChat && (!bakaInitialized || bakaBefore !== null)) {
+          didWork = true;
+          const outboxPage = await host.query('agent', 'bakaOutbox', {
+            sessionId,
+            limit: BAKA_OUTBOX_FIND_LIMIT,
+            ...(bakaInitialized && bakaBefore !== null ? { before: bakaBefore } : { tail: true }),
+          });
+          if (!alive || seq !== durableSearchSeq) return false;
+          bakaInitialized = true;
+          if (outboxPage.isBaka) {
+            for (const msg of outboxPage.messages) {
+              const turnId = msg.turnId?.trim();
+              if (!turnId || collectedBakaByTurn.has(turnId)) continue;
+              if (bakaMessageMatchesQuery(msg.text, query)) {
+                collectedBakaByTurn.set(turnId, {
+                  turnId,
+                  sequence: msg.sequence,
+                  at: msg.at,
+                });
+                if (!loadedBakaTurns.has(turnId)) addedDisplayable = true;
+              }
+            }
+            const nextBefore = outboxPage.nextBefore ?? null;
+            bakaBefore =
+              nextBefore !== null && (bakaBefore === null || nextBefore < bakaBefore)
+                ? nextBefore
+                : null;
+          } else {
+            bakaBefore = null;
+          }
+        }
+        const hasMoreAfterPass = !historyDone || (isBakaChat && bakaBefore !== null);
+        if (!didWork || !hasMoreAfterPass || addedDisplayable) break;
+      }
+      if (!alive || seq !== durableSearchSeq) return false;
+      durableNextAfter = after;
+      durableHistoryDone = historyDone;
+      durableBakaNextBefore = bakaBefore;
+      durableBakaInitialized = bakaInitialized;
+      const mergedBaka = Array.from(collectedBakaByTurn.values()).sort(
+        (a, b) => a.sequence - b.sequence,
+      );
+      batch(() => {
+        durableSearchHits.set(collected);
+        durableBakaHits.set(mergedBaka);
+        durableSearchThrough.set(through);
+        durableHasMore.set(!historyDone || (isBakaChat && bakaBefore !== null));
+        durableSearching.set(false);
+        durableSearchFailed.set(false);
+      });
+      return addedDisplayable;
+    } catch {
+      if (!alive || seq !== durableSearchSeq) return false;
+      batch(() => {
+        durableSearching.set(false);
+        durableSearchFailed.set(true);
+      });
+      return false;
+    }
+  };
+  effect(() => {
+    const isActive = find.active();
+    const rawQuery = find.query();
+    const trimmed = rawQuery.trim();
+    const mode = find.mode();
+    const terms = find.terms();
+    const isBakaChat = bakaView() === 'baka';
+    const singleTermQuery =
+      mode === 'literal' || ((terms === undefined || terms.length <= 1) && !/\s/.test(trimmed));
+    if (!isActive || !trimmed || !singleTermQuery) {
+      if (durableSearchTimer !== undefined) {
+        clearTimeout(durableSearchTimer);
+        durableSearchTimer = undefined;
+      }
+      durableSearchSeq += 1;
+      durableSearchKey = null;
+      durableSearchQuery = null;
+      durableNextAfter = null;
+      durableBakaNextBefore = null;
+      durableBakaInitialized = false;
+      durableHistoryDone = false;
+      untracked(() => {
+        durableSearchHits.set([]);
+        durableBakaHits.set([]);
+        durableSearchThrough.set(0);
+        durableSearching.set(false);
+        durableHasMore.set(false);
+        durableSearchFailed.set(false);
+      });
+      return;
+    }
+    const query = mode === 'literal' ? rawQuery : trimmed;
+    const queryKey = `${isBakaChat ? 'baka' : 'ordinary'}\0${query}`;
+    // Pin the historical search fence for the lifetime of an active query so new
+    // live messages advancing historyWindow.through never restart the full scan.
+    if (durableSearchKey === queryKey) return;
+    const win = historyWindow();
+    const loadedRows = rows();
+    const hasIncompleteOrFoldedRow = loadedRows.some(
+      (row) => Boolean(row.work) || !hasCompleteBody(row),
+    );
+    const hasUnloadedHistory = Boolean(
+      win?.before != null || win?.after != null || hasIncompleteOrFoldedRow,
+    );
+    const hasUnloadedBaka = isBakaChat && (baka.hasMoreBefore() || hasUnloadedHistory);
+    const through = win?.through ?? latestKnown;
+    if ((through <= 0 || !hasUnloadedHistory) && !hasUnloadedBaka) {
+      if (durableSearchTimer !== undefined) {
+        clearTimeout(durableSearchTimer);
+        durableSearchTimer = undefined;
+      }
+      durableSearchSeq += 1;
+      durableSearchKey = null;
+      durableSearchQuery = null;
+      durableNextAfter = null;
+      durableBakaNextBefore = null;
+      durableBakaInitialized = false;
+      durableHistoryDone = false;
+      untracked(() => {
+        durableSearchHits.set([]);
+        durableBakaHits.set([]);
+        durableSearchThrough.set(0);
+        durableSearching.set(false);
+        durableHasMore.set(false);
+        durableSearchFailed.set(false);
+      });
+      return;
+    }
+    if (durableSearchTimer !== undefined) {
+      clearTimeout(durableSearchTimer);
+      durableSearchTimer = undefined;
+    }
+    const seq = ++durableSearchSeq;
+    durableSearchKey = queryKey;
+    durableSearchQuery = query;
+    durableNextAfter = null;
+    durableBakaNextBefore = null;
+    durableBakaInitialized = false;
+    durableHistoryDone = !hasUnloadedHistory || through <= 0;
+    untracked(() => {
+      durableSearchHits.set([]);
+      durableBakaHits.set([]);
+      durableSearchThrough.set(through);
+      durableSearching.set(true);
+      durableHasMore.set(false);
+      durableSearchFailed.set(false);
+    });
+    durableSearchTimer = setTimeout(() => {
+      durableSearchTimer = undefined;
+      void fetchDurablePages(seq, query, through, DURABLE_FIND_MAX_PAGES);
+    }, DURABLE_FIND_DEBOUNCE_MS);
+  });
+
+  // Close chat find cleanly when switching into trajectory view, and suspend pending
+  // find work and caches while this session is hidden in the hot pool.
+  effect(() => {
+    if (reading() !== 'chat' && find.open()) {
+      untracked(() => find.close(false));
+    }
+  });
+  effect(() => {
+    if (!props.visible()) {
+      durableSearchSeq += 1;
+      if (durableSearchTimer !== undefined) {
+        clearTimeout(durableSearchTimer);
+        durableSearchTimer = undefined;
+      }
+      if (streamingFindTimer !== undefined) {
+        clearTimeout(streamingFindTimer);
+        streamingFindTimer = undefined;
+      }
+      untracked(() => {
+        durableSearching.set(false);
+        find.cancelPending();
+        find.clearCache();
+      });
+    }
+  });
+
+  const openFind = (initialQuery?: string) => {
+    if (!alive) return;
+    if (reading() === 'trajectory' && initialQuery === undefined) {
+      props.openRecall?.();
+      return;
+    }
+    if (reading() !== 'chat') reading.set('chat');
+    find.openFind({ initialQuery, focusInput: true });
+  };
+
   const exportSelectionActive = () => isMessageExportSupported() && batchExport.active();
   const supportsForwarding = () =>
     platform.desktop && !props.compact && stableBakaView() === 'ordinary';
@@ -9365,6 +10495,7 @@ export function Conversation(props: ConversationProps) {
     reading() === 'trajectory' &&
     selectedTrajectory() !== null &&
     trajectorySurfaceMode() === 'expanded';
+  const findEscape = () => find.active();
   const trajectoryRangeEscape = () =>
     reading() === 'trajectory' && trajectoryResolvedRange() !== null;
   effect(() => {
@@ -9404,6 +10535,19 @@ export function Conversation(props: ConversationProps) {
       !floatingInspector() &&
       !trajectoryExpandedEscape() &&
       !exportSelectionActive() &&
+      findEscape()
+    ) {
+      return keymap.bind('escape', () => find.close(true), { when: 'always' });
+    }
+  });
+  effect(() => {
+    if (
+      focused() &&
+      props.visible() &&
+      !hasOpenModalSurface() &&
+      !floatingInspector() &&
+      !exportSelectionActive() &&
+      !findEscape() &&
       trajectoryRangeEscape()
     ) {
       return keymap.bind('escape', () => selectTrajectoryRange(null), { when: 'always' });
@@ -9418,6 +10562,7 @@ export function Conversation(props: ConversationProps) {
       !floatingInspector() &&
       !trajectoryExpandedEscape() &&
       !exportSelectionActive() &&
+      !findEscape() &&
       !trajectoryRangeEscape() &&
       runId() !== null
     ) {
@@ -9543,6 +10688,7 @@ export function Conversation(props: ConversationProps) {
   const ownHandle: ConversationHandle = {
     details: () => renderInspector(true),
     bakaCapsule: () => (floatingBaka() && !floatingInspector() ? capsuleActions : null),
+    openFind,
     navigateAdjacentTurn,
     newDiscovery: () => {
       const latest = baka.latest();
@@ -10990,6 +12136,8 @@ export function Conversation(props: ConversationProps) {
                     state={groupState(group().key)}
                     row={currentRow}
                     rowState={rowState}
+                    bindSearch={find.bindOwner}
+                    highlightPreview={find.highlightPreview}
                     sessionId={sessionId}
                     through={() => latestKnown}
                     previewImage={props.previewImage}
@@ -11043,6 +12191,7 @@ export function Conversation(props: ConversationProps) {
       <If when={bakaEntry()}>
         {(currentBaka) => {
           const turnId = () => currentBaka().turnId;
+          const bindSearch = computed(() => find.bindOwner(currentBaka().key));
           return (
             <BakaReply
               bakaChat={bakaMainChat}
@@ -11060,6 +12209,7 @@ export function Conversation(props: ConversationProps) {
               conversationTitle={() => displayTitle() ?? undefined}
               multiSelect={batchExport.selection}
               bindToc={tocRow()?.bindTextView}
+              bindSearch={bindSearch()}
               metrics={
                 props.compact
                   ? (at) => {
@@ -11229,6 +12379,7 @@ export function Conversation(props: ConversationProps) {
             <If when={resolvedRow()} else={<View />}>
               {(row) => {
                 const rowId = () => currentRowEntry().rowId;
+                const bindSearch = computed(() => find.bindOwner(rowId()));
                 const bindToc = computed(() => {
                   const bound = tocRow();
                   const current = row();
@@ -11254,6 +12405,8 @@ export function Conversation(props: ConversationProps) {
                     compactChat={props.compact}
                     beside={props.side}
                     bindToc={bindToc()}
+                    bindSearch={bindSearch()}
+                    highlightPreview={find.highlightPreview}
                     hasSources={() => Boolean(currentRowEntry().sources?.length)}
                     sourcesOpen={() => isAnswerSourcesOpen(currentRowEntry().key)}
                     openSources={() => openAnswerSources(currentRowEntry().key)}
@@ -11685,12 +12838,37 @@ export function Conversation(props: ConversationProps) {
             readingSizeMeasured.set(true);
           }}
           style={{
+            position: 'relative',
             flexShrink: 1,
             minHeight: 0,
             borderTopWidth: historyList().length && !props.side ? 1 : 0,
             borderTopColor: C.lineSoft,
           }}
         >
+          <If when={platform.idiom === 'terminal' && find.active()}>
+            <ConversationFindBar
+              active={find.active}
+              focusSeq={find.focusSeq}
+              query={find.query}
+              count={find.count}
+              current={find.current}
+              searching={find.searching}
+              hasMore={find.hasMore}
+              failed={find.failed}
+              onChange={find.setQuery}
+              onStep={find.step}
+              onClose={find.close}
+              onSearchHistory={
+                props.openRecall
+                  ? () => {
+                      const currentQuery = find.query().trim();
+                      find.close(false);
+                      props.openRecall?.(currentQuery || undefined);
+                    }
+                  : undefined
+              }
+            />
+          </If>
           <List
             ref={list}
             each={historyList()}
@@ -11767,6 +12945,31 @@ export function Conversation(props: ConversationProps) {
           >
             {entryRow}
           </List>
+          <If when={platform.idiom !== 'terminal' && find.active()}>
+            <ConversationFindBar
+              active={find.active}
+              focusSeq={find.focusSeq}
+              query={find.query}
+              count={find.count}
+              current={find.current}
+              searching={find.searching}
+              hasMore={find.hasMore}
+              failed={find.failed}
+              topOffset={() => historyInset() + 8}
+              onChange={find.setQuery}
+              onStep={find.step}
+              onClose={find.close}
+              onSearchHistory={
+                props.openRecall
+                  ? () => {
+                      const currentQuery = find.query().trim();
+                      find.close(false);
+                      props.openRecall?.(currentQuery || undefined);
+                    }
+                  : undefined
+              }
+            />
+          </If>
           <MessageSelectionBar controller={batchExport} />
           <If when={props.visible() && bodyGallery.viewing() !== null}>
             <ImageViewer
@@ -12145,6 +13348,30 @@ export function Conversation(props: ConversationProps) {
                 searchMatches={trajectorySearchKeys}
               />
             </Presence>
+            <If when={platform.idiom === 'terminal' && find.active()}>
+              <ConversationFindBar
+                active={find.active}
+                focusSeq={find.focusSeq}
+                query={find.query}
+                count={find.count}
+                current={find.current}
+                searching={find.searching}
+                hasMore={find.hasMore}
+                failed={find.failed}
+                onChange={find.setQuery}
+                onStep={find.step}
+                onClose={find.close}
+                onSearchHistory={
+                  props.openRecall
+                    ? () => {
+                        const currentQuery = find.query().trim();
+                        find.close(false);
+                        props.openRecall?.(currentQuery || undefined);
+                      }
+                    : undefined
+                }
+              />
+            </If>
             <View
               onLayout={({ bounds }) => historyWidth.set(bounds.size.width)}
               style={{
@@ -12398,6 +13625,32 @@ export function Conversation(props: ConversationProps) {
                 >
                   {rail()}
                 </View>
+              </If>
+              <If when={platform.idiom !== 'terminal' && find.active()}>
+                <ConversationFindBar
+                  active={find.active}
+                  focusSeq={find.focusSeq}
+                  query={find.query}
+                  count={find.count}
+                  current={find.current}
+                  searching={find.searching}
+                  hasMore={find.hasMore}
+                  failed={find.failed}
+                  topOffset={() => historyInset() + 8}
+                  rightOffset={() => (!leftTurnRail() && railShown() ? railWidth() + 16 : 12)}
+                  onChange={find.setQuery}
+                  onStep={find.step}
+                  onClose={find.close}
+                  onSearchHistory={
+                    props.openRecall
+                      ? () => {
+                          const currentQuery = find.query().trim();
+                          find.close(false);
+                          props.openRecall?.(currentQuery || undefined);
+                        }
+                      : undefined
+                  }
+                />
               </If>
               <View
                 style={[

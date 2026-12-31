@@ -31,6 +31,7 @@ import {
   View,
   windowSize,
   type JSX,
+  type Signal,
 } from 'nsh';
 import { ContextMenu, Menu, MenuItem } from 'nsh/base';
 import type { AgentRoomMessage } from '../../../../packages/plugin-sdk/src/index.js';
@@ -40,6 +41,13 @@ import type { ImagePreview } from './ImageThumbnail';
 import { LoadingIndicator } from './Loading';
 import { DayDivider, NewDivider, type DayLabel } from './TimelineDividers';
 import { isCopyableLinkUrl, openInlineLinkContextMenu } from './LinkContextMenu';
+import {
+  searchMatchBackground,
+  splitHighlightRuns,
+  type BindSearchHighlight,
+  type PreviewSearchHighlighter,
+  type SegmentSearchHighlight,
+} from './conversationFindCore';
 import { MarkdownBody } from './MarkdownBody';
 import { hasOpenModalSurface } from './ModalDialog';
 import { RichInput } from './RichInput';
@@ -90,6 +98,7 @@ import {
   floatingStyle,
   hoverRevealClass,
   inputTextStyle,
+  isDark,
   isTouchIdiom,
   lineWidth,
   menuRowHoverStyle,
@@ -116,6 +125,10 @@ export function RoomMessageRow(props: {
   isLive(): boolean;
   isHighlighted(): boolean;
   highlightTick(): number;
+  bindSearch?: BindSearchHighlight;
+  highlightPreview?: PreviewSearchHighlighter;
+  isExpanded?(): boolean;
+  setExpanded?(value: boolean): void;
   isEditing(): boolean;
   isSavingEdit?(): boolean;
   editDraft(): string;
@@ -151,7 +164,17 @@ export function RoomMessageRow(props: {
 }) {
   const pickerOpen = signal(false);
   const editFocused = signal(false);
-  const expanded = signal(false);
+  const localExpanded = signal(false);
+  const readExpanded = () => (props.isExpanded ? props.isExpanded() : localExpanded());
+  const writeExpanded = (value: boolean) => {
+    if (props.setExpanded) props.setExpanded(value);
+    else localExpanded.set(value);
+  };
+  const expanded = Object.assign(() => readExpanded(), {
+    set: writeExpanded,
+    update: (fn: (value: boolean) => boolean) => writeExpanded(fn(readExpanded())),
+    peek: () => readExpanded(),
+  }) as unknown as Signal<boolean>;
   const selection = createMessageSelection();
   const canExport = () =>
     isMessageExportSupported() &&
@@ -198,7 +221,7 @@ export function RoomMessageRow(props: {
     if (recycled) {
       pickerOpen.set(false);
       editFocused.set(false);
-      expanded.set(false);
+      if (!props.setExpanded) localExpanded.set(false);
       selection.clear();
       cancelHighlight?.();
       cancelHighlight = null;
@@ -380,6 +403,7 @@ export function RoomMessageRow(props: {
             <MarkdownBody
               selectable={false}
               selection={selection}
+              bindSearch={props.bindSearch}
               row={() => ({
                 key: props.message().id + ':' + String(props.message().editedAt ?? 0),
                 messageId: props.message().id,
@@ -407,33 +431,83 @@ export function RoomMessageRow(props: {
                   : `${index}:m\0${segment.target}\0${segment.label}`
               }
             >
-              {(item) => {
-                const segment = item();
-                return segment.kind === 'text' ? (
-                  <Text>{segment.text}</Text>
-                ) : (
-                  <Text
-                    role="link"
-                    style={{
-                      color: C.accentText,
-                      textDecorationLine: 'underline',
-                      textDecorationColor: C.accentText + '66',
-                    }}
-                    onPress={() => void props.onOpenLink(segment.target, () => false)}
-                    onContextMenu={
-                      isCopyableLinkUrl(segment.target)
-                        ? (event) =>
-                            openInlineLinkContextMenu(event.pagePosition, {
-                              url: segment.target,
-                              onOpen: () => void props.onOpenLink(segment.target, () => false),
-                              selection,
-                              onError: props.onError,
-                            })
-                        : undefined
+              {(item, index) => {
+                const inlinePart = computed(() => {
+                  const bound = props.bindSearch?.(`inline:${index()}`);
+                  if (bound) cleanup(() => bound.dispose());
+                  return bound;
+                });
+                const segmentText = () => {
+                  const seg = item();
+                  return seg.kind === 'text' ? seg.text : seg.label;
+                };
+                const runs = computed(() => {
+                  const text = segmentText();
+                  const active: SegmentSearchHighlight | null = inlinePart()?.highlight() ?? null;
+                  if (!active || active.ranges.length === 0) return null;
+                  return splitHighlightRuns(text, active.ranges, active.current);
+                });
+                const highlightedRuns = () => (
+                  <If when={runs() !== null} else={segmentText()}>
+                    <Each of={runs() ?? []} key={(run) => `${run.offset}:${run.text.length}`}>
+                      {(run) => (
+                        <Text
+                          style={
+                            run().kind === 'plain'
+                              ? undefined
+                              : {
+                                  backgroundColor: searchMatchBackground(
+                                    isDark(),
+                                    run().kind === 'current',
+                                  ),
+                                }
+                          }
+                        >
+                          {run().text}
+                        </Text>
+                      )}
+                    </Each>
+                  </If>
+                );
+                return (
+                  <If
+                    when={item().kind === 'text'}
+                    else={
+                      <Text
+                        role="link"
+                        style={{
+                          color: C.accentText,
+                          textDecorationLine: 'underline',
+                          textDecorationColor: C.accentText + '66',
+                        }}
+                        onPress={() => {
+                          const seg = item();
+                          if (seg.kind !== 'text') void props.onOpenLink(seg.target, () => false);
+                        }}
+                        onContextMenu={
+                          (() => {
+                            const seg = item();
+                            return seg.kind !== 'text' && isCopyableLinkUrl(seg.target);
+                          })()
+                            ? (event) => {
+                                const seg = item();
+                                if (seg.kind === 'text') return;
+                                openInlineLinkContextMenu(event.pagePosition, {
+                                  url: seg.target,
+                                  onOpen: () => void props.onOpenLink(seg.target, () => false),
+                                  selection,
+                                  onError: props.onError,
+                                });
+                              }
+                            : undefined
+                        }
+                      >
+                        {highlightedRuns()}
+                      </Text>
                     }
                   >
-                    {segment.label}
-                  </Text>
+                    <Text>{highlightedRuns()}</Text>
+                  </If>
                 );
               }}
             </Each>
@@ -535,6 +609,11 @@ export function RoomMessageRow(props: {
             onToggle={(open) => {
               if (!open) selection.clear();
             }}
+            highlightPreview={
+              props.highlightPreview
+                ? (previewText) => props.highlightPreview!(previewText, props.message().id)
+                : undefined
+            }
           >
             {messageBody()}
           </UserMessageBody>

@@ -56615,6 +56615,13 @@ export const contracts: {
                 maximum: 100,
                 default: null,
               },
+              beforeSequence: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 1,
+                maximum: 9007199254740991,
+                default: null,
+              },
             },
             additionalProperties: false,
             required: ['sessionId', 'query'],
@@ -56629,6 +56636,11 @@ export const contracts: {
                 items: {
                   $ref: '#/$defs/AgentRoomSearchMatch',
                 },
+              },
+              nextBeforeSequence: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
               },
             },
             additionalProperties: false,
@@ -62161,6 +62173,26 @@ export const contracts: {
               includeInternal: {
                 type: 'boolean',
               },
+              fields: {
+                description:
+                  'Optional allow-list of canonical fields to match during backend pagination.',
+                type: ['array', 'null'],
+                items: {
+                  $ref: '#/$defs/SourceField',
+                },
+              },
+              chatMode: {
+                description:
+                  'Optional chat projection filter so in-conversation find only returns rows visible in chat.',
+                anyOf: [
+                  {
+                    $ref: '#/$defs/AgentHistorySearchChatMode',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
             },
             additionalProperties: false,
             required: [
@@ -62274,6 +62306,46 @@ export const contracts: {
               RunId: {
                 type: 'string',
                 format: 'uuid',
+              },
+              SourceField: {
+                description:
+                  'An explicitly selected canonical transcript field, never an execution grant.',
+                oneOf: [
+                  {
+                    type: 'string',
+                    enum: [
+                      'body',
+                      'thinking',
+                      'tool_name',
+                      'failure_message',
+                      'error_class',
+                      'arguments',
+                      'result',
+                    ],
+                  },
+                  {
+                    description:
+                      'The original service operation observation, separate from its returned value.',
+                    type: 'string',
+                    const: 'receipt',
+                  },
+                  {
+                    description:
+                      'Immutable adapter metadata; never active model options or a grant.',
+                    type: 'string',
+                    const: 'provider_metadata',
+                  },
+                  {
+                    description:
+                      'Original imported producer record, not the public display/context projection.',
+                    type: 'string',
+                    const: 'original',
+                  },
+                ],
+              },
+              AgentHistorySearchChatMode: {
+                type: 'string',
+                enum: ['ordinary', 'baka'],
               },
             },
           },

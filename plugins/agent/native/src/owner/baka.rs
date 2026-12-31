@@ -3223,7 +3223,7 @@ impl Owner {
         &self,
         session: &str,
         stop: &tokio_util::sync::CancellationToken,
-    ) -> Result<Option<Arc<[String]>>, String> {
+    ) -> Result<Option<maka_agent_state::session_history::source_tree::SortedTurnIds>, String> {
         self.baka.load().await.map_err(|error| error.to_string())?;
         if !self.baka.is(session) {
             if !self.baka.is_or_was(session).await? {
@@ -3234,9 +3234,11 @@ impl Owner {
             }
         }
         let labels = self.baka.landmark_labels(session, stop).await?;
-        let mut turns: Vec<String> = labels.into_keys().collect();
-        turns.sort();
-        Ok(Some(turns.into()))
+        Ok(Some(
+            maka_agent_state::session_history::source_tree::SortedTurnIds::from_vec(
+                labels.into_keys().collect(),
+            ),
+        ))
     }
 
     /// Sanitized `SendUser` previews (<= 96 bytes) keyed by `turn_id` for sessions that

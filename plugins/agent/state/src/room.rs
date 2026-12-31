@@ -32,7 +32,7 @@ use maka_agent_facts::{
     room::{
         PublishedEvidence, RoomActor, RoomAuthor, RoomDelivery, RoomDeliveryState, RoomMember,
         RoomMemberPlan, RoomMessage, RoomPage, RoomParticipantActivity, RoomPosition, RoomReaction,
-        RoomSearchMatch, RoomSharedRoom, RoomState, is_valid_room_avatar_id,
+        RoomSearchMatch, RoomSearchPage, RoomSharedRoom, RoomState, is_valid_room_avatar_id,
     },
 };
 use maka_event_log::{
@@ -448,13 +448,15 @@ impl RoomStore {
         session: &str,
         query: String,
         limit: u32,
-    ) -> Result<Vec<RoomSearchMatch>, StoreError> {
+        before_sequence: Option<u64>,
+    ) -> Result<RoomSearchPage, StoreError> {
         self.data
             .query(SearchQuery {
                 owner: self.owner.clone(),
                 session: session.to_owned(),
                 query,
                 limit,
+                before_sequence,
             })
             .await
     }
@@ -2311,19 +2313,34 @@ struct SearchQuery {
     session: String,
     query: String,
     limit: u32,
+    before_sequence: Option<u64>,
 }
 
 impl Query for SearchQuery {
-    type Output = Vec<RoomSearchMatch>;
+    type Output = RoomSearchPage;
 
-    fn execute(self, c: &Connection) -> Result<Vec<RoomSearchMatch>, StoreError> {
+    fn execute(self, c: &Connection) -> Result<RoomSearchPage, StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
         core::require_chat(c, &owner, &self.session)?;
-        let needle = self.query.trim();
-        if needle.is_empty() {
-            return Ok(Vec::new());
+        if self.query.trim().is_empty() {
+            return Ok(RoomSearchPage {
+                items: Vec::new(),
+                next_before_sequence: None,
+            });
         }
+        let needle = self.query.as_str();
+        let max_sequence = match self.before_sequence {
+            Some(seq) if seq <= 1 => {
+                return Ok(RoomSearchPage {
+                    items: Vec::new(),
+                    next_before_sequence: None,
+                });
+            }
+            Some(seq) => integer(seq - 1)?,
+            None => i64::MAX,
+        };
         let limit = self.limit.clamp(1, 100);
+        let fetch_limit = limit + 1;
         let mut messages: Vec<RoomMessage> = if needle.chars().count() >= 3 {
             let escaped = format!(r#""{}""#, needle.replace('"', r#""""#));
             c.prepare_cached(
@@ -2331,30 +2348,90 @@ impl Query for SearchQuery {
                  FROM agent_room_search s
                  JOIN agent_room_search_docs d ON d.doc_id=s.rowid
                  JOIN agent_room_messages m ON m.owner=d.owner AND m.session=d.session AND m.message=d.message
-                 WHERE d.owner=?1 AND d.session=?2 AND m.deleted_at IS NULL AND agent_room_search MATCH ?3
-                 ORDER BY m.sequence DESC LIMIT ?4",
+                 WHERE d.owner=?1 AND d.session=?2 AND m.deleted_at IS NULL AND m.sequence<=?3
+                   AND agent_room_search MATCH ?4
+                 ORDER BY m.sequence DESC LIMIT ?5",
             )?
-            .query_map(params![owner, self.session, escaped, limit], decode_row)?
+            .query_map(
+                params![owner, self.session, max_sequence, escaped, fetch_limit],
+                decode_row,
+            )?
             .collect::<Result<Vec<_>, _>>()?
-        } else {
+        } else if needle.is_ascii() {
             c.prepare_cached(
                 "SELECT body_json, edited_at, deleted_at
                  FROM agent_room_messages
-                 WHERE owner=?1 AND session=?2 AND deleted_at IS NULL
-                   AND instr(lower(COALESCE(json_extract(body_json, '$.content.text'), '')), lower(?3)) > 0
-                 ORDER BY sequence DESC LIMIT ?4",
+                 WHERE owner=?1 AND session=?2 AND deleted_at IS NULL AND sequence<=?3
+                   AND instr(lower(COALESCE(json_extract(body_json, '$.content.text'), '')), lower(?4)) > 0
+                 ORDER BY sequence DESC LIMIT ?5",
             )?
-            .query_map(params![owner, self.session, needle, limit], decode_row)?
+            .query_map(
+                params![owner, self.session, max_sequence, needle, fetch_limit],
+                decode_row,
+            )?
             .collect::<Result<Vec<_>, _>>()?
+        } else {
+            // SQLite's built-in lower() folds ASCII only; read the already-extracted FTS
+            // body column via agent_room_search_docs to avoid per-row json_extract on body_json.
+            let fold = |s: &str| {
+                s.to_lowercase()
+                    .replace('ς', "σ")
+                    .replace('ſ', "s")
+                    .replace('K', "k")
+            };
+            let needle_folded = fold(needle);
+            let mut scan_stmt = c.prepare_cached(
+                "SELECT m.sequence, s.body
+                 FROM agent_room_messages m
+                 JOIN agent_room_search_docs d
+                   ON d.owner=m.owner AND d.session=m.session AND d.message=m.message
+                 JOIN agent_room_search s ON s.rowid=d.doc_id
+                 WHERE m.owner=?1 AND m.session=?2 AND m.deleted_at IS NULL AND m.sequence<=?3
+                 ORDER BY m.sequence DESC",
+            )?;
+            let mut rows = scan_stmt.query(params![owner, self.session, max_sequence])?;
+            let mut matched_sequences = Vec::with_capacity(fetch_limit as usize);
+            while let Some(row) = rows.next()? {
+                let text = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
+                if fold(text).contains(&needle_folded) {
+                    matched_sequences.push(row.get::<_, i64>(0)?);
+                    if matched_sequences.len() >= fetch_limit as usize {
+                        break;
+                    }
+                }
+            }
+            drop(rows);
+            let mut fetch_stmt = c.prepare_cached(
+                "SELECT body_json, edited_at, deleted_at
+                 FROM agent_room_messages
+                 WHERE owner=?1 AND session=?2 AND sequence=?3",
+            )?;
+            let mut matched = Vec::with_capacity(matched_sequences.len());
+            for sequence in matched_sequences {
+                matched.push(
+                    fetch_stmt.query_row(params![owner, self.session, sequence], decode_row)?,
+                );
+            }
+            matched
         };
+        let has_more = messages.len() > limit as usize;
+        if has_more {
+            messages.truncate(limit as usize);
+        }
+        let next_before_sequence = has_more
+            .then(|| messages.last().map(|message| message.sequence))
+            .flatten();
         enrich_messages(c, &owner, &self.session, &mut messages)?;
-        Ok(messages
-            .into_iter()
-            .map(|message| {
-                let snippet = build_snippet(&message.content.text, needle);
-                RoomSearchMatch { message, snippet }
-            })
-            .collect())
+        Ok(RoomSearchPage {
+            items: messages
+                .into_iter()
+                .map(|message| {
+                    let snippet = build_snippet(&message.content.text, needle);
+                    RoomSearchMatch { message, snippet }
+                })
+                .collect(),
+            next_before_sequence,
+        })
     }
 }
 
@@ -3772,15 +3849,45 @@ fn enrich_messages(
     Ok(())
 }
 
+fn fold_snippet_char(ch: char, out: &mut String) {
+    for lower in ch.to_lowercase() {
+        match lower {
+            'ς' => out.push('σ'),
+            'ſ' => out.push('s'),
+            'K' => out.push('k'),
+            other => out.push(other),
+        }
+    }
+}
+
 fn build_snippet(text: &str, needle: &str) -> String {
     let single_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let lower = single_line.to_lowercase();
-    let needle_lower = needle.to_lowercase();
-    if let Some(byte_pos) = lower.find(&needle_lower) {
-        let char_pos = lower[..byte_pos].chars().count();
-        let chars: Vec<char> = single_line.chars().collect();
-        let start = char_pos.saturating_sub(36);
-        let end = (char_pos + needle.chars().count() + 64).min(chars.len());
+    let chars: Vec<char> = single_line.chars().collect();
+    let mut folded = String::with_capacity(single_line.len());
+    // Maps each byte offset in `folded` back to the originating index in `chars`, avoiding
+    // out-of-bounds slices when Unicode lowercasing expands one scalar into several (e.g. 'İ').
+    let mut byte_to_orig: Vec<usize> = Vec::with_capacity(single_line.len());
+    for (orig_idx, &ch) in chars.iter().enumerate() {
+        let before = folded.len();
+        fold_snippet_char(ch, &mut folded);
+        byte_to_orig.resize(folded.len(), orig_idx);
+        debug_assert!(folded.len() >= before);
+    }
+    let mut needle_folded = String::with_capacity(needle.len());
+    for ch in needle.chars() {
+        fold_snippet_char(ch, &mut needle_folded);
+    }
+    if !needle_folded.is_empty()
+        && let Some(byte_pos) = folded.find(&needle_folded)
+    {
+        let match_end_byte = (byte_pos + needle_folded.len()).min(byte_to_orig.len());
+        let orig_start = byte_to_orig.get(byte_pos).copied().unwrap_or(0);
+        let orig_end = match_end_byte
+            .checked_sub(1)
+            .and_then(|idx| byte_to_orig.get(idx).copied())
+            .map_or(orig_start, |idx| (idx + 1).min(chars.len()));
+        let start = orig_start.saturating_sub(36);
+        let end = (orig_end + 64).min(chars.len());
         let mut out = String::new();
         if start > 0 {
             out.push('…');
@@ -3791,8 +3898,8 @@ fn build_snippet(text: &str, needle: &str) -> String {
         }
         out
     } else {
-        let mut out: String = single_line.chars().take(120).collect();
-        if single_line.chars().count() > 120 {
+        let mut out: String = chars.iter().take(120).collect();
+        if chars.len() > 120 {
             out.push('…');
         }
         out

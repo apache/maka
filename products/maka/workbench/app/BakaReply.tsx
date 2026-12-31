@@ -31,7 +31,7 @@ import {
   type JSX,
   type ViewRef,
 } from 'nsh';
-import { ContextMenu, MenuItem } from 'nsh/base';
+import { ContextMenu, MenuItem, type TextViewRef } from 'nsh/base';
 import { CodeBlockAction, codeBlockActions } from './codeBlockLook';
 import { ArtifactAttachments, type AttachmentFilePreview } from './Attachments';
 import type { ImagePreview } from './ImageThumbnail';
@@ -74,6 +74,11 @@ import { defaultBakaAppearance } from './bakaAppearance';
 import { useHost } from './host';
 export { BakaWorking } from './BakaWorking';
 import { splitSpecMarkdown, type SpecRetryControl } from './spec/session.ts';
+import {
+  EMPTY_FIND_RANGES,
+  type BindSearchHighlight,
+  type FindTextRange,
+} from './conversationFindCore';
 import type { BindTextViewToc } from './turnToc';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import {
@@ -377,6 +382,7 @@ export function BakaReply(props: {
     send(prompt: string, message: BakaTranscriptMessage): boolean | Promise<boolean>;
   };
   bindToc?: BindTextViewToc;
+  bindSearch?: BindSearchHighlight;
   sessionId?: string;
   imageSession?(target: string): string;
   metrics?(at: number): ReturnType<typeof replyMetrics>;
@@ -691,14 +697,33 @@ export function BakaReply(props: {
                         cleanup(() => {
                           if (segmentMatches.delete(matchKey)) reportMatches();
                         });
+                        const textViewNode = signal<TextViewRef | null>(null);
+                        const partKey = `${bakaPartPrefix(message().sequence)}${initialSeg.key}`;
                         const toc =
                           initialSeg.kind === 'markdown'
-                            ? props.bindToc?.(
-                                `${bakaPartPrefix(message().sequence)}${initialSeg.key}`,
-                                message().sequence * 1e9 + initialSeg.start,
-                              )
+                            ? props.bindToc?.(partKey, message().sequence * 1e9 + initialSeg.start)
                             : undefined;
                         if (toc) cleanup(() => toc.dispose());
+                        const currentBindSearch = computed(() => props.bindSearch);
+                        const searchPart = computed(() => {
+                          const currentSeg = seg();
+                          if (currentSeg.kind !== 'markdown') return undefined;
+                          const bind = currentBindSearch();
+                          if (!bind) return undefined;
+                          const bound = bind(
+                            `${bakaPartPrefix(message().sequence)}${currentSeg.key}`,
+                          );
+                          cleanup(() => bound.dispose());
+                          return bound;
+                        });
+                        effect(() => {
+                          const bound = searchPart();
+                          const node = textViewNode();
+                          if (!bound) return;
+                          untracked(() => {
+                            bound.onRef(node);
+                          });
+                        });
                         return (
                           <If
                             when={seg().kind === 'spec'}
@@ -721,7 +746,10 @@ export function BakaReply(props: {
                                     }
                                   >
                                     <MessageTextView
-                                      ref={toc ? (node) => toc.onRef(node) : undefined}
+                                      ref={(node) => {
+                                        textViewNode.set(node);
+                                        toc?.onRef(node);
+                                      }}
                                       onHeadingsChange={
                                         toc ? (event) => toc.onHeadingsChange(event) : undefined
                                       }
@@ -730,6 +758,12 @@ export function BakaReply(props: {
                                           ? (event) => toc.onVisibleBlocksChange(event)
                                           : undefined
                                       }
+                                      searchMatches={
+                                        (searchPart()?.ranges() ??
+                                          EMPTY_FIND_RANGES) as FindTextRange[]
+                                      }
+                                      searchMatchesVersion={searchPart()?.version() ?? null}
+                                      currentSearchMatch={searchPart()?.current() ?? null}
                                       markdown={(() => {
                                         const s = seg();
                                         return s.kind === 'markdown' ? s.text : '';
