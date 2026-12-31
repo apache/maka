@@ -794,10 +794,10 @@ export class HistoryRows {
         }
         const old = previous === undefined ? -1 : turn.indexOf(previous);
         if (old >= 0) turn[old] = row;
+        else if (!turn.length || compareRows(row, turn[turn.length - 1]) >= 0) turn.push(row);
         else {
           const before = turn.findIndex((item) => compareRows(row, item) < 0);
-          if (before < 0) turn.push(row);
-          else turn.splice(before, 0, row);
+          turn.splice(before, 0, row);
         }
       }
       if (previous?.tool?.call && !previous.tool.result) {

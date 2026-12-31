@@ -124,6 +124,27 @@ test('only contiguous, complete UTF-8 history windows can supply a whole message
   }
 });
 
+test('a turn accepts ordered pages without rescanning its prefix and still handles gaps and edits', () => {
+  const history = new HistoryRows();
+  const row = (sequence) => makeRow({ sequence, turnId: 't', role: 'assistant' });
+  let reads = 0;
+  const rows = Array.from({ length: 256 }, (_, i) => {
+    const item = row(2 * i);
+    return {
+      ...item,
+      get order() {
+        reads++;
+        return item.order;
+      },
+    };
+  });
+  for (let i = 0; i < rows.length; i += 8) history.put(rows.slice(i, i + 8));
+  assert.ok(reads < rows.length * 32, `ordered pages read row order ${reads} times`);
+  const edited = { ...row(2), text: 'edited' };
+  history.put([row(1), edited]);
+  assert.deepEqual(history.byTurn.get('t'), [rows[0], row(1), edited, ...rows.slice(2)]);
+});
+
 test('synchronous human turn with SendUser reply produces a single non-duplicate item', () => {
   const history = new HistoryRows();
   history.put([
