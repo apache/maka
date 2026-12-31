@@ -4022,6 +4022,11 @@ export function ChatScreen(
     windowSize().height >= windowSize().width &&
     (type.headline.lineHeight + type.caption.lineHeight) * fontScale() <= spacing.rowMinHeight;
 
+  const barInsets = safeAreaInsets();
+  const barWidth = () => windowSize().width - barInsets().left - barInsets().right;
+  // Keep the member picker on compact bars, but put its counter in the menu.
+  const compactMembers = () => barWidth() < 640;
+
   // NavPage reapplies platform props by object identity, even when only the title was read again.
   const nativeHeader = computed(() => ({
     zoomTransition: reduceMotion() ? undefined : props.zoomSource,
@@ -4058,10 +4063,13 @@ export function ChatScreen(
                   {
                     key: 'work-members',
                     symbol: 'person.2',
-                    title: workMemberBadge(),
-                    label: tr('Switch conversation'),
+                    title: compactMembers() ? undefined : workMemberBadge(),
+                    label: tr('Switch conversation') + ' · ' + workMemberBadge(),
                     menu: workMemberItems().map((entry) => ({
-                      label: entry.label,
+                      label:
+                        entry.checked && compactMembers()
+                          ? workMemberBadge() + ' · ' + entry.label
+                          : entry.label,
                       checked: entry.checked,
                       disabled: entry.disabled,
                       onSelect: () => switchWorkMember(entry),
@@ -4094,6 +4102,23 @@ export function ChatScreen(
             },
           ],
   }));
+  const titleDetail = () => {
+    if (dropHint() || !fitsTitleStatus()) return null;
+    return (
+      titleStatus() ||
+      (platform.os === 'ios' && !pending && !ctrl.isRoom() && !bakaChrome() && !selection.active()
+        ? subtitleLine()
+        : null)
+    );
+  };
+  const titleWidth = () => {
+    // Reserve the back button, both margins and the trailing glass group before NSH measures text.
+    const button = Math.min(62, 55 + Math.max(0, fontScale() - 1) * 32);
+    const items = nativeHeader().headerRightItems;
+    const counter = !compactMembers() && items.some((item) => item.key === 'work-members');
+    const reserved = 2 * (spacing.pageX + 12) + (1 + items.length + Number(counter)) * button;
+    return Math.max(44, Math.min(320, barWidth() - reserved));
+  };
   const composerKeyScope = (focused: boolean) =>
     chatSearchKeyScope({
       unobstructed:
@@ -4242,12 +4267,16 @@ export function ChatScreen(
             onOpenAutomations={(id) => props.onOpenAutomations?.({ rootId: id })}
             status={fitsTitleStatus() ? titleStatus() : null}
           />
-        ) : !dropHint() && fitsTitleStatus() && titleStatus() ? (
+        ) : titleDetail() ? (
           <View
             accessible
             role="header"
-            accessibilityLabel={headerTitle() + ' · ' + titleStatus()}
-            style={{ flexShrink: 1, minWidth: 0 }}
+            accessibilityLabel={headerTitle() + ' · ' + titleDetail()}
+            style={{
+              width: platform.os === 'ios' ? titleWidth() : undefined,
+              flexShrink: 1,
+              minWidth: 0,
+            }}
           >
             <Text
               style={{
@@ -4266,10 +4295,10 @@ export function ChatScreen(
                 color: token('glass-muted'),
                 textAlign: 'center',
                 numberOfLines: 1,
-                textOverflow: 'ellipsis',
+                textOverflow: 'ellipsis-middle',
               }}
             >
-              {titleStatus()}
+              {titleDetail()}
             </Text>
           </View>
         ) : undefined
@@ -4432,8 +4461,13 @@ export function ChatScreen(
       showContext() && !tuckedPin() && !dropHint() && contextPins().items.length
         ? transcriptLayout().overlayTop + contextPageHeight(folded())
         : insets().top;
+    const titleOwnsContext = () => !contextPins().items.length && !titleStatus() && !!titleDetail();
     const contextHeight = () =>
-      contextPins().items.length ? contextPageHeight(false) + 2 * spacing.hairline : pillHeight();
+      titleOwnsContext()
+        ? 0
+        : contextPins().items.length
+          ? contextPageHeight(false) + 2 * spacing.hairline
+          : pillHeight();
     const transcriptGap = 16;
     const keyboardHeight = () => keyboardFrame().height;
     // The keyboard frame already covers the home indicator; the page's safe area doesn't change.
@@ -6129,7 +6163,7 @@ export function ChatScreen(
             />
           </View>
         </If>
-        <If when={showContext() && !tuckedPin()}>
+        <If when={showContext() && !titleOwnsContext() && !tuckedPin()}>
           <View
             style={{
               position: 'absolute',
