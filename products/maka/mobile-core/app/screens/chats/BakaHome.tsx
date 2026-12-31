@@ -46,9 +46,7 @@ import {
   hostConnectionProgress,
   hostConnectionState,
   hostStatusText,
-  manualHostConnection,
   openAddComputerFlow,
-  retryDisconnectedHosts,
   savedHosts,
   showToast,
 } from '../../state/hostPool';
@@ -169,7 +167,12 @@ export function BakaTitle(props: {
     return 'online';
   };
   const busyConnection = () => connecting(props.feedback);
-  const label = () => connectionLabel(props.feedback);
+  const label = () => {
+    const state = hostConnectionState(props.rootId);
+    return hostConnectionProgress(props.rootId) || state.status === 'error'
+      ? hostStatusText(props.rootId)
+      : connectionLabel(props.feedback);
+  };
   const opacity = pulse(busyConnection, 0.35, motion.connectionPulse);
   const scale = createAnimatedValue(1);
   effect(() => {
@@ -460,7 +463,6 @@ export function BakaHome(props: {
     const id = root();
     if (!id) return openAddComputerFlow();
     if (generation() !== undefined) retry.update((n) => n + 1);
-    else if (hostById(id)?.mirrored && !manualHostConnection(id)) retryDisconnectedHosts(id);
     else void connectSavedHost(id);
   };
   const unavailable = () => !!activeHostInfo(root() ?? '') && generation() === undefined;

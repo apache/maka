@@ -19,7 +19,11 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { connectionFeedback, type Feedback } from '../app/screens/chats/bakaFeedback.ts';
+import {
+  bakaReconnectPrimary,
+  connectionFeedback,
+  type Feedback,
+} from '../app/screens/chats/bakaFeedback.ts';
 
 test('brief outages stay quiet; retries share a delay and a minimum visible interval', (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
@@ -107,6 +111,14 @@ test('selection resets pending delays and holds; removing the last host stops fe
   t.mock.timers.tick(1000);
   assert.equal(seen.at(-1), 'online');
   cancel();
+});
+
+test('reconnect keeps its action during an attempt and a draft keeps the disabled send arrow', () => {
+  assert.equal(bakaReconnectPrimary('error', false, false, true), 'reconnect');
+  assert.equal(bakaReconnectPrimary('reconnecting', false, false, false), 'reconnecting');
+  assert.equal(bakaReconnectPrimary('reconnecting', false, true, false), undefined);
+  assert.equal(bakaReconnectPrimary('offline', false, true, true), undefined);
+  assert.equal(bakaReconnectPrimary('online', true, false, false), undefined);
 });
 
 test('steady errors are distinct from offline but brief failures stay quiet', (t) => {

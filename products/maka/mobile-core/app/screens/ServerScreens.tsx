@@ -56,7 +56,6 @@ import {
   hostById,
   hostStatusText,
   hostStatusKind,
-  retryDisconnectedHosts,
   manualHostConnection,
   openChatLink,
   showToast,
@@ -164,14 +163,7 @@ export function ServerSettingsScreen(props: { back(): void; replace(): void }) {
                       .join(' · ')}
                     multiline={duplicateIds().has(host().rootId)}
                     value={canRetry() ? tr('Retry') : undefined}
-                    onPress={
-                      canRetry()
-                        ? () => {
-                            if (manualHostConnection(rootId)) void connectSavedHost(rootId);
-                            else retryDisconnectedHosts(rootId);
-                          }
-                        : undefined
-                    }
+                    onPress={canRetry() ? () => void connectSavedHost(rootId) : undefined}
                   />
                 );
               }}

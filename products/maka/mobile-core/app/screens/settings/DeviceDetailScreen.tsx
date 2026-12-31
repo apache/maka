@@ -35,10 +35,8 @@ import {
   hostReconnectNotice,
   hostStatusKind,
   hostStatusText,
-  manualHostConnection,
   removeSavedHost,
   hostConnectionProgress,
-  retryDisconnectedHosts,
   renameSavedHost,
 } from '../../state/hostPool';
 import { createTextCopy } from '../../copyText';
@@ -123,8 +121,6 @@ export function DeviceDetailScreen(props: {
   const handleConnect = (withRelayToken = false) =>
     run('connection', async () => {
       if (hostConnectionProgress(props.rootId)) return;
-      if (!withRelayToken && host()?.mirrored && !conn() && !manualHostConnection(props.rootId))
-        return retryDisconnectedHosts(props.rootId);
       const resolvedRelayUrl = relayUrl().trim() || relays()[0]?.url || '';
       const ok = await connectSavedHost(
         props.rootId,
@@ -244,7 +240,11 @@ export function DeviceDetailScreen(props: {
               </If>
               <If when={!conn() && !host()?.ephemeral}>
                 <GroupRow
-                  title={tr('Reconnect')}
+                  title={
+                    operation() === 'connection' || hostConnectionProgress(props.rootId)
+                      ? tr('Reconnecting…')
+                      : tr('Reconnect')
+                  }
                   tone="primary"
                   disabled={busy() || !!hostConnectionProgress(props.rootId)}
                   divider={!host()?.mirrored}
@@ -387,7 +387,7 @@ export function DeviceDetailScreen(props: {
                 />
                 <If when={props.settings && !host()?.ephemeral && !host()?.mirrored}>
                   <GroupRow
-                    title={tr('Reconnect')}
+                    title={operation() === 'connection' ? tr('Reconnecting…') : tr('Reconnect')}
                     tone="primary"
                     disabled={busy()}
                     divider

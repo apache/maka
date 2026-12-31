@@ -290,7 +290,10 @@ export function InboxScreen(props: {
                   <BannerNotice
                     source={host().hostName}
                     title={hostStatusText(host().rootId)}
-                    actionLabel={hostConnectionProgress(host().rootId) ? undefined : tr('Connect')}
+                    actionLabel={
+                      hostConnectionProgress(host().rootId) ? tr('Reconnecting…') : tr('Connect')
+                    }
+                    actionDisabled={!!hostConnectionProgress(host().rootId)}
                     onAction={() => void connectSavedHost(host().rootId)}
                   />
                 </If>

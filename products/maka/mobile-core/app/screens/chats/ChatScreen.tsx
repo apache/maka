@@ -137,7 +137,7 @@ import {
 } from '../../state/hostPool';
 import { normalizeNoteUriTarget } from '../../state/notes';
 import { workbenchAvatar } from '../../../../workbench/app/bakaAvatarState';
-import { connecting, disconnected, type Feedback } from './bakaFeedback';
+import { bakaReconnectPrimary, connecting, disconnected, type Feedback } from './bakaFeedback';
 import { BakaTitle, chatsButton, pendingButton } from './BakaHome';
 import { hapticSelection } from '../../state/preferences';
 import { roomPlacement, roomVisitDestination } from '../../state/roomVisit';
@@ -1460,16 +1460,23 @@ export function ChatScreen(
       : turns(),
   );
   const isRunning = () => ctrl.runTarget() !== null;
-  let reconnecting = false;
+  let lastConnectionAnnouncement: string | undefined;
   effect(() => {
     if (!props.active() || lifecycle() !== 'active') return;
     const retrying =
       (props.bakaHome ? props.bakaHome.feedback() : hostConnectionProgress(rootId)) ===
       'reconnecting';
-    if (retrying === reconnecting) return;
-    if (retrying) announce(tr('Reconnecting…'));
-    else if (hostOnline()) announce(tr('Connected'));
-    reconnecting = retrying;
+    const message = retrying
+      ? hostStatusText(rootId)
+      : hostOnline()
+        ? tr('Connected')
+        : (props.bakaHome && disconnected(props.bakaHome.feedback())) ||
+            manualHostConnection(rootId)?.status === 'error'
+          ? hostStatusText(rootId)
+          : undefined;
+    if (message === lastConnectionAnnouncement) return;
+    lastConnectionAnnouncement = message;
+    if (message) announce(message);
   });
   const canReconnect = () => !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
   const draft = () => getDraft(rootId, sessionId);
@@ -5226,11 +5233,17 @@ export function ChatScreen(
     const primaryAction = computed(() => {
       if (dictation.active())
         return { kind: 'finish', enabled: dictation.recording()?.phase === 'listening' } as const;
-      if (
-        canReconnect() &&
-        (props.bakaHome ? disconnected(props.bakaHome.feedback()) : manualHostConnection(rootId))
-      )
-        return { kind: 'reconnect' } as const;
+      if (props.bakaHome) {
+        const reconnect = bakaReconnectPrimary(
+          props.bakaHome.feedback(),
+          hostOnline(),
+          hasContent(),
+          canReconnect(),
+        );
+        if (reconnect) return { kind: 'reconnect', enabled: reconnect === 'reconnect' } as const;
+      } else if (canReconnect() && manualHostConnection(rootId)) {
+        return { kind: 'reconnect', enabled: true } as const;
+      }
       const run = ctrl.runTarget();
       const stopping = ctrl.stoppingTarget();
       if (stopping) return { kind: 'stopping', run } as const;
@@ -5326,8 +5339,10 @@ export function ChatScreen(
     };
     const actionLabel = () => {
       switch (primaryAction().kind) {
-        case 'reconnect':
-          return tr('Reconnect');
+        case 'reconnect': {
+          const action = primaryAction();
+          return 'enabled' in action && !action.enabled ? tr('Reconnecting…') : tr('Reconnect');
+        }
         case 'dictate':
           return tr('Dictate message');
         case 'finish':
@@ -5389,6 +5404,7 @@ export function ChatScreen(
           busy:
             primaryAction().kind === 'stopping' ||
             primaryAction().kind === 'continuing' ||
+            (primaryAction().kind === 'reconnect' && !primaryAction().enabled) ||
             (primaryAction().kind === 'finish' && disabled()),
         }}
         onPressDown={() => {
@@ -6550,6 +6566,22 @@ export function ChatScreen(
           </View>
         </If>
         <BottomDock>
+          <Presence
+            when={!!props.bakaHome && disconnected(props.bakaHome.feedback()) && canReconnect()}
+            class={`transition-opacity duration-${motion.connectionFade} motion-reduce:transition-none`}
+            startingClass="opacity-0"
+            endingClass={`opacity-0 duration-${motion.connectionFade}`}
+          >
+            <BannerNotice
+              compact
+              tone="warning"
+              title={tr('{name} disconnected. History and drafts are preserved.', {
+                name: hostName(),
+              })}
+              actionLabel={tr('Retry')}
+              onAction={() => void connectSavedHost(rootId)}
+            />
+          </Presence>
           <If when={draft().reply}>
             {(reply) => (
               <RoomReplyBar
