@@ -39,7 +39,6 @@ export type BuiltinLocalModelView = {
   id: string;
   displayName: string;
   tierKey: BuiltinLocalModelTier | null;
-  license: string | null;
   state: VoiceAssetItemSummary['state'];
   expectedBytes: number;
   installedBytes: number;
@@ -85,8 +84,8 @@ function resolveTierKey(asset: VoiceAssetItemSummary): BuiltinLocalModelTier | n
 
 /**
  * Project built-in local LLM models directly from backend `voiceAssetsStatus.assets`
- * (single source of truth; no duplicated catalog, tier guessing, or default license
- * fabrication in frontend code). Returns an empty array while `status` is `null`.
+ * (single source of truth; no duplicated catalog or tier guessing in frontend code).
+ * Returns an empty array while `status` is `null`.
  */
 export function extractBuiltinLocalModelViews(
   status: VoiceAssetsStatus | null,
@@ -106,13 +105,10 @@ export function extractBuiltinLocalModelViews(
         : live.state === 'downloading' && expected > 0
           ? Math.max(0, Math.min(100, Math.round((downloaded / expected) * 100)))
           : 0;
-    const license =
-      typeof live.license === 'string' && live.license.trim() ? live.license.trim() : null;
     views.push({
       id: live.id,
       displayName: live.displayName || live.id,
       tierKey: resolveTierKey(live),
-      license,
       state: live.state,
       expectedBytes: expected,
       installedBytes: live.installedBytes,

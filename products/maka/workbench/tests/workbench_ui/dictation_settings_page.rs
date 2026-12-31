@@ -1802,10 +1802,15 @@ fn dictation_on_device_whisper_small_tier_selects_and_displays_assets_and_ort() 
     app.wait_for("text:Enable dictation").unwrap();
     app.press("role:switch[Enable dictation]").unwrap();
     app.wait_for("text:Whisper Base (CPU · Fast)").unwrap();
-    app.wait_for("text:Whisper Base (INT8 · MIT)").unwrap();
-    app.wait_for("text:Whisper Small (INT8 · MIT)").unwrap();
-    app.wait_for("text:Qwen3-ASR 0.6B (Q8_0 · Apache-2.0)")
-        .unwrap();
+    app.wait_for("text:Whisper Base (INT8)").unwrap();
+    app.wait_for("text:Whisper Small (INT8)").unwrap();
+    app.wait_for("text:Qwen3-ASR 0.6B (Q8_0)").unwrap();
+    let rendered_texts = app.screen().texts();
+    assert!(
+        !rendered_texts
+            .iter()
+            .any(|text| text.contains("Apache-2.0") || text.contains("MIT"))
+    );
     app.wait_for("text:ONNX Runtime").unwrap();
 
     // Select the balanced high-quality Whisper Small INT8 tier.

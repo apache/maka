@@ -178,21 +178,20 @@ export function BuiltinLocalModelsSection(props: {
     const sizeText = formatModelBytes(
       item.installedBytes > 0 ? item.installedBytes : item.expectedBytes,
     );
-    const meta = [item.license, sizeText].filter(Boolean).join(' · ');
     if (!tierNote) {
-      if (item.state === 'installed') return `${meta} · ${tr('Installed')}`;
-      return meta;
+      if (item.state === 'installed') return `${sizeText} · ${tr('Installed')}`;
+      return sizeText;
     }
     if (item.state === 'installed') {
-      return tr('{note} · {meta} · Installed', { note: tierNote, meta });
+      return tr('{note} · {meta} · Installed', { note: tierNote, meta: sizeText });
     }
     if (item.state === 'corrupted') {
       return tr('{note} · {meta} · Verification failed', {
         note: tierNote,
-        meta,
+        meta: sizeText,
       });
     }
-    return `${tierNote} · ${meta}`;
+    return `${tierNote} · ${sizeText}`;
   };
 
   const showDictationPolishAction = () => supportsDictation();
@@ -205,16 +204,16 @@ export function BuiltinLocalModelsSection(props: {
     const accel = acceleration();
     if (accel === 'metal') {
       return tr(
-        'Open-weight Apache-2.0 models run privately on this device with Metal GPU acceleration. Downloaded models work for offline dictation polishing and regular chats.',
+        'Open-weight models run privately on this device with Metal GPU acceleration. Downloaded models work for offline dictation polishing and regular chats.',
       );
     }
     if (accel === 'cpu') {
       return tr(
-        'Open-weight Apache-2.0 models run privately on this device on CPU (slower than Metal GPU). Downloaded models work for offline dictation polishing and regular chats.',
+        'Open-weight models run privately on this device on CPU (slower than Metal GPU). Downloaded models work for offline dictation polishing and regular chats.',
       );
     }
     return tr(
-      'Open-weight Apache-2.0 models run privately on this device for offline dictation polishing and regular chats.',
+      'Open-weight models run privately on this device for offline dictation polishing and regular chats.',
     );
   };
 

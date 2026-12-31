@@ -96,10 +96,24 @@ fn builtin_local_models_section_renders_acceleration_install_polish_linkage_and_
     // Renders Built-in Local Models section with Metal GPU badge, curated models, and Dictation polish status.
     app.wait_for("text:Built-in Local Models").unwrap();
     app.wait_for("text:Metal GPU").unwrap();
+    app.wait_for("text:Open-weight models run privately on this device with Metal GPU acceleration. Downloaded models work for offline dictation polishing and regular chats.")
+        .unwrap();
     app.wait_for("text:Qwen3 0.6B (Fast)").unwrap();
+    app.wait_for("text:Fast offline dictation polish and lightweight tasks · 378 MB · Installed")
+        .unwrap();
     app.wait_for("text:Qwen3 1.7B (Balanced)").unwrap();
+    app.wait_for("text:Higher-quality offline polishing and general local chat · 1.03 GB")
+        .unwrap();
     app.wait_for("text:Qwen3 4B (Quality)").unwrap();
+    app.wait_for("text:Offline Q&A, private summarization, and high-accuracy polishing · 2.33 GB")
+        .unwrap();
     app.wait_for("text:Dictation polish").unwrap();
+    assert!(
+        !app.screen()
+            .texts()
+            .into_iter()
+            .any(|text| text.contains("Apache-2.0"))
+    );
 
     // Remote editable Connections list shows OpenAI without duplicating Built-in Local as a remote connection.
     app.wait_for("text:OpenAI").unwrap();
