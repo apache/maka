@@ -3980,6 +3980,40 @@ async fn antigravity_baka_sleep_returns_before_prompt_end_and_fences_late_tools(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_baka_interrupted_empty_message_completes() {
+    configured_case(
+        "codex",
+        "Baka codex sleep interrupted empty message",
+        async |rig, _, sdk, _| {
+            let label = "Baka-sleep-empty";
+            let (session, run) =
+                launch_baka_runtime(rig, &sdk, "codex", "gpt-fixture", label, "").await?;
+            let slept = rig.controller.event(label, "slept").await?;
+            assert!(
+                slept["text"].as_str().unwrap().contains("Turn ended"),
+                "{slept}"
+            );
+            rig.controller.event(label, "interrupt").await?;
+            terminal_state(&sdk, &session, &run, "completed").await?;
+            let transcript = rig.transcript(slept["pid"].as_u64().unwrap()).await?;
+            assert!(
+                transcript
+                    .input
+                    .iter()
+                    .any(|row| row["method"] == "turn/interrupt"),
+                "Baka sleep must interrupt the Codex turn: {:?}",
+                transcript.input
+            );
+            let outbox = query(&sdk, "agent", "bakaOutbox", json!({"after":0})).await?;
+            assert_eq!(outbox["through"], 1, "{outbox}");
+            assert_eq!(outbox["messages"][0]["text"], "All done.");
+            Ok(())
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codex_baka_disables_codex_builtin_sleep_tool() {
     configured_case("codex", "Baka codex sleep", async |rig, _, sdk, _| {
         let label = "Baka-sleep";
