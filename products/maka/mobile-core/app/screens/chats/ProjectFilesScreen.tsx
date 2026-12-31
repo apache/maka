@@ -47,7 +47,7 @@ import {
 } from '../../state/chat';
 import { fileQuote } from '../../draftQuotes';
 import { selectFiles } from '../../state/fileQuotes';
-import { clipboardFilePath, formatFilePath } from '../../state/filePath';
+import { clipboardFilePath, formatFilePath, workspaceLeaf } from '../../state/filePath';
 import { showToast } from '../../state/hostPool';
 import { hapticNotification, hapticSelection } from '../../state/preferences';
 import { findScopedSession, listHostFiles, type ScopedSession } from '../../state/sessions';
@@ -177,7 +177,7 @@ export function ProjectFilesScreen(props: {
     props.onQuotedBackToChat();
   };
   const rootPath = props.item.session.workspace?.path || '';
-  const workspaceName = rootPath.split('/').filter(Boolean).pop();
+  const workspaceName = workspaceLeaf(rootPath);
 
   effect(() => {
     segment();
