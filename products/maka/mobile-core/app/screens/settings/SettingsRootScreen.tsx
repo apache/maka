@@ -25,6 +25,7 @@ import {
   activeHostInfo,
   directoryStatus,
   hostPath,
+  hostById,
   hostStatusKind,
   hostStatusText,
   joinedServer,
@@ -45,6 +46,8 @@ import {
   resolveDefaultModel,
 } from '../../state/settings/models';
 import { settingsRpc } from '../../state/settings/rpc';
+import { BakaAvatar } from '../chats/BakaAvatar';
+import { hostBakaAvatar } from '../../state/sessions';
 import { SettingSwitchControl } from './SettingsForm';
 import { hostSourceLabels, duplicateHostIds } from './hostDisplay';
 import {
@@ -75,6 +78,7 @@ function appearanceLabel(pref: AppearancePreference): string {
 }
 
 const DOMAIN_ORDER = [
+  { domain: 'bakaAppearance', badgeToken: 'primary' },
   { domain: 'models', badgeToken: 'primary' },
   { domain: 'general', badgeToken: 'offline' },
   { domain: 'roles', badgeToken: 'indigo' },
@@ -89,6 +93,8 @@ const DOMAIN_ORDER = [
 
 export function SettingsRootScreen(props: {
   bottomPadding: number;
+  bakaRoot?: string;
+  onAppearance: (rootId: string) => void;
   modelSettingsRevision: number;
   onOpenLog(): void;
   onOpenNotifications(): void;
@@ -182,6 +188,27 @@ export function SettingsRootScreen(props: {
             <BannerNotice tone="destructive" title={languagePreferenceError()!} />
           </If>
 
+          <If when={props.bakaRoot ? hostById(props.bakaRoot) : undefined}>
+            {(host) => (
+              <InsetGroup>
+                <GroupRow
+                  leading={
+                    <BakaAvatar portrait={hostBakaAvatar(host().rootId)} size={44} state="idle" />
+                  }
+                  title={tr('Baka appearance')}
+                  subtitle={[
+                    host().hostName,
+                    duplicateIds().get(host().rootId),
+                    hostStatusText(host().rootId),
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                  chevron
+                  onPress={() => props.onAppearance(host().rootId)}
+                />
+              </InsetGroup>
+            )}
+          </If>
           <InsetGroup header={tr('Computers')}>
             <Each of={savedHosts()} key={(host) => host.rootId}>
               {(host) => (
@@ -324,6 +351,7 @@ export function HostSettingsRows(props: {
     const endpoints = activeHostInfo(props.rootId)?.endpoints;
     return DOMAIN_ORDER.filter(({ domain }) => {
       if (!endpoints?.includes(HOST_SETTING_DOMAINS[domain].endpoint)) return false;
+      if (domain === 'bakaAppearance') return platform.os === 'ios';
       if (domain === 'general' || domain === 'memory') return endpoints.includes('agent');
       if (domain === 'channels') return endpoints.includes('management');
       return true;

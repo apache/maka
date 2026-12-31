@@ -139,6 +139,7 @@ function pulse(active: () => boolean, low: number, duration: number) {
 
 export function BakaTitle(props: {
   feedback: Feedback;
+  onAppearance: (rootId: string) => void;
   rootId: string;
   onOpenAutomations: (rootId: string) => void;
   avatarState: BakaAvatarState;
@@ -262,6 +263,16 @@ export function BakaTitle(props: {
               },
             ]
           : []),
+        ...(platform.os === 'ios'
+          ? [
+              {
+                id: 'baka-appearance',
+                label: tr('Baka appearance'),
+                icon: 'paintpalette',
+                subtitle: name(),
+              },
+            ]
+          : []),
         ...(hasAgentEndpoint(activeHostInfo(props.rootId))
           ? [{ id: 'automations', label: tr('Automations'), icon: 'clock' }]
           : []),
@@ -270,6 +281,7 @@ export function BakaTitle(props: {
       ]}
       onSelect={({ id }) => {
         if (id.startsWith('read:')) void markRead(id);
+        else if (id === 'baka-appearance') props.onAppearance(props.rootId);
         else if (id === 'automations') props.onOpenAutomations(props.rootId);
         else if (id === 'add') openAddComputerFlow();
         else if (id === 'settings') props.settings();
@@ -415,6 +427,7 @@ export function BakaTitle(props: {
 }
 
 export function BakaHome(props: {
+  onAppearance: (rootId: string) => void;
   feedback: Feedback;
   rootId?: string;
   active: () => boolean;
@@ -499,6 +512,7 @@ export function BakaHome(props: {
         root() ? (
           <BakaTitle
             feedback={props.feedback}
+            onAppearance={props.onAppearance}
             rightItems={2}
             avatarState="idle"
             portrait={hostBakaAvatar(root()!)}

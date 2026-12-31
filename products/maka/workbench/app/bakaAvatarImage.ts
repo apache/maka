@@ -23,7 +23,10 @@ import { UiError } from './text-value.ts';
 
 export const maxBakaAvatarBytes = 1024 * 1024;
 
-export async function readBakaAvatarImage({ file, type }: PickedFile): Promise<string> {
+export async function readBakaAvatarImage({
+  file,
+  type,
+}: Pick<PickedFile, 'file' | 'type'>): Promise<string> {
   if (!file || file.size > maxBakaAvatarBytes) {
     throw new UiError('Avatar image must be 1 MiB or smaller.');
   }

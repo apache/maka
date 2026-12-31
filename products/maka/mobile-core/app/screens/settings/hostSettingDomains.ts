@@ -21,6 +21,7 @@ import { tr } from '../../locale';
 import type { IconName } from '../../ui';
 
 export type HostSettingDomain =
+  | 'bakaAppearance'
   | 'general'
   | 'models'
   | 'roles'
@@ -39,6 +40,7 @@ interface DomainMeta {
 }
 
 export const HOST_SETTING_DOMAINS: Record<HostSettingDomain, DomainMeta> = {
+  bakaAppearance: { title: () => tr('Baka appearance'), icon: 'baka', endpoint: 'settings' },
   general: {
     title: () => tr('General'),
     icon: 'sliders',
