@@ -76,7 +76,7 @@ fn fc_commit_barrier_late_audio_and_static_prefix() {
     assert_eq!(head, MiniCpmOmniFc::default().open(second).unwrap());
     assert!(a.push_media(media()).is_err());
     let dynamic = a.receive(json!({"type":"session.created"})).unwrap();
-    assert_eq!(dynamic.send[0]["type"], "standalone_event");
+    assert_eq!(dynamic.send[0]["type"], "input.standalone_event");
     assert_eq!(dynamic.send[0]["content"], "dynamic");
     let mut initial = media();
     initial.force_listen = false;
@@ -120,7 +120,9 @@ fn fc_commit_barrier_late_audio_and_static_prefix() {
     );
     assert_eq!(
         a.append_context(result("tc_000001")).unwrap().send,
-        [json!({"type":"tool_result","tool_call_id":"tc_000001","content":"计算结果为十五。"})]
+        [
+            json!({"type":"input.tool_result","tool_call_id":"tc_000001","content":"计算结果为十五。"})
+        ]
     );
     assert!(a.append_context(result("tc_000001")).is_err());
     assert!(
@@ -345,6 +347,10 @@ fn gemini_reconnect_and_results() {
     );
 }
 
+fn gemini_frame(event: Value) -> tokio_tungstenite::tungstenite::Message {
+    tokio_tungstenite::tungstenite::Message::Binary(serde_json::to_vec(&event).unwrap().into())
+}
+
 #[tokio::test]
 async fn gemini_silence_over_real_websocket() {
     use futures_util::{SinkExt, StreamExt};
@@ -387,8 +393,8 @@ async fn gemini_silence_over_real_websocket() {
             decode(ws.next().await.unwrap().unwrap())["event_type"],
             "interaction.create"
         );
-        ws.send(Message::text(
-            json!({"event_type":"interaction.created","interaction_id":"abc"}).to_string(),
+        ws.send(gemini_frame(
+            json!({"event_type":"interaction.created","interaction_id":"abc"}),
         ))
         .await
         .unwrap();
@@ -402,32 +408,35 @@ async fn gemini_silence_over_real_websocket() {
             STANDARD.decode(frame["data"].as_str().unwrap()).unwrap(),
             vec![0; 3200]
         );
-        ws.send(Message::text(
-            json!({"event_type":"interaction.requires_reconnection"}).to_string(),
+        ws.send(gemini_frame(
+            json!({"event_type":"interaction.requires_reconnection"}),
         ))
         .await
         .unwrap();
         let disconnect = decode(ws.next().await.unwrap().unwrap());
         assert_eq!(disconnect["event_type"], "interaction.disconnect");
         assert_eq!(events.recv().await, Some(Event::StopAudio));
-        drop(ws);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+        ws.close(None).await.unwrap();
         let (conn, _) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(conn).await.unwrap();
         assert_eq!(
             decode(ws.next().await.unwrap().unwrap()),
             json!({"event_type":"interaction.connect","id":"abc"})
         );
-        ws.send(Message::text(
-            json!({"event_type":"interaction.connected"}).to_string(),
-        ))
-        .await
-        .unwrap();
+        ws.send(gemini_frame(json!({"event_type":"interaction.connected"})))
+            .await
+            .unwrap();
         assert_eq!(
             events.recv().await,
             Some(Event::ActivityHint(ActivityHint::Ready))
         );
-        ws.send(Message::text(
-            json!({"event_type":"output.audio.append","data":"AQA="}).to_string(),
+        ws.send(gemini_frame(
+            json!({"event_type":"output.audio.append","data":"AQA="}),
         ))
         .await
         .unwrap();
@@ -438,11 +447,9 @@ async fn gemini_silence_over_real_websocket() {
                 output: Output::Stream("gemini:1:".into())
             })
         );
-        ws.send(Message::text(
-            json!({"event_type":"interaction.completed"}).to_string(),
-        ))
-        .await
-        .unwrap();
+        ws.send(gemini_frame(json!({"event_type":"interaction.completed"})))
+            .await
+            .unwrap();
         assert_eq!(
             events.recv().await,
             Some(Event::Closed("interaction.completed".into()))
@@ -571,8 +578,8 @@ fn gemini_requires_playback_and_forgets_interrupted_streams() {
         assert_eq!(a.open(setup()).unwrap()["store"], false);
         for frame in [
             json!({"event_type":"interaction.created","interaction_id":"a"}),
+            json!({"event_type":"output.transcript.start","transcript_id":"t","source":"model","stream_id":"s"}),
             json!({"event_type":"output.audio.start","stream_id":"s"}),
-            json!({"event_type":"output.transcript.start","transcript_id":"t","source":"model"}),
         ] {
             a.receive(frame).unwrap();
         }
@@ -597,6 +604,7 @@ fn gemini_requires_playback_and_forgets_interrupted_streams() {
                 [Event::StopAudio]
             );
         }
+        assert_eq!(*output, Output::Stream("gemini:0:s".into()));
         let mut report = playback(output.clone(), Playback::Complete);
         report.transcript_id = Some(id.clone());
         let final_events = a.report_playout(report).events;
@@ -648,7 +656,6 @@ async fn refused_authorization_opens_no_socket() {
 async fn saturated_output_does_not_block_interrupt_silence_or_shutdown() {
     use futures_util::{SinkExt, StreamExt};
     use tokio::sync::mpsc;
-    use tokio_tungstenite::tungstenite::Message;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let connect = maka_agent_ports::model::Connect {
         url: format!("ws://{}/", listener.local_addr().unwrap()),
@@ -687,7 +694,7 @@ async fn saturated_output_does_not_block_interrupt_silence_or_shutdown() {
             json!({"event_type":"output.audio.append","data":"AQA="}),
             json!({"event_type":"output.interrupted"}),
         ] {
-            ws.send(Message::text(event.to_string())).await.unwrap();
+            ws.send(gemini_frame(event)).await.unwrap();
         }
         let silence = ws.next().await.unwrap().unwrap();
         assert!(silence.to_text().unwrap().contains("input.audio.append"));
@@ -946,7 +953,6 @@ fn fc_turn_ends_on_played_audio_only_tail() {
 async fn full_controls_pause_reads_and_preserve_silence_and_cancellation() {
     use futures_util::{SinkExt, StreamExt};
     use tokio::sync::mpsc;
-    use tokio_tungstenite::tungstenite::Message;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let connect = maka_agent_ports::model::Connect {
         url: format!("ws://{}/", listener.local_addr().unwrap()),
@@ -972,12 +978,12 @@ async fn full_controls_pause_reads_and_preserve_silence_and_cancellation() {
         let (conn,_)=listener.accept().await.unwrap();
         let mut ws=tokio_tungstenite::accept_async(conn).await.unwrap();
         ws.next().await.unwrap().unwrap();
-        ws.send(Message::text(json!({"event_type":"interaction.created","interaction_id":"i"}).to_string())).await.unwrap();
+        ws.send(gemini_frame(json!({"event_type":"interaction.created","interaction_id":"i"}))).await.unwrap();
         for round in 0..2{
             for n in 0..96{
-                ws.feed(Message::text(json!({"event_type":"function_call","call_id":format!("{round}-{n}"),"name":"add","arguments":{}}).to_string())).await.unwrap();
+                ws.feed(gemini_frame(json!({"event_type":"function_call","call_id":format!("{round}-{n}"),"name":"add","arguments":{}}))).await.unwrap();
             }
-            ws.send(Message::text(json!({"event_type":"output.interrupted"}).to_string())).await.unwrap();
+            ws.send(gemini_frame(json!({"event_type":"output.interrupted"}))).await.unwrap();
             let silence=ws.next().await.unwrap().unwrap();
             assert!(silence.to_text().unwrap().contains("input.audio.append"));
             if round==1{break}
@@ -1151,4 +1157,341 @@ fn consecutive_late_openai_turns_delegate_only_the_latest_utterance() {
     assert!(matches!(boundary.events.as_slice(), [
         Event::Transcript(TranscriptEvent::Finalized { text, start_ms: Some(0), .. })
     ] if text == "previous"));
+}
+
+#[tokio::test]
+async fn realtime_websocket_turns_tools_and_interruption() {
+    use futures_util::{SinkExt, StreamExt};
+    use maka_agent_ports::model::Connect;
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::Message;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let connect = Connect {
+        url: format!(
+            "ws://{}/v1/realtime?model=live",
+            listener.local_addr().unwrap()
+        ),
+        headers: vec![],
+    };
+    let (input, rx) = mpsc::channel(8);
+    let (tx, mut events) = mpsc::channel(16);
+    let task = tokio::spawn(async move {
+        executor()
+            .run_realtime(
+                &maka_network::Policy::default(),
+                allow(),
+                Session {
+                    connect,
+                    adapter: adapter(RealtimeProtocol::OpenaiRealtime, false),
+                    setup: setup(),
+                    input: rx,
+                    events: tx,
+                },
+                Default::default(),
+            )
+            .await
+    });
+    let exchange = async {
+        let (conn, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(conn).await.unwrap();
+        let decode =
+            |frame: Message| serde_json::from_str::<Value>(frame.to_text().unwrap()).unwrap();
+        let frame = |v: Value| Message::text(v.to_string());
+        let start = decode(ws.next().await.unwrap().unwrap());
+        assert_eq!(start["type"], "session.update");
+        let session = &start["session"];
+        assert_eq!(session["instructions"], "voice\ndynamic");
+        assert_eq!(session["tools"][1]["name"], "add");
+        assert_eq!(
+            session["audio"]["input"]["format"],
+            json!({"type":"audio/pcm","rate":24000})
+        );
+        assert_eq!(
+            session["audio"]["input"]["turn_detection"]["type"],
+            "server_vad"
+        );
+        ws.send(frame(json!({"type":"session.updated","session":session})))
+            .await
+            .unwrap();
+        assert_eq!(
+            events.recv().await,
+            Some(Event::ActivityHint(ActivityHint::Ready))
+        );
+        input
+            .send(Input::Media(Media {
+                audio: vec![1, 0],
+                jpeg: None,
+                force_listen: false,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            decode(ws.next().await.unwrap().unwrap()),
+            json!({"type":"input_audio_buffer.append","audio":"AQA="})
+        );
+        input
+            .send(Input::Context(Context::UserEndpoint { through_ms: 100 }))
+            .await
+            .unwrap();
+        for v in [
+            json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"u","transcript":"add"}),
+            json!({"type":"response.created","response":{"id":"r0"}}),
+            json!({"type":"response.function_call_arguments.done","call_id":"tc","name":"add","arguments":"{\"n\":15}"}),
+            json!({"type":"response.output_item.done","response_id":"r0","item":{
+                "type":"function_call","status":"completed","call_id":"tc"
+            }}),
+            json!({"type":"response.done","response":{"id":"r0","status":"completed"}}),
+        ] {
+            ws.send(frame(v)).await.unwrap();
+        }
+        assert_eq!(
+            events.recv().await,
+            Some(Event::Transcript(TranscriptEvent::Finalized {
+                id: "u".into(),
+                speaker: CallSpeaker::User,
+                text: "add".into(),
+                start_ms: None,
+                interrupted: false
+            }))
+        );
+        assert_eq!(
+            events.recv().await,
+            Some(Event::Action(ActionRequest::ToolCall {
+                interrupt: 0,
+                id: "tc".into(),
+                name: "add".into(),
+                arguments: json!({"n":15})
+            }))
+        );
+        input.send(Input::Context(result("tc"))).await.unwrap();
+        assert_eq!(
+            decode(ws.next().await.unwrap().unwrap()),
+            json!({
+                "type": "conversation.item.create",
+                "item": {"type": "function_call_output", "call_id": "tc", "output": "计算结果为十五。"}
+            })
+        );
+        assert_eq!(
+            decode(ws.next().await.unwrap().unwrap()),
+            json!({"type":"response.create"})
+        );
+        for (id, prefix) in [("ga", "output_audio"), ("beta", "audio")] {
+            for v in [
+                json!({"type":"response.created","response":{"id":id}}),
+                json!({"type":format!("response.{prefix}.delta"),"response_id":id,"delta":"AQA="}),
+                json!({"type":format!("response.{prefix}_transcript.delta"),"response_id":id,"delta":"15"}),
+            ] {
+                ws.send(frame(v)).await.unwrap();
+            }
+            let output = Output::Stream(id.into());
+            assert_eq!(
+                events.recv().await,
+                Some(Event::BakaAudio {
+                    bytes: vec![1, 0],
+                    output: output.clone()
+                })
+            );
+            assert_eq!(
+                events.recv().await,
+                Some(Event::Transcript(TranscriptEvent::Updated {
+                    id: id.into(),
+                    speaker: CallSpeaker::Baka,
+                    text: "15".into()
+                }))
+            );
+            if id == "ga" {
+                ws.send(frame(
+                    json!({"type":"response.done","response":{"id":id,"status":"completed"}}),
+                ))
+                .await
+                .unwrap();
+                let sealed = ActivityHint::AwaitPlayout {
+                    id: id.into(),
+                    output: output.clone(),
+                };
+                assert_eq!(events.recv().await, Some(Event::ActivityHint(sealed)));
+                input
+                    .send(Input::Playout(playback(output, Playback::Complete)))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    events.recv().await,
+                    Some(Event::Transcript(TranscriptEvent::Finalized {
+                        id: id.into(),
+                        speaker: CallSpeaker::Baka,
+                        text: "15".into(),
+                        start_ms: None,
+                        interrupted: false
+                    }))
+                );
+            } else {
+                ws.send(frame(json!({"type":"input_audio_buffer.speech_started"})))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    decode(ws.next().await.unwrap().unwrap()),
+                    json!({"type":"response.cancel","response_id":"beta"})
+                );
+                assert_eq!(events.recv().await, Some(Event::StopAudio));
+                ws.send(frame(
+                    json!({"type":"response.audio.delta","response_id":id,"delta":"AgA="}),
+                ))
+                .await
+                .unwrap();
+            }
+        }
+        ws.send(frame(json!({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": "next", "transcript": "stop"
+        })))
+        .await
+        .unwrap();
+        assert_eq!(
+            events.recv().await,
+            Some(Event::Transcript(TranscriptEvent::Finalized {
+                id: "next".into(),
+                speaker: CallSpeaker::User,
+                text: "stop".into(),
+                start_ms: None,
+                interrupted: false
+            }))
+        );
+        input.send(Input::Close).await.unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(events.recv().await, None);
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), exchange)
+        .await
+        .unwrap();
+}
+
+#[test]
+fn realtime_client_vad_commits_when_server_turn_detection_is_off() {
+    let mut a = adapter(RealtimeProtocol::OpenaiRealtime, false);
+    a.open(setup()).unwrap();
+    a.receive(json!({"type":"session.updated","session":{"turn_detection":null}}))
+        .unwrap();
+    let turn = a
+        .append_context(Context::UserEndpoint { through_ms: 400 })
+        .unwrap();
+    assert_eq!(
+        turn.send,
+        [
+            json!({"type":"input_audio_buffer.commit"}),
+            json!({"type":"response.create"})
+        ]
+    );
+}
+
+#[test]
+fn realtime_truncates_only_the_unplayed_tail_even_after_generation_ends() {
+    for end in ["local", "server", "done"] {
+        let mut a = adapter(RealtimeProtocol::OpenaiRealtime, false);
+        a.open(setup()).unwrap();
+        a.receive(json!({"type":"response.created","response":{"id":"r"}}))
+            .unwrap();
+        let audio = a.receive(json!({
+            "type":"response.output_audio.delta","response_id":"r","item_id":"msg","delta":"AQA="
+        })).unwrap();
+        let [Event::BakaAudio { output, .. }] = audio.events.as_slice() else {
+            panic!("missing audio")
+        };
+        if end == "server" {
+            let barge_in = a
+                .receive(json!({"type":"input_audio_buffer.speech_started"}))
+                .unwrap();
+            assert_eq!(
+                barge_in.send,
+                [json!({"type":"response.cancel","response_id":"r"})]
+            );
+            assert_eq!(barge_in.events, [Event::StopAudio]);
+        }
+        if end != "local" {
+            let status = if end == "done" {
+                "completed"
+            } else {
+                "cancelled"
+            };
+            a.receive(json!({"type":"response.done","response":{"id":"r","status":status}}))
+                .unwrap();
+        }
+        let mut cut = playback(output.clone(), Playback::Interrupted);
+        cut.through_ms = 37;
+        let mut expected = vec![];
+        if end == "local" {
+            expected.push(json!({"type":"response.cancel","response_id":"r"}));
+        }
+        expected.push(json!({
+            "type":"conversation.item.truncate","item_id":"msg","content_index":0,"audio_end_ms":37
+        }));
+        assert_eq!(a.report_playout(cut).send, expected, "{end}");
+    }
+}
+
+#[test]
+fn realtime_dispatches_only_completed_items_and_accepts_beta_names() {
+    let mut a = adapter(RealtimeProtocol::OpenaiRealtime, false);
+    a.open(setup()).unwrap();
+    for status in ["incomplete", "cancelled", "completed"] {
+        let arguments = if status == "completed" {
+            r#"{"n":3}"#
+        } else {
+            "{"
+        };
+        for frame in [
+            json!({"type":"response.output_item.added","item":{"type":"function_call","call_id":status,"name":"add"}}),
+            json!({"type":"response.function_call_arguments.done","call_id":status,"arguments":arguments}),
+        ] {
+            assert!(a.receive(frame).unwrap().events.is_empty());
+        }
+        let batch = a
+            .receive(json!({"type":"response.output_item.done","item":{
+                "type":"function_call","call_id":status,"status":status
+            }}))
+            .unwrap();
+        if status == "completed" {
+            assert_eq!(
+                batch.events,
+                [Event::Action(ActionRequest::ToolCall {
+                    interrupt: 0,
+                    id: "completed".into(),
+                    name: "add".into(),
+                    arguments: json!({"n":3})
+                })]
+            );
+        } else {
+            assert!(batch.events.is_empty());
+        }
+    }
+    assert_eq!(
+        a.append_context(result("completed")).unwrap().send[1],
+        json!({"type":"response.create"})
+    );
+}
+
+#[test]
+fn late_realtime_done_cannot_discard_next_turn_tool_continuation() {
+    for status in ["cancelled", "failed"] {
+        let mut a = adapter(RealtimeProtocol::OpenaiRealtime, false);
+        a.open(setup()).unwrap();
+        a.receive(json!({"type":"response.created","response":{"id":"old"}}))
+            .unwrap();
+        a.receive(json!({"type":"input_audio_buffer.speech_started"}))
+            .unwrap();
+        a.receive(json!({"type":"response.created","response":{"id":"new"}}))
+            .unwrap();
+        let action=a.receive(json!({"type":"response.output_item.done","response_id":"new","item":{
+            "type":"function_call","status":"completed","call_id":"next","name":"add","arguments":"{}"
+        }})).unwrap();
+        assert!(
+            matches!(action.events.as_slice(),[Event::Action(ActionRequest::ToolCall{id,..})] if id=="next")
+        );
+        a.receive(json!({"type":"response.done","response":{"id":"old","status":status}}))
+            .unwrap();
+        assert_eq!(a.append_context(result("next")).unwrap().send.len(), 1);
+        let answer = a
+            .receive(json!({"type":"response.done","response":{"id":"new","status":"completed"}}))
+            .unwrap();
+        assert_eq!(answer.send, [json!({"type":"response.create"})]);
+    }
 }

@@ -18,8 +18,6 @@
  */
 use super::*;
 
-pub const URL: &str = "wss://generativelanguage.googleapis.com/v1beta/interactions/live";
-
 struct Transcript {
     speaker: CallSpeaker,
     text: String,
@@ -46,6 +44,7 @@ impl RealtimeModelAdapter for GeminiLive {
             unit_samples: None,
             vision: Vision::OptionalJpeg,
             context: ContextSupport::ToolResultOnly,
+            user_endpoint: false,
             silence_interval: Some(Duration::from_millis(100)),
         }
     }
@@ -68,8 +67,8 @@ impl RealtimeModelAdapter for GeminiLive {
     fn ready(&self) -> bool {
         self.ready
     }
-    fn close(&self) -> Value {
-        json!({"event_type":"interaction.complete"})
+    fn close(&self) -> Option<Value> {
+        Some(json!({"event_type":"interaction.complete"}))
     }
     fn push_media(&mut self, m: Media) -> Result<Batch, String> {
         if !self.ready || m.audio.is_empty() || !m.audio.len().is_multiple_of(2) {
@@ -155,6 +154,7 @@ impl RealtimeModelAdapter for GeminiLive {
                     .ok_or("missing live interaction ID")?;
                 out.send
                     .push(json!({"event_type":"interaction.disconnect"}));
+                out.wait_for_eof = true;
                 out.reconnect = Some(json!({"event_type":"interaction.connect","id":id}));
             }
             "output.audio.start" | "output.audio.append" => {
@@ -174,6 +174,9 @@ impl RealtimeModelAdapter for GeminiLive {
                 out.events.push(Event::StopAudio);
             }
             "output.transcript.start" => {
+                if let Some(stream) = v["stream_id"].as_str() {
+                    self.stream = stream.into();
+                }
                 let speaker = match field(&v, "source")? {
                     "user" => CallSpeaker::User,
                     "model" => CallSpeaker::Baka,

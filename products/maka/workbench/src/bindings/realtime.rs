@@ -23,11 +23,8 @@ use maka_agent_api::contract::{
 };
 use maka_app_client::{Subscription, SubscriptionEvent};
 use maka_model::duplex::{
-    ActivityHint, Context, ContextSupport, Event, Input, RealtimeCapabilities,
-    RealtimeModelAdapter, Vision,
-    gemini_live::GeminiLive,
-    minicpm_omni_fc::{InputMode, MiniCpmOmniFc},
-    openai_live::OpenAiLive,
+    ActivityHint, Context, ContextSupport, Event, Input, RealtimeCapabilities, RealtimeProtocol,
+    Vision, adapter,
 };
 use serde_json::{Value, json};
 use std::{
@@ -54,26 +51,12 @@ pub struct DeviceSession {
 pub type DeviceRunner =
     fn(DeviceSession) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
-fn caps(backend: &str, screen: bool) -> Result<RealtimeCapabilities, String> {
-    Ok(match backend {
-        "mini" => MiniCpmOmniFc::new(if screen {
-            InputMode::Omni
-        } else {
-            InputMode::Audio
-        })
-        .capabilities(),
-        "openai" => OpenAiLive::default().capabilities(),
-        "gemini" => GeminiLive::default().capabilities(),
-        _ => return Err("Unknown realtime backend".into()),
-    })
-}
-
 pub(super) fn capabilities() -> Value {
+    use RealtimeProtocol::*;
     let mut all = json!({});
-    for backend in ["mini", "openai", "gemini"] {
-        let c = caps(backend, true).expect("built-in backend");
-        all[backend] =
-            json!({"vision":c.vision!=Vision::None,"tools":c.context!=ContextSupport::Delegation});
+    for protocol in [OpenaiLive, OpenaiRealtime, GeminiLive, Minicpm] {
+        let c = adapter(protocol, true).capabilities();
+        all[protocol.id()] = json!({"vision":c.vision!=Vision::None,"tools":c.context!=ContextSupport::Delegation, "defaultModel":protocol.default_model()});
     }
     all
 }
@@ -82,7 +65,6 @@ pub(super) fn capabilities() -> Value {
 pub(super) struct Controller {
     run: OnceLock<DeviceRunner>,
     slot: Arc<Mutex<Slot>>,
-    probe: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -268,15 +250,14 @@ async fn connect(
 ) -> Result<Option<(Subscription, Uuid, u64)>, String> {
     let deadline = tokio::time::Instant::now() + SETUP_LIMIT;
     let open = async {
-        let guard = owner.realtime.probe.lock().await;
         let begin = Instant::now();
         let sub = owner
             .client()
             .subscribe(AGENT, "realtimeCall", json!(config))
             .await?;
-        Ok::<_, String>((guard, sub, begin))
+        Ok::<_, String>((sub, begin))
     };
-    let (_guard, sub, begin) = tokio::select! {
+    let (sub, begin) = tokio::select! {
         biased;
         _ = stop.cancelled() => return Ok(None),
         result = tokio::time::timeout_at(deadline, open) => result.map_err(|_| "Realtime setup timed out")??,
@@ -304,20 +285,6 @@ async fn connect(
     }
 }
 
-pub(super) async fn probe(owner: &Owner, value: Value) -> Result<Value, String> {
-    let mut config: RealtimeStart = serde_json::from_value(value).map_err(|e| e.to_string())?;
-    config.test = true;
-    if owner.realtime.slot.lock().unwrap().active.is_some() {
-        return Err("Call already active".into());
-    }
-    let (_, _, ms) = connect(owner, &config, &owner.stopping)
-        .await?
-        .ok_or("Desktop closing")?;
-    Ok(
-        json!({"latencyMs":ms,"vision":config.screen && caps(&config.backend,true)?.vision!=Vision::None}),
-    )
-}
-
 async fn run(
     owner: &Owner,
     config: RealtimeStart,
@@ -325,7 +292,7 @@ async fn run(
     stop: CancellationToken,
     state: &watch::Sender<Snapshot>,
 ) -> Result<(), String> {
-    let caps = caps(&config.backend, config.screen)?;
+    let caps = adapter(config.backend, config.screen).capabilities();
     let screen = config.screen && !config.test && caps.vision != Vision::None;
     let client = owner.client();
     match permission_settings::dictation_microphone_status() {

@@ -17,7 +17,6 @@
  * under the License.
  */
 
-import { host } from 'maka/host';
 import {
   cleanup,
   computed,
@@ -27,16 +26,14 @@ import {
   resource,
   signal,
   Text,
-  untracked,
   View,
   type Signal,
 } from 'nsh';
 import type { SettingsPageInput } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import {
-  backends,
+  protocols,
   capabilities,
   desktopControl,
-  miniUrl,
   realtime as live,
   type Backend,
 } from './bakaRealtime';
@@ -65,6 +62,7 @@ import {
   SettingsRow,
   SettingsSection,
   SettingsSegmented,
+  SettingsSelect,
   SettingsSwitch,
 } from './SettingsPage';
 import { capsuleRadius, useResolvedTheme } from '@maka-agent/ui';
@@ -75,11 +73,12 @@ const apple = platform.os === 'macos' || platform.os === 'ios';
 export const realtimeSearch = () => [
   {
     id: 'mode',
-    title: tr('Full duplex'),
+    title: tr('Live interaction'),
     keywords: [
-      'MiniCPM-o',
-      'OpenAI Realtime',
-      'Gemini Live',
+      ...Object.values(protocols).map((p) => p.title),
+      tr('Protocol'),
+      tr('Model ID'),
+      tr('Connection'),
       tr('Test connection and microphone'),
       tr('See screen'),
       tr('Allow desktop control during live calls'),
@@ -237,83 +236,87 @@ function DesktopControl() {
   );
 }
 
-function ConnectionTest() {
+function ConnectionTest(props: { manage: () => void }) {
   const theme = () => useResolvedTheme();
-  const local = () => prefs().backend === 'mini';
-  const draft = signal(prefs().url);
-  const commit = () => {
-    const url = draft().trim() || miniUrl;
-    draft.set(url);
-    if (url !== prefs().url) live.change({ url });
-  };
-  const probe = signal<{ latencyMs: number; vision: boolean } | null>(null);
-  const problem = signal('');
-  const url = computed(() => (local() ? prefs().url : null));
-  const vision = computed(() => prefs().screen);
   const active = computed(() => live.session() !== null);
-  effect(() => {
-    const address = url();
-    const screen = vision();
-    probe.set(null);
-    problem.set('');
-    if (!address || active() || untracked(live.state).latencyMs !== null || untracked(live.error))
-      return;
-    let current = true;
-    void host.probeRealtime({ backend: 'mini', url: address, screen, test: true }).then(
-      (result) => {
-        if (current) probe.set(result as { latencyMs: number; vision: boolean });
-      },
-      (reason) => {
-        if (current) problem.set(String(reason));
-      },
-    );
-    cleanup(() => {
-      current = false;
-    });
-  });
-  const latency = () =>
-    problem() || live.error() ? null : (live.state().latencyMs ?? probe()?.latencyMs);
+  const backend = computed(() => prefs().backend);
+  const caps = capabilities();
+  const choices = Object.entries(protocols).map(([value, protocol]) => ({ value, ...protocol }));
+  const connections = resource(backend, live.connections);
+  const options = computed(() =>
+    connections.state() === 'ready'
+      ? connections()!.map((row) => ({ value: row.connectionId, title: row.name }))
+      : [],
+  );
+  const selected = () => options().find((o) => o.value === prefs().connectionId)?.value ?? null;
+  const latency = () => (live.error() ? null : live.state().latencyMs);
   const level = () => (active() && !live.muted() ? live.state().level : 0);
   const status = () => {
     if (active() && live.state().phase === 'connecting') return tr('Connecting…');
-    if (problem() || live.error()) return tr('Offline');
-    if (latency() != null) {
-      if (!local()) return tr('Online');
-      const omni = probe()?.vision ?? vision();
-      return [tr('Online'), tr('Warmed up'), omni ? 'omni' : 'audio'].join(' · ');
-    }
-    return local() ? tr('Connecting…') : tr('Connection');
+    if (live.error()) return tr('Offline');
+    return latency() != null ? tr('Online') : tr('Not tested');
   };
   return (
     <>
+      <SettingsSelect
+        label={tr('Protocol')}
+        detailBelowLabel
+        value={backend()}
+        choices={choices}
+        disabled={live.stopping()}
+        change={(value) => live.change({ backend: value as Backend })}
+      />
+      <If when={connections.state() === 'errored'}>
+        <SettingsProblem message={String(connections.error())} surface="group" />
+      </If>
       <If
-        when={local()}
+        when={connections.state() === 'ready' && !options().length}
         else={
-          <SettingsRow
-            label={tr('Connections')}
-            description={tr(
-              'Uses a saved {provider} connection. Add one in Connections if needed.',
-              { provider: prefs().backend === 'openai' ? 'OpenAI' : 'Gemini' },
-            )}
+          <SettingsSelect
+            label={tr('Connection')}
+            choices={options()}
+            value={selected()}
+            placeholder={tr('Choose a model connection')}
+            disabled={live.stopping() || !options().length}
+            change={(connectionId) => live.change({ connectionId })}
+            trailing={
+              <SettingsButton
+                label={tr('Manage connections')}
+                tone="quiet"
+                onPress={props.manage}
+              />
+            }
           />
         }
       >
         <SettingsRow
-          label={tr('Server URL')}
-          below={
-            <View style={{ flexDirection: 'row', paddingTop: 4 }}>
-              <SettingsInlineInput
-                label={tr('Server URL')}
-                value={draft()}
-                placeholder={miniUrl}
-                change={draft.set}
-                onBlur={commit}
-                disabled={active()}
-              />
-            </View>
+          label={tr('No matching connections.')}
+          description={
+            backend() === 'openai_live'
+              ? 'OpenAI · OpenAI Responses'
+              : backend() === 'gemini_live'
+                ? 'Google Gemini'
+                : tr(
+                    'For a server without an API key, choose LocalAI or ModelBest and enter its URL.',
+                  )
           }
+          trailing={<SettingsButton label={tr('Add a connection')} onPress={props.manage} />}
         />
       </If>
+      <SettingsRow
+        label={tr('Model ID')}
+        trailing={
+          <View style={{ width: 240, flexDirection: 'row' }}>
+            <SettingsInlineInput
+              label={tr('Model ID')}
+              value={prefs().model ?? ''}
+              placeholder={caps[backend()].defaultModel}
+              change={(model) => live.change({ model })}
+              disabled={active()}
+            />
+          </View>
+        }
+      />
       <SettingsRow
         label={status()}
         detail={
@@ -332,10 +335,9 @@ function ConnectionTest() {
         trailing={
           <SettingsButton
             label={active() ? tr('Stop') : tr('Test connection and microphone')}
-            disabled={live.stopping()}
+            disabled={live.stopping() || (!active() && !selected())}
             onPress={() => {
               if (active()) return void live.stop();
-              if (local()) commit();
               live.start(true);
             }}
           />
@@ -380,9 +382,6 @@ function ConnectionTest() {
           </View>
         }
       />
-      <If when={problem()}>
-        <SettingsProblem message={problem()} />
-      </If>
     </>
   );
 }
@@ -392,15 +391,8 @@ export function BakaRealtimeSettings(props: {
   input: SettingsPageInput | undefined;
 }) {
   const { quick } = props;
-  const theme = () => useResolvedTheme();
   const recording = signal<string | null>(null);
   const caps = capabilities();
-  const name = (id: Backend) =>
-    id === 'mini' ? tr('Local MiniCPM-o 5.5') : id === 'openai' ? 'OpenAI Realtime' : 'Gemini Live';
-  const features = (id: Backend) =>
-    [tr('Voice'), caps[id].vision && tr('See screen'), caps[id].tools && tr('Use tools')]
-      .filter(Boolean)
-      .join(' · ');
   const parent = props.input?.settings;
   if (parent)
     cleanup(
@@ -430,7 +422,7 @@ export function BakaRealtimeSettings(props: {
             value={prefs().enabled ? 'live' : 'overlay'}
             choices={[
               { value: 'overlay', title: tr('Desktop overlay only') },
-              { value: 'live', title: tr('Full duplex') },
+              { value: 'live', title: tr('Live interaction') },
             ]}
             disabled={!live.ready() || live.stopping()}
             change={(value) => {
@@ -440,41 +432,7 @@ export function BakaRealtimeSettings(props: {
           />
         </SettingsAnchor>
         <If when={prefs().enabled}>
-          <Each of={backends} key={(id) => id}>
-            {(id) => (
-              <SettingsRow
-                label={name(id())}
-                accessibilityLabel={name(id()) + ' · ' + features(id())}
-                selected={prefs().backend === id()}
-                disabled={live.stopping()}
-                onPress={() => {
-                  if (prefs().backend !== id()) live.change({ backend: id(), screen: false });
-                }}
-                trailing={
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
-                    <Text
-                      style={{
-                        fontSize: theme().typography.fontSizes.secondary,
-                        color: theme().surfaces.group.foregrounds.text,
-                      }}
-                    >
-                      {features(id())}
-                    </Text>
-                    <View style={{ width: 16 }}>
-                      <If when={prefs().backend === id()}>
-                        <Icon
-                          name="check"
-                          color={theme().surfaces.group.foregrounds.accentText}
-                          size={16}
-                        />
-                      </If>
-                    </View>
-                  </View>
-                }
-              />
-            )}
-          </Each>
-          <ConnectionTest />
+          <ConnectionTest manage={() => parent?.openConnections?.()} />
           <If when={caps[prefs().backend].vision}>
             <SettingsSwitch
               label={tr('Allow screen access during live calls')}
@@ -518,7 +476,7 @@ export function BakaRealtimeSettings(props: {
             label={tr('Toggle live call')}
             quick={quick}
             recording={recording}
-            description={prefs().enabled ? undefined : tr('Full duplex')}
+            description={prefs().enabled ? undefined : tr('Live interaction')}
           />
         </If>
         <If when={error()}>

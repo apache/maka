@@ -1228,6 +1228,12 @@ impl Handler for Agent {
             "bakaOutbox" => json_rpc(&mut args, |owner, input, _context| async move {
                 encode(owner.baka_outbox(&decode(input)?).await?)
             }),
+            "realtimeConnections" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(
+                    crate::owner::realtime::stream::connections(&owner, decode(input)?, &context)
+                        .await?,
+                )
+            }),
             "realtimeCall" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(crate::owner::realtime::stream::call(owner, decode(input)?, context).await?)
             }),

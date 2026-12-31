@@ -18,7 +18,10 @@
  */
 use super::{DelegateToMainModel, Owner, action, connection, driver};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use maka_agent_api::contract::{RealtimeCommand, RealtimePush, RealtimeStart, RealtimeUpdate};
+use maka_agent_api::contract::{
+    RealtimeCommand, RealtimeConnection, RealtimeConnections, RealtimePush, RealtimeStart,
+    RealtimeUpdate,
+};
 use maka_host_runtime::application::{Context, HostCallerAuthority};
 use maka_model::duplex::{ActivityHint, CallSpeaker, Event, Input, Media, Setup, TranscriptEvent};
 use std::sync::Arc;
@@ -40,6 +43,22 @@ fn desktop(context: &Context) -> Result<(), String> {
         return Err("realtime_local_desktop_required".into());
     }
     Ok(())
+}
+
+pub(crate) async fn connections(
+    owner: &Owner,
+    input: RealtimeConnections,
+    context: &Context,
+) -> Result<Vec<RealtimeConnection>, String> {
+    desktop(context)?;
+    Ok(connection::candidates(owner, input.backend)
+        .await?
+        .into_iter()
+        .map(|row| RealtimeConnection {
+            connection_id: row.basis.connection_id,
+            name: row.name,
+        })
+        .collect())
 }
 
 pub(crate) async fn push(
@@ -110,7 +129,13 @@ pub(crate) async fn call(
     context: Context,
 ) -> Result<RealtimeUpdate, String> {
     desktop(&context)?;
-    let model = connection::model(&config.backend)?.to_owned();
+    let model = config
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| config.backend.default_model())
+        .to_owned();
     let id = Uuid::new_v4();
     let (input, rx) = mpsc::channel(16);
     let (events, mut output) = mpsc::channel(32);
@@ -152,7 +177,7 @@ pub(crate) async fn call(
             let (call, setup) = driver::open(
                 &owner,
                 &request,
-                config.backend.clone(),
+                config.backend.id().to_owned(),
                 model,
                 config.screen,
                 interrupt,
@@ -161,6 +186,8 @@ pub(crate) async fn call(
             (Some(call), setup)
         };
         let (actions, queue) = mpsc::channel(32);
+        let adapter = maka_model::duplex::adapter(config.backend, config.screen);
+        let support = adapter.capabilities().context;
         let drive = async {
             if let Some(call) = call {
                 driver::drive(
@@ -170,22 +197,13 @@ pub(crate) async fn call(
                     input.clone(),
                     interrupted,
                     super::timestamp(),
+                    support,
                 )
                 .await?;
             }
             Ok::<_, String>(())
         };
-        let transport = connection::run(
-            &owner,
-            &config.backend,
-            &config.url,
-            config.screen,
-            setup,
-            rx,
-            events,
-            stop.clone(),
-            config.test,
-        );
+        let transport = connection::run(&owner, &config, adapter, setup, rx, events, stop.clone());
         let forward = async {
             let actions = actions;
             while let Some(event) = output.recv().await {
@@ -268,7 +286,7 @@ async fn realtime_stop_actions_cancels_host_desktop_while_media_is_still_open() 
     let (mut call, _) = driver::open(
         &fx.owner,
         &request,
-        "mini".into(),
+        "minicpm".into(),
         "live".into(),
         true,
         interrupt.clone(),

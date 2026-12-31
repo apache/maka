@@ -18,8 +18,6 @@
  */
 use super::*;
 
-pub const URL: &str = "ws://127.0.0.1:19095/backend";
-
 #[derive(Debug, Clone, Copy, Default)]
 pub enum InputMode {
     Audio,
@@ -108,6 +106,7 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
             },
             unit_samples: Some(16000),
             context: ContextSupport::StandaloneEvent,
+            user_endpoint: false,
             silence_interval: None,
         }
     }
@@ -140,8 +139,8 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
     fn ready(&self) -> bool {
         self.ready
     }
-    fn close(&self) -> Value {
-        json!({"type":"session.close"})
+    fn close(&self) -> Option<Value> {
+        Some(json!({"type":"session.close"}))
     }
     fn push_media(&mut self, media: Media) -> Result<Batch, String> {
         if !self.ready || media.audio.len() != 64000 {
@@ -178,10 +177,10 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
                 self.rolling = true;
                 self.ready = false;
                 self.initial = bootstrap_text(&bootstrap);
-                Ok(Batch::send(self.close()))
+                Ok(Batch::send(self.close().expect("FC session close")))
             }
             Context::Background(text) => Ok(Batch::send(
-                json!({"type":"standalone_event","event_id":uuid::Uuid::new_v4(),"content":text}),
+                json!({"type":"input.standalone_event","event_id":uuid::Uuid::new_v4(),"content":text}),
             )),
             Context::ToolResult { id, text, .. } => {
                 let id = self
@@ -191,7 +190,7 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
                 self.returned.insert(id.clone());
                 self.awaiting_receipt.insert(id.clone());
                 Ok(Batch::send(
-                    json!({"type":"tool_result","tool_call_id":id,"content":text}),
+                    json!({"type":"input.tool_result","tool_call_id":id,"content":text}),
                 ))
             }
             _ => Err("unsupported FC context".into()),
@@ -248,8 +247,10 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
                 };
                 let tool_events = receipts("tool_events")?;
                 for event in &tool_events {
-                    if event["type"] == "tool_result"
-                        && let Some(id) = event["tool_call_id"].as_str()
+                    if matches!(
+                        event["type"].as_str(),
+                        Some("tool_result" | "input.tool_result")
+                    ) && let Some(id) = event["tool_call_id"].as_str()
                         && self.returned.contains(id)
                     {
                         self.awaiting_receipt.remove(id);

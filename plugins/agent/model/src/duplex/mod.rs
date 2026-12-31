@@ -32,6 +32,22 @@ use tokio_util::sync::CancellationToken;
 pub mod gemini_live;
 pub mod minicpm_omni_fc;
 pub mod openai_live;
+pub mod openai_realtime;
+pub use maka_agent_facts::duplex::RealtimeProtocol;
+
+pub fn adapter(protocol: RealtimeProtocol, screen: bool) -> Box<dyn RealtimeModelAdapter> {
+    use minicpm_omni_fc::{InputMode, MiniCpmOmniFc};
+    match protocol {
+        RealtimeProtocol::OpenaiLive => Box::<openai_live::OpenAiLive>::default(),
+        RealtimeProtocol::OpenaiRealtime => Box::<openai_realtime::OpenAiRealtime>::default(),
+        RealtimeProtocol::GeminiLive => Box::<gemini_live::GeminiLive>::default(),
+        RealtimeProtocol::Minicpm => Box::new(MiniCpmOmniFc::new(if screen {
+            InputMode::Omni
+        } else {
+            InputMode::Audio
+        })),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextSupport {
@@ -59,6 +75,7 @@ pub struct RealtimeCapabilities {
     pub unit_samples: Option<usize>,
     pub vision: Vision,
     pub context: ContextSupport,
+    pub user_endpoint: bool,
     pub silence_interval: Option<Duration>,
 }
 
@@ -199,7 +216,7 @@ pub trait RealtimeModelAdapter: Send {
     fn report_playout(&mut self, playout: Playout) -> Batch;
     fn receive(&mut self, frame: Value) -> Result<Batch, String>;
     fn ready(&self) -> bool;
-    fn close(&self) -> Value;
+    fn close(&self) -> Option<Value>;
 }
 
 pub enum Input {
@@ -378,6 +395,9 @@ async fn run(
                                 through_ms: 0,
                                 state: Playback::Interrupted,
                             });
+                            for frame in cut.send {
+                                send(transport, ws, frame).await?;
+                            }
                             batch.events.extend(cut.events.into_iter().rev());
                         }
                         continue;
@@ -418,7 +438,7 @@ async fn run(
                     frame = ws.receive(), if can_read => {
                         let frame = match frame.map_err(|e| e.to_string())? {
                             Some(Frame::Text(text)) => serde_json::from_str(&text).map_err(|e| e.to_string())?,
-                            Some(Frame::Binary(_)) => return Err("unexpected binary live frame".into()),
+                            Some(Frame::Binary(bytes)) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
                             None if closing.is_some() => {
                                 publish(&events, &mut pending, Event::Closed("closed".into()))?;
                                 break 'connect;
@@ -438,8 +458,11 @@ async fn run(
                             Some(Input::Context(update)) => adapter.append_context(update),
                             Some(Input::Playout(report)) => Ok(adapter.report_playout(report)),
                             Some(Input::Close) | None => {
+                                let Some(frame) = adapter.close() else {
+                                    break 'connect;
+                                };
                                 closing = Some(Instant::now() + Duration::from_secs(2));
-                                Ok(Batch::send(adapter.close()))
+                                Ok(Batch::send(frame))
                             }
                         };
                         result.unwrap_or_else(|message| {

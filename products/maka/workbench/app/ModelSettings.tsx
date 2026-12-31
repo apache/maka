@@ -762,6 +762,10 @@ export function ModelSettings(props: {
   });
   const input = (contribution: UiContributionRef): SettingsPageInput<JSX.Element> => ({
     settings: {
+      openConnections() {
+        const target = pages().find((item) => item.id === 'connections');
+        if (target) choose({ from: contribution.key, to: target.key });
+      },
       attach(value) {
         const registration = { key: contribution.key, value };
         navigation.set(registration);

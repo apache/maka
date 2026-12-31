@@ -1653,18 +1653,6 @@ impl ApplicationHost {
         execute(owner.clone(), async move { owner.realtime.next().await }).await
     }
 
-    pub async fn probe_realtime(
-        this: Instance<Self>,
-        input: JsonValue,
-    ) -> Result<JsonValue, String> {
-        let owner = this.with(realtime::desktop)?;
-        drop(this);
-        execute(owner.clone(), async move {
-            realtime::probe(&owner, input).await
-        })
-        .await
-    }
-
     pub fn legacy_dictation_key(&self) -> bool {
         dictation::legacy_key()
     }

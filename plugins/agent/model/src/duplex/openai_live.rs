@@ -18,8 +18,6 @@
  */
 use super::*;
 
-pub const URL: &str = "wss://api.openai.com/v1/live/sessions";
-
 #[derive(Default)]
 pub struct OpenAiLive {
     ready: bool,
@@ -74,6 +72,7 @@ impl RealtimeModelAdapter for OpenAiLive {
             unit_samples: None,
             vision: Vision::None,
             context: ContextSupport::Delegation,
+            user_endpoint: true,
             silence_interval: None,
         }
     }
@@ -89,8 +88,8 @@ impl RealtimeModelAdapter for OpenAiLive {
     fn ready(&self) -> bool {
         self.ready
     }
-    fn close(&self) -> Value {
-        json!({"type":"session.close"})
+    fn close(&self) -> Option<Value> {
+        Some(json!({"type":"session.close"}))
     }
     fn push_media(&mut self, m: Media) -> Result<Batch, String> {
         if !self.ready || m.jpeg.is_some() || m.audio.is_empty() || !m.audio.len().is_multiple_of(2)

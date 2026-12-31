@@ -27,7 +27,7 @@
 
 整套实现守住三条不可妥协的底线：
 
-1. **在用户眼里只有一个 Baka**：挂断实时语音通话后后台 worker 继续运行，关闭浮窗后对话状态完整保留，把全双工后端在本机 MiniCPM-o 5.5、OpenAI Realtime 与 Gemini Live 之间切换时，依然共享同一份人格、个人记忆、工作项进度与持久历史。
+1. **在用户眼里只有一个 Baka**：挂断实时语音通话后后台 worker 继续运行，关闭浮窗后对话状态完整保留，把全双工后端在 MiniCPM-o、OpenAI Live、OpenAI Realtime 与 Gemini Live 之间切换时，依然共享同一份人格、个人记忆、工作项进度与持久历史。
 2. **两个时钟循环，一套状态真源**：实时媒体循环与秒到小时级持久化、幂等的编排循环分开运行。本机采音/播音与语音插话（barge-in）打断按 20 ms 音频帧响应，上行媒体节拍则按各后端要求运行（MiniCPM-o 5.5 每攒满 1 秒音频发一个 unit，底层采屏 500 ms，实时 JPEG 编码节拍 1 秒）。所有持久状态、工具权限、审批回执与对话历史全部归属 `plugins/agent` 中现有的 Baka 对话，不造第二套记忆或第二套消息系统。
 3. **零打扰与零额外配置负担**：浮层默认不抢占键盘焦点、非交互区自动透传鼠标事件、连续采屏时自动排除自身浮窗以杜绝视觉自激反馈循环（防止视觉模型拍到自身浮窗并反复响应）、用户手动拖过的位置绝对优先，且无需额外配置任何“摘要专用模型”。
 
@@ -97,7 +97,7 @@ CREATE UNIQUE INDEX agent_active_call ON agent_runs(owner,session)
 - **无锁环形缓冲与统一帧格式**：底层设备按 48 kHz 采样，统一抽取为 16 kHz 单声道 PCM16 帧（`SAMPLE_RATE = 16_000`，`FRAME_SAMPLES = 320`，每帧 20 ms）供上层消费。
 - **精确扬声器播放核算**：每次播音提交携带 `OutputStreamId`，播放环实时追踪硬件实际消费进度并回报 `PlayoutResult { range: PlayedAudioRange, completion: PlayoutCompletion }`（终态为 `Drained`、`Interrupted` 或 `DeviceFailed`）。打断时立即截断未播缓冲，无需等待网络往返。
 
-## 4. 全双工协议抽象与三家后端映射
+## 4. 全双工协议抽象与协议映射
 
 所有全双工后端在 `plugins/agent/model/src/duplex/mod.rs` 实现 `RealtimeModelAdapter`，由 `plugins/agent/native/src/owner/realtime/{connection,driver,stream}.rs` 通过受控模型套接字异步驱动。系统仅接入原生具备函数调用（Function Calling，FC）或客户端委派能力的全双工模型。
 
@@ -107,16 +107,16 @@ CREATE UNIQUE INDEX agent_active_call ON agent_runs(owner,session)
 - **输出（`Event`）**：`BakaAudio { bytes, output }`、`StopAudio`、`Transcript(TranscriptEvent::Updated | Finalized)`、`Action(ActionRequest::ToolCall | Delegation)`、`ActivityHint(Ready | Status | Rejected | AwaitPlayout | UnitStarted)` 与 `Closed(String)`。
 - **结构化能力表（`RealtimeCapabilities`）**：显式声明 `input_hz`、`output_hz`、`encoding`（`Audio::Float32 | Pcm16`）、`unit_samples`、`vision`（`RequiredJpegPerUnit | OptionalJpeg | None`）、`context`（`StandaloneEvent | Delegation | ToolResultOnly`）与 `silence_interval`。
 
-### 三家协议适配器对比
+### 四套全双工协议
 
-| 能力维度 | 本机 MiniCPM-o 5.5 函数调用 (`mini` / `MiniCPM-o5.5`) | OpenAI Realtime (`openai` / `gpt-live-1.2`) | Gemini Live (`gemini` / `gemini-live-duplex-1`) |
-| :--- | :--- | :--- | :--- |
-| **适配器文件** | `plugins/agent/model/src/duplex/minicpm_omni_fc.rs` | `plugins/agent/model/src/duplex/openai_live.rs` | `plugins/agent/model/src/duplex/gemini_live.rs` |
-| **连接地址** | 仅允许本机回环 WebSocket（默认 `ws://127.0.0.1:19095/backend`，拒绝凭证与 fragment） | `wss://api.openai.com/v1/live/sessions`（复用已有 OpenAI 凭证） | `wss://generativelanguage.googleapis.com/v1beta/interactions/live`（复用已有 Gemini 凭证） |
-| **音频规格** | 16 kHz Float32 上行（每 unit 1 秒 / 16,000 采样），24 kHz 下行 | 24 kHz PCM16 上下行 | 16 kHz PCM16 上行，24 kHz PCM16 下行 |
-| **视觉输入** | `RequiredJpegPerUnit`（omni 模式）或 `None`（audio 模式） | `None` | `OptionalJpeg` |
-| **上下文与动作模式** | `ContextSupport::StandaloneEvent`，原生 `ToolCall` | `ContextSupport::Delegation`，时间锚定 `Delegation` + `Thinking`/`Commentary` | `ContextSupport::ToolResultOnly`，原生 `ToolCall` |
-| **播音回报与定稿** | 按 unit 确认播放（`Output::Fc { generation, unit }`）；有副作用的工具等到 unit 提交后才执行 | 按流确认播放（`Output::Stream`）；连续输入时钟上的多轮 `UserEndpoint` 定稿 | 按流确认播放 + `100 ms` `silence_interval` 静音推时钟；无挂起工具结果时不伪造用户发言 |
+| 协议 | 默认模型 | 相对路径 | 音频输入和输出 | 视觉 | 动作 |
+| --- | --- | --- | --- | --- | --- |
+| OpenAI Live (`openai_live`) | `gpt-live-1.2` | `/live/sessions` | PCM16 24 kHz | 无 | `session.start`, `delegation` |
+| OpenAI Realtime (`openai_realtime`) | `gpt-realtime` | `/realtime?model=…` | PCM16 24 kHz | 无 | `session.update`, `function_call_output` |
+| Gemini Live (`gemini_live`) | `gemini-live-duplex-1` | `/interactions/live` | PCM16 16 / 24 kHz | `OptionalJpeg` | `ToolResultOnly` |
+| MiniCPM-o (`minicpm`) | `MiniCPM-o-5.5` | `/backend`, `/v1/realtime?model=…&mode=…` | Float32 16 / 24 kHz | `omni` / `audio` | `input.standalone_event`, `input.tool_result` |
+
+OpenAI Realtime 由服务端 VAD 自动提交语音并生成回复。服务端关闭 VAD 时，本地 `UserEndpoint` 提交音频并请求回复。GA 和 Beta 音频共用播放确认，打断时取消当前回复。
 
 ### OpenAI Live 多轮 `UserEndpoint` 定稿
 
@@ -137,13 +137,13 @@ CREATE UNIQUE INDEX agent_active_call ON agent_runs(owner,session)
 实时识别中间态（`TranscriptEvent::Updated`）仅停留在内存（经 Host 瞬态转发给客户端渲染字幕），永远不写 SQLite。只有最终定稿（finalized）的语句才会作为 `CallUtterance { call_id, sequence, occurred_at, speaker, text, interrupted, outbox_ref }` 进入 Host 持久化：
 
 - **用户侧**：按语音端点（`UserEndpoint`）或服务端最终转写事件定稿。
-- **Baka 侧**：严格以扬声器真实播放终态（`Played::Complete` 或 `Played::Interrupted { aligned_prefix }`）定稿。在 MiniCPM-o 5.5 与 OpenAI Live 上，中途被打断时仅将对齐可证实的已播前缀写入历史并标记 `interrupted = true`，绝不用原始采样数推算字数；在 Gemini Live 上，被打断的 Baka 转写直接丢弃，不生成 `interrupted = true` 语句。
+- **Baka 侧**：严格以扬声器真实播放终态（`Played::Complete` 或 `Played::Interrupted { aligned_prefix }`）定稿。在 MiniCPM-o 5.5 与 OpenAI Live 上，中途被打断时仅将对齐可证实的已播前缀写入历史并标记 `interrupted = true`，绝不用原始采样数推算字数；在 Gemini Live 和 OpenAI Realtime 上，被打断的 Baka 转写直接丢弃，不生成 `interrupted = true` 语句。
 - **发生时间与提交序号分离**：后端提供 `start_ms` 时（OpenAI Live），`occurred_at` 按通话起点加 `start_ms` 计算；MiniCPM-o 5.5 与 Gemini Live 的 `start_ms` 为 `None`，此时 `occurred_at` 取 Host 定稿时间。所有后端统一由 `sequence` 记录 Host 提交顺序，避免工具先结算、最终转写晚到时的历史乱序。
 
 ### 双侧前缀缓存保卫
 
 - **Baka 主对话侧（同时兼容原生 `BackendSpec::Model` 与外部 `BackendSpec::Executor`）**：系统提示词与工具定义在轮次间保持稳定，记忆快照除上下文压缩（Compaction，将较早对话历史折叠为摘要）边界外，在切换后端、记忆过期或策略变更时也会重新捕获；已定稿的 `CallUtterance` 与工具结算记录严格追加进当前 Run。`DelegateToMainModel` 在**同一个** Baka 对话内串行排队执行（绝不另开临时子对话），让主模型或外部执行器的前缀缓存持续命中。在主窗口对话流（`plugins/agent/conversations/ui/Conversation.tsx`）中，非空通话（`utterance_count > 0`）折叠为一张内联 `VoiceCallCard`（`products/maka/workbench/app/VoiceCallCard.tsx`），保持对话流简洁，也不推进正式消息的未读水位 `readThrough`。
-- **本机 MiniCPM-o 5.5 侧**：`session.init` 仅携带稳定的系统提示词与固定顺序的 `system.tools`，动态上下文与后台 worker 回报在 `session.created` 之后通过 `standalone_event` 增量追加。
+- **本机 MiniCPM-o 5.5 侧**：`session.init` 仅携带稳定的系统提示词与固定顺序的 `system.tools`，动态上下文与后台 worker 回报在 `session.created` 之后通过 `input.standalone_event` 增量追加。
 
 ### 三层预算上下文投影（L0 / L1 / L2）与 `LiveDigestCache`
 
@@ -166,7 +166,7 @@ CREATE UNIQUE INDEX agent_active_call ON agent_runs(owner,session)
 
 - `DelegateToMainModel`：把复杂多步编排、桌面操控或指名停止 worker 排入当前 Baka 对话，不阻塞实时语音流。
 - `RespondBakaChoice`：通过语音直接确认选择卡，受**严格的防自批准不变量**保护：
-  1. 仅向具备权威用户转写的后端提供（对 `mini` 显式省略）。
+  1. 仅向具备权威用户转写的后端提供（对 `minicpm` 显式省略）。
   2. `VoiceChoice.utterance_id` 在模型 JSON Schema 中被隐藏（`#[schemars(skip)]`）。
   3. `plugins/agent/native/src/owner/realtime/driver.rs` 会直接拒绝模型试图自行传入的 `utteranceId`（返回 `unexpected_utterance_id`），而由 Host 驱动注入最新已提交 `CallSpeaker::User` 语句的 `FactId`，再由 `plugins/agent/native/src/owner/baka/choices.rs` 校验该证据后落盘。
 - 实时目录内直调的 Baka 工具复用当前通话的取消令牌，前台触发 `Interrupt` 时仅取消正在执行的前台工具。
@@ -190,7 +190,7 @@ CREATE UNIQUE INDEX agent_active_call ON agent_runs(owner,session)
 
 ## 7. 防自激连续采屏
 
-当用户在实时通话中开启“允许全双工时看屏幕”开关，`products/maka/desktop-shell/src/screen_capture.rs`（`macos.rs`、`windows.rs`）与 `desktop-shell/src/realtime/screen.rs` 会在排除 Baka 自身浮窗的前提下安全采帧，避免视觉自激反馈循环：
+当用户在实时通话中开启“允许通话时看屏幕”开关，`products/maka/desktop-shell/src/screen_capture.rs`（`macos.rs`、`windows.rs`）与 `desktop-shell/src/realtime/screen.rs` 会在排除 Baka 自身浮窗的前提下安全采帧，避免视觉自激反馈循环：
 
 - **帧泵、编码节拍与静止过滤**：底层采屏按 500 ms 间隔（`screen_capture.rs` 中的 `INTERVAL`）采样，缩放到 `max_edge = 1280`，通过 `Changes` 帧差过滤器跳过无变化的静止画面，并在 `desktop-shell/src/realtime/screen.rs` 将实时 JPEG 编码节流到 1 秒（`Duration::from_secs(1)`）。
 - **macOS（ScreenCaptureKit `SCStream` + `SCContentFilter`）**：`screen_capture/macos.rs` 通过 `window_list::shareable` 与 ScreenCaptureKit `SCStream`、`SCContentFilter` 采帧，自动排除不可共享面板（`capture={false}`）及本应用新建浮窗。
@@ -232,13 +232,9 @@ CREATE UNIQUE INDEX agent_active_call ON agent_runs(owner,session)
 
 `products/maka/workbench/app/BakaRealtimeSettings.tsx` 与 `bakaRealtime.ts` 将相关开关收口在「Baka 实时互动」单分区中，本地配置持久化于 `maka.baka.realtime`：
 
-- **模式切换**：`仅桌面浮窗`（快捷打字与按住听写）与 `全双工实时互动` 两段切换。
-- **三家预设后端**：
-  - `本机 MiniCPM-o 5.5`：默认地址 `http://127.0.0.1:19095`，实时探测在线、预热及 `omni` / `audio` 模式状态。
-  - `OpenAI Realtime`：直接复用已配置的 OpenAI 凭证。
-  - `Gemini Live`：直接复用已配置的 Gemini 凭证。
-  - 每个后端展示来自 `host.realtimeCapabilities()` 的真实能力标签（语音、看屏幕、使用工具），并提供一键「试连并测麦」（执行真实 `RealtimeStart { test: true }` 握手与实时麦克风电平显示）。
-- **屏幕权限与集中热键**：提供「允许全双工时看屏幕」显式开关（注明自动排除 Baka 浮窗）；设置页只读展示固定键位的「快捷打字」（`mod+alt+shift+b` / `⌘⌥⇧B`），并为「按住说话」与「开关连麦」提供带冲突检测的自定义快捷键录制。
+- **模式切换**：`仅桌面浮窗`（快捷打字与按住听写）与 `实时互动` 两段切换。
+- 四套协议共用连接选择和模型 ID 输入框。通过 `realtimeConnections` 查询可用连接，端点、凭证和代理均由 Connections 管理。打开设置不会建立 WebSocket。点击「测试连接与麦克风」才会发起握手并显示延迟和麦克风电平。
+- 开启「允许通话时看屏幕」后，可按 Baka 对话的权限开启「允许通话时操控桌面」。按 Esc 可中断操作。「快捷打字」「按住说话」和「开关连麦」支持修改快捷键并检查冲突。
 
 ### 主窗口 `VoiceCallCard`
 
@@ -254,6 +250,6 @@ CREATE UNIQUE INDEX agent_active_call ON agent_runs(owner,session)
 | **桌面实时设备运行时** | `products/maka/desktop-shell/src/realtime.rs`、`realtime/{playback,screen}.rs`、`products/maka/workbench/src/bindings/realtime.rs` |
 | **Host 契约与持久事实** | `plugins/agent/api/src/contract.rs`、`contract/baka.rs`、`plugins/agent/facts/src/{duplex,durable}.rs`、`plugins/agent/state/migrations/0127_realtime_calls.sql` |
 | **Host 实时编排与上下文投影** | `plugins/agent/native/src/owner/realtime.rs`、`realtime/{connection,context,driver,stream}.rs`、`owner/baka.rs`、`owner/baka/choices.rs`、`owner/send.rs` |
-| **全双工协议适配器** | `plugins/agent/model/src/duplex/{mod,minicpm_omni_fc,openai_live,gemini_live}.rs` |
+| **全双工协议适配器** | `plugins/agent/model/src/duplex/{mod,minicpm_omni_fc,openai_live,openai_realtime,gemini_live}.rs` |
 | **单窗融合浮层与 `voice_relay`** | `products/maka/workbench/app/floating/{BakaCapsuleWindow,BakaFloatingPanel,FloatingOutbox,RelayBar}.tsx`、`floating/{FloatingOverlayController,voiceRelay,relayJournal,watchFloating,windowBounds}.ts` |
 | **胶囊五态、设置页与通话卡** | `products/maka/workbench/app/{BakaCapsule,BakaRealtimeSettings,VoiceCallCard}.tsx`、`app/bakaRealtime.ts`、`plugins/agent/conversations/ui/{Conversation,SessionSurface}.tsx` |

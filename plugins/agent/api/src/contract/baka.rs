@@ -626,10 +626,24 @@ pub struct BakaWorkChanged {
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RealtimeConnections {
+    pub backend: maka_agent_facts::duplex::RealtimeProtocol,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RealtimeConnection {
+    pub connection_id: String,
+    pub name: String,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RealtimeStart {
-    pub backend: String,
-    pub url: String,
+    pub backend: maka_agent_facts::duplex::RealtimeProtocol,
+    pub connection_id: Option<String>,
+    pub model: Option<String>,
     pub screen: bool,
     pub test: bool,
 }

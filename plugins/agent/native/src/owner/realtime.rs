@@ -213,7 +213,7 @@ impl Host {
                 turn_id.clone(),
                 send::PinCapture::Realtime {
                     desktop: screen
-                        && matches!(provider.as_str(), "mini" | "gemini")
+                        && matches!(provider.as_str(), "minicpm" | "gemini_live")
                         && owner.tool_catalog.has_desktop(),
                 },
                 parent,
@@ -302,7 +302,7 @@ fn voice_actions(provider: &str) -> Vec<maka_model::ToolDefinition> {
         "DelegateToMainModel",
         "Queue work in this conversation.",
     )];
-    if provider != "mini" {
+    if provider != "minicpm" {
         tools.push(action::<VoiceChoice>(
             "RespondBakaChoice",
             "Submit a choice explicitly confirmed in the latest user utterance.",
@@ -318,10 +318,10 @@ fn realtime_voice_choices_require_user_transcripts() {
             .iter()
             .any(|t| t.name == "RespondBakaChoice")
     };
-    assert!(!offered("mini"));
-    assert!(offered("gemini"));
+    assert!(!offered("minicpm"));
+    assert!(offered("gemini_live"));
     assert!(
-        voice_actions("mini")
+        voice_actions("minicpm")
             .iter()
             .any(|t| t.name == "DelegateToMainModel")
     );

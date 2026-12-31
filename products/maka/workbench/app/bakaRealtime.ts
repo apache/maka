@@ -26,6 +26,14 @@ import {
   recordable,
   typingShortcut,
 } from './quick-commands';
+import type {
+  CatalogMutationResult,
+  SettingsConnectionsPage,
+  SettingsConnectionsRead,
+} from '../../../../packages/plugin-sdk/src/generated/runtime';
+import type { AgentRealtimeCallInput_RealtimeProtocol } from '../../../../packages/plugin-sdk/src/generated/methods';
+import { createHost, uiHost } from './host';
+import { settingsValue } from './settingsReply';
 import { tr } from './locale';
 import { toast } from './toastStore';
 
@@ -34,15 +42,26 @@ export const supportsRealtime = () =>
   platform.idiom !== 'terminal' &&
   (platform.os === 'macos' || platform.os === 'windows');
 
-export const backends = ['mini', 'openai', 'gemini'] as const;
-export type Backend = (typeof backends)[number];
-type Capabilities = Record<Backend, { vision: boolean; tools: boolean }>;
+export type Backend = AgentRealtimeCallInput_RealtimeProtocol;
+export const protocols = {
+  openai_live: { title: 'OpenAI Live', detail: 'OpenAI gpt-live-1 / 1.2 · Azure Foundry Live' },
+  openai_realtime: {
+    title: 'OpenAI Realtime',
+    get detail() {
+      return tr('gpt-realtime · OpenAI Realtime-compatible servers');
+    },
+  },
+  gemini_live: { title: 'Gemini Live', detail: 'Google Gemini Live · Vertex AI' },
+  minicpm: { title: 'MiniCPM-o', detail: 'ModelBest API · llama-omni-server / minicpmo-serve' },
+} satisfies Record<Backend, { title: string; detail: string }>;
+type Capabilities = Record<Backend, { vision: boolean; tools: boolean; defaultModel: string }>;
 export const capabilities = () => host.realtimeCapabilities() as Capabilities;
 
 type Preferences = {
   enabled: boolean;
   backend: Backend;
-  url: string;
+  connectionId?: string | null;
+  model?: string;
   screen: boolean;
   typing: string | null;
   hold: string | null;
@@ -66,11 +85,9 @@ type Snapshot = {
 };
 
 const storageKey = 'maka.baka.realtime';
-export const miniUrl = 'http://127.0.0.1:19095';
 const defaults: Preferences = {
   enabled: false,
-  backend: 'mini',
-  url: miniUrl,
+  backend: 'minicpm',
   screen: false,
   typing: typingShortcut,
   hold: null,
@@ -85,16 +102,99 @@ const idle: Snapshot = {
   error: null,
 };
 
-function parsePreferences(raw: string): { value: Preferences; migrated: boolean } {
+async function migrateConnection(provider: 'openai' | 'google' | 'modelbest', baseUrl: string) {
+  const local = createHost(uiHost);
+  let request: SettingsConnectionsRead = { kind: 'start' };
+  let official: string | null = null;
+  const slugs = new Set<string>();
+  for (;;) {
+    const page: SettingsConnectionsPage = await local.query('settings', 'connections', request);
+    if (page.kind !== 'ready')
+      throw new Error(tr('These settings changed elsewhere. Reload before saving again.'));
+    for (const row of page.connections) {
+      if (provider === 'modelbest') slugs.add(row.slug);
+      if (
+        !row.enabled ||
+        row.provider.packageId !== 'maka.providers' ||
+        row.provider.name !== provider
+      )
+        continue;
+      const detail = await local.query('settings', 'connection', row.basis);
+      if (detail.kind !== 'ready') continue;
+      const url = detail.target.configuration.baseUrl;
+      if (typeof url !== 'string') continue;
+      const normalized = new URL(url).toString();
+      const { connectionId } = row.basis;
+      if (provider === 'modelbest') {
+        if (normalized === baseUrl) return connectionId;
+        continue;
+      }
+      if (normalized.replace(/\/+$/, '') !== baseUrl) continue;
+      const credential = await local.query('settings', 'credentialStatus', {
+        locator: { scope: 'connection', kind: 'provider', connectionId },
+      });
+      if (credential.kind !== 'status' || !credential.status.configured) continue;
+      if (connectionId === page.defaultTarget?.connectionId) return connectionId;
+      official ??= connectionId;
+    }
+    if (page.next === null) {
+      if (provider !== 'modelbest') return official;
+      let slug = 'minicpm';
+      for (let n = 2; slugs.has(slug); n++) slug = 'minicpm-' + n;
+      const attempt = await local.settingsMutation(
+        'settings',
+        'create',
+        {
+          expectedCatalogRevision: page.revision,
+          connection: {
+            slug,
+            name: 'MiniCPM-o',
+            enabled: true,
+            enabledModelIds: [],
+            provider: {
+              packageId: 'maka.providers',
+              entryId: 'maka.providers',
+              scope: 'profile',
+              name: 'modelbest',
+            },
+            configuration: { baseUrl },
+          },
+        },
+        null,
+      );
+      const result = settingsValue(attempt.reply) as CatalogMutationResult;
+      if (result.kind !== 'committed' || !result.connection)
+        throw new Error(
+          tr(
+            'Could not import the MiniCPM connection ({reason}). Choose a connection in Settings.',
+            { reason: result.kind },
+          ),
+        );
+      return result.connection.connectionId;
+    }
+    request = { kind: 'continue', revision: page.revision, offset: page.next };
+  }
+}
+
+function parsePreferences(raw: string) {
   const value = JSON.parse(raw);
   const apple = platform.os === 'macos';
   const keys = recordable(apple);
+  const backend: Backend =
+    value?.backend === 'mini'
+      ? 'minicpm'
+      : value?.backend === 'openai'
+        ? 'openai_live'
+        : value?.backend === 'gemini'
+          ? 'gemini_live'
+          : value?.backend;
   const hasTyping = value !== null && typeof value === 'object' && Object.hasOwn(value, 'typing');
   const typing = hasTyping ? value.typing : typingShortcut;
   if (
     typeof value?.enabled !== 'boolean' ||
-    !backends.includes(value.backend) ||
-    typeof value.url !== 'string' ||
+    !Object.hasOwn(protocols, backend) ||
+    (value.connectionId != null && typeof value.connectionId !== 'string') ||
+    (value.model != null && typeof value.model !== 'string') ||
     typeof value.screen !== 'boolean' ||
     (typing !== null &&
       (typeof typing !== 'string' || !isRecordableShortcut(typing, apple, keys))) ||
@@ -102,17 +202,25 @@ function parsePreferences(raw: string): { value: Preferences; migrated: boolean 
     (value.call !== null && !keys.includes(value.call))
   )
     throw new Error('Invalid Baka realtime preferences');
+  const legacyCloud = value.backend === 'openai' || value.backend === 'gemini';
+  const legacyMini =
+    typeof value.url === 'string' &&
+    value.url.trim() &&
+    (value.url !== 'http://127.0.0.1:19095' || (value.enabled && backend === 'minicpm'));
   return {
     value: {
       enabled: value.enabled,
-      backend: value.backend,
-      url: value.url,
+      backend,
+      connectionId: value.connectionId,
+      model: value.model ?? undefined,
       screen: value.screen,
       typing,
       hold: value.hold,
       call: value.call,
     },
-    migrated: !hasTyping,
+    legacyCloud,
+    miniAddress: legacyMini ? (value.url as string) : undefined,
+    migrated: !hasTyping || backend !== value.backend || Object.hasOwn(value, 'url'),
   };
 }
 
@@ -152,21 +260,59 @@ function createRealtime() {
   let closing: Promise<void> | undefined;
   let saving = Promise.resolve();
   let openBaka: () => Promise<string | null>;
+  const save = (value: Preferences) => {
+    preferences.set(value);
+    saving = saving
+      .then(() => Storage.setItem(storageKey, JSON.stringify(value)))
+      .catch((reason) => {
+        error.set(report(reason));
+      });
+  };
+  const connections = async (backend: Backend) => {
+    const rows = await createHost(uiHost).query('agent', 'realtimeConnections', { backend });
+    const current = preferences();
+    if (
+      current.enabled &&
+      current.backend === backend &&
+      current.connectionId === undefined &&
+      rows.length === 1
+    ) {
+      save({ ...current, connectionId: rows[0]!.connectionId });
+    }
+    return rows;
+  };
   const initialize = async (ensureSession: typeof openBaka) => {
     openBaka = ensureSession;
     try {
       const raw = await Storage.getItem(storageKey);
       if (raw !== null) {
-        const { value, migrated } = parsePreferences(raw);
-        preferences.set(value);
-        if (migrated) {
-          const serialized = JSON.stringify(value);
-          saving = saving
-            .then(() => Storage.setItem(storageKey, serialized))
-            .catch((reason) => {
-              error.set(report(reason));
-            });
+        const { value, migrated, legacyCloud, miniAddress } = parsePreferences(raw);
+        if (!value.connectionId && (legacyCloud || miniAddress)) {
+          // null requires an explicit choice. Only a new destination may use an automatic match.
+          value.connectionId = null;
+          try {
+            if (legacyCloud) {
+              value.connectionId =
+                value.backend === 'openai_live'
+                  ? await migrateConnection('openai', 'https://api.openai.com/v1')
+                  : await migrateConnection(
+                      'google',
+                      'https://generativelanguage.googleapis.com/v1beta',
+                    );
+            }
+            if (miniAddress) {
+              const baseUrl = new URL(
+                miniAddress.trim().replace(/^ws(s?):/i, 'http$1:'),
+              ).toString();
+              const imported = await migrateConnection('modelbest', baseUrl);
+              if (value.backend === 'minicpm') value.connectionId = imported;
+            }
+          } catch (reason) {
+            error.set(report(reason));
+          }
         }
+        if (migrated) save(value);
+        else preferences.set(value);
       }
       ready.set(true);
     } catch (reason) {
@@ -174,17 +320,25 @@ function createRealtime() {
     }
   };
   const input = (test: boolean) => {
-    const { backend, url, screen } = preferences();
+    const { backend, connectionId, model, screen } = preferences();
     return {
       backend,
-      url: backend === 'mini' ? url : '',
+      connectionId,
+      model: model?.trim() || undefined,
       screen: screen && capabilities()[backend].vision,
       test,
     };
   };
   const run = async (test: boolean, silent: boolean) => {
     try {
+      if (preferences().connectionId === undefined) {
+        await connections(preferences().backend);
+        if (stopping()) return;
+        await saving;
+        if (stopping() || error()) return;
+      }
       const config = input(test);
+      if (!config.connectionId) throw new Error(tr('Choose a model connection'));
       if (!test && !(await openBaka())) throw new Error(tr('Baka could not be opened'));
       if (stopping()) return;
       await host.startRealtime({ config, muted: silent });
@@ -220,6 +374,10 @@ function createRealtime() {
   };
   const start = (test: boolean, silent = false) => {
     if (!preferences().enabled || session() || stopping()) return;
+    if (preferences().connectionId === null) {
+      error.set(report(tr('Choose a model connection')));
+      return;
+    }
     batch(() => {
       error.set('');
       session.set(test ? 'test' : 'call');
@@ -250,21 +408,22 @@ function createRealtime() {
   const change = (patch: Partial<Preferences>) => {
     if (!ready()) return;
     const previous = preferences();
-    const next = { ...previous, ...patch };
+    const next =
+      patch.backend && patch.backend !== previous.backend
+        ? { ...previous, connectionId: undefined, model: undefined, screen: false, ...patch }
+        : { ...previous, ...patch };
     const disconnect =
-      !next.enabled || next.backend !== previous.backend || next.url !== previous.url;
+      !next.enabled ||
+      next.backend !== previous.backend ||
+      next.connectionId !== previous.connectionId ||
+      next.model !== previous.model;
     if (disconnect || next.screen !== previous.screen) {
       if (session() || stopping()) void stop(!disconnect && session() === 'call' && !stopping());
       else state.set(idle);
       error.set('');
     }
     if (next.typing !== previous.typing) typingProblem.set(null);
-    preferences.set(next);
-    saving = saving
-      .then(() => Storage.setItem(storageKey, JSON.stringify(next)))
-      .catch((reason) => {
-        error.set(report(reason));
-      });
+    save(next);
   };
   const bindTypingShortcut = (
     adapter: TypingShortcutAdapter,
@@ -315,6 +474,7 @@ function createRealtime() {
     initialize,
     ensureSession: () => openBaka(),
     preferences,
+    connections,
     ready,
     state,
     muted,
