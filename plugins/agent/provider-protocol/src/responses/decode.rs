@@ -1257,7 +1257,7 @@ impl Decoder {
                     Some("max_output_tokens") => true,
                     Some(reason) => {
                         let reason = reason.to_owned();
-                        self.settle_provider_work(response.output, &mut out)?;
+                        self.settle_provider_work(response.output, replay, &mut out)?;
                         self.stopped = Some(self.stopped_by(reason));
                         return Ok(out);
                     }
@@ -1305,6 +1305,7 @@ impl Decoder {
     fn settle_provider_work(
         &mut self,
         output: Vec<Item>,
+        mut replay: BTreeMap<String, super::Replay>,
         out: &mut Vec<OutputEvent>,
     ) -> Result<()> {
         for item in output {
@@ -1316,7 +1317,8 @@ impl Decoder {
             };
             self.observe(&item, false, out)?;
             if !self.done.contains(item.identity()?.0) {
-                self.final_item(item, None, out)?;
+                let template = replay.remove(item.identity()?.0);
+                self.final_item(item, template, out)?;
             }
         }
         self.settle_receipts(out);
@@ -2030,16 +2032,31 @@ mod tests {
             ] {
                 let mut decoder = Decoder::new(ReasoningMode::Encrypted, None);
                 decoder.push(json!({"type":"response.output_item.added","item":{"type":"web_search_call","id":"search","status":"in_progress"}})).unwrap();
+                let search = json!({"type":"web_search_call","id":"search","status":status,"action":{"type":"search","query":"maka"}});
                 let events = decoder
                     .push(json!({"type":"response.incomplete","response":{
                         "incomplete_details":{"reason":reason},
-                        "output":[{"type":"web_search_call","id":"search","status":status}]
+                        "output":[search.clone()]
                     }}))
                     .unwrap();
                 match (settled, &events[..]) {
                     (None, []) => {}
-                    (Some(failed), [OutputEvent::ToolResult { id, is_error, .. }]) => {
+                    (
+                        Some(failed),
+                        [
+                            OutputEvent::ToolResult {
+                                id,
+                                action,
+                                is_error,
+                                metadata,
+                                ..
+                            },
+                        ],
+                    ) => {
                         assert_eq!((id.as_str(), *is_error), ("search", failed));
+                        // The next request replays the search from this template.
+                        let replay = metadata.replay.as_ref().unwrap();
+                        assert_eq!(replay.provider(action).unwrap(), search);
                     }
                     _ => panic!("{reason} {status}: {events:?}"),
                 }

@@ -599,14 +599,19 @@ async fn a_finished_provider_search_is_kept_when_the_answer_is_withheld() {
             .stream(request, CancellationToken::new())
             .await
             .unwrap();
-        let mut settled = false;
+        let mut settled = None;
         let error = loop {
             match stream.next().await.expect("the response fails") {
                 Ok(event) => {
-                    settled |= matches!(
-                        event.event,
-                        ModelEvent::ProviderToolResult { id, is_error: false, .. } if id == "search"
-                    );
+                    if let ModelEvent::ProviderToolResult {
+                        id,
+                        is_error: false,
+                        provider_options,
+                        ..
+                    } = event.event
+                    {
+                        settled = Some((id, provider_options.unwrap()));
+                    }
                 }
                 Err(error) => break error,
             }
@@ -615,7 +620,13 @@ async fn a_finished_provider_search_is_kept_when_the_answer_is_withheld() {
         (settled, error.to_string())
     };
     let ((settled, error), ()) = tokio::join!(drain, serve);
-    assert!(settled, "the result of the search comes before the error");
+    let (id, options) = settled.expect("the result of the search comes before the error");
+    assert_eq!(id, "search");
+    // Without the template, the next request leaves the search out.
+    assert_eq!(
+        options["openai"]["responsesReplay"]["fields"],
+        search("completed")
+    );
     assert_eq!(
         error,
         "provider failed (Withheld): the model provider refused to return this response (content_filter)"
