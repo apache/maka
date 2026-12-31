@@ -247,6 +247,105 @@ export class HostDictationPolicyStore {
   }
 }
 
+export interface HostPolicyWatchHandle {
+  stop(): void;
+}
+
+interface SharedWatchEntry {
+  key: string;
+  rootId: string;
+  generation: number;
+  refs: number;
+  handle: HostPolicyWatchHandle;
+}
+
+/**
+ * Reference-counted registry of live `watchAssistantPreferences` subscriptions
+ * keyed by `(rootId, generation)`. Multiple mounted `ChatScreen` instances on
+ * the same Host generation share one watch; only the final subscriber's release
+ * stops the watch and clears that generation's policy (without disturbing a
+ * newer generation that may have already replaced `rootId` in the store).
+ */
+export class SharedHostPolicyWatchManager {
+  private readonly watches = new Map<string, SharedWatchEntry>();
+  private readonly store: HostDictationPolicyStore;
+
+  constructor(store: HostDictationPolicyStore) {
+    this.store = store;
+  }
+
+  private static watchKey(rootId: string, generation: number): string {
+    return JSON.stringify([rootId, generation]);
+  }
+
+  hasActiveWatch(rootId: string): boolean {
+    for (const entry of this.watches.values()) {
+      if (entry.rootId === rootId) return true;
+    }
+    return false;
+  }
+
+  refCount(rootId: string, generation: number): number {
+    return this.watches.get(SharedHostPolicyWatchManager.watchKey(rootId, generation))?.refs ?? 0;
+  }
+
+  acquire(
+    rootId: string,
+    generation: number,
+    openWatch: (
+      onPolicy: (policy: HostDictationPolicySnapshot) => void,
+      onError: () => void,
+    ) => HostPolicyWatchHandle,
+  ): () => void {
+    const key = SharedHostPolicyWatchManager.watchKey(rootId, generation);
+    let entry = this.watches.get(key);
+    if (entry) {
+      entry.refs += 1;
+    } else {
+      const created: SharedWatchEntry = {
+        key,
+        rootId,
+        generation,
+        refs: 1,
+        handle: { stop() {} },
+      };
+      this.watches.set(key, created);
+      try {
+        created.handle = openWatch(
+          (policy) => {
+            if (this.watches.get(key) !== created) return;
+            this.store.setPolicy(rootId, generation, policy);
+          },
+          () => {
+            if (this.watches.get(key) !== created) return;
+            this.store.clearPolicy(rootId, generation);
+          },
+        );
+      } catch (cause) {
+        if (this.watches.get(key) === created) {
+          this.watches.delete(key);
+        }
+        throw cause;
+      }
+      entry = created;
+    }
+
+    const owned = entry;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      owned.refs -= 1;
+      if (owned.refs > 0) return;
+      if (this.watches.get(key) === owned) {
+        this.watches.delete(key);
+      }
+      owned.handle.stop();
+      this.store.clearPolicy(rootId, generation);
+    };
+  }
+}
+
 export interface DictationTransitionState {
   phase: 'starting' | 'listening' | 'finishing' | 'polishing';
   cloud?: boolean;

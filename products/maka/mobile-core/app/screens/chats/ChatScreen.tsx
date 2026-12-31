@@ -1533,12 +1533,14 @@ export function ChatScreen(
     if (target !== null && (!props.active() || target !== generation() || !canMove()))
       moving.set(null);
   });
+  const dictationOwner = computed(() =>
+    props.active() && !sideDraft && !ctrl.isRoom() && !ctrl.sending()
+      ? conversationKey(rootId, sessionId)
+      : undefined,
+  );
   const dictation = createDictation(
     rootId,
-    () =>
-      props.active() && !sideDraft && !ctrl.isRoom() && !ctrl.sending()
-        ? conversationKey(rootId, sessionId)
-        : undefined,
+    dictationOwner,
     generation,
     (text) => {
       inputRef?.commitComposition();

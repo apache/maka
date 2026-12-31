@@ -32,6 +32,7 @@ import {
   normalizeSpeechLangTag,
   resolveDictationLang,
   runDictationPolish,
+  SharedHostPolicyWatchManager,
   shouldAttemptHostPolish,
   supportsCloudDictation,
 } from '../app/state/dictationPolicy.ts';
@@ -163,6 +164,79 @@ test('HostDictationPolicyStore tracks live updates by rootId without leaking old
   store.clearPolicy('host-a', 2);
   assert.equal(store.getPolicy('host-a', 2), undefined);
   assert.equal(store.size, 0);
+});
+
+test('SharedHostPolicyWatchManager ref-counts subscribers per (rootId, generation) and protects newer generations', () => {
+  const store = new HostDictationPolicyStore();
+  const manager = new SharedHostPolicyWatchManager(store);
+
+  const opened: Array<{
+    generation: number;
+    stopped: number;
+    emit: (policy: { language?: string | null; polishEnabled?: boolean }) => void;
+    fail: () => void;
+  }> = [];
+
+  const openFor =
+    (generation: number) =>
+    (
+      onPolicy: (policy: { language?: string | null; polishEnabled?: boolean }) => void,
+      onError: () => void,
+    ) => {
+      const rec = { generation, stopped: 0, emit: onPolicy, fail: onError };
+      opened.push(rec);
+      return {
+        stop() {
+          rec.stopped += 1;
+        },
+      };
+    };
+
+  // Parent and child ChatScreens mount on the same (host-a, gen=1) and share 1 watch.
+  const releaseParent = manager.acquire('host-a', 1, openFor(1));
+  const releaseChild = manager.acquire('host-a', 1, openFor(1));
+  assert.equal(opened.length, 1);
+  assert.equal(manager.refCount('host-a', 1), 2);
+
+  opened[0].emit({ language: 'zh-CN', polishEnabled: true });
+  assert.deepEqual(store.getPolicy('host-a', 1), { language: 'zh-CN', polishEnabled: true });
+
+  // Unmounting the child decrements refs to 1; watch stays open and policy stays cached.
+  releaseChild();
+  // Calling releaseChild twice is idempotent and does not underflow.
+  releaseChild();
+  assert.equal(manager.refCount('host-a', 1), 1);
+  assert.equal(opened[0].stopped, 0);
+  assert.deepEqual(store.getPolicy('host-a', 1), { language: 'zh-CN', polishEnabled: true });
+
+  // Live updates continue to reach the remaining parent subscriber.
+  opened[0].emit({ language: 'en-US', polishEnabled: false });
+  assert.deepEqual(store.getPolicy('host-a', 1), { language: 'en-US', polishEnabled: false });
+
+  // Unmounting the final parent subscriber stops the watch and clears gen=1's cache.
+  releaseParent();
+  assert.equal(manager.refCount('host-a', 1), 0);
+  assert.equal(opened[0].stopped, 1);
+  assert.equal(store.getPolicy('host-a', 1), undefined);
+
+  // Generation rollover: gen=2 mounts and populates host-a before gen=1 finishes tearing down.
+  const releaseGen1 = manager.acquire('host-a', 1, openFor(1));
+  opened[1].emit({ language: 'zh-CN', polishEnabled: true });
+  const releaseGen2 = manager.acquire('host-a', 2, openFor(2));
+  opened[2].emit({ language: 'ja-JP', polishEnabled: true });
+  assert.deepEqual(store.getPolicy('host-a', 2), { language: 'ja-JP', polishEnabled: true });
+
+  // Releasing old gen=1 stops gen=1's watch but MUST NOT clear gen=2's policy on host-a.
+  releaseGen1();
+  assert.equal(opened[1].stopped, 1);
+  assert.equal(opened[2].stopped, 0);
+  assert.deepEqual(store.getPolicy('host-a', 2), { language: 'ja-JP', polishEnabled: true });
+  assert.equal(manager.hasActiveWatch('host-a'), true);
+
+  releaseGen2();
+  assert.equal(opened[2].stopped, 1);
+  assert.equal(store.getPolicy('host-a', 2), undefined);
+  assert.equal(manager.hasActiveWatch('host-a'), false);
 });
 
 test('polishing fails open on Host disconnect or background while local capture ignores Host pool churn', () => {

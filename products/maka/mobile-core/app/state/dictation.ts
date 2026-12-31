@@ -35,6 +35,7 @@ import {
   type HostPolishContext,
   isUnsupportedPolishRejection,
   runDictationPolish,
+  SharedHostPolicyWatchManager,
   shouldAttemptHostPolish,
   supportsCloudDictation,
 } from './dictationPolicy';
@@ -44,6 +45,7 @@ type Connections = ServiceMethods['settings']['dictationConnections']['output'];
 type WatchedPreferences = ServiceMethods['settings']['watchAssistantPreferences']['output'];
 
 const policyStore = new HostDictationPolicyStore();
+const watchManager = new SharedHostPolicyWatchManager(policyStore);
 let watchSeq = 0;
 
 export function choiceId(basis: DictationBasis | null) {
@@ -88,40 +90,43 @@ export function subscribeHostDictationPolicy(
   generation: number | undefined,
 ): () => void {
   if (generation === undefined) {
-    policyStore.deleteHost(rootId);
+    if (!watchManager.hasActiveWatch(rootId)) {
+      policyStore.deleteHost(rootId);
+    }
     return () => {};
   }
   const info = activeHostInfo(rootId);
   if (!info || info.generation !== generation || !info.endpoints.includes('settings')) {
-    policyStore.clearPolicy(rootId, generation);
+    if (watchManager.refCount(rootId, generation) === 0) {
+      policyStore.clearPolicy(rootId, generation);
+    }
     return () => {};
   }
-  const stop = watchHost<WatchedPreferences>(
-    rootId,
-    generation,
-    'dictationPolicy:' + rootId + ':' + ++watchSeq,
-    'watchAssistantPreferences',
-    {},
-    (prefs) => {
-      if (activeHostInfo(rootId)?.generation !== generation) return;
-      policyStore.setPolicy(rootId, generation, {
-        language: prefs.dictation?.language ?? null,
-        polishEnabled: prefs.dictation?.polish?.enabled,
-      });
-    },
-    () => {
-      // Clear cached policy if the live stream ends or is unavailable so
-      // stale polish enablement never keeps uploading transcripts.
-      policyStore.clearPolicy(rootId, generation);
-    },
-    undefined,
-    'settings',
-  );
-  onWatchAvailability(stop.setAvailable);
-  return () => {
-    stop();
-    policyStore.clearPolicy(rootId, generation);
-  };
+  return watchManager.acquire(rootId, generation, (onPolicy, onError) => {
+    const stop = watchHost<WatchedPreferences>(
+      rootId,
+      generation,
+      'dictationPolicy:' + rootId + ':' + ++watchSeq,
+      'watchAssistantPreferences',
+      {},
+      (prefs) => {
+        if (activeHostInfo(rootId)?.generation !== generation) return;
+        onPolicy({
+          language: prefs.dictation?.language ?? null,
+          polishEnabled: prefs.dictation?.polish?.enabled,
+        });
+      },
+      () => {
+        // Clear cached policy if the live stream ends or is unavailable so
+        // stale polish enablement never keeps uploading transcripts.
+        onError();
+      },
+      undefined,
+      'settings',
+    );
+    onWatchAvailability(stop.setAvailable);
+    return { stop };
+  });
 }
 
 function polishContext(rootId: string, generation: number): HostPolishContext {

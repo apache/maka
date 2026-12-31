@@ -82,6 +82,9 @@ export function createDictation(
   append: (text: string) => void,
   report: (message: string) => void,
 ) {
+  // Memoize owner by value so upstream signal updates (such as composer draft
+  // edits during polishing) that keep the same owner key never re-run cleanup.
+  const owner = computed(() => sessionOwner());
   const recording = signal<Recording | null>(null);
   function cancel() {
     const current = recording();
@@ -92,14 +95,14 @@ export function createDictation(
   function flushPolishingRaw(target: Extract<Recording, { phase: 'polishing' }>) {
     if (recording() !== target) return;
     recording.set(null);
-    if (sessionOwner() !== target.ownerKey) return;
+    if (owner() !== target.ownerKey) return;
     append(target.text);
   }
 
-  // Recording cleanup is bound strictly to the active conversation owner
-  // (switching chats or disabling dictation), never to Host pool churn.
+  // Recording cleanup is bound strictly to the memoized conversation owner
+  // (switching chats or disabling dictation), never to Host pool or draft churn.
   effect(() => {
-    sessionOwner();
+    owner();
     return cancel;
   });
 
@@ -145,7 +148,7 @@ export function createDictation(
     const gen = hostGeneration();
     if (gen === undefined || !canAttemptHostPolish(rootId, gen, trimmed)) {
       recording.set(null);
-      if (sessionOwner() !== ownerKey) return;
+      if (owner() !== ownerKey) return;
       append(trimmed);
       return;
     }
@@ -160,12 +163,12 @@ export function createDictation(
     const finalText = await polishMobileDictation(rootId, gen, trimmed);
     if (recording() !== polishing) return;
     recording.set(null);
-    if (sessionOwner() !== ownerKey) return;
+    if (owner() !== ownerKey) return;
     append(finalText);
   }
 
   async function start() {
-    const ownerKey = sessionOwner();
+    const ownerKey = owner();
     if (recording() || ownerKey === undefined || lifecycle() !== 'active') return;
     const pending: Recording = { phase: 'starting', ownerKey };
     recording.set(pending);
@@ -181,12 +184,12 @@ export function createDictation(
       return;
     }
     if (recording() !== pending) return;
-    if (sessionOwner() !== ownerKey || lifecycle() !== 'active') return cancel();
+    if (owner() !== ownerKey || lifecycle() !== 'active') return cancel();
 
     const listen = (session: Session, cloud: boolean, gen?: number) => {
       const current = recording();
       if (current?.phase !== 'starting' || current.session !== session) return;
-      if (sessionOwner() !== ownerKey) return cancel();
+      if (owner() !== ownerKey) return cancel();
       recording.set({
         session,
         ownerKey,
@@ -215,7 +218,7 @@ export function createDictation(
         if (!current || (session ? !isCurrentSession(current, session) : current !== pending))
           return;
         recording.set(null);
-        if (sessionOwner() !== ownerKey) return;
+        if (owner() !== ownerKey) return;
         const error = cause instanceof Error ? cause.message : String(cause);
         if (error === 'not-allowed')
           report(tr('Allow microphone access in iOS Settings to dictate.'));
@@ -227,7 +230,7 @@ export function createDictation(
         return;
       }
       if (!isCurrentSession(recording(), session)) return;
-      if (sessionOwner() !== ownerKey) return cancel();
+      if (owner() !== ownerKey) return cancel();
       await completeTranscript(ownerKey, text, true);
       return;
     }
@@ -260,7 +263,7 @@ export function createDictation(
     });
     session.on('end', ({ text, error }) => {
       if (!isCurrentSession(recording(), session)) return;
-      if (sessionOwner() !== ownerKey) {
+      if (owner() !== ownerKey) {
         recording.set(null);
         return;
       }
@@ -276,7 +279,7 @@ export function createDictation(
   function finish() {
     const current = recording();
     if (current?.phase !== 'listening') return;
-    if (current.ownerKey !== sessionOwner() || lifecycle() !== 'active') return cancel();
+    if (current.ownerKey !== owner() || lifecycle() !== 'active') return cancel();
     recording.set({ ...current, phase: 'finishing' });
     current.session.stop();
   }
