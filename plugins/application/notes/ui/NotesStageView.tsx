@@ -119,7 +119,6 @@ import {
   splitFrontmatter,
   updateFrontmatterPriority,
   updateFrontmatterStatus,
-  updateFrontmatterTags,
   type DiffSummary,
   type DocumentStats,
   type OutlineHeading,
@@ -3876,12 +3875,7 @@ export function NotesStageView(props: {
                         accessibilityLabel={tr('Remove tag {tag}', { tag: tag() })}
                         onPress={() => {
                           const target = tag();
-                          docSession.applyFrontmatterMarkdown(
-                            updateFrontmatterTags(
-                              docSession.serializeCurrentMarkdown(),
-                              docMeta().tags.filter((t) => t !== target),
-                            ),
-                          );
+                          docSession.applyTags(docMeta().tags.filter((t) => t !== target));
                         }}
                         style={{
                           width: 14,
@@ -3920,24 +3914,14 @@ export function NotesStageView(props: {
                       tagDraft.set('');
                       addingTag.set(false);
                       if (!clean) return;
-                      docSession.applyFrontmatterMarkdown(
-                        updateFrontmatterTags(docSession.serializeCurrentMarkdown(), [
-                          ...docMeta().tags,
-                          clean,
-                        ]),
-                      );
+                      docSession.applyTags([...docMeta().tags, clean]);
                     }}
                     onBlur={() => {
                       const clean = tagDraft().trim().replace(/,/g, '');
                       tagDraft.set('');
                       addingTag.set(false);
                       if (!clean) return;
-                      docSession.applyFrontmatterMarkdown(
-                        updateFrontmatterTags(docSession.serializeCurrentMarkdown(), [
-                          ...docMeta().tags,
-                          clean,
-                        ]),
-                      );
+                      docSession.applyTags([...docMeta().tags, clean]);
                     }}
                     placeholder={tr('tag…')}
                     autoFocus
