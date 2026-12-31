@@ -18,6 +18,7 @@
  */
 
 import {
+  platform,
   computed,
   effect,
   untracked,
@@ -44,7 +45,7 @@ import {
 } from '../../state/settings/channels';
 import { LocalizedSettingsError, settingsRpc, settingsWork } from '../../state/settings/rpc';
 import { spacing, type } from '../../theme/tokens';
-import { BannerNotice, GroupRow, ScreenHeader } from '../../ui';
+import { ActionButton, BannerNotice, GroupRow, ScreenHeader } from '../../ui';
 import type { SettingsPageProps } from './SettingsForm';
 
 // The Host accepts opaque provider IDs. A formatting control must not reorder the confirmation.
@@ -152,6 +153,18 @@ export function ChannelsSettingsScreen(props: SettingsPageProps) {
           },
         ],
       }}
+      headerRight={
+        platform.os === 'android' ? (
+          <ActionButton
+            title={tr('Refresh')}
+            variant="quiet"
+            compact
+            minHeight={spacing.rowMinHeight}
+            disabled={!activeHostInfo(rootId) || work.busy()}
+            onPress={reload}
+          />
+        ) : undefined
+      }
       header={
         <ScreenHeader title={tr('Channels')} backLabel={props.backLabel} onBack={props.onBack} />
       }

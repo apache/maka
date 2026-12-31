@@ -2177,6 +2177,75 @@ export function ChatListScreen(props: {
     ];
   });
 
+  const headerActions = () => (
+    <View style={{ flexDirection: 'row' }}>
+      <If when={selection.editingLayout()}>
+        <ActionButton
+          variant="quiet"
+          compact
+          minHeight={44}
+          title={selection.allLabel()}
+          disabled={selection.busy()}
+          onPress={() => selection.toggle()}
+        />
+        <ActionButton
+          variant="quiet"
+          compact
+          minHeight={44}
+          title={tr('Done')}
+          disabled={selection.busy()}
+          onPress={selection.done}
+        />
+      </If>
+      <If when={platform.os !== 'android' && !selection.editingLayout() && selection.canBegin()}>
+        <ActionButton
+          variant="quiet"
+          compact
+          minHeight={44}
+          title={tr('Select Chats')}
+          onPress={beginSelection}
+        />
+      </If>
+      <If when={!selection.editingLayout() && canCompose()}>
+        <Button
+          accessibilityLabel={tr('New Chat')}
+          onPress={openNewChat}
+          style={{
+            minHeight: 44,
+            minWidth: 44,
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <Icon name="compose" color={token('primary')} size={20} />
+        </Button>
+      </If>
+      <If when={!selection.editing()}>
+        <MenuButton
+          accessibilityLabel={tr('More')}
+          items={
+            platform.os === 'android'
+              ? moreItems()
+              : moreItems().filter((item) => item.id !== 'select')
+          }
+          onSelect={({ id }) => selectMore(id)}
+        >
+          <View
+            style={{
+              minHeight: 44,
+              minWidth: 44,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Icon name="more" color={token('primary')} size={20} />
+          </View>
+        </MenuButton>
+      </If>
+    </View>
+  );
+  const selecting = () => platform.os === 'android' && selection.editing();
+
   return (
     <NavPage
       style={{ flex: 1 }}
@@ -2189,75 +2258,23 @@ export function ChatListScreen(props: {
         headerLeftItems: headerLeftItems(),
         headerRightItems: headerRightItems(),
       }}
+      headerRight={platform.os === 'android' ? headerActions() : undefined}
+      popOnBack={!selecting()}
+      onBackPress={
+        platform.os === 'android'
+          ? () => {
+              if (selection.editing()) selection.done();
+            }
+          : undefined
+      }
       header={
-        <ScreenHeader
-          title={title()}
-          large={!selection.editingLayout()}
-          trailing={
-            <View style={{ flexDirection: 'row' }}>
-              <If when={selection.editingLayout()}>
-                <ActionButton
-                  variant="quiet"
-                  compact
-                  minHeight={44}
-                  title={selection.allLabel()}
-                  disabled={selection.busy()}
-                  onPress={() => selection.toggle()}
-                />
-                <ActionButton
-                  variant="quiet"
-                  compact
-                  minHeight={44}
-                  title={tr('Done')}
-                  disabled={selection.busy()}
-                  onPress={selection.done}
-                />
-              </If>
-              <If when={!selection.editingLayout() && selection.canBegin()}>
-                <ActionButton
-                  variant="quiet"
-                  compact
-                  minHeight={44}
-                  title={tr('Select Chats')}
-                  onPress={beginSelection}
-                />
-              </If>
-              <If when={!selection.editingLayout() && canCompose()}>
-                <View
-                  role="button"
-                  accessibilityLabel={tr('New Chat')}
-                  onPress={openNewChat}
-                  style={{
-                    minHeight: 44,
-                    minWidth: 44,
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                  }}
-                >
-                  <Icon name="compose" color={token('primary')} size={20} />
-                </View>
-              </If>
-              <If when={!selection.editing()}>
-                <MenuButton
-                  accessibilityLabel={tr('More')}
-                  items={moreItems().filter((item) => item.id !== 'select')}
-                  onSelect={({ id }) => selectMore(id)}
-                >
-                  <View
-                    style={{
-                      minHeight: 44,
-                      minWidth: 44,
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                    }}
-                  >
-                    <Icon name="more" color={token('primary')} size={20} />
-                  </View>
-                </MenuButton>
-              </If>
-            </View>
-          }
-        />
+        platform.os !== 'android' ? (
+          <ScreenHeader
+            title={title()}
+            large={!selection.editingLayout()}
+            trailing={headerActions()}
+          />
+        ) : undefined
       }
     >
       <CatalogContent />

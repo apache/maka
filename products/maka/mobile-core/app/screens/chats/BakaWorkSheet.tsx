@@ -431,7 +431,7 @@ function BakaWorkRow(props: {
       >
         {(member) => (
           <If
-            when={platform.os === 'ios' && props.item.members.length > 1}
+            when={props.item.members.length > 1}
             else={
               <Button
                 testID={'baka-work-row:' + props.item.id}
@@ -575,7 +575,11 @@ export function BakaWorkSheet(props: {
         props.onClose();
         next?.();
       }}
-      style={{ flex: 1, minHeight: 0 }}
+      style={{
+        flex: 1,
+        minHeight: 0,
+        backgroundColor: platform.os === 'android' ? token('grouped-bg') : undefined,
+      }}
     >
       <BakaWorkContent
         rootId={props.rootId}
