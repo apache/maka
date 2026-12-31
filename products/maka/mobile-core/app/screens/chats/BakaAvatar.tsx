@@ -91,7 +91,7 @@ export function BakaAvatar(props: {
               if (value.kind !== 'preset') return;
               cx.translate(pad, pad);
               cx.scale(size / 24, size / 24);
-              drawBakaFace(cx, value, pose(), token('primary'));
+              drawBakaFace(cx, value, pose(), token('warning'));
             }}
           />
         }

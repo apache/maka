@@ -1474,6 +1474,7 @@
   "Could not open the image.": "Не удалось открыть изображение.",
   "Avatar image must be 1 MiB or smaller.": "Размер аватара не должен превышать 1 МиБ.",
   "Baka appearance": "Внешний вид Baka",
+  "Choose photo": "Выбрать фото",
   "Choose still photo": "Выбрать статичное фото",
   "Choose original (keeps animation)": "Оригинал с анимацией",
   "Avatar images must be at most 2048 × 2048 pixels.": "Размер аватара не должен превышать 2048 × 2048 пикселей.",

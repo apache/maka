@@ -1474,6 +1474,7 @@
   "Could not open the image.": "No se pudo abrir la imagen.",
   "Avatar image must be 1 MiB or smaller.": "La imagen del avatar no puede superar 1 MiB.",
   "Baka appearance": "Apariencia de Baka",
+  "Choose photo": "Elegir foto",
   "Choose still photo": "Elegir foto fija",
   "Choose original (keeps animation)": "Elegir original con animación",
   "Avatar images must be at most 2048 × 2048 pixels.": "El avatar no puede superar los 2048 × 2048 píxeles.",

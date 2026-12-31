@@ -29,6 +29,7 @@ import {
   View,
   windowSize,
 } from 'nsh';
+import { MenuButton } from 'nsh/base';
 import {
   defaultBakaAppearance,
   type BakaAvatar as Avatar,
@@ -180,7 +181,7 @@ export function BakaAppearanceScreen(props: SettingsPageProps) {
       dirty={!!draft()}
       reload={load}
       stale={conflict()}
-      save={save}
+      save={draft() ? save : undefined}
     >
       <View
         style={{
@@ -281,22 +282,28 @@ export function BakaAppearanceScreen(props: SettingsPageProps) {
           disabled={work.busy()}
           divider
         />
-        <GroupRow
-          leading={<Icon name="photo" color={token('primary')} size={21} />}
-          title={tr('Choose still photo')}
-          value={avatar().kind === 'custom' ? tr(slots[slot()].label) : undefined}
+        <MenuButton
+          title={tr('Choose photo')}
+          accessibilityLabel={tr('Choose photo')}
           disabled={work.busy()}
-          onPress={() => pick(false)}
-          divider
-        />
-        <GroupRow
-          leading={<Icon name="photo" color={token('primary')} size={21} />}
-          title={tr('Choose original (keeps animation)')}
-          value={avatar().kind === 'custom' ? tr(slots[slot()].label) : undefined}
-          disabled={work.busy()}
-          onPress={() => pick(true)}
-          divider
-        />
+          items={[
+            {
+              id: 'original',
+              label: tr('Choose original (keeps animation)'),
+              icon: 'photo.on.rectangle.angled',
+            },
+            { id: 'still', label: tr('Choose still photo'), icon: 'photo' },
+          ]}
+          onSelect={({ id }) => pick(id === 'original')}
+        >
+          <GroupRow
+            leading={<Icon name="photo" color={token('primary')} size={21} />}
+            title={tr('Choose photo')}
+            disabled={work.busy()}
+            chevron
+            divider
+          />
+        </MenuButton>
         <GroupRow
           leading={<Icon name="refresh" color={token('primary')} size={21} />}
           title={tr('Restore default avatar')}
