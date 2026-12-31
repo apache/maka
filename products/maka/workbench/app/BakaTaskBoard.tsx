@@ -30,7 +30,6 @@ import {
   groupSidebarWork,
   groupWorkItems,
   sameSession,
-  type SidebarWorkGroups,
   type SidebarWorkRow,
   type WorkBucket,
   type WorkListModel,
@@ -85,7 +84,6 @@ const sections = {
 } satisfies Record<WorkBucket, { label(): string }>;
 
 const boardRowHeight = 36;
-const boardSubtitleRowHeight = 44;
 const boardHeaderHeight = 32;
 const compactSubtitleExtra = 12;
 const rowStyle = () => ({
@@ -103,13 +101,6 @@ function hasExternalComputers(work: BakaWorkbench, item: WorkItem): boolean {
     if (!managerOnline || member.rootId !== manager) return true;
   }
   return false;
-}
-
-function hasBoardSubtitle(work: BakaWorkbench, item: WorkItem): boolean {
-  return (
-    hasExternalComputers(work, item) ||
-    Boolean(distinctWorkItemPreview(item.title, workItemPreview(item)))
-  );
 }
 
 function sidebarItemHeight(work: BakaWorkbench, item: WorkItem): number {
@@ -131,8 +122,7 @@ function bucketHeaderKind(bucket: WorkBucket): SidebarStatusKind {
 function sidebarWorkContentHeight(rows: readonly SidebarWorkRow[], work: BakaWorkbench): number {
   let height = 0;
   for (const row of rows) {
-    if (row.kind === 'fold') height += sidebarRowHeight();
-    else height += sidebarItemHeight(work, row.kind === 'item' ? row.item : row.previous);
+    height += row.kind === 'fold' ? sidebarRowHeight() : sidebarItemHeight(work, row.item);
   }
   return height;
 }
@@ -476,10 +466,6 @@ function WorkBucketList(props: {
           const current = row();
           return current.kind === 'header' ? current : null;
         };
-        const placeholder = () => {
-          const current = row();
-          return current.kind === 'placeholder' ? current : null;
-        };
         const workRow = () => {
           const current = row();
           return current.kind === 'item' ? current : null;
@@ -495,18 +481,6 @@ function WorkBucketList(props: {
                   open={!props.collapsed().has(entry().bucket)}
                   visible={props.visible}
                   toggle={() => props.toggleBucket(entry().bucket)}
-                />
-              )}
-            </If>
-            <If when={placeholder()}>
-              {(entry) => (
-                <View
-                  style={{
-                    height: hasBoardSubtitle(props.work, entry().previous)
-                      ? boardSubtitleRowHeight
-                      : boardRowHeight,
-                    pointerEvents: 'none',
-                  }}
                 />
               )}
             </If>
@@ -566,18 +540,24 @@ export function BakaTaskBoard(props: { work: BakaWorkbench; visible?: () => bool
 /** The tasks under Baka's own row: what waits for the person first, then what is running. */
 export function createSidebarWorkSection(
   work: BakaWorkbench,
-  hovered: () => boolean,
   sidebarVisible: () => boolean = () => true,
 ) {
-  const groups = computed((previous?: SidebarWorkGroups & { open: ReadonlySet<WorkBucket> }) => {
-    const open = work.sidebarOpenBuckets();
-    const held = hovered() && previous?.open === open ? previous : undefined;
-    return { ...groupSidebarWork(work.items(), held), open };
-  });
+  const groups = computed(() => groupSidebarWork(work.items()));
   const rows = computed(() =>
     buildSidebarWorkRows(groups(), work.sidebarOpenBuckets(), (item) => isOpenTask(work, item)),
   );
-  const contentHeight = () => sidebarWorkContentHeight(rows(), work);
+  const contentHeight = computed(() => sidebarWorkContentHeight(rows(), work));
+  let previousHeight = untracked(contentHeight);
+  let previousRowCount = untracked(() => rows().length);
+  effect(() => {
+    const nextHeight = contentHeight();
+    const nextRowCount = rows().length;
+    if (nextHeight !== previousHeight || nextRowCount !== previousRowCount) {
+      previousHeight = nextHeight;
+      previousRowCount = nextRowCount;
+      animateDisclosure();
+    }
+  });
   const unfolded = () => rows().some((row) => row.kind === 'fold' && row.open);
   const boardOpen = () =>
     work.active() && work.isBakaSelected() && work.panel.current() === 'tasks';
@@ -636,10 +616,6 @@ export function createSidebarWorkSection(
               const current = row();
               return current.kind === 'fold' ? current : null;
             };
-            const placeholder = () => {
-              const current = row();
-              return current.kind === 'placeholder' ? current : null;
-            };
             const workRow = () => {
               const current = row();
               return current.kind === 'item' ? current : null;
@@ -664,16 +640,6 @@ export function createSidebarWorkSection(
                           : undefined
                       }
                       toggle={() => toggle(entry().bucket)}
-                    />
-                  )}
-                </If>
-                <If when={placeholder()}>
-                  {(entry) => (
-                    <View
-                      style={{
-                        height: sidebarItemHeight(work, entry().previous),
-                        pointerEvents: 'none',
-                      }}
                     />
                   )}
                 </If>
