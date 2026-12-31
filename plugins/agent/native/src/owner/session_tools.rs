@@ -182,6 +182,48 @@ fn preview_text(raw: &str) -> Option<String> {
     Some(out)
 }
 
+fn covers_complete_final_entry_for_turn(entries: &[AgentTranscriptEntry], turn_id: &str) -> bool {
+    let Some(last) = entries.last() else {
+        return false;
+    };
+    if last.turn_id.as_deref() != Some(turn_id) {
+        return false;
+    }
+    let Some(last_offset) = last.offset else {
+        return true;
+    };
+    let Some(total_bytes) = last.total_bytes else {
+        return last_offset == 0;
+    };
+    if last_offset.saturating_add(last.text.len() as u64) != total_bytes {
+        return false;
+    }
+    let mut expected_offset = last_offset;
+    let mut idx = entries.len().saturating_sub(1);
+    while expected_offset > 0 {
+        let Some(prev_idx) = idx.checked_sub(1) else {
+            return false;
+        };
+        let prev = &entries[prev_idx];
+        if prev.role != last.role
+            || prev.turn_id != last.turn_id
+            || prev.message_id != last.message_id
+            || prev.total_bytes != Some(total_bytes)
+        {
+            return false;
+        }
+        let Some(prev_offset) = prev.offset else {
+            return false;
+        };
+        if prev_offset.saturating_add(prev.text.len() as u64) != expected_offset {
+            return false;
+        }
+        expected_offset = prev_offset;
+        idx = prev_idx;
+    }
+    true
+}
+
 fn chunk_to_entry(
     session_id: &str,
     chunk: HistoryChunk,
@@ -1145,10 +1187,7 @@ impl Owner {
                     items,
                     after_cursor: None,
                     ..
-                }) if items.last().is_some_and(|entry| {
-                    entry.turn_id.as_deref() == Some(turn_id.as_str())
-                        && entry.offset.is_none_or(|offset| offset == 0)
-                })
+                }) if covers_complete_final_entry_for_turn(items, &turn_id)
             )
         {
             self.claim_completion_on_session_read(&session_id, caller, run)
@@ -1487,10 +1526,7 @@ impl Owner {
                             scope,
                         ))
                         .await?
-                    && all_entries.last().is_some_and(|entry| {
-                        entry.turn_id.as_deref() == Some(turn_id.as_str())
-                            && entry.offset.is_none_or(|offset| offset == 0)
-                    })
+                    && covers_complete_final_entry_for_turn(&all_entries, &turn_id)
                 {
                     terminal_run = Some(run);
                 }

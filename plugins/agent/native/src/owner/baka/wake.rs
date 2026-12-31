@@ -672,7 +672,7 @@ impl Owner {
                         .await?;
                     continue;
                 }
-                if watch.mode == WorkMode::Direct {
+                if watch.mode == WorkMode::Direct || snapshot.member.archived {
                     continue;
                 }
                 let retry = watch
@@ -707,8 +707,7 @@ impl Owner {
                     && !snapshot.member.working
                     && snapshot.terminal.is_some()
                     && orphaned.contains(&run);
-                if snapshot.member.archived || (watch.notified == Some(run) && !recoverable_orphan)
-                {
+                if watch.notified == Some(run) && !recoverable_orphan {
                     continue;
                 }
                 let source = WakeSource {
@@ -6902,6 +6901,635 @@ mod tests {
         assert_eq!(
             fx.owner.baka_work_items().await.unwrap().items[0].bucket,
             WorkBucket::Done
+        );
+
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn failed_checkpoint_handoff_successor_recovers_after_later_completed_turn() {
+        use maka_agent_facts::{
+            accounting::{ModelEvidence, Outcome},
+            composition::{CompositionSurface, RequestComposition},
+            context::{
+                CheckpointContent, CheckpointMode, CompactedContext, ContextCheckpoint,
+                ModelClosureProtocol, ModelPurpose, PreparedContextBreakdown, SummaryResult,
+                TextSummary,
+            },
+            durable::{ModelAttemptId, RequestSpec, StepId},
+            history_snapshot::RequestSource,
+            model::{ModelFinishReason, ModelUsage},
+        };
+        use maka_plugin_core::operation::OperationCleanup;
+
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("checkpoint_handoff_fail");
+        fx.create_worker_from(&baka, &worker, "Checkpoint handoff", Some(&baka))
+            .await;
+        fx.watch_worker(&worker, None).await;
+
+        let runs = fx.owner.runs.state().await;
+        let run = fx.admit_run(&worker, 100).await;
+        fx.finish_run(run, Terminal::Completed, 101).await;
+        let comp_id = finished_run_identity(&worker, run);
+        let reader = fx
+            .admit_queued_message(&baka, &comp_id, &format!("m_{comp_id}"), 102)
+            .await;
+        drop(runs);
+        fx.owner
+            .baka
+            .mark_completion(&worker, run, true, Some(Terminal::Completed))
+            .await
+            .unwrap();
+
+        // Compact reader into a baseline and complete it before admitting CheckpointHandoff.
+        let claim = fx.owner.durable.claim(reader).await.unwrap();
+        let view = fx.owner.durable.frontier(reader).await.unwrap();
+        let cut = maka_agent_state::session_history::SessionHistory::new(
+            fx.owner.store.data_writer().unwrap(),
+            fx.owner.run_owner(),
+            baka.clone(),
+        )
+        .capture()
+        .await
+        .unwrap();
+        let empty = ContentBlob::json(&serde_json::json!({})).unwrap();
+        let dummy = empty.reference().clone();
+        let source_capture = ContentBlob::json(&RequestSource {
+            cut: cut.clone(),
+            current: cut.clone(),
+            current_revision: view.revision,
+        })
+        .unwrap();
+        let provenance = ContentBlob::json(&serde_json::json!({
+            "resumeModel": null,
+            "compactionRequest": null,
+            "codexPreflight": null,
+            "routeIdentity": null,
+            "requestCompression": null,
+            "estimatedInputTokens": 100,
+            "breakdown": PreparedContextBreakdown::default(),
+            "modelContext": null,
+            "previousCheckpointId": null,
+        }))
+        .unwrap();
+        let summary_step = StepId::new();
+        let summary_attempt = ModelAttemptId::new();
+        let surface = ContentBlob::json(&CompositionSurface {
+            system_prompt: None,
+            tools: Vec::new(),
+            sources: Vec::new(),
+        })
+        .unwrap();
+        let summary_req = ContentBlob::json(&RequestSpec {
+            schema_version: SCHEMA_VERSION,
+            step: summary_step,
+            composition: RequestComposition {
+                surface: surface.reference().clone(),
+                dynamic_context: Vec::new(),
+                tool_catalog_digest: dummy.digest.clone(),
+                provider_options: None,
+                max_output_tokens: None,
+            },
+            summary_repair_of: None,
+            required_tool_choice: false,
+            required_tool_fallback_of: None,
+            compaction_recovery: None,
+            source_capture: source_capture.reference().clone(),
+            source_digest: dummy.digest.clone(),
+            effective_source_digest: dummy.digest.clone(),
+            provenance: provenance.reference().clone(),
+            tool_contracts: None,
+            projection: None,
+            adjudications: Vec::new(),
+            steering: Vec::new(),
+            request: dummy.clone(),
+            protocol: "maka.agent.native.model/v1".into(),
+            protocol_version: 1,
+            recovery_contract: dummy.clone(),
+            request_contents: vec![dummy.clone()],
+            accounting: ModelEvidence {
+                binding: ModelBinding {
+                    host_root_id: None,
+                    connection_id: fx.connection_id.clone(),
+                    connection_slug: "wake-fixture".into(),
+                    model: TEST_MODEL.into(),
+                },
+                model_id: TEST_MODEL.into(),
+                purpose: ModelPurpose::Summary,
+                quote: None,
+            },
+        })
+        .unwrap();
+        let summary_text = "compacted summary body".to_string();
+        let closure = serde_json::to_value(&ModelClosureProtocol {
+            model_time_ms: Some(10),
+            finish_reason: ModelFinishReason::Stop,
+            provider_options: None,
+            cache_read_reported: None,
+            response_id: None,
+            model: Some(TEST_MODEL.into()),
+            timestamp: None,
+            compaction: None,
+            summary: Some(SummaryResult::Text {
+                summary: TextSummary {
+                    text: summary_text.clone(),
+                },
+            }),
+        })
+        .unwrap();
+        let baseline = ContentBlob::json(&CompactedContext {
+            source_capture: source_capture.reference().clone(),
+            checkpoint: ContextCheckpoint {
+                mode: CheckpointMode::Standalone,
+                covered_through: cut.through_sequence,
+                source_digest: dummy.digest.clone(),
+                previous_checkpoint_id: None,
+                summary: CheckpointContent::Text(summary_text),
+                summary_step_id: summary_step,
+            },
+            native: None,
+            summary_origin: None,
+            memory_projection: None,
+            work_facts_delta: None,
+        })
+        .unwrap();
+        fx.owner
+            .durable
+            .append(
+                &claim,
+                (&view).into(),
+                vec![
+                    Change::new(
+                        Fact::StepPrepared {
+                            step: summary_step,
+                            request: summary_req.reference().clone(),
+                            adjudications: Vec::new(),
+                        },
+                        UnixMillis(103),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptPrepared {
+                            attempt: summary_attempt,
+                            step: summary_step,
+                        },
+                        UnixMillis(104),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptAdmitted {
+                            attempt: summary_attempt,
+                            upstream: serde_json::json!({}),
+                        },
+                        UnixMillis(105),
+                    ),
+                    Change::new(
+                        Fact::ModelClosed {
+                            attempt: summary_attempt,
+                            outcome: Outcome::Success,
+                            diagnostic: None,
+                            usage: ModelUsage {
+                                input_tokens: Some(100),
+                                output_tokens: Some(20),
+                                cache_read_tokens: None,
+                                cache_write_tokens: None,
+                                reasoning_tokens: None,
+                            },
+                            protocol: closure,
+                        },
+                        UnixMillis(106),
+                    ),
+                    Change::new(
+                        Fact::ModelCleanupObserved {
+                            attempt: summary_attempt,
+                            cleanup: OperationCleanup::Confirmed,
+                        },
+                        UnixMillis(107),
+                    ),
+                    Change::new(
+                        Fact::ContextCompacted {
+                            baseline: baseline.reference().clone(),
+                        },
+                        UnixMillis(108),
+                    ),
+                    Change::new(
+                        Fact::RunTerminated {
+                            terminal: Terminal::Completed,
+                            diagnostic: None,
+                        },
+                        UnixMillis(109),
+                    ),
+                ],
+                vec![
+                    empty,
+                    surface,
+                    source_capture,
+                    provenance,
+                    summary_req,
+                    baseline,
+                ],
+            )
+            .await
+            .unwrap();
+
+        let mut handoff_spec = view.spec.clone();
+        handoff_spec.trigger = Trigger::CheckpointHandoff { source: reader };
+        let handoff_input =
+            ContentBlob::json(&RunInput::CheckpointHandoff { source: reader }).unwrap();
+        handoff_spec.input = handoff_input.reference().clone();
+        let handoff_admission = Admission::new(handoff_spec, UnixMillis(110), vec![handoff_input]);
+        let handoff = handoff_admission.run();
+        fx.owner.durable.admit(handoff_admission).await.unwrap();
+        fx.finish_run(handoff, Terminal::Failed, 111).await;
+
+        let queue = fx.owner.durable.queue();
+        assert!(
+            queue
+                .consumed_worker_reports(baka.clone(), vec![(worker.clone(), run)])
+                .await
+                .unwrap()
+                .is_empty(),
+            "completed source with failed CheckpointHandoff successor is not consumed"
+        );
+        assert!(
+            queue
+                .orphaned_worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .await
+                .unwrap()
+                .is_empty(),
+            "tip failed CheckpointHandoff stays continuable before a later turn completes"
+        );
+
+        let later = fx.admit_run(&baka, 120).await;
+        fx.finish_run(later, Terminal::Completed, 121).await;
+        assert_eq!(
+            queue
+                .orphaned_worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .await
+                .unwrap(),
+            BTreeSet::from([run])
+        );
+        let active = fx.admit_run(&baka, 122).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        let retry = fx
+            .finish_and_admit_pending(&baka, active, 123, wake_request_id(&worker, run), 130)
+            .await;
+        fx.finish_run(retry, Terminal::Completed, 131).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn multi_chunk_final_reply_read_claims_failed_reader_and_truncated_oversized_reply_does_not()
+     {
+        use maka_agent_facts::{
+            accounting::{ModelEvidence, Outcome},
+            composition::{CompositionSurface, RequestComposition},
+            context::{ModelClosureProtocol, ModelPurpose, PreparedContextBreakdown},
+            durable::{ModelAttemptId, RequestSpec, StepId},
+            history_snapshot::RequestSource,
+            model::{ModelFinishReason, ModelPart, ModelUsage, TextKind},
+        };
+        use maka_plugin_core::operation::OperationCleanup;
+
+        async fn append_reply(fx: &WakeFixture, session: &str, run: RunId, body: String, at: i64) {
+            let claim = fx.owner.durable.claim(run).await.unwrap();
+            let view = fx.owner.durable.frontier(run).await.unwrap();
+            let cut = maka_agent_state::session_history::SessionHistory::new(
+                fx.owner.store.data_writer().unwrap(),
+                fx.owner.run_owner(),
+                session.to_owned(),
+            )
+            .capture()
+            .await
+            .unwrap();
+            let empty = ContentBlob::json(&serde_json::json!({})).unwrap();
+            let dummy = empty.reference().clone();
+            let source_capture = ContentBlob::json(&RequestSource {
+                cut: cut.clone(),
+                current: cut,
+                current_revision: view.revision,
+            })
+            .unwrap();
+            let provenance = ContentBlob::json(&serde_json::json!({
+                "resumeModel": null,
+                "compactionRequest": null,
+                "codexPreflight": null,
+                "routeIdentity": null,
+                "requestCompression": null,
+                "estimatedInputTokens": 50,
+                "breakdown": PreparedContextBreakdown::default(),
+                "modelContext": null,
+                "previousCheckpointId": null,
+            }))
+            .unwrap();
+            let step = StepId::new();
+            let attempt = ModelAttemptId::new();
+            let surface = ContentBlob::json(&CompositionSurface {
+                system_prompt: None,
+                tools: Vec::new(),
+                sources: Vec::new(),
+            })
+            .unwrap();
+            let req = ContentBlob::json(&RequestSpec {
+                schema_version: SCHEMA_VERSION,
+                step,
+                composition: RequestComposition {
+                    surface: surface.reference().clone(),
+                    dynamic_context: Vec::new(),
+                    tool_catalog_digest: dummy.digest.clone(),
+                    provider_options: None,
+                    max_output_tokens: None,
+                },
+                summary_repair_of: None,
+                required_tool_choice: false,
+                required_tool_fallback_of: None,
+                compaction_recovery: None,
+                source_capture: source_capture.reference().clone(),
+                source_digest: dummy.digest.clone(),
+                effective_source_digest: dummy.digest.clone(),
+                provenance: provenance.reference().clone(),
+                tool_contracts: None,
+                projection: None,
+                adjudications: Vec::new(),
+                steering: Vec::new(),
+                request: dummy.clone(),
+                protocol: "maka.agent.native.model/v1".into(),
+                protocol_version: 1,
+                recovery_contract: dummy.clone(),
+                request_contents: vec![dummy.clone()],
+                accounting: ModelEvidence {
+                    binding: ModelBinding {
+                        host_root_id: None,
+                        connection_id: fx.connection_id.clone(),
+                        connection_slug: "wake-fixture".into(),
+                        model: TEST_MODEL.into(),
+                    },
+                    model_id: TEST_MODEL.into(),
+                    purpose: ModelPurpose::Main,
+                    quote: None,
+                },
+            })
+            .unwrap();
+            let closure = serde_json::to_value(&ModelClosureProtocol {
+                model_time_ms: Some(10),
+                finish_reason: ModelFinishReason::Stop,
+                provider_options: None,
+                cache_read_reported: None,
+                response_id: None,
+                model: Some(TEST_MODEL.into()),
+                timestamp: None,
+                compaction: None,
+                summary: None,
+            })
+            .unwrap();
+            fx.owner
+                .durable
+                .append(
+                    &claim,
+                    (&view).into(),
+                    vec![
+                        Change::new(
+                            Fact::StepPrepared {
+                                step,
+                                request: req.reference().clone(),
+                                adjudications: Vec::new(),
+                            },
+                            UnixMillis(at),
+                        ),
+                        Change::new(
+                            Fact::ModelAttemptPrepared { attempt, step },
+                            UnixMillis(at + 1),
+                        ),
+                        Change::new(
+                            Fact::ModelAttemptAdmitted {
+                                attempt,
+                                upstream: serde_json::json!({}),
+                            },
+                            UnixMillis(at + 2),
+                        ),
+                        Change::new(
+                            Fact::ModelObserved {
+                                attempt,
+                                index: 0,
+                                part: ModelPart::Text {
+                                    text_kind: TextKind::Text,
+                                    text: body.into(),
+                                    provider_options: None,
+                                },
+                                continuation: None,
+                            },
+                            UnixMillis(at + 3),
+                        ),
+                        Change::new(
+                            Fact::ModelClosed {
+                                attempt,
+                                outcome: Outcome::Success,
+                                diagnostic: None,
+                                usage: ModelUsage {
+                                    input_tokens: Some(50),
+                                    output_tokens: Some(500),
+                                    cache_read_tokens: None,
+                                    cache_write_tokens: None,
+                                    reasoning_tokens: None,
+                                },
+                                protocol: closure,
+                            },
+                            UnixMillis(at + 4),
+                        ),
+                        Change::new(
+                            Fact::ModelCleanupObserved {
+                                attempt,
+                                cleanup: OperationCleanup::Confirmed,
+                            },
+                            UnixMillis(at + 5),
+                        ),
+                    ],
+                    vec![empty, surface, source_capture, provenance, req],
+                )
+                .await
+                .unwrap();
+        }
+
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+
+        // 1. 48 KiB final reply splits into 2 history chunks (>32 KiB) and is fully covered.
+        let worker = fx.session_id("multi_chunk_reply");
+        fx.create_worker_from(&baka, &worker, "Long reply", Some(&baka))
+            .await;
+        fx.watch_worker(&worker, None).await;
+
+        let runs = fx.owner.runs.state().await;
+        let run = fx.admit_run(&worker, 100).await;
+        let long_reply = format!(
+            "HEAD-MARKER
+{}
+TAIL-MARKER",
+            "a".repeat(48 * 1024)
+        );
+        append_reply(&fx, &worker, run, long_reply, 101).await;
+        fx.finish_run(run, Terminal::Completed, 110).await;
+        let comp_id = finished_run_identity(&worker, run);
+        let reader = fx
+            .admit_queued_message(&baka, &comp_id, &format!("m_{comp_id}"), 112)
+            .await;
+        drop(runs);
+        fx.owner
+            .baka
+            .mark_completion(&worker, run, true, Some(Terminal::Completed))
+            .await
+            .unwrap();
+        fx.finish_run(reader, Terminal::Failed, 113).await;
+
+        let claim = fx.claimed_run(&baka, 120).await;
+        let (_lease, scope) = fx.agent_scope(&baka, claim.run()).await;
+        let rendered = fx
+            .owner
+            .render_session_resource_snapshot(&worker, None, None, &scope)
+            .await
+            .unwrap();
+        assert!(rendered.markdown.contains("HEAD-MARKER"));
+        assert!(rendered.markdown.contains("TAIL-MARKER"));
+        assert_eq!(rendered.terminal_run, Some(run));
+
+        fx.owner
+            .claim_completion_on_resource_read(&worker, run, &scope)
+            .await
+            .unwrap();
+        fx.finish_run(claim.run(), Terminal::Completed, 121).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+
+        // 2. Oversized (>192 KiB, >6 history pages) final reply is not covered from offset 0 -> no claim.
+        let huge_worker = fx.session_id("oversized_reply");
+        fx.create_worker_from(&baka, &huge_worker, "Huge reply", Some(&baka))
+            .await;
+        fx.watch_worker(&huge_worker, None).await;
+        let huge_run = fx.admit_run(&huge_worker, 200).await;
+        append_reply(&fx, &huge_worker, huge_run, "b".repeat(220 * 1024), 201).await;
+        fx.finish_run(huge_run, Terminal::Completed, 210).await;
+
+        let claim2 = fx.claimed_run(&baka, 220).await;
+        let (_lease2, scope2) = fx.agent_scope(&baka, claim2.run()).await;
+        let huge_rendered = fx
+            .owner
+            .render_session_resource_snapshot(&huge_worker, None, None, &scope2)
+            .await
+            .unwrap();
+        assert_eq!(huge_rendered.terminal_run, None);
+
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn archived_remote_member_with_failed_reviewing_does_not_enqueue_retry() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let member = maka_agent_api::contract::WorkMemberRef {
+            root_id: "c".repeat(64),
+            session_id: fx.session_id("remote_archived_reviewing"),
+        };
+        let worker = member.qualified_id();
+        let binding = Uuid::new_v4();
+        fx.owner
+            .begin_remote_creation(&baka, &member.root_id, binding, WorkMode::Delegated)
+            .await
+            .unwrap();
+        fx.owner
+            .register_remote_creation(
+                &baka,
+                binding,
+                maka_agent_api::contract::cross_root::WorkSnapshot {
+                    member: WorkMember {
+                        root_id: member.root_id.clone(),
+                        session_id: member.session_id.clone(),
+                        title: "Archived remote".into(),
+                        adopted: false,
+                        archived: false,
+                        working: false,
+                        waiting: false,
+                        failed: false,
+                        preview: None,
+                        updated_at: now(),
+                    },
+                    output_sequence: 0,
+                    run: None,
+                    terminal: None,
+                    summary: None,
+                    interaction: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let review_run = RunId::new();
+        let wake = wake_request_id(&worker, review_run);
+        let runs = fx.owner.runs.state().await;
+        let reader = fx
+            .admit_queued_message(&baka, &wake.0, &format!("m_{}", wake.0), 100)
+            .await;
+        fx.finish_run(reader, Terminal::Failed, 101).await;
+        drop(runs);
+
+        let key = watch_key(&worker);
+        let (rev, watch) = fx.owner.baka.read::<Watch>(&key).await.unwrap();
+        let mut watch = watch.unwrap();
+        watch.reviewing.insert(review_run, Terminal::Completed);
+        let snapshot = &mut watch.remote.as_mut().unwrap().snapshot;
+        snapshot.run = Some(review_run);
+        snapshot.terminal = Some(Terminal::Completed);
+        snapshot.member.archived = true;
+        fx.owner
+            .baka
+            .storage
+            .batch(vec![Baka::mutation(key, rev, &watch).unwrap()])
+            .await
+            .unwrap();
+
+        let later = fx.admit_run(&baka, 105).await;
+        fx.finish_run(later, Terminal::Completed, 106).await;
+
+        let queue = fx.owner.durable.queue();
+        assert_eq!(
+            queue
+                .orphaned_worker_reports(
+                    baka.clone(),
+                    vec![(worker.clone(), review_run)],
+                    BTreeSet::new()
+                )
+                .await
+                .unwrap(),
+            BTreeSet::from([review_run])
+        );
+        let rev_before = queue.revision(baka.clone()).await.unwrap();
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(
+            queue.revision(baka.clone()).await.unwrap(),
+            rev_before,
+            "archived remote member must not enqueue a stale retry"
+        );
+        assert!(
+            queue
+                .entry(baka, RequestId(finished_run_identity(&worker, review_run)))
+                .await
+                .unwrap()
+                .is_none()
         );
 
         drop(gate);

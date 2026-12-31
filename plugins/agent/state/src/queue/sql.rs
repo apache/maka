@@ -1475,7 +1475,8 @@ SELECT
         ELSE 0
     END)
     AND SUM(CASE
-        WHEN a.terminal = json_quote('completed') THEN 1
+        WHEN a.terminal = json_quote('completed')
+         AND NOT EXISTS(SELECT 1 FROM agent_continuation_successors WHERE source_run=r.run) THEN 1
         WHEN EXISTS(
             SELECT 1 FROM agent_queue_items h
             WHERE h.session=?1 AND h.interrupted_run=r.run

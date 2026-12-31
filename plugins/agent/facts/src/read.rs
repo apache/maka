@@ -193,6 +193,11 @@ impl ReadInput {
             || path.is_empty()
             || path.starts_with(PREFIX)
             || (compact && crate::archive::ToolResultAddress::parse(&path).is_err())
+            || (head
+                && !matches!(
+                    ResourceAddress::parse(&path),
+                    Ok(Some(ResourceAddress::Session { .. }))
+                ))
             || url.fragment().is_some()
         {
             return Err(invalid());

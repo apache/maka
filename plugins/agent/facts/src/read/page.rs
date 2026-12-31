@@ -359,7 +359,12 @@ pub struct TextPageScan<'a> {
 
 impl ReadRequest {
     fn cursor(&self, position: usize, digest: &str) -> String {
-        let head = if self.complete_from_start && self.compact_body_bytes.is_none() {
+        let head = if self.complete_from_start
+            && self.compact_body_bytes.is_none()
+            && matches!(
+                super::ResourceAddress::parse(&self.path),
+                Ok(Some(super::ResourceAddress::Session { .. }))
+            ) {
             "&head=1"
         } else {
             ""
@@ -1130,5 +1135,66 @@ mod incremental_tests {
             .unwrap();
         scan.push("short text\n");
         assert_eq!(scan.finish(true).unwrap_err(), ReadError::InvalidPosition);
+    }
+
+    #[test]
+    fn head_cursor_marker_is_scoped_to_local_session_resources() {
+        let content = "line 0 payload\nline 1 payload\nline 2 payload\n".repeat(4);
+
+        let file_req = ReadInput {
+            path: "notes.md".into(),
+            offset: None,
+            limit: None,
+        }
+        .resolve()
+        .unwrap();
+        let file_next = file_req
+            .page_with_budget(&content, 120)
+            .unwrap()
+            .next
+            .expect("file read should paginate");
+        assert!(
+            !file_next.path.contains("&head=1"),
+            "ordinary file cursor must stay free of session-only head marker: {}",
+            file_next.path
+        );
+
+        let misplaced = ReadInput {
+            path: format!("{}&head=1", file_next.path),
+            offset: None,
+            limit: None,
+        }
+        .resolve();
+        assert_eq!(misplaced.err(), Some(ReadError::InvalidContinuation));
+
+        let session_req = ReadInput {
+            path: "maka://session/w1".into(),
+            offset: None,
+            limit: None,
+        }
+        .resolve()
+        .unwrap();
+        let session_next = session_req
+            .page_with_budget(&content, 120)
+            .unwrap()
+            .next
+            .expect("session read should paginate");
+        assert!(session_next.path.contains("&head=1"));
+        assert!(session_next.resolve().unwrap().started_at_head());
+
+        let session_offset_req = ReadInput {
+            path: "maka://session/w1".into(),
+            offset: Some(1),
+            limit: None,
+        }
+        .resolve()
+        .unwrap();
+        let session_offset_next = session_offset_req
+            .page_with_budget(&content, 120)
+            .unwrap()
+            .next
+            .expect("offset session read should paginate");
+        assert!(!session_offset_next.path.contains("&head=1"));
+        assert!(!session_offset_next.resolve().unwrap().started_at_head());
     }
 }
