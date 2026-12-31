@@ -33,11 +33,20 @@ import {
 } from '../../state/hostPool';
 import {
   appearancePreference,
+  dictationLanguagePreference,
   hapticsEnabled,
+  hapticSelection,
   saveAppearancePreference,
+  saveDictationLanguagePreference,
   saveHapticsEnabled,
   type AppearancePreference,
+  type DictationLanguagePreference,
 } from '../../state/preferences';
+import { SUPPORTED_LOCALES } from '../../../../../../packages/plugin-sdk/src/index.js';
+import {
+  buildDictationLanguageOptions,
+  isDictationLanguagePreference,
+} from '../../state/dictationPolicy';
 import {
   connectionCatalog,
   modelConnectionLabels,
@@ -72,6 +81,13 @@ function appearanceLabel(pref: AppearancePreference): string {
     default:
       return tr('System');
   }
+}
+
+const DICTATION_LANGUAGE_OPTIONS = buildDictationLanguageOptions(SUPPORTED_LOCALES);
+
+function dictationLanguageLabel(pref: DictationLanguagePreference): string {
+  if (pref === 'auto') return tr('Automatic');
+  return DICTATION_LANGUAGE_OPTIONS.find((option) => option.id === pref)?.label ?? tr('Automatic');
 }
 
 const DOMAIN_ORDER = [
@@ -160,6 +176,24 @@ export function SettingsRootScreen(props: {
     ];
   };
 
+  const dictationLanguageMenuItems = (): MenuButtonItem[] => {
+    const current = dictationLanguagePreference();
+    return [
+      {
+        id: 'auto',
+        label: tr('Automatic'),
+        checked: current === 'auto',
+        singleSelection: true,
+      },
+      ...DICTATION_LANGUAGE_OPTIONS.map((option) => ({
+        id: option.id,
+        label: option.label,
+        checked: current === option.id,
+        singleSelection: true,
+      })),
+    ];
+  };
+
   return (
     <NavPage
       style={{ flex: 1 }}
@@ -229,7 +263,7 @@ export function SettingsRootScreen(props: {
             />
           </InsetGroup>
 
-          <InsetGroup header={tr('This iPhone')}>
+          <InsetGroup header={platform.os === 'ios' ? tr('This iPhone') : tr('This Device')}>
             <If when={platform.os === 'ios'}>
               <GroupRow
                 leading={
@@ -254,6 +288,30 @@ export function SettingsRootScreen(props: {
                 }
                 title={tr('Language')}
                 value={currentLanguageDisplayName()}
+                chevron
+                divider
+              />
+            </MenuButton>
+
+            <MenuButton
+              accessibilityLabel={tr('Dictation Language')}
+              title={tr('Dictation Language')}
+              items={dictationLanguageMenuItems()}
+              onSelect={({ id }) => {
+                if (isDictationLanguagePreference(id, SUPPORTED_LOCALES)) {
+                  const previous = dictationLanguagePreference();
+                  void saveDictationLanguagePreference(id).then(() => {
+                    hapticSelection(previous, id);
+                  });
+                }
+              }}
+            >
+              <GroupRow
+                leading={
+                  <IconBadge name="mic" background={token('warning')} size={28} iconSize={16} />
+                }
+                title={tr('Dictation Language')}
+                value={dictationLanguageLabel(dictationLanguagePreference())}
                 chevron
                 divider
               />

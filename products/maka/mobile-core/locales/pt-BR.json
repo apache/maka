@@ -1449,5 +1449,15 @@
   "Mute notifications": "Silenciar notificações",
   "Muted": "Mudo",
   "{count} unread": "{count} não lidas",
-  "No models were discovered from this endpoint. You can add a model manually.": "Nenhum modelo foi descoberto automaticamente neste endpoint. Você pode adicionar um modelo manualmente."
+  "No models were discovered from this endpoint. You can add a model manually.": "Nenhum modelo foi descoberto automaticamente neste endpoint. Você pode adicionar um modelo manualmente.",
+  "This Device": "Este dispositivo",
+  "Dictation Language": "Idioma do ditado",
+  "Polishing dictation…": "Aprimorando ditado…",
+  "Allow microphone access in Android Settings to dictate.": "Permita o acesso ao microfone nas Configurações do Android para ditar.",
+  "Offline speech pack is not downloaded. Download this language in iOS Settings.": "O pacote de voz offline não foi baixado. Baixe este idioma nos Ajustes do iOS.",
+  "Offline speech pack is not downloaded. Download this language in Android speech settings.": "O pacote de voz offline não foi baixado. Baixe este idioma nas configurações de voz do Android.",
+  "This language is not supported for on-device dictation. Try switching Dictation Language in Settings.": "Este idioma não é compatível com o ditado no dispositivo. Tente mudar o idioma do ditado em Configurações.",
+  "Network error during dictation. Check your connection or download the offline speech pack.": "Erro de rede durante o ditado. Verifique sua conexão ou baixe o pacote de voz offline.",
+  "Speech recognition service is unavailable on this device. Install or enable a system speech service.": "O serviço de reconhecimento de voz não está disponível neste dispositivo. Instale ou ative um serviço de voz do sistema.",
+  "Speech recognition service is busy. Try again in a moment.": "O serviço de reconhecimento de voz está ocupado. Tente novamente em instantes."
 }

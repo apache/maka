@@ -1449,5 +1449,15 @@
   "Mute notifications": "通知をミュート",
   "Muted": "ミュート中",
   "{count} unread": "{count} 件の未読",
-  "No models were discovered from this endpoint. You can add a model manually.": "このエンドポイントからモデルは自動取得されませんでした。手動でモデルを追加できます。"
+  "No models were discovered from this endpoint. You can add a model manually.": "このエンドポイントからモデルは自動取得されませんでした。手動でモデルを追加できます。",
+  "This Device": "このデバイス",
+  "Dictation Language": "音声入力の言語",
+  "Polishing dictation…": "音声入力を整えています…",
+  "Allow microphone access in Android Settings to dictate.": "音声入力を使うには、Android の設定でマイクへのアクセスを許可してください。",
+  "Offline speech pack is not downloaded. Download this language in iOS Settings.": "オフライン音声パックが未ダウンロードです。iOS の設定でこの言語をダウンロードしてください。",
+  "Offline speech pack is not downloaded. Download this language in Android speech settings.": "オフライン音声パックが未ダウンロードです。Android の音声設定でこの言語をダウンロードしてください。",
+  "This language is not supported for on-device dictation. Try switching Dictation Language in Settings.": "この言語はオンデバイス音声入力に対応していません。設定で音声入力の言語を切り替えてください。",
+  "Network error during dictation. Check your connection or download the offline speech pack.": "音声入力中にネットワークエラーが発生しました。接続を確認するか、オフライン音声パックをダウンロードしてください。",
+  "Speech recognition service is unavailable on this device. Install or enable a system speech service.": "このデバイスでは音声認識サービスを利用できません。システムの音声サービスをインストールまたは有効にしてください。",
+  "Speech recognition service is busy. Try again in a moment.": "音声認識サービスが混み合っています。しばらくしてからもう一度お試しください。"
 }

@@ -1449,5 +1449,15 @@
   "Mute notifications": "訊息免打擾",
   "Muted": "已靜音",
   "{count} unread": "{count} 則未讀",
-  "No models were discovered from this endpoint. You can add a model manually.": "未從此端點自動偵測到模型，可手動新增模型。"
+  "No models were discovered from this endpoint. You can add a model manually.": "未從此端點自動偵測到模型，可手動新增模型。",
+  "This Device": "此裝置",
+  "Dictation Language": "聽寫語言",
+  "Polishing dictation…": "正在潤飾聽寫…",
+  "Allow microphone access in Android Settings to dictate.": "請在 Android 設定中允許取用麥克風以使用聽寫。",
+  "Offline speech pack is not downloaded. Download this language in iOS Settings.": "尚未下載離線語音套件。請在 iOS「設定」中下載此語言。",
+  "Offline speech pack is not downloaded. Download this language in Android speech settings.": "尚未下載離線語音套件。請在 Android 語音設定中下載此語言。",
+  "This language is not supported for on-device dictation. Try switching Dictation Language in Settings.": "此語言不支援裝置端聽寫，請嘗試在設定中切換聽寫語言。",
+  "Network error during dictation. Check your connection or download the offline speech pack.": "聽寫時發生網路錯誤，請檢查連線或下載離線語音套件。",
+  "Speech recognition service is unavailable on this device. Install or enable a system speech service.": "此裝置上的語音辨識服務無法使用，請安裝或啟用系統語音服務。",
+  "Speech recognition service is busy. Try again in a moment.": "語音辨識服務忙碌中，請稍後再試。"
 }
