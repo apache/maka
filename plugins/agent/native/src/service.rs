@@ -1243,15 +1243,24 @@ impl Handler for Agent {
             }),
             "watchDesktopOverlay" => json_rpc(&mut args, |owner, input, context| async move {
                 let _: DesktopOverlayRead = decode(input)?;
+                let mut moves = owner.desktop_moves();
                 let mut changes = owner.desktop_overlay_changes();
+                let mut state = changes.borrow_and_update().clone();
                 loop {
-                    let state = changes.borrow_and_update().clone();
                     context.emit(encode(state)?).await?;
-                    tokio::select! {
+                    state = tokio::select! {
                         biased;
                         _ = context.scope().cancellation.cancelled() => return Err("baka_observation_cancelled".into()),
-                        result = changes.changed() => result.map_err(|_| "baka_observation_closed")?,
-                    }
+                        result = changes.changed() => {
+                            result.map_err(|_| "baka_observation_closed")?;
+                            changes.borrow_and_update().clone()
+                        }
+                        result = moves.changed() => {
+                            result.map_err(|_| "baka_observation_closed")?;
+                            let (seq, destination) = *moves.borrow_and_update();
+                            DesktopOverlayState::Moved { seq, destination }
+                        }
+                    };
                 }
             }),
             "watchBakaOutbox" => json_rpc(&mut args, |owner, input, context| async move {

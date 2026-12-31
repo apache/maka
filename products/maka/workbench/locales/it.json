@@ -274,6 +274,7 @@
   "Authentication value prefix (optional)": "Prefisso del valore di autenticazione (facoltativo)",
   "Auto self-signed HTTPS": "HTTPS autofirmato automatico",
   "Auto-detect LAN IP": "Rileva automaticamente IP LAN",
+  "Auto-position": "Posizionamento automatico",
   "Automatic": "Automatico",
   "Automatic HTTPS (self-signed)": "HTTPS automatico (autofirmato)",
   "Automatic HTTPS with a self-signed certificate managed in state directory.": "HTTPS automatico con certificato autofirmato gestito nella directory di stato.",

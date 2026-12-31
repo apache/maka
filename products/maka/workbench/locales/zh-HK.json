@@ -44,6 +44,7 @@
   "Arguments": "參數",
   "Authenticated via environment token": "已透過環境變數令牌驗證",
   "Authenticated via personal token": "已透過已存個人令牌驗證（加密憑據庫）",
+  "Auto-position": "自動移開",
   "Automation local time": "本地日期和時間",
   "Available packages": "可用軟件包",
   "Awaiting form": "等待填寫表格",

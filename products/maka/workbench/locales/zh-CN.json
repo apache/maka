@@ -274,6 +274,7 @@
   "Authentication value prefix (optional)": "认证值前缀（选填）",
   "Auto self-signed HTTPS": "自动自签 HTTPS",
   "Auto-detect LAN IP": "自动检测局域网 IP",
+  "Auto-position": "自动避让",
   "Automatic": "自动",
   "Automatic HTTPS (self-signed)": "自动 HTTPS（自签名证书）",
   "Automatic HTTPS with a self-signed certificate managed in state directory.": "自动在状态目录生成并管理自签名 HTTPS 证书。",

@@ -21,6 +21,12 @@ import { host } from 'nsh';
 
 export type DesktopRect = { x: number; y: number; width: number; height: number };
 
+export type WindowBounds = DesktopRect & { display?: string };
+
+export function cursorPosition() {
+  return host.call<{ x: number; y: number }>('desktop.cursorPosition');
+}
+
 export function windowBounds() {
-  return host.call<DesktopRect[] | null>('desktop.windowBounds');
+  return host.call<WindowBounds[] | null>('desktop.windowBounds');
 }

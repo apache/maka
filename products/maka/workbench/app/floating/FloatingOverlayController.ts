@@ -19,7 +19,7 @@
 
 import type { FloatingSessionInput } from '../../../../../packages/plugin-sdk/src/workbench-views.js';
 import type { Output } from '../host';
-import type { DesktopRect } from './windowBounds';
+import type { DesktopRect, WindowBounds } from './windowBounds';
 
 export type OverlayState = Output<'agent', 'watchDesktopOverlay'>;
 export type Shown = Extract<OverlayState, { kind: 'shown' }>;
@@ -77,13 +77,13 @@ export function resourceSessions(
 
 type Point = { x: number; y: number };
 type Bounds = { origin: Point; size: { width: number; height: number } };
-type Screen = { id: string; visibleBounds: Bounds; cutouts: Bounds[] };
+type Screen = { id: string; bounds: Bounds; visibleBounds: Bounds; cutouts: Bounds[] };
 export type Pin = { display: string; x: number; y: number };
 export type Layout = {
   capsule: DesktopRect;
   panel: DesktopRect;
   display: string;
-  movedAt: number;
+  movedAt: number | undefined;
   bottom: number;
 };
 
@@ -121,25 +121,92 @@ export function pinAt(point: Point, screens: Screen[]): Pin {
   };
 }
 
-export function solveOverlay(input: {
+type Moved = Extract<OverlayState, { kind: 'moved' }>;
+const anchors = {
+  top_left: { x: 0, y: 0 },
+  top_center: { x: 0.5, y: 0 },
+  top_right: { x: 1, y: 0 },
+  left: { x: 0, y: 0.5 },
+  center: { x: 0.5, y: 0.5 },
+  right: { x: 1, y: 0.5 },
+  bottom_left: { x: 0, y: 1 },
+  bottom_center: { x: 0.5, y: 1 },
+  bottom_right: { x: 1, y: 1 },
+};
+
+type CapsuleGeometry = {
   screens: Screen[];
-  windows: DesktopRect[];
-  placement?: Shown['placement'];
-  previous?: Layout;
-  pin: Pin | null;
-  now: number;
   dictating: boolean;
-  realtime?: 'ready' | 'call';
+  realtime?: 'ready' | 'call' | undefined;
   canHide?: boolean;
-}): Layout {
+};
+
+export function desktopMover(
+  geometry: () => CapsuleGeometry,
+  cursorPosition: () => Promise<Point>,
+  windowBounds: () => Promise<WindowBounds[] | null>,
+  apply: (state: { pin: Pin | null; temporarilyHidden: false }) => void,
+) {
+  let lastSeq = 0;
+  return async ({ seq, destination }: Moved) => {
+    if (seq <= lastSeq) return;
+    lastSeq = seq;
+    let center: Point | { cursor: Point };
+    if ('position' in destination) {
+      const { position } = destination;
+      if (position === 'auto') {
+        apply({ pin: null, temporarilyHidden: false });
+        return;
+      }
+      center = position === 'cursor' ? { cursor: await cursorPosition() } : anchors[position];
+    } else {
+      center = destination;
+    }
+    const windows = 'cursor' in center ? [] : await windowBounds();
+    const input = geometry();
+    const next = solveOverlay({
+      ...input,
+      center,
+      windows: windows ?? [],
+      pin: null,
+      now: Date.now(),
+    });
+    apply({ pin: pinAt(next.capsule, input.screens), temporarilyHidden: false });
+  };
+}
+
+export function clearPlacementCooldown(layout: Layout | undefined) {
+  return layout?.movedAt === undefined ? layout : { ...layout, movedAt: undefined };
+}
+
+export function solveOverlay(
+  input: CapsuleGeometry & {
+    center?: Point | { cursor: Point };
+    windows: WindowBounds[];
+    placement?: Shown['placement'];
+    previous?: Layout;
+    pin: Pin | null;
+    now: number;
+  },
+): Layout {
   const { screens, windows, pin, previous, now, placement } = input;
   const pinned = screens.find((d) => d.id === pin?.display);
-  const cooling = previous && now - previous.movedAt < 1600;
+  const center = input.center;
+  const cursor = center && 'cursor' in center ? center.cursor : undefined;
+  const pointed =
+    cursor &&
+    screens.find(({ bounds }) => {
+      const { x, y, width, height } = rect(bounds);
+      return cursor.x >= x && cursor.x < x + width && cursor.y >= y && cursor.y < y + height;
+    });
+  const cooling = previous?.movedAt !== undefined && now - previous.movedAt < 1600;
   const active = windows[0];
   const heldScreen = cooling ? screens.find((d) => d.id === previous.display) : undefined;
   const display =
+    pointed ??
     pinned ??
     heldScreen ??
+    screens.find((screen) => screen.id === active?.display) ??
     (active
       ? screens.reduce((a, b) =>
           overlap(rect(a.visibleBounds), active) >= overlap(rect(b.visibleBounds), active) ? a : b,
@@ -166,7 +233,7 @@ export function solveOverlay(input: {
   const height = input.dictating ? 112 : headerHeight;
   const panelWidth = Math.min(364, right - left);
   const fitX = (x: number, w: number) => Math.round(Math.max(left, Math.min(x, right - w)));
-  const layout = (point: Point, movedAt: number): Layout => {
+  const layout = (point: Point, movedAt?: number): Layout => {
     const x = fitX(point.x, width);
     const y = Math.round(Math.max(top, Math.min(point.y, bottom - height)));
     const below = bottom - y - height;
@@ -186,7 +253,17 @@ export function solveOverlay(input: {
       },
     };
   };
-  if (pin && pinned) return layout({ x: area.x + pin.x, y: area.y + pin.y }, now);
+  if (center) {
+    const point =
+      'cursor' in center
+        ? center.cursor
+        : {
+            x: area.x + area.width * center.x,
+            y: area.y + area.height * center.y,
+          };
+    return layout({ x: point.x - width / 2, y: point.y - height / 2 });
+  }
+  if (pin && pinned) return layout({ x: area.x + pin.x, y: area.y + pin.y });
   const clear = (l: Layout) => !cutouts.some((c) => overlap(l.capsule, c) || overlap(l.panel, c));
   if (cooling && previous.display === display.id) {
     const held = layout(previous.capsule, previous.movedAt);

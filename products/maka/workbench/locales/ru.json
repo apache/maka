@@ -274,6 +274,7 @@
   "Authentication value prefix (optional)": "Префикс значения аутентификации (необязательно)",
   "Auto self-signed HTTPS": "Автоматический самоподписанный HTTPS",
   "Auto-detect LAN IP": "Автоопределение LAN IP",
+  "Auto-position": "Автоматическое размещение",
   "Automatic": "Автоматически",
   "Automatic HTTPS (self-signed)": "Автоматический HTTPS (самоподписанный)",
   "Automatic HTTPS with a self-signed certificate managed in state directory.": "Автоматический HTTPS с самоподписанным сертификатом в каталоге состояния.",
