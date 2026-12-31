@@ -21,235 +21,113 @@
 
 [English](full-duplex-floating-baka.md)
 
-全双工悬浮 Baka 将 **Baka**（Maka 的常驻个人协调 Agent，整体分层参见[系统架构](../ARCHITECTURE.zh-CN.md)）延伸到 Maka 主窗口之外的桌面环境。平时它以不抢占键盘焦点的悬浮胶囊停靠在屏幕边缘；发起语音通话仅让桌面悬浮胶囊保持可见，内容面板展开仍依赖存在活跃浮层请求（由 `attention === 'expand'` 或用户操作触发），在同一个窗口内以半透明玻璃展示决策选择卡、生成式视图或实时 Agent 对话，不打断前台应用输入，也不遮挡底层内容。
+**Baka** 是 Maka 的常驻个人协调 Agent，负责在多个对话与后台任务之间追踪目标、分配工作并汇总进展（见[架构总览](../ARCHITECTURE.zh-CN.md)）。悬浮 Baka 将这位协调者延伸到 Maka 主窗口之外，以一个独立的半透明**桌面悬浮胶囊**常驻屏幕边缘，提供低延迟实时语音、屏幕协同与快捷文字/听写入口，同时与主窗口内的 Baka 对话共享同一套身份、记忆与完整历史。
 
-## 1. 设计目标与三条架构底线
+## 1. 系统边界与核心不变量
 
-整套实现守住三条不可妥协的底线：
+桌面运行时的职责清晰拆分为两个进程边界：
 
-1. **在用户眼里只有一个 Baka**：挂断实时语音通话后后台 worker 继续运行，关闭浮窗后对话状态完整保留，把全双工后端在 MiniCPM-o、OpenAI Live、OpenAI Realtime 与 Gemini Live 之间切换时，依然共享同一份人格、个人记忆、工作项进度与持久历史。
-2. **两个时钟循环，一套状态真源**：实时媒体循环与秒到小时级持久化、幂等的编排循环分开运行。本机采音/播音与语音插话（barge-in）打断按 20 ms 音频帧响应，上行媒体节拍则按各后端要求运行（MiniCPM-o 5.5 每攒满 1 秒音频发一个 unit，底层采屏 500 ms，实时 JPEG 编码节拍 1 秒）。所有持久状态、工具权限、审批回执与对话历史全部归属 `plugins/agent` 中现有的 Baka 对话，不造第二套记忆或第二套消息系统。
-3. **零打扰与零额外配置负担**：浮层默认不抢占键盘焦点、非交互区自动透传鼠标事件、连续采屏时自动排除自身浮窗以杜绝视觉自激反馈循环（防止视觉模型拍到自身浮窗并反复响应）、用户手动拖过的位置绝对优先，且无需额外配置任何“摘要专用模型”。
+- **桌面客户端**（原生运行时与桌面界面）：负责贴近操作系统的硬件 I/O 与窗口交互，包括双工音频采集与播放、屏幕采集、桌面窗口几何读取、物理输入急停、全局快捷键与悬浮胶囊浮窗。
+- **Maka Host**（常驻后台服务进程）：负责 SQLite 对话持久化、模型连接与凭证托管、工具权限与安全审批、上下文装配以及 Agent 编排。Baka 主对话既可直接调用大模型 API，也可以挂接外部 Agent 执行器（如独立的编码 Agent 运行时）。
 
 ```mermaid
 flowchart LR
-    subgraph Desktop["桌面客户端 (macOS / Windows)"]
-        Audio["platform/audio-duplex\n(VoiceProcessingIO / Windows Audio Session API (WASAPI) 声学回声消除)"]
-        Screen["desktop-shell/screen_capture\n(ScreenCaptureKit / Windows Graphics Capture, 排除自身浮窗)"]
-        Stop["computer-use/physical_stop\n(PhysicalStopMonitor)"]
-        Runner["desktop-shell/realtime\n(语音活动检测, 播放游标, 帧泵)"]
-        UI["workbench/app/floating\n(单窗融合玻璃 baka-capsule + voice_relay 预览条)"]
-        Audio --> Runner
-        Screen --> Runner
-        Stop --> Runner
-        Runner <--> UI
-    end
+  subgraph Client["桌面客户端（硬件 I/O 与浮层）"]
+    Audio["统一双工音频引擎"]
+    Screen["防自激屏幕采集"]
+    Guard["物理输入急停守卫"]
+    Overlay["悬浮胶囊与全局快捷键"]
+  end
 
-    subgraph Host["Maka Host (plugins/agent)"]
-        RPC["Agent RPC\nrealtimeCall / realtimePush\nwatchDesktopOverlay / bakaOutbox"]
-        Driver["owner/realtime/{stream,driver,connection}\n(通话 Run + 三层预算上下文投影)"]
-        Adapters["model/duplex/RealtimeModelAdapter\n(MiniCPM-o 5.5 函数调用 / OpenAI / Gemini)"]
-        Baka["Baka 对话与 SQLite RootStore\n(0127_realtime_calls.sql, BakaOutbox,\nDesktopOverlayState, DelegateToMainModel)"]
-        RPC <--> Driver
-        Driver <--> Adapters
-        Driver <--> Baka
-    end
+  subgraph Host["Maka Host（状态、策略与编排）"]
+    Driver["实时通话驱动"]
+    Adapters["四套实时协议适配器"]
+    Conn["Connections 与网络策略"]
+    Session["Baka 主对话与工具路由"]
+    Store["SQLite 事件库"]
+  end
 
-    Runner <-->|"Subscription + Push"| RPC
-    UI <-->|"浮层 / 外发流 / 消息提交"| RPC
+  Upstream["实时模型服务端"]
+
+  Audio <-->|"双工音频流与播音回执"| Driver
+  Screen -->|"降采样屏幕帧"| Driver
+  Guard -->|"物理 Esc 中断"| Driver
+  Overlay <-->|"浮层状态、移动指令与快捷输入"| Session
+  Driver <--> Adapters
+  Adapters <--> Conn
+  Conn <--> Upstream
+  Driver <-->|"上下文、定稿记录与工具委派"| Session
+  Session <--> Store
 ```
 
-## 2. 三个核心原语与真相归属
+整套架构围绕三条核心不变量展开：
 
-系统只保留三个边界清晰的核心原语：
+1. **单一身份，单一事实源**：一次实时通话是既有 Baka 对话内的一次长生命周期执行，而不是独立的机器人或第二份历史库。挂断通话不会中止后台任务，收起浮窗不会丢失对话状态，切换实时协议仍保留同一份记忆与历史。存储层保证同一个 Baka 对话同时最多存在一路本地实时通话；定稿语音与工具结果直接落入主对话事件流，非空通话在主窗口中折叠为单张按需加载的通话记录卡，不干扰未读状态。
+2. **双时钟环解耦**：端侧音频采播、语音打断与物理急停在帧级延迟内就地响应，与 Host 侧耗时数秒到数小时的工具执行和后台编排完全解耦。
+3. **无打扰桌面共存**：悬浮胶囊默认不抢占键盘焦点，非交互区域鼠标穿透，实时屏幕共享默认排除自身浮窗，并始终尊重用户手动摆放与物理输入接管。
 
-| 核心原语 | 归属层与主要模块 | 职责与真相归属 |
-| :--- | :--- | :--- |
-| **1. Baka 对话与通话 Run** | Maka Host (`plugins/agent/facts`, `state`, `native/src/owner/realtime*`) | **唯一业务真源。** 每次全双工实时通话都是现有 Baka 对话内一个带 `Trigger::Realtime` 的长生命周期 `BackendSpec::Realtime { provider, model }` Run（持久落盘于 State Root 的 SQLite 事件存储 `RootStore`），直接继承 `ExecutionIdentity`、工作区权限沙箱、操作幂等性、`ToolSettlement`、`BakaOutbox`（Baka 面向用户发布的持久化外发消息流，含文本消息、决策选择卡与交接卡）与后台 worker 调度。 |
-| **2. 双工感官运行时与协议适配层** | 桌面客户端 (`platform/audio-duplex`, `desktop-shell/src/realtime*`, `desktop-shell/src/screen_capture*`, `computer-use/src/desktop/physical_stop.rs`) + Host 模型层 (`plugins/agent/model/src/duplex/`) | **可插拔的感官与协议边界。** 客户端贴近设备负责硬件声学回声消除（Acoustic Echo Cancellation，AEC）采音、带真实播放游标的可打断播音、本地语音活动检测（Voice Activity Detection，VAD）、防自激采屏与物理急停；Host 通过受控模型套接字驱动 `RealtimeModelAdapter`，将各家模型协议细节隔离在适配器内部。 |
-| **3. 单窗融合玻璃桌面浮层** | Host 瞬态状态 (`plugins/agent/native/src/owner/baka.rs`) + NSH 工作台 UI (`products/maka/workbench/app/floating/`) | **零内容副本的声明式投影层。** Host 仅在内存保存极薄的 `DesktopOverlayState` 指针 (`Hidden` 或 `Shown { target, attention, placement }`)，绝不复制消息或对话内容。客户端基于 NSH（Maka 的原生跨平台桌面 UI 运行时）在单个融合玻璃窗 (`baka-capsule`) 内复用 `BakaChoiceCard`、`BakaHandoffCard`、`SpecView` 与悬浮态 `SessionSurface`。 |
+## 2. 四套实时协议与 Connections 统一接入
 
-### 持久化与单活跃通话约束
+**Connections**（连接管理）是 Maka 集中维护已保存模型服务端地址与凭证的单一配置真源。建立实时通话时，四套平级实时协议（**OpenAI Live**、**OpenAI Realtime**、**Gemini Live**、**MiniCPM-o**）统一从 Host 侧已保存的连接读取目标地址与鉴权头，并与 Host 全局网络代理设置一并生效，不在 Baka 偏好设置里重复保存地址或密钥。连接与麦克风诊断仅在用户主动触发测试时执行，日常绝不发起后台探活连接。
 
-迁移脚本 `plugins/agent/state/migrations/0127_realtime_calls.sql` 为 `agent_runs` 增加 `realtime` 与 `utterance_count` 列，并建立部分唯一索引：
+| 协议 | 音频传输模式 | 视觉输入 | 工具与上下文机制 | 打断与定稿行为 |
+| :--- | :--- | :--- | :--- | :--- |
+| **OpenAI Live** | 连续音频流 | 仅语音 | 客户端委派（模型输出结构化意图，由 Host 执行并回传上下文） | 连续输入时钟配合本地端点检测；中途打断仅持久化已实际播出的前缀 |
+| **OpenAI Realtime** | 连续音频流 | 仅语音 | 原生工具调用；动态上下文经工具结果回传 | 优先服务端轮次检测（关闭时退回本地端点）；被打断的语音回复直接丢弃 |
+| **Gemini Live** | 连续音频流，静音期补静音帧维持服务端时钟 | 可选屏幕帧 | 原生工具调用；动态上下文经工具结果回传 | 流级播音确认；被打断的语音回复直接丢弃 |
+| **MiniCPM-o** | 定长 1 秒音频分片 | 仅音频或 omni 模式（每音频分片附带一帧画面） | 原生工具调用，支持独立上下文事件注入 | 分片级播音确认；中途打断仅持久化已实际播出的前缀 |
 
-```sql
-CREATE UNIQUE INDEX agent_active_call ON agent_runs(owner,session)
-    WHERE realtime=1 AND local=1 AND terminal IS NULL;
-```
+Host 通过一层轻薄的协议适配契约隔离底层差异：公共通话驱动统一负责生命周期、上下文注入、播音记账与工具分发，而各适配器显式声明自身真实能力（流式或分片音频、视觉模式、原生工具或委派模式、静音保活需求），不强行抹平协议语义差异。
 
-这从数据库层保证了同一个 Baka 对话最多只存在一个活跃的本地实时通话。通话记录与普通轮次事实共存于 `plugins/agent/facts/src/durable.rs`，以 `Fact::CallUtterance(CallUtterance)`、`Fact::CallToolAdmitted` 与 `Fact::CallToolSettled` 持久落盘。
+## 3. 共享上下文、真实播音定稿与工具分工
 
-### Host 通信契约
+### 基于真实播音的记录定稿
 
-`plugins/agent/api/src/contract.rs` 与 `contract/baka.rs` 通过四个方法打通桌面客户端与 Baka 对话：
+实时识别的中间字幕仅留在内存中用于界面展示，绝不写入数据库。用户侧语音转写与定稿按各协议自身能力处理：MiniCPM-o 不产出用户转写，Gemini Live 与 OpenAI Realtime 依赖服务端转写事件，OpenAI Live 则通过端侧连续音频时钟配合本地端点检测处理晚到或乱序转写。Baka 侧语音回复严格依据桌面音频引擎回报的真实扬声器播放进度定稿，确保入库记录只反映用户真正听到的内容，避免把未播放的缓冲音频记成既成事实。
 
-- `realtimeCall`（Subscription，`RealtimeStart` -> `RealtimeUpdate`）：开启一次全双工通话（当 `test: true` 时执行轻量联调与测麦握手），持续下推 `Ready`、`Audio`、`StopAudio`、`AwaitPlayout`、`Caption` 与 `Closed`。
-- `realtimePush`（Query，`RealtimePush { id, command: RealtimeCommand }`）：上行推送音视频帧（`Media { audio, jpeg, force_listen }`）、扬声器播放回报（`Playout`）、本地 VAD 语音端点（`UserEndpoint { through_ms }`）、前台打断（`Interrupt`）与挂断（`Hangup`）。
-- `watchDesktopOverlay`（Subscription，`DesktopOverlayRead` -> `DesktopOverlayState`）：订阅由 `ShowOnDesktop` / `HideFromDesktop` 驱动的瞬态桌面浮层指针变化。
-- `bakaOutbox`（Query，wire 协议使用 camelCase，支持可选 `callId`，对应 Rust 字段 `call_id`）：读取正式外发消息，并在展开 `VoiceCallCard` 时按 `bakaOutbox({ sessionId, callId, after, limit: 32 })` 分页懒加载已定稿的 `CallUtterance`。
+### 三层上下文投影与零等待建连
 
-## 3. 统一硬件 AEC 双工音频底座
+发起实时通话时，Host 按三层优先级从 Baka 主对话装配有界引导上下文：第一层优先保留置顶记忆、待决策事项与未完成任务；第二层为确定性历史摘要（历史过长时在后台异步生成摘要，同一对话不会重复启动摘要任务；挂接外部 Agent 执行器时静默退回纯规则裁剪，无需额外配置摘要模型）；第三层为近期原始对话。通话建连绝不等待后台摘要完成；同时保持系统提示与工具定义顺序稳定，保护主对话与实时模型两侧的提示前缀缓存命中。
 
-`platform/audio-duplex/`（`lib.rs`、`playout.rs`、`macos.rs`、`voice.m`、`wasapi.rs`）提供跨平台声学回声消除（AEC）采音与可打断播音能力，由全双工 Baka、群组音视频（`platform/room-media`）和听写（`products/maka/workbench/src/bindings/dictation.rs`）共用：
+### 分层工具路由与语音确认约束
 
-- **硬件 AEC 与优雅回退**：macOS 使用 `VoiceProcessingIO` AudioUnit；Windows 的 `wasapi.rs` 通过 Windows Audio Session API (WASAPI) 在音频端点存在 `AUDIO_EFFECT_TYPE_ACOUSTIC_ECHO_CANCELLATION` 效果且控制接口可用时开启硬件 AEC 并绑定输出端点（`IAcousticEchoCancellationControl`），若设备缺少硬件 AEC 效果或控制不可用，则回退到 WASAPI communications processing。该链路可显著抑制扬声器外放回声，但实际消回声效果仍取决于底层系统音频驱动能力。
-- **无锁环形缓冲与统一帧格式**：底层设备按 48 kHz 采样，统一抽取为 16 kHz 单声道 PCM16 帧（`SAMPLE_RATE = 16_000`，`FRAME_SAMPLES = 320`，每帧 20 ms）供上层消费。
-- **精确扬声器播放核算**：每次播音提交携带 `OutputStreamId`，播放环实时追踪硬件实际消费进度并回报 `PlayoutResult { range: PlayedAudioRange, completion: PlayoutCompletion }`（终态为 `Drained`、`Interrupted` 或 `DeviceFailed`）。打断时立即截断未播缓冲，无需等待网络往返。
+低延迟操作（操控悬浮窗、轻量查询及获授权的桌面操控）直接在实时通话内执行，复杂多步编排与后台任务管理则异步委派回同一个 Baka 主对话，避免阻塞语音通道。本地语音插话负责即时截断播音，而物理 `Esc` 会向 Host 发送独立的中断信号，用于急停当前执行及排队中的桌面操控。语音确认待决策卡片仅向产出用户转写的协议开放，且 Host 要求确认动作必须绑定当前有效通话中、晚于该决策卡发出的最近一次用户语音提交。
 
-## 4. 全双工协议抽象与协议映射
+## 4. 端侧音频、屏幕共享与桌面操控安全
 
-所有全双工后端在 `plugins/agent/model/src/duplex/mod.rs` 实现 `RealtimeModelAdapter`，由 `plugins/agent/native/src/owner/realtime/{connection,driver,stream}.rs` 通过受控模型套接字异步驱动。系统仅接入原生具备函数调用（Function Calling，FC）或客户端委派能力的全双工模型。
+### 统一双工音频底座
 
-### 适配器契约
+实时通话、按住听写与多人音视频房间共用同一套原生音频引擎，在 macOS 与 Windows 上使用平台原生语音处理与回声消除（AEC），支持免耳机外放通话。端侧帧级播音在检测到本地插话时立即截断，无需等待网络往返，并将真实播放完成或打断状态回报 Host。
 
-- **输入（`Input`）**：`open(Setup)`（模型名、系统提示词、固定工具列表与 `Bootstrap { pinned, digest, recent }`）、`push_media(Media)`、`append_context(Context)`（`Background`、`UserEndpoint`、`RollWindow`、`ToolResult`、`Thinking`、`Commentary`）、`report_playout(Playout)` 与 `close()`。
-- **输出（`Event`）**：`BakaAudio { bytes, output }`、`StopAudio`、`Transcript(TranscriptEvent::Updated | Finalized)`、`Action(ActionRequest::ToolCall | Delegation)`、`ActivityHint(Ready | Status | Rejected | AwaitPlayout | UnitStarted)` 与 `Closed(String)`。
-- **结构化能力表（`RealtimeCapabilities`）**：显式声明 `input_hz`、`output_hz`、`encoding`（`Audio::Float32 | Pcm16`）、`unit_samples`、`vision`（`RequiredJpegPerUnit | OptionalJpeg | None`）、`context`（`StandaloneEvent | Delegation | ToolResultOnly`）与 `silence_interval`。
+### 防自激且感知光标的实时屏幕共享
 
-### 四套全双工协议
+屏幕采集仅在用户明确授权后启动，在端侧完成降采样、帧去重与节流后再发往 Host。系统原生采屏层默认排除 Baka 自身悬浮窗，从源头杜绝视觉模型反复看到并响应自身界面的自激循环。实时屏幕共享流默认显示鼠标指针，并将指针位移纳入帧去重判断，让用户在静止画面上用鼠标指向目标也能即时触发刷新；与之相对，交互式区域截屏保持隐藏光标，保证截图画面干净。
 
-| 协议 | 默认模型 | 相对路径 | 音频输入和输出 | 视觉 | 动作 |
-| --- | --- | --- | --- | --- | --- |
-| OpenAI Live (`openai_live`) | `gpt-live-1.2` | `/live/sessions` | PCM16 24 kHz | 无 | `session.start`, `delegation` |
-| OpenAI Realtime (`openai_realtime`) | `gpt-realtime` | `/realtime?model=…` | PCM16 24 kHz | 无 | `session.update`, `function_call_output` |
-| Gemini Live (`gemini_live`) | `gemini-live-duplex-1` | `/interactions/live` | PCM16 16 / 24 kHz | `OptionalJpeg` | `ToolResultOnly` |
-| MiniCPM-o (`minicpm`) | `MiniCPM-o-5.5` | `/backend`, `/v1/realtime?model=…&mode=…` | Float32 16 / 24 kHz | `omni` / `audio` | `input.standalone_event`, `input.tool_result` |
+### 双重门控的桌面操控与物理急停
 
-OpenAI Realtime 由服务端 VAD 自动提交语音并生成回复。服务端关闭 VAD 时，本地 `UserEndpoint` 提交音频并请求回复。GA 和 Beta 音频共用播放确认，打断时取消当前回复。
+实时通话中的桌面自动化操作（模拟系统级键鼠输入）受双重门控约束：用户需在设置中先后开启屏幕访问与桌面操控开关，同时受当前 Baka 对话权限策略限制（例如只读模式禁止操控桌面，敏感操作仍须通过 Host 审批）。跨平台物理输入守卫持续监听真实硬件输入、过滤 Maka 自身合成的自动化事件，并支持在长通话中反复触发急停：按下 `Esc` 立即中断当前动作及后续排队动作，挂断通话则在音频收尾的同时立刻取消所有在途的 Host 桌面操作。
 
-### OpenAI Live 多轮 `UserEndpoint` 定稿
+## 5. 悬浮 Baka 胶囊与桌面交互
 
-在 `products/maka/desktop-shell/src/realtime.rs` 中，`Capture::measure` 维护单调递增的连续输入时钟（`through_ms`）与基于均方根（RMS）能量的本地 VAD（触发阈值 `rms >= 0.018` 连续 2 帧，保持 8 帧）。在 `ContextSupport::Delegation` 后端上，当本地检测到用户发言停顿时，客户端发送 `Context::UserEndpoint { through_ms }`。由于服务端转写增量可能略晚于桌面 VAD 边界到达，`OpenAiLive` 会记录 `user_through_ms`，在下一轮增量跨越该时间点时先将晚到的前缀按边界定稿再开启新语句，保证多轮转写与委派文本严格对齐。
+### 单窗融合胶囊与桌面展示控制
 
-### 外部本机 MiniCPM-o 5.5 服务端联调要求
+用户可按需选择「仅桌面浮窗」模式（用于快捷打字、语音输入与推送面板），或开启「实时互动」模式进行实时通话与屏幕协同。悬浮 Baka 采用单个不抢焦的半透明浮窗实现：空闲时收起为紧凑胶囊，仅当 Baka 主动推送需要关注的条目（消息、决策选择卡、任务交接卡、交互式生成视图或实时对话）或用户手动点开时，才展开为内容面板；Baka 也可主动隐藏浮窗而不改动对话历史。面板外非交互区域保持鼠标穿透，键盘焦点仅在文本编辑时按需获取，不打断用户前台输入法组合。
 
-以下三项属于外部本机 MiniCPM-o 5.5 服务（默认 `127.0.0.1:19095`）的联调前置要求，不在 Maka 仓库内实现：
+### 自动避让、手动固定与 Baka 主动移动
 
-1. **静态前缀状态快照**：按 `(model, system, tools)` 缓存混合 attention + recurrent 状态，使二次建连与上下文窗口滚动可在毫秒级恢复。
-2. **纯内存媒体 prefill 与输出**：取消每个 unit 写临时 WAV/JPEG 磁盘文件，避免长通话磁盘膨胀。
-3. **FC 模式近端打断**：支持 FC 模式下通过 `force_listen` 立即打断播音，并在 omni 视频分支保留近端打断检测。
+默认情况下，胶囊读取桌面窗口几何信息，自动停靠屏幕边缘并避开前台窗口与屏幕刘海。用户拖拽胶囊后即无条件固定在目标位置；右键菜单提供「自动避让」选项，可一键清除固定并恢复自动停靠。Baka 也可在不打开或不改动面板内容的前提下主动移动胶囊：移动到鼠标光标处、九宫格屏幕锚点、当前屏幕归一化坐标或切回自动避让，复用同一套位置固定机制，让用户拖拽与 Agent 移动行为完全一致。
 
-## 5. 防半截转录、前缀缓存保卫与上下文投影
+### 临时隐藏、托盘恢复与自定义快捷键
 
-### 把最终定稿边界做成物理边界
+在实时互动待机态（无进行中的通话、听写或待展开推送）下，用户可通过次级隐藏按钮或右键菜单临时隐藏悬浮胶囊，并随时从系统托盘恢复，无需关闭实时互动能力；发起实时通话、按住听写或收到新的桌面展示与移动指令时会自动解除隐藏。快捷打字、按住说话与开关连麦三组快捷键均支持自定义配置，与全局快捷命令共享统一的跨快捷键冲突检测，修改后无需重启即时生效。
 
-实时识别中间态（`TranscriptEvent::Updated`）仅停留在内存（经 Host 瞬态转发给客户端渲染字幕），永远不写 SQLite。只有最终定稿（finalized）的语句才会作为 `CallUtterance { call_id, sequence, occurred_at, speaker, text, interrupted, outbox_ref }` 进入 Host 持久化：
+### 独立草稿槽、按住听写与浮窗语音输入
 
-- **用户侧**：按语音端点（`UserEndpoint`）或服务端最终转写事件定稿。
-- **Baka 侧**：严格以扬声器真实播放终态（`Played::Complete` 或 `Played::Interrupted { aligned_prefix }`）定稿。在 MiniCPM-o 5.5 与 OpenAI Live 上，中途被打断时仅将对齐可证实的已播前缀写入历史并标记 `interrupted = true`，绝不用原始采样数推算字数；在 Gemini Live 和 OpenAI Realtime 上，被打断的 Baka 转写直接丢弃，不生成 `interrupted = true` 语句。
-- **发生时间与提交序号分离**：后端提供 `start_ms` 时（OpenAI Live），`occurred_at` 按通话起点加 `start_ms` 计算；MiniCPM-o 5.5 与 Gemini Live 的 `start_ms` 为 `None`，此时 `occurred_at` 取 Host 定稿时间。所有后端统一由 `sequence` 记录 Host 提交顺序，避免工具先结算、最终转写晚到时的历史乱序。
+悬浮窗内的文字输入与浮窗面板语音输入共享独立草稿槽，绝不覆盖主窗口未发送草稿，也不切走主窗口当前对话。两条语音转文字路径各司其职：按住听写松手后直接将原始转写文本插入当前聚焦输入框；浮窗面板内的麦克风输入则同时预览原始听写与整理后草稿。在浮窗面板语音输入中，语义明确的低风险指令可在短暂且可取消的倒计时后自动发送，高风险或模糊指令须经用户明确确认；发送后支持撤回排队中的消息或停止正在执行的对话，口述补充会作为运行中纠偏指令追加。
 
-### 双侧前缀缓存保卫
+## 6. 关键工程取舍
 
-- **Baka 主对话侧（同时兼容原生 `BackendSpec::Model` 与外部 `BackendSpec::Executor`）**：系统提示词与工具定义在轮次间保持稳定，记忆快照除上下文压缩（Compaction，将较早对话历史折叠为摘要）边界外，在切换后端、记忆过期或策略变更时也会重新捕获；已定稿的 `CallUtterance` 与工具结算记录严格追加进当前 Run。`DelegateToMainModel` 在**同一个** Baka 对话内串行排队执行（绝不另开临时子对话），让主模型或外部执行器的前缀缓存持续命中。在主窗口对话流（`plugins/agent/conversations/ui/Conversation.tsx`）中，非空通话（`utterance_count > 0`）折叠为一张内联 `VoiceCallCard`（`products/maka/workbench/app/VoiceCallCard.tsx`），保持对话流简洁，也不推进正式消息的未读水位 `readThrough`。
-- **本机 MiniCPM-o 5.5 侧**：`session.init` 仅携带稳定的系统提示词与固定顺序的 `system.tools`，动态上下文与后台 worker 回报在 `session.created` 之后通过 `input.standalone_event` 增量追加。
-
-### 三层预算上下文投影（L0 / L1 / L2）与 `LiveDigestCache`
-
-全双工模型的上下文窗口远小于主文本模型，且音视频 token 消耗很快。`plugins/agent/native/src/owner/realtime/context.rs` 将持久对话状态按三层预算（下文称 L0、L1、L2，总上限占窗口的 3/4）投影为启动负载 `Bootstrap { pinned, digest, recent }`：
-
-1. **L0 置顶锚点（`pinned`，按 2,700 字节上限执行 `truncate`）**：未过期的置顶个人记忆、通话场景标签（固定为 `"voice call"`，由 `driver::open` 传入）、未决的 `BakaOpenChoice`（内含 `BakaChoicePrompt`）摘要以及活跃（非 `Done`）工作项。L0 优先于 L1/L2 分配，但在超过 2,700 字节时仍会按字符边界截断。
-2. **L1 结构化前情（`digest`，上限 7,200 字节）**：
-   - **平时零额外开销**：由 Host 用纯 Rust 确定性拼装最新上下文压缩摘要（或已持久化的 `LiveDigestCache`）、其后的 `BakaOutbox` 正式消息以及按 `occurred_at` 排序的非 outbox `CallUtterance`。预算够用时零次 LLM 调用。
-   - **单趟有界按需摘要折叠**：仅当待拼装前情超过 7,200 字节，**且** `PinCapture::Realtime` 解析出可用的原生 `BackendPreference::Model`（见 `plugins/agent/native/src/owner/send.rs`）时，在后台启动同对话同时仅运行一次的总结任务（single-flight，输出上限 800 token，保留已确认决策、未决选择卡与 worker ID），并原子更新 `LiveDigestCache { up_to_sequence, digest_text, outbox_through, session }`。
-   - **零建连等待、`RollWindow` 现状与安全降级**：发起通话从不等待后台总结，立即使用确定性投影建连；总结完成后更新 `LiveDigestCache` 供后续通话或上下文窗口滚动（`Context::RollWindow`）复用。当前 `Context::RollWindow` 已在 `RealtimeModelAdapter` 适配器层实现，生产通话实际接入的是建立通话时的 `Boundary::Open` 投影（`driver::open`）。当 Baka 使用外部 `BackendSpec::Executor` 或无可用原生模型时，`basis.model` 为 `None`，自动走确定性裁剪，绝不劫持外部执行器，也不要求额外配置摘要模型。
-3. **L2 近期高保真原文（`recent`）**：按时间倒序用最新几轮原文填满剩余预算，更早的溢出条目则截取尾部短片段补入 L1。
-
-## 6. 工具执行、防自批准安全边界与五种停止语义
-
-### 实时工具面与防自批准边界
-
-实时通话期间，实时工具目录（`plugins/agent/native/src/owner/realtime.rs`）取 `owner.baka.tools()`（剔除 `sleep`）与当前对话冻结工具目录的交集（例如 `ShowOnDesktop`、`HideFromDesktop`、`SendUser`、`DismissChoice`、`GroupWork`、`GetRuntimeSnapshot`），再追加 `voice_actions(&provider)`。实时模型**不**直接暴露单步桌面操控工具或 `SessionStop`，这类操作经 `DelegateToMainModel` 委派给主 Baka 对话执行；此外，`OpenAiLive` 走原生客户端委派（`delegation: { type: "client" }`），在 `session.start` 时不下发 `setup.tools`。
-
-`voice_actions(&provider)` 追加的两个语音动作为：
-
-- `DelegateToMainModel`：把复杂多步编排、桌面操控或指名停止 worker 排入当前 Baka 对话，不阻塞实时语音流。
-- `RespondBakaChoice`：通过语音直接确认选择卡，受**严格的防自批准不变量**保护：
-  1. 仅向具备权威用户转写的后端提供（对 `minicpm` 显式省略）。
-  2. `VoiceChoice.utterance_id` 在模型 JSON Schema 中被隐藏（`#[schemars(skip)]`）。
-  3. `plugins/agent/native/src/owner/realtime/driver.rs` 会直接拒绝模型试图自行传入的 `utteranceId`（返回 `unexpected_utterance_id`），而由 Host 驱动注入最新已提交 `CallSpeaker::User` 语句的 `FactId`，再由 `plugins/agent/native/src/owner/baka/choices.rs` 校验该证据后落盘。
-- 实时目录内直调的 Baka 工具复用当前通话的取消令牌，前台触发 `Interrupt` 时仅取消正在执行的前台工具。
-
-### 五种相互独立的停止语义
-
-| 用户动作 | 立即停止的对象 | 判定方 | 不受影响的对象 |
-| :--- | :--- | :--- | :--- |
-| **语音插话（barge-in）** | 立即停播扬声器（MiniCPM-o 5.5 与 OpenAI Live 按已播前缀以 `interrupted = true` 定稿，Gemini Live 直接丢弃被打断的 Baka 转写） | 适配器轮次判断 + 本地语音检测 | 前台工具、后台 worker |
-| **口头说“停 / 别点了”** | 阻止模型继续发起下一步前台动作 | 实时模型 | 后台 worker |
-| **物理打断（按 `Esc`）** | 通过 `RealtimeCommand::Interrupt` 立即停播并取消执行中的前台工具 | 客户端 `PhysicalStopMonitor::escapes`（普通键鼠操作不打断通话） | 后台 worker |
-| **点名停止某个任务** | 仅停止被点名的 worker | 实时模型经 `DelegateToMainModel` 委派主 Baka 对话调用指名 `SessionStop` | 其他 worker、当前通话 |
-| **挂断通话（胶囊通话按钮 / 快捷键）** | 仅结束当前 `BackendSpec::Realtime` Run，不会主动取消正在执行的前台工具（仅 `Interrupt` 会触发前台工具取消令牌） | 用户动作经 `live.toggle`（`RealtimeCommand::Hangup` -> `Input::Close`） | 后台 worker 继续运行，结果回到 `BakaOutbox` |
-
-### 跨平台物理急停（`PhysicalStopMonitor`）
-
-`platform/computer-use/src/desktop/physical_stop.rs` 在 macOS 与 Windows 上提供物理急停监听。实时通话期间，`desktop-shell/src/realtime.rs` 安装 `PhysicalStopMonitor::escapes`，因此只有按下 `Esc` 会触发 `RealtimeCommand::Interrupt`，日常移动鼠标或打字不会误打断通话：
-
-- **macOS**：通过 `CGEventTap` 监听物理键盘事件，并校验私有事件标记 `CUA_TAG`（`maka-cua`），把真实人工按键与 Maka 桌面操作自动化模块（Computer Use Agent，CUA）合成的事件准确区分开。
-- **Windows**：`WindowsEscapes` 封装底层 CUA Esc 钩子，并在每次按下 `Esc` 后自动重新挂起新的监听线程（因为底层 CUA 单次钩子触发一次 `Esc` 即停且无法在回调中 join 自身线程），从而支持在长通话中连续多次按 `Esc` 触发前台打断。
-
-## 7. 防自激连续采屏
-
-当用户在实时通话中开启“允许通话时看屏幕”开关，`products/maka/desktop-shell/src/screen_capture.rs`（`macos.rs`、`windows.rs`）与 `desktop-shell/src/realtime/screen.rs` 会在排除 Baka 自身浮窗的前提下安全采帧，避免视觉自激反馈循环：
-
-- **帧泵、编码节拍与静止过滤**：底层采屏按 500 ms 间隔（`screen_capture.rs` 中的 `INTERVAL`）采样，缩放到 `max_edge = 1280`，通过 `Changes` 帧差过滤器跳过无变化的静止画面，并在 `desktop-shell/src/realtime/screen.rs` 将实时 JPEG 编码节流到 1 秒（`Duration::from_secs(1)`）。
-- **macOS（ScreenCaptureKit `SCStream` + `SCContentFilter`）**：`screen_capture/macos.rs` 通过 `window_list::shareable` 与 ScreenCaptureKit `SCStream`、`SCContentFilter` 采帧，自动排除不可共享面板（`capture={false}`）及本应用新建浮窗。
-- **Windows（Windows Graphics Capture，WGC）**：`panels()` 仅在 Windows 编译（`realtime/screen.rs`），用于收集浮窗句柄传入 `exclude_windows`；`screen_capture/windows.rs` 在 WGC Direct3D11 回读前校验窗口已设置 `WDA_EXCLUDEFROMCAPTURE`（`capture={false}`），避开传统 `BitBlt` 拍到透明浮层的问题。
-- **只读窗口几何查询**：`products/maka/desktop-shell/src/window_list.rs` 提供可见窗口矩形查询，用于悬浮胶囊的确定性避让布局。
-
-## 8. 单窗融合玻璃浮层、按需获焦打字与 `voice_relay` 闭环
-
-### 单窗融合半透明玻璃悬浮 Baka
-
-桌面浮层将停靠胶囊顶栏与可展开内容面板合在**单个融合 NSH 面板窗口**（`capsuleWindowId = "baka-capsule"`）中，无需跨窗口同步位置与动画。该层由 `products/maka/workbench/app/floating/BakaCapsuleWindow.tsx`、`BakaFloatingPanel.tsx`、`FloatingOverlayController.ts` 与 `FloatingOutbox.tsx` 协同实现：
-
-- **零打扰窗口属性**：`kind="panel"`、`frame="none"`、`level="aboveDock"`、`workspaces="all"`、`activate={false}`、`capture={false}`、`pointerEvents="box-none"`、`closeOnEscape={false}`。
-- **同心圆角玻璃与亮暗自适应**：使用 `headerHeight = 56`、`glassRadius = 24`、`glassInset = 12` 与 `controlRadius = 12`（`glassRadius - glassInset`）。`BakaCapsule.tsx` 中的 `desktopGlass(active)` 自动适配亮暗双色主题，静息态保持通透可读，交互激活时加深背景遮罩以提升对比度，点击可直接命中内部控件。
-- **确定性布局与用户拖拽绝对优先**：`solveOverlay` 自动选择活跃显示器、避让刘海等 cutout 区域，并施加 1,600 ms 移动冷却防止频繁抖动；展开 308 ms、收起 232 ms（尊重系统降低动态效果设置）。一旦用户手动拖动过胶囊，坐标将持久化到 `maka.baka.desktop.pin`，此后始终优先尊重用户固定位置。
-- **全局单胶囊与五种实时状态**：当桌面浮层可见且存在活跃浮层请求（`shown() && request() !== null`）时，抑制主窗内重复胶囊，并将按住说话听写（`holdDictation.tsx`）集成到同一胶囊。通话中 `BakaCapsule.tsx` 的 `CallStatus` 清晰区分五态：`connecting`（连接中）、`listening`（5 柱实时声波电平）、`thinking`（思考中）、`speaking`（正在说话）与 `muted`（已静音）。
-
-### 按需获焦快捷打字
-
-在存在活跃浮层请求（`request() !== null`）且当前未处于听写状态时，平时偏好打字或在通话中途静音麦克风的用户可以直接在浮窗内回复，无需切回主窗口：
-
-- 浮窗在常规展示下保持 `focusable={false}`，前台应用的键盘焦点与输入法组合态（IME）完全不受影响。
-- 点击底部快捷输入框、按下快捷打字快捷键（固定键位 `mod+alt+shift+b`，macOS 显示为 `⌘⌥⇧B`），或在选择卡点击补充说明时，窗口瞬时切为 `focusable={true}` 并聚焦 `baka-capsule`。
-- 按 `Enter` 发送或 `Esc` 取消后调用 `release()`，立即关闭可聚焦标志并归还前台键盘焦点，退回非激活透明浮窗。
-
-### `voice_relay` 双槽草稿隔离与两层预览条
-
-`voice_relay` 是浮窗专用的独立草稿槽，使在浮窗内向某个打开的对话（`DesktopTarget::Session`）口述或速记发送消息时，与主窗口当前选中的对话和手打草稿完全解耦：
-
-- **双槽草稿隔离**：`products/maka/workbench/src/bindings.rs` 通过显式 `draft_slot` 参数隔离不同视图的草稿。主窗口固定使用 `"composer"`，浮窗 `RelayBar.tsx` 则绑定 `host.session(sessionId, 'voice_relay')`（底层由 `products/maka/client/src/journal.rs` 独立持久化）。浮窗提交走标准用户发送事务，保留真实用户身份，绝不覆盖主窗口草稿，也不会改变主窗口的选中对话。
-- **两层预览条与受控自动发送**（`products/maka/workbench/app/floating/voiceRelay.ts`、`RelayBar.tsx`、`relayJournal.ts`）：
-  - 同时展示原始速记（`raw`）与整理后草稿（`text`）。
-  - 符合 `canAutoSend` 的完整、低风险只读指令进入 **1,500 ms** 倒计时后原子发送，发后提供 **2,000 ms** 撤销/停下窗口（`stopRelay`），口述补充则经 `steerSelection`（`delivery: "steer"`）追加引导。
-  - 存在歧义、不完整或带副作用的指令将 `deadline` 设为 `null`，暂停自动发送并等待显式确认。
-
-## 9. 「Baka 实时互动」设置页与主窗口 `VoiceCallCard`
-
-### 设置页（`BakaRealtimeSettings.tsx`）
-
-`products/maka/workbench/app/BakaRealtimeSettings.tsx` 与 `bakaRealtime.ts` 将相关开关收口在「Baka 实时互动」单分区中，本地配置持久化于 `maka.baka.realtime`：
-
-- **模式切换**：`仅桌面浮窗`（快捷打字与按住听写）与 `实时互动` 两段切换。
-- 四套协议共用连接选择和模型 ID 输入框。通过 `realtimeConnections` 查询可用连接，端点、凭证和代理均由 Connections 管理。打开设置不会建立 WebSocket。点击「测试连接与麦克风」才会发起握手并显示延迟和麦克风电平。
-- 开启「允许通话时看屏幕」后，可按 Baka 对话的权限开启「允许通话时操控桌面」。按 Esc 可中断操作。「快捷打字」「按住说话」和「开关连麦」支持修改快捷键并检查冲突。
-
-### 主窗口 `VoiceCallCard`
-
-`products/maka/workbench/app/VoiceCallCard.tsx` 直接渲染在 `plugins/agent/conversations/ui/Conversation.tsx` 的 Baka 对话流列宽内。空通话（`utterance_count == 0`）不生成通话卡；非空通话折叠为一张单层轻量卡片，展示语句条数并在通话结束后（`endedAt != null`）以等宽数字展示时长，点击展开时通过 `bakaOutbox({ sessionId, callId, after, limit: 32 })` 分页懒加载已定稿的 `CallUtterance`。
-
-## 10. 核心模块索引
-
-| 领域 | 关键代码路径 |
-| :--- | :--- |
-| **双工音频（AEC 与播音游标）** | `platform/audio-duplex/src/{lib,playout,macos,wasapi}.rs`、`platform/audio-duplex/src/voice.m` |
-| **跨平台物理急停** | `platform/computer-use/src/desktop/physical_stop.rs` |
-| **防自激采屏与窗口几何** | `products/maka/desktop-shell/src/screen_capture.rs`、`screen_capture/{macos,windows}.rs`、`window_list.rs` |
-| **桌面实时设备运行时** | `products/maka/desktop-shell/src/realtime.rs`、`realtime/{playback,screen}.rs`、`products/maka/workbench/src/bindings/realtime.rs` |
-| **Host 契约与持久事实** | `plugins/agent/api/src/contract.rs`、`contract/baka.rs`、`plugins/agent/facts/src/{duplex,durable}.rs`、`plugins/agent/state/migrations/0127_realtime_calls.sql` |
-| **Host 实时编排与上下文投影** | `plugins/agent/native/src/owner/realtime.rs`、`realtime/{connection,context,driver,stream}.rs`、`owner/baka.rs`、`owner/baka/choices.rs`、`owner/send.rs` |
-| **全双工协议适配器** | `plugins/agent/model/src/duplex/{mod,minicpm_omni_fc,openai_live,openai_realtime,gemini_live}.rs` |
-| **单窗融合浮层与 `voice_relay`** | `products/maka/workbench/app/floating/{BakaCapsuleWindow,BakaFloatingPanel,FloatingOutbox,RelayBar}.tsx`、`floating/{FloatingOverlayController,voiceRelay,relayJournal,watchFloating,windowBounds}.ts` |
-| **胶囊五态、设置页与通话卡** | `products/maka/workbench/app/{BakaCapsule,BakaRealtimeSettings,VoiceCallCard}.tsx`、`app/bakaRealtime.ts`、`plugins/agent/conversations/ui/{Conversation,SessionSurface}.tsx` |
+- **硬件 I/O 放端侧，状态与权限归 Host**：平台原生 AEC、零往返插话截断、原生采屏自排除与物理 `Esc` 急停强依赖本地操作系统能力与毫秒级响应；而将凭证、网络策略、SQLite 历史与审批门控收口在 Host，可在桌面端、终端与远端客户端之间维持唯一的安全与持久化权威。
+- **显式声明协议能力，不强造脆弱的统一封装**：四套实时协议在音频分片、视觉送帧、服务端时钟推进与工具/委派模型上存在本质差异。通过结构化能力声明让公共通话驱动按真实契约协作，远比在适配层伪造一致语义更可靠、更易维护。
+- **语音快环与主对话编排解耦但记忆同源**：让实时通道专注低延迟视听与轻量直连操作，把重编排异步交回同一个 Baka 主对话，既守住了自然对话的响应速度，又不割裂记忆、审批流与前缀缓存。
+- **仅在实时共享中呈现光标并参与去重**：实时通话时把鼠标指针纳入画面与帧变化判定，让“你看我指的这里”在静止屏幕上稳定生效；交互式区域截屏则保持无光标，兼顾通话指向性与静态截图观感。
