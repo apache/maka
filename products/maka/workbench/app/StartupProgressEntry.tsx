@@ -150,7 +150,7 @@ function StartupProgressEntry() {
       restoreBounds
     >
       <View
-        windowDrag
+        desktop={{ windowDrag: true }}
         style={{
           flex: 1,
           minHeight: 0,

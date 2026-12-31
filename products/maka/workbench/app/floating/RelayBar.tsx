@@ -379,6 +379,7 @@ export function RelayBar(props: {
         <If when={(!props.editor || reviewing() || checking()) && phase() === 'idle'}>
           <Button
             emphasis="bare"
+            surface="floating"
             disabled={busy()}
             accessibilityLabel={tr('Quick reply')}
             tooltip={
@@ -395,7 +396,14 @@ export function RelayBar(props: {
                 reviewing.set(false);
               } else props.edit();
             }}
-            style={{ flex: 1, alignItems: 'flex-start', paddingHorizontal: 4, paddingVertical: 6 }}
+            style={{
+              flex: 1,
+              flexDirection: 'column',
+              alignItems: 'flex-start',
+              justifyContent: 'center',
+              paddingHorizontal: 4,
+              paddingVertical: 6,
+            }}
           >
             <Text
               style={{
@@ -419,7 +427,7 @@ export function RelayBar(props: {
             <Action icon="close" label={tr('Dismiss')} press={cancel} />
           </If>
           <If when={state().kind === 'sent'}>
-            <Button emphasis="bare" disabled={stopping()} onPress={relay.stop}>
+            <Button emphasis="bare" surface="floating" disabled={stopping()} onPress={relay.stop}>
               <Text style={{ ...bodyStyle(), color: fgText() }}>{label()}</Text>
             </Button>
           </If>

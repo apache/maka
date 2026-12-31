@@ -217,6 +217,9 @@ export function ImageThumbnail(props: {
                 overflow: 'hidden',
               }
             : {
+                flexDirection: 'column',
+                alignItems: 'flex-start',
+                justifyContent: 'flex-start',
                 alignSelf: 'flex-start',
                 maxWidth: '100%',
                 backgroundColor: useResolvedTheme().surfaces.group.background,

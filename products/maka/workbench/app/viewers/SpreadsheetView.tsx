@@ -123,7 +123,6 @@ export function SpreadsheetView(props: {
   actions?: JSX.Element;
   ask: SelectionAsk;
 }) {
-  const terminal = platform.idiom === 'terminal';
   let lastInitial = untracked(props.initial);
   const frozen = untracked(props.ask.question.snapshot)?.page;
   const active = signal(

@@ -432,7 +432,9 @@ export function MarkdownImageView(props: {
           style={{
             padding: 0,
             maxWidth: '100%',
+            flexDirection: 'column',
             alignItems: 'flex-start',
+            justifyContent: 'flex-start',
             backgroundColor: 'transparent',
           }}
           focusStyle={resolveFocusRingStyle(useResolvedTheme())}

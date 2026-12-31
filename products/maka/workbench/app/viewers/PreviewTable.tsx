@@ -35,10 +35,12 @@ import {
 import { tr } from '../locale';
 import type { TableAskController } from './TableAsk';
 
-function dataTableStyles(theme: ResolvedTheme): DataTableStyles {
+export function dataTableStyles(theme: ResolvedTheme): DataTableStyles {
   const c = theme.colors;
   const fg = theme.surfaces.inline.foregrounds;
-  const selectedBg = theme.surfaces.inline.states.selected;
+  // Keep selection/hover overlays translucent on desktop so DataTable's multi-cell
+  // selectionFill layer never paints an opaque cover over non-active cell text.
+  const selectedBg = theme.states.selected;
   if (theme.terminal) {
     return {
       root: {
@@ -109,7 +111,7 @@ function dataTableStyles(theme: ResolvedTheme): DataTableStyles {
       backgroundColor: withAlpha(fg.text, 0.025),
     },
     rowHover: {
-      backgroundColor: theme.surfaces.inline.states.hover,
+      backgroundColor: theme.states.hover,
     },
     rowSelected: {
       backgroundColor: selectedBg,

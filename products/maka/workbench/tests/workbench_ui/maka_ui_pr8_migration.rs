@@ -17,13 +17,13 @@
  * under the License.
  */
 
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 use nsh_core::{
-    Size,
+    EventKind, EventPayload, Size, ViewKind,
     element::Instance,
     platform::{Environment, Idiom, Os},
-    prelude::px,
+    prelude::{DevicePixels, px},
 };
 
 #[nsh_core::element::class]
@@ -147,4 +147,182 @@ fn pr8_wave4_migrated_surfaces_render_cleanly_in_terminal_idiom() {
         .unwrap();
     app.wait_for("text:architecture-walkthrough.mp4").unwrap();
     app.wait_for("text:Mac Studio (Remote)").unwrap();
+
+    // Terminal mode: PreviewTable selectionFill is opaque solid raised color and RelayBar Action radius is 0.
+    app.press("id:pr8-tab-r1").unwrap();
+    app.wait_for("id:pr8-r1-root").unwrap();
+    app.wait_for("label:Cancel").unwrap();
+    let cancel_style = app.screen().view_style("label:Cancel").unwrap().unwrap();
+    assert_eq!(
+        cancel_style.corner_radii,
+        [px(0.0); 4],
+        "RelayBar Action button must use 0 borderRadius in terminal idiom"
+    );
+    let fill_probe = app
+        .screen()
+        .match_texts("id:pr8-table-fill-probe")
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let hex = fill_probe.strip_prefix("tableFill:").unwrap();
+    assert!(
+        hex.len() == 7 || hex.ends_with("ff"),
+        "Terminal PreviewTable selectionFill should be opaque solid fill, got {hex}"
+    );
+}
+
+#[test]
+fn pr8_wave4_r1_real_layout_and_surface_invariants_hold_in_desktop() {
+    let mut app = start_pr8_migration_fixture(Idiom::Desktop);
+    app.wait_for("id:pr8-migration-root").unwrap();
+
+    // 1. TokenCount compact quiet button stays left-aligned and never stretches across the 248px sidebar
+    let token_btn = app
+        .screen()
+        .layout("label:Context tokens: 124.6k · Show exact token count")
+        .unwrap()
+        .unwrap();
+    assert!(
+        token_btn.bounds.size.width < px(120.0),
+        "TokenCount button must stay compact, got {:?}",
+        token_btn.bounds
+    );
+
+    // 2. Switch to Table & Media R1 real components view
+    app.press("id:pr8-tab-r1").unwrap();
+    app.wait_for("id:pr8-r1-root").unwrap();
+
+    // 3. PreviewTable desktop selectionFill must be translucent (8-digit hex with alpha < 0xff)
+    //    so multi-cell range highlight never paints an opaque cover over non-active cell text.
+    let fill_probe = app
+        .screen()
+        .match_texts("id:pr8-table-fill-probe")
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let hex = fill_probe.strip_prefix("tableFill:").unwrap();
+    assert_eq!(
+        hex.len(),
+        9,
+        "Desktop PreviewTable selectionFill must carry an alpha channel (#rrggbbaa), got {hex}"
+    );
+    let alpha = u8::from_str_radix(&hex[7..9], 16).unwrap();
+    assert!(
+        alpha > 0 && alpha < 0xff,
+        "Desktop PreviewTable selectionFill must be translucent (0 < alpha < 255), got {hex} (alpha={alpha})"
+    );
+
+    // 4. Load both ImageThumbnail (!small) and MarkdownImageView (flow="block") real images
+    app.wait_until("both R1 images mounted", Duration::from_secs(3), |screen| {
+        screen
+            .layout_nodes()
+            .iter()
+            .filter(|n| n.kind == ViewKind::Image)
+            .count()
+            >= 2
+    })
+    .unwrap();
+    let image_ids: Vec<_> = app
+        .screen()
+        .layout_nodes()
+        .iter()
+        .filter(|n| n.kind == ViewKind::Image)
+        .map(|n| n.id)
+        .collect();
+    let control = app.engine().control();
+    for id in image_ids {
+        control.dispatch_event(
+            id,
+            EventKind::Load,
+            EventPayload::Image(Size::new(DevicePixels(180), DevicePixels(90))),
+        );
+    }
+    app.wait_for("text:Open image · 180 × 90").unwrap();
+
+    // 5. ImageThumbnail (!small): caption stacks VERTICALLY above the image (not side-by-side)
+    let caption = app
+        .screen()
+        .layout("text:Open image · 180 × 90")
+        .unwrap()
+        .unwrap();
+    let thumb_box = app
+        .screen()
+        .layout("id:r1-image-thumb-box")
+        .unwrap()
+        .unwrap();
+    let thumb_img = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| {
+            n.kind == ViewKind::Image
+                && n.bounds.origin.x >= thumb_box.bounds.origin.x - px(1.0)
+                && n.bounds.origin.x
+                    < thumb_box.bounds.origin.x + thumb_box.bounds.size.width + px(1.0)
+        })
+        .expect("ImageThumbnail image node");
+    assert!(
+        caption.bounds.origin.y + caption.bounds.size.height <= thumb_img.bounds.origin.y + px(2.0),
+        "ImageThumbnail (!small) caption {:?} must stack vertically above image {:?}",
+        caption.bounds,
+        thumb_img.bounds
+    );
+
+    // 6. MarkdownImageView (flow="block"): stays flush-left inside wide container (not centered)
+    let md_box = app
+        .screen()
+        .layout("id:r1-markdown-image-box")
+        .unwrap()
+        .unwrap();
+    let md_img = app
+        .screen()
+        .layout("role:image[Wave 4 block image]")
+        .unwrap()
+        .unwrap();
+    assert!(
+        md_box.bounds.size.width > px(300.0),
+        "MarkdownImage container should be wide, got {:?}",
+        md_box.bounds
+    );
+    assert!(
+        (md_img.bounds.origin.x.0 - md_box.bounds.origin.x.0).abs() <= 4.0,
+        "MarkdownImageView block image {:?} must align flush-left to container {:?}",
+        md_img.bounds,
+        md_box.bounds
+    );
+
+    // 7. RelayBar: Quick reply label stays flush-left inside flex-1 bare button, and Action keeps Desktop radius > 0
+    app.wait_for("label:Quick reply").unwrap();
+    let relay_btn = app.screen().layout("label:Quick reply").unwrap().unwrap();
+    let relay_text = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| {
+            n.kind == ViewKind::Text
+                && n.bounds.origin.x >= relay_btn.bounds.origin.x - px(1.0)
+                && n.bounds.origin.x < relay_btn.bounds.origin.x + relay_btn.bounds.size.width
+                && n.bounds.origin.y >= relay_btn.bounds.origin.y - px(1.0)
+                && n.bounds.origin.y < relay_btn.bounds.origin.y + relay_btn.bounds.size.height
+        })
+        .expect("RelayBar Quick reply inner text node");
+    assert!(
+        relay_btn.bounds.size.width > px(250.0),
+        "RelayBar Quick reply button should span bar width, got {:?}",
+        relay_btn.bounds
+    );
+    assert!(
+        relay_text.bounds.origin.x.0 - relay_btn.bounds.origin.x.0 <= 16.0,
+        "RelayBar Quick reply text {:?} must stay flush-left inside button {:?}",
+        relay_text.bounds,
+        relay_btn.bounds
+    );
+    let cancel_style = app.screen().view_style("label:Cancel").unwrap().unwrap();
+    assert!(
+        cancel_style.corner_radii[0] > px(0.0),
+        "RelayBar Action button should keep rounded radius on Desktop, got {:?}",
+        cancel_style.corner_radii
+    );
 }

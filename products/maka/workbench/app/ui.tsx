@@ -61,7 +61,6 @@ import {
   alphaHex,
   DEFAULT_PALETTE_DARK,
   DEFAULT_PALETTE_LIGHT,
-  defaultPaletteColors,
   FONT_SIZES,
   FONT_WEIGHTS,
   layeredColor,

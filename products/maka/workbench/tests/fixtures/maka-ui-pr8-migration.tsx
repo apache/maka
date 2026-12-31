@@ -48,18 +48,24 @@ import type { UiToolkit } from '../../../../../packages/plugin-sdk/src/workbench
 import { CompactionDivider, NoteDivider } from '../../app/CompactionDivider';
 import { ConversationFindBar } from '../../app/ConversationFindBar';
 import { FileDropHint } from '../../app/FileDropHint';
+import type { DataTableColumn, DataTableRef } from 'nsh/base';
+import { RelayBar } from '../../app/floating/RelayBar';
 import { Icon, isIconName } from '../../app/Icon';
+import { ImageThumbnail } from '../../app/ImageThumbnail';
+import { MarkdownImageView } from '../../app/MarkdownImage';
 import { MirrorBrowser } from '../../app/MirrorBrowser';
 import { SidebarFoldRow, SidebarSectionChevron } from '../../app/SidebarFoldRow';
 import { TerminalFindBar } from '../../app/TerminalFindBar';
 import { TokenCount } from '../../app/TokenCount';
 import { DocxDocumentView, type DocxFileView } from '../../app/viewers/DocxDocumentView';
 import { MediaViewer } from '../../app/viewers/MediaViewer';
+import { dataTableStyles, PreviewTable } from '../../app/viewers/PreviewTable';
 import {
   createSelectionQuestion,
   SelectionQuestionGuard,
   type SelectionAsk,
 } from '../../app/viewers/SelectionAsk';
+import type { TableAskController } from '../../app/viewers/TableAsk';
 import { HostProvider, type Host } from '../../app/host';
 
 type ThemePresetId = 'light' | 'dark' | 'paper-mixed' | 'high-contrast';
@@ -168,15 +174,116 @@ const SAMPLE_DOCX: DocxFileView = {
   ].join('\n'),
 };
 
+// Crisp 180x90 RGBA PNG data URL for real ImageThumbnail & MarkdownImageView layout verification.
+const SAMPLE_PNG_DATA_URL =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAALQAAABaCAYAAAARg3zAAAACCklEQVR4nO3bsU0DURRFQfdFM9RCC9RAKbREgIRAIiDBgL1eif3nTfBDj/ZJN/Q53T28vHte5Z3++wM8b8/3Nej7p9dN7/H57fNt/T2Hs4ezy6CPdhRnrnPzoI94FGeuc9Ogj3oUZ66zedBHPooz19k06KMfxZnrXD3oFY7izHWuGvQqR3HmOhcPeqWjOHOdiwa92lGcuc6fg17xKM5c59dBr3oUZ67z46BXPooz1zk76NWP4sx1vg26cBRnrnN20KsfxZnr7PZ/6CMdxZnr7DrooxzFmesoVjgpR7HCSTmKFU7KUaxwUo5ihZNyFCuclKNY4aQcxQon5ShWOClHscJJOYoVTspRrHBSjmKFk3IUK5yUo1jhpBzFCiflKFY4KUexwkk5ihVOylGscFKOYoWTchQrnJSjWOGkHMUKJ+UoVjgpR7HCSTmKFU7KUaxwUo5ihZNyFCuclKNY4aQcxQon5ShWOClHscJJOYoVTspRrHBSjmKFk3IUK5yUo1jhpBzFCiflKFY4KUexwkk5ihVOylGscFKOYoWTchQrnJSjWOGkHMUKJ+UoVjgpR7HCSTmKFU7KUaxwUo5ihZNyFCuclKNY4aQcxQon5ShWOClHscJJOYoVTspRrHBSjmKFk3IUK5yUo1jhpBzFCiflKFY4KUexwkk5ihVOylGscFLOt0F7XuEZtJd6H86iXsH6FCuzAAAAAElFTkSuQmCC';
+
+const TABLE_COLUMNS: DataTableColumn[] = [
+  {
+    key: 'c0',
+    title: 'Region',
+    align: 'start',
+    width: 150,
+    minWidth: 80,
+    grow: 1,
+    selectable: true,
+  },
+  {
+    key: 'c1',
+    title: 'Q1 Revenue',
+    align: 'end',
+    width: 140,
+    minWidth: 80,
+    grow: 0,
+    selectable: true,
+  },
+  {
+    key: 'c2',
+    title: 'Q2 Revenue',
+    align: 'end',
+    width: 140,
+    minWidth: 80,
+    grow: 0,
+    selectable: true,
+  },
+  {
+    key: 'c3',
+    title: 'Status',
+    align: 'start',
+    width: 150,
+    minWidth: 80,
+    grow: 1,
+    selectable: true,
+  },
+];
+
+const TABLE_ROWS: string[][] = [
+  ['North America', '$1,420,500', '$1,685,200', 'Active'],
+  ['Europe (EMEA)', '$984,300', '$1,120,900', 'On Track'],
+  ['Asia Pacific', '$1,105,800', '$1,342,600', 'Exceeding'],
+  ['Latin America', '$412,000', '$498,400', 'Growing'],
+  ['Middle East', '$295,600', '$341,200', 'Stable'],
+];
+
 const MOCK_HOST = {
   subscribe: () => ({ dispose() {} }),
   query: async () => ({}),
   assetUri: (value: string) => value,
+  markdownSource: async () => ({
+    kind: 'image' as const,
+    uri: SAMPLE_PNG_DATA_URL,
+  }),
+  session: () => ({
+    loadDraft: async () => ({ revision: 0, text: '' }),
+    saveDraft: async () => ({ revision: 1 }),
+    pending: async () => [],
+  }),
 } as unknown as Host;
+
+function createPreviewTableAsk(): TableAskController {
+  let tableRef: DataTableRef | undefined;
+  const applyMultiCellRange = () => {
+    tableRef?.select({
+      row: 1,
+      column: 0,
+      range: {
+        start: { row: 1, column: 0 },
+        end: { row: 3, column: 2 },
+        active: { row: 1, column: 0 },
+      },
+    });
+  };
+  return {
+    bind(node: DataTableRef) {
+      tableRef = node;
+      applyMultiCellRange();
+      setTimeout(applyMultiCellRange, 30);
+    },
+    classes: () => [],
+    move() {},
+    cancelPointer() {},
+    dock() {},
+    cellPress() {},
+    select() {},
+    open() {},
+    beginPointer() {},
+    endPointer() {},
+    release() {},
+    resize() {},
+    leave(next: () => void) {
+      next();
+    },
+    toolbar: () => <View />,
+    status: () => <View />,
+    overlay: () => <View />,
+  };
+}
 
 function Pr8MigrationHarness() {
   const mode = signal<ThemePresetId>('light');
+  const viewMode = signal<'overview' | 'r1-surfaces'>('overview');
   const { ui, resolved } = makeRuntime(mode);
+  const previewAsk = createPreviewTableAsk();
 
   const sidebarOpen = signal(true);
   const convQuery = signal('design');
@@ -204,6 +311,7 @@ function Pr8MigrationHarness() {
   const stopHostMode = host.on('pr8.setMode', (payload) => {
     const data = payload as {
       mode?: string;
+      viewMode?: string;
       seq?: number;
       showDropHint?: boolean;
     } | null;
@@ -211,10 +319,13 @@ function Pr8MigrationHarness() {
     if (next === 'light' || next === 'dark' || next === 'paper-mixed' || next === 'high-contrast') {
       mode.set(next);
     }
+    if (data?.viewMode === 'overview' || data?.viewMode === 'r1-surfaces') {
+      viewMode.set(data.viewMode);
+    }
     if (typeof data?.seq === 'number') {
       setTimeout(() => {
         void host.call('pr8.rendered', { seq: data.seq }).catch(() => {});
-      }, 60);
+      }, 90);
     }
   });
   cleanup(stopHostMode);
@@ -323,6 +434,15 @@ function Pr8MigrationHarness() {
                 >
                   {`fold:${sidebarOpen() ? 1 : 0}|conv:${convIndex()}|convClosed:${convClosed() ? 1 : 0}|termClosed:${termClosed() ? 1 : 0}|refresh:${refreshCount()}|local:${localClicked() ? 1 : 0}|guard:${selectionQuestion.hasText() ? 1 : 0}`}
                 </Text>
+                <Text
+                  testID="pr8-table-fill-probe"
+                  style={{
+                    fontSize: FONT_SIZES.caption,
+                    color: resolved().surfaces.canvas.foregrounds.muted,
+                  }}
+                >
+                  {`tableFill:${String((dataTableStyles(resolved()).selectionFill as { backgroundColor?: string } | undefined)?.backgroundColor ?? '')}`}
+                </Text>
               </View>
             </View>
 
@@ -361,147 +481,283 @@ function Pr8MigrationHarness() {
                     label="High Contrast"
                     onPress={() => mode.set('high-contrast')}
                   />
+                  <View style={{ width: 12 }} />
+                  <Button
+                    testID="pr8-tab-overview"
+                    emphasis={viewMode() === 'overview' ? 'primary' : 'default'}
+                    size="sm"
+                    label="Overview"
+                    onPress={() => viewMode.set('overview')}
+                  />
+                  <Button
+                    testID="pr8-tab-r1"
+                    emphasis={viewMode() === 'r1-surfaces' ? 'primary' : 'default'}
+                    size="sm"
+                    label="Table & Media R1"
+                    onPress={() => viewMode.set('r1-surfaces')}
+                  />
                 </View>
 
-                {/* Row 1: CompactionDivider + NoteDivider */}
-                <Surface level="panel" bordered style={{ padding: 12 }}>
-                  <View style={{ gap: 4 }}>
-                    <CompactionDivider state="completed" durationMs={() => 2400} />
-                    <NoteDivider label="Wave 4 surface-aligned dividers" />
-                  </View>
-                </Surface>
-
-                {/* Row 2: ConversationFindBar + TerminalFindBar + FileDropHint */}
-                <View style={{ flexDirection: 'row', gap: 12, flexWrap: 'wrap' }}>
-                  <Surface
-                    level="sheet"
-                    bordered
-                    style={{ flex: 1, minWidth: 360, height: 112, padding: 12 }}
-                  >
-                    <View style={{ flex: 1, gap: 8 }}>
+                <If when={viewMode() === 'r1-surfaces'}>
+                  <View testID="pr8-r1-root" style={{ gap: 14 }}>
+                    <Surface level="panel" bordered style={{ padding: 12, gap: 8 }}>
                       <Text
                         style={{
                           fontSize: FONT_SIZES.secondary,
                           fontWeight: FONT_WEIGHTS.medium,
-                          color: resolved().surfaces.sheet.foregrounds.secondary,
+                          color: resolved().surfaces.panel.foregrounds.secondary,
                         }}
                       >
-                        ConversationFindBar (Floating)
+                        PreviewTable Multi-Cell Selection (A2:C4 translucent selectionFill)
                       </Text>
-                      <View style={{ flex: 1, position: 'relative' }}>
-                        <If when={!convClosed()}>
-                          <ConversationFindBar
-                            active={() => true}
-                            focusSeq={() => 0}
-                            query={convQuery}
-                            count={() => 5}
-                            current={convIndex}
-                            topOffset={() => 4}
-                            rightOffset={() => 4}
-                            onChange={convQuery.set}
-                            onStep={(delta) => convIndex.set((convIndex() + delta + 5) % 5)}
-                            onClose={() => convClosed.set(true)}
-                            onSearchHistory={() => {}}
-                          />
-                        </If>
+                      <View style={{ height: 210 }}>
+                        <PreviewTable
+                          ask={previewAsk}
+                          identity={() => `r1-table-${mode()}`}
+                          columns={() => TABLE_COLUMNS}
+                          rows={() => TABLE_ROWS}
+                          offset={() => 0}
+                          total={() => TABLE_ROWS.length}
+                          onVisibleRowsChange={() => {}}
+                          label="Wave 4 R1 preview table"
+                        />
                       </View>
-                    </View>
-                  </Surface>
+                    </Surface>
 
-                  <Surface
-                    level="sheet"
-                    bordered
-                    style={{ flex: 1, minWidth: 340, height: 112, padding: 12 }}
-                  >
-                    <View style={{ flex: 1, gap: 8 }}>
+                    <View style={{ flexDirection: 'row', gap: 12, flexWrap: 'wrap' }}>
+                      <Surface
+                        level="panel"
+                        bordered
+                        style={{ flex: 1, minWidth: 380, padding: 12, gap: 8 }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: FONT_SIZES.secondary,
+                            fontWeight: FONT_WEIGHTS.medium,
+                            color: resolved().surfaces.panel.foregrounds.secondary,
+                          }}
+                        >
+                          ImageThumbnail (!small vertical stack)
+                        </Text>
+                        <View testID="r1-image-thumb-box" style={{ alignItems: 'flex-start' }}>
+                          <ImageThumbnail
+                            source={{
+                              kind: 'attachment-image',
+                              read: {
+                                sessionId: 's1',
+                                source: { kind: 'attachment', id: 'img-thumb-1' },
+                              } as never,
+                            }}
+                            uri={SAMPLE_PNG_DATA_URL}
+                            label="Wave 4 thumbnail preview"
+                            preview={() => {}}
+                          />
+                        </View>
+                      </Surface>
+
+                      <Surface
+                        level="panel"
+                        bordered
+                        style={{ flex: 1, minWidth: 460, padding: 12, gap: 8 }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: FONT_SIZES.secondary,
+                            fontWeight: FONT_WEIGHTS.medium,
+                            color: resolved().surfaces.panel.foregrounds.secondary,
+                          }}
+                        >
+                          MarkdownImageView (flow="block" flush-left)
+                        </Text>
+                        <View testID="r1-markdown-image-box" style={{ width: '100%' }}>
+                          <MarkdownImageView
+                            image={() => ({
+                              src: 'attachment:r1-block-img',
+                              alt: 'Wave 4 block image',
+                            })}
+                            sessionId="s1"
+                            linked={false}
+                            flow="block"
+                            lineHeight={20}
+                          />
+                        </View>
+                      </Surface>
+                    </View>
+
+                    <Surface level="floating" bordered style={{ padding: 12, gap: 8 }}>
                       <Text
                         style={{
                           fontSize: FONT_SIZES.secondary,
                           fontWeight: FONT_WEIGHTS.medium,
-                          color: resolved().surfaces.sheet.foregrounds.secondary,
+                          color: resolved().surfaces.floating.foregrounds.secondary,
                         }}
                       >
-                        TerminalFindBar (No results danger tone)
+                        RelayBar (Floating surface, flush-left Quick reply + terminal-safe Action
+                        radius)
                       </Text>
-                      <View style={{ flex: 1, position: 'relative' }}>
-                        <If when={!termClosed()}>
-                          <TerminalFindBar
-                            active={() => true}
-                            paneFocused={() => false}
-                            focusSeq={() => 0}
-                            query={termQuery}
-                            count={termMatches}
-                            current={() => 0}
-                            onChange={termQuery.set}
-                            onStep={() => {}}
-                            onClose={() => termClosed.set(true)}
-                          />
-                        </If>
+                      <View testID="r1-relay-idle-box" style={{ width: '100%' }}>
+                        <RelayBar
+                          sessionId="s1-idle"
+                          open={() => true}
+                          editor={null}
+                          edit={() => {}}
+                          release={() => {}}
+                        />
                       </View>
+                      <View testID="r1-relay-edit-box" style={{ width: '100%' }}>
+                        <RelayBar
+                          sessionId="s1-edit"
+                          open={() => true}
+                          editor={{ kind: 'quick', text: 'Ship Wave 4' } as never}
+                          edit={() => {}}
+                          release={() => {}}
+                        />
+                      </View>
+                    </Surface>
+                  </View>
+                </If>
+
+                <If when={viewMode() === 'overview'}>
+                  {/* Row 1: CompactionDivider + NoteDivider */}
+                  <Surface level="panel" bordered style={{ padding: 12 }}>
+                    <View style={{ gap: 4 }}>
+                      <CompactionDivider state="completed" durationMs={() => 2400} />
+                      <NoteDivider label="Wave 4 surface-aligned dividers" />
                     </View>
                   </Surface>
 
-                  <View
-                    style={{
-                      width: 240,
-                      height: 112,
-                      position: 'relative',
-                      borderRadius: 12,
-                      overflow: 'hidden',
-                    }}
-                  >
-                    <FileDropHint radius={12} visible />
-                  </View>
-                </View>
+                  {/* Row 2: ConversationFindBar + TerminalFindBar + FileDropHint */}
+                  <View style={{ flexDirection: 'row', gap: 12, flexWrap: 'wrap' }}>
+                    <Surface
+                      level="sheet"
+                      bordered
+                      style={{ flex: 1, minWidth: 360, height: 112, padding: 12 }}
+                    >
+                      <View style={{ flex: 1, gap: 8 }}>
+                        <Text
+                          style={{
+                            fontSize: FONT_SIZES.secondary,
+                            fontWeight: FONT_WEIGHTS.medium,
+                            color: resolved().surfaces.sheet.foregrounds.secondary,
+                          }}
+                        >
+                          ConversationFindBar (Floating)
+                        </Text>
+                        <View style={{ flex: 1, position: 'relative' }}>
+                          <If when={!convClosed()}>
+                            <ConversationFindBar
+                              active={() => true}
+                              focusSeq={() => 0}
+                              query={convQuery}
+                              count={() => 5}
+                              current={convIndex}
+                              topOffset={() => 4}
+                              rightOffset={() => 4}
+                              onChange={convQuery.set}
+                              onStep={(delta) => convIndex.set((convIndex() + delta + 5) % 5)}
+                              onClose={() => convClosed.set(true)}
+                              onSearchHistory={() => {}}
+                            />
+                          </If>
+                        </View>
+                      </View>
+                    </Surface>
 
-                {/* Row 3: Real Viewers — DocxDocumentView + SelectionQuestionGuard + MediaViewer + MirrorBrowser */}
-                <View style={{ flexDirection: 'row', gap: 12, flexWrap: 'wrap' }}>
-                  <Surface
-                    level="panel"
-                    bordered
-                    style={{ flex: 1, minWidth: 420, height: 530, padding: 12 }}
-                  >
-                    <View style={{ flex: 1, minHeight: 0, gap: 8 }}>
-                      <SelectionQuestionGuard question={selectionQuestion} textSelection />
-                      <DocxDocumentView
-                        ask={docxAsk}
-                        view={() => SAMPLE_DOCX}
-                        onRefresh={() => refreshCount.set(refreshCount() + 1)}
-                      />
+                    <Surface
+                      level="sheet"
+                      bordered
+                      style={{ flex: 1, minWidth: 340, height: 112, padding: 12 }}
+                    >
+                      <View style={{ flex: 1, gap: 8 }}>
+                        <Text
+                          style={{
+                            fontSize: FONT_SIZES.secondary,
+                            fontWeight: FONT_WEIGHTS.medium,
+                            color: resolved().surfaces.sheet.foregrounds.secondary,
+                          }}
+                        >
+                          TerminalFindBar (No results danger tone)
+                        </Text>
+                        <View style={{ flex: 1, position: 'relative' }}>
+                          <If when={!termClosed()}>
+                            <TerminalFindBar
+                              active={() => true}
+                              paneFocused={() => false}
+                              focusSeq={() => 0}
+                              query={termQuery}
+                              count={termMatches}
+                              current={() => 0}
+                              onChange={termQuery.set}
+                              onStep={() => {}}
+                              onClose={() => termClosed.set(true)}
+                            />
+                          </If>
+                        </View>
+                      </View>
+                    </Surface>
+
+                    <View
+                      style={{
+                        width: 240,
+                        height: 112,
+                        position: 'relative',
+                        borderRadius: 12,
+                        overflow: 'hidden',
+                      }}
+                    >
+                      <FileDropHint radius={12} visible />
                     </View>
-                  </Surface>
-
-                  <View style={{ flex: 1, minWidth: 320, gap: 12 }}>
-                    <Surface level="panel" bordered style={{ height: 224, overflow: 'hidden' }}>
-                      <MediaViewer
-                        request={{
-                          kind: 'file',
-                          sessionId: 's1',
-                          path: { type: 'workspace', path: 'demo.mp4' } as never,
-                        }}
-                        name="architecture-walkthrough.mp4"
-                        mimeType="video/mp4"
-                        bytes={4_820_000}
-                      />
-                    </Surface>
-                    <Surface level="panel" bordered style={{ height: 156, overflow: 'hidden' }}>
-                      <MirrorBrowser
-                        root={
-                          {
-                            rootId: 'remote-1',
-                            name: 'Mac Studio (Remote)',
-                            kind: 'remote',
-                            mirrored: false,
-                            serverConnectFailure: 'timedOut',
-                          } as unknown as Parameters<typeof MirrorBrowser>[0]['root']
-                        }
-                        selection={() => null}
-                        open={() => {}}
-                        local={() => localClicked.set(true)}
-                      />
-                    </Surface>
                   </View>
-                </View>
+
+                  {/* Row 3: Real Viewers - DocxDocumentView + SelectionQuestionGuard + MediaViewer + MirrorBrowser */}
+                  <View style={{ flexDirection: 'row', gap: 12, flexWrap: 'wrap' }}>
+                    <Surface
+                      level="panel"
+                      bordered
+                      style={{ flex: 1, minWidth: 420, height: 530, padding: 12 }}
+                    >
+                      <View style={{ flex: 1, minHeight: 0, gap: 8 }}>
+                        <SelectionQuestionGuard question={selectionQuestion} textSelection />
+                        <DocxDocumentView
+                          ask={docxAsk}
+                          view={() => SAMPLE_DOCX}
+                          onRefresh={() => refreshCount.set(refreshCount() + 1)}
+                        />
+                      </View>
+                    </Surface>
+
+                    <View style={{ flex: 1, minWidth: 320, gap: 12 }}>
+                      <Surface level="panel" bordered style={{ height: 224, overflow: 'hidden' }}>
+                        <MediaViewer
+                          request={{
+                            kind: 'file',
+                            sessionId: 's1',
+                            path: { type: 'workspace', path: 'demo.mp4' } as never,
+                          }}
+                          name="architecture-walkthrough.mp4"
+                          mimeType="video/mp4"
+                          bytes={4_820_000}
+                        />
+                      </Surface>
+                      <Surface level="panel" bordered style={{ height: 156, overflow: 'hidden' }}>
+                        <MirrorBrowser
+                          root={
+                            {
+                              rootId: 'remote-1',
+                              name: 'Mac Studio (Remote)',
+                              kind: 'remote',
+                              mirrored: false,
+                              serverConnectFailure: 'timedOut',
+                            } as unknown as Parameters<typeof MirrorBrowser>[0]['root']
+                          }
+                          selection={() => null}
+                          open={() => {}}
+                          local={() => localClicked.set(true)}
+                        />
+                      </Surface>
+                    </View>
+                  </View>
+                </If>
               </View>
             </Scroll>
           </View>
@@ -515,7 +771,7 @@ function Pr8MigrationHarness() {
   return (
     <Window
       id="pr8-migration"
-      title="Maka Design System PR 8 — Wave 4 Real Components"
+      title="Maka Design System PR 8 - Wave 4 Real Components"
       defaultSize={{ width: 1360, height: 900 }}
       backgroundColor={resolved().surfaces.panel.background}
     >
