@@ -21,7 +21,7 @@
 //! into Maka's unified `ModelExecutor` / `agent.sample` execution path.
 
 use super::qwen3_gguf::{GenerationOptions, GenerationStopReason};
-use super::tokenizer::ChatMessage;
+use super::tokenizer::{ChatMessage, LocalStreamDelta};
 use super::{LocalModelRuntime, global_runtime};
 use futures_util::future::BoxFuture;
 use maka_agent_facts::model::prompt::{AssistantPart, ContentPart, Message, ToolOutput};
@@ -92,21 +92,29 @@ impl Session for LocalSession {
                 .unwrap_or(1024)
                 .clamp(1, 4096);
 
-            let disable_thinking = request
-                .provider_options
-                .get("builtinLocal")
+            let builtin_opts = request.provider_options.get("builtinLocal");
+            let disable_thinking = builtin_opts
                 .and_then(|v| v.get("disableThinking"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
+            let max_thinking_tokens = if disable_thinking {
+                None
+            } else {
+                builtin_opts
+                    .and_then(|v| v.get("maxThinkingTokens"))
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| usize::try_from(v).ok())
+                    .filter(|&v| v > 0)
+            };
 
             let options = GenerationOptions {
                 max_new_tokens,
                 disable_thinking,
+                max_thinking_tokens,
                 ..GenerationOptions::default()
             };
 
             let response_id = format!("local-{}", uuid::Uuid::new_v4());
-            let part_id = format!("text-{}", uuid::Uuid::new_v4());
 
             context.events.progress();
             context
@@ -120,33 +128,28 @@ impl Session for LocalSession {
                     .into(),
                 )
                 .await?;
-            context
-                .events
-                .emit(
-                    ModelEvent::PartStarted {
-                        id: part_id.clone(),
-                        text_kind: TextKind::Text,
-                        provider_options: None,
-                    }
-                    .into(),
-                )
-                .await?;
 
-            let (tx, mut rx) = mpsc::channel::<String>(32);
+            let (tx, mut rx) = mpsc::channel::<LocalStreamDelta>(32);
             let gen_cancel = context.cancellation.child_token();
             let _gen_cancel_guard = gen_cancel.clone().drop_guard();
             let worker_cancel = gen_cancel.clone();
             let gen_handle = tokio::task::spawn_blocking(move || {
                 let model = Arc::clone(lease.model());
-                let result =
-                    model.generate_chat_stream(&messages, &options, &worker_cancel, |delta| {
-                        tx.blocking_send(delta.to_owned())
+                let result = model.generate_chat_stream_events(
+                    &messages,
+                    &options,
+                    &worker_cancel,
+                    |delta| {
+                        tx.blocking_send(delta)
                             .map_err(|_| "local stream consumer closed".to_owned())
-                    });
+                    },
+                );
                 drop(lease);
                 result
             });
 
+            let mut active_part: Option<(String, TextKind)> = None;
+            let mut part_seq = 0usize;
             let mut cancelled = false;
             loop {
                 let next_delta = tokio::select! {
@@ -164,13 +167,73 @@ impl Session for LocalSession {
                     cancelled = true;
                     break;
                 }
+                let (delta_kind, delta_text) = match delta {
+                    LocalStreamDelta::Thinking(text) => (TextKind::Thinking, text),
+                    LocalStreamDelta::Text(text) => (TextKind::Text, text),
+                };
+                if delta_text.is_empty() {
+                    continue;
+                }
                 context.events.progress();
+
+                let needs_new_part = active_part
+                    .as_ref()
+                    .is_none_or(|(_, current_kind)| *current_kind != delta_kind);
+                if needs_new_part {
+                    if let Some((prev_id, _)) = active_part.take()
+                        && let Err(err) = context
+                            .events
+                            .emit(
+                                ModelEvent::PartFinished {
+                                    id: prev_id,
+                                    provider_options: None,
+                                }
+                                .into(),
+                            )
+                            .await
+                    {
+                        gen_cancel.cancel();
+                        drop(rx);
+                        let _ = gen_handle.await;
+                        return Err(err);
+                    }
+                    let prefix = match delta_kind {
+                        TextKind::Thinking => "thinking",
+                        TextKind::Text => "text",
+                    };
+                    let new_id = format!("{prefix}-{part_seq}-{}", uuid::Uuid::new_v4());
+                    part_seq += 1;
+                    if let Err(err) = context
+                        .events
+                        .emit(
+                            ModelEvent::PartStarted {
+                                id: new_id.clone(),
+                                text_kind: delta_kind,
+                                provider_options: None,
+                            }
+                            .into(),
+                        )
+                        .await
+                    {
+                        gen_cancel.cancel();
+                        drop(rx);
+                        let _ = gen_handle.await;
+                        return Err(err);
+                    }
+                    active_part = Some((new_id, delta_kind));
+                }
+
+                let part_id = active_part
+                    .as_ref()
+                    .expect("active part opened before delta")
+                    .0
+                    .clone();
                 if let Err(err) = context
                     .events
                     .emit(
                         ModelEvent::PartDelta {
-                            id: part_id.clone(),
-                            text: delta,
+                            id: part_id,
+                            text: delta_text,
                             provider_options: None,
                         }
                         .into(),
@@ -205,21 +268,27 @@ impl Session for LocalSession {
                 return Err(Error::Cancelled);
             }
 
-            context
-                .events
-                .emit(
-                    ModelEvent::PartFinished {
-                        id: part_id,
-                        provider_options: None,
-                    }
-                    .into(),
-                )
-                .await?;
+            if let Some((part_id, _)) = active_part.take() {
+                context
+                    .events
+                    .emit(
+                        ModelEvent::PartFinished {
+                            id: part_id,
+                            provider_options: None,
+                        }
+                        .into(),
+                    )
+                    .await?;
+            }
 
             let usage = ModelUsage {
                 input_tokens: Some(summary.input_tokens),
                 output_tokens: Some(summary.output_tokens),
-                ..ModelUsage::default()
+                cache_read_tokens: (summary.cached_input_tokens > 0)
+                    .then_some(summary.cached_input_tokens),
+                cache_write_tokens: None,
+                reasoning_tokens: (summary.reasoning_tokens > 0)
+                    .then_some(summary.reasoning_tokens),
             };
             context.events.observe_terminal_usage(usage.clone());
 

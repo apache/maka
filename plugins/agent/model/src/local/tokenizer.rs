@@ -194,6 +194,14 @@ impl GgufBpeTokenizer {
         self.eos_token_ids.contains(&token_id)
     }
 
+    pub fn think_open_id(&self) -> Option<u32> {
+        self.think_open_id
+    }
+
+    pub fn think_close_id(&self) -> Option<u32> {
+        self.think_close_id
+    }
+
     pub fn vocab_size(&self) -> usize {
         self.id_to_bytes.len()
     }
@@ -514,86 +522,230 @@ impl Utf8StreamDecoder {
     }
 }
 
-/// Streaming filter that strips Qwen3 `<think>...</think>` scratchpad blocks
-/// when thinking is disabled, even if tag boundaries straddle token chunks.
-pub struct ThinkBlockFilter {
-    strip_thinking: bool,
-    inside_think: bool,
-    leading_ws_stripped: bool,
+/// Incremental stream delta emitted by local Qwen3 generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalStreamDelta {
+    /// Reasoning scratchpad content parsed from Qwen3 `<think>...</think>` blocks.
+    Thinking(String),
+    /// Visible final assistant response text.
+    Text(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThinkParserState {
+    /// Before any visible body text has started; inspects only the optional
+    /// leading `<think>` opening tag.
+    Leading,
+    /// Inside the single optional leading `<think>...</think>` scratchpad.
+    InThink,
+    /// Terminal visible answer body state: literal `<think>` / `</think>`
+    /// strings in normal text pass through verbatim with zero carry buffering.
+    InText,
+}
+
+/// Three-state streaming parser (`Leading -> InThink -> InText`) for Qwen3's
+/// optional leading `<think>...</think>` block across arbitrary chunk and
+/// multi-byte UTF-8 boundaries:
+///
+/// - Restricts `<think>` detection strictly to the leading block so literal
+///   `<think>` / `</think>` tags in answer prose (e.g. explaining XML or Qwen3
+///   templates) never re-enter think mode and stream with zero carry lag.
+/// - When `disable_thinking` is `true`, strips the leading `<think>...</think>`
+///   block completely and emits only `LocalStreamDelta::Text`.
+/// - When `disable_thinking` is `false`, emits the leading block as
+///   `LocalStreamDelta::Thinking` and the subsequent answer as
+///   `LocalStreamDelta::Text`.
+pub struct ThinkStreamParser {
+    disable_thinking: bool,
+    state: ThinkParserState,
+    think_ws_stripped: bool,
+    text_ws_stripped: bool,
+    /// Trailing newlines held inside `InThink` so interior line breaks are
+    /// preserved while blank lines immediately preceding `</think>` are trimmed.
+    pending_think_newlines: String,
     carry: String,
 }
 
-impl ThinkBlockFilter {
-    pub fn new(strip_thinking: bool) -> Self {
+impl ThinkStreamParser {
+    pub fn new(disable_thinking: bool) -> Self {
         Self {
-            strip_thinking,
-            inside_think: false,
-            leading_ws_stripped: !strip_thinking,
+            disable_thinking,
+            state: ThinkParserState::Leading,
+            think_ws_stripped: false,
+            text_ws_stripped: false,
+            pending_think_newlines: String::new(),
             carry: String::new(),
         }
     }
 
-    pub fn push(&mut self, chunk: &str) -> String {
-        if !self.strip_thinking {
-            return chunk.to_owned();
+    /// Returns `true` only before visible body text has begun, when an optional
+    /// leading `<think>` opening tag is valid.
+    pub fn can_enter_think(&self) -> bool {
+        self.state == ThinkParserState::Leading
+    }
+
+    /// Returns `true` while currently inside the leading `<think>...</think>` block.
+    pub fn is_inside_think(&self) -> bool {
+        self.state == ThinkParserState::InThink
+    }
+
+    pub fn push(&mut self, chunk: &str) -> Vec<LocalStreamDelta> {
+        if chunk.is_empty() {
+            return Vec::new();
         }
+        let mut out = Vec::new();
+
+        // Fast path in terminal body state: zero carry buffering or tag scanning.
+        if self.state == ThinkParserState::InText {
+            self.push_text(chunk, &mut out);
+            return out;
+        }
+
         self.carry.push_str(chunk);
-        let mut emitted = String::new();
 
         loop {
-            if self.inside_think {
-                if let Some(close_idx) = self.carry.find("</think>") {
-                    self.carry.drain(..close_idx + "</think>".len());
-                    self.inside_think = false;
-                    self.leading_ws_stripped = false;
-                } else {
-                    // Retain up to `"</think>".len() - 1` trailing bytes for split tags.
-                    let keep = "</think>".len().saturating_sub(1);
-                    if self.carry.len() > keep {
-                        let drain_to = floor_char_boundary(&self.carry, self.carry.len() - keep);
-                        self.carry.drain(..drain_to);
+            match self.state {
+                ThinkParserState::Leading => {
+                    let trimmed_len =
+                        self.carry.len() - self.carry.trim_start_matches(['\n', '\r']).len();
+                    if trimmed_len > 0 {
+                        self.carry.drain(..trimmed_len);
                     }
+                    if self.carry.is_empty() {
+                        break;
+                    }
+                    if self.carry.starts_with("<think>") {
+                        self.carry.drain(.."<think>".len());
+                        self.state = ThinkParserState::InThink;
+                        self.think_ws_stripped = false;
+                        self.pending_think_newlines.clear();
+                    } else if "<think>".starts_with(&self.carry) {
+                        // Still a strict prefix of "<think>"; wait for more bytes.
+                        break;
+                    } else {
+                        self.state = ThinkParserState::InText;
+                        let body = std::mem::take(&mut self.carry);
+                        self.push_text(&body, &mut out);
+                        break;
+                    }
+                }
+                ThinkParserState::InThink => {
+                    if let Some(close_idx) = self.carry.find("</think>") {
+                        let before = self.carry[..close_idx].to_owned();
+                        self.carry.drain(..close_idx + "</think>".len());
+                        if !self.disable_thinking {
+                            let cleaned = before.trim_end_matches(['\n', '\r']);
+                            self.push_thinking(cleaned, &mut out);
+                        }
+                        self.pending_think_newlines.clear();
+                        self.state = ThinkParserState::InText;
+                        self.text_ws_stripped = false;
+                    } else {
+                        let keep = "</think>".len().saturating_sub(1);
+                        if self.carry.len() > keep {
+                            let drain_to =
+                                floor_char_boundary(&self.carry, self.carry.len() - keep);
+                            let prefix = self.carry[..drain_to].to_owned();
+                            self.carry.drain(..drain_to);
+                            if !self.disable_thinking {
+                                self.push_thinking(&prefix, &mut out);
+                            }
+                        }
+                        break;
+                    }
+                }
+                ThinkParserState::InText => {
+                    let body = std::mem::take(&mut self.carry);
+                    self.push_text(&body, &mut out);
                     break;
                 }
-            } else if let Some(open_idx) = self.carry.find("<think>") {
-                let before = self.carry[..open_idx].to_owned();
-                self.carry.drain(..open_idx + "<think>".len());
-                self.append_visible(&before, &mut emitted);
-                self.inside_think = true;
-            } else {
-                let keep = "<think>".len().saturating_sub(1);
-                if self.carry.len() > keep {
-                    let emit_to = floor_char_boundary(&self.carry, self.carry.len() - keep);
-                    let prefix = self.carry[..emit_to].to_owned();
-                    self.carry.drain(..emit_to);
-                    self.append_visible(&prefix, &mut emitted);
-                }
-                break;
             }
         }
-        emitted
+        out
     }
 
-    pub fn finish(&mut self) -> String {
-        if !self.strip_thinking || self.inside_think {
-            self.carry.clear();
-            return String::new();
-        }
+    pub fn finish(&mut self) -> Vec<LocalStreamDelta> {
         let rest = std::mem::take(&mut self.carry);
-        let mut emitted = String::new();
-        self.append_visible(&rest, &mut emitted);
-        emitted
+        let mut out = Vec::new();
+        match self.state {
+            ThinkParserState::Leading => {
+                self.state = ThinkParserState::InText;
+                self.push_text(&rest, &mut out);
+            }
+            ThinkParserState::InThink => {
+                if !self.disable_thinking {
+                    let cleaned = rest.trim_end_matches(['\n', '\r']);
+                    self.push_thinking(cleaned, &mut out);
+                }
+                self.pending_think_newlines.clear();
+            }
+            ThinkParserState::InText => {
+                self.push_text(&rest, &mut out);
+            }
+        }
+        out
     }
 
-    fn append_visible(&mut self, text: &str, out: &mut String) {
-        if self.leading_ws_stripped {
-            out.push_str(text);
+    fn push_thinking(&mut self, text: &str, out: &mut Vec<LocalStreamDelta>) {
+        if text.is_empty() {
             return;
         }
-        let trimmed = text.trim_start_matches(['\n', '\r']);
-        if !trimmed.is_empty() {
-            self.leading_ws_stripped = true;
-            out.push_str(trimmed);
+        let body_without_trailing_nl = text.trim_end_matches(['\n', '\r']);
+        let trailing_nl = &text[body_without_trailing_nl.len()..];
+
+        if body_without_trailing_nl.is_empty() {
+            if self.think_ws_stripped {
+                self.pending_think_newlines.push_str(trailing_nl);
+            }
+            return;
+        }
+
+        let content = if self.think_ws_stripped {
+            body_without_trailing_nl
+        } else {
+            let trimmed = body_without_trailing_nl.trim_start_matches(['\n', '\r']);
+            if trimmed.is_empty() {
+                return;
+            }
+            self.think_ws_stripped = true;
+            trimmed
+        };
+
+        let mut combined = String::new();
+        if !self.pending_think_newlines.is_empty() {
+            combined.push_str(&self.pending_think_newlines);
+            self.pending_think_newlines.clear();
+        }
+        combined.push_str(content);
+        if !trailing_nl.is_empty() {
+            self.pending_think_newlines.push_str(trailing_nl);
+        }
+
+        if let Some(LocalStreamDelta::Thinking(prev)) = out.last_mut() {
+            prev.push_str(&combined);
+        } else {
+            out.push(LocalStreamDelta::Thinking(combined));
+        }
+    }
+
+    fn push_text(&mut self, text: &str, out: &mut Vec<LocalStreamDelta>) {
+        let slice = if self.text_ws_stripped {
+            text
+        } else {
+            let trimmed = text.trim_start_matches(['\n', '\r']);
+            if trimmed.is_empty() {
+                return;
+            }
+            self.text_ws_stripped = true;
+            trimmed
+        };
+        if slice.is_empty() {
+            return;
+        }
+        if let Some(LocalStreamDelta::Text(prev)) = out.last_mut() {
+            prev.push_str(slice);
+        } else {
+            out.push(LocalStreamDelta::Text(slice.to_owned()));
         }
     }
 }
