@@ -22,6 +22,8 @@ import { hostQuery, type ServiceMethods } from '../bridge';
 import { tr } from '../locale';
 import { isPreviewableImage } from './attachments';
 
+export { normalizeNoteUriTarget } from '../../../../../plugins/application/notes/ui/noteLinks';
+
 export type NotesTarget = { rootId: string; noteId?: string };
 export type NotesConnection = { rootId: string; generation: number };
 

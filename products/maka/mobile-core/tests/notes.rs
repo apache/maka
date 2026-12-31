@@ -136,3 +136,74 @@ fn reads_notes_on_the_selected_connection_and_only_fetches_images_on_request() {
         assert_ne!(request["method"], "readAssetChunk");
     }
 }
+
+#[test]
+fn chat_note_link_opens_the_reader_without_handling_the_uri_to_the_os() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let channel = HostChannel::new();
+    let mut connected = snapshot(1);
+    connected["connections"]["studio"]["connection"]["endpoints"] = json!(["agent", "notes"]);
+    channel.handle("ios.bootstrap", move |call| {
+        call.reply(Ok(connected.clone()))
+    });
+    let session = json!({
+        "id":"chat-1", "title":"iOS checklist chat", "kind":"agent", "activity":"idle",
+        "parentSessionId":null, "branch":null, "labels":[],
+        "dataSource":{"stateDomain":"test","deployment":"test","namespace":[]},
+        "permissions":{"access":"read_only","requestPermissions":false},
+        "boundaryRevision":1, "binding":{"id":"chat-1","permissionEpoch":1},
+        "workspace":{"path":"/tmp/ios"}, "revision":1, "createdAt":1, "updatedAt":1,
+        "archived":false, "pinned":false, "hasUnread":false, "tailMessageId":null
+    });
+    let (read_tx, read_rx) = mpsc::channel();
+    channel.handle("ios.hostQuery", move |mut call| {
+        let request = call.take_data();
+        let value = match (request["endpoint"].as_str(), request["method"].as_str()) {
+            (Some("notes"), Some("read")) => {
+                read_tx.send(request.clone()).unwrap();
+                json!({"note":{"id":"maka-ios.md","title":"iOS 清单","content":"# iOS 清单\n\nOpened from chat."}})
+            }
+            (Some("agent"), Some("observe")) => json!({
+                "session":session, "lastCompletedTurnId":null, "compacting":null,
+                "through":1, "parts":[], "toolSeeds":[]
+            }),
+            (Some("agent"), Some("history")) => json!({
+                "kind":"ready", "through":1, "before":null, "after":null,
+                "chunks":[{
+                    "role":"assistant", "field":"body", "offset":0,
+                    "text":"Read [iOS 清单](note://maka-ios.md)",
+                    "messageId":"message-1", "turnId":"turn-1", "finalOutput":true,
+                    "position":{"kind":"live","sequence":1,"fact":"fact-1","itemIndex":0},
+                    "order":{"path":[1],"itemIndex":0}
+                }]
+            }),
+            (Some("agent"), Some("pendingInteractions")) => {
+                json!({"revision":1,"entries":[]})
+            }
+            (Some("agent"), Some("queue")) => json!({"revision":1,"entries":[]}),
+            (Some("agent"), Some("models")) => json!({
+                "kind":"ready","revision":"1","choices":[],"refreshing":false,
+                "complete":true,"next":null
+            }),
+            (Some("agent"), Some("joinedRooms")) => json!({"rooms":[]}),
+            _ => json!({}),
+        };
+        call.reply(Ok(json!({"value":value})));
+    });
+    let mut config = engine_config(channel, runtime.handle().clone());
+    config.environment.tab_bar = false;
+    config.pinned.languages = nsh_core::platform::Languages::parse(["en"]);
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("role:button[Settings]").unwrap();
+    app.open_with_url("maka://session/chat-1").unwrap();
+    app.wait_for("text:iOS 清单").unwrap();
+    app.press("text:iOS 清单").unwrap();
+    app.wait_for("Opened from chat.").unwrap();
+    let read = read_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(read["rootId"], "studio");
+    assert_eq!(read["generation"], 1);
+    assert_eq!(read["input"]["id"], "maka-ios.md");
+    assert!(app.screen().opened_urls().is_empty());
+    app.back().unwrap();
+    app.wait_for("text:iOS 清单").unwrap();
+}

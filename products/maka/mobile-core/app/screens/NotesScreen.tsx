@@ -53,6 +53,7 @@ import { ComputerTitle, OfflineComputer } from './settings/ComputerContext';
 
 export function NotesScreen(props: {
   target: NotesTarget;
+  backLabel?: string;
   onBack: () => void;
   onOpen: (id: string) => void;
 }) {
@@ -71,7 +72,8 @@ export function NotesScreen(props: {
     const query = value.trim();
     timer = setTimeout(() => request.set({ query, offset: 0 }), query ? 300 : 0);
   };
-  const back = () => (target.noteId ? tr('Notes') : hostById(target.rootId)?.hostName);
+  const back = () =>
+    props.backLabel ?? (target.noteId ? tr('Notes') : hostById(target.rootId)?.hostName);
   return (
     <NavPage
       title={tr('Notes')}
