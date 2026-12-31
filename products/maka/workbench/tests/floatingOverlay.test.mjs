@@ -25,6 +25,8 @@ import { defaultRuntimePalette } from '../../../../packages/maka-ui/src/tokens/l
 import { sameShortcut, typingShortcut } from '../app/quick-commands.ts';
 import { bakaCapsuleColors } from '../app/bakaCapsuleLayout.ts';
 import {
+  clearPlacementCooldown,
+  desktopMover,
   floatingTargetKey,
   resourceSessions,
   glassFrame,
@@ -37,8 +39,160 @@ import {
 } from '../app/floating/FloatingOverlayController.ts';
 
 const bounds = (x, y, width, height) => ({ origin: { x, y }, size: { width, height } });
-const screen = { id: 'main', visibleBounds: bounds(0, 40, 1280, 840), cutouts: [] };
+const screen = {
+  id: 'main',
+  bounds: bounds(0, 0, 1280, 900),
+  visibleBounds: bounds(0, 40, 1280, 840),
+  cutouts: [],
+};
 const base = { screens: [screen], windows: [], pin: null, dictating: false, now: 0 };
+
+test('move to the cursor wakes standby, respects negative displays and only repeats for new commands', async () => {
+  const external = {
+    id: 'external',
+    bounds: bounds(-1600, -900, 1600, 900),
+    visibleBounds: bounds(-1600, -860, 1600, 820),
+    cutouts: [],
+  };
+  const screens = [screen, external];
+  let point = { x: -800, y: -400 };
+  let state = { pin: null, temporarilyHidden: true };
+  const move = desktopMover(
+    () => ({ screens, dictating: false, realtime: 'ready', canHide: true }),
+    async () => point,
+    () => assert.fail('cursor does not need the foreground window'),
+    (next) => {
+      state = next;
+    },
+  );
+  const command = { kind: 'moved', seq: 1, destination: { position: 'cursor' } };
+  await move(command);
+  assert.deepEqual(state, {
+    pin: { display: 'external', x: 682, y: 432 },
+    temporarilyHidden: false,
+  });
+  assert.ok(
+    resolveFloatingCapsuleVisibility(
+      { voice: 'ready', dictating: false, hasRequest: false },
+      state.temporarilyHidden,
+    ).visible,
+  );
+  const dragged = pinAt({ x: 210, y: 110 }, screens);
+  state.pin = dragged;
+  await move(command);
+  assert.deepEqual(state.pin, dragged);
+  point = { x: -1, y: -899 };
+  await move({ ...command, seq: 2 });
+  assert.deepEqual(state.pin, { display: 'external', x: 1348, y: 16 });
+  const previous = solveOverlay({ ...base, screens, pin: state.pin });
+  await move({ kind: 'moved', seq: 3, destination: { position: 'auto' } });
+  assert.equal(state.pin, null);
+  const automatic = solveOverlay({
+    ...base,
+    screens,
+    previous,
+    pin: state.pin,
+    now: 1,
+    windows: [{ x: 600, y: 40, width: 680, height: 840 }],
+  });
+  assert.equal(automatic.display, 'main');
+  assert.equal(automatic.capsule.x, 16);
+});
+
+test('explicit auto avoids a newly occupied edge during a previous automatic cooldown', async () => {
+  const previous = solveOverlay(base);
+  const windows = [{ x: 620, y: 40, width: 660, height: 840 }];
+  const input = { ...base, windows, now: 100 };
+  let layout = solveOverlay({ ...input, previous });
+  assert.equal(layout.capsule.x, 1104);
+  const move = desktopMover(
+    () => base,
+    () => assert.fail('auto needs no cursor'),
+    async () => windows,
+    ({ pin }) => {
+      assert.equal(pin, null);
+      layout = solveOverlay({ ...input, previous: clearPlacementCooldown(layout), pin });
+    },
+  );
+  await move({ kind: 'moved', seq: 1, destination: { position: 'auto' } });
+  assert.equal(layout.capsule.x, 16);
+});
+
+test('a mixed DPI spanning window uses its native monitor for anchors and normalized points', async () => {
+  const primary = {
+    ...screen,
+    id: '100%',
+    bounds: bounds(0, 0, 1920, 1080),
+    visibleBounds: bounds(0, 0, 1920, 1040),
+  };
+  const secondary = {
+    ...screen,
+    id: '200%',
+    bounds: bounds(1920, 0, 1280, 720),
+    visibleBounds: bounds(1920, 0, 1280, 680),
+  };
+  const screens = [primary, secondary];
+  const rect = { x: 1120, y: 400, width: 1700, height: 450 };
+  assert.equal(solveOverlay({ ...base, screens, windows: [rect] }).display, primary.id);
+  const windows = [{ ...rect, display: secondary.id }];
+  let pin;
+  const move = desktopMover(
+    () => ({ screens, dictating: false }),
+    () => assert.fail('cursor was not requested'),
+    async () => windows,
+    (next) => {
+      pin = next.pin;
+    },
+  );
+  await move({ kind: 'moved', seq: 1, destination: { position: 'top_right' } });
+  assert.deepEqual(pin, { display: secondary.id, x: 1104, y: 16 });
+  await move({ kind: 'moved', seq: 2, destination: { x: 0.25, y: 0.5 } });
+  assert.deepEqual(pin, { display: secondary.id, x: 240, y: 312 });
+});
+
+test('all nine positions and normalized points use the foreground work area and current call size', async () => {
+  const external = {
+    id: 'external',
+    bounds: bounds(1280, 0, 1600, 1000),
+    visibleBounds: bounds(1320, 20, 1500, 900),
+    cutouts: [],
+  };
+  const screens = [screen, external];
+  let pin;
+  const move = desktopMover(
+    () => ({ screens, dictating: false, realtime: 'call' }),
+    () => assert.fail('named and normalized positions need no cursor'),
+    async () => [{ x: 1400, y: 200, width: 710, height: 640 }],
+    (next) => {
+      pin = next.pin;
+    },
+  );
+  let seq = 0;
+  for (const [destination, x, y] of [
+    ['top_left', 16, 16],
+    ['top_center', 584, 16],
+    ['top_right', 1152, 16],
+    ['left', 16, 422],
+    ['center', 584, 422],
+    ['right', 1152, 422],
+    ['bottom_left', 16, 828],
+    ['bottom_center', 584, 828],
+    ['bottom_right', 1152, 828],
+    [{ x: 0.3, y: 0.75 }, 284, 647],
+    [{ x: 0, y: 1 }, 16, 828],
+  ]) {
+    await move({
+      kind: 'moved',
+      seq: ++seq,
+      destination: typeof destination === 'string' ? { position: destination } : destination,
+    });
+    assert.deepEqual(pin, { display: 'external', x, y });
+    const layout = solveOverlay({ ...base, screens, pin, realtime: 'call' });
+    const expanded = glassFrame(layout, 340);
+    assert.ok(expanded.x >= 1320 && expanded.x + expanded.width <= 2820);
+    assert.ok(expanded.y >= 20 && expanded.y + expanded.height <= 920);
+  }
+});
 
 test('avoid the occupied edge and the cutout without leaving the work area', () => {
   const layout = solveOverlay({

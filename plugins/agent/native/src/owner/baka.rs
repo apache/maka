@@ -44,8 +44,10 @@ pub(super) const GET_RUNTIME_SNAPSHOT: &str = super::runtime_snapshot::NAME;
 const SLEEP_RECEIPT: &str = "Turn ended. You will be woken by a user message, a background task result or a scheduled event.";
 pub(super) const SHOW_ON_DESKTOP: &str = "ShowOnDesktop";
 pub(super) const HIDE_FROM_DESKTOP: &str = "HideFromDesktop";
-pub(super) const TOOLS: [&str; 7] = [
+pub(super) const MOVE_ON_DESKTOP: &str = "MoveOnDesktop";
+pub(super) const TOOLS: [&str; 8] = [
     SHOW_ON_DESKTOP,
+    MOVE_ON_DESKTOP,
     HIDE_FROM_DESKTOP,
     SEND_USER,
     DISMISS_CHOICE,
@@ -573,6 +575,7 @@ pub(super) struct Baka {
     #[cfg(test)]
     commitment_history_scans: std::sync::atomic::AtomicUsize,
     creation: Arc<Mutex<()>>,
+    moves: tokio::sync::watch::Sender<(u64, DesktopMove)>,
     desktop: tokio::sync::watch::Sender<DesktopOverlayState>,
     changed: tokio::sync::watch::Sender<()>,
     pub(super) realtime: std::sync::Mutex<Option<realtime::stream::Link>>,
@@ -597,6 +600,13 @@ impl Baka {
             #[cfg(test)]
             commitment_history_scans: std::sync::atomic::AtomicUsize::new(0),
             creation: Arc::new(Mutex::new(())),
+            moves: tokio::sync::watch::channel((
+                0,
+                DesktopMove::Named {
+                    position: DesktopPosition::Auto,
+                },
+            ))
+            .0,
             desktop: tokio::sync::watch::channel(DesktopOverlayState::Hidden).0,
             changed: tokio::sync::watch::channel(()).0,
             realtime: Default::default(),
@@ -768,6 +778,7 @@ impl Baka {
         };
         vec![
             desktop(SHOW_ON_DESKTOP, "Point the desktop capsule at an existing SendUser message, a stage (the spec block in that message), or a local Agent session. Use the SendUser messageId and zero-based index. Prefer glance. Expand only when the user needs the panel now. Never expose private content unprompted.", schemars::schema_for!(ShowOnDesktop)),
+            desktop(MOVE_ON_DESKTOP, r#"Move the desktop capsule without opening or changing its panel. For "come here", "move to my cursor" or "你到这来", use position "cursor". For a corner or edge use its named position. For an exact point supply only x and y from 0 to 1 across the active display's visible area, measured from the top left. Use position "auto" to get out of the way and resume automatic placement."#, schemars::schema_for!(MoveOnDesktop)),
             desktop(HIDE_FROM_DESKTOP, "Hide the desktop capsule and its panel without changing the conversation.", schemars::schema_for!(DesktopOverlayRead)),
             ToolRegistration {
                 definition: ToolDefinition {
@@ -1394,6 +1405,35 @@ impl WorkGroup {
     }
 }
 
+enum DesktopCommand<T> {
+    Content(T),
+    Move(DesktopMove),
+}
+
+// Realtime providers require a flat object schema at the tool root.
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct MoveOnDesktop {
+    position: Option<DesktopPosition>,
+    #[schemars(range(min = 0.0, max = 1.0))]
+    x: Option<f64>,
+    #[schemars(range(min = 0.0, max = 1.0))]
+    y: Option<f64>,
+}
+
+fn desktop_move(input: Value) -> Result<DesktopMove, ToolRejection> {
+    let MoveOnDesktop { position, x, y } = serde_json::from_value(input).map_err(invalid)?;
+    match (position, x, y) {
+        (Some(position), None, None) => Ok(DesktopMove::Named { position }),
+        (None, Some(x), Some(y)) if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) => {
+            Ok(DesktopMove::Point { x, y })
+        }
+        _ => Err(invalid(
+            "Provide either position or both x and y between 0 and 1",
+        )),
+    }
+}
+
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ShowOnDesktop {
@@ -1653,12 +1693,20 @@ impl ToolPreparer for Baka {
                 return Err(ToolRejection::Unavailable);
             }
             let owner = owner.ok_or(ToolRejection::Unavailable)?;
-            if matches!(name.as_str(), SHOW_ON_DESKTOP | HIDE_FROM_DESKTOP) {
-                let request = if name == SHOW_ON_DESKTOP {
-                    Some(serde_json::from_value::<ShowOnDesktop>(input).map_err(invalid)?)
-                } else {
-                    let _: DesktopOverlayRead = serde_json::from_value(input).map_err(invalid)?;
-                    None
+            if matches!(
+                name.as_str(),
+                SHOW_ON_DESKTOP | HIDE_FROM_DESKTOP | MOVE_ON_DESKTOP
+            ) {
+                let request = match name.as_str() {
+                    SHOW_ON_DESKTOP => DesktopCommand::Content(Some(
+                        serde_json::from_value(input).map_err(invalid)?,
+                    )),
+                    MOVE_ON_DESKTOP => DesktopCommand::Move(desktop_move(input)?),
+                    _ => {
+                        let _: DesktopOverlayRead =
+                            serde_json::from_value(input).map_err(invalid)?;
+                        DesktopCommand::Content(None)
+                    }
                 };
                 owner
                     .check_baka_invocation(&context)
@@ -1669,18 +1717,23 @@ impl ToolPreparer for Baka {
                     Box::pin(async move {
                         let session = &context.execution.session_id;
                         let _target = match &request {
-                            Some(ShowOnDesktop {
+                            DesktopCommand::Content(Some(ShowOnDesktop {
                                 target: ShowTarget::Session { session_id },
                                 ..
-                            }) => Some(owner.runs.ordered(session_id).await),
+                            })) => Some(owner.runs.ordered(session_id).await),
                             _ => None,
                         };
-                        let state = match request {
-                            Some(request) => owner
-                                .desktop_overlay(session, request)
-                                .await
-                                .map_err(ToolError::Failed)?,
-                            None => DesktopOverlayState::Hidden,
+                        let update = match request {
+                            DesktopCommand::Content(Some(request)) => DesktopCommand::Content(
+                                owner
+                                    .desktop_overlay(session, request)
+                                    .await
+                                    .map_err(ToolError::Failed)?,
+                            ),
+                            DesktopCommand::Content(None) => {
+                                DesktopCommand::Content(DesktopOverlayState::Hidden)
+                            }
+                            DesktopCommand::Move(destination) => DesktopCommand::Move(destination),
                         };
                         owner
                             .check_baka_invocation(&context)
@@ -1693,7 +1746,17 @@ impl ToolPreparer for Baka {
                         if current.session.as_deref() != Some(session.as_str()) {
                             return Err(ToolError::Failed("baka_unavailable".into()));
                         }
-                        owner.baka.desktop.send_replace(state);
+                        match update {
+                            DesktopCommand::Move(destination) => {
+                                owner.baka.moves.send_modify(|(seq, target)| {
+                                    *seq += 1;
+                                    *target = destination;
+                                })
+                            }
+                            DesktopCommand::Content(state) => {
+                                owner.baka.desktop.send_replace(state);
+                            }
+                        }
                         Ok(ToolOutput::Json(serde_json::json!({"updated":true})).into())
                     })
                 })
@@ -3169,6 +3232,10 @@ impl Owner {
             attention: request.attention,
             placement: request.placement,
         })
+    }
+
+    pub fn desktop_moves(&self) -> tokio::sync::watch::Receiver<(u64, DesktopMove)> {
+        self.baka.moves.subscribe()
     }
 
     pub fn desktop_overlay_changes(&self) -> tokio::sync::watch::Receiver<DesktopOverlayState> {
@@ -6472,6 +6539,45 @@ mod prompt_tests {
         .await
     }
 
+    #[test]
+    fn desktop_move_requires_one_destination() {
+        use serde_json::json;
+        for input in [
+            json!({}),
+            json!({"position":"elsewhere"}),
+            json!({"x":0}),
+            json!({"x":0,"y":1.1}),
+            json!({"x":-0.01,"y":0}),
+            json!({"position":"auto","x":0,"y":1}),
+            json!({"position":"cursor","target":null}),
+        ] {
+            assert!(desktop_move(input.clone()).is_err(), "{input}");
+        }
+        assert_eq!(
+            desktop_move(json!({"x":0,"y":1})).unwrap(),
+            DesktopMove::Point { x: 0., y: 1. }
+        );
+        for position in [
+            "cursor",
+            "auto",
+            "top_left",
+            "top_center",
+            "top_right",
+            "left",
+            "center",
+            "right",
+            "bottom_left",
+            "bottom_center",
+            "bottom_right",
+        ] {
+            let input = json!({"position":position});
+            assert_eq!(
+                serde_json::to_value(desktop_move(input.clone()).unwrap()).unwrap(),
+                input
+            );
+        }
+    }
+
     #[tokio::test]
     async fn desktop_tracks_an_exact_publication_and_hides_without_changing_it() {
         use super::settings_test_support::{Boundary, Script, mock_ai, tool_call};
@@ -6482,7 +6588,8 @@ mod prompt_tests {
             let (tool, input) = match n {
                 0 => (SEND_USER, json!({"messageId":"report","messages":[{"text":"first"},{"text":"second"}]})),
                 1 => (SHOW_ON_DESKTOP, json!({"attention":"expand","target":{"kind":"message","messageId":" report ","index":1}})),
-                3 => (HIDE_FROM_DESKTOP, json!({})),
+                3 | 5 => (MOVE_ON_DESKTOP, json!({"position":"cursor"})),
+                7 => (HIDE_FROM_DESKTOP, json!({})),
                 _ => (SLEEP, json!({})),
             };
             tool_call(format!("call-{n}"), tool, input)
@@ -6510,6 +6617,15 @@ mod prompt_tests {
         assert_eq!(watch().await.unwrap().recv().await.unwrap(), shown);
         assert_eq!(stream.recv().await.unwrap(), shown);
         let page = fx.query("bakaOutbox", json!({})).await;
+        for seq in 1..=2 {
+            let sent = send_baka(&fx, &baka, "come here").await;
+            fx.wait_done(&baka, &sent).await;
+            assert_eq!(
+                stream.recv().await.unwrap(),
+                json!({"kind":"moved","seq":seq,"destination":{"position":"cursor"}})
+            );
+            assert_eq!(watch().await.unwrap().recv().await.unwrap(), shown);
+        }
         let sent = send_baka(&fx, &baka, "hide report").await;
         fx.wait_done(&baka, &sent).await;
         assert_eq!(watch().await.unwrap().recv().await.unwrap(), hidden);

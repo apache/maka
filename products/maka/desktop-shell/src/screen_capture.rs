@@ -203,7 +203,7 @@ unsafe fn mapped_pixels(
 #[derive(Default)]
 struct Changes {
     previous: Vec<[u8; 3]>,
-    last: Option<Instant>,
+    last: Option<(Instant, (f64, f64))>,
 }
 
 impl Changes {
@@ -213,6 +213,7 @@ impl Changes {
         stride: usize,
         size: (usize, usize),
         output: (usize, usize),
+        cursor: (f64, f64),
         now: Instant,
     ) -> Option<MediaFrame> {
         let (width, height) = output;
@@ -225,9 +226,9 @@ impl Changes {
             .step_by(8)
             .flat_map(|y| (0..width).step_by(8).map(move |x| pixel(x, y)))
             .collect();
-        if self
-            .last
-            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(15))
+        if let Some((last, position)) = self.last
+            && cursor == position
+            && now.duration_since(last) < Duration::from_secs(15)
             && self.previous.len() == sample.len()
         {
             let noise = sample.len() / 1000;
@@ -242,7 +243,7 @@ impl Changes {
             }
         }
         self.previous = sample;
-        self.last = Some(now);
+        self.last = Some((now, cursor));
         let mut rgba = Vec::with_capacity(width * height * 4);
         for y in 0..height {
             for x in 0..width {
@@ -277,6 +278,7 @@ mod tests {
                 4,
                 (1, 1),
                 (1, 1),
+                (0., 0.),
                 t + Duration::from_secs(seconds),
             )
         };
@@ -286,6 +288,28 @@ mod tests {
         assert_eq!(send(24, 3), Some(frame(24)));
         assert_eq!(send(24, 17), None);
         assert_eq!(send(24, 18), Some(frame(24)));
+    }
+
+    #[test]
+    fn cursor_motion_publishes_below_the_visual_noise_threshold() {
+        let mut changes = Changes::default();
+        let mut pixels = vec![0; 1280 * 720 * 4];
+        let t = Instant::now();
+        let mut send = |pixels: &[u8], cursor, seconds| {
+            changes.frame(
+                pixels,
+                1280 * 4,
+                (1280, 720),
+                (1280, 720),
+                cursor,
+                t + Duration::from_secs(seconds),
+            )
+        };
+        assert!(send(&pixels, (0., 0.), 0).is_some());
+        pixels[8 * 4] = 255;
+        assert!(send(&pixels, (0., 0.), 1).is_none());
+        assert!(send(&pixels, (8., 0.), 2).is_some());
+        assert!(send(&pixels, (8., 0.), 3).is_none());
     }
 
     #[test]
@@ -331,7 +355,7 @@ mod tests {
             padded[50] = 38;
             padded[57] = 65;
             slot.publish(Ok(changes
-                .frame(&padded, 24, (4, 4), output, Instant::now())
+                .frame(&padded, 24, (4, 4), output, (0., 0.), Instant::now())
                 .unwrap()));
         }
         assert_eq!(

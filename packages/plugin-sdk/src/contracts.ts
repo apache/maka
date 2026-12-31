@@ -80330,6 +80330,25 @@ export const contracts: {
                 properties: {
                   kind: {
                     type: 'string',
+                    const: 'moved',
+                  },
+                  seq: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  destination: {
+                    $ref: '#/$defs/DesktopMove',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'seq', 'destination'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
                     const: 'shown',
                   },
                   target: {
@@ -80354,6 +80373,55 @@ export const contracts: {
               },
             ],
             $defs: {
+              DesktopMove: {
+                anyOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      position: {
+                        $ref: '#/$defs/DesktopPosition',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['position'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      x: {
+                        type: 'number',
+                        format: 'double',
+                        minimum: 0,
+                        maximum: 1,
+                      },
+                      y: {
+                        type: 'number',
+                        format: 'double',
+                        minimum: 0,
+                        maximum: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['x', 'y'],
+                  },
+                ],
+              },
+              DesktopPosition: {
+                type: 'string',
+                enum: [
+                  'cursor',
+                  'auto',
+                  'top_left',
+                  'top_center',
+                  'top_right',
+                  'left',
+                  'center',
+                  'right',
+                  'bottom_left',
+                  'bottom_center',
+                  'bottom_right',
+                ],
+              },
               DesktopTarget: {
                 oneOf: [
                   {

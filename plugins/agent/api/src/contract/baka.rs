@@ -53,10 +53,44 @@ pub enum DesktopTarget {
     Session { session_id: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopPosition {
+    Cursor,
+    Auto,
+    TopLeft,
+    TopCenter,
+    TopRight,
+    Left,
+    Center,
+    Right,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum DesktopMove {
+    Named {
+        position: DesktopPosition,
+    },
+    Point {
+        #[schemars(range(min = 0.0, max = 1.0))]
+        x: f64,
+        #[schemars(range(min = 0.0, max = 1.0))]
+        y: f64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum DesktopOverlayState {
     Hidden,
+    Moved {
+        seq: u64,
+        destination: DesktopMove,
+    },
     Shown {
         target: DesktopTarget,
         attention: DesktopAttention,

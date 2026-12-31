@@ -274,6 +274,7 @@
   "Authentication value prefix (optional)": "인증 값 접두사 (선택 사항)",
   "Auto self-signed HTTPS": "자동 자체 서명 HTTPS",
   "Auto-detect LAN IP": "LAN IP 자동 감지",
+  "Auto-position": "자동 배치",
   "Automatic": "자동",
   "Automatic HTTPS (self-signed)": "자동 HTTPS(자체 서명)",
   "Automatic HTTPS with a self-signed certificate managed in state directory.": "상태 디렉터리에서 자체 서명 HTTPS 인증서를 자동으로 관리합니다.",

@@ -310,6 +310,17 @@ async fn realtime_desktop_requires_screen_and_settles_one_host_call_per_provider
         .await
         .unwrap();
         assert!(!setup.tools.iter().any(|t| t.name == "Desktop"));
+        assert!(setup.tools.iter().any(|t| t.name == super::MOVE_ON_DESKTOP));
+        let (status, result) = call
+            .tool(
+                "come-here",
+                super::MOVE_ON_DESKTOP.into(),
+                json!({"position":"cursor"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, ToolSettlement::Returned, "{result}");
+        assert_eq!(result, json!({"updated":true}));
         let (status, _) = call.tool("off", "Desktop".into(), json!({})).await.unwrap();
         assert_eq!(status, ToolSettlement::Rejected);
         call.close().await.unwrap();

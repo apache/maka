@@ -59,6 +59,26 @@ enum Mode<'a> {
     Stream(&'a ScreenConfig),
 }
 
+fn capture_configuration(mode: &Mode<'_>) -> Retained<SCStreamConfiguration> {
+    // SAFETY: the new configuration is exclusively owned until handed to ScreenCaptureKit.
+    unsafe {
+        let config = SCStreamConfiguration::new();
+        config.setShowsCursor(matches!(mode, Mode::Stream(_)));
+        config
+    }
+}
+
+#[test]
+fn only_live_sharing_captures_the_cursor() {
+    let stream = capture_configuration(&Mode::Stream(&ScreenConfig::default()));
+    let screenshot = capture_configuration(&Mode::Screenshot(1.));
+    // SAFETY: both configurations remain live while reading their properties.
+    unsafe {
+        assert!(stream.showsCursor());
+        assert!(!screenshot.showsCursor());
+    }
+}
+
 fn request(
     content: &SCShareableContent,
     display: CGDirectDisplayID,
@@ -72,8 +92,7 @@ fn request(
             .find(|candidate| candidate.displayID() == display)
             .ok_or("ScreenCaptureKit does not list the display")?;
         let pid = std::process::id() as i32;
-        let config = SCStreamConfiguration::new();
-        config.setShowsCursor(false);
+        let config = capture_configuration(&mode);
         let filter = match mode {
             Mode::Screenshot(scale) => {
                 let floating: Vec<_> = content
@@ -226,11 +245,13 @@ define_class!(
                     Ok(pixels) => pixels,
                     Err(error) => return self.ivars().latest.publish(Err(error)),
                 };
+                let cursor = objc2_app_kit::NSEvent::mouseLocation();
                 let frame = self.ivars().changes.lock().unwrap().frame(
                     pixels,
                     stride,
                     size,
                     size,
+                    (cursor.x, cursor.y),
                     Instant::now(),
                 );
                 if let Some(frame) = frame {
