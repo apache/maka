@@ -491,6 +491,25 @@ impl Turn {
         }
         Ok(())
     }
+    async fn close_open_messages(&mut self, output: &dyn OutputSink) -> Result<(), Error> {
+        let open: Vec<String> = self
+            .messages
+            .iter()
+            .filter(|(_, message)| !message.ended)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in open {
+            output
+                .emit(Output::MessageEnd {
+                    message_id: id.clone(),
+                })
+                .await?;
+            if let Some(message) = self.messages.get_mut(&id) {
+                message.ended = true;
+            }
+        }
+        Ok(())
+    }
     async fn event(
         &mut self,
         event: Value,
@@ -828,6 +847,7 @@ impl Turn {
                         ));
                     }
                 };
+                self.close_open_messages(output).await?;
                 if let Some(mut usage) = self.usage.take() {
                     usage.duration_ms = p["turn"]["durationMs"].as_u64();
                     output
