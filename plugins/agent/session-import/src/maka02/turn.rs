@@ -231,8 +231,9 @@ impl Builder {
             }
             Event::BrokeOff(text) => {
                 let text = format!("{text}\n\n[Response stream ended before completion]");
+                let part = ModelPart::display_only(text);
                 let reply = self.start_reply(None, origin);
-                self.replies[reply].say(TextKind::Text, text);
+                self.replies[reply].texts.push(part);
             }
             Event::Called {
                 step,
