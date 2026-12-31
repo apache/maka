@@ -710,7 +710,7 @@ async fn run_reuses_service_host_and_keeps_a_pending_permission_until_stopped() 
     })
     .await;
 
-    let root = env.init_root("root-serve", &mock.base_url(), "workspace-write");
+    let root = env.init_root("root-serve", &mock.base_url(), "read-only");
     let (mut serve_child, drain) = spawn_serve_host(&env, &root);
 
     let mut ok_cmd = env.maka_command();

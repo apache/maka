@@ -2519,7 +2519,7 @@
   "Reacted by": "Reazioni di",
   "Read": "Leggi",
   "Read a pending request": "Leggi una richiesta in sospeso",
-  "Read and write within the workspace.": "Legge e scrive all’interno del workspace.",
+  "Read and write within the workspace, with network access.": "Legge e scrive all’interno del workspace, con accesso di rete.",
   "Read checklist": "Leggi lista di controllo",
   "Read confirmation rejected: {reason}": "Conferma di lettura rifiutata: {reason}",
   "Read conversation history": "Leggi cronologia conversazione",

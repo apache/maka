@@ -2519,7 +2519,7 @@
   "Reacted by": "リアクションしたメンバー",
   "Read": "読み取り",
   "Read a pending request": "保留中のリクエストを読み取る",
-  "Read and write within the workspace.": "ワークスペース内のファイルを読み書きします。",
+  "Read and write within the workspace, with network access.": "ワークスペース内のファイルを読み書きし、ネットワークアクセスを許可します。",
   "Read checklist": "チェックリストを確認",
   "Read confirmation rejected: {reason}": "既読確認が拒否されました：{reason}",
   "Read conversation history": "会話履歴を読み取る",
