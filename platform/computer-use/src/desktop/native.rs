@@ -744,6 +744,17 @@ impl Desktop {
         false
     }
 
+    #[cfg(test)]
+    pub(super) fn seed_observed_window_for_test(&mut self, window: u32, app: &str, obs: &str) {
+        self.current = Some(Identity {
+            id: u64::from(window),
+            pid: 42,
+            generation: None,
+            app: app.into(),
+        });
+        self.observation = Some(obs.into());
+    }
+
     pub(super) fn run(
         &mut self,
         mut request: DesktopRequest,
@@ -839,14 +850,19 @@ impl Desktop {
                 }
                 if target.is_none() {
                     let id = Identity::resolve(request.target.take(), self.current.as_ref())?;
-                    state = Some(ContextState::read(&id)?);
-                    target = Some(id);
-                    if request.observation.is_some()
-                        && (self.current != target || self.observation != request.observation)
-                    {
+                    let same_target = self.current.as_ref() == Some(&id);
+                    if super::is_stale_observation(
+                        request.observation.as_deref(),
+                        same_target,
+                        self.observation.as_deref(),
+                        std::iter::once(&step).chain(request.steps.iter()),
+                    ) {
+                        target = Some(id);
                         stop = Some("stale_observation");
                         break;
                     }
+                    state = Some(ContextState::read(&id)?);
+                    target = Some(id);
                 }
                 let id = target.as_ref().unwrap();
                 let context = state.as_mut().unwrap();
@@ -1097,11 +1113,6 @@ impl Desktop {
                     request.target.take(),
                     self.current.as_ref(),
                 )?);
-                if request.observation.is_some()
-                    && (self.current != target || self.observation != request.observation)
-                {
-                    stop = Some("stale_observation")
-                }
             }
             Ok(())
         })();
@@ -1162,39 +1173,45 @@ impl Desktop {
             }
         }
         if let Some(id) = target {
-            let closed = stop == Some("window_closed");
-            if closed || self.current.as_ref() != Some(&id) {
-                self.refs.clear();
-                self.geometry = None;
-                self.observation = None;
-            }
             let key = id.key();
             reply["target"] = json!(key);
-            if closed {
-                preview.remove(epoch, &key);
-                self.current = None;
-            } else if !matches!(
-                stop,
-                Some("emergency" | "user_input" | "cancelled" | "denied" | "hand_over")
-            ) {
-                preview.register(
-                    epoch,
-                    key,
-                    PreviewKind::App,
-                    id.app.clone(),
-                    Arc::new(id.clone()),
-                );
-                preview.mode(StageMode::Drive);
-                if include != Include::None
-                    && let Err(e) = self.observe(&id, include, rect, &mut reply)
-                {
-                    stop.get_or_insert("observation_failed");
-                    error = Some(match error {
-                        Some(cause) => format!("{cause}; observation: {e}"),
-                        None => e.to_string(),
-                    })
+            if stop == Some("stale_observation") {
+                if self.current.as_ref() == Some(&id) {
+                    reply["observation"] = json!(self.observation);
                 }
-                self.current = Some(id)
+            } else {
+                let closed = stop == Some("window_closed");
+                if closed || self.current.as_ref() != Some(&id) {
+                    self.refs.clear();
+                    self.geometry = None;
+                    self.observation = None;
+                }
+                if closed {
+                    preview.remove(epoch, &key);
+                    self.current = None;
+                } else if !matches!(
+                    stop,
+                    Some("emergency" | "user_input" | "cancelled" | "denied" | "hand_over")
+                ) {
+                    preview.register(
+                        epoch,
+                        key,
+                        PreviewKind::App,
+                        id.app.clone(),
+                        Arc::new(id.clone()),
+                    );
+                    preview.mode(StageMode::Drive);
+                    if include != Include::None
+                        && let Err(e) = self.observe(&id, include, rect, &mut reply)
+                    {
+                        stop.get_or_insert("observation_failed");
+                        error = Some(match error {
+                            Some(cause) => format!("{cause}; observation: {e}"),
+                            None => e.to_string(),
+                        })
+                    }
+                    self.current = Some(id)
+                }
             }
         }
         if stop == Some("window_unavailable") {
@@ -1312,5 +1329,121 @@ mod tests {
         assert_eq!(target(window(13, 43, Some(100))), None);
         assert_eq!(target(window(14, 42, Some(101))), None);
         assert_eq!(target(window(15, 42, None)), None);
+    }
+
+    struct DenySafety;
+    impl Safety for DenySafety {
+        fn assess<'a>(
+            &'a self,
+            _evidence: &'a Evidence,
+        ) -> futures_util::future::BoxFuture<'a, Result<Decision, ToolError>> {
+            Box::pin(async { Ok(Decision::Deny) })
+        }
+        fn confirm<'a>(
+            &'a self,
+            _evidence: &'a Evidence,
+        ) -> futures_util::future::BoxFuture<'a, Result<bool, ToolError>> {
+            Box::pin(async { Ok(false) })
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_observation_preserves_state_and_allows_empty_observe() {
+        tokio::task::spawn_blocking(|| {
+            let screen = Identity {
+                id: 0,
+                pid: 0,
+                generation: None,
+                app: "screen".into(),
+            };
+            let mut desktop = Desktop {
+                current: Some(screen.clone()),
+                observation: Some("obs-current".into()),
+                ..Default::default()
+            };
+            let safety: Arc<dyn Safety> = Arc::new(DenySafety);
+            let preview = PreviewRegistry::default();
+            let epoch = NativeEpochId::new();
+            let cursor = crate::cursor::Spec::default();
+
+            // Repeated stale mutating requests must abort without rotating observation.
+            for stale in ["obs-stale-1", "obs-stale-2"] {
+                let req: DesktopRequest = serde_json::from_value(json!({
+                    "target": "screen",
+                    "observation": stale,
+                    "steps": [{"op": "click", "target": [10, 20]}]
+                }))
+                .unwrap();
+                let reply = desktop
+                    .run(
+                        req,
+                        safety.clone(),
+                        CancellationToken::new(),
+                        preview.clone(),
+                        epoch,
+                        &cursor,
+                    )
+                    .unwrap();
+                assert_eq!(reply["executed"], 0);
+                assert_eq!(reply["stop"]["reason"], "stale_observation");
+                assert_eq!(reply["stop"]["nextStep"], 0);
+                assert_eq!(reply["observation"], "obs-current");
+                assert_eq!(desktop.observation.as_deref(), Some("obs-current"));
+                assert!(desktop.current.as_ref() == Some(&screen));
+            }
+
+            // A stale click targeting another window must not clobber the active target or observation.
+            let other = Identity {
+                id: 42,
+                pid: 100,
+                generation: Some(1),
+                app: "Editor".into(),
+            };
+            desktop.current = Some(other.clone());
+            let cross_target_req: DesktopRequest = serde_json::from_value(json!({
+                "target": "screen",
+                "observation": "obs-current",
+                "steps": [{"op": "click", "target": [10, 20]}]
+            }))
+            .unwrap();
+            let reply = desktop
+                .run(
+                    cross_target_req,
+                    safety.clone(),
+                    CancellationToken::new(),
+                    preview.clone(),
+                    epoch,
+                    &cursor,
+                )
+                .unwrap();
+            assert_eq!(reply["executed"], 0);
+            assert_eq!(reply["stop"]["reason"], "stale_observation");
+            assert!(reply.get("observation").is_none_or(Value::is_null));
+            assert!(desktop.current.as_ref() == Some(&other));
+            assert_eq!(desktop.observation.as_deref(), Some("obs-current"));
+
+            // Empty-step observation request with a stale observation must not be blocked.
+            desktop.current = Some(screen);
+            let bare_observe: DesktopRequest = serde_json::from_value(json!({
+                "target": "screen",
+                "observation": "obs-stale",
+                "observe": "none"
+            }))
+            .unwrap();
+            let reply = desktop
+                .run(
+                    bare_observe,
+                    safety,
+                    CancellationToken::new(),
+                    preview,
+                    epoch,
+                    &cursor,
+                )
+                .unwrap();
+            assert!(reply["stop"].is_null(), "unexpected stop: {reply}");
+            assert_eq!(reply["target"], "screen");
+        })
+        .await
+        .unwrap();
     }
 }
