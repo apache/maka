@@ -136,3 +136,27 @@ test('refresh preserves newly added desktop states when the first phone photo re
     { kind: 'custom', defaultAsset: 'phone', workingAsset: 'old', errorAsset: 'error' },
   );
 });
+
+test('saving an idle photo keeps the first state photo picked from a preset', async () => {
+  const initial = { revision: 41, bakaAppearance: defaultBakaAppearance };
+  for (const slot of ['workingAsset', 'waitingAsset', 'errorAsset'] as const) {
+    const first = withPhoto(initial.bakaAppearance.avatar, slot, 'A.gif');
+    const draft = withPhoto(first, 'defaultAsset', 'B.jpg');
+    const rpc = {
+      mutate: async (_endpoint: string, _method: string, input: unknown) => {
+        assert.deepEqual(input, {
+          expectedRevision: 41,
+          mutation: {
+            kind: 'baka_appearance',
+            bakaAppearance: {
+              ...defaultBakaAppearance,
+              avatar: { kind: 'custom', defaultAsset: 'B.jpg', [slot]: 'A.gif' },
+            },
+          },
+        });
+        return { kind: 'committed', revision: 42 };
+      },
+    } as unknown as SettingsRpc;
+    assert.equal((await saveAvatar(rpc, initial, draft)).kind, 'committed');
+  }
+});

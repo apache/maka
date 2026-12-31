@@ -24,9 +24,9 @@ export type AppearanceBasis = { revision: number; bakaAppearance: BakaAppearance
 export type PhotoSlot = 'defaultAsset' | 'workingAsset' | 'waitingAsset' | 'errorAsset';
 
 export function withPhoto(avatar: BakaAvatar, slot: PhotoSlot, src: string): BakaAvatar {
-  return avatar.kind === 'custom'
-    ? { ...avatar, [slot]: src }
-    : { kind: 'custom', defaultAsset: src };
+  // A custom avatar needs a default, but replacing it must not erase the chosen state.
+  if (avatar.kind === 'preset') return { kind: 'custom', defaultAsset: src, [slot]: src };
+  return { ...avatar, [slot]: src };
 }
 
 // A revision covers all assistant preferences. Only carry edited photos across a refresh.
