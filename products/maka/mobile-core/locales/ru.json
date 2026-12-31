@@ -1514,5 +1514,7 @@
   "Bold": "Жирный",
   "Code": "Код",
   "Delete this note?": "Удалить эту заметку?",
-  "This action cannot be undone.": "Это действие нельзя отменить."
+  "This action cannot be undone.": "Это действие нельзя отменить.",
+  "Could not delete note.": "Не удалось удалить заметку.",
+  "Load latest": "Загрузить последнюю"
 }

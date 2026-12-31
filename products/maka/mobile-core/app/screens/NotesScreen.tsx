@@ -59,11 +59,13 @@ import { tr } from '../locale';
 import { activeHostInfo, hostById, openChatLink, showToast } from '../state/hostPool';
 import {
   applyMarkdownShortcut,
+  bumpNotesVersion,
   clearNoteDraft,
   extractNoteOutline,
   getNoteDraft,
   groupNotesByTime,
   isNoteDraftDirty,
+  joinNoteFrontmatter,
   mutateNotes,
   normalizeNoteUriTarget,
   noteAssetId,
@@ -71,6 +73,7 @@ import {
   noteDraftKey,
   noteFolder,
   noteImage,
+  notesVersion,
   noteTitle,
   noteTitleHighlightParts,
   noteUri,
@@ -133,11 +136,13 @@ function useNoteCopy() {
 export function NotesScreen(props: {
   target: NotesTarget;
   backLabel?: string;
+  active?: () => boolean;
   onBack: () => void;
   onOpen: (id: string) => void;
   onOpenAllNotes?: () => void;
 }) {
   const target = props.target;
+  const isActive = () => (props.active ? props.active() : true);
   const connected = () => {
     const host = activeHostInfo(target.rootId);
     return host?.endpoints.includes('notes') ? [host.generation] : [];
@@ -161,6 +166,7 @@ export function NotesScreen(props: {
       <NotesListPage
         target={target}
         connected={connected}
+        active={isActive}
         backLabel={backLabel}
         search={search}
         query={query}
@@ -177,6 +183,7 @@ export function NotesScreen(props: {
       target={target}
       noteId={target.noteId}
       connected={connected}
+      active={isActive}
       backLabel={backLabel}
       onBack={props.onBack}
       onOpen={props.onOpen}
@@ -188,6 +195,7 @@ export function NotesScreen(props: {
 function NotesListPage(props: {
   target: NotesTarget;
   connected: () => number[];
+  active: () => boolean;
   backLabel: () => string | undefined;
   search: Signal<string>;
   query: Signal<string>;
@@ -217,7 +225,7 @@ function NotesListPage(props: {
     keymap.bind(
       'mod+n',
       () => {
-        if (props.connected().length && !composingNew()) startNewNote();
+        if (props.active() && props.connected().length && !composingNew()) startNewNote();
       },
       { when: 'always', title: tr('New note') },
     ),
@@ -381,11 +389,13 @@ function NotesListPage(props: {
         draftKey={createKey}
         rootId={props.target.rootId}
         connection={activeConn}
+        active={props.active}
         backLabel={tr('Notes')}
         onCopy={copyNoteText}
         onClose={() => clearNoteDraft(createKey)}
         onSaved={(saved) => {
           clearNoteDraft(createKey);
+          bumpNotesVersion();
           reload();
           props.onOpen(saved.id);
         }}
@@ -444,6 +454,7 @@ function NotesList(props: {
     query: query(),
     folder: folder() ?? undefined,
     tick: refreshTick(),
+    version: notesVersion(),
   }));
 
   const firstPage = resource(requestKey, async (input) => {
@@ -574,11 +585,12 @@ function NotesList(props: {
     if (action !== 'delete') return;
     try {
       await mutateNotes(props.target, 'delete', { id });
+      bumpNotesVersion();
       items.update((prev) => prev.filter((n) => n.id !== id));
       totalMatches.update((c) => Math.max(0, c - 1));
       announce(tr('Delete note'));
     } catch {
-      showToast(tr('Could not save note.'));
+      showToast(tr('Could not delete note.'));
     }
   };
   const hostName = () => hostById(props.target.rootId)?.hostName ?? '';
@@ -1001,6 +1013,7 @@ function NoteReaderPage(props: {
   target: NotesTarget;
   noteId: string;
   connected: () => number[];
+  active: () => boolean;
   backLabel: () => string | undefined;
   onBack: () => void;
   onOpen: (id: string) => void;
@@ -1073,17 +1086,18 @@ function NoteReaderPage(props: {
     if (action !== 'delete') return;
     try {
       await mutateNotes(conn, 'delete', { id: props.noteId });
+      bumpNotesVersion();
       clearNoteDraft(editKey);
       props.onBack();
     } catch {
-      showToast(tr('Could not save note.'));
+      showToast(tr('Could not delete note.'));
     }
   };
   cleanup(
     keymap.bind(
       'mod+e',
       () => {
-        if (!editingDraft() && canEdit()) startEdit();
+        if (props.active() && !editingDraft() && canEdit()) startEdit();
       },
       { when: 'always', title: tr('Edit') },
     ),
@@ -1320,11 +1334,13 @@ function NoteReaderPage(props: {
         draftKey={editKey}
         rootId={props.target.rootId}
         connection={activeConn}
+        active={props.active}
         backLabel={compactBackTitle(currentTitle())}
         onCopy={copyNoteText}
         onClose={() => clearNoteDraft(editKey)}
         onSaved={(saved) => {
           clearNoteDraft(editKey);
+          bumpNotesVersion();
           currentContent.set(saved.content);
           currentRevision.set(saved.revision);
           currentTitle.set(noteTitle(saved.title));
@@ -2052,6 +2068,7 @@ function NoteEditorPage(props: {
   draftKey: string;
   rootId: string;
   connection: () => NotesConnection | null;
+  active: () => boolean;
   backLabel: string;
   onCopy: (text: string) => Promise<void>;
   onClose: () => void;
@@ -2060,6 +2077,7 @@ function NoteEditorPage(props: {
   const insets = safeAreaInsets();
   const saving = signal(false);
   const composing = signal(false);
+  const dialogOpen = signal(false);
   const errorText = signal<string | null>(null);
   const selection = signal({ start: 0, end: 0 });
   let inputRef: InputRef | undefined;
@@ -2086,10 +2104,33 @@ function NoteEditorPage(props: {
     setTimeout(() => inputRef?.setSelection(next.start, next.end), 0);
   };
 
+  const settleSaved = (
+    submitted: NoteDraft,
+    saved: { id: string; title: string; content: string; revision: string },
+  ) => {
+    const latest = getNoteDraft(props.draftKey);
+    // Preserve edits typed while the save request was in flight instead of wiping them.
+    if (latest && latest.body !== submitted.body) {
+      const split = splitNoteFrontmatter(saved.content);
+      setNoteDraft(props.draftKey, {
+        ...latest,
+        mode: 'edit',
+        noteId: saved.id,
+        frontmatter: split.frontmatter,
+        initialBody: split.body,
+        expectedRevision: saved.revision,
+      });
+      bumpNotesVersion();
+      return false;
+    }
+    props.onSaved(saved);
+    return true;
+  };
+
   const save = async (overrideRevision?: string | null): Promise<boolean> => {
-    const current = draft();
-    if (!current || saving()) return false;
-    if (current.mode === 'create' && !current.body.trim()) {
+    const submitted = draft();
+    if (!submitted || saving()) return false;
+    if (!isNoteDraftDirty(submitted)) {
       props.onClose();
       return true;
     }
@@ -2102,35 +2143,36 @@ function NoteEditorPage(props: {
     saving.set(true);
     errorText.set(null);
     try {
-      const fullContent = current.frontmatter + current.body;
-      if (current.mode === 'create') {
+      const fullContent = joinNoteFrontmatter(submitted.frontmatter, submitted.body);
+      if (submitted.mode === 'create') {
         const res = await mutateNotes(conn, 'create', { content: fullContent });
-        props.onSaved(res.note);
-        return true;
+        return settleSaved(submitted, res.note);
       }
       const res = await mutateNotes(conn, 'edit', {
-        id: current.noteId!,
+        id: submitted.noteId!,
         content: fullContent,
-        expectedRevision: overrideRevision !== undefined ? overrideRevision : current.expectedRevision,
+        expectedRevision: overrideRevision !== undefined ? overrideRevision : submitted.expectedRevision,
       });
       if (res.kind === 'updated') {
-        props.onSaved(res.note);
-        return true;
+        return settleSaved(submitted, res.note);
       }
       if (res.kind === 'conflict') {
+        dialogOpen.set(true);
         const { action } = await AlertDialog.show({
           title: tr('Note was updated on {hostName}.', { hostName: hostName() }),
           actions: [
-            { id: 'copy_load', label: tr('Copy draft and load latest') },
+            { id: 'copy', label: tr('Copy draft') },
+            { id: 'load_latest', label: tr('Load latest'), role: 'destructive' },
             { id: 'overwrite', label: tr('Overwrite with mine'), role: 'destructive' },
             { id: 'cancel', label: tr('Keep editing'), role: 'cancel' },
           ],
-        });
-        if (action === 'copy_load') {
+        }).finally(() => dialogOpen.set(false));
+        if (action === 'copy') {
           await props.onCopy(fullContent);
+        } else if (action === 'load_latest') {
           const latest = splitNoteFrontmatter(res.current.content);
           setNoteDraft(props.draftKey, {
-            ...current,
+            ...submitted,
             frontmatter: latest.frontmatter,
             initialBody: latest.body,
             body: latest.body,
@@ -2143,6 +2185,7 @@ function NoteEditorPage(props: {
         return false;
       }
       if (res.kind === 'not_found') {
+        dialogOpen.set(true);
         const { action } = await AlertDialog.show({
           title: tr('Note was deleted on {hostName}.', { hostName: hostName() }),
           actions: [
@@ -2150,11 +2193,10 @@ function NoteEditorPage(props: {
             { id: 'copy', label: tr('Copy draft') },
             { id: 'cancel', label: tr('Keep editing'), role: 'cancel' },
           ],
-        });
+        }).finally(() => dialogOpen.set(false));
         if (action === 'create_copy') {
           const created = await mutateNotes(conn, 'create', { content: fullContent });
-          props.onSaved(created.note);
-          return true;
+          return settleSaved(submitted, created.note);
         }
         if (action === 'copy') await props.onCopy(fullContent);
         return false;
@@ -2169,10 +2211,12 @@ function NoteEditorPage(props: {
   };
 
   const leave = async () => {
+    if (dialogOpen()) return;
     if (!dirty()) {
       props.onClose();
       return;
     }
+    dialogOpen.set(true);
     const { action } = await AlertDialog.show({
       title: tr('Save changes?'),
       description: tr('Your changes have not been saved to {hostName}.', { hostName: hostName() }),
@@ -2181,13 +2225,29 @@ function NoteEditorPage(props: {
         { id: 'discard', label: tr('Discard changes'), role: 'destructive' },
         { id: 'cancel', label: tr('Keep editing'), role: 'cancel' },
       ],
-    });
+    }).finally(() => dialogOpen.set(false));
     if (action === 'discard') props.onClose();
     else if (action === 'save') await save();
   };
 
-  cleanup(keymap.bind('mod+s', () => void save(), { when: 'always', title: tr('Save') }));
-  cleanup(keymap.bind('escape', () => void leave(), { when: 'always' }));
+  cleanup(
+    keymap.bind(
+      'mod+s',
+      () => {
+        if (props.active()) void save();
+      },
+      { when: 'always', title: tr('Save') },
+    ),
+  );
+  cleanup(
+    keymap.bind(
+      'escape',
+      () => {
+        if (props.active()) void leave();
+      },
+      { when: 'always' },
+    ),
+  );
 
   const kbHeight = () => keyboardFrame().height;
   const navTopPadding = () => 0;
@@ -2199,7 +2259,7 @@ function NoteEditorPage(props: {
       headerTransparent={false}
       headerShadowVisible={false}
       hidesBottomBarWhenPushed
-      popOnBack={!dirty()}
+      popOnBack={false}
       onBackPress={() => void leave()}
       ios={{
         headerRightItems: [
@@ -2211,6 +2271,18 @@ function NoteEditorPage(props: {
           },
         ],
       }}
+      headerRight={
+        platform.os === 'android' ? (
+          <ActionButton
+            variant="quiet"
+            compact
+            minHeight={44}
+            title={tr('Done')}
+            disabled={saving() || !online()}
+            onPress={() => void save()}
+          />
+        ) : undefined
+      }
       header={
         <ScreenHeader
           title={saving() ? tr('Saving…') : ''}
@@ -2289,6 +2361,8 @@ function NoteEditorPage(props: {
               right: 0,
               bottom: kbHeight(),
               height: 44,
+              paddingLeft: insets().left,
+              paddingRight: insets().right,
               flexDirection: 'row',
               alignItems: 'center',
               backgroundColor: token('surface'),

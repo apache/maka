@@ -70,6 +70,12 @@ export type NoteDraft = {
 };
 
 const noteDrafts = signal<Record<string, NoteDraft>>({});
+const notesMutationVersion = signal(0);
+
+export const notesVersion = () => notesMutationVersion();
+export function bumpNotesVersion() {
+  notesMutationVersion.update((v) => v + 1);
+}
 
 export function noteDraftKey(rootId: string, noteId?: string) {
   return `${rootId}:${noteId ?? '__new__'}`;
@@ -127,6 +133,13 @@ export function splitNoteFrontmatter(raw: string): { frontmatter: string; body: 
   return { frontmatter: bom, body: normalized };
 }
 
+export function joinNoteFrontmatter(frontmatter: string, body: string): string {
+  if (!frontmatter) return body;
+  if (frontmatter === '\uFEFF') return frontmatter + body;
+  const fm = !body || frontmatter.endsWith('\n') ? frontmatter : `${frontmatter}\n`;
+  return `${fm}${body}`;
+}
+
 export type MarkdownShortcutKind = 'heading' | 'task' | 'bullet' | 'bold' | 'code' | 'quote';
 
 export function applyMarkdownShortcut(
@@ -179,7 +192,7 @@ export function applyMarkdownShortcut(
     };
   }
 
-  const lineStart = text.lastIndexOf('\n', start > 0 ? start - 1 : 0) + 1;
+  const lineStart = start === 0 ? 0 : text.lastIndexOf('\n', start - 1) + 1;
   const lineEndRaw = text.indexOf('\n', lineStart);
   const lineEnd = lineEndRaw === -1 ? text.length : lineEndRaw;
   const line = text.slice(lineStart, lineEnd);

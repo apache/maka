@@ -1514,5 +1514,7 @@
   "Bold": "Gras",
   "Code": "Code",
   "Delete this note?": "Supprimer cette note ?",
-  "This action cannot be undone.": "Cette action est irréversible."
+  "This action cannot be undone.": "Cette action est irréversible.",
+  "Could not delete note.": "Impossible de supprimer la note.",
+  "Load latest": "Charger la dernière version"
 }

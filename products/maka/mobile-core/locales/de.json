@@ -1514,5 +1514,7 @@
   "Bold": "Fett",
   "Code": "Code",
   "Delete this note?": "Diese Notiz löschen?",
-  "This action cannot be undone.": "Diese Aktion kann nicht rückgängig gemacht werden."
+  "This action cannot be undone.": "Diese Aktion kann nicht rückgängig gemacht werden.",
+  "Could not delete note.": "Notiz konnte nicht gelöscht werden.",
+  "Load latest": "Neueste Version laden"
 }

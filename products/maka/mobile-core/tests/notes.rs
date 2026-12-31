@@ -706,3 +706,82 @@ fn notes_list_creates_new_note_via_compose_button() {
     assert_eq!(req["method"], "create");
     assert_eq!(req["input"]["content"], "# Fresh note\n\nHello world");
 }
+
+#[test]
+fn notes_editor_back_on_empty_new_note_clears_draft_and_yaml_only_frontmatter_joins_safely() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let channel = HostChannel::new();
+    channel.handle("ios.bootstrap", |call| call.reply(Ok(snapshot(1))));
+    let (mutate_tx, mutate_rx) = mpsc::channel();
+    channel.handle("ios.hostQuery", move |mut call| {
+        let request = call.take_data();
+        let value = match request["method"].as_str().unwrap() {
+            "search" => json!({
+                "notes": [{"id":"yaml-only.md", "title":"YAML only", "updatedAt": 1_798_750_000_000u64}],
+                "folders": [],
+                "totalMatches": 1,
+                "truncated": false
+            }),
+            "read" => json!({
+                "note": {
+                    "id": "yaml-only.md",
+                    "title": "YAML only",
+                    "uri": "note://yaml-only.md",
+                    "content": "---\ntitle: Trip\n---",
+                    "revision": "rev-1",
+                    "updatedAt": 1_798_750_000_000u64
+                }
+            }),
+            other => panic!("unexpected query {other}"),
+        };
+        call.reply(Ok(json!({"value": value})));
+    });
+    channel.handle("ios.hostMutate", move |mut call| {
+        let request = call.take_data();
+        mutate_tx.send(request.clone()).unwrap();
+        call.reply(Ok(json!({
+            "value": {
+                "kind": "updated",
+                "note": {
+                    "id": "yaml-only.md",
+                    "title": "YAML only",
+                    "uri": "note://yaml-only.md",
+                    "content": request["input"]["content"],
+                    "revision": "rev-2",
+                    "updatedAt": 1_798_750_000_100u64
+                }
+            }
+        })));
+    });
+    let mut config = engine_config(channel, runtime.handle().clone());
+    config.environment.tab_bar = false;
+    config.environment.os = Os::Windows;
+    config.environment.idiom = Idiom::Desktop;
+    config.pinned.languages = nsh_core::platform::Languages::parse(["en"]);
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("role:button[Settings]").unwrap();
+    app.press("role:button[Settings]").unwrap();
+    app.wait_for("role:button[Computer: Studio]").unwrap();
+    app.press("role:button[Computer: Studio]").unwrap();
+    app.wait_for("role:button[Notes]").unwrap();
+    app.press("role:button[Notes]").unwrap();
+    app.wait_for("YAML only").unwrap();
+
+    // Open blank new note, press Back immediately: must stay on list and NOT call create.
+    app.press("role:button[New note]").unwrap();
+    app.wait_for("role:button[Done]").unwrap();
+    app.press("role:button[Notes]").unwrap();
+    app.wait_for("YAML only").unwrap();
+    assert!(mutate_rx.try_recv().is_err());
+
+    // Edit YAML-only note without trailing newline: saved content must keep closing fence intact.
+    app.press("YAML only").unwrap();
+    app.wait_for("Empty note").unwrap();
+    app.press("role:button[Edit]").unwrap();
+    app.wait_for("label:Start writing…").unwrap();
+    app.type_text("label:Start writing…", "hello").unwrap();
+    app.press("role:button[Done]").unwrap();
+    let req = mutate_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(req["method"], "edit");
+    assert_eq!(req["input"]["content"], "---\ntitle: Trip\n---\nhello");
+}

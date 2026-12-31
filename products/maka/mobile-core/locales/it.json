@@ -1514,5 +1514,7 @@
   "Bold": "Grassetto",
   "Code": "Codice",
   "Delete this note?": "Eliminare questa nota?",
-  "This action cannot be undone.": "Questa azione non può essere annullata."
+  "This action cannot be undone.": "Questa azione non può essere annullata.",
+  "Could not delete note.": "Impossibile eliminare la nota.",
+  "Load latest": "Carica l’ultima versione"
 }

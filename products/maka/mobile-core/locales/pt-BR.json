@@ -1514,5 +1514,7 @@
   "Bold": "Negrito",
   "Code": "Código",
   "Delete this note?": "Excluir esta nota?",
-  "This action cannot be undone.": "Esta ação não pode ser desfeita."
+  "This action cannot be undone.": "Esta ação não pode ser desfeita.",
+  "Could not delete note.": "Não foi possível excluir a nota.",
+  "Load latest": "Carregar mais recente"
 }
