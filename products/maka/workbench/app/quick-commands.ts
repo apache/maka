@@ -28,8 +28,103 @@ export type CommandChoices = Readonly<Record<string, CommandChoice>>;
 export const MAX_ALIAS_LENGTH = 32;
 export const typingShortcut = 'mod+alt+shift+b';
 
-export function isTypingShortcut(key: string, apple: boolean) {
-  return key === typingShortcut || key === typingShortcut.replace('mod', apple ? 'cmd' : 'ctrl');
+export type RealtimeShortcutField = 'typing' | 'hold' | 'call';
+
+export type RealtimeShortcuts = {
+  readonly typing: string | null;
+  readonly hold: string | null;
+  readonly call: string | null;
+};
+
+export type ShortcutConflict =
+  | { readonly kind: 'launcher' }
+  | { readonly kind: 'realtime'; readonly field: RealtimeShortcutField }
+  | { readonly kind: 'command'; readonly key: string }
+  | { readonly kind: 'disabled' };
+
+export function resolveShortcut(key: string, apple: boolean): string {
+  return key
+    .split('+')
+    .map((part) => (part === 'mod' ? (apple ? 'cmd' : 'ctrl') : part))
+    .join('+');
+}
+
+export function sameShortcut(
+  a: string | null | undefined,
+  b: string | null | undefined,
+  apple: boolean,
+): boolean {
+  if (!a || !b) return false;
+  return resolveShortcut(a, apple) === resolveShortcut(b, apple);
+}
+
+export function isRecordableShortcut(
+  key: string,
+  apple: boolean,
+  keys?: readonly string[],
+): boolean {
+  return (keys ?? recordable(apple)).includes(resolveShortcut(key, apple));
+}
+
+export function canonicalTypingShortcut(key: string | null, apple: boolean): string | null {
+  if (key === null) return null;
+  return sameShortcut(key, typingShortcut, apple) ? typingShortcut : key;
+}
+
+type ShortcutRecorderHandler = (shortcut: string) => void;
+const RECORDER_SLOT = Symbol.for('maka.activeShortcutRecorder');
+const recorderGlobals = globalThis as Record<symbol, ShortcutRecorderHandler | null | undefined>;
+
+export function claimShortcutRecording(onShortcut: ShortcutRecorderHandler): () => void {
+  recorderGlobals[RECORDER_SLOT] = onShortcut;
+  return () => {
+    if (recorderGlobals[RECORDER_SLOT] === onShortcut) recorderGlobals[RECORDER_SLOT] = null;
+  };
+}
+
+export function interceptGlobalShortcut(shortcut: string): boolean {
+  const handler = recorderGlobals[RECORDER_SLOT];
+  if (!handler) return false;
+  handler(shortcut);
+  return true;
+}
+
+export function findShortcutConflict(
+  shortcut: string,
+  state: {
+    readonly apple: boolean;
+    readonly launcher?: string | null;
+    readonly realtime: RealtimeShortcuts;
+    readonly commands?: readonly { readonly key: string; readonly shortcut: string }[];
+    readonly reserved?: (shortcut: string) => boolean;
+    readonly excludeRealtime?: RealtimeShortcutField;
+    readonly excludeCommandKey?: string;
+    readonly excludeLauncher?: boolean;
+  },
+): ShortcutConflict | null {
+  const { apple, realtime } = state;
+  if (!state.excludeLauncher && sameShortcut(shortcut, state.launcher, apple)) {
+    return { kind: 'launcher' };
+  }
+  if (state.excludeRealtime !== 'typing' && sameShortcut(shortcut, realtime.typing, apple)) {
+    return { kind: 'realtime', field: 'typing' };
+  }
+  if (state.excludeRealtime !== 'hold' && sameShortcut(shortcut, realtime.hold, apple)) {
+    return { kind: 'realtime', field: 'hold' };
+  }
+  if (state.excludeRealtime !== 'call' && sameShortcut(shortcut, realtime.call, apple)) {
+    return { kind: 'realtime', field: 'call' };
+  }
+  const other = state.commands?.find(
+    (item) => item.key !== state.excludeCommandKey && sameShortcut(item.shortcut, shortcut, apple),
+  );
+  if (other) {
+    return { kind: 'command', key: other.key };
+  }
+  if (state.reserved?.(shortcut)) {
+    return { kind: 'disabled' };
+  }
+  return null;
 }
 
 const isChoice = (value: unknown): value is CommandChoice => {

@@ -19,6 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { claimShortcutRecording } from '../app/quick-commands.ts';
 import {
   getQuickToolsAgentBridge,
   notifyQuickToolsLocalChange,
@@ -863,4 +864,83 @@ test('external apply forwards changedFields so unrelated updates do not overwrit
   } finally {
     stopExternal();
   }
+});
+
+test('active shortcut recording intercepts registered call, launcher, and command global hotkeys without firing actions', async () => {
+  const registered = new Map();
+  const adapter = {
+    register(shortcut, onPress) {
+      registered.set(shortcut, onPress);
+      return Promise.resolve(true);
+    },
+    unregister(shortcut) {
+      registered.delete(shortcut);
+    },
+    registered,
+  };
+  const coordinator = createShortcutCoordinator(adapter);
+  let callToggles = 0;
+  let launcherOpens = 0;
+  let commandRuns = 0;
+
+  await coordinator.sync([
+    {
+      shortcut: 'cmd+shift+c',
+      field: 'bakaRealtime.call',
+      ownerId: 'bakaRealtime',
+      onPress: () => {
+        callToggles += 1;
+      },
+    },
+    {
+      shortcut: 'alt+space',
+      field: 'launcherShortcut',
+      ownerId: 'launcher',
+      onPress: () => {
+        launcherOpens += 1;
+      },
+    },
+    {
+      shortcut: 'cmd+shift+n',
+      field: 'commands.notes/new.shortcut',
+      ownerId: 'command:notes/new',
+      onPress: () => {
+        commandRuns += 1;
+      },
+    },
+  ]);
+
+  const recordedA = [];
+  const recordedB = [];
+  const releaseA = claimShortcutRecording((key) => recordedA.push(key));
+  try {
+    adapter.registered.get('cmd+shift+c')?.();
+    adapter.registered.get('alt+space')?.();
+    adapter.registered.get('cmd+shift+n')?.();
+    assert.deepEqual(recordedA, ['cmd+shift+c', 'alt+space', 'cmd+shift+n']);
+    assert.equal(callToggles, 0);
+    assert.equal(launcherOpens, 0);
+    assert.equal(commandRuns, 0);
+
+    // Switching directly to a second recorder must not be clobbered by the first recorder's cleanup.
+    const releaseB = claimShortcutRecording((key) => recordedB.push(key));
+    try {
+      releaseA();
+      adapter.registered.get('cmd+shift+c')?.();
+      assert.deepEqual(recordedB, ['cmd+shift+c']);
+      assert.equal(callToggles, 0);
+    } finally {
+      releaseB();
+    }
+  } finally {
+    releaseA();
+  }
+
+  // After recording ends, global hotkeys resume normal dispatch.
+  adapter.registered.get('cmd+shift+c')?.();
+  adapter.registered.get('alt+space')?.();
+  adapter.registered.get('cmd+shift+n')?.();
+  assert.equal(callToggles, 1);
+  assert.equal(launcherOpens, 1);
+  assert.equal(commandRuns, 1);
 });

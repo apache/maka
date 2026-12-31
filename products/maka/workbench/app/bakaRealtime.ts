@@ -19,7 +19,12 @@
 
 import { host } from 'maka/host';
 import { batch, platform, signal, Storage } from 'nsh';
-import { recordable } from './quick-commands';
+import {
+  interceptGlobalShortcut,
+  isRecordableShortcut,
+  recordable,
+  typingShortcut,
+} from './quick-commands';
 import { tr } from './locale';
 import { toast } from './toastStore';
 
@@ -38,8 +43,16 @@ type Preferences = {
   backend: Backend;
   url: string;
   screen: boolean;
+  typing: string | null;
   hold: string | null;
   call: string | null;
+};
+
+type TypingShortcutProblem = 'Taken by another app' | 'Could not register shortcut';
+
+type TypingShortcutAdapter = {
+  register(shortcut: string, onPress: () => void): Promise<boolean> | boolean;
+  unregister(shortcut: string): void;
 };
 
 type Snapshot = {
@@ -58,6 +71,7 @@ const defaults: Preferences = {
   backend: 'mini',
   url: miniUrl,
   screen: false,
+  typing: typingShortcut,
   hold: null,
   call: null,
 };
@@ -70,19 +84,35 @@ const idle: Snapshot = {
   error: null,
 };
 
-function parsePreferences(raw: string): Preferences {
+function parsePreferences(raw: string): { value: Preferences; migrated: boolean } {
   const value = JSON.parse(raw);
-  const keys = recordable(platform.os === 'macos');
+  const apple = platform.os === 'macos';
+  const keys = recordable(apple);
+  const hasTyping = value !== null && typeof value === 'object' && Object.hasOwn(value, 'typing');
+  const typing = hasTyping ? value.typing : typingShortcut;
   if (
     typeof value?.enabled !== 'boolean' ||
     !backends.includes(value.backend) ||
     typeof value.url !== 'string' ||
     typeof value.screen !== 'boolean' ||
+    (typing !== null &&
+      (typeof typing !== 'string' || !isRecordableShortcut(typing, apple, keys))) ||
     (value.hold !== null && !keys.includes(value.hold)) ||
     (value.call !== null && !keys.includes(value.call))
   )
     throw new Error('Invalid Baka realtime preferences');
-  return value;
+  return {
+    value: {
+      enabled: value.enabled,
+      backend: value.backend,
+      url: value.url,
+      screen: value.screen,
+      typing,
+      hold: value.hold,
+      call: value.call,
+    },
+    migrated: !hasTyping,
+  };
 }
 
 const report = (reason: unknown) => {
@@ -99,6 +129,7 @@ function createRealtime() {
   const session = signal<'test' | 'call' | null>(null);
   const stopping = signal(false);
   const error = signal('');
+  const typingProblem = signal<TypingShortcutProblem | null>(null);
   let running: Promise<void> | undefined;
   let started = false;
   let restart = false;
@@ -109,7 +140,18 @@ function createRealtime() {
     openBaka = ensureSession;
     try {
       const raw = await Storage.getItem(storageKey);
-      if (raw !== null) preferences.set(parsePreferences(raw));
+      if (raw !== null) {
+        const { value, migrated } = parsePreferences(raw);
+        preferences.set(value);
+        if (migrated) {
+          const serialized = JSON.stringify(value);
+          saving = saving
+            .then(() => Storage.setItem(storageKey, serialized))
+            .catch((reason) => {
+              error.set(report(reason));
+            });
+        }
+      }
       ready.set(true);
     } catch (reason) {
       error.set(report(reason));
@@ -200,12 +242,46 @@ function createRealtime() {
       else state.set(idle);
       error.set('');
     }
+    if (next.typing !== previous.typing) typingProblem.set(null);
     preferences.set(next);
     saving = saving
       .then(() => Storage.setItem(storageKey, JSON.stringify(next)))
       .catch((reason) => {
         error.set(report(reason));
       });
+  };
+  const bindTypingShortcut = (
+    adapter: TypingShortcutAdapter,
+    key: string | null,
+    onPress: () => void,
+  ): (() => void) => {
+    if (!key) {
+      typingProblem.set(null);
+      return () => {};
+    }
+    let current = true;
+    void Promise.resolve(
+      adapter.register(key, () => {
+        if (interceptGlobalShortcut(key)) return;
+        onPress();
+      }),
+    ).then(
+      (ok) => {
+        if (!current) return;
+        typingProblem.set(ok ? null : 'Taken by another app');
+        if (!ok) console.warn('Quick reply shortcut unavailable', key);
+      },
+      (reason) => {
+        if (!current) return;
+        typingProblem.set('Could not register shortcut');
+        console.warn('Quick reply shortcut unavailable', key, reason);
+      },
+    );
+    return () => {
+      current = false;
+      adapter.unregister(key);
+      typingProblem.set(null);
+    };
   };
   const toggle = () => {
     if (session()) void stop();
@@ -228,7 +304,9 @@ function createRealtime() {
     session,
     stopping,
     error,
+    typingProblem,
     change,
+    bindTypingShortcut,
     start,
     stop,
     toggle,

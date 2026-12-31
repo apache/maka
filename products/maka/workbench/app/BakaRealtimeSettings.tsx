@@ -22,7 +22,7 @@ import {
   cleanup,
   computed,
   effect,
-  keymap,
+  platform,
   reduceMotion,
   signal,
   Text,
@@ -35,8 +35,14 @@ import { backends, capabilities, miniUrl, realtime as live, type Backend } from 
 import { dictationPreferences } from './dictationPreferences';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { LauncherShortcutRow, ShortcutRecorder, quickReplyConflict } from './QuickCommands';
-import { typingShortcut } from './quick-commands';
+import { LauncherShortcutRow, realtimeFieldTitle, ShortcutRecorder } from './QuickCommands';
+import {
+  canonicalTypingShortcut,
+  findShortcutConflict,
+  sameShortcut,
+  typingShortcut,
+  type RealtimeShortcutField,
+} from './quick-commands';
 import type { QuickTools } from './QuickTools';
 import { SettingsAnchor } from './SettingsAnchor';
 import {
@@ -52,6 +58,7 @@ import {
 import { capsuleRadius, useResolvedTheme } from '@maka-agent/ui';
 
 const prefs = live.preferences;
+const apple = platform.os === 'macos' || platform.os === 'ios';
 
 export const realtimeSearch = () => [
   {
@@ -73,7 +80,7 @@ export const realtimeSearch = () => [
 ];
 
 function RealtimeShortcut(props: {
-  field: 'call' | 'hold';
+  field: RealtimeShortcutField;
   label: string;
   description?: string;
   quick: QuickTools;
@@ -82,15 +89,25 @@ function RealtimeShortcut(props: {
   const { field, quick, recording } = props;
   const problem = signal('');
   const shortcut = () => prefs()[field] ?? undefined;
-  const conflict = (key: string) => {
+  const conflictMessage = (key: string, includeReserved: boolean) => {
     const { commands } = quick;
-    if (key === commands.launcher()) return tr('Quick launcher');
-    if (field === 'call' && key === prefs().hold) return tr('Hold to talk');
-    if (field === 'hold' && key === prefs().call) return tr('Toggle live call');
-    const other = commands.boundShortcuts().find((item) => item.shortcut === key);
-    if (other)
-      return quick.entries().find((item) => item.key === other.key)?.entry.title ?? other.key;
-    return undefined;
+    const hit = findShortcutConflict(key, {
+      apple,
+      launcher: commands.launcher(),
+      realtime: prefs(),
+      commands: commands.boundShortcuts(),
+      reserved: includeReserved ? (value) => commands.reserved('shortcut', value) : undefined,
+      excludeRealtime: field,
+    });
+    if (!hit) return undefined;
+    if (hit.kind === 'launcher') return tr('Used by {title}', { title: tr('Quick launcher') });
+    if (hit.kind === 'realtime')
+      return tr('Used by {title}', { title: realtimeFieldTitle(hit.field) });
+    if (hit.kind === 'command') {
+      const title = quick.entries().find((item) => item.key === hit.key)?.entry.title ?? hit.key;
+      return tr('Used by {title}', { title });
+    }
+    return tr('Used by a disabled tool');
   };
   function record(key: string | null) {
     recording.set(null);
@@ -98,21 +115,22 @@ function RealtimeShortcut(props: {
     if (key) {
       if (field === 'hold' && !/(^|\+)f\d+$/.test(key))
         return problem.set(tr('Use F1 to F12 in a text field.'));
-      const reply = quickReplyConflict(key);
-      if (reply) return problem.set(reply);
-      const title = conflict(key);
-      if (title) return problem.set(tr('Used by {title}', { title }));
-      if (quick.commands.reserved('shortcut', key))
-        return problem.set(tr('Used by a disabled tool'));
+      const message = conflictMessage(key, true);
+      if (message) return problem.set(message);
     }
-    live.change({ [field]: key });
+    const next = field === 'typing' ? canonicalTypingShortcut(key, apple) : key;
+    live.change({ [field]: next });
   }
   const status = () => {
     if (problem()) return problem();
     const key = shortcut();
     if (!key) return undefined;
-    const title = conflict(key);
-    if (title) return tr('Used by {title}', { title });
+    const message = conflictMessage(key, false);
+    if (message) return message;
+    if (field === 'typing') {
+      const typingError = live.typingProblem();
+      return typingError ? tr(typingError) : undefined;
+    }
     return quick.commands.shortcutProblem(key);
   };
   return (
@@ -129,6 +147,11 @@ function RealtimeShortcut(props: {
             recording.set(field);
           }}
           record={record}
+          reset={
+            field === 'typing' && !sameShortcut(shortcut(), typingShortcut, apple)
+              ? () => record(typingShortcut)
+              : undefined
+          }
           clear={() => record(null)}
         />
       }
@@ -386,18 +409,11 @@ export function BakaRealtimeSettings(props: {
         </If>
         <If when={live.ready()}>
           <SettingsAnchor id="shortcuts">
-            <SettingsRow
+            <RealtimeShortcut
+              field="typing"
               label={tr('Quick typing')}
-              trailing={
-                <Text
-                  style={{
-                    color: theme().surfaces.group.foregrounds.secondary,
-                    fontSize: theme().typography.fontSizes.secondary,
-                  }}
-                >
-                  {keymap.label(typingShortcut)}
-                </Text>
-              }
+              quick={quick}
+              recording={recording}
             />
           </SettingsAnchor>
           <LauncherShortcutRow

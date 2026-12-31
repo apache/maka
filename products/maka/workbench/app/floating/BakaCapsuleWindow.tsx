@@ -30,7 +30,6 @@ import {
   type JSX,
 } from 'nsh';
 import type { FloatingSessionInput } from '../../../../../packages/plugin-sdk/src/workbench-views.js';
-import { typingShortcut } from './RelayBar';
 import { createRelayInput, type Editor } from './voiceRelay';
 import { displays, Window, GlobalShortcut } from 'nsh/desktop';
 import { realtime } from '../bakaRealtime';
@@ -183,12 +182,9 @@ function CapsuleSurface(props: {
     edit();
   };
   const canType = computed(() => !!props.request && !props.dictating);
+  const typing = computed(() => realtime.preferences().typing);
   effect(() => {
-    if (!canType()) return;
-    void GlobalShortcut.register(typingShortcut, shortcut).then((ok) => {
-      if (!ok) console.warn('Quick reply shortcut unavailable', typingShortcut);
-    });
-    cleanup(() => GlobalShortcut.unregister(typingShortcut));
+    cleanup(realtime.bindTypingShortcut(GlobalShortcut, canType() ? typing() : null, shortcut));
   });
   const frame = signal<DesktopRect>(props.layout.capsule);
   const content = signal(0);

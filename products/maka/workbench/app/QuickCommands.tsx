@@ -35,13 +35,17 @@ import { tr } from './locale';
 import { realtime } from './bakaRealtime';
 import {
   choose,
-  isTypingShortcut,
+  claimShortcutRecording,
+  findShortcutConflict,
   migrateChoices,
   normalAlias,
   parseChoices,
   recordable,
+  resolveShortcut,
+  sameShortcut,
   type CommandChoice,
   type CommandChoices,
+  type RealtimeShortcutField,
 } from './quick-commands';
 import { SettingsButton, SettingsInlineInput, SettingsRow, SettingsSection } from './SettingsPage';
 import { SettingsAnchor } from './SettingsAnchor';
@@ -64,16 +68,22 @@ import {
   fontWeights,
 } from './ui';
 
-export const quickReplyConflict = (shortcut: string) =>
-  isTypingShortcut(shortcut, apple) ? tr('Used by {title}', { title: tr('Quick reply') }) : null;
+export function realtimeFieldTitle(field: RealtimeShortcutField) {
+  if (field === 'typing') return tr('Quick typing');
+  if (field === 'hold') return tr('Hold to talk');
+  return tr('Toggle live call');
+}
 
-export function realtimeConflict(shortcut: string) {
-  const conflict = quickReplyConflict(shortcut);
-  if (conflict) return conflict;
-  const { hold, call } = realtime.preferences();
-  if (hold === shortcut) return tr('Used by {title}', { title: tr('Hold to talk') });
-  if (call === shortcut) return tr('Used by {title}', { title: tr('Toggle live call') });
-  return null;
+export function realtimeConflict(shortcut: string, exclude?: RealtimeShortcutField) {
+  const conflict = findShortcutConflict(shortcut, {
+    apple,
+    realtime: realtime.preferences(),
+    excludeRealtime: exclude,
+    excludeLauncher: true,
+  });
+  return conflict?.kind === 'realtime'
+    ? tr('Used by {title}', { title: realtimeFieldTitle(conflict.field) })
+    : null;
 }
 
 const KEY = 'maka.quick-launcher.commands';
@@ -156,7 +166,10 @@ export function createCommands(disabledCommand: (key: string) => boolean): Comma
     failure,
     reserved: (field, value) =>
       Object.entries(choices()).some(
-        ([key, choice]) => choice[field] === value && disabledCommand(key),
+        ([key, choice]) =>
+          (field === 'shortcut'
+            ? sameShortcut(choice.shortcut, value, apple)
+            : choice[field] === value) && disabledCommand(key),
       ),
     disabled: disabledCommand,
     boundShortcuts: () =>
@@ -193,8 +206,6 @@ export function createCommands(disabledCommand: (key: string) => boolean): Comma
     },
     shortcutProblem(shortcut) {
       if (!shortcut) return undefined;
-      const conflict = quickReplyConflict(shortcut);
-      if (conflict) return conflict;
       const problem = shortcutProblems().get(shortcut);
       return problem === undefined ? undefined : tr(problem);
     },
@@ -217,9 +228,13 @@ export function ShortcutRecorder(props: {
   record(shortcut: string): void;
   /** Offers to remove the shortcut; without it one is always kept. */
   clear?: () => void;
+  /** Offers to restore the default shortcut when the current binding differs. */
+  reset?: () => void;
 }) {
   effect(() => {
     if (!props.recording) return;
+    // Native global shortcuts (macOS Carbon / Windows WM_HOTKEY) fire before window keymaps.
+    cleanup(claimShortcutRecording((shortcut) => props.record(resolveShortcut(shortcut, apple))));
     cleanup(
       keymap.bind(
         Object.fromEntries(
@@ -265,6 +280,15 @@ export function ShortcutRecorder(props: {
               : keymap.label(props.shortcut)}
         </Text>
       </Button>
+      <If when={props.reset !== undefined && !props.recording}>
+        <SettingsButton
+          icon="undo"
+          iconOnly
+          tone="quiet"
+          label={tr('Reset to default')}
+          onPress={() => props.reset?.()}
+        />
+      </If>
       <If when={props.clear !== undefined && props.shortcut !== undefined && !props.recording}>
         <SettingsButton
           icon="trash"
@@ -322,8 +346,8 @@ function CommandRow(props: {
     props.recording.set(null);
     const conflict = realtimeConflict(shortcut);
     if (conflict) return problem.set(conflict);
-    const other = holder((choice) => choice?.shortcut === shortcut);
-    if (shortcut === commands.launcher())
+    const other = holder((choice) => sameShortcut(choice?.shortcut, shortcut, apple));
+    if (sameShortcut(shortcut, commands.launcher(), apple))
       return problem.set(tr('Used by {title}', { title: tr('Quick launcher') }));
     if (other) return problem.set(tr('Used by {title}', { title: other.entry.title }));
     problem.set(null);
@@ -331,6 +355,12 @@ function CommandRow(props: {
     commands.choose(item.key, { shortcut });
   };
   const shortcut = () => commands.choice(item.key)?.shortcut;
+  const status = () => {
+    const current = problem();
+    if (current) return current;
+    const key = shortcut();
+    return key ? (realtimeConflict(key) ?? commands.shortcutProblem(key)) : undefined;
+  };
   return (
     <SettingsAnchor id={item.key} onReveal={() => props.list.focus(item.key, true)}>
       <View
@@ -344,7 +374,7 @@ function CommandRow(props: {
       >
         <SettingsRow
           label={item.entry.title}
-          status={problem() ?? commands.shortcutProblem(shortcut())}
+          status={status()}
           trailing={
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, width: 300 }}>
               <SettingsInlineInput
@@ -433,7 +463,9 @@ export function LauncherShortcutRow(props: {
     props.recording.set(null);
     const conflict = realtimeConflict(shortcut);
     if (conflict) return problem.set(conflict);
-    const other = props.all.find((item) => commands.choice(item.key)?.shortcut === shortcut);
+    const other = props.all.find((item) =>
+      sameShortcut(commands.choice(item.key)?.shortcut, shortcut, apple),
+    );
     if (other) return problem.set(tr('Used by {title}', { title: other.entry.title }));
     problem.set(null);
     if (commands.reserved('shortcut', shortcut)) return problem.set(tr('Used by a disabled tool'));
@@ -443,7 +475,11 @@ export function LauncherShortcutRow(props: {
     <SettingsRow
       label={props.label ?? tr('Shortcut to open the quick launcher')}
       description={props.description}
-      status={problem() ?? commands.shortcutProblem(commands.launcher())}
+      status={
+        problem() ??
+        realtimeConflict(commands.launcher()) ??
+        commands.shortcutProblem(commands.launcher())
+      }
       trailing={
         <ShortcutRecorder
           shortcut={commands.launcher()}

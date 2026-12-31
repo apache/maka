@@ -22,7 +22,7 @@ import test from 'node:test';
 import { registerMediaOpener, openMediaInStage } from '../app/viewers/mediaOpener.ts';
 import { contrast, compositeOver } from '../../../../packages/maka-ui/src/tokens/color.ts';
 import { defaultRuntimePalette } from '../../../../packages/maka-ui/src/tokens/look.ts';
-import { isTypingShortcut } from '../app/quick-commands.ts';
+import { sameShortcut, typingShortcut } from '../app/quick-commands.ts';
 import { bakaCapsuleColors } from '../app/bakaCapsuleLayout.ts';
 import {
   floatingTargetKey,
@@ -206,10 +206,10 @@ test('live controls fit at the right edge and hanging up restores the pinned cap
 });
 
 test('quick reply keeps its platform chord and leaves other call shortcuts available', () => {
-  assert.ok(isTypingShortcut('cmd+alt+shift+b', true));
-  assert.ok(isTypingShortcut('ctrl+alt+shift+b', false));
-  assert.ok(!isTypingShortcut('ctrl+alt+shift+b', true));
-  assert.ok(!isTypingShortcut('cmd+alt+shift+v', true));
+  assert.ok(sameShortcut('cmd+alt+shift+b', typingShortcut, true));
+  assert.ok(sameShortcut('ctrl+alt+shift+b', typingShortcut, false));
+  assert.ok(!sameShortcut('ctrl+alt+shift+b', typingShortcut, true));
+  assert.ok(!sameShortcut('cmd+alt+shift+v', typingShortcut, true));
 });
 
 test('a pinned quick reply panel keeps its frame when a call starts and ends', () => {

@@ -32,7 +32,7 @@ import {
   textTooltip,
 } from '../ui';
 import { tr } from '../locale';
-import { typingShortcut } from '../quick-commands';
+import { realtime } from '../bakaRealtime';
 import {
   confirmSend,
   dismissSend,
@@ -52,8 +52,6 @@ import { controlRadius } from './FloatingOverlayController';
 import { createRelayJournal } from './relayJournal';
 import { reportClipboardError, writeClipboardText } from '../MessageCopy';
 import { createRelay, steerSelection, stopRelay, type RelayState, type Editor } from './voiceRelay';
-
-export { typingShortcut };
 
 function Countdown(props: { deadline: number }) {
   const remaining = signal(1.5);
@@ -353,7 +351,10 @@ export function RelayBar(props: {
             surface="bare"
             disabled={busy()}
             accessibilityLabel={tr('Quick reply')}
-            tooltip={textTooltip(() => keymap.label(typingShortcut))}
+            tooltip={textTooltip(() => {
+              const key = realtime.preferences().typing;
+              return key ? keymap.label(key) : undefined;
+            })}
             onPress={() => {
               if (reviewing()) {
                 relay.pause();

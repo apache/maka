@@ -106,7 +106,7 @@ import {
 import { tr } from './locale';
 import { SettingsButton } from './SettingsPage';
 import { realtimeConflict, toolStoragePath, type ToolEntry } from './QuickCommands';
-import { entryMatch, isTypingShortcut } from './quick-commands';
+import { entryMatch, sameShortcut } from './quick-commands';
 import { inlineScopeKeywords, isEntryScopeable, matchScopePrefix } from './quick-scope';
 import {
   applyFallbackPrefs,
@@ -2337,8 +2337,9 @@ export function QuickLauncher(
     cleanup(props.registerTrayLauncher({ toggle, launch }));
   }
   const shortcutCoordinator = createShortcutCoordinator(GlobalShortcut);
+  const typingShortcut = computed(() => realtime.preferences().typing);
   const availableToLauncher = ({ shortcut }: ShortcutBindingTarget) =>
-    !isTypingShortcut(shortcut, platform.os === 'macos');
+    !sameShortcut(shortcut, typingShortcut(), platform.os === 'macos');
   const callShortcut = computed(() =>
     realtime.preferences().enabled ? realtime.preferences().call : null,
   );
