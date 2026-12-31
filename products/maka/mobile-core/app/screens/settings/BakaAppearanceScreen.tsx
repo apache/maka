@@ -38,6 +38,7 @@ import { maxBakaAvatarBytes, readBakaAvatarImage } from '../../../../workbench/a
 import { tr } from '../../locale';
 import { activeHostInfo, hostById, savedHosts } from '../../state/hostPool';
 import {
+  rebaseAvatar,
   saveAvatar,
   withPhoto,
   type AppearanceBasis,
@@ -84,6 +85,7 @@ export function BakaAppearanceScreen(props: SettingsPageProps) {
   const generation = computed(() => activeHostInfo(rootId)?.generation);
   const basis = signal<(AppearanceBasis & { generation: number }) | undefined>();
   const draft = signal<Avatar>();
+  const conflict = signal(false);
   const slot = signal<PhotoSlot>('defaultAsset');
   const ready = () => !!basis() && generation() === basis()?.generation;
   const avatar = () => draft() ?? basis()!.bakaAppearance.avatar;
@@ -103,9 +105,12 @@ export function BakaAppearanceScreen(props: SettingsPageProps) {
         throw new LocalizedSettingsError('Unavailable');
       const { revision, bakaAppearance } = await rpc.query('settings', 'assistantPreferences', {});
       if (!work.canWrite()) return;
+      const previous = basis();
+      const edited = draft();
+      if (previous && edited)
+        draft.set(rebaseAvatar(previous.bakaAppearance.avatar, edited, bakaAppearance.avatar));
       basis.set({ generation: started, revision, bakaAppearance });
-      draft.set(undefined);
-      slot.set('defaultAsset');
+      conflict.set(false);
     });
   effect(() => {
     if (
@@ -120,14 +125,14 @@ export function BakaAppearanceScreen(props: SettingsPageProps) {
   const save = () => {
     const initial = basis();
     const value = draft();
-    if (!initial || !value || !ready()) return;
+    if (!initial || !value || !ready() || conflict()) return;
     void work.run(async () => {
       const result = await saveAvatar(rpc, initial, value);
       if (!work.canWrite()) return;
-      if (result.kind === 'revision_conflict')
-        throw new LocalizedSettingsError(
-          'These settings changed elsewhere. Reload before saving again.',
-        );
+      if (result.kind === 'revision_conflict') {
+        conflict.set(true);
+        return;
+      }
       if (result.kind !== 'committed')
         throw new LocalizedSettingsError('Could not read or update settings.');
       draft.set(undefined);
@@ -172,6 +177,7 @@ export function BakaAppearanceScreen(props: SettingsPageProps) {
       ready={ready()}
       dirty={!!draft()}
       reload={load}
+      stale={conflict()}
       save={save}
     >
       <View

@@ -29,6 +29,22 @@ export function withPhoto(avatar: BakaAvatar, slot: PhotoSlot, src: string): Bak
     : { kind: 'custom', defaultAsset: src };
 }
 
+// A revision covers all assistant preferences. Only carry edited photos across a refresh.
+export function rebaseAvatar(
+  previous: BakaAvatar,
+  edited: BakaAvatar,
+  latest: BakaAvatar,
+): BakaAvatar {
+  if (edited.kind !== 'custom' || latest.kind !== 'custom') return edited;
+  if (previous.kind !== 'custom') return { ...latest, ...edited };
+  const merged = { ...latest };
+  if (edited.defaultAsset !== previous.defaultAsset) merged.defaultAsset = edited.defaultAsset;
+  for (const key of ['workingAsset', 'waitingAsset', 'errorAsset'] as const) {
+    if (edited[key] !== previous[key]) merged[key] = edited[key];
+  }
+  return merged;
+}
+
 export function saveAvatar(rpc: SettingsRpc, basis: AppearanceBasis, avatar: BakaAvatar) {
   return rpc.mutate('settings', 'updateAssistantPreferences', {
     expectedRevision: basis.revision,

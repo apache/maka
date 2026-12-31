@@ -20,6 +20,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  rebaseAvatar,
   saveAvatar,
   withPhoto,
   type AppearanceBasis,
@@ -90,4 +91,48 @@ test('restoring the default sends only an avatar change against the original rev
     kind: 'custom',
     defaultAsset: 'picked',
   });
+});
+
+test('refresh keeps the edited photo but picks up concurrent settings for the next explicit save', async () => {
+  const previous = basis.bakaAppearance.avatar;
+  const draft = withPhoto(previous, 'workingAsset', 'phone');
+  const latest = {
+    revision: 42,
+    bakaAppearance: {
+      displayName: 'Renamed',
+      showCapsuleAvatar: true,
+      avatar: { kind: 'custom', defaultAsset: 'desktop', waitingAsset: 'new', workingAsset: 'old' },
+    },
+  } satisfies AppearanceBasis;
+  const refreshed = rebaseAvatar(previous, draft, latest.bakaAppearance.avatar);
+  const rpc = {
+    mutate: async (_endpoint: string, _method: string, input: unknown) => {
+      assert.deepEqual(input, {
+        expectedRevision: 42,
+        mutation: {
+          kind: 'baka_appearance',
+          bakaAppearance: {
+            displayName: 'Renamed',
+            showCapsuleAvatar: true,
+            avatar: {
+              kind: 'custom',
+              defaultAsset: 'desktop',
+              waitingAsset: 'new',
+              workingAsset: 'phone',
+            },
+          },
+        },
+      });
+      return { kind: 'committed', revision: 43 };
+    },
+  } as unknown as SettingsRpc;
+  assert.equal((await saveAvatar(rpc, latest, refreshed)).kind, 'committed');
+});
+
+test('refresh preserves newly added desktop states when the first phone photo replaces a preset', () => {
+  const preset = defaultBakaAppearance.avatar;
+  assert.deepEqual(
+    rebaseAvatar(preset, withPhoto(preset, 'defaultAsset', 'phone'), basis.bakaAppearance.avatar),
+    { kind: 'custom', defaultAsset: 'phone', workingAsset: 'old', errorAsset: 'error' },
+  );
 });

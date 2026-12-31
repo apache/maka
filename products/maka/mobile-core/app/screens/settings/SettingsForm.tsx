@@ -58,6 +58,7 @@ export function SettingsForm(
     initialList?: boolean;
     reload: () => void;
     refreshable?: boolean;
+    stale?: boolean;
     dirty?: boolean;
     save?: () => void;
     saveDisabled?: boolean;
@@ -72,12 +73,13 @@ export function SettingsForm(
     !props.ready ||
     props.work.busy() ||
     props.dirty === false ||
+    props.stale === true ||
     props.saveDisabled === true;
   const displayedError = signal(untracked(() => props.work.error()));
   effect(() => {
     const next = props.work.error();
     if (next) displayedError.set(next);
-    if (!online() || next) scroll?.scrollTo({ y: 0, animated: false });
+    if (!online() || next || props.stale) scroll?.scrollTo({ y: 0, animated: false });
   });
   const back = async () => {
     if (!props.dirty) return props.onBack();
@@ -175,6 +177,14 @@ export function SettingsForm(
             </If>
           </If>
           <If when={props.ready}>
+            <If when={props.stale}>
+              <BannerNotice
+                tone="warning"
+                title={tr('These settings changed elsewhere. Reload before saving again.')}
+                actionLabel={props.work.busy() ? undefined : tr('Refresh')}
+                onAction={props.reload}
+              />
+            </If>
             {props.children}
             <If when={platform.os !== 'ios' && props.save}>
               <View style={{ paddingHorizontal: 16 }}>
