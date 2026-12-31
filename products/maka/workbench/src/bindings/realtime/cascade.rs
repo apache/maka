@@ -116,6 +116,10 @@ impl PlayoutBackpressure {
                 return false;
             }
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            // Register before reading `queued_ms` so a concurrent `release()`/`reset()` calling
+            // `notify_waiters()` between `load()` and `select!` can never lose a wakeup.
+            notified.as_mut().enable();
             let current = self.queued_ms.load(Ordering::Acquire);
             if current == 0 || current.saturating_add(chunk_ms) <= self.max_queued_ms {
                 if self
@@ -136,7 +140,7 @@ impl PlayoutBackpressure {
                 biased;
                 _ = cancel.cancelled() => return false,
                 _ = stop.cancelled() => return false,
-                _ = notified => {}
+                _ = &mut notified => {}
             }
         }
     }
@@ -177,6 +181,9 @@ pub struct CascadeDevice {
     pub barge_in: mpsc::Receiver<u64>,
     /// Shared monotonic turn floor checked by `desktop-shell` before feeding `PlaybackQueue`.
     pub suppressed_through_turn: Arc<AtomicU64>,
+    /// Highest turn accepted by `receive`; used by `desktop-shell` on `Esc` to advance
+    /// `suppressed_through_turn` synchronously before/with `PlaybackQueue::interrupt()`.
+    pub highest_seen_turn: Arc<AtomicU64>,
     /// Shared playout backpressure released as `PlaybackQueue::advance()` drains audio.
     pub backpressure: Arc<PlayoutBackpressure>,
 }
@@ -348,7 +355,9 @@ fn utf16_offset_to_utf8_byte(text: &str, utf16_target: usize) -> usize {
 pub struct CascadeSharedState {
     inner: Mutex<CascadeInner>,
     suppressed_turn_atomic: Arc<AtomicU64>,
+    highest_seen_turn_atomic: Arc<AtomicU64>,
     backpressure: Arc<PlayoutBackpressure>,
+    clause_notify: Notify,
     stop: CancellationToken,
 }
 
@@ -358,6 +367,8 @@ struct CascadeInner {
     pending_stop_acks: u64,
     active_tts_cancel: CancellationToken,
     baka_thinking_or_speaking: bool,
+    clause_queue: VecDeque<ClauseJob>,
+    queue_closed: bool,
     clause_meta: BTreeMap<Output, SynthesizedClauseMeta>,
     last_endpoint_at: Option<Instant>,
     first_audio_recorded_for_turn: u64,
@@ -384,50 +395,153 @@ impl CascadeSharedState {
                 pending_stop_acks: 0,
                 active_tts_cancel,
                 baka_thinking_or_speaking: false,
+                clause_queue: VecDeque::new(),
+                queue_closed: false,
                 clause_meta: BTreeMap::new(),
                 last_endpoint_at: None,
                 first_audio_recorded_for_turn: 0,
                 measured_latencies_ms: Vec::new(),
             }),
             suppressed_turn_atomic: Arc::new(AtomicU64::new(0)),
+            highest_seen_turn_atomic: Arc::new(AtomicU64::new(0)),
             backpressure,
+            clause_notify: Notify::new(),
             stop,
         }
+    }
+
+    fn sync_floor(&self, inner: &mut CascadeInner) -> u64 {
+        let atomic_floor = self.suppressed_turn_atomic.load(Ordering::Acquire);
+        if atomic_floor > inner.suppressed_through_turn {
+            inner.suppressed_through_turn = atomic_floor;
+        }
+        inner.suppressed_through_turn
+    }
+
+    fn store_floor(&self, inner: &mut CascadeInner, floor: u64) -> u64 {
+        let synced = self.sync_floor(inner).max(floor);
+        inner.suppressed_through_turn = synced;
+        self.suppressed_turn_atomic
+            .fetch_max(synced, Ordering::AcqRel);
+        synced
     }
 
     pub fn suppressed_turn_atomic(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.suppressed_turn_atomic)
     }
 
+    pub fn highest_seen_turn_atomic(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.highest_seen_turn_atomic)
+    }
+
     pub fn backpressure(&self) -> Arc<PlayoutBackpressure> {
         Arc::clone(&self.backpressure)
     }
 
+    /// Synchronously validates turn watermarks and enqueues `job` in `receive` without ever
+    /// blocking on TTS playout backpressure. Returns `false` if dropped by the stop-ack barrier
+    /// or a superseded turn watermark.
+    pub fn enqueue_clause(&self, job: ClauseJob) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let floor = self.sync_floor(&mut inner);
+        if let Some(turn) = parse_stream_turn(&job.output) {
+            if inner.pending_stop_acks > 0 {
+                self.store_floor(&mut inner, turn);
+                return false;
+            }
+            if turn <= floor {
+                return false;
+            }
+            let prev_highest = inner.highest_seen_turn;
+            inner.highest_seen_turn = inner.highest_seen_turn.max(turn);
+            self.highest_seen_turn_atomic
+                .fetch_max(inner.highest_seen_turn, Ordering::AcqRel);
+            if turn > prev_highest {
+                inner
+                    .clause_meta
+                    .retain(|o, _| parse_stream_turn(o).is_none_or(|t| t > floor));
+            }
+        } else if inner.pending_stop_acks > 0 {
+            return false;
+        }
+        inner.baka_thinking_or_speaking = true;
+        inner.clause_queue.push_back(job);
+        drop(inner);
+        self.clause_notify.notify_one();
+        true
+    }
+
+    /// Closes the clause queue so `run_tts_loop` exits cleanly once `receive` terminates.
+    pub fn close_clause_queue(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.queue_closed = true;
+        drop(inner);
+        self.clause_notify.notify_waiters();
+    }
+
+    /// Pops the next valid clause for `run_tts_loop`, waiting cancellably without missed wakeups.
+    pub async fn next_clause(
+        &self,
+        stop: &CancellationToken,
+    ) -> Option<(ClauseJob, CancellationToken)> {
+        loop {
+            if stop.is_cancelled() {
+                return None;
+            }
+            let notified = self.clause_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut inner = self.inner.lock().unwrap();
+                let floor = self.sync_floor(&mut inner);
+                while let Some(job) = inner.clause_queue.pop_front() {
+                    let valid = match parse_stream_turn(&job.output) {
+                        Some(turn) => inner.pending_stop_acks == 0 && turn > floor,
+                        None => inner.pending_stop_acks == 0,
+                    };
+                    if valid {
+                        return Some((job, inner.active_tts_cancel.clone()));
+                    }
+                }
+                if inner.queue_closed {
+                    return None;
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => return None,
+                _ = &mut notified => {}
+            }
+        }
+    }
+
     /// Arms the FIFO stop-ack barrier when sending `CancelSpeech` (voice barge-in or `Esc`).
-    /// Returns the updated `suppressed_through_turn` floor for `desktop-shell` draining.
+    /// Atomically flushes queued clauses, cancels active synthesis, resets backpressure, and
+    /// returns the updated `suppressed_through_turn` floor for `desktop-shell` draining.
     pub fn on_cancel_speech_sent(&self) -> u64 {
         let mut inner = self.inner.lock().unwrap();
         inner.active_tts_cancel.cancel();
         inner.active_tts_cancel = self.stop.child_token();
         inner.pending_stop_acks = inner.pending_stop_acks.saturating_add(1);
-        inner.suppressed_through_turn = inner.suppressed_through_turn.max(inner.highest_seen_turn);
-        let floor = inner.suppressed_through_turn;
-        self.suppressed_turn_atomic.store(floor, Ordering::Release);
+        let highest = inner.highest_seen_turn;
+        let floor = self.store_floor(&mut inner, highest);
+        inner.clause_queue.clear();
         inner.baka_thinking_or_speaking = false;
         self.backpressure.reset();
         floor
     }
 
     /// Handles Host `Event::StopAudio` on the FIFO update stream.
-    /// Decrements `pending_stop_acks` and clears superseded metadata once no acks remain.
+    /// Synchronously advances `suppressed_through_turn`, flushes any queued clauses, decrements
+    /// `pending_stop_acks`, and resets backpressure.
     pub fn on_stop_audio(&self) -> u64 {
         let mut inner = self.inner.lock().unwrap();
         inner.active_tts_cancel.cancel();
         inner.active_tts_cancel = self.stop.child_token();
         inner.pending_stop_acks = inner.pending_stop_acks.saturating_sub(1);
-        inner.suppressed_through_turn = inner.suppressed_through_turn.max(inner.highest_seen_turn);
-        let floor = inner.suppressed_through_turn;
-        self.suppressed_turn_atomic.store(floor, Ordering::Release);
+        let highest = inner.highest_seen_turn;
+        let floor = self.store_floor(&mut inner, highest);
+        inner.clause_queue.clear();
         inner.baka_thinking_or_speaking = false;
         self.backpressure.reset();
         floor
@@ -450,50 +564,23 @@ impl CascadeSharedState {
     /// Aborted or stale `clause_meta` entries from turns `<= suppressed_through_turn` never pin
     /// this to `true`.
     pub fn is_baka_active(&self) -> bool {
-        let inner = self.inner.lock().unwrap();
-        let floor = inner.suppressed_through_turn;
+        let mut inner = self.inner.lock().unwrap();
+        let floor = self.sync_floor(&mut inner);
         inner.baka_thinking_or_speaking
+            || !inner.clause_queue.is_empty()
             || inner
                 .clause_meta
                 .keys()
                 .any(|o| parse_stream_turn(o).is_none_or(|t| t > floor))
     }
 
-    /// Returns `Some(cancel_token)` if this clause's turn is current and should be synthesized;
-    /// returns `None` if a FIFO stop-ack barrier is active or the turn is superseded.
-    pub fn accept_clause(&self, output: &Output) -> Option<CancellationToken> {
-        let mut inner = self.inner.lock().unwrap();
-        let Some(turn) = parse_stream_turn(output) else {
-            return (inner.pending_stop_acks == 0).then(|| inner.active_tts_cancel.clone());
-        };
-        if inner.pending_stop_acks > 0 {
-            inner.suppressed_through_turn = inner.suppressed_through_turn.max(turn);
-            self.suppressed_turn_atomic
-                .store(inner.suppressed_through_turn, Ordering::Release);
-            return None;
-        }
-        if turn <= inner.suppressed_through_turn {
-            return None;
-        }
-        let prev_highest = inner.highest_seen_turn;
-        inner.highest_seen_turn = inner.highest_seen_turn.max(turn);
-        if turn > prev_highest {
-            // Prune stale metadata from already-superseded turns once a newer turn begins.
-            let floor = inner.suppressed_through_turn;
-            inner
-                .clause_meta
-                .retain(|o, _| parse_stream_turn(o).is_none_or(|t| t > floor));
-        }
-        inner.baka_thinking_or_speaking = true;
-        Some(inner.active_tts_cancel.clone())
-    }
-
     pub fn is_turn_still_active(&self, output: &Output) -> bool {
-        let inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
+        let floor = self.sync_floor(&mut inner);
         let Some(turn) = parse_stream_turn(output) else {
             return inner.pending_stop_acks == 0;
         };
-        inner.pending_stop_acks == 0 && turn > inner.suppressed_through_turn
+        inner.pending_stop_acks == 0 && turn > floor
     }
 
     /// Registers clause metadata only once PCM has actually been submitted toward `PlaybackQueue`.
@@ -882,7 +969,7 @@ pub async fn run_vad_asr_loop(
     let mut utterance_pcm: Vec<i16> = Vec::new();
     let mut in_speech = false;
     let mut utterance_start_ms: u64 = 0;
-    let mut forced_continuation = false;
+    let mut forced_split_end_ms: Option<u64> = None;
     let mut first_frame_anchor: Option<(u64, u64)> = None;
 
     loop {
@@ -905,10 +992,15 @@ pub async fn run_vad_asr_loop(
                 in_speech = false;
                 utterance_pcm.clear();
             }
-            forced_continuation = false;
+            forced_split_end_ms = None;
             pre_roll.clear();
             tracker.reset();
             continue;
+        }
+
+        if frame.playing {
+            // Once Baka begins speaking, any prior 30 s forced-split window is over.
+            forced_split_end_ms = None;
         }
 
         if !in_speech {
@@ -935,7 +1027,11 @@ pub async fn run_vad_asr_loop(
                     utterance_pcm.extend(pre_roll.iter().copied());
                     pre_roll.clear();
 
-                    let is_forced_cont = std::mem::take(&mut forced_continuation);
+                    // Only classify as a forced continuation when speech resumed immediately at
+                    // the MaxUtteranceDuration cut boundary (not after trailing silence).
+                    let is_forced_cont = forced_split_end_ms.take().is_some_and(|cut_end_ms| {
+                        vad_onset_ms <= cut_end_ms.saturating_add(u64::from(CASCADE_VAD_FRAME_MS))
+                    });
                     if !is_forced_cont && (frame.playing || shared.is_baka_active()) {
                         let floor = shared.on_cancel_speech_sent();
                         let _ = barge_in_tx.try_send(floor);
@@ -946,9 +1042,10 @@ pub async fn run_vad_asr_loop(
                         }
                     }
                 }
-                EndpointEvent::EndpointReached { reason, .. } => {
+                EndpointEvent::EndpointReached { range_ms, reason } => {
                     in_speech = false;
-                    forced_continuation = reason == EndpointReason::MaxUtteranceDuration;
+                    forced_split_end_ms =
+                        (reason == EndpointReason::MaxUtteranceDuration).then_some(range_ms.end_ms);
                     let pcm = std::mem::take(&mut utterance_pcm);
                     let start_ms = utterance_start_ms;
                     let endpoint_at = Instant::now();
@@ -971,6 +1068,12 @@ pub async fn run_vad_asr_loop(
                 }
             }
         }
+        if let Some(cut_end_ms) = forced_split_end_ms
+            && tracker.processed_duration_ms()
+                > cut_end_ms.saturating_add(u64::from(CASCADE_VAD_FRAME_MS) * 2)
+        {
+            forced_split_end_ms = None;
+        }
     }
 
     drop(asr_tx);
@@ -987,7 +1090,6 @@ pub async fn run_vad_asr_loop(
 /// 3. Pushes every PCM chunk of a clause strictly in order BEFORE sending `AwaitPlayout`, and
 ///    only registers `clause_meta` once PCM is actually submitted toward `PlaybackQueue`.
 pub async fn run_tts_loop(
-    mut clause_rx: mpsc::Receiver<ClauseJob>,
     tts: Arc<dyn CascadeTts>,
     shared: Arc<CascadeSharedState>,
     event_tx: mpsc::Sender<Event>,
@@ -995,21 +1097,7 @@ pub async fn run_tts_loop(
     stop: CancellationToken,
 ) -> Result<(), String> {
     let backpressure = shared.backpressure();
-    loop {
-        let job = tokio::select! {
-            biased;
-            _ = stop.cancelled() => break,
-            job = clause_rx.recv() => match job {
-                Some(job) => job,
-                None => break,
-            },
-        };
-
-        let Some(turn_cancel) = shared.accept_clause(&job.output) else {
-            // Stale turn or pending stop-ack barrier: discard without touching PlaybackQueue.
-            continue;
-        };
-
+    while let Some((job, turn_cancel)) = shared.next_clause(&stop).await {
         let synthesized = match tts.synthesize(job.text.clone(), turn_cancel.clone()).await {
             Ok(s) => s,
             Err(err) => return Err(err),
@@ -1164,16 +1252,20 @@ mod tests {
         );
     }
 
+    fn clause(tag: &str, text: &str) -> ClauseJob {
+        ClauseJob {
+            id: format!("b:{tag}"),
+            output: Output::Stream(tag.to_owned()),
+            text: text.to_owned(),
+        }
+    }
+
     #[test]
     fn fifo_stop_ack_barrier_recovers_after_esc_text_and_empty_noise_vad() {
         let shared = CascadeSharedState::new(CancellationToken::new());
 
         // Turn 1 active.
-        assert!(
-            shared
-                .accept_clause(&Output::Stream("1:0".into()))
-                .is_some()
-        );
+        assert!(shared.enqueue_clause(clause("1:0", "t1")));
         // Voice barge-in or Esc sends CancelSpeech -> pending_stop_acks = 1.
         let floor = shared.on_cancel_speech_sent();
         assert_eq!(floor, 1);
@@ -1182,16 +1274,8 @@ mod tests {
 
         // Late Turn 1 clause and Turn 2 thinking-race clause arriving BEFORE StopAudio are dropped
         // and advance the suppressed floor.
-        assert!(
-            shared
-                .accept_clause(&Output::Stream("1:1".into()))
-                .is_none()
-        );
-        assert!(
-            shared
-                .accept_clause(&Output::Stream("2:0".into()))
-                .is_none()
-        );
+        assert!(!shared.enqueue_clause(clause("1:1", "t1 late")));
+        assert!(!shared.enqueue_clause(clause("2:0", "t2 race")));
 
         // Host emits StopAudio ack -> barrier drops back to 0 even if ASR returned empty (cough/noise)
         // or the user typed a RealtimeCommand::Text follow-up without any voice ASR utterance!
@@ -1199,17 +1283,48 @@ mod tests {
         assert_eq!(shared.pending_stop_acks(), 0);
 
         // Late Turn 2 clause is still dropped (2 <= suppressed floor).
-        assert!(
-            shared
-                .accept_clause(&Output::Stream("2:1".into()))
-                .is_none()
-        );
+        assert!(!shared.enqueue_clause(clause("2:1", "t2 late")));
         // Next turn (Turn 3 from typed text, tool continuation, or speech) plays normally!
-        assert!(
-            shared
-                .accept_clause(&Output::Stream("3:0".into()))
-                .is_some()
-        );
+        assert!(shared.enqueue_clause(clause("3:0", "t3 ok")));
+    }
+
+    #[tokio::test]
+    async fn speak_clause_and_stop_audio_back_to_back_before_tts_polls_never_plays_cancelled_turn()
+    {
+        let stop = CancellationToken::new();
+        let shared = Arc::new(CascadeSharedState::new(stop.clone()));
+        let (event_tx, mut event_rx) = mpsc::channel(16);
+        let (control_tx, _control_rx) = mpsc::channel(8);
+
+        // Simulate receive getting SpeakClause("1:0") and StopAudio back-to-back BEFORE
+        // run_tts_loop has even started polling!
+        assert!(shared.enqueue_clause(clause("1:0", "cancelled before poll")));
+        let floor = shared.on_stop_audio();
+        assert_eq!(floor, 1);
+
+        // Also enqueue a subsequent valid Turn 2 clause and close the queue.
+        assert!(shared.enqueue_clause(clause("2:0", "valid next turn")));
+        shared.close_clause_queue();
+
+        run_tts_loop(
+            Arc::new(MockTts {
+                samples_per_clause: 960,
+            }),
+            Arc::clone(&shared),
+            event_tx,
+            control_tx,
+            stop,
+        )
+        .await
+        .unwrap();
+
+        let mut outputs = Vec::new();
+        while let Ok(ev) = event_rx.try_recv() {
+            if let Event::BakaAudio { output, .. } = ev {
+                outputs.push(output);
+            }
+        }
+        assert_eq!(outputs, vec![Output::Stream("2:0".into())]);
     }
 
     struct MockTts {
@@ -1237,12 +1352,10 @@ mod tests {
     async fn tts_worker_pushes_full_clause_pcm_in_order_before_await_playout_and_drops_stale() {
         let stop = CancellationToken::new();
         let shared = Arc::new(CascadeSharedState::new(stop.clone()));
-        let (clause_tx, clause_rx) = mpsc::channel(8);
         let (event_tx, mut event_rx) = mpsc::channel(32);
         let (control_tx, _control_rx) = mpsc::channel(8);
 
         let worker = tokio::spawn(run_tts_loop(
-            clause_rx,
             Arc::new(MockTts {
                 samples_per_clause: 2_400, // 100 ms @ 24 kHz => 3 chunks
             }),
@@ -1253,22 +1366,8 @@ mod tests {
         ));
 
         shared.on_utterance_sent(Instant::now());
-        clause_tx
-            .send(ClauseJob {
-                id: "b:1:0".into(),
-                output: Output::Stream("1:0".into()),
-                text: "First clause.".into(),
-            })
-            .await
-            .unwrap();
-        clause_tx
-            .send(ClauseJob {
-                id: "b:1:1".into(),
-                output: Output::Stream("1:1".into()),
-                text: "Second clause.".into(),
-            })
-            .await
-            .unwrap();
+        assert!(shared.enqueue_clause(clause("1:0", "First clause.")));
+        assert!(shared.enqueue_clause(clause("1:1", "Second clause.")));
 
         let mut received = Vec::new();
         for _ in 0..8 {
@@ -1302,36 +1401,29 @@ mod tests {
         // Barge-in invalidates turn 1 and clears active flag without leaking stale active state.
         shared.on_cancel_speech_sent();
         assert!(!shared.is_baka_active());
-        clause_tx
-            .send(ClauseJob {
-                id: "b:1:2".into(),
-                output: Output::Stream("1:2".into()),
-                text: "Stale clause.".into(),
-            })
-            .await
-            .unwrap();
-        drop(clause_tx);
+        assert!(!shared.enqueue_clause(clause("1:2", "Stale clause.")));
+        shared.close_clause_queue();
         worker.await.unwrap().unwrap();
         assert!(event_rx.try_recv().is_err());
         assert_eq!(shared.measured_latencies_ms().len(), 1);
     }
 
     #[tokio::test]
-    async fn backpressure_caps_inflight_pcm_below_30s_ring_and_cancels_cleanly_on_barge_in() {
+    async fn backpressure_caps_inflight_pcm_below_30s_ring_and_stop_audio_flushes_over_32_clauses()
+    {
         let stop = CancellationToken::new();
-        // Use a tight 200 ms budget to deterministically verify backpressure blocking, release, and cancel.
+        // Use a tight 200 ms budget to deterministically verify backpressure blocking, release,
+        // non-blocking >32-clause queueing, and instant StopAudio flushing.
         let backpressure = Arc::new(PlayoutBackpressure::new(200));
         let shared = Arc::new(CascadeSharedState::with_backpressure(
             stop.clone(),
             Arc::clone(&backpressure),
         ));
-        let (clause_tx, clause_rx) = mpsc::channel(8);
         let (event_tx, mut event_rx) = mpsc::channel(64);
         let (control_tx, _control_rx) = mpsc::channel(8);
 
         // Each clause is 400 ms (9600 samples @ 24 kHz = 10 x 40 ms chunks).
         let worker = tokio::spawn(run_tts_loop(
-            clause_rx,
             Arc::new(MockTts {
                 samples_per_clause: 9_600,
             }),
@@ -1341,14 +1433,7 @@ mod tests {
             stop.clone(),
         ));
 
-        clause_tx
-            .send(ClauseJob {
-                id: "b:1:0".into(),
-                output: Output::Stream("1:0".into()),
-                text: "Long clause exceeding budget.".into(),
-            })
-            .await
-            .unwrap();
+        assert!(shared.enqueue_clause(clause("1:0", "Long clause exceeding budget.")));
 
         // First 5 chunks (200 ms) arrive immediately; 6th chunk must block on backpressure!
         for _ in 0..5 {
@@ -1363,34 +1448,76 @@ mod tests {
             "TTS push must pause once in-flight PCM reaches backpressure cap"
         );
 
-        // Releasing 200 ms unblocks the remaining 5 chunks + AwaitPlayout.
+        // While run_tts_loop is parked inside reserve(), enqueue 40 more clauses (>32) without
+        // blocking the receive loop, then deliver StopAudio immediately!
+        for idx in 1..=40 {
+            assert!(
+                shared.enqueue_clause(clause(&format!("1:{idx}"), "Queued under backpressure."))
+            );
+        }
+        assert_eq!(shared.clause_meta_len(), 1);
+        let start = Instant::now();
+        shared.on_stop_audio();
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(50),
+            "StopAudio must flush queued clauses immediately without HOL blocking"
+        );
+        assert_eq!(backpressure.queued_ms(), 0);
+        assert!(!shared.is_baka_active());
+
+        // Turn 2 plays immediately after StopAudio without any leaked Turn 1 clauses.
+        assert!(shared.enqueue_clause(clause("2:0", "Fresh turn after flush.")));
+        for _ in 0..5 {
+            let ev = event_rx.recv().await.unwrap();
+            assert!(
+                matches!(ev, Event::BakaAudio { output, .. } if output == Output::Stream("2:0".into()))
+            );
+        }
         backpressure.release(200);
         for _ in 0..5 {
             let ev = event_rx.recv().await.unwrap();
-            assert!(matches!(ev, Event::BakaAudio { .. }));
+            assert!(
+                matches!(ev, Event::BakaAudio { output, .. } if output == Output::Stream("2:0".into()))
+            );
         }
-        assert!(matches!(
+        assert_eq!(
             event_rx.recv().await.unwrap(),
-            Event::ActivityHint(ActivityHint::AwaitPlayout { .. })
-        ));
-
-        // Enqueue another 400 ms clause while budget is full, then verify barge-in cancels immediately.
-        clause_tx
-            .send(ClauseJob {
-                id: "b:1:1".into(),
-                output: Output::Stream("1:1".into()),
-                text: "Blocked clause cancelled by barge-in.".into(),
+            Event::ActivityHint(ActivityHint::AwaitPlayout {
+                id: "b:2:0".into(),
+                output: Output::Stream("2:0".into()),
             })
-            .await
-            .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        // Clause 1:1 hasn't pushed any PCM yet, so it must NOT have leaked into clause_meta.
-        assert_eq!(shared.clause_meta_len(), 1);
-        shared.on_cancel_speech_sent();
-        assert_eq!(backpressure.queued_ms(), 0);
+        );
 
-        drop(clause_tx);
+        shared.close_clause_queue();
         worker.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn backpressure_reserve_never_loses_concurrent_release_or_reset_wakeups() {
+        let bp = Arc::new(PlayoutBackpressure::new(80));
+        let stop = CancellationToken::new();
+        let cancel = stop.child_token();
+
+        for iter in 0..200 {
+            bp.reset();
+            assert!(bp.reserve(80, &cancel, &stop).await);
+            let bp_rel = Arc::clone(&bp);
+            let releaser = tokio::spawn(async move {
+                if iter % 2 == 0 {
+                    bp_rel.release(80);
+                } else {
+                    bp_rel.reset();
+                }
+            });
+            let ok = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                bp.reserve(40, &cancel, &stop),
+            )
+            .await
+            .expect("reserve must never miss a concurrent release()/reset() notify_waiters()");
+            assert!(ok);
+            releaser.await.unwrap();
+        }
     }
 
     struct AmplitudeVad;
@@ -1592,6 +1719,108 @@ mod tests {
         assert!(
             barge_in_rx.try_recv().is_err(),
             "forced split continuation must not fire spurious barge-in"
+        );
+
+        drop(mic_tx);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn trailing_silence_at_max_utterance_cap_does_not_suppress_next_voice_barge_in() {
+        let stop = CancellationToken::new();
+        let shared = Arc::new(CascadeSharedState::new(stop.clone()));
+
+        // Speech stops at 320 ms while silence_hangover_ms is 600 ms and max_utterance_ms is 400 ms,
+        // so MaxUtteranceDuration fires DURING trailing silence (mirroring 29.8s -> 30.0s cap).
+        let mut cfg = cascade_vad_config();
+        cfg.max_utterance_ms = 400;
+        let detector: Box<dyn VadDetector> = Box::new(AmplitudeVad);
+        let tracker = EndpointTracker::new(cfg, detector).unwrap();
+
+        let (mic_tx, mic_rx) = mpsc::channel(256);
+        let (barge_in_tx, mut barge_in_rx) = mpsc::channel(8);
+        let (control_tx, mut control_rx) = mpsc::channel(16);
+
+        let task = tokio::spawn(run_vad_asr_loop(
+            mic_rx,
+            tracker,
+            Arc::new(SequentialMockAsr {
+                counter: AtomicUsize::new(0),
+            }),
+            Arc::clone(&shared),
+            barge_in_tx,
+            control_tx,
+            Instant::now(),
+            stop.clone(),
+        ));
+
+        // 320 ms speech (16 frames @ 20 ms), then 300 ms silence (15 frames -> hits 400 ms cap during trailing silence).
+        let mut offset_ms = 0u64;
+        for _ in 0..16 {
+            offset_ms += 20;
+            mic_tx
+                .send(CascadeMicFrame {
+                    offset_ms,
+                    samples: [1000; FRAME_SAMPLES],
+                    muted: false,
+                    playing: false,
+                })
+                .await
+                .unwrap();
+        }
+        for _ in 0..15 {
+            offset_ms += 20;
+            mic_tx
+                .send(CascadeMicFrame {
+                    offset_ms,
+                    samples: [0; FRAME_SAMPLES],
+                    muted: false,
+                    playing: false,
+                })
+                .await
+                .unwrap();
+        }
+
+        // First segment finishes via MaxUtteranceDuration during trailing silence.
+        assert!(matches!(
+            control_rx.recv().await,
+            Some(CascadeControl::UserUtterance { ref text, .. }) if text == "segment-1"
+        ));
+
+        // Baka starts speaking while user stays quiet, then user speaks to barge in!
+        shared.set_thinking(true);
+        for _ in 0..5 {
+            offset_ms += 20;
+            mic_tx
+                .send(CascadeMicFrame {
+                    offset_ms,
+                    samples: [0; FRAME_SAMPLES],
+                    muted: false,
+                    playing: true,
+                })
+                .await
+                .unwrap();
+        }
+        for _ in 0..10 {
+            offset_ms += 20;
+            mic_tx
+                .send(CascadeMicFrame {
+                    offset_ms,
+                    samples: [1000; FRAME_SAMPLES],
+                    muted: false,
+                    playing: true,
+                })
+                .await
+                .unwrap();
+        }
+
+        assert!(
+            barge_in_rx.recv().await.is_some(),
+            "next real speech after trailing-silence 30 s cap must trigger local barge-in"
+        );
+        assert!(
+            matches!(control_rx.recv().await, Some(CascadeControl::CancelSpeech)),
+            "next real speech after trailing-silence 30 s cap must emit CancelSpeech"
         );
 
         drop(mic_tx);

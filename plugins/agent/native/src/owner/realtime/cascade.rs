@@ -58,8 +58,10 @@ const SOFT_CLAUSE_CHARS: usize = 16;
 const MAX_CLAUSE_CHARS: usize = 160;
 const MAX_BACKGROUND_UPDATES: usize = 8;
 /// Maximum wait for a superseded turn's `Playback::Interrupted` receipt before launching the
-/// next turn's LLM call so the next prompt sees the exact heard prefix without ever hanging.
-const SETTLE_PLAYOUT_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
+/// next turn's LLM call. If this deadline expires under heavy load, `settling_turns` stays live
+/// so a delayed real `Interrupted + aligned_prefix` receipt still settles into `CallUtterance`
+/// and `history` rather than being dropped.
+const SETTLE_PLAYOUT_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Resolved explicit text model selection from `Connections` for Cascade mode.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -590,7 +592,9 @@ pub(crate) async fn run_with_brain(
                         None => std::future::pending().await,
                     }
                 }, if settle_deadline.is_some() => {
-                    flush_settling_turns(&mut settling_turns, &mut history, &events).await?;
+                    // Start the deferred turn so UX does not stall, but keep `settling_turns`
+                    // intact so a delayed real `Interrupted + aligned_prefix` receipt still
+                    // settles into `CallUtterance` and `history` when it arrives.
                     if let Some((mut turn, _)) = deferred_generation.take() {
                         start_generation(
                             brain,
@@ -2164,6 +2168,142 @@ mod tests {
         assert!(
             last_user_text.contains("benchmark_done"),
             "late cross-turn tool result should be surfaced in background updates: {last_user_text}"
+        );
+
+        input_tx.send(Input::Close).await.unwrap();
+        runner.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn delayed_interrupted_playout_after_settle_wait_still_commits_aligned_prefix() {
+        let brain = ScriptedBrain::new(vec![
+            text_events(&["第一段较长的播报内容。"]),
+            text_events(&["收到第二轮。"]),
+            text_events(&["第三轮确认。"]),
+        ]);
+        let recorded = Arc::clone(&brain.recorded_prompts);
+        let (interrupt_tx, _) = watch::channel(0u64);
+        let (input_tx, input_rx) = mpsc::channel(16);
+        let (events_tx, mut events_rx) = mpsc::channel(64);
+        let stop = CancellationToken::new();
+
+        let runner = tokio::spawn({
+            let stop = stop.clone();
+            let setup = make_setup(interrupt_tx);
+            async move { run_with_brain(&brain, setup, input_rx, events_tx, stop).await }
+        });
+
+        assert_eq!(
+            events_rx.recv().await,
+            Some(Event::ActivityHint(ActivityHint::Ready))
+        );
+
+        // Turn 1 emits clause 1:0.
+        input_tx
+            .send(Input::UserUtterance {
+                text: "开始".into(),
+                start_ms: 50,
+            })
+            .await
+            .unwrap();
+        loop {
+            if matches!(
+                events_rx.recv().await,
+                Some(Event::SpeakClause { ref output, .. }) if *output == Output::Stream("1:0".into())
+            ) {
+                break;
+            }
+        }
+
+        // Turn 2 preempts via Context::UserText while client delays sending Playout past SETTLE_PLAYOUT_WAIT.
+        input_tx
+            .send(Input::Context(Context::UserText("换个话题".into())))
+            .await
+            .unwrap();
+
+        // Wait for Turn 2's clause to start after SETTLE_PLAYOUT_WAIT elapses.
+        loop {
+            if let Some(Event::SpeakClause { id, output, .. }) = events_rx.recv().await
+                && output == Output::Stream("2:0".into())
+            {
+                // NOW the delayed Interrupted + aligned_prefix for Turn 1 arrives!
+                input_tx
+                    .send(Input::Playout(Playout {
+                        output: Output::Stream("1:0".into()),
+                        transcript_id: Some("b:1:0".into()),
+                        from_ms: 0,
+                        through_ms: 300,
+                        state: Playback::Interrupted,
+                        aligned_prefix: Some("第一段较长".into()),
+                    }))
+                    .await
+                    .unwrap();
+                input_tx
+                    .send(Input::Playout(Playout {
+                        output,
+                        transcript_id: Some(id),
+                        from_ms: 0,
+                        through_ms: 400,
+                        state: Playback::Complete,
+                        aligned_prefix: None,
+                    }))
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+
+        let mut finalized_turn1 = None;
+        let mut finalized_turn2 = false;
+        while finalized_turn1.is_none() || !finalized_turn2 {
+            match events_rx.recv().await.unwrap() {
+                Event::Transcript(TranscriptEvent::Finalized {
+                    id,
+                    speaker: CallSpeaker::Baka,
+                    text,
+                    interrupted,
+                    ..
+                }) if id == "b:1" => {
+                    finalized_turn1 = Some((text, interrupted));
+                }
+                Event::Transcript(TranscriptEvent::Finalized {
+                    id,
+                    speaker: CallSpeaker::Baka,
+                    ..
+                }) if id == "b:2" => {
+                    finalized_turn2 = true;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(finalized_turn1, Some(("第一段较长".into(), true)));
+
+        // Turn 3 sees the settled Turn 1 prefix in chronological order inside history!
+        input_tx
+            .send(Input::UserUtterance {
+                text: "确认一下".into(),
+                start_ms: 2_000,
+            })
+            .await
+            .unwrap();
+        loop {
+            if matches!(
+                events_rx.recv().await,
+                Some(Event::SpeakClause { ref output, .. }) if *output == Output::Stream("3:0".into())
+            ) {
+                break;
+            }
+        }
+        let prompts = recorded.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 3);
+        let turn3_prompt = &prompts[2];
+        assert!(
+            matches!(
+                &turn3_prompt[2],
+                Message::Assistant { content, .. }
+                    if matches!(content.as_slice(), [AssistantPart::Text { text, .. }] if text == "第一段较长")
+            ),
+            "delayed Interrupted receipt must still settle into history before Turn 2: {turn3_prompt:?}"
         );
 
         input_tx.send(Input::Close).await.unwrap();

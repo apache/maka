@@ -121,12 +121,22 @@ async fn devices(mut config: DeviceSession) -> Result<(), String> {
                     biased;
                     _ = config.stop.cancelled() => return Ok(()),
                     _ = escape.notified(), if monitor.is_some() => {
+                        // Invalidate the active Cascade turn synchronously on the device thread
+                        // before interrupting playback so stale PCM cannot re-enter in between.
+                        let cascade_esc_floor = cascade.as_ref().map(|c| {
+                            let active = c.highest_seen_turn.load(Ordering::Acquire);
+                            let floor = c
+                                .suppressed_through_turn
+                                .fetch_max(active, Ordering::AcqRel)
+                                .max(active);
+                            c.backpressure.reset();
+                            played_sample_remainder = 0;
+                            floor
+                        });
                         config.interrupt.send_modify(|seq| *seq += 1);
                         playback.as_mut().unwrap().interrupt(&config.input)?;
                         config.meter.send_replace((audio.level, false));
-                        if let Some(c) = &cascade {
-                            let floor = c.suppressed_through_turn.load(Ordering::Acquire);
-                            c.backpressure.reset();
+                        if let Some(floor) = cascade_esc_floor {
                             deferred_event = drain_stale_cascade_events(&mut config.events, floor);
                         }
                         if let Some(fc) = &mut fc {

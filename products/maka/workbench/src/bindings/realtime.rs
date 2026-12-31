@@ -427,7 +427,7 @@ async fn run(
     let (
         cascade_device,
         cascade_shared,
-        cascade_clause_tx,
+        cascade_stop_barge_tx,
         mut cascade_control_rx,
         cascade_vad_setup,
         cascade_tts_setup,
@@ -443,7 +443,6 @@ async fn run(
         let shared = Arc::new(cascade::CascadeSharedState::new(stop.clone()));
         let (mic_tx, mic_rx) = mpsc::channel(64);
         let (barge_in_tx, barge_in_rx) = mpsc::channel(8);
-        let (clause_tx, clause_rx) = mpsc::channel(32);
         let (control_tx, control_rx) = mpsc::channel(32);
         let asr: Arc<dyn cascade::CascadeAsr> = Arc::new(asr);
         let tts: Arc<dyn cascade::CascadeTts> = Arc::new(cascade::SystemCascadeTts::default());
@@ -452,10 +451,11 @@ async fn run(
                 mic_frames: mic_tx,
                 barge_in: barge_in_rx,
                 suppressed_through_turn: shared.suppressed_turn_atomic(),
+                highest_seen_turn: shared.highest_seen_turn_atomic(),
                 backpressure: shared.backpressure(),
             }),
             Some(Arc::clone(&shared)),
-            Some(clause_tx),
+            Some(barge_in_tx.clone()),
             Some(control_rx),
             Some((
                 mic_rx,
@@ -466,7 +466,7 @@ async fn run(
                 control_tx.clone(),
                 call_epoch,
             )),
-            Some((clause_rx, tts, shared, event_tx.clone(), control_tx)),
+            Some((tts, shared, event_tx.clone(), control_tx)),
         )
     } else {
         (None, None, None, None, None, None)
@@ -515,11 +515,10 @@ async fn run(
         res
     };
     let cascade_tts = async {
-        let Some((clause_rx, tts, shared, event_tx, control_tx)) = cascade_tts_setup else {
+        let Some((tts, shared, event_tx, control_tx)) = cascade_tts_setup else {
             return Ok::<_, String>(());
         };
-        let res =
-            cascade::run_tts_loop(clause_rx, tts, shared, event_tx, control_tx, stop.clone()).await;
+        let res = cascade::run_tts_loop(tts, shared, event_tx, control_tx, stop.clone()).await;
         if res.is_err() {
             stop.cancel();
         }
@@ -543,7 +542,15 @@ async fn run(
     };
     let receive_shared = cascade_shared.clone();
     let receive = async {
-        let cascade_clause_tx = cascade_clause_tx;
+        struct CloseClauseQueueGuard(Option<Arc<cascade::CascadeSharedState>>);
+        impl Drop for CloseClauseQueueGuard {
+            fn drop(&mut self) {
+                if let Some(shared) = &self.0 {
+                    shared.close_clause_queue();
+                }
+            }
+        }
+        let _close_queue = CloseClauseQueueGuard(receive_shared.clone());
         if config.test {
             tokio::select! {
                 _ = stop.cancelled() => {}
@@ -559,18 +566,21 @@ async fn run(
                     output,
                 },
                 Update::SpeakClause { id, output, text } => {
-                    if let Some(tx) = &cascade_clause_tx
+                    if let Some(shared) = &receive_shared
                         && !stop.is_cancelled()
                     {
-                        tx.send(cascade::ClauseJob { id, output, text })
-                            .await
-                            .map_err(|_| "Cascade TTS worker closed")?;
+                        // Synchronously check/update turn watermarks and buffer without
+                        // blocking `receive` under playout backpressure.
+                        shared.enqueue_clause(cascade::ClauseJob { id, output, text });
                     }
                     continue;
                 }
                 Update::StopAudio => {
                     if let Some(shared) = &receive_shared {
-                        shared.on_stop_audio();
+                        let floor = shared.on_stop_audio();
+                        if let Some(barge_tx) = &cascade_stop_barge_tx {
+                            let _ = barge_tx.try_send(floor);
+                        }
                     }
                     state.send_modify(|s| {
                         s.phase = "listening";
