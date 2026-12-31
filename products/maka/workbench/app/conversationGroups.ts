@@ -56,8 +56,6 @@ export type ConversationGroup<Project> = {
   nested: ReadonlySet<string>;
 };
 
-const PROJECT_SESSION_LIMIT = 5;
-
 /** Pinned conversations, registered projects in catalog order, then other workspaces. */
 export function groupConversations<Project extends Listable>(
   sessions: readonly Groupable[],
@@ -220,17 +218,6 @@ export function desktopSidebarGroups<Project extends Listable>(
   return options.attachBubbles ? attachBubbledChildren(base, bubbles) : base;
 }
 
-export function projectSessionLimit(group: ConversationGroup<unknown>): number {
-  return group.key.startsWith('project:') || group.key.startsWith('custom:')
-    ? PROJECT_SESSION_LIMIT
-    : group.sessions.length;
-}
-
-/** Top-level conversations in `group`; the limit counts only these. */
-export function topLevelCount(group: ConversationGroup<unknown>): number {
-  return group.sessions.length - group.nested.size;
-}
-
 type MergeableUnreadSession = {
   id: string;
   kind?: 'agent' | 'room';
@@ -368,22 +355,6 @@ export function mergeGroupedSessions<T extends { id: string; pinned: boolean; up
   return merged;
 }
 
-/** The rows of an open group: a fold opens downward from its own row, below what is always shown. */
-export function foldSessions(
-  group: ConversationGroup<unknown>,
-  sessions: readonly string[],
-  open: boolean,
-  keep: ReadonlySet<string>,
-  current: string | null,
-): { above: string[]; below: string[]; hidden: number } {
-  const above = withinLimit(group, sessions, projectSessionLimit(group), keep);
-  if (above.length === sessions.length) return { above, below: [], hidden: 0 };
-  const shown = new Set(above);
-  const rest = sessions.filter((id) => !shown.has(id));
-  const below = open ? rest : current ? withinLimit(group, rest, 0, new Set([current])) : [];
-  return { above, below, hidden: rest.length - below.length };
-}
-
 /** `current` in the order of `previous`, so that no row moves under the pointer. */
 export function holdOrder(previous: readonly string[], current: readonly string[]): string[] {
   const present = new Set(current);
@@ -393,39 +364,6 @@ export function holdOrder(previous: readonly string[], current: readonly string[
     if (!known.has(id)) held.splice(index, 0, id);
   });
   return held;
-}
-
-/**
- * The first `limit` top-level conversations plus any top-level conversation (or parent
- * of a nested child) in `keep`, each with those nested under it.
- */
-export function withinLimit(
-  group: ConversationGroup<unknown>,
-  sessions: readonly string[],
-  limit: number,
-  keep?: ReadonlySet<string>,
-): string[] {
-  let top = 0;
-  let open = false;
-  return sessions.filter((id, index) => {
-    if (!group.nested.has(id)) {
-      let keepFamily = Boolean(keep?.has(id));
-      if (!keepFamily && keep && keep.size > 0) {
-        for (
-          let next = index + 1;
-          next < sessions.length && group.nested.has(sessions[next]!);
-          next += 1
-        ) {
-          if (keep.has(sessions[next]!)) {
-            keepFamily = true;
-            break;
-          }
-        }
-      }
-      open = ++top <= limit || keepFamily;
-    }
-    return open;
-  });
 }
 
 /**
@@ -469,16 +407,10 @@ export function browserOrder(
   groups: readonly ConversationGroup<unknown>[],
   collapsed: ReadonlySet<string>,
   current: string | null,
-  expandedProjects?: ReadonlySet<string>,
-  keep?: ReadonlySet<string>,
 ): string[] {
-  return groups.flatMap((group) => {
-    const sessions = group.sessions;
-    if (collapsed.has(group.key)) return sessions.filter((id) => id === current);
-    const open = !expandedProjects || expandedProjects.has(group.key);
-    const { above, below } = foldSessions(group, sessions, open, keep ?? new Set(), current);
-    return [...above, ...below];
-  });
+  return groups.flatMap((group) =>
+    collapsed.has(group.key) ? group.sessions.filter((id) => id === current) : group.sessions,
+  );
 }
 
 /** Pinned conversations, then a single Recent group of unpinned conversations in Host page order. */
