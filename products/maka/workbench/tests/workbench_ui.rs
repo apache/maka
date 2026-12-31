@@ -76,6 +76,8 @@ mod maka_ui_patterns;
 mod maka_ui_pr10_migration;
 #[path = "workbench_ui/maka_ui_pr11_migration.rs"]
 mod maka_ui_pr11_migration;
+#[path = "workbench_ui/maka_ui_pr12_migration.rs"]
+mod maka_ui_pr12_migration;
 #[path = "workbench_ui/maka_ui_pr5_migration.rs"]
 mod maka_ui_pr5_migration;
 #[path = "workbench_ui/maka_ui_pr6_migration.rs"]

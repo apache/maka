@@ -358,6 +358,41 @@ test('Wave 7 ratchet guards complete stage/**, Baka companion, Session/Workspace
   }
 });
 
+test('Wave 8 ratchet guards remaining Baka, Computer, File/Workspace/Session menu, Room onboarding/schedules, and Palette/Quick modules', () => {
+  for (const guarded of [
+    'plugins/agent/conversations/ui/ComputerStage.tsx',
+    'products/maka/workbench/app/BakaAppearancePanel.tsx',
+    'products/maka/workbench/app/BakaChoiceCard.tsx',
+    'products/maka/workbench/app/BakaPanel.tsx',
+    'products/maka/workbench/app/BakaRestart.tsx',
+    'products/maka/workbench/app/BakaTaskHeader.tsx',
+    'products/maka/workbench/app/ComputerFilterPopover.tsx',
+    'products/maka/workbench/app/ComputerModals.tsx',
+    'products/maka/workbench/app/ComputerPermissionSetup.tsx',
+    'products/maka/workbench/app/FileActionMenu.tsx',
+    'products/maka/workbench/app/LinkContextMenu.tsx',
+    'products/maka/workbench/app/NativeFileTree.tsx',
+    'products/maka/workbench/app/Palette.tsx',
+    'products/maka/workbench/app/QuickBar.tsx',
+    'products/maka/workbench/app/QuickCommands.tsx',
+    'products/maka/workbench/app/RecentWorkspaces.tsx',
+    'products/maka/workbench/app/RoomAgentLabels.tsx',
+    'products/maka/workbench/app/RoomAvatar.tsx',
+    'products/maka/workbench/app/RoomInviteCard.tsx',
+    'products/maka/workbench/app/RoomInvites.tsx',
+    'products/maka/workbench/app/RoomJoin.tsx',
+    'products/maka/workbench/app/RoomPlanChecks.tsx',
+    'products/maka/workbench/app/RoomPluginSurface.tsx',
+    'products/maka/workbench/app/RoomSchedules.tsx',
+    'products/maka/workbench/app/SessionGroupActions.tsx',
+    'products/maka/workbench/app/SessionMenu.tsx',
+    'products/maka/workbench/app/WorkspaceFiles.tsx',
+    'products/maka/workbench/app/roomMotion.ts',
+  ]) {
+    assert.equal(isLegacyUiGuardedFile(guarded), true, guarded);
+  }
+});
+
 test('repository contains no unapproved bare nsh/base Button or ratcheted legacy ui.tsx imports', () => {
   assert.equal(LEGACY_SETTINGS_UI_ALLOWED.size, 0);
   assert.deepEqual(findViolations(), []);

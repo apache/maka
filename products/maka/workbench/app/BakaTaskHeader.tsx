@@ -18,38 +18,58 @@
  */
 
 import { computed, effect, Scroll, Text, View } from 'nsh';
+import {
+  Button,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  Tooltip,
+  resolveHeaderControlStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadableToneForeground,
+  resolveSelectedRowStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { Icon } from './Icon';
 import type { BakaWorkbench, WorkItem } from './bakaWorkbench';
 import { canHandOff, sameSession, workRef } from './bakaWorkbenchCore';
 import { sessionKey } from './scopedRoots';
 import { tr } from './locale';
-import {
-  Button,
-  C,
-  fontSizes,
-  fontWeights,
-  headerControlStyle,
-  radius,
-  selectedRowStyle,
-  singleLineText,
-  textTooltip,
-} from './ui';
 
 type TaskProps = { work: BakaWorkbench; item(): WorkItem };
 
+const SINGLE_LINE_TEXT = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
+
 const labelStyle = () => ({
-  ...singleLineText,
+  ...SINGLE_LINE_TEXT,
   minWidth: 0,
   flexShrink: 1,
-  fontSize: fontSizes.small,
+  fontSize: FONT_SIZES.small,
   lineHeight: 16,
 });
 
 export function BakaComputer(props: { work: BakaWorkbench; rootId: string }) {
+  const theme = () => useResolvedTheme();
   const online = () => props.work.online(props.rootId);
   const label = () => {
     const computer = props.work.computerName(props.rootId);
     return online() ? computer : tr('{computer} is offline', { computer });
+  };
+  const color = () => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    const raw = online() ? t.colors.secondary : t.colors.warning;
+    return resolveReadableToneAcross(
+      raw,
+      [
+        bg,
+        resolveOpaqueLayer(t.states.hover, bg),
+        resolveOpaqueLayer(t.states.press, bg),
+        resolveOpaqueLayer(t.states.selected, bg),
+      ],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
   };
   return (
     <If
@@ -60,12 +80,12 @@ export function BakaComputer(props: { work: BakaWorkbench; rootId: string }) {
       }
     >
       <Text
-        tooltip={textTooltip(label)}
+        tooltip={<Tooltip content={label()} />}
         style={{
           ...labelStyle(),
           maxWidth: 116,
-          fontSize: fontSizes.caption,
-          color: online() ? C.secondary : C.warning,
+          fontSize: FONT_SIZES.caption,
+          color: color(),
         }}
       >
         {label()}
@@ -81,15 +101,27 @@ export function handoffLabel(work: BakaWorkbench, item: WorkItem) {
 }
 
 function TaskAction(props: { label: string; disabled: boolean; onPress(): void }) {
+  const theme = () => useResolvedTheme();
+  const textColor = () => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    return resolveReadableToneAcross(
+      t.colors.text,
+      [bg, resolveOpaqueLayer(t.states.hover, bg), resolveOpaqueLayer(t.states.press, bg)],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
   return (
     <Button
+      emphasis="quiet"
       accessibilityLabel={props.label}
-      tooltip={textTooltip(() => props.label, 'bottom')}
+      tooltip={props.label}
+      tooltipPlacement="bottom"
       disabled={props.disabled}
       onPress={props.onPress}
-      style={{ ...headerControlStyle(), flexShrink: 1, minWidth: 0 }}
+      style={{ ...resolveHeaderControlStyle(theme()), flexShrink: 1, minWidth: 0 }}
     >
-      <Text style={{ ...labelStyle(), color: C.text, fontWeight: fontWeights.medium }}>
+      <Text style={{ ...labelStyle(), color: textColor(), fontWeight: FONT_WEIGHTS.medium }}>
         {props.label}
       </Text>
     </Button>
@@ -97,7 +129,16 @@ function TaskAction(props: { label: string; disabled: boolean; onPress(): void }
 }
 
 export function BakaTaskActions({ work, item }: TaskProps) {
+  const theme = () => useResolvedTheme();
   const direct = () => item().mode === 'direct';
+  const mutedColor = () =>
+    resolveReadableToneForeground(theme().colors.muted, theme().surfaces.panel.background, theme());
+  const secondaryColor = () =>
+    resolveReadableToneForeground(
+      theme().colors.secondary,
+      theme().surfaces.panel.background,
+      theme(),
+    );
   return (
     <If when={item().members.some((member) => !member.archived)}>
       <View
@@ -110,12 +151,12 @@ export function BakaTaskActions({ work, item }: TaskProps) {
           gap: 4,
         }}
       >
-        <Icon name="conversation" size={15} color={C.muted} />
+        <Icon name="conversation" size={15} color={mutedColor()} />
         <If when={item().members.length === 1}>
           <BakaComputer work={work} rootId={item().members[0]!.rootId} />
         </If>
         <If when={direct()}>
-          <Text style={{ ...labelStyle(), fontSize: fontSizes.caption, color: C.secondary }}>
+          <Text style={{ ...labelStyle(), fontSize: FONT_SIZES.caption, color: secondaryColor() }}>
             {tr('Manual')}
           </Text>
         </If>
@@ -130,6 +171,7 @@ export function BakaTaskActions({ work, item }: TaskProps) {
 }
 
 export function BakaMemberStrip({ work, item }: TaskProps) {
+  const theme = () => useResolvedTheme();
   return (
     <If when={item().members.length > 1}>
       <Scroll horizontal scrollbar={false} focusable={false} style={{ flexShrink: 0 }}>
@@ -147,11 +189,12 @@ export function BakaMemberStrip({ work, item }: TaskProps) {
               const selected = computed(() => sameSession(work.selected(), ref()));
               const online = () => work.online(ref().rootId);
               const status = computed(() => {
-                if (!online()) return { color: C.warning, label: tr('Offline') };
-                if (member().failed) return { color: C.danger, label: tr('Failed') };
-                if (member().waiting) return { color: C.warning, label: tr('Waiting') };
-                if (member().working) return { color: C.accent, label: tr('Working') };
-                return { color: C.muted, label: tr('Idle') };
+                const c = theme().colors;
+                if (!online()) return { color: c.warning, label: tr('Offline') };
+                if (member().failed) return { color: c.danger, label: tr('Failed') };
+                if (member().waiting) return { color: c.warning, label: tr('Waiting') };
+                if (member().working) return { color: c.accent, label: tr('Working') };
+                return { color: c.muted, label: tr('Idle') };
               });
               const label = () => {
                 const title =
@@ -163,6 +206,22 @@ export function BakaMemberStrip({ work, item }: TaskProps) {
                       });
                 return `${title} · ${status().label}`;
               };
+              const titleColor = () => {
+                const t = theme();
+                const bg = t.surfaces.panel.background;
+                const selBg = resolveOpaqueLayer(resolveSelectedRowStyle(t).backgroundColor, bg);
+                return resolveReadableToneAcross(
+                  selected() ? t.colors.text : t.colors.secondary,
+                  selected()
+                    ? [selBg]
+                    : [
+                        bg,
+                        resolveOpaqueLayer(t.states.hover, bg),
+                        resolveOpaqueLayer(t.states.press, bg),
+                      ],
+                  { dark: t.dark, highContrast: t.highContrast },
+                );
+              };
               return (
                 <Button
                   ref={(node) =>
@@ -172,9 +231,10 @@ export function BakaMemberStrip({ work, item }: TaskProps) {
                   }
                   selected={selected()}
                   disabled={!online()}
-                  surface={selected() ? 'bare' : 'quiet'}
+                  emphasis={selected() ? 'bare' : 'quiet'}
                   accessibilityLabel={label()}
-                  tooltip={textTooltip(label, 'bottom')}
+                  tooltip={label()}
+                  tooltipPlacement="bottom"
                   onPress={() => work.openMember(ref())}
                   style={{
                     height: 24,
@@ -183,8 +243,8 @@ export function BakaMemberStrip({ work, item }: TaskProps) {
                     alignItems: 'center',
                     gap: 6,
                     paddingHorizontal: 8,
-                    borderRadius: radius(8),
-                    ...(selected() ? selectedRowStyle() : {}),
+                    borderRadius: resolveThemeNominalRadius(theme(), 8),
+                    ...(selected() ? resolveSelectedRowStyle(theme()) : {}),
                   }}
                 >
                   <View
@@ -199,8 +259,8 @@ export function BakaMemberStrip({ work, item }: TaskProps) {
                   <Text
                     style={{
                       ...labelStyle(),
-                      color: selected() ? C.text : C.secondary,
-                      fontWeight: selected() ? fontWeights.medium : fontWeights.regular,
+                      color: titleColor(),
+                      fontWeight: selected() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
                     }}
                   >
                     {member().title}

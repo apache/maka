@@ -16,7 +16,21 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { computed, type JSX, Text, View } from 'nsh';
+import { computed, keymap, type JSX, Text, View, type ViewRef } from 'nsh';
+import {
+  Button,
+  STATUS_DOT_RADIUS,
+  STATUS_DOT_SIZE,
+  Tooltip,
+  layeredColor,
+  resolveControlStyle,
+  resolveFocusRingStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveSidebarLabelStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import type { BakaDestination, BakaWorkbench } from './bakaWorkbench';
 import { BakaTaskBoard } from './BakaTaskBoard';
 import {
@@ -27,23 +41,13 @@ import {
   PANEL_HEADER_HEIGHT,
   stageShortcut,
 } from './chrome';
+import { CONTROL_RADIUS } from './sideCardLayout';
 import { Icon, type IconName } from './Icon';
-import { tr } from './locale';
-import {
-  Button,
-  C,
-  lineWidth,
-  PanelToggle,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  shortcut,
-  sidebarLabelStyle,
-  singleLineText,
-  stateLayer,
-  textTooltip,
-} from './ui';
+import { isRtlLayout, tr } from './locale';
+
+const SINGLE_LINE_TEXT = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
+
+const shortcutLabel = (label: string, keystroke: string) => `${label} · ${keymap.label(keystroke)}`;
 
 const destinations = {
   tasks: { icon: 'queue', label: () => tr('Tasks') },
@@ -53,11 +57,134 @@ const destinations = {
 } as const;
 const pages = Object.keys(destinations) as BakaDestination[];
 
+function PanelToggleButton(props: {
+  testID: string;
+  open: boolean;
+  toggle(): void;
+  filesOpener?(node: ViewRef): void;
+  size: number;
+  label: string;
+  hint?: string;
+  dot?: boolean;
+}) {
+  const theme = () => useResolvedTheme();
+  const iconColor = () => {
+    const t = theme();
+    const baseBg = props.open ? t.surfaces.group.background : t.surfaces.panel.background;
+    const hoverBg = props.open
+      ? layeredColor(baseBg, t.colors.text, 'hover', t.dark, t.highContrast)
+      : resolveOpaqueLayer(t.states.hover, baseBg);
+    const pressBg = props.open
+      ? layeredColor(baseBg, t.colors.text, 'press', t.dark, t.highContrast)
+      : resolveOpaqueLayer(t.states.press, baseBg);
+    return resolveReadableToneAcross(
+      props.open ? t.colors.text : t.colors.muted,
+      [baseBg, hoverBg, pressBg],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
+  return (
+    <Button
+      emphasis="bare"
+      class="group/stage-toggle"
+      ref={(node) => props.filesOpener?.(node)}
+      testID={props.testID}
+      expanded={props.open}
+      accessibilityLabel={props.label}
+      tooltip={props.hint ?? props.label}
+      tooltipPlacement="bottom"
+      selected={props.open}
+      onPress={props.toggle}
+      style={{
+        ...resolveControlStyle(theme()),
+        width: props.size,
+        height: props.size,
+        minHeight: props.size,
+        flexShrink: 0,
+        paddingHorizontal: 0,
+        paddingVertical: 0,
+        alignItems: 'center',
+        justifyContent: 'center',
+        borderRadius: resolveThemeNominalRadius(theme(), CONTROL_RADIUS),
+        backgroundColor: props.open ? theme().surfaces.group.background : 'transparent',
+        ...(props.open
+          ? { borderWidth: theme().geometry.lineWidth, borderColor: theme().colors.lineSoft }
+          : {}),
+      }}
+      hoverStyle={
+        props.open
+          ? {
+              backgroundColor: layeredColor(
+                theme().surfaces.group.background,
+                theme().colors.text,
+                'hover',
+                theme().dark,
+                theme().highContrast,
+              ),
+            }
+          : { backgroundColor: theme().states.hover }
+      }
+      activeStyle={
+        props.open
+          ? {
+              backgroundColor: layeredColor(
+                theme().surfaces.group.background,
+                theme().colors.text,
+                'press',
+                theme().dark,
+                theme().highContrast,
+              ),
+            }
+          : { backgroundColor: theme().states.press }
+      }
+      focusStyle={resolveFocusRingStyle(theme())}
+    >
+      <View
+        accessibilityElementsHidden
+        style={[
+          { width: 18, height: 18, transform: isRtlLayout() ? [{ scaleX: -1 }] : [] },
+          { pointerEvents: 'none' },
+        ]}
+      >
+        <View class="group-hover/stage-toggle:opacity-0">
+          <Icon name="panelRight" size={18} color={iconColor()} filled={props.open} />
+        </View>
+        <View
+          class="opacity-0 group-hover/stage-toggle:opacity-100"
+          style={{ position: 'absolute', left: 0, top: 0 }}
+        >
+          <Icon
+            name={props.open ? 'panelRightClose' : 'panelRightOpen'}
+            size={18}
+            color={iconColor()}
+            filled={props.open}
+          />
+        </View>
+      </View>
+      <If when={props.dot}>
+        <View
+          testID="baka-panel-dot"
+          style={{
+            position: 'absolute',
+            end: 3,
+            top: 3,
+            width: STATUS_DOT_SIZE,
+            height: STATUS_DOT_SIZE,
+            borderRadius: STATUS_DOT_RADIUS,
+            backgroundColor: theme().colors.accent,
+            pointerEvents: 'none',
+          }}
+        />
+      </If>
+    </Button>
+  );
+}
+
 export function BakaPanelToggle(props: { work: BakaWorkbench; newDiscovery: boolean }) {
   const { panel } = props.work;
   const waiting = computed(() => props.work.items().some((item) => item.bucket === 'needs_you'));
   return (
-    <PanelToggle
+    <PanelToggleButton
       testID="baka-panel-toggle"
       size={32}
       open={panel.current() !== null}
@@ -81,6 +208,7 @@ export function BakaPanel(props: {
   details(): JSX.Element;
   children: JSX.Element;
 }) {
+  const theme = () => useResolvedTheme();
   const { work } = props;
   const { panel } = work;
   const page = panel.page;
@@ -91,23 +219,37 @@ export function BakaPanel(props: {
     disabled?: boolean;
     onPress(): void;
   }) {
+    const iconColor = () => {
+      const t = theme();
+      const bg = t.surfaces.panel.background;
+      return resolveReadableToneAcross(
+        t.colors.secondary,
+        [bg, resolveOpaqueLayer(t.states.hover, bg), resolveOpaqueLayer(t.states.press, bg)],
+        { dark: t.dark, highContrast: t.highContrast },
+      );
+    };
     return (
       <Button
+        emphasis="quiet"
         pressScale="icon"
         accessibilityLabel={actionProps.label}
-        tooltip={textTooltip(() => actionProps.label, 'bottom')}
+        tooltip={actionProps.label}
+        tooltipPlacement="bottom"
         disabled={actionProps.disabled}
         onPress={actionProps.onPress}
         style={{
           width: COMPACT_HEADER_BUTTON_SIZE,
           height: COMPACT_HEADER_BUTTON_SIZE,
+          minHeight: COMPACT_HEADER_BUTTON_SIZE,
+          paddingHorizontal: 0,
+          paddingVertical: 0,
           alignItems: 'center',
           justifyContent: 'center',
-          borderRadius: radius(COMPACT_HEADER_BUTTON_RADIUS),
+          borderRadius: resolveThemeNominalRadius(theme(), COMPACT_HEADER_BUTTON_RADIUS),
           flexShrink: 0,
         }}
       >
-        <Icon name={actionProps.icon} size={16} color={C.secondary} />
+        <Icon name={actionProps.icon} size={16} color={iconColor()} />
       </Button>
     );
   }
@@ -118,14 +260,20 @@ export function BakaPanel(props: {
         flexShrink: 0,
         flexDirection: 'row',
         alignItems: 'center',
-        borderBottomWidth: lineWidth(),
-        borderBottomColor: C.lineSoft,
+        borderBottomWidth: theme().geometry.lineWidth,
+        borderBottomColor: theme().colors.lineSoft,
         ...compactPanelInsets(props.docked),
         gap: 4,
       }}
     >
       <Text
-        style={{ ...sidebarLabelStyle, ...singleLineText, flex: 1, minWidth: 0, color: C.text }}
+        style={{
+          ...resolveSidebarLabelStyle(theme()),
+          ...SINGLE_LINE_TEXT,
+          flex: 1,
+          minWidth: 0,
+          color: theme().colors.text,
+        }}
       >
         {destinations[page()].label()}
       </Text>
@@ -180,6 +328,19 @@ export function BakaPanel(props: {
             {(id) => {
               const item = destinations[id()];
               const selected = () => page() === id();
+              const tabIconColor = () => {
+                const t = theme();
+                const bg = t.surfaces.panel.background;
+                return resolveReadableToneAcross(
+                  selected() ? t.colors.text : t.colors.muted,
+                  [
+                    bg,
+                    resolveOpaqueLayer(t.states.hover, bg),
+                    resolveOpaqueLayer(t.states.press, bg),
+                  ],
+                  { dark: t.dark, highContrast: t.highContrast },
+                );
+              };
               return (
                 <View
                   role="tab"
@@ -187,31 +348,35 @@ export function BakaPanel(props: {
                   testID={'baka-panel-' + id()}
                   accessibilityLabel={item.label()}
                   accessibilityState={{ selected: selected() }}
-                  tooltip={textTooltip(
-                    () => (id() === 'stage' ? shortcut(item.label(), stageShortcut) : item.label()),
-                    'bottom',
-                  )}
+                  tooltip={
+                    <Tooltip
+                      content={
+                        id() === 'stage' ? shortcutLabel(item.label(), stageShortcut) : item.label()
+                      }
+                      placement="bottom"
+                    />
+                  }
                   onPress={() => panel.select(id())}
-                  hoverStyle={quietHoverStyle()}
-                  activeStyle={quietActiveStyle()}
-                  focusStyle={quietFocusStyle()}
+                  hoverStyle={{ backgroundColor: theme().states.hover }}
+                  activeStyle={{ backgroundColor: theme().states.press }}
+                  focusStyle={resolveFocusRingStyle(theme())}
                   style={{
                     width: COMPACT_HEADER_BUTTON_SIZE,
                     height: COMPACT_HEADER_BUTTON_SIZE,
                     alignItems: 'center',
                     justifyContent: 'center',
-                    borderRadius: radius(COMPACT_HEADER_BUTTON_RADIUS),
-                    backgroundColor: selected() ? stateLayer('hover') : 'transparent',
+                    borderRadius: resolveThemeNominalRadius(theme(), COMPACT_HEADER_BUTTON_RADIUS),
+                    backgroundColor: selected() ? theme().states.hover : 'transparent',
                   }}
                 >
-                  <Icon name={item.icon} color={selected() ? C.text : C.muted} size={16} />
+                  <Icon name={item.icon} color={tabIconColor()} size={16} />
                   <If when={id() === 'tasks' && count() > 0}>
                     <View
                       style={{
                         position: 'absolute',
                         top: -2,
                         end: -2,
-                        backgroundColor: C.accent,
+                        backgroundColor: theme().colors.accent,
                         borderRadius: 7,
                         minWidth: 13,
                         height: 13,
@@ -220,7 +385,14 @@ export function BakaPanel(props: {
                         pointerEvents: 'none',
                       }}
                     >
-                      <Text style={{ fontSize: 10, lineHeight: 13, color: C.onAccent }}>
+                      <Text
+                        style={{
+                          fontSize: 10,
+                          lineHeight: 13,
+                          color: theme().colors.onAccent,
+                          fontVariant: ['tabular-nums'],
+                        }}
+                      >
                         {count() > 99 ? '99+' : String(count())}
                       </Text>
                     </View>
@@ -234,7 +406,7 @@ export function BakaPanel(props: {
                         width: 6,
                         height: 6,
                         borderRadius: 3,
-                        backgroundColor: C.accent,
+                        backgroundColor: theme().colors.accent,
                         pointerEvents: 'none',
                       }}
                     />
@@ -248,23 +420,12 @@ export function BakaPanel(props: {
             style={{
               width: 1,
               height: 14,
-              backgroundColor: C.lineSoft,
+              backgroundColor: theme().colors.lineSoft,
               marginHorizontal: COMPACT_HEADER_DIVIDER_GAP,
               flexShrink: 0,
             }}
           />
         </View>
-        <If when={!props.docked}>
-          <View
-            style={{
-              position: 'absolute',
-              top: (PANEL_HEADER_HEIGHT - COMPACT_HEADER_BUTTON_SIZE) / 2,
-              end: 4,
-            }}
-          >
-            <HeaderActionButton label={tr('Close')} icon="close" onPress={panel.close} />
-          </View>
-        </If>
       </If>
     </View>
   );

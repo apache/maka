@@ -22,7 +22,15 @@ import { Icon } from './Icon';
 import { tr } from './locale';
 import { openRoomJoin } from './roomInviteNavigation';
 import type { SpecMarkdownSegment } from './spec/session';
-import { bodyTextStyle, Button, C, captionTextStyle, lineWidth, radius, stateLayer } from './ui';
+import {
+  Button,
+  FONT_SIZES,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveSecondaryTextStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 const uri = /maka:\/\/room-invite\/v1\?payload=[\w-]+/.source;
 export const roomInvitation = new RegExp(String.raw`\[[^\[\]\n]*\]\((${uri})\)|(${uri})`, 'g');
@@ -64,30 +72,57 @@ export function withRoomInvitations(
 }
 
 export function RoomInviteCard(props: { uri: string }) {
+  const theme = () => useResolvedTheme();
+  const cardTone = (role: 'accentText' | 'secondary') => {
+    const t = theme();
+    const restBg = t.colors.raised;
+    const panelBg = t.surfaces.panel.background;
+    return resolveReadableToneAcross(
+      t.colors[role],
+      [
+        restBg,
+        resolveOpaqueLayer(t.states.hover, panelBg),
+        resolveOpaqueLayer(t.states.press, panelBg),
+      ],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
   return (
     <Button
+      emphasis="bare"
       accessibilityLabel={tr('Join room')}
       onPress={() => openRoomJoin(props.uri)}
       style={{
         flexDirection: 'row',
         alignItems: 'center',
+        justifyContent: 'flex-start',
         gap: 12,
         padding: 12,
-        borderRadius: radius(12),
-        borderColor: C.line,
-        borderWidth: lineWidth(),
-        backgroundColor: C.raised,
+        borderRadius: resolveThemeNominalRadius(theme(), 12),
+        borderColor: theme().colors.line,
+        borderWidth: theme().geometry.lineWidth,
+        backgroundColor: theme().colors.raised,
         maxWidth: 320,
       }}
-      hoverStyle={{ backgroundColor: stateLayer('hover') }}
-      activeStyle={{ backgroundColor: stateLayer('press') }}
+      hoverStyle={{ backgroundColor: theme().states.hover }}
+      activeStyle={{ backgroundColor: theme().states.press }}
     >
-      <Icon name="rooms" size={22} color={C.accentText} />
+      <Icon name="rooms" size={22} color={cardTone('accentText')} />
       <View style={{ flex: 1, gap: 3 }}>
-        <Text style={{ ...bodyTextStyle, color: C.text }}>{tr('Room invitation')}</Text>
-        <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Join room')}</Text>
+        <Text
+          style={{
+            fontSize: FONT_SIZES.body,
+            lineHeight: theme().terminal ? 16 : 20,
+            color: theme().colors.text,
+          }}
+        >
+          {tr('Room invitation')}
+        </Text>
+        <Text style={{ ...resolveSecondaryTextStyle(theme()), color: cardTone('accentText') }}>
+          {tr('Join room')}
+        </Text>
       </View>
-      <Icon name="right" size={16} color={C.secondary} />
+      <Icon name="right" size={16} color={cardTone('secondary')} />
     </Button>
   );
 }

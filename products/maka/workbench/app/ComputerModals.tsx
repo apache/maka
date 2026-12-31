@@ -17,7 +17,26 @@
  * under the License.
  */
 
-import { Text, View, platform, signal } from 'nsh';
+import { Text, View, signal, windowSize } from 'nsh';
+import {
+  Button,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  SegmentedControl,
+  darkBackground,
+  resolveControlStyle,
+  resolveDisabledStyle,
+  resolveFocusRingStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadableToneForeground,
+  resolveSecondaryTextStyle,
+  resolveSidebarSelectedRowStyle,
+  resolveThemeNominalRadius,
+  resolveTitleTextStyle,
+  sidebarSelectedUsesSheet,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import { Icon } from './Icon';
 import { InteractionAction } from './InteractionComposer';
@@ -34,27 +53,6 @@ import {
 } from './computerConnection';
 import type { ProjectCheckout, RootInfo, WslEnvironmentInfo } from './scopedRoots';
 import { errorText, renderText } from './text';
-import {
-  Button,
-  C,
-  ViewSegment,
-  ViewSegmentGroup,
-  bodyTextStyle,
-  captionTextStyle,
-  compact,
-  prettyTextClass,
-  controlDisabledStyle,
-  controlHoverStyle,
-  controlStyle,
-  fontSizes,
-  fontWeights,
-  quietActiveStyle,
-  quietFocusStyle,
-  radius,
-  selectedRowStyle,
-  stateLayer,
-  titleTextStyle,
-} from './ui';
 
 export function SidebarNavRow(props: {
   icon: Parameters<typeof Icon>[0]['name'];
@@ -64,42 +62,83 @@ export function SidebarNavRow(props: {
   disabled?: boolean;
   onPress(): void;
 }) {
-  const terminal = platform.idiom === 'terminal';
+  const theme = () => useResolvedTheme();
+  const rowFg = () => {
+    const t = theme();
+    if (props.selected) {
+      const selBg = sidebarSelectedUsesSheet(t)
+        ? t.surfaces.sheet.background
+        : resolveOpaqueLayer(
+            resolveSidebarSelectedRowStyle(t).backgroundColor,
+            t.surfaces.canvas.background,
+          );
+      const selDark = darkBackground(selBg);
+      const raw = sidebarSelectedUsesSheet(t)
+        ? t.surfaces.sheet.foregrounds.text
+        : t.surfaces.canvas.foregrounds.text;
+      return resolveReadableToneAcross(
+        raw,
+        [
+          selBg,
+          resolveOpaqueLayer(t.surfaces.canvas.states.selected, selBg),
+          resolveOpaqueLayer(t.surfaces.canvas.states.press, selBg),
+        ],
+        { dark: selDark, highContrast: t.highContrast },
+      );
+    }
+    const canvasBg = t.surfaces.canvas.background;
+    const canvasDark = darkBackground(canvasBg);
+    const raw = t.terminal
+      ? t.surfaces.canvas.foregrounds.text
+      : t.surfaces.canvas.foregrounds.secondary;
+    return resolveReadableToneAcross(
+      raw,
+      [
+        canvasBg,
+        resolveOpaqueLayer(t.surfaces.canvas.states.hover, canvasBg),
+        resolveOpaqueLayer(t.surfaces.canvas.states.press, canvasBg),
+      ],
+      { dark: canvasDark, highContrast: t.highContrast },
+    );
+  };
   return (
     <Button
+      emphasis="bare"
+      surface="canvas"
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       selected={props.selected}
       disabled={props.disabled}
       onPress={props.onPress}
       style={{
         height: 32,
+        minHeight: 32,
         paddingHorizontal: 8,
-        borderRadius: radius(8),
+        paddingVertical: 0,
+        borderRadius: resolveThemeNominalRadius(theme(), 8),
         flexDirection: 'row',
         alignItems: 'center',
         justifyContent: 'flex-start',
         gap: 8,
         backgroundColor: 'transparent',
-        ...(props.selected ? selectedRowStyle() : {}),
+        ...(props.selected ? resolveSidebarSelectedRowStyle(theme()) : {}),
       }}
-      hoverStyle={{ backgroundColor: stateLayer(props.selected ? 'selected' : 'quiet') }}
-      activeStyle={{ backgroundColor: stateLayer('press') }}
-      focusStyle={quietFocusStyle()}
-      disabledStyle={controlDisabledStyle}
+      hoverStyle={{
+        backgroundColor: props.selected
+          ? theme().surfaces.canvas.states.selected
+          : theme().surfaces.canvas.states.hover,
+      }}
+      activeStyle={{ backgroundColor: theme().surfaces.canvas.states.press }}
+      focusStyle={resolveFocusRingStyle(theme())}
+      disabledStyle={resolveDisabledStyle(theme())}
     >
-      <Icon
-        name={props.icon}
-        size={16}
-        color={props.selected ? C.text : C.secondary}
-        filled={props.selected}
-      />
+      <Icon name={props.icon} size={16} color={rowFg()} filled={props.selected} />
       <Text
         style={[
           {
-            fontSize: fontSizes.body,
+            fontSize: FONT_SIZES.body,
             lineHeight: 20,
-            fontWeight: props.selected ? fontWeights.medium : fontWeights.regular,
-            color: props.selected || terminal ? C.text : C.secondary,
+            fontWeight: props.selected ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
+            color: rowFg(),
             flex: 1,
             minWidth: 0,
           },
@@ -161,6 +200,20 @@ export function WslActivationPanel(props: {
   retry(): void;
   backToWindows(): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const bodyStyle = () => ({
+    fontSize: FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const panelTone = (role: 'danger' | 'secondary' | 'accentText') => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    return resolveReadableToneAcross(
+      t.colors[role],
+      [bg, resolveOpaqueLayer(t.states.hover, bg), resolveOpaqueLayer(t.states.press, bg)],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
   const statusLine = () => {
     const env = props.environment();
     if (env) {
@@ -180,22 +233,26 @@ export function WslActivationPanel(props: {
         gap: 12,
       }}
     >
-      <Icon name="terminal" size={24} color={props.error() ? C.danger : C.secondary} />
+      <Icon
+        name="terminal"
+        size={24}
+        color={props.error() ? panelTone('danger') : panelTone('secondary')}
+      />
       <Text
         style={{
-          fontSize: fontSizes.title,
-          fontWeight: fontWeights.semibold,
-          color: C.text,
+          fontSize: FONT_SIZES.title,
+          fontWeight: FONT_WEIGHTS.semibold,
+          color: theme().colors.text,
         }}
       >
         {props.distro}
       </Text>
       <Text
-        class={prettyTextClass}
+        class={theme().terminal ? undefined : 'text-pretty'}
         style={[
           {
-            ...bodyTextStyle,
-            color: props.error() ? C.danger : C.secondary,
+            ...bodyStyle(),
+            color: props.error() ? panelTone('danger') : panelTone('secondary'),
             textAlign: 'center',
             maxWidth: 440,
           },
@@ -207,26 +264,26 @@ export function WslActivationPanel(props: {
       <If when={props.error() !== null}>
         <View style={{ flexDirection: 'row', gap: 8, paddingTop: 4 }}>
           <Button
+            emphasis="quiet"
             accessibilityLabel={tr('Retry')}
             onPress={props.retry}
-            style={controlStyle()}
-            hoverStyle={controlHoverStyle()}
-            focusStyle={quietFocusStyle()}
-            activeStyle={quietActiveStyle()}
-            disabledStyle={controlDisabledStyle}
+            style={resolveControlStyle(theme())}
+            focusStyle={resolveFocusRingStyle(theme())}
+            disabledStyle={resolveDisabledStyle(theme())}
           >
-            <Text style={{ ...bodyTextStyle, color: C.accentText }}>{tr('Retry')}</Text>
+            <Text style={{ ...bodyStyle(), color: panelTone('accentText') }}>{tr('Retry')}</Text>
           </Button>
           <Button
+            emphasis="quiet"
             accessibilityLabel={tr('Back to Windows')}
             onPress={props.backToWindows}
-            style={controlStyle()}
-            hoverStyle={controlHoverStyle()}
-            focusStyle={quietFocusStyle()}
-            activeStyle={quietActiveStyle()}
-            disabledStyle={controlDisabledStyle}
+            style={resolveControlStyle(theme())}
+            focusStyle={resolveFocusRingStyle(theme())}
+            disabledStyle={resolveDisabledStyle(theme())}
           >
-            <Text style={{ ...bodyTextStyle, color: C.secondary }}>{tr('Back to Windows')}</Text>
+            <Text style={{ ...bodyStyle(), color: panelTone('secondary') }}>
+              {tr('Back to Windows')}
+            </Text>
           </Button>
         </View>
       </If>
@@ -242,6 +299,8 @@ export function RootEmptyState(props: {
   newConversation(): void;
   openRooms?(root: RootInfo): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const isCompact = () => windowSize().height < 480;
   const canCreate = () =>
     !props.creating && Boolean(props.root?.connected && props.root.endpoints.includes('agent'));
   return (
@@ -255,18 +314,28 @@ export function RootEmptyState(props: {
         gap: 16,
       }}
     >
-      <HeroMark size={compact() ? 36 : 56} />
+      <HeroMark size={isCompact() ? 36 : 56} />
       <View style={{ alignItems: 'center', gap: 4, maxWidth: 400 }}>
-        <Text style={{ ...titleTextStyle, color: C.text, textAlign: 'center' }}>
+        <Text
+          style={{
+            ...resolveTitleTextStyle(theme()),
+            color: theme().colors.text,
+            textAlign: 'center',
+          }}
+        >
           {props.root?.name ?? tr('Computers')}
         </Text>
         <If when={props.checkout}>
           <Text
             style={[
               {
-                fontSize: fontSizes.small,
+                fontSize: FONT_SIZES.small,
                 lineHeight: 16,
-                color: C.muted,
+                color: resolveReadableToneForeground(
+                  theme().colors.muted,
+                  theme().surfaces.panel.background,
+                  theme(),
+                ),
                 textAlign: 'center',
               },
               { numberOfLines: 1 },
@@ -310,6 +379,7 @@ export function ConnectComputer(props: {
   connect(request: ComputerConnection): Promise<void>;
   close(): void;
 }) {
+  const theme = () => useResolvedTheme();
   const method = signal(defaultConnectionMethod(props.sshAvailable));
   const target = signal('');
   const copyModelConfig = signal(false);
@@ -341,11 +411,17 @@ export function ConnectComputer(props: {
 
   const fieldStyle = () => modalInputStyle(busy());
 
+  const sheetSecondary = () =>
+    resolveReadableToneForeground(
+      theme().colors.secondary,
+      theme().surfaces.sheet.background,
+      theme(),
+    );
   const labelStyle = () => ({
-    fontSize: fontSizes.small,
+    fontSize: FONT_SIZES.small,
     lineHeight: 16,
-    fontWeight: fontWeights.medium,
-    color: C.secondary,
+    fontWeight: FONT_WEIGHTS.medium,
+    color: sheetSecondary(),
   });
 
   const connect = async () => {
@@ -372,26 +448,23 @@ export function ConnectComputer(props: {
     >
       <DialogHeader title={tr('Connect computer')} />
       <If when={props.sshAvailable}>
-        <ViewSegmentGroup accessibilityLabel={tr('Connection method')}>
-          <ViewSegment
-            label={tr('SSH')}
-            selected={method() === 'ssh'}
-            disabled={busy()}
-            onPress={() => selectMethod('ssh')}
-          />
-          <ViewSegment
-            label={tr('Direct WebSocket')}
-            selected={method() === 'server'}
-            disabled={busy()}
-            onPress={() => selectMethod('server')}
-          />
-        </ViewSegmentGroup>
+        <SegmentedControl
+          size="sm"
+          accessibilityLabel={tr('Connection method')}
+          value={method()}
+          disabled={busy()}
+          onChange={(next) => selectMethod(next)}
+          options={[
+            { value: 'ssh', label: tr('SSH') },
+            { value: 'server', label: tr('Direct WebSocket') },
+          ]}
+        />
       </If>
       <If
         when={method() === 'server'}
         else={
           <View style={{ gap: 12 }}>
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+            <Text style={{ ...resolveSecondaryTextStyle(theme()), color: sheetSecondary() }}>
               {tr('Use SSH to add a Linux computer to your Built-in Maka Server.')}
             </Text>
             <View style={{ gap: 4 }}>
@@ -406,7 +479,7 @@ export function ConnectComputer(props: {
                 onChange={({ value }) => target.set(value)}
                 onSubmit={() => void connect()}
                 style={fieldStyle()}
-                focusStyle={{ borderColor: C.accent }}
+                focusStyle={{ borderColor: theme().colors.accent }}
               />
             </View>
             <SettingsConsentCheck
@@ -427,7 +500,7 @@ export function ConnectComputer(props: {
               value={name()}
               onChange={({ value }) => name.set(value)}
               style={fieldStyle()}
-              focusStyle={{ borderColor: C.accent }}
+              focusStyle={{ borderColor: theme().colors.accent }}
             />
           </View>
           <View style={{ gap: 4 }}>
@@ -438,7 +511,7 @@ export function ConnectComputer(props: {
               value={id()}
               onChange={({ value }) => id.set(value)}
               style={fieldStyle()}
-              focusStyle={{ borderColor: C.accent }}
+              focusStyle={{ borderColor: theme().colors.accent }}
             />
           </View>
           <View style={{ gap: 4 }}>
@@ -451,7 +524,7 @@ export function ConnectComputer(props: {
               value={address()}
               onChange={({ value }) => address.set(value)}
               style={fieldStyle()}
-              focusStyle={{ borderColor: C.accent }}
+              focusStyle={{ borderColor: theme().colors.accent }}
             />
           </View>
           <View style={{ gap: 4 }}>
@@ -465,7 +538,7 @@ export function ConnectComputer(props: {
               onChange={({ value }) => bearer.set(value)}
               onSubmit={() => void connect()}
               style={fieldStyle()}
-              focusStyle={{ borderColor: C.accent }}
+              focusStyle={{ borderColor: theme().colors.accent }}
             />
           </View>
         </View>
@@ -474,16 +547,20 @@ export function ConnectComputer(props: {
         <Text
           role="alert"
           style={{
-            fontSize: fontSizes.secondary,
+            fontSize: FONT_SIZES.secondary,
             lineHeight: 20,
-            color: C.danger,
+            color: resolveReadableToneForeground(
+              theme().colors.danger,
+              theme().surfaces.sheet.background,
+              theme(),
+            ),
           }}
         >
           {failure()}
         </Text>
       </If>
       <If when={method() === 'ssh' && failure().includes('Host key verification failed')}>
-        <Text style={{ ...captionTextStyle, color: C.secondary }}>
+        <Text style={{ ...resolveSecondaryTextStyle(theme()), color: sheetSecondary() }}>
           {tr(
             'First time connecting? Verify the host key with SSH in a terminal, and unlock your key in your SSH agent.',
           )}

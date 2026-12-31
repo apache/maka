@@ -201,14 +201,12 @@ function lookShape(look: () => Look | null, dark?: boolean) {
       const shadow = shadowOf(0.5);
       return shadow ? { boxShadow: shadow } : {};
     },
-    /** The shadow under what floats: the look's, farther and wider, or `builtIn` where it has none. */
-    floatingShadow: (builtIn: string) => shadowOf(2) ?? builtIn,
   };
 }
 /** The shape of the look in effect. */
 const activeLookShape = lookShape(() => appearance.look());
 const { letterSpacing } = activeLookShape;
-export const { radius, lineWidth, raisedShadow, controlShadow, floatingShadow } = activeLookShape;
+export const { radius, lineWidth, raisedShadow, controlShadow } = activeLookShape;
 type Tone = keyof typeof DARK;
 // The desktop window's regions. The sidebar (`chrome`) and the content `panel` are the canvas; the
 // panel is framed by a line. On the panel, a container (a message, a tool's card, the composer's
@@ -620,8 +618,6 @@ export const sidebarLabelStyle: TextStyle =
       };
 /** Single-line text that truncates with an ellipsis instead of hard-clipping characters. */
 export const singleLineText = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
-/** Prevents lone trailing words on static multi-line descriptions; omitted on terminal cells. */
-export const prettyTextClass = platform.idiom === 'terminal' ? undefined : 'text-pretty';
 export const codeTextStyle = {
   fontFamily: 'monospace',
   fontSize: fontSizes.secondary,
@@ -737,7 +733,7 @@ export const selectedRowStyle = () =>
       };
 /** The ring keyboard focus draws: the accent at 55%, so it marks without shouting; solid in high
  * contrast. */
-export const focusRingColor = () => `${C.accent.slice(0, 7)}${highContrast() ? 'ff' : '8c'}`;
+const focusRingColor = () => `${C.accent.slice(0, 7)}${highContrast() ? 'ff' : '8c'}`;
 export const controlHoverStyle = () => ({ backgroundColor: stateLayer('hover') });
 export const controlFocusStyle = () => ({
   backgroundColor: stateLayer('hover'),
@@ -1907,7 +1903,7 @@ export function ViewSegment(props: {
   );
 }
 
-export function PanelToggle(props: {
+function PanelToggle(props: {
   testID: string;
   open: boolean;
   toggle(): void;

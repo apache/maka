@@ -55,7 +55,14 @@ import {
   resolveSectionHeaderStyle,
   resolveSelectedRowStyle,
   resolveSheetStyle,
+  resolveActionFocusStyle,
+  resolveComposerIconSlotStyle,
+  resolveComposerToolbarMetrics,
+  resolveInputBorderRadius,
+  resolveSecondaryTextStyle,
+  resolveSidebarLabelStyle,
   resolveSidebarSelectedRowStyle,
+  resolveTitleTextStyle,
   sidebarSelectedUsesSheet,
 } from '../src/components/recipes.ts';
 
@@ -370,4 +377,56 @@ test('Wave 7 pure recipes support terminal zero-shadow degradation, HC borders, 
 
   assert.ok(resolveFloatingElevation(gui));
   assert.equal(resolveFloatingElevation(term), undefined);
+});
+
+test('Wave 8 pure recipes handle desktop, touch, high-contrast, and terminal degradation', () => {
+  const gui = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+  });
+  const hc = resolveTheme({
+    look: presetLooks.paper,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+    accessibility: { highContrast: true },
+  });
+  const term = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'terminal' },
+  });
+
+  const actionGui = resolveActionFocusStyle(gui);
+  assert.equal(actionGui.outlineStyle, 'solid');
+  assert.equal(actionGui.outlineWidth, 2);
+  assert.equal(actionGui.outlineOffset, 2);
+  assert.equal(actionGui.outlineColor, gui.states.focusRing);
+  const actionHc = resolveActionFocusStyle(hc);
+  assert.equal(actionHc.outlineColor, hc.states.focusRing);
+  const actionTerm = resolveActionFocusStyle(term);
+  assert.deepEqual(actionTerm, { backgroundColor: term.colors.actionHover });
+
+  const sbLabelGui = resolveSidebarLabelStyle(gui);
+  assert.equal(sbLabelGui.lineHeight, 18);
+  assert.deepEqual(sbLabelGui.transform, [{ translateY: -0.5 }]);
+  const sbLabelTerm = resolveSidebarLabelStyle(term);
+  assert.equal(sbLabelTerm.lineHeight, 16);
+  assert.equal(sbLabelTerm.transform, undefined);
+
+  assert.ok(resolveInputBorderRadius(gui) > 0);
+  assert.equal(resolveInputBorderRadius(term), 0);
+
+  assert.equal(resolveTitleTextStyle(gui).lineHeight, 24);
+  assert.equal(resolveTitleTextStyle(term).lineHeight, 18);
+  assert.equal(resolveSecondaryTextStyle(gui).lineHeight, 20);
+  assert.equal(resolveSecondaryTextStyle(term).lineHeight, 16);
+
+  assert.equal(resolveComposerIconSlotStyle(gui).width, 28);
+  assert.equal(resolveComposerIconSlotStyle(gui, { touch: true }).width, 34);
+  assert.equal(resolveComposerIconSlotStyle(term).width, 32);
+
+  assert.deepEqual(resolveComposerToolbarMetrics(gui), { iconSize: 14, chevronSize: 12 });
+  assert.deepEqual(resolveComposerToolbarMetrics(gui, { touch: true }), {
+    iconSize: 16,
+    chevronSize: 12,
+  });
+  assert.deepEqual(resolveComposerToolbarMetrics(term), { iconSize: 16, chevronSize: 16 });
 });
