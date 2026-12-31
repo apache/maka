@@ -2784,55 +2784,73 @@ fn strip_yaml_inline_comment(raw: &str) -> &str {
     raw.trim_end()
 }
 
-fn split_yaml_flow_list(inner: &str) -> Vec<&str> {
-    let bytes = inner.as_bytes();
-    let mut items = Vec::new();
-    let mut start = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_single {
-            if b == b'\'' {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    i += 2;
+fn flow_tags(lines: &[&str], start: usize, first: &str) -> Option<(Vec<String>, usize)> {
+    let mut tags = Vec::new();
+    let mut item = String::new();
+    let mut quote = None;
+    for (i, &raw) in lines.iter().enumerate().skip(start) {
+        let line = if i == start {
+            &first[1..]
+        } else {
+            if quote.is_some() {
+                if !raw.starts_with([' ', '\t']) || raw.trim().is_empty() {
+                    return None;
+                }
+            } else if !raw.is_empty() && !raw.starts_with([' ', '\t', '#', ']']) {
+                return None;
+            }
+            if !item.is_empty() {
+                item.push(' ');
+            }
+            raw.trim_start()
+        };
+        let mut chars = line.char_indices().peekable();
+        while let Some((j, ch)) = chars.next() {
+            if let Some(q) = quote {
+                if q == '"' && ch == '\\' {
+                    let (_, escaped) = chars.next()?;
+                    if !matches!(escaped, 'n' | 'r' | 't' | '"' | '\\' | '/' | ' ' | '\t') {
+                        return None;
+                    }
+                    item.push(ch);
+                    item.push(escaped);
                     continue;
                 }
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_double {
-            if b == b'\\' {
-                i += 2;
+                if ch == q {
+                    if ch == '\'' && chars.next_if(|&(_, next)| next == '\'').is_some() {
+                        item.push_str("''");
+                        continue;
+                    }
+                    quote = None;
+                }
+            } else if matches!(ch, '[' | '{' | '}') {
+                return None;
+            } else if matches!(ch, ',' | ']') {
+                let (tag, _) = unquote_yaml_scalar(&item);
+                if !tag.trim().is_empty() {
+                    tags.push(tag.trim().to_owned());
+                }
+                item.clear();
+                if ch == ']' {
+                    let tail = line[j + 1..].trim_start();
+                    return (tail.is_empty() || tail.starts_with('#')).then_some((tags, i));
+                }
                 continue;
+            } else if ch == '#' && ((i != start && j == 0) || line[..j].ends_with([' ', '\t'])) {
+                break;
+            } else if item.is_empty() {
+                if matches!(ch, ' ' | '\t') {
+                    continue;
+                }
+                if matches!(ch, '"' | '\'') {
+                    quote = Some(ch);
+                }
             }
-            if b == b'"' {
-                in_double = false;
-            }
-            i += 1;
-            continue;
+            item.push(ch);
         }
-        if b == b'\'' && is_quote_token_boundary(bytes, i) {
-            in_single = true;
-            i += 1;
-            continue;
-        }
-        if b == b'"' && is_quote_token_boundary(bytes, i) {
-            in_double = true;
-            i += 1;
-            continue;
-        }
-        if b == b',' {
-            items.push(&inner[start..i]);
-            start = i + 1;
-        }
-        i += 1;
+        item.truncate(item.trim_end().len());
     }
-    items.push(&inner[start..]);
-    items
+    None
 }
 
 fn find_closing_quote_byte(raw: &str, quote: u8, start: usize) -> Option<usize> {
@@ -3116,17 +3134,27 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                         }
                     }
                     "tags" | "'tags'" | "\"tags\"" => {
+                        let mut v = if v.starts_with('[') { val.trim() } else { v };
+                        if v.is_empty() {
+                            while let Some(next) = lines.get(i + 1) {
+                                let trimmed = next.trim();
+                                if trimmed.is_empty() || trimmed.starts_with('#') {
+                                    i += 1;
+                                    continue;
+                                }
+                                if next.starts_with([' ', '\t']) && trimmed.starts_with('[') {
+                                    i += 1;
+                                    v = trimmed;
+                                }
+                                break;
+                            }
+                        }
                         if v.is_empty() {
                             in_tags = true;
-                        } else if let Some(inner) =
-                            v.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
-                        {
-                            for part in split_yaml_flow_list(inner) {
-                                let (clean, _) = unquote_yaml_scalar(part);
-                                let clean = clean.trim();
-                                if !clean.is_empty() {
-                                    tags.push(clean.to_owned());
-                                }
+                        } else if v.starts_with('[') {
+                            if let Some((items, end)) = flow_tags(&lines, i, v) {
+                                tags.extend(items);
+                                i = end;
                             }
                         } else {
                             let (clean, was_quoted) = unquote_yaml_scalar(v);
@@ -3849,6 +3877,53 @@ mod tests {
         {
             let verbatim = PathBuf::from(format!(r"\\?\{}", sample.display()));
             assert_eq!(file_url_for_path(&verbatim).as_deref(), Some(url.as_str()));
+        }
+    }
+
+    #[test]
+    fn parse_frontmatter_reads_multiline_flow_tags() {
+        let parsed = parse_frontmatter(
+            "---\ntags: [alpha, # ]\n  'a, b',\n  \"x # ]\"] # tags\npriority: high\n---\nBody",
+        );
+        assert_eq!(parsed.tags, ["alpha", "a, b", "x # ]"]);
+        assert_eq!(parsed.priority.as_deref(), Some("high"));
+        let nested = parse_frontmatter("---\ntags:\n  [\"a]\n  #b\",\n  beta\n]\n---\nBody");
+        assert_eq!(nested.tags, ["a] #b", "beta"]);
+        let broken = parse_frontmatter("---\ntags: [alpha,\npriority: high\n---\nBody");
+        assert!(broken.tags.is_empty());
+        assert_eq!(broken.priority.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn parse_frontmatter_distinguishes_leading_hash_tags_from_comments() {
+        let hash = parse_frontmatter("---\ntags: [#todo, work]\n---\nBody");
+        assert_eq!(hash.tags, ["#todo", "work"]);
+        let comment = parse_frontmatter("---\ntags: [ # keep\n  alpha]\n---\nBody");
+        assert_eq!(comment.tags, ["alpha"]);
+        let escaped = parse_frontmatter("---\ntags: [\"a\\\\b\", \"x\\\"y\"]\n---\nBody");
+        assert_eq!(escaped.tags, ["a\\b", "x\"y"]);
+    }
+
+    #[test]
+    fn parse_frontmatter_respects_flow_tag_boundaries() {
+        let plain = parse_frontmatter("---\ntags: [alpha, the '90s]\n---\nBody");
+        assert_eq!(plain.tags, ["alpha", "the '90s"]);
+        let more = parse_frontmatter("---\ntags: [alpha,\n  Class of '24, beta] # keep\n---\nBody");
+        assert_eq!(more.tags, ["alpha", "Class of '24", "beta"]);
+        for list in [
+            "[alpha,\n  [beta, delta]\n]",
+            "[alpha, [beta]",
+            "[\"alpha\n# [done\"]",
+            "[\"alpha\n] done\"]",
+            "[\"proj\\\n  ect\", proj ect]",
+            "[\"\\u4e2d\\u6587\",\n  beta]",
+            "[broken,",
+        ] {
+            let raw =
+                format!("---\ntags: [alpha,\n  beta]\nTags: {list}\npriority: high\n---\nBody");
+            let parsed = parse_frontmatter(&raw);
+            assert_eq!(parsed.tags, ["alpha", "beta"], "{list}");
+            assert_eq!(parsed.priority.as_deref(), Some("high"));
         }
     }
 

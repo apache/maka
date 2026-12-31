@@ -605,6 +605,65 @@ test('unclosed quote never crosses unindented top-level fields even when later f
   assert.deepEqual(parsed.tags, ['重要']);
 });
 
+test('editing multiline flow tags replaces the whole list without changing adjacent fields', () => {
+  const end = 'priority: high\r\n---\r\n# Body\r\n';
+  const raw = '---\r\ntags: [alpha,\r\n  beta]\r\n' + end;
+  const { tags } = parseFrontmatterMeta(raw);
+  assert.equal(
+    updateFrontmatterTags(raw, [...tags, 'gamma']),
+    '---\r\ntags: [alpha, beta, gamma]\r\n' + end,
+  );
+  assert.deepEqual(tags, ['alpha', 'beta']);
+  assert.equal(updateFrontmatterTags(raw, []), '---\r\n' + end);
+});
+
+test('multiline flow tags respect quotes, comments and the next top-level field', () => {
+  const raw = '---\ntags: [alpha, # ]\n  # keep\n  \'a, b\',\n  "x # ]"] # tags\n---\nBody';
+  assert.deepEqual(parseFrontmatterMeta(raw).tags, ['alpha', 'a, b', 'x # ]']);
+  assert.equal(
+    updateFrontmatterTags(raw, ['beta']),
+    '---\ntags: [beta] # ]\n  # keep\n# tags\n---\nBody',
+  );
+  const nested = '---\ntags:\n  ["a]\n  #b",\n  beta\n]\n---\nBody';
+  assert.deepEqual(parseFrontmatterMeta(nested).tags, ['a] #b', 'beta']);
+  assert.equal(updateFrontmatterTags(nested, ['beta']), '---\ntags: [beta]\n---\nBody');
+  const broken = '---\ntags: [alpha,\npriority: [high]\n---\nBody';
+  assert.equal(updateFrontmatterTags(broken, ['beta']), broken);
+});
+
+test('flow tags distinguish literal quotes and hashes from syntax', () => {
+  for (const [list, expected] of [
+    ['[#todo, work]', ['#todo', 'work']],
+    ['[ # keep\n  alpha]', ['alpha']],
+    ['["a\\\\b", "x\\"y"]', ['a\\b', 'x"y']],
+    ["[alpha, the '90s]", ['alpha', "the '90s"]],
+    ["[alpha,\n  Class of '24, beta] # keep", ['alpha', "Class of '24", 'beta']],
+  ]) {
+    const raw = '---\ntags: ' + list + '\n---\nBody';
+    assert.deepEqual(parseFrontmatterMeta(raw).tags, expected);
+    const edited = updateFrontmatterTags(raw, [...expected, 'gamma']);
+    assert.deepEqual(parseFrontmatterMeta(edited).tags, [...expected, 'gamma']);
+    if (list.includes('# keep')) assert.match(edited, /# keep/);
+  }
+});
+
+for (const list of [
+  '[alpha,\n  [beta, delta]\n]',
+  '[alpha, [beta]',
+  '["alpha\n# [done"]',
+  '["alpha\n] done"]',
+  '["proj\\\n  ect", proj ect]',
+  '["\\u4e2d\\u6587",\n  beta]',
+  '[broken,',
+]) {
+  test('incomplete or unsupported tag lists prevent edits but keep other tags: ' + list, () => {
+    const raw = '---\ntags: [alpha,\n  beta]\nTags: ' + list + '\npriority: high\n---\nBody';
+    assert.equal(updateFrontmatterTags(raw, ['gamma']), raw);
+    assert.equal(updateFrontmatterTags(raw, []), raw);
+    assert.deepEqual(parseFrontmatterMeta(raw).tags, ['alpha', 'beta']);
+  });
+}
+
 test('editing block tags across comments preserves the comments and the rest of the note', () => {
   const start = '\uFEFF---\r\ntitle: Keep\r\n';
   const end = 'priority: high\r\n...\r\n# Body\r\n';

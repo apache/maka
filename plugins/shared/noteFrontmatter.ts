@@ -129,43 +129,62 @@ function splitYamlInlineComment(valuePart: string): { value: string; comment: st
   return { value: valuePart.trimEnd(), comment: '' };
 }
 
-function splitYamlFlowListItems(inner: string): string[] {
-  const items: string[] = [];
-  let start = 0;
-  let inSingle = false;
-  let inDouble = false;
-  for (let i = 0; i < inner.length; i += 1) {
-    const ch = inner[i]!;
-    if (inSingle) {
-      if (ch === "'") {
-        if (inner[i + 1] === "'") i += 1;
-        else inSingle = false;
-      }
-      continue;
+function scanFlowTags(lines: readonly FrontmatterLine[], start: number, first: string) {
+  const tags: string[] = [];
+  const comments = new Map<number, string>();
+  let quote = '';
+  let item = '';
+  for (let i = start; i < lines.length; i += 1) {
+    const raw = i === start ? first.slice(1) : lines[i]!.text;
+    if (i !== start) {
+      if (quote ? !/^[ \t]+\S/.test(raw) : !/^(?:[ \t#\]]|$)/.test(raw)) return null;
+      if (item) item += ' ';
     }
-    if (inDouble) {
-      if (ch === '\\') {
-        i += 1;
+    const line = i === start ? raw : raw.trimStart();
+    comments.set(i, '');
+    for (let j = 0; j < line.length; j += 1) {
+      const ch = line[j]!;
+      if (quote) {
+        if (quote === '"' && ch === '\\') {
+          j += 1;
+          const escaped = line[j];
+          if (!escaped || !'nrt"\\/ \t'.includes(escaped)) return null;
+          item += ch + escaped;
+          continue;
+        }
+        if (ch === quote) {
+          if (ch === "'" && line[j + 1] === "'") {
+            j += 1;
+            item += "''";
+            continue;
+          }
+          quote = '';
+        }
+      } else if (ch === '[' || ch === '{' || ch === '}') {
+        return null;
+      } else if (ch === ',' || ch === ']') {
+        const tag = unquoteYamlScalar(item).trim();
+        if (tag) tags.push(tag);
+        item = '';
+        if (ch === ']') {
+          const tail = line.slice(j + 1);
+          if (!/^[ \t]*(?:#.*)?$/.test(tail)) return null;
+          comments.set(i, i === start ? tail.trimEnd() : tail.trim());
+          return { tags, comments, endIdx: i };
+        }
         continue;
+      } else if (ch === '#' && (j === 0 ? i !== start : /[ \t]/.test(line[j - 1]!))) {
+        comments.set(i, j === 0 ? raw : line.slice(j));
+        break;
+      } else if (!item) {
+        if (ch === ' ' || ch === '\t') continue;
+        if (ch === "'" || ch === '"') quote = ch;
       }
-      if (ch === '"') inDouble = false;
-      continue;
+      item += ch;
     }
-    if (ch === "'" && isQuoteTokenBoundary(inner, i)) {
-      inSingle = true;
-      continue;
-    }
-    if (ch === '"' && isQuoteTokenBoundary(inner, i)) {
-      inDouble = true;
-      continue;
-    }
-    if (ch === ',') {
-      items.push(inner.slice(start, i));
-      start = i + 1;
-    }
+    item = item.trimEnd();
   }
-  items.push(inner.slice(start));
-  return items;
+  return null;
 }
 
 function formatInlineComment(comment: string): string {
@@ -549,15 +568,18 @@ interface TopLevelTagsSpan {
   readonly keyName: string;
   readonly comment: string;
   readonly tags: string[];
+  readonly flowComments?: Map<number, string>;
 }
 
-function findTopLevelTagsSpans(lines: readonly FrontmatterLine[]): TopLevelTagsSpan[] {
+function findTopLevelTagsSpans(lines: readonly FrontmatterLine[]) {
   const spans: TopLevelTagsSpan[] = [];
+  let incomplete = false;
   for (let i = 0; i < lines.length; i += 1) {
     const match = matchTopLevelField(lines[i]!.text, 'tags');
     if (!match) continue;
     const keyName = match[1]!;
-    const { value, comment } = splitYamlInlineComment(match[2] ?? '');
+    let first = match[2] ?? '';
+    const { value, comment } = splitYamlInlineComment(first);
     const tags: string[] = [];
     let endIdx = i;
 
@@ -565,6 +587,11 @@ function findTopLevelTagsSpans(lines: readonly FrontmatterLine[]): TopLevelTagsS
       for (let j = i + 1; j < lines.length; j += 1) {
         const lineText = lines[j]!.text;
         if (/^[ \t]*(?:#|$)/.test(lineText)) continue;
+        if (endIdx === i && /^[ \t]+\[/.test(lineText)) {
+          first = lineText.trimStart();
+          endIdx = j;
+          break;
+        }
         const itemMatch = /^[ \t]*-[ \t]+(.*)$/.exec(lineText);
         if (!itemMatch) break;
         const itemVal = splitYamlInlineComment(itemMatch[1] ?? '').value;
@@ -572,12 +599,24 @@ function findTopLevelTagsSpans(lines: readonly FrontmatterLine[]): TopLevelTagsS
         if (clean) tags.push(clean);
         endIdx = j;
       }
-    } else if (value.startsWith('[') && value.endsWith(']')) {
-      for (const part of splitYamlFlowListItems(value.slice(1, -1))) {
-        const clean = unquoteYamlScalar(part).trim();
-        if (clean) tags.push(clean);
+    }
+    if (first.startsWith('[')) {
+      const flow = scanFlowTags(lines, endIdx, first);
+      if (!flow) {
+        incomplete = true;
+        continue;
       }
-    } else {
+      spans.push({
+        startIdx: i,
+        endIdx: flow.endIdx,
+        keyName,
+        comment: flow.comments.get(i) ?? comment,
+        tags: flow.tags,
+        flowComments: flow.comments,
+      });
+      i = flow.endIdx;
+      continue;
+    } else if (value) {
       const trimmedVal = value.trim();
       const wasQuoted =
         trimmedVal.length >= 2 &&
@@ -592,7 +631,7 @@ function findTopLevelTagsSpans(lines: readonly FrontmatterLine[]): TopLevelTagsS
     spans.push({ startIdx: i, endIdx, keyName, comment, tags });
     i = endIdx;
   }
-  return spans;
+  return { spans, incomplete };
 }
 
 function updateFrontmatterTopLevelScalar(
@@ -696,7 +735,7 @@ export function parseFrontmatterMeta(markdown: string): NoteFrontmatterMeta {
   const lastPriority = prioritySpans[prioritySpans.length - 1]?.parsedValue;
   if (lastPriority) meta.priority = lastPriority;
 
-  for (const tagSpan of findTopLevelTagsSpans(block.lines)) {
+  for (const tagSpan of findTopLevelTagsSpans(block.lines).spans) {
     meta.tags.push(...tagSpan.tags);
   }
   return meta;
@@ -748,21 +787,24 @@ export function updateFrontmatterTags(markdown: string, nextTags: readonly strin
     return `${block.bom}---${block.openEol}${rendered}${block.openEol}${block.closeDelim}${block.afterCloseEol}${block.body}`;
   }
 
-  const spans = findTopLevelTagsSpans(block.lines);
+  const { spans, incomplete } = findTopLevelTagsSpans(block.lines);
+  if (incomplete) return markdown;
   if (spans.length > 0) {
     const lastSpan = spans[spans.length - 1]!;
-    const dropSet = new Set<number>();
+    const replacements = new Map<number, string | null>();
     for (const span of spans) {
-      if (unique.length === 0 || span !== lastSpan) dropSet.add(span.startIdx);
+      if (unique.length === 0 || span !== lastSpan) replacements.set(span.startIdx, null);
       for (let idx = span.startIdx + 1; idx <= span.endIdx; idx += 1) {
-        if (!block.lines[idx]!.text.trimStart().startsWith('#')) dropSet.add(idx);
+        const text = span.flowComments?.get(idx) ?? block.lines[idx]!.text;
+        replacements.set(idx, text.trimStart().startsWith('#') ? text : null);
       }
     }
 
     const nextLines: FrontmatterLine[] = [];
     let afterRemoval = false;
     for (let i = 0; i < block.lines.length; i += 1) {
-      if (dropSet.has(i)) {
+      const replacement = replacements.get(i);
+      if (replacement === null) {
         afterRemoval = true;
         continue;
       }
@@ -774,6 +816,7 @@ export function updateFrontmatterTags(markdown: string, nextTags: readonly strin
         continue;
       }
       const line = { ...block.lines[i]! };
+      line.text = replacement ?? line.text;
       if (afterRemoval && /^[ \t]+#/.test(line.text)) {
         // YAML treats an indented comment immediately after a block scalar as part of its value.
         let prev = nextLines.length - 1;
