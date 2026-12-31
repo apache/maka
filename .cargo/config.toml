@@ -19,12 +19,9 @@
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]
 
-# Keep debug information in retained objects instead of packing V8's duplicate
-# archive member names into a dSYM.
 # Swift runtime dependencies are transitive; every final executable needs this rpath.
 [target.'cfg(target_os = "macos")']
 rustflags = [
-    "-C", "split-debuginfo=unpacked",
     "-C", "link-arg=-Wl,-rpath,/usr/lib/swift",
 ]
 
