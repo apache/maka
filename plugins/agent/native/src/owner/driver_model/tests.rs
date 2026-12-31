@@ -1098,6 +1098,119 @@ async fn project_base_plan_matches_production_snapshot_scan() {
 }
 
 #[tokio::test]
+async fn discovered_code_mode_sends_the_budgeted_prefix_and_calls_deferred_goals() {
+    use crate::owner::settings_test_support::{ExtraService, last_tool, mock_ai, reply, tool_call};
+    use maka_agent_facts::{context::measure::json_tokens, durable::BackendSpec};
+    let mock = mock_ai(Arc::new(Script::default()), |_, request, _| async move {
+        if request.tools.iter().any(|tool| tool.name == super::super::baka::SLEEP) {
+            return tool_call("sleep".into(), super::super::baka::SLEEP, json!({}));
+        }
+        if let Some(output) = last_tool(&request) {
+            assert!(output.contains("goal-finished"), "{output}");
+            return reply("Done.");
+        }
+        tool_call("finish-goal".into(), "exec", json!({"code": r#"
+            for (const name of ["CreateGoal", "ProcessStop", "mcp__fixture__list"]) {
+                if (!ALL_TOOLS.some(tool => tool.name === name)) throw Error(name);
+            }
+            const goal = await tools.CreateGoal({objective: "Verify discovery"});
+            if (goal.current?.objective !== "Verify discovery") throw Error(JSON.stringify(goal));
+            const finished = await tools.GoalStatus({status: "achieved", note: "Discovery verified"});
+            if (finished.current?.status !== "achieved") throw Error(JSON.stringify(finished));
+            text("goal-finished");
+        "#}))
+    }).await;
+    let fx = Boundary::open_with_extra_service(mock, ExtraService::skill_declarations()).await;
+    let ordinary = fx
+        .create_session_with_tools(
+            "Discovery",
+            &[
+                "Read",
+                "CreateGoal",
+                "GoalStatus",
+                "Shell",
+                "ProcessStop",
+                "AskUserQuestion",
+                "mcp__fixture__list",
+            ],
+        )
+        .await;
+    let baka = super::super::baka::prompt_tests::open_baka_on(&fx).await;
+    let owner = &fx.owner;
+    for (session, resources_only) in [(ordinary.as_str(), false), (baka.as_str(), true)] {
+        let sent = fx
+            .send(
+                session,
+                json!({"message": "Verify discovery", "backend": fx.backend()}),
+            )
+            .await;
+        tokio::time::timeout(Duration::from_secs(30), fx.wait_done(session, &sent))
+            .await
+            .unwrap();
+        let view = owner.latest_session_run(session).await.unwrap().unwrap();
+        let BackendSpec::Model { descriptor, .. } = &view.spec.backend else {
+            panic!("expected a model run")
+        };
+        let model: crate::model::AcceptedModel =
+            owner.run_content(view.run, descriptor).await.unwrap();
+        let catalog = owner.select_run_tools(
+            &owner.tools,
+            session,
+            view.spec.allowed_tools.as_deref(),
+            model.editing_tools,
+            true,
+        );
+        let budget = owner.tool_catalog.fixed_schema_tokens(
+            &model,
+            true,
+            resources_only,
+            catalog.as_catalog(),
+        );
+        let requests = owner.durable.step_requests(view.run).await.unwrap();
+        assert_eq!(requests.len(), if resources_only { 1 } else { 2 });
+        let first: RequestSpec = owner.run_content(view.run, &requests[0]).await.unwrap();
+        if !resources_only {
+            let next: RequestSpec = owner.run_content(view.run, &requests[1]).await.unwrap();
+            assert_eq!(first.composition.surface, next.composition.surface);
+        }
+        let surface: CompositionSurface = owner
+            .run_content(view.run, &first.composition.surface)
+            .await
+            .unwrap();
+        let exec = &surface.tools[0].description;
+        if resources_only {
+            assert!(
+                exec.contains("Read a Maka resource by URI") && exec.contains("Skill, SkillSearch")
+            );
+            assert_eq!(budget, json_tokens(&surface.tools));
+        } else {
+            assert!(exec.contains("Shell(input:") && !exec.contains("mcp__fixture__list"));
+            let bare = maka_tools::CodeCells::initial_definitions(
+                &Default::default(),
+                Some(model.code_language),
+            );
+            assert!(json_tokens(&bare) < budget && budget < json_tokens(&surface.tools));
+            let direct = maka_tools::CodeCells::initial_definitions(
+                &catalog.as_catalog().clone().with_discovery(),
+                None,
+            );
+            assert!(direct.iter().any(|tool| tool.name == "CreateGoal"));
+            assert!(!direct.iter().any(|tool| tool.name == "ProcessStop"));
+            let search = direct
+                .iter()
+                .find(|tool| tool.name == "tool_search")
+                .unwrap();
+            assert!(search.description.contains("ProcessStop"));
+            assert_eq!(
+                fx.query("goal", json!({"sessionId": session})).await["current"]["status"],
+                "achieved"
+            );
+        }
+    }
+    fx.shutdown().await;
+}
+
+#[tokio::test]
 async fn active_background_cell_and_compacted_baseline_prefix_match_cold_reopen() {
     let main_step = Arc::new(AtomicUsize::new(0));
     let main_step_c = main_step.clone();

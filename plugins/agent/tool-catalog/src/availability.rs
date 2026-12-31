@@ -65,7 +65,6 @@ fn state_error(error: maka_session_state::Error) -> ToolError {
 #[derive(Clone)]
 pub struct Availability {
     catalog: ToolCatalog,
-    names: Arc<[String]>,
     loaded: LoadedTools,
 }
 
@@ -105,7 +104,7 @@ impl Availability {
             custody,
             cwd,
             tools: BTreeSet::new(),
-            available_tools: self.names.clone(),
+            available_tools: catalog.names().into(),
             cancellation,
         };
         catalog.bind_request(request).await?;
@@ -113,110 +112,43 @@ impl Availability {
     }
 
     pub fn new(catalog: ToolCatalog, loaded: LoadedTools) -> Self {
-        Self {
-            names: catalog.names().into(),
-            catalog,
-            loaded,
-        }
+        Self { catalog, loaded }
     }
     pub fn enabled(&self) -> bool {
-        self.catalog.discovery
-            && self
-                .catalog
-                .definitions()
-                .any(|definition| !self.direct(&definition.name))
+        self.catalog
+            .definitions()
+            .any(|tool| self.catalog.deferred_at_top_level(&tool.name))
     }
     pub fn nested(&self) -> Self {
         self.with_subset(self.catalog.nested())
     }
 
     fn with_subset(&self, catalog: ToolCatalog) -> Self {
-        // Binding and nesting can only remove names from this frozen ceiling.
-        let names = if catalog.entries.len() == self.names.len() {
-            self.names.clone()
-        } else {
-            catalog.names().into()
-        };
-        Self {
-            catalog,
-            names,
-            loaded: self.loaded.clone(),
-        }
+        Self::new(catalog, self.loaded.clone())
     }
 
     pub fn direct_only(&self) -> Self {
         self.with_subset(self.catalog.direct_only())
     }
-    pub fn digest(&self) -> String {
-        self.catalog.digest()
-    }
-    pub async fn snapshot(&self) -> Result<ToolCatalog, ToolError> {
-        if !self.enabled() {
-            return Ok(self.catalog.clone());
-        }
-        let active: BTreeSet<String> = self.loaded.snapshot().await?.into_iter().collect();
-        Ok(self.select(&active))
-    }
-    /// Ordered wire tool definitions with a cache-stable prefix:
-    /// direct tools, `tool_search`, then deferred tools appended in activation order.
-    pub async fn definitions(
+    pub async fn append_loaded_definitions(
         &self,
-        include_loaded: bool,
-    ) -> Result<Vec<ToolDefinition>, ToolError> {
-        if !self.enabled() {
-            return Ok(self.catalog.definitions().cloned().collect());
-        }
-        let mut definitions: Vec<ToolDefinition> = self
-            .catalog
-            .definitions()
-            .filter(|definition| self.direct(&definition.name))
-            .cloned()
-            .collect();
-        if let Some(search) = self.definition() {
-            definitions.push(search);
-        }
-        if include_loaded {
-            let mut seen = BTreeSet::new();
-            for name in self.loaded.snapshot().await? {
-                if self.direct(&name) || !seen.insert(name.clone()) {
-                    continue;
-                }
-                if let Some(entry) = self.catalog.entries.get(&name) {
-                    definitions.push(entry.definition.as_ref().clone());
-                }
+        definitions: &mut Vec<ToolDefinition>,
+    ) -> Result<(), ToolError> {
+        for name in self.loaded.snapshot().await? {
+            if self.catalog.deferred_at_top_level(&name)
+                && let Some(definition) = self.catalog.definition(&name)
+            {
+                definitions.push(definition.clone());
             }
         }
-        Ok(definitions)
-    }
-    pub fn select(&self, active: &BTreeSet<String>) -> ToolCatalog {
-        if !self.enabled() {
-            return self.catalog.clone();
-        }
-        self.catalog
-            .select(|name| self.direct(name) || active.contains(name))
+        Ok(())
     }
     /// The full, already-authorized request snapshot. Code Mode defers only
     /// descriptions, so metadata discovery never changes executable authority.
     pub fn all(&self) -> ToolCatalog {
         self.catalog.clone()
     }
-    pub fn definition(&self) -> Option<ToolDefinition> {
-        if !self.enabled() {
-            return None;
-        }
-        // Keep dynamic MCP server tool names out of the static tool_search
-        // description so installing or removing MCP servers preserves the
-        // model prompt prefix cache. Search still indexes the full catalog.
-        let names = self
-            .catalog
-            .definitions()
-            .filter(|d| !self.direct(&d.name) && !d.name.starts_with("mcp__"))
-            .map(|d| d.name.as_str())
-            .collect::<Vec<_>>();
-        Some(Self::search_definition(&names))
-    }
-
-    pub fn search_definition(names: &[&str]) -> ToolDefinition {
+    fn search_definition(names: &[&str]) -> ToolDefinition {
         let description = if names.is_empty() {
             "Find tools by name or description, including connected MCP server tools (mcp__*). Matches become callable on the next model step. Accepted loaded names persist in this Session across Host restarts; current permissions and availability apply.".to_owned()
         } else {
@@ -267,10 +199,6 @@ impl Availability {
             effect
         })
     }
-    fn direct(&self, name: &str) -> bool {
-        self.catalog.visible_before_search(name)
-    }
-
     async fn search(&self, input: &SearchInput) -> Result<SearchResult, ToolError> {
         let active = self.loaded.snapshot().await?;
         let query = input.query.trim().to_lowercase();
@@ -283,7 +211,7 @@ impl Availability {
         let mut ranked: Vec<_> = self
             .catalog
             .definitions()
-            .filter(|d| !self.direct(&d.name) && !active.contains(&d.name))
+            .filter(|d| self.catalog.deferred_at_top_level(&d.name) && !active.contains(&d.name))
             .filter_map(|d| {
                 let name = d.name.to_lowercase();
                 let description = d.description.to_lowercase();
@@ -319,14 +247,33 @@ fn invalid() -> ToolRejection {
     }
 }
 impl ToolCatalog {
-    pub fn visible_before_search(&self, name: &str) -> bool {
-        self.always_visible(name) || direct(name)
+    pub fn initial_definitions(&self) -> Vec<ToolDefinition> {
+        let mut definitions = Vec::new();
+        let mut deferred = Vec::new();
+        for definition in self.definitions() {
+            if self.deferred_at_top_level(&definition.name) {
+                deferred.push(definition.name.as_str());
+            } else {
+                definitions.push(definition.clone());
+            }
+        }
+        if !deferred.is_empty() {
+            // MCP inventory changes must leave the static description cacheable.
+            deferred.retain(|name| !name.starts_with("mcp__"));
+            definitions.push(Availability::search_definition(&deferred));
+        }
+        definitions
     }
-}
 
-fn direct(name: &str) -> bool {
-    matches!(
-        name,
-        "Shell" | "Read" | "AskUserQuestion" | "ProcessStop" | "ProcessInput"
-    )
+    pub fn visible_before_search(&self, name: &str) -> bool {
+        self.always_visible(name) || matches!(name, "Shell" | "Read" | "AskUserQuestion")
+    }
+
+    pub fn deferred(&self, name: &str) -> bool {
+        self.discovery && !self.visible_before_search(name)
+    }
+
+    fn deferred_at_top_level(&self, name: &str) -> bool {
+        self.deferred(name) && !maka_agent_facts::tools::GOAL_TOOL_NAMES.contains(&name)
+    }
 }

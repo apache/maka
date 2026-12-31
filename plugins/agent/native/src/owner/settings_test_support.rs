@@ -306,6 +306,41 @@ pub(crate) struct Boundary {
     _temp: tempfile::TempDir,
 }
 
+impl ExtraService {
+    fn is_skill_library(&self) -> bool {
+        self.contract == maka_skills_api::contract()
+    }
+
+    pub(super) fn skill_declarations() -> Self {
+        use maka_host_runtime::application::{Context, Handler, HandlerResult};
+        struct Skills;
+        impl Handler for Skills {
+            fn call(
+                &self,
+                method: String,
+                _: Value,
+                _: Context,
+            ) -> futures_util::future::BoxFuture<'static, HandlerResult> {
+                panic!("unexpected Skills call: {method}")
+            }
+        }
+        Self {
+            import_name: "skills".into(),
+            contract: maka_skills_api::contract(),
+            handler: Arc::new(Skills),
+            tools: [("Skill", "load"), ("SkillSearch", "search")]
+                .map(|(name, method)| {
+                    json!({
+                        "name": name, "description": name, "method": method, "input": "skill",
+                        "target": {"kind": "import", "name": "skills"}, "result": "json",
+                        "confirmation": "preapproved", "nestable": true
+                    })
+                })
+                .into(),
+        }
+    }
+}
+
 impl Boundary {
     pub(crate) async fn open(mock: MockAiServer, baka: bool) -> Self {
         Self::open_with(mock, baka, "danger_full_access", None).await
@@ -371,13 +406,14 @@ impl Boundary {
         mock: MockAiServer,
         extra_service: ExtraService,
     ) -> Self {
+        let skills = extra_service.is_skill_library();
         Self::open_full_with_options(
             mock,
-            false,
+            skills,
             "danger_full_access",
             None,
             None,
-            false,
+            skills,
             false,
             None,
             None,
@@ -554,6 +590,13 @@ impl Boundary {
             "scope": "profile",
             "name": "openai-compatible"
         });
+        let code_mode = extra_service
+            .as_ref()
+            .is_some_and(ExtraService::is_skill_library);
+        let mut model_override = json!({"contextWindow": 128000, "codeMode": code_mode});
+        if code_mode {
+            model_override["vision"] = json!(false);
+        }
         let base = mock.base_url();
         let CatalogMutationResult::Committed {
             connection: Some(connection),
@@ -570,7 +613,7 @@ impl Boundary {
                         "enabled": true,
                         "enabledModelIds": [MODEL],
                         "modelOverrides": {
-                            MODEL: { "contextWindow": 128000, "codeMode": false }
+                            MODEL: model_override
                         }
                     }
                 }))
@@ -978,6 +1021,9 @@ impl Boundary {
             });
             packages.push(dec_pkg);
         }
+        let tool_discovery = extra_service
+            .as_ref()
+            .is_some_and(ExtraService::is_skill_library);
         let extra_tools = if let Some(extra) = extra_service {
             let impl_name = format!("test.{}", extra.import_name);
             let export_name = extra.import_name.clone();
@@ -1097,10 +1143,16 @@ impl Boundary {
         }
         if scheduled_tasks {
             values["scheduledTasks"] = json!(true);
+            values["toolDiscovery"] = json!(tool_discovery);
             values["goals"] = json!(true);
             values["todo"] = json!(true);
             let tools = values["tools"].as_array_mut().unwrap();
             tools[0]["nestable"] = json!(true);
+            if tool_discovery {
+                let mut mcp_tool = service_tool("mcp__fixture__list", "sessionList");
+                mcp_tool["nestable"] = json!(true);
+                tools.extend([mcp_tool, service_tool("AskUserQuestion", "sessionList")]);
+            }
             for (name, method) in [
                 ("RoomSpaceAct", "roomSpaceAct"),
                 ("RoomSpaceObserve", "roomSpaceObserve"),
