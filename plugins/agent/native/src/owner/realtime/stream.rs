@@ -252,6 +252,9 @@ pub(crate) async fn call(
                         output,
                     },
                     Event::StopAudio => RealtimeUpdate::StopAudio,
+                    Event::ActivityHint(ActivityHint::FcDecision { unit, listen }) => {
+                        RealtimeUpdate::FcDecision { unit, listen }
+                    }
                     Event::ActivityHint(ActivityHint::AwaitPlayout { id, output }) => {
                         RealtimeUpdate::AwaitPlayout { id, output }
                     }

@@ -175,6 +175,10 @@ pub enum ActivityHint {
     Ready,
     Status(String),
     Rejected(String),
+    FcDecision {
+        unit: u64,
+        listen: bool,
+    },
     AwaitPlayout {
         id: String,
         output: Output,

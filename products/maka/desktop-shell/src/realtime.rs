@@ -17,12 +17,13 @@
  * under the License.
  */
 
+mod fc;
 mod playback;
 mod screen;
 
 use maka_audio_duplex::{FRAME_SAMPLES, Frame, SAMPLE_RATE, Subscription};
 use maka_computer_use::desktop::PhysicalStopMonitor;
-use maka_model::duplex::{Audio, Context, Input, Media, RealtimeCapabilities, Vision};
+use maka_model::duplex::{Context, Input, Media, RealtimeCapabilities, Vision};
 use maka_workbench::bindings::DeviceSession;
 use playback::PlaybackQueue;
 use screen::Screen;
@@ -82,6 +83,9 @@ async fn devices(mut config: DeviceSession) -> Result<(), String> {
             move |_| closed.cancel(),
         )?;
         let mut audio = Capture::default();
+        let mut fc = config.caps.unit_samples.map(|_| {
+            fc::Duplex::new(config.caps.vision == Vision::RequiredJpegPerUnit)
+        });
         let mut unmute = None;
         let result = async {
             loop {
@@ -92,12 +96,16 @@ async fn devices(mut config: DeviceSession) -> Result<(), String> {
                         config.interrupt.send_modify(|seq| *seq += 1);
                         playback.as_mut().unwrap().interrupt(&config.input)?;
                         config.meter.send_replace((audio.level, false));
-                        audio.force_listen = true;
+                        if let Some(fc) = &mut fc {
+                            fc.interrupt(&config.input)?;
+                        } else {
+                            audio.force_listen = true;
+                        }
                     }
                     event = config.events.recv(), if !config.test => {
                         let event = event.ok_or("Realtime device event channel closed")?;
                         let output = playback.as_mut().unwrap();
-                        output.event(event, &config.input, audio.speaking())?;
+                        output.event(event, &config.input, audio.speaking(), fc.as_mut())?;
                     }
                     frame = frames.recv() => {
                         let Some((at, mut frame)) = frame else {
@@ -109,18 +117,19 @@ async fn devices(mut config: DeviceSession) -> Result<(), String> {
                             if state.has_changed() {
                                 unmute = Some(mic.position());
                                 audio.reset();
+                                if let Some(fc) = &mut fc { fc.reset(); }
                             }
                             *state || unmute.is_some_and(|start| at < start)
                         };
                         if muted {
                             frame.fill(0);
                         }
-                        audio.measure(&frame);
+                        audio.measure(&frame, fc.is_none());
                         let Some(output) = &mut playback else {
                             config.meter.send_replace((audio.level, false));
                             continue;
                         };
-                        if !was_speaking && audio.speaking() {
+                        if fc.is_none() && !was_speaking && audio.speaking() {
                             audio.force_listen |= output.interrupt(&config.input)?;
                         }
                         let playing = output.advance(&config.input)?;
@@ -128,7 +137,14 @@ async fn devices(mut config: DeviceSession) -> Result<(), String> {
                         if let Some(video) = &mut screen {
                             video.update()?;
                         }
-                        audio.push(&frame, config.caps, screen.as_mut(), was_speaking, &config.input)?;
+                        if let Some(fc) = &mut fc {
+                            let jpeg = screen.as_ref().and_then(|s| s.jpeg.as_deref());
+                            fc.push(&frame, jpeg, output.queued_ms(), &config.input, || {
+                                output.interrupt(&config.input).map(|_| ())
+                            })?;
+                        } else {
+                            audio.push(&frame, config.caps, screen.as_mut(), was_speaking, &config.input)?;
+                        }
                     }
                 }
             }
@@ -165,24 +181,25 @@ struct Capture {
     level: f32,
     attack: u8,
     hold: u8,
-    unit: Vec<u8>,
     force_listen: bool,
 }
 
 impl Capture {
     fn reset(&mut self) {
-        self.unit.fill(0);
         self.attack = 0;
         self.hold = 0;
         self.level = 0.0;
     }
 
-    fn measure(&mut self, frame: &Frame) {
+    fn measure(&mut self, frame: &Frame, detect: bool) {
         self.through_ms += (FRAME_SAMPLES * 1000 / SAMPLE_RATE) as u64;
         let energy = frame.iter().map(|&x| f32::from(x).powi(2)).sum::<f32>();
         let rms = (energy / FRAME_SAMPLES as f32).sqrt() / 32768.0;
         let peak = ((rms.log10() * 20.0 + 78.0) / 66.0).clamp(0.0, 1.0);
         self.level += (peak - self.level) * if peak > self.level { 0.55 } else { 0.14 };
+        if !detect {
+            return;
+        }
         if rms >= 0.018 {
             self.attack = self.attack.saturating_add(1);
         } else {
@@ -207,9 +224,7 @@ impl Capture {
         was_speaking: bool,
         input: &mpsc::Sender<Input>,
     ) -> Result<(), String> {
-        if let Some(media) = self.encode(frame, caps, screen)? {
-            send(input, Input::Media(media))?;
-        }
+        send(input, Input::Media(self.encode(frame, caps, screen)))?;
         if caps.user_endpoint && was_speaking && !self.speaking() {
             send(
                 input,
@@ -226,83 +241,52 @@ impl Capture {
         frame: &Frame,
         caps: RealtimeCapabilities,
         screen: Option<&mut Screen>,
-    ) -> Result<Option<Media>, String> {
+    ) -> Media {
         let rate = caps.input_hz as usize;
-        let samples = caps.unit_samples.unwrap_or(rate / 50);
-        let width = match caps.encoding {
-            Audio::Pcm16 => 2,
-            Audio::Float32 => 4,
-        };
-        if self.unit.is_empty() {
-            self.unit.reserve_exact(samples * width);
-        }
+        let mut audio = Vec::with_capacity(rate / 50 * 2);
         for i in 0..rate / 50 {
             let position = i * SAMPLE_RATE;
             let index = position / rate;
             let a = i32::from(frame[index]);
             let b = i32::from(frame[(index + 1).min(FRAME_SAMPLES - 1)]);
             let value = (a + (b - a) * (position % rate) as i32 / rate as i32) as i16;
-            match caps.encoding {
-                Audio::Pcm16 => self.unit.extend_from_slice(&value.to_le_bytes()),
-                Audio::Float32 => self
-                    .unit
-                    .extend_from_slice(&(f32::from(value) / 32768.0).to_le_bytes()),
-            }
+            audio.extend_from_slice(&value.to_le_bytes());
         }
-        if self.unit.len() < samples * width {
-            return Ok(None);
-        }
-        let jpeg = match caps.vision {
-            Vision::RequiredJpegPerUnit => Some(
-                screen
-                    .and_then(|s| s.jpeg.clone())
-                    .ok_or("Screen capture did not supply the first FC frame")?,
-            ),
-            Vision::OptionalJpeg => screen.and_then(|s| s.jpeg.take()),
-            Vision::None => None,
-        };
-        Ok(Some(Media {
-            audio: std::mem::take(&mut self.unit),
-            jpeg,
+        Media {
+            audio,
+            jpeg: screen.and_then(|s| s.jpeg.take()),
             force_listen: std::mem::take(&mut self.force_listen),
-        }))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maka_model::duplex::{
-        RealtimeModelAdapter,
-        minicpm_omni_fc::{InputMode, MiniCpmOmniFc},
-        openai_live::OpenAiLive,
-    };
+    use maka_model::duplex::{RealtimeModelAdapter, openai_live::OpenAiLive};
 
     #[test]
     fn muting_mid_unit_keeps_the_clock_and_withholds_unsubmitted_speech() {
-        let caps = MiniCpmOmniFc::new(InputMode::Audio).capabilities();
-        let mut capture = Capture::default();
+        let mut capture = fc::Duplex::new(false);
+        let (tx, mut rx) = mpsc::channel(2);
         for _ in 0..23 {
-            assert!(
-                capture
-                    .encode(&[8000; FRAME_SAMPLES], caps, None)
-                    .unwrap()
-                    .is_none()
-            );
+            capture
+                .push(&[8000; FRAME_SAMPLES], None, 0, &tx, || panic!())
+                .unwrap();
         }
         capture.reset();
         for _ in 23..49 {
-            assert!(
-                capture
-                    .encode(&[0; FRAME_SAMPLES], caps, None)
-                    .unwrap()
-                    .is_none()
-            );
+            capture
+                .push(&[0; FRAME_SAMPLES], None, 0, &tx, || panic!())
+                .unwrap();
         }
-        let media = capture
-            .encode(&[0; FRAME_SAMPLES], caps, None)
-            .unwrap()
+        assert!(rx.is_empty());
+        capture
+            .push(&[0; FRAME_SAMPLES], None, 0, &tx, || panic!())
             .unwrap();
+        let Ok(Input::Media(media)) = rx.try_recv() else {
+            panic!()
+        };
         assert_eq!(media.audio, vec![0; 64_000]);
         assert!(media.jpeg.is_none());
     }
@@ -334,7 +318,7 @@ mod tests {
                 if index == 1 && step == 9 {
                     capture.reset();
                 }
-                capture.measure(&frame);
+                capture.measure(&frame, true);
                 capture
                     .push(&frame, adapter.capabilities(), None, before, &tx)
                     .unwrap();
@@ -365,10 +349,7 @@ mod tests {
         let caps = OpenAiLive::default().capabilities();
         let mut frame = [i16::MIN; FRAME_SAMPLES];
         frame[FRAME_SAMPLES / 2..].fill(i16::MAX);
-        let media = Capture::default()
-            .encode(&frame, caps, None)
-            .unwrap()
-            .unwrap();
+        let media = Capture::default().encode(&frame, caps, None);
         assert_eq!(media.audio.len(), 480 * 2);
         assert_eq!(media.audio[..2], i16::MIN.to_le_bytes());
         assert_eq!(media.audio[958..], i16::MAX.to_le_bytes());

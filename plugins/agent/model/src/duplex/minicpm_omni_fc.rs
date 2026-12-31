@@ -24,10 +24,18 @@ pub enum InputMode {
     #[default]
     Omni,
 }
+#[derive(Default, PartialEq)]
+enum AudioState {
+    #[default]
+    TextOnly,
+    Queued,
+    Played,
+}
+
 #[derive(Default)]
 struct Speech {
     text: String,
-    played: bool,
+    audio: AudioState,
     ends_turn: bool,
 }
 
@@ -64,7 +72,15 @@ impl MiniCpmOmniFc {
         let mut count = 0;
         let mut complete = false;
         for (&index, segment) in &self.speech {
-            if !segment.played || interruption.is_some_and(|unit| index > unit) {
+            // FC synthesis may emit a single PCM batch for multiple text slots.
+            // Only a played turn tail can confirm slots without their own PCM.
+            if interruption.is_some_and(|unit| index > unit)
+                || match segment.audio {
+                    AudioState::Played => false,
+                    AudioState::Queued => true,
+                    AudioState::TextOnly => segment.ends_turn || interruption.is_some(),
+                }
+            {
                 break;
             }
             count += 1;
@@ -156,10 +172,13 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
             _ => return Err("FC video does not match input mode".into()),
         }
         self.next += 1;
+        let mut out = Batch::send(json!({"type":"input.append","input":input}));
         if media.force_listen {
             self.muted_before = self.next;
+            self.settle(&mut out, Some(unit));
+            self.speech.clear();
         }
-        Ok(Batch::send(json!({"type":"input.append","input":input})))
+        Ok(out)
     }
     fn append_context(&mut self, context: Context) -> Result<Batch, String> {
         if !self.ready {
@@ -213,7 +232,7 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
             && playout.through_ms > 0
             && let Some(segment) = self.speech.get_mut(&unit)
         {
-            segment.played = true;
+            segment.audio = AudioState::Played;
         }
         self.settle(&mut out, interrupted.then_some(unit));
         if interrupted {
@@ -272,7 +291,7 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
                     if number(&v, "sample_rate")? != 24000 {
                         return Err("unexpected FC audio rate".into());
                     }
-                    self.speech.entry(unit).or_default();
+                    self.speech.entry(unit).or_default().audio = AudioState::Queued;
                     out.events.push(Event::BakaAudio {
                         output: Output::Fc {
                             generation: self.generation,
@@ -307,7 +326,10 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
                     self.settle(&mut out, None);
                 }
                 out.events
-                    .push(Event::ActivityHint(ActivityHint::Status(reason.into())));
+                    .push(Event::ActivityHint(ActivityHint::FcDecision {
+                        unit,
+                        listen: reason == "listen",
+                    }));
             }
             "response.tool_call.done" => {
                 if match &v["error"] {
