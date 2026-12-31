@@ -27,6 +27,7 @@ import {
 } from '../app/screens/chats/readingDrag.ts';
 import {
   groupHistoryTurns,
+  groupBakaActivity,
   workerReceipt,
   detailsKey,
   detailsVisible,
@@ -165,4 +166,113 @@ test('a reply with two headings and a trailing citation resolves its body and tu
   assert.equal(body.text, original);
   const multiple = groupHistoryTurns([body, row('extra', '1'), citation])[0];
   assert.equal(outlineBodyKey(multiple, multiple.key), undefined);
+});
+
+function wake(id: string, tools: number, seconds = 8) {
+  const item = row(id, id);
+  Object.assign(item.first, {
+    work: { tools, messages: 1, thoughts: 0 },
+    timing: { startedAt: 100, finished: { at: 100 + seconds * 1000, outcome: 'completed' } },
+  });
+  return item;
+}
+
+test('Baka groups a quiet run once across prepend, live append and expansion', () => {
+  const rows = [wake('a', 3), wake('b', 1, 6), wake('c', 3, 9), wake('d', 1, 7), wake('e', 3)];
+  const [initial] = groupBakaActivity(groupHistoryTurns(rows.slice(1, 3)), new Set(), new Set());
+  const open = new Set([initial.key]);
+  const turns = groupHistoryTurns(rows);
+  const [summary, ...rest] = groupBakaActivity(turns, new Set(), open);
+  assert.equal(rest.length, 0);
+  assert.equal(summary.key, initial.key);
+  assert.equal(summary.quiet?.updates, 5);
+  assert.equal(summary.quiet?.tools, 11);
+  assert.equal(summary.quiet?.messages, 5);
+  assert.equal(summary.quiet?.totalMs, 38000);
+  const [header, ...children] = groupBakaActivity(turns, open, open);
+  assert.deepEqual(header.quiet, summary.quiet);
+  assert.deepEqual(
+    children.map((t) => t.activityKey),
+    turns.map((t) => t.activityKey),
+  );
+  assert.deepEqual(
+    children.map((t) => t.groups),
+    turns.map((t) => t.groups),
+  );
+  assert.deepEqual(
+    children.map((t) => t.wake?.index),
+    [0, 1, 2, 3, 4],
+  );
+});
+
+test('Baka user input, published replies, assistant prose and failures fence quiet work', () => {
+  const turns = groupHistoryTurns(
+    [
+      wake('a', 1),
+      wake('b', 2),
+      row('steer', 'b', 'user'),
+      wake('c', 3),
+      wake('d', 4),
+      wake('e', 5),
+      row('body', 'f'),
+      wake('g', 6),
+      row('error', 'h', 'failure'),
+      wake('i', 7),
+    ],
+    new Map([['d', [{ key: 'baka/1/1', part: 'baka/1', text: 'Reply' }]]]),
+  );
+  const rows = groupBakaActivity(turns, new Set(), new Set());
+  assert.deepEqual(
+    rows.map((t) => t.quiet?.tools ?? t.key),
+    [3, 'steer', 7, 'baka/1/1', 'e', 'body', 'g', 'error', 'i'],
+  );
+  assert.equal(rows[3].baka?.text, 'Reply');
+});
+
+test('Baka uses folded totals instead of groups and counts tool calls, not paired results', () => {
+  const folded = wake('a', 5);
+  Object.assign(folded.first, { foldedWork: { tools: 2, messages: 1, thoughts: 1 } });
+  const call = row('call', 'b'),
+    result = row('result', 'b', 'tool_result');
+  for (const item of [call, result])
+    Object.assign(item.first, { tool: { call: {}, toolUseId: 'tool' } });
+  const [group] = groupBakaActivity(
+    groupHistoryTurns([folded, call, result]),
+    new Set(),
+    new Set(),
+  );
+  assert.equal(group.quiet?.tools, 3);
+  assert.equal(group.quiet?.messages, 1);
+  assert.equal(group.quiet?.totalMs, 8000);
+});
+
+test('a silent history slice does not split wakes; a late publication does', () => {
+  const silent = row('silent', 's');
+  silent.text = '';
+  const rows = [wake('a', 1), silent, wake('b', 2)];
+  const [run] = groupBakaActivity(groupHistoryTurns(rows), new Set(), new Set());
+  assert.equal(run.quiet?.updates, 2);
+  const reply = { key: 'baka/1/2', part: 'baka/2', text: 'A new reply' };
+  const updated = groupHistoryTurns(rows, new Map([['s', [reply]]]));
+  const keys = new Set([run.key]);
+  assert.deepEqual(
+    groupBakaActivity(updated, keys, keys).map((t) => t.key),
+    ['a', reply.key, 'b'],
+  );
+});
+
+test('loading earlier work in the anchor turn keeps an open run and refreshes totals', () => {
+  const rows = [wake('a', 2), wake('b', 1)];
+  const [run] = groupBakaActivity(groupHistoryTurns(rows), new Set(), new Set());
+  const open = new Set([run.key]);
+  const earlier = wake('earlier', 3);
+  earlier.first.turnId = 'a';
+  const [updated, first, second] = groupBakaActivity(
+    groupHistoryTurns([earlier, ...rows]),
+    open,
+    open,
+  );
+  assert.equal(updated.key, run.key);
+  assert.equal(updated.quiet?.tools, 6);
+  assert.deepEqual([first.activityKey, second.activityKey], ['earlier', 'b']);
 });
