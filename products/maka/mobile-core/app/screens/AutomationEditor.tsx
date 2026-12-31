@@ -30,7 +30,6 @@ import {
   applyDraftTimeZoneChange,
   buildDraftSchedule,
   createEditorDraft,
-  formatDateTimeLocalized,
   isAutomationTargetSession,
   isDraftDirty,
   isValidTimeZone,
@@ -281,7 +280,11 @@ export function AutomationEditor(props: {
               result.nextFires
                 .map((at) =>
                   isValidTimeZone(d.timezone.trim())
-                    ? formatDateTimeLocalized(at, currentLocale(), d.timezone.trim())
+                    ? new Intl.DateTimeFormat(currentLocale(), {
+                        timeZone: d.timezone.trim(),
+                        dateStyle: 'medium',
+                        timeStyle: 'short',
+                      }).format(at)
                     : new Date(at).toISOString(),
                 )
                 .join('\n'),
