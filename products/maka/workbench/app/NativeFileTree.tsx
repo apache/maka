@@ -72,8 +72,9 @@ export function NativeFileTree(props: {
       itemStyle={{ height: 28 }}
       renderItem={(entry) => {
         const more = entry.id.startsWith('more:');
-        const image = !entry.folder && !more ? fileIcon(entry.label) : undefined;
-        const drag = !entry.folder && !entry.disabled && !more ? props.dragFile : undefined;
+        const placeholder = more || entry.id.startsWith('status:');
+        const image = !entry.folder && !placeholder ? fileIcon(entry.label) : undefined;
+        const drag = !entry.folder && !entry.disabled && !placeholder ? props.dragFile : undefined;
         const handlers = drag?.handlers(entry);
         const row = (
           <View
@@ -94,7 +95,7 @@ export function NativeFileTree(props: {
             </View>
             {entry.folder ? (
               <Icon name="folder" color={C.secondary} size={15} />
-            ) : more ? null : platform.idiom === 'terminal' ? (
+            ) : placeholder ? null : platform.idiom === 'terminal' ? (
               <Icon name="file" color={C.secondary} size={15} />
             ) : (
               <Image

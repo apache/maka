@@ -3103,6 +3103,10 @@ pub fn contract() -> Contract {
                     method::<FileListRead, FilePage>(MethodMode::Query),
                 ),
                 (
+                    "listDirectory".into(),
+                    method::<DirectoryListRead, DirectoryListPage>(MethodMode::Query),
+                ),
+                (
                     "watchFiles".into(),
                     method::<FileWatch, FileChange>(MethodMode::Subscription),
                 ),
