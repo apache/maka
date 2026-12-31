@@ -1960,3 +1960,345 @@ test('PR 11 Wave 7 contrast matrix passes WCAG AA (>=4.5:1) / HC (>=7.0:1) acros
     }
   }
 });
+
+test('Wave 8 (PR 12) migrated Baka, Computer, Room, Palette & Quick surfaces meet WCAG across 40-theme matrix', () => {
+  const darkSidebarLooks = [
+    {
+      name: 'paper-dark-sidebar-101010',
+      look: {
+        ...presetLooks.paper,
+        cssVars: {
+          ...presetLooks.paper.cssVars,
+          light: { ...presetLooks.paper.cssVars.light, card: '#101010' },
+        },
+      },
+      scheme: 'light',
+      highContrast: false,
+      expectedCanvas: '#101010',
+    },
+    {
+      name: 'paper-dark-sidebar-333333',
+      look: {
+        ...presetLooks.paper,
+        cssVars: {
+          ...presetLooks.paper.cssVars,
+          light: { ...presetLooks.paper.cssVars.light, card: '#333333' },
+        },
+      },
+      scheme: 'light',
+      highContrast: false,
+      expectedCanvas: '#333333',
+    },
+    {
+      name: 'paper-dark-sidebar-hc',
+      look: {
+        ...presetLooks.paper,
+        cssVars: {
+          ...presetLooks.paper.cssVars,
+          light: { ...presetLooks.paper.cssVars.light, card: '#101010' },
+        },
+      },
+      scheme: 'light',
+      highContrast: true,
+      expectedCanvas: '#101010',
+    },
+    {
+      name: 'morandi-dark-sidebar',
+      look: {
+        ...presetLooks.morandi,
+        cssVars: {
+          ...presetLooks.morandi.cssVars,
+          light: { ...presetLooks.morandi.cssVars.light, card: '#1a1816' },
+        },
+      },
+      scheme: 'light',
+      highContrast: false,
+      expectedCanvas: '#1a1816',
+    },
+  ];
+
+  const cases = [];
+  for (const look of [null, ...Object.values(presetLooks)]) {
+    const id = look ? look.id : 'default';
+    for (const scheme of ['light', 'dark']) {
+      for (const highContrast of [false, true]) {
+        cases.push({
+          label: `${id}-${scheme}${highContrast ? '-hc' : ''}`,
+          look,
+          scheme,
+          highContrast,
+        });
+      }
+    }
+  }
+  for (const custom of darkSidebarLooks) {
+    cases.push({
+      label: custom.name,
+      look: custom.look,
+      scheme: custom.scheme,
+      highContrast: custom.highContrast,
+      expectedCanvas: custom.expectedCanvas,
+    });
+  }
+  assert.ok(cases.length >= 40, `expected >=40 themes, got ${cases.length}`);
+
+  for (const entry of cases) {
+    const theme = resolveTheme({
+      look: entry.look,
+      environment: { systemColorScheme: entry.scheme, os: 'macos', idiom: 'desktop' },
+      accessibility: { highContrast: entry.highContrast },
+    });
+    const label = entry.label;
+    if (entry.expectedCanvas) {
+      assert.equal(
+        theme.surfaces.canvas.background.toLowerCase(),
+        entry.expectedCanvas.toLowerCase(),
+        `${label}: canvas fixture must actually apply dark sidebar background`,
+      );
+    }
+    const minText = theme.highContrast ? 7.0 : 4.5;
+    const panelBg = theme.surfaces.panel.background;
+    const groupBg = theme.surfaces.group.background;
+    const sheetBg = theme.surfaces.sheet.background;
+    const floatingBg = theme.surfaces.floating.background;
+    const canvasBg = theme.surfaces.canvas.background;
+    const canvasDark = darkBackground(canvasBg);
+
+    // 1. SidebarNavRow & ComputerFilterPopover trigger on canvas (including #101010/#333333 dark sidebars)
+    const canvasStates = [
+      canvasBg,
+      resolveOpaqueLayer(theme.surfaces.canvas.states.hover, canvasBg),
+      resolveOpaqueLayer(theme.surfaces.canvas.states.press, canvasBg),
+      resolveOpaqueLayer(theme.surfaces.canvas.states.selected, canvasBg),
+    ];
+    for (const [roleName, raw] of [
+      ['secondary', theme.surfaces.canvas.foregrounds.secondary],
+      ['muted', theme.surfaces.canvas.foregrounds.muted],
+      ['accentText', theme.surfaces.canvas.foregrounds.accentText],
+    ]) {
+      const solved = resolveReadableToneAcross(raw, canvasStates, {
+        dark: canvasDark,
+        highContrast: theme.highContrast,
+      });
+      for (const bg of canvasStates) {
+        assert.ok(
+          contrast(solved, bg) >= minText,
+          `${label}: SidebarNavRow/ComputerFilterPopover ${roleName} on canvas below ${minText}`,
+        );
+      }
+    }
+    const selRowStyle = resolveSidebarSelectedRowStyle(theme);
+    const usesSheet = sidebarSelectedUsesSheet(theme);
+    const selRowStates = usesSheet
+      ? [
+          sheetBg,
+          resolveOpaqueLayer(theme.surfaces.sheet.states.hover, sheetBg),
+          resolveOpaqueLayer(theme.surfaces.sheet.states.press, sheetBg),
+        ]
+      : [
+          resolveOpaqueLayer(selRowStyle.backgroundColor, canvasBg),
+          resolveOpaqueLayer(theme.surfaces.canvas.states.selected, canvasBg),
+          resolveOpaqueLayer(theme.surfaces.canvas.states.press, canvasBg),
+        ];
+    const selRowFg = resolveReadableToneAcross(
+      usesSheet ? theme.surfaces.sheet.foregrounds.text : theme.surfaces.canvas.foregrounds.text,
+      selRowStates,
+      { dark: darkBackground(selRowStates[0]), highContrast: theme.highContrast },
+    );
+    for (const [stateName, bg] of [
+      ['rest', selRowStates[0]],
+      ['hover', selRowStates[1]],
+      ['press', selRowStates[2]],
+    ]) {
+      assert.ok(
+        contrast(selRowFg, bg) >= minText,
+        `${label}: SidebarNavRow selected ${stateName} contrast below ${minText}`,
+      );
+      if (entry.expectedCanvas && usesSheet) {
+        assert.notEqual(
+          bg.toLowerCase(),
+          entry.expectedCanvas.toLowerCase(),
+          `${label}: SidebarNavRow selected ${stateName} must not fall back to dark canvas`,
+        );
+      }
+    }
+
+    // 1b. ComputerSwitcher (sidebar=true) opaque surfaces.sheet rest/hover/press/open states
+    const switcherStates = [
+      ['rest', sheetBg],
+      ['hover', resolveOpaqueLayer(theme.surfaces.sheet.states.hover, sheetBg)],
+      ['press', resolveOpaqueLayer(theme.surfaces.sheet.states.press, sheetBg)],
+      ['open', resolveOpaqueLayer(theme.surfaces.sheet.states.selected, sheetBg)],
+    ];
+    const switcherBgs = switcherStates.map(([, bg]) => bg);
+    for (const roleName of ['text', 'secondary', 'muted']) {
+      const solved = resolveReadableToneAcross(
+        theme.surfaces.sheet.foregrounds[roleName],
+        switcherBgs,
+        { dark: darkBackground(sheetBg), highContrast: theme.highContrast },
+      );
+      for (const [stateName, bg] of switcherStates) {
+        assert.ok(
+          contrast(solved, bg) >= minText,
+          `${label}: ComputerSwitcher sidebar ${roleName} on ${stateName} below ${minText}`,
+        );
+        if (entry.expectedCanvas) {
+          assert.notEqual(
+            bg.toLowerCase(),
+            entry.expectedCanvas.toLowerCase(),
+            `${label}: ComputerSwitcher sidebar ${stateName} must stay opaque on sheet, not dark canvas`,
+          );
+        }
+      }
+    }
+
+    // 2. BakaChoiceCard solid confirm fills (action & floating accent) + option description across states
+    for (const [fillName, fill] of [
+      ['action', theme.colors.action],
+      ['floating-accent', theme.colors.accent],
+    ]) {
+      const solved = resolveOnSolidColor(fill, theme);
+      assert.ok(
+        contrast(solved.foreground, solved.fill) >= minText,
+        `${label}: BakaChoiceCard ${fillName} confirm contrast below ${minText}`,
+      );
+    }
+    const choiceHover = layeredColor(
+      groupBg,
+      theme.colors.text,
+      'hover',
+      theme.dark,
+      theme.highContrast,
+    );
+    const choicePress = layeredColor(
+      groupBg,
+      theme.colors.text,
+      'press',
+      theme.dark,
+      theme.highContrast,
+    );
+    const choiceDesc = resolveReadableToneAcross(
+      theme.colors.secondary,
+      [groupBg, choiceHover, choicePress],
+      { dark: theme.dark, highContrast: theme.highContrast },
+    );
+    for (const bg of [groupBg, choiceHover, choicePress]) {
+      assert.ok(
+        contrast(choiceDesc, bg) >= minText,
+        `${label}: BakaChoiceCard option description below ${minText}`,
+      );
+    }
+
+    // 3. BakaTaskHeader member strip & BakaPanel PanelToggle across rest/hover/press/selected
+    const panelSelected = resolveOpaqueLayer(
+      resolveSelectedRowStyle(theme, 'panel').backgroundColor,
+      panelBg,
+    );
+    const panelHover = resolveOpaqueLayer(theme.states.hover, panelBg);
+    const panelPress = resolveOpaqueLayer(theme.states.press, panelBg);
+    for (const [roleName, raw] of [
+      ['secondary', theme.colors.secondary],
+      ['muted', theme.colors.muted],
+      ['warning', theme.colors.warning],
+    ]) {
+      const solved = resolveReadableToneAcross(
+        raw,
+        [panelBg, panelHover, panelPress, panelSelected],
+        { dark: theme.dark, highContrast: theme.highContrast },
+      );
+      for (const bg of [panelBg, panelHover, panelPress, panelSelected]) {
+        assert.ok(
+          contrast(solved, bg) >= minText,
+          `${label}: BakaTaskHeader/BakaPanel ${roleName} below ${minText}`,
+        );
+      }
+    }
+
+    // 4. QuickBar QuickRow (floating) + QuickFooter (canvas chrome) + QuickKeycap (group)
+    const floatingHover = resolveOpaqueLayer(theme.surfaces.floating.states.hover, floatingBg);
+    const floatingPress = resolveOpaqueLayer(theme.surfaces.floating.states.press, floatingBg);
+    const floatingSel = resolveOpaqueLayer(
+      resolveSelectedRowStyle(theme, 'floating').backgroundColor,
+      floatingBg,
+    );
+    for (const [roleName, raw] of [
+      ['text', theme.surfaces.floating.foregrounds.text],
+      ['muted', theme.surfaces.floating.foregrounds.muted],
+      ['accentText', theme.surfaces.floating.foregrounds.accentText],
+    ]) {
+      const solved = resolveReadableToneAcross(
+        raw,
+        [floatingBg, floatingHover, floatingPress, floatingSel],
+        { dark: theme.dark, highContrast: theme.highContrast },
+      );
+      for (const bg of [floatingBg, floatingHover, floatingPress, floatingSel]) {
+        assert.ok(
+          contrast(solved, bg) >= minText,
+          `${label}: QuickRow/ComputerFilterPopover floating ${roleName} below ${minText}`,
+        );
+      }
+    }
+    const footerMuted = resolveReadableToneAcross(
+      theme.surfaces.group.foregrounds.muted,
+      [
+        groupBg,
+        resolveOpaqueLayer(theme.surfaces.group.states.hover, groupBg),
+        resolveOpaqueLayer(theme.surfaces.group.states.press, groupBg),
+      ],
+      { dark: darkBackground(groupBg), highContrast: theme.highContrast },
+    );
+    assert.ok(
+      contrast(footerMuted, groupBg) >= minText,
+      `${label}: QuickFooter muted on group footer below ${minText}`,
+    );
+
+    // 5. RoomInviteCard (raised + hover/press) & RoomSchedules/RoomPluginSurface group card isolation
+    const inviteStates = [
+      theme.colors.raised,
+      resolveOpaqueLayer(theme.states.hover, panelBg),
+      resolveOpaqueLayer(theme.states.press, panelBg),
+    ];
+    for (const [roleName, raw] of [
+      ['accentText', theme.colors.accentText],
+      ['secondary', theme.colors.secondary],
+    ]) {
+      const solved = resolveReadableToneAcross(raw, inviteStates, {
+        dark: theme.dark,
+        highContrast: theme.highContrast,
+      });
+      for (const bg of inviteStates) {
+        assert.ok(
+          contrast(solved, bg) >= minText,
+          `${label}: RoomInviteCard ${roleName} below ${minText}`,
+        );
+      }
+    }
+    if (entry.expectedCanvas) {
+      assert.notEqual(
+        groupBg.toLowerCase(),
+        entry.expectedCanvas.toLowerCase(),
+        `${label}: RoomSchedules/RoomPluginSurface group cards must never inherit dark sidebar`,
+      );
+    }
+
+    // 6. Palette & QuickCommands selected/hover/press on sheet & group
+    const sheetSel = resolveOpaqueLayer(
+      resolveSelectedRowStyle(theme, 'sheet').backgroundColor,
+      sheetBg,
+    );
+    const sheetMuted = resolveReadableToneAcross(
+      theme.colors.muted,
+      [
+        sheetBg,
+        resolveOpaqueLayer(theme.states.hover, sheetBg),
+        resolveOpaqueLayer(theme.states.press, sheetBg),
+        sheetSel,
+      ],
+      { dark: theme.dark, highContrast: theme.highContrast },
+    );
+    assert.ok(
+      contrast(sheetMuted, sheetSel) >= minText,
+      `${label}: Palette selected row muted text below ${minText}`,
+    );
+  }
+});

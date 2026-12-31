@@ -17,23 +17,20 @@
  * under the License.
  */
 
-import {
-  type JSX,
-  type TouchProps,
-  computed,
-  effect,
-  signal,
-  Image,
-  platform,
-  Text,
-  View,
-} from 'nsh';
+import { type JSX, type TouchProps, computed, effect, signal, Image, Text, View } from 'nsh';
 import { Tree, type TreeEntry, type TreeItem } from 'nsh/base';
+import {
+  DisclosureChevron,
+  FONT_SIZES,
+  resolveFloatingSurfaceStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import type { FileActions } from './fileActions';
 import { FileMenuItems } from './FileActionMenu';
 import { ContextMenu } from './Workbench';
 import { fileIcon } from './pierreIcons.js';
-import { C, DisclosureChevron, floatingStyle, focusRingColor, fontSizes, stateLayer } from './ui';
 import { Icon } from './Icon';
 
 export interface FileDrag {
@@ -53,9 +50,28 @@ export function NativeFileTree(props: {
   dragFile?: FileDrag;
   selected?: string;
 }) {
+  const theme = () => useResolvedTheme();
   const open = computed(() => new Set(props.expanded));
   const selected = signal<string | null>(null);
   effect(() => selected.set(props.selected ?? null));
+  const secondaryTone = () => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    return resolveReadableToneAcross(
+      t.colors.secondary,
+      [bg, resolveOpaqueLayer(t.states.hover, bg), resolveOpaqueLayer(t.states.selected, bg)],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
+  const mutedTone = () => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    return resolveReadableToneAcross(
+      t.colors.muted,
+      [bg, resolveOpaqueLayer(t.states.hover, bg), resolveOpaqueLayer(t.states.selected, bg)],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
   return (
     <Tree
       accessibilityLabel={props.label}
@@ -68,7 +84,7 @@ export function NativeFileTree(props: {
       onAction={({ id }) => props.open(id)}
       style={{ flex: 1, minHeight: 0 }}
       listStyle={{ padding: 4 }}
-      itemClass={`group rounded-md hover:bg-[${stateLayer('hover')}] selected:bg-[${stateLayer('selected')}] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[${focusRingColor()}]`}
+      itemClass={`group rounded-md hover:bg-[${theme().states.hover}] selected:bg-[${theme().states.selected}] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[${theme().states.focusRing}]`}
       itemStyle={{ height: 28 }}
       renderItem={(entry) => {
         const more = entry.id.startsWith('more:');
@@ -94,14 +110,14 @@ export function NativeFileTree(props: {
               {entry.folder ? <DisclosureChevron open={open().has(entry.id)} size={11} /> : null}
             </View>
             {entry.folder ? (
-              <Icon name="folder" color={C.secondary} size={15} />
-            ) : placeholder ? null : platform.idiom === 'terminal' ? (
-              <Icon name="file" color={C.secondary} size={15} />
+              <Icon name="folder" color={secondaryTone()} size={15} />
+            ) : placeholder ? null : theme().terminal ? (
+              <Icon name="file" color={secondaryTone()} size={15} />
             ) : (
               <Image
                 accessibilityElementsHidden
                 src={image}
-                style={{ height: 15, width: 15, flexShrink: 0, tintColor: C.secondary }}
+                style={{ height: 15, width: 15, flexShrink: 0, tintColor: secondaryTone() }}
               />
             )}
             <Text
@@ -109,8 +125,8 @@ export function NativeFileTree(props: {
                 {
                   flex: 1,
                   minWidth: 0,
-                  fontSize: fontSizes.secondary,
-                  color: entry.disabled ? C.muted : C.text,
+                  fontSize: FONT_SIZES.secondary,
+                  color: entry.disabled ? mutedTone() : theme().colors.text,
                 },
                 { numberOfLines: 1 },
               ]}
@@ -123,7 +139,12 @@ export function NativeFileTree(props: {
         const actions = props.actions?.(entry);
         if (!actions?.reveal && !actions?.openInDefaultApp) return row;
         return (
-          <ContextMenu trigger={row} offset={4} margin={8} popupStyle={floatingStyle()}>
+          <ContextMenu
+            trigger={row}
+            offset={4}
+            margin={8}
+            popupStyle={resolveFloatingSurfaceStyle(theme())}
+          >
             <FileMenuItems actions={actions} />
           </ContextMenu>
         );

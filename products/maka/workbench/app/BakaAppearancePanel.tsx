@@ -19,6 +19,19 @@
 
 import { cleanup, computed, Image, Picker, signal, Text, View } from 'nsh';
 import {
+  Button,
+  FONT_SIZES,
+  IconButton,
+  SegmentedControl,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadableToneForeground,
+  resolveSectionHeaderStyle,
+  resolveSelectedRowStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+import {
   type BakaAppearance,
   type BakaAvatar,
   type BakaVisualState,
@@ -33,24 +46,12 @@ import { tr } from './locale';
 import { modalInputStyle } from './SettingsField';
 import { SettingsSwitchControl } from './SettingsPage';
 import { createText, errorText } from './text';
-import {
-  ActionButton,
-  Button,
-  C,
-  fontSizes,
-  IconButton,
-  radius,
-  sectionHeaderTextStyle,
-  selectedRowStyle,
-  singleLineText,
-  textTooltip,
-  ViewSegment,
-  ViewSegmentGroup,
-} from './ui';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 
 type Preset = Extract<BakaAvatar, { kind: 'preset' }>;
 type Custom = Extract<BakaAvatar, { kind: 'custom' }>;
+
+const SINGLE_LINE_TEXT = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
 
 const slots = [
   { state: 'idle', key: 'defaultAsset', label: () => tr('Idle') },
@@ -83,6 +84,7 @@ const colors = [
 const segment = { flex: 1, minWidth: 0, height: 24, alignItems: 'center' } as const;
 
 function PresetPicker(props: { preset: Preset; change(value: Preset): void; disabled: boolean }) {
+  const theme = () => useResolvedTheme();
   return (
     <View style={{ gap: 8 }}>
       <View accessibilityLabel={tr('Shape')} style={{ flexDirection: 'row', flexWrap: 'wrap' }}>
@@ -96,18 +98,22 @@ function PresetPicker(props: { preset: Preset; change(value: Preset): void; disa
             }));
             return (
               <Button
+                emphasis="quiet"
                 accessibilityLabel={item().label()}
-                tooltip={textTooltip(item().label)}
+                tooltip={item().label()}
                 selected={selected()}
                 disabled={props.disabled}
                 onPress={() => props.change(avatar())}
                 style={{
                   width: '25%',
                   height: 44,
-                  borderRadius: radius(8),
+                  minHeight: 44,
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
+                  borderRadius: resolveThemeNominalRadius(theme(), 8),
                   alignItems: 'center',
                   justifyContent: 'center',
-                  ...(selected() ? selectedRowStyle() : {}),
+                  ...(selected() ? resolveSelectedRowStyle(theme()) : {}),
                 }}
               >
                 <BakaAvatarView appearance={{ avatar: avatar() }} state="idle" size={32} />
@@ -122,15 +128,19 @@ function PresetPicker(props: { preset: Preset; change(value: Preset): void; disa
             const selected = () => props.preset.color === item().color;
             return (
               <Button
+                emphasis="quiet"
                 accessibilityLabel={item().label()}
-                tooltip={textTooltip(item().label)}
+                tooltip={item().label()}
                 selected={selected()}
                 disabled={props.disabled}
                 onPress={() => props.change({ ...props.preset, color: item().color })}
                 style={{
                   flex: 1,
                   height: 32,
-                  borderRadius: radius(8),
+                  minHeight: 32,
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
+                  borderRadius: resolveThemeNominalRadius(theme(), 8),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
@@ -140,7 +150,7 @@ function PresetPicker(props: { preset: Preset; change(value: Preset): void; disa
                     padding: 2,
                     borderRadius: 14,
                     borderWidth: 2,
-                    borderColor: selected() ? C.text : 'transparent',
+                    borderColor: selected() ? theme().colors.text : 'transparent',
                   }}
                 >
                   <View
@@ -149,7 +159,7 @@ function PresetPicker(props: { preset: Preset; change(value: Preset): void; disa
                       height: 20,
                       borderRadius: 10,
                       backgroundColor: avatarPalettes[item().color][1],
-                      borderColor: C.line,
+                      borderColor: theme().colors.line,
                       borderWidth: 1,
                     }}
                   />
@@ -169,6 +179,7 @@ export function BakaAppearancePanel(props: {
   initialState: BakaVisualState;
   close: () => void;
 }) {
+  const theme = () => useResolvedTheme();
   const { work, rootId, close } = props;
   const initial = work.appearance(rootId);
   const name = signal(initial.displayName ?? '');
@@ -250,18 +261,26 @@ export function BakaAppearancePanel(props: {
                 height: 56,
                 alignItems: 'center',
                 justifyContent: 'center',
-                backgroundColor: C.card,
-                borderRadius: radius(12),
+                backgroundColor: theme().surfaces.group.background,
+                borderRadius: resolveThemeNominalRadius(theme(), 12),
               }}
             >
-              <Icon name="image" size={24} color={C.muted} />
+              <Icon
+                name="image"
+                size={24}
+                color={resolveReadableToneForeground(
+                  theme().colors.muted,
+                  theme().surfaces.group.background,
+                  theme(),
+                )}
+              />
             </View>
           }
         >
           {(appearance) => <BakaAvatarView appearance={appearance()} state={state()} size={56} />}
         </If>
         <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-          <Text style={sectionHeaderTextStyle()}>{tr('Display name')}</Text>
+          <Text style={resolveSectionHeaderStyle(theme(), 'sheet')}>{tr('Display name')}</Text>
           <Input
             accessibilityLabel={tr('Display name')}
             value={name()}
@@ -274,12 +293,12 @@ export function BakaAppearancePanel(props: {
             }}
             onSubmit={() => void save()}
             style={modalInputStyle()}
-            focusStyle={{ borderColor: C.accent }}
+            focusStyle={{ borderColor: theme().colors.accent }}
           />
         </View>
       </View>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, paddingEnd: 4 }}>
-        <Text style={{ flex: 1, fontSize: fontSizes.secondary, color: C.text }}>
+        <Text style={{ flex: 1, fontSize: FONT_SIZES.secondary, color: theme().colors.text }}>
           {tr('Show avatar in capsule')}
         </Text>
         <SettingsSwitchControl
@@ -296,21 +315,41 @@ export function BakaAppearancePanel(props: {
         <Each of={slots} key={(slot) => slot.state}>
           {(slot) => {
             const selected = () => state() === slot().state;
+            const slotTextColor = () => {
+              const t = theme();
+              const bg = selected() ? t.colors.raised : t.surfaces.group.background;
+              return resolveReadableToneAcross(
+                selected() ? t.colors.text : t.colors.secondary,
+                [
+                  bg,
+                  resolveOpaqueLayer(t.states.hover, bg),
+                  resolveOpaqueLayer(t.states.press, bg),
+                ],
+                { dark: t.dark, highContrast: t.highContrast },
+              );
+            };
             return (
               <Button
                 accessibilityLabel={slot().label()}
                 selected={selected()}
-                surface="subtle"
+                emphasis="subtle"
                 disabled={!preview()}
                 onPress={() => state.set(slot().state)}
-                style={{ ...segment, justifyContent: 'center', borderRadius: radius(12) }}
-                selectedStyle={{ backgroundColor: C.raised }}
+                style={{
+                  ...segment,
+                  minHeight: 24,
+                  paddingHorizontal: 6,
+                  paddingVertical: 0,
+                  justifyContent: 'center',
+                  borderRadius: resolveThemeNominalRadius(theme(), 12),
+                  ...(selected() ? { backgroundColor: theme().colors.raised } : {}),
+                }}
               >
                 <Text
                   style={{
-                    ...singleLineText,
-                    fontSize: fontSizes.small,
-                    color: selected() ? C.text : C.secondary,
+                    ...SINGLE_LINE_TEXT,
+                    fontSize: FONT_SIZES.small,
+                    color: slotTextColor(),
                   }}
                 >
                   {slot().label()}
@@ -321,34 +360,37 @@ export function BakaAppearancePanel(props: {
         </Each>
       </View>
       <View style={{ gap: 8 }}>
-        <ViewSegmentGroup accessibilityLabel={tr('Appearance')}>
-          <ViewSegment
-            label={tr('Presets')}
-            selected={mode() === 'preset'}
-            disabled={!!pending()}
-            onPress={() => {
-              mode.set('preset');
-              error.set('');
-            }}
-            style={segment}
-          />
-          <ViewSegment
-            label={tr('Custom')}
-            selected={mode() === 'custom'}
-            disabled={!!pending()}
-            onPress={() => {
-              mode.set('custom');
-              error.set('');
-            }}
-            style={segment}
-          />
-        </ViewSegmentGroup>
+        <SegmentedControl
+          fullWidth
+          size="sm"
+          accessibilityLabel={tr('Appearance')}
+          value={mode()}
+          disabled={!!pending()}
+          onChange={(next) => {
+            mode.set(next);
+            error.set('');
+          }}
+          options={[
+            { value: 'preset', label: tr('Presets') },
+            { value: 'custom', label: tr('Custom') },
+          ]}
+          segmentStyle={segment}
+        />
 
         <If
           when={mode() === 'preset'}
           else={
             <View style={{ gap: 2 }}>
-              <Text style={{ fontSize: fontSizes.caption, color: C.secondary }}>
+              <Text
+                style={{
+                  fontSize: FONT_SIZES.caption,
+                  color: resolveReadableToneForeground(
+                    theme().colors.secondary,
+                    theme().surfaces.sheet.background,
+                    theme(),
+                  ),
+                }}
+              >
                 {tr('PNG, JPG, GIF or WebP up to 1 MiB')}
               </Text>
               <Each of={slots} key={(slot) => slot.state}>
@@ -357,6 +399,19 @@ export function BakaAppearancePanel(props: {
                   const image = () => custom()?.[key];
                   const label = () => (key === 'defaultAsset' ? tr('Default') : slot().label());
                   const action = () => (image() ? tr('Replace') : tr('Add'));
+                  const secondaryColor = () => {
+                    const t = theme();
+                    const bg = t.surfaces.sheet.background;
+                    return resolveReadableToneAcross(
+                      t.colors.secondary,
+                      [
+                        bg,
+                        resolveOpaqueLayer(t.states.hover, bg),
+                        resolveOpaqueLayer(t.states.press, bg),
+                      ],
+                      { dark: t.dark, highContrast: t.highContrast },
+                    );
+                  };
                   return (
                     <View
                       style={{
@@ -365,10 +420,11 @@ export function BakaAppearancePanel(props: {
                         gap: 4,
                         height: 36,
                         borderTopWidth: key === 'defaultAsset' ? 0 : 1,
-                        borderTopColor: C.lineSoft,
+                        borderTopColor: theme().colors.lineSoft,
                       }}
                     >
                       <Button
+                        emphasis="quiet"
                         accessibilityLabel={tr('{action} · {name}', {
                           action: action(),
                           name: label(),
@@ -379,37 +435,57 @@ export function BakaAppearancePanel(props: {
                           flex: 1,
                           flexDirection: 'row',
                           height: 35,
+                          minHeight: 35,
                           paddingHorizontal: 8,
+                          paddingVertical: 0,
                           gap: 8,
                           alignItems: 'center',
-                          borderRadius: radius(8),
+                          borderRadius: resolveThemeNominalRadius(theme(), 8),
                         }}
                       >
                         <View
                           style={{
                             width: 24,
                             height: 24,
-                            borderRadius: radius(6),
+                            borderRadius: resolveThemeNominalRadius(theme(), 6),
                             overflow: 'hidden',
                             alignItems: 'center',
                             justifyContent: 'center',
                           }}
                         >
-                          <If when={image()} else={<Icon name="plus" color={C.muted} />}>
+                          <If
+                            when={image()}
+                            else={
+                              <Icon
+                                name="plus"
+                                color={resolveReadableToneForeground(
+                                  theme().colors.muted,
+                                  theme().surfaces.sheet.background,
+                                  theme(),
+                                )}
+                              />
+                            }
+                          >
                             {(src) => <AvatarStillImage src={src()} size={24} />}
                           </If>
                         </View>
-                        <Text style={{ flex: 1, color: C.text, fontSize: fontSizes.secondary }}>
+                        <Text
+                          style={{
+                            flex: 1,
+                            color: theme().colors.text,
+                            fontSize: FONT_SIZES.secondary,
+                          }}
+                        >
                           {label()}
                         </Text>
-                        <Text style={{ color: C.secondary, fontSize: fontSizes.small }}>
+                        <Text style={{ color: secondaryColor(), fontSize: FONT_SIZES.small }}>
                           {action()}
                         </Text>
                       </Button>
                       <View style={{ width: 24 }}>
                         <If when={key !== 'defaultAsset' && !!image()}>
                           <IconButton
-                            compact
+                            size="sm"
                             icon="close"
                             label={tr('Remove {name}', { name: label() })}
                             disabled={!!pending()}
@@ -439,15 +515,25 @@ export function BakaAppearancePanel(props: {
         </If>
       </View>
       <If when={error()}>
-        <Text style={{ color: C.danger, fontSize: fontSizes.small, userSelect: 'text' }}>
+        <Text
+          style={{
+            color: resolveReadableToneForeground(
+              theme().colors.danger,
+              theme().surfaces.sheet.background,
+              theme(),
+            ),
+            fontSize: FONT_SIZES.small,
+            userSelect: 'text',
+          }}
+        >
           {error()}
         </Text>
       </If>
       <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8 }}>
-        <ActionButton label={tr('Cancel')} tone="quiet" disabled={!!pending()} onPress={close} />
-        <ActionButton
+        <Button label={tr('Cancel')} emphasis="quiet" disabled={!!pending()} onPress={close} />
+        <Button
           label={tr('Save')}
-          tone="primary"
+          emphasis="primary"
           disabled={!preview() || !!pending()}
           loading={pending() === 'save'}
           onPress={() => void save()}

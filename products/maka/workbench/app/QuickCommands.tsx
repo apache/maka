@@ -57,16 +57,16 @@ import { createSettingsList } from './settingsList';
 import type { InputRef } from 'nsh';
 import {
   Button,
-  C,
-  lineWidth,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   PILL,
-  quietFocusStyle,
-  radius,
-  selectedRowStyle,
-  stateLayer,
-  fontSizes,
-  fontWeights,
-} from './ui';
+  resolveFocusRingStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveSelectedRowStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 export function realtimeFieldTitle(field: RealtimeShortcutField) {
   if (field === 'typing') return tr('Quick typing');
@@ -244,33 +244,52 @@ export function ShortcutRecorder(props: {
       ),
     );
   });
+  const theme = () => useResolvedTheme();
+  const labelColor = () => {
+    const t = theme();
+    const bg = t.surfaces.group.background;
+    const raw = props.recording || props.shortcut === undefined ? t.colors.muted : t.colors.text;
+    return resolveReadableToneAcross(
+      raw,
+      [
+        bg,
+        resolveOpaqueLayer(t.states.hover, bg),
+        resolveOpaqueLayer(t.states.press, bg),
+        resolveOpaqueLayer(resolveSelectedRowStyle(t, 'group').backgroundColor, bg),
+      ],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
       <Button
+        emphasis="quiet"
         accessibilityLabel={tr('Record shortcut')}
         selected={props.recording}
         onPress={props.start}
         style={{
           minWidth: 120,
           height: 28,
+          minHeight: 28,
           paddingHorizontal: 12,
-          borderRadius: radius(PILL),
-          borderWidth: lineWidth(),
-          borderColor: props.recording ? C.accent : C.line,
+          paddingVertical: 0,
+          borderRadius: resolveThemeNominalRadius(theme(), PILL),
+          borderWidth: theme().geometry.lineWidth,
+          borderColor: props.recording ? theme().colors.accent : theme().colors.line,
           alignItems: 'center',
           justifyContent: 'center',
+          ...(props.recording ? resolveSelectedRowStyle(theme(), 'group') : {}),
         }}
-        selectedStyle={selectedRowStyle()}
       >
         <Text
           style={{
-            fontSize: fontSizes.secondary,
+            fontSize: FONT_SIZES.secondary,
             lineHeight: 18,
             fontWeight:
               props.recording || props.shortcut === undefined
-                ? fontWeights.regular
-                : fontWeights.medium,
-            color: props.recording || props.shortcut === undefined ? C.muted : C.text,
+                ? FONT_WEIGHTS.regular
+                : FONT_WEIGHTS.medium,
+            color: labelColor(),
           }}
         >
           {props.recording
@@ -309,6 +328,7 @@ function CommandRow(props: {
   commands: Commands;
   recording: Signal<string | null>;
 }) {
+  const theme = () => useResolvedTheme();
   const { item, commands } = props;
   let aliasInput: InputRef | undefined;
   const aliasFocused = signal(false);
@@ -365,11 +385,11 @@ function CommandRow(props: {
     <SettingsAnchor id={item.key} onReveal={() => props.list.focus(item.key, true)}>
       <View
         focusable
-        focusVisibleStyle={quietFocusStyle()}
+        focusVisibleStyle={resolveFocusRingStyle(theme())}
         ref={(node) => props.list.row(item.key, node, () => aliasInput?.focus())}
         onFocus={() => props.list.onRowFocus(item.key)}
         style={{
-          backgroundColor: props.list.active() === item.key ? stateLayer('selected') : undefined,
+          backgroundColor: props.list.active() === item.key ? theme().states.selected : undefined,
         }}
       >
         <SettingsRow

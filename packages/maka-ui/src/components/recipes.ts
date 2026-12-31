@@ -2026,4 +2026,120 @@ export function resolveFloatingElevation(theme: ResolvedTheme): string | undefin
   return theme.surfaces.floating.boxShadow ?? undefined;
 }
 
+/**
+ * Keyboard focus treatment for filled/action buttons: an outside accent ring on graphical
+ * surfaces so label contrast on the filled button stays untouched, and a flat actionHover fill
+ * in terminal mode.
+ */
+export function resolveActionFocusStyle(
+  theme: Pick<ResolvedTheme, 'terminal' | 'colors' | 'states'>,
+): {
+  readonly backgroundColor?: string;
+  readonly outlineStyle?: 'solid';
+  readonly outlineWidth?: number;
+  readonly outlineColor?: string;
+  readonly outlineOffset?: number;
+} {
+  if (theme.terminal) {
+    return { backgroundColor: theme.colors.actionHover };
+  }
+  return {
+    outlineStyle: 'solid',
+    outlineWidth: 2,
+    outlineColor: theme.states.focusRing,
+    outlineOffset: 2,
+  };
+}
+
+/**
+ * Optical text style for single-line sidebar and panel header labels.
+ */
+export function resolveSidebarLabelStyle(theme: Pick<ResolvedTheme, 'terminal'>): {
+  readonly fontSize: number;
+  readonly lineHeight: number;
+  transform?: Array<{ translateY: number }>;
+} {
+  if (theme.terminal) {
+    return { fontSize: FONT_SIZES.secondary, lineHeight: 16 };
+  }
+  return {
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: 18,
+    transform: [{ translateY: -0.5 }],
+  };
+}
+
+/**
+ * Canonical input corner radius (flat 0 in terminal mode to prevent cell raster clipping).
+ */
+export function resolveInputBorderRadius(theme: Pick<ResolvedTheme, 'terminal' | 'look'>): number {
+  return theme.terminal ? 0 : lookRadius(theme.look, 8);
+}
+
+/**
+ * Canonical modal/panel title text geometry.
+ */
+export function resolveTitleTextStyle(theme: Pick<ResolvedTheme, 'terminal'>): {
+  readonly fontSize: number;
+  readonly lineHeight: number;
+  readonly letterSpacing: number;
+  readonly fontWeight: '600';
+} {
+  return {
+    fontSize: FONT_SIZES.title,
+    lineHeight: theme.terminal ? 18 : 24,
+    letterSpacing: -0.2,
+    fontWeight: FONT_WEIGHTS.semibold,
+  };
+}
+
+/**
+ * Canonical secondary body/label text geometry (16pt cell line height in terminal mode).
+ */
+export function resolveSecondaryTextStyle(theme: Pick<ResolvedTheme, 'terminal'>): {
+  readonly fontSize: number;
+  readonly lineHeight: number;
+} {
+  return {
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme.terminal ? 16 : 20,
+  };
+}
+
+/**
+ * Canonical square icon slot geometry for compact composer toolbar controls.
+ */
+export function resolveComposerIconSlotStyle(
+  theme: Pick<ResolvedTheme, 'terminal'>,
+  options: { readonly touch?: boolean } = {},
+): {
+  readonly width: number;
+  readonly height: number;
+  readonly flexShrink: 0;
+  readonly alignItems: 'center';
+  readonly justifyContent: 'center';
+} {
+  const size = theme.terminal ? 32 : options.touch ? 34 : 28;
+  return {
+    width: size,
+    height: size,
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+  };
+}
+
+/**
+ * Canonical icon and chevron dimensions for composer toolbar controls across idioms.
+ */
+export function resolveComposerToolbarMetrics(
+  theme: Pick<ResolvedTheme, 'terminal'>,
+  options: { readonly touch?: boolean } = {},
+): { readonly iconSize: number; readonly chevronSize: number } {
+  return {
+    iconSize: theme.terminal ? 16 : options.touch ? 16 : 14,
+    chevronSize: theme.terminal ? 16 : 12,
+  };
+}
+
 export { STATUS_DOT_RADIUS, STATUS_DOT_SIZE, alphaHex };
