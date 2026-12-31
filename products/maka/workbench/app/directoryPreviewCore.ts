@@ -457,7 +457,7 @@ export function createPagedDirectoryDriver<TEntry, TCursor, TPage>(options: {
   createNoAdvanceError(): Error;
   createEndedError(): Error;
   createUnavailableError(reason?: string): Error;
-  onStart(): void;
+  onStart(preserveVisible: boolean): void;
   onIdentity?(identity: string | null): void;
   onInvalidate?(): void;
   onLoaded(snapshot: PagedDirectorySnapshot<TEntry, TCursor>): void;
@@ -645,7 +645,7 @@ export function createPagedDirectoryDriver<TEntry, TCursor, TPage>(options: {
     void pump(read);
   };
 
-  const start = () => {
+  const start = (preserveVisible: boolean) => {
     stop();
     const read: DriverRead<TCursor, TPage> = {
       stream: null,
@@ -661,9 +661,11 @@ export function createPagedDirectoryDriver<TEntry, TCursor, TPage>(options: {
       lastCursor: null,
     };
     current = read;
-    loadedEntries = [];
-    loadedOmitted = false;
-    options.onStart();
+    if (!(preserveVisible && options.invalidationMode === 'preserve-extent')) {
+      loadedEntries = [];
+      loadedOmitted = false;
+    }
+    options.onStart(preserveVisible);
     if (options.watchMode === 'lazy') {
       void pump(read);
       return;
@@ -671,10 +673,10 @@ export function createPagedDirectoryDriver<TEntry, TCursor, TPage>(options: {
     startWatchLoop(read);
   };
 
-  start();
+  start(false);
 
   return {
-    refresh: start,
+    refresh: () => start(true),
     close: stop,
     more() {
       const read = current;

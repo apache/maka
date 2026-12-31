@@ -779,3 +779,146 @@ test('sidebar preserve-extent mode keeps 200 loaded entries across changed event
   assert.equal(latestCount, 200, 'changed after 2 pages loaded must preserve 200-entry extent');
   driver.close();
 });
+
+test('manual refresh() preserves loaded 200-entry extent and visible entries on preserve-extent sidebar directories', async () => {
+  const page1Entries = Array.from({ length: 128 }, (_, i) => ({
+    name: 'f_' + String(i).padStart(3, '0'),
+  }));
+  const page2Entries = Array.from({ length: 72 }, (_, i) => ({
+    name: 'f_' + String(i + 128).padStart(3, '0'),
+  }));
+  const streams = [createEventQueue(), createEventQueue()];
+  let streamIdx = 0;
+  let visibleEntries = [];
+  const startFlags = [];
+  const requestedAfterRefresh = [];
+  let refreshing = false;
+  const driver = createPagedDirectoryDriver({
+    watchMode: 'required',
+    invalidationMode: 'preserve-extent',
+    listPage: async (after) => {
+      if (refreshing) requestedAfterRefresh.push(after?.after ?? null);
+      if (after === null) {
+        return {
+          directoryIdentity: 'id:sidebar',
+          entries: page1Entries,
+          next: { directoryIdentity: 'id:sidebar', after: 'f_127' },
+        };
+      }
+      return {
+        directoryIdentity: 'id:sidebar',
+        entries: page2Entries,
+        next: null,
+      };
+    },
+    openWatch: async () => streams[streamIdx++].handle,
+    entryKey: (e) => e.name,
+    pageIdentity: (p) => p.directoryIdentity,
+    pageEntries: (p) => p.entries,
+    pageNext: (p) => p.next,
+    cursorIdentity: (c) => c.directoryIdentity,
+    sameCursor: (l, r) => l?.after === r?.after,
+    isRetryableError: () => true,
+    createChangedError: () => new Error('changed'),
+    createCursorMismatchError: () => new Error('mismatch'),
+    createNoAdvanceError: () => new Error('no_advance'),
+    createEndedError: () => new Error('ended'),
+    createUnavailableError: () => new Error('unavailable'),
+    onStart: (preserveVisible) => {
+      startFlags.push(preserveVisible);
+      if (!preserveVisible) visibleEntries = [];
+    },
+    onLoaded: (snap) => {
+      visibleEntries = snap.entries;
+    },
+    onLoadingDone: () => {},
+    onError: (e) => {
+      throw e;
+    },
+    sleep: async () => {},
+  });
+
+  streams[0].push({ kind: 'ready', directoryIdentity: 'id:sidebar' });
+  await flushMicrotasks();
+  driver.more();
+  await flushMicrotasks();
+  assert.equal(visibleEntries.length, 200);
+  assert.deepEqual(startFlags, [false]);
+
+  // Manual refresh must keep visible entries while reloading and restore full 200-entry depth.
+  refreshing = true;
+  driver.refresh();
+  assert.deepEqual(startFlags, [false, true]);
+  assert.equal(visibleEntries.length, 200, 'visible entries must not clear during manual refresh');
+  streams[1].push({ kind: 'ready', directoryIdentity: 'id:sidebar' });
+  await flushMicrotasks(16);
+  assert.deepEqual(requestedAfterRefresh, [null, 'f_127']);
+  assert.equal(visibleEntries.length, 200, 'manual refresh must preserve 2-page 200-entry extent');
+  driver.close();
+});
+
+test('manual refresh() on reset-first-page preview keeps parent entries visible until reload so expanded child readers are not torn down', async () => {
+  let visibleEntries = [];
+  const startFlags = [];
+  const cursors = [];
+  const driver = createPagedDirectoryDriver({
+    watchMode: 'lazy',
+    invalidationMode: 'reset-first-page',
+    listPage: async (after) => {
+      cursors.push(after?.after ?? null);
+      if (after === null) {
+        return {
+          directoryIdentity: 'id:ext',
+          entries: [{ name: 'docs' }, { name: 'README.md' }],
+          next: { directoryIdentity: 'id:ext', after: 'README.md' },
+        };
+      }
+      return {
+        directoryIdentity: 'id:ext',
+        entries: [{ name: 'z.txt' }],
+        next: null,
+      };
+    },
+    openWatch: async () => createEventQueue().handle,
+    entryKey: (e) => e.name,
+    pageIdentity: (p) => p.directoryIdentity,
+    pageEntries: (p) => p.entries,
+    pageNext: (p) => p.next,
+    cursorIdentity: (c) => c.directoryIdentity,
+    sameCursor: (l, r) => l?.after === r?.after,
+    isRetryableError: () => true,
+    createChangedError: () => new Error('changed'),
+    createCursorMismatchError: () => new Error('mismatch'),
+    createNoAdvanceError: () => new Error('no_advance'),
+    createEndedError: () => new Error('ended'),
+    createUnavailableError: () => new Error('unavailable'),
+    onStart: (preserveVisible) => {
+      startFlags.push(preserveVisible);
+      if (!preserveVisible) visibleEntries = [];
+    },
+    onLoaded: (snap) => {
+      visibleEntries = snap.entries;
+    },
+    onLoadingDone: () => {},
+    onError: (e) => {
+      throw e;
+    },
+    sleep: async () => {},
+  });
+
+  await flushMicrotasks();
+  driver.more();
+  await flushMicrotasks();
+  assert.equal(visibleEntries.length, 3);
+  cursors.length = 0;
+  driver.refresh();
+  assert.deepEqual(startFlags, [false, true]);
+  assert.equal(visibleEntries.length, 3, 'parent entries stay visible while refreshing');
+  await flushMicrotasks();
+  assert.deepEqual(cursors, [null]);
+  assert.deepEqual(
+    visibleEntries.map((e) => e.name),
+    ['docs', 'README.md'],
+  );
+  driver.close();
+});

@@ -84,10 +84,12 @@ export function watchDirectory(host: Host, sessionId: string, path: WorkspacePat
     createEndedError: () => new UiError('File updates ended. Refresh to reconnect.'),
     createUnavailableError: () =>
       new UiError('The directory changed or is unavailable. Refresh to reopen it.'),
-    onStart() {
+    onStart(preserveVisible) {
       batch(() => {
-        entries.set([]);
-        next.set(null);
+        if (!preserveVisible) {
+          entries.set([]);
+          next.set(null);
+        }
         error.set('');
         loading.set(true);
       });
@@ -165,12 +167,14 @@ export function readPreviewDirectory(host: Host, sessionId: string, path: Previe
     createEndedError: () => new UiError('File updates ended. Refresh to reconnect.'),
     createUnavailableError: () =>
       new UiError('The directory changed or is unavailable. Refresh to reopen it.'),
-    onStart() {
+    onStart(preserveVisible) {
       batch(() => {
-        entries.set([]);
-        next.set(null);
-        identity.set(null);
-        hasOmittedEntries.set(false);
+        if (!preserveVisible) {
+          entries.set([]);
+          next.set(null);
+          identity.set(null);
+          hasOmittedEntries.set(false);
+        }
         errorCode.set(null);
         error.set('');
         loading.set(true);
@@ -202,6 +206,7 @@ export function readPreviewDirectory(host: Host, sessionId: string, path: Previe
       batch(() => {
         entries.set([]);
         next.set(null);
+        identity.set(null);
         hasOmittedEntries.set(false);
         errorCode.set(code);
         error.set(directoryErrorText(reason));
