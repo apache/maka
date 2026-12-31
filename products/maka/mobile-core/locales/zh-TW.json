@@ -1,4 +1,5 @@
 {
+  "Export all connection logs": "匯出所有連線日誌",
   "Last observed stage": "最後記錄到",
   "Logs include computer names, host IDs and real network addresses.": "記錄包含電腦名稱、主機識別碼和真實網路位址。",
   "Only on this iPhone. No upload or backup. Turning off recording keeps existing logs until they expire.": "僅儲存在這部 iPhone，不上傳、不備份。關閉後停止記錄，既有記錄保留至到期。",

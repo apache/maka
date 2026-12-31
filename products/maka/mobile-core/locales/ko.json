@@ -1,4 +1,5 @@
 {
+  "Export all connection logs": "모든 연결 로그 내보내기",
   "Last observed stage": "마지막으로 확인된 단계",
   "Logs include computer names, host IDs and real network addresses.": "로그에는 컴퓨터 이름, 호스트 ID 및 실제 네트워크 주소가 포함됩니다.",
   "Only on this iPhone. No upload or backup. Turning off recording keeps existing logs until they expire.": "이 iPhone에만 저장합니다. 업로드하거나 백업하지 않습니다. 기록을 꺼도 기존 로그는 만료일까지 유지됩니다.",

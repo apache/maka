@@ -1,4 +1,5 @@
 {
+  "Export all connection logs": "すべての接続ログを書き出す",
   "Last observed stage": "最後に記録した段階",
   "Logs include computer names, host IDs and real network addresses.": "ログにはコンピュータ名、ホスト ID、実際のネットワークアドレスが含まれます。",
   "Only on this iPhone. No upload or backup. Turning off recording keeps existing logs until they expire.": "この iPhone にのみ保存し、アップロードやバックアップはしません。記録をオフにしても既存のログは期限まで残ります。",

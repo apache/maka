@@ -1,4 +1,5 @@
 {
+  "Export all connection logs": "Exportar todos los registros de conexión",
   "Last observed stage": "Última etapa observada",
   "Logs include computer names, host IDs and real network addresses.": "Los registros incluyen nombres de equipos, identificadores de host y direcciones de red reales.",
   "Only on this iPhone. No upload or backup. Turning off recording keeps existing logs until they expire.": "Solo en este iPhone. Sin subidas ni copias de seguridad. Al desactivar el registro, los datos se conservan hasta que caduquen.",

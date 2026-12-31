@@ -258,6 +258,26 @@ impl Store {
         Ok(())
     }
 
+    // Snapshot on the writer so retention and clear cannot change files mid-copy.
+    // No log payload or file path crosses the JS bridge.
+    fn export(&mut self) -> io::Result<tempfile::TempDir> {
+        self.prune(now(), 0)?;
+        if self.volumes.is_empty() {
+            return Err(io::Error::other("No connection logs"));
+        }
+        let dir = crate::attachments::export_directory()?;
+        let mut out = fs::File::create(dir.path().join("Maka-Diagnostics.txt"))?;
+        for (index, v) in self.volumes.iter().enumerate() {
+            writeln!(out, "--- Volume {} | {} ---", index + 1, v.first)?;
+            let mut source = fs::File::open(self.dir.join(&v.id))?;
+            if io::copy(&mut source, &mut out)? != v.bytes as u64 {
+                return Err(io::Error::other("Incomplete diagnostic volume"));
+            }
+        }
+        out.sync_data()?;
+        Ok(dir)
+    }
+
     fn read(&self, id: &str) -> io::Result<Vec<Value>> {
         let Some(v) = self.volumes.iter().find(|v| v.id == id) else {
             return Ok(vec![]);
@@ -289,6 +309,7 @@ enum Request {
 }
 
 enum Message {
+    Export(oneshot::Sender<io::Result<tempfile::TempDir>>),
     Record(u64, Value),
     Request(Request, oneshot::Sender<Result<Value, String>>),
 }
@@ -390,6 +411,10 @@ impl Worker {
                         self.notify(json!({"at":at,"stage":event["stage"],"source":event["source"],"outcome":event["outcome"]}));
                     })
                 }
+                Ok(Message::Export(reply)) => {
+                    let _ = reply.send(self.store.export());
+                    continue;
+                }
                 Ok(Message::Request(request, reply)) => {
                     let result = self.request(request, now());
                     // The caller can detach while this command is in the queue.
@@ -442,6 +467,12 @@ impl Recorder {
         {
             log::warn!("Connection diagnostic writer unavailable; event not recorded");
         }
+    }
+
+    pub(super) async fn export(&self) -> Result<tempfile::TempDir, String> {
+        let (tx, rx) = oneshot::channel();
+        self.tx.try_send(Message::Export(tx)).map_err(error)?;
+        rx.await.map_err(error)?.map_err(error)
     }
 
     pub(super) async fn request(&self, data: Value) -> Result<Value, String> {
@@ -517,6 +548,43 @@ mod tests {
         assert!(s.read(&file).unwrap().is_empty());
         s.prune(at + 3600002, 0).unwrap();
         assert!(s.volumes.is_empty());
+    }
+
+    #[test]
+    fn export_preserves_every_volume_above_one_mib_and_rejects_short_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(temp.path().join("logs")).unwrap();
+        let at = now();
+        store
+            .configure(
+                Policy {
+                    enabled: true,
+                    ..Policy::default()
+                },
+                at,
+            )
+            .unwrap();
+        for n in 0..12 {
+            append(&mut store, json!({"name":"x".repeat(100000),"n":n}), at + n).unwrap();
+        }
+        store.configure(Policy::default(), at + 12).unwrap();
+        let dir = store.export().unwrap();
+        let text = fs::read_to_string(dir.path().join("Maka-Diagnostics.txt")).unwrap();
+        assert!(text.len() > nsh_extra::share::MAX_TEXT_BYTES);
+        let records: Vec<_> = text
+            .lines()
+            .filter(|s| !s.starts_with("---"))
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 12);
+        for (n, row) in records.iter().enumerate() {
+            assert_eq!(
+                row,
+                &json!({"name":"x".repeat(100000),"n":n,"at":at+n as u64})
+            );
+        }
+        fs::write(store.dir.join(&store.volumes[1].id), b"short").unwrap();
+        assert!(store.export().is_err());
     }
 
     #[test]

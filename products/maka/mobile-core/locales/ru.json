@@ -1,4 +1,5 @@
 {
+  "Export all connection logs": "Экспортировать все журналы подключений",
   "Last observed stage": "Последний этап",
   "Logs include computer names, host IDs and real network addresses.": "В журнале есть имена компьютеров, идентификаторы хостов и реальные сетевые адреса.",
   "Only on this iPhone. No upload or backup. Turning off recording keeps existing logs until they expire.": "Только на этом iPhone. Без отправки и резервного копирования. После отключения записи журналы хранятся до истечения срока.",

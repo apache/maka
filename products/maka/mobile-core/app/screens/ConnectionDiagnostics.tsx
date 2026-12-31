@@ -403,6 +403,18 @@ export function NetworkLogScreen(props: {
     if (!enabled || (await confirmDisclosure(tr('Record connection logs'), true)))
       configure({ enabled });
   };
+  const exportAll = async () => {
+    if (busy()) return;
+    busy.set(true);
+    try {
+      if (await confirmDisclosure(tr('Export all connection logs')))
+        await iosAttachments.exportDiagnostics();
+    } catch {
+      showToast(tr('Could not export diagnostics.'));
+    } finally {
+      busy.set(false);
+    }
+  };
   const clear = async () => {
     const result = await AlertDialog.show({
       title: tr('Clear all diagnostic records?'),
@@ -496,6 +508,14 @@ export function NetworkLogScreen(props: {
             <If when={volumes().length || index.data()?.fault}>
               <InsetGroup>
                 <GroupRow
+                  title={tr('Export all connection logs')}
+                  disabled={busy() || !volumes().length}
+                  tone="primary"
+                  divider
+                  onPress={() => void exportAll()}
+                />
+                <GroupRow
+                  disabled={busy()}
                   title={tr('Clear all diagnostic records')}
                   tone="destructive"
                   onPress={() => void clear()}
