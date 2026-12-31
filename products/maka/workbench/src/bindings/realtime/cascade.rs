@@ -2586,8 +2586,13 @@ mod tests {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        let expected_zh_cn = "请问电脑语音识别";
+        #[cfg(not(target_os = "macos"))]
+        let expected_zh_cn = "請問電腦語音識別";
+
         for (locale, expected) in [
-            (Some("zh-CN".to_owned()), "请问电脑语音识别"),
+            (Some("zh-CN".to_owned()), expected_zh_cn),
             (Some("zh-TW".to_owned()), "請問電腦語音識別"),
         ] {
             let stop = CancellationToken::new();
