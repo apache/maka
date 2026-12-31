@@ -30,12 +30,11 @@ import {
   formatDateTimeLocalized,
   formatScheduleCaptionLocalized,
   isFinishedStatus,
-  localTimeZone,
   scheduleOutcomeLabelKey,
   scheduleStatusLabelKey,
 } from '../../../workbench/app/automationsCore';
 import { hostQuery } from '../bridge';
-import { currentLocale, tr, type MessageKey } from '../locale';
+import { currentLocale, currentTimeZone, tr, type MessageKey } from '../locale';
 import { automationPages, changeAutomation, automationError } from '../state/automations';
 import { activeHostInfo, hostById } from '../state/hostPool';
 import {
@@ -69,13 +68,13 @@ function translate(key: string, values?: Readonly<Record<string, string | number
   return tr(key as MessageKey, values);
 }
 function dateTime(at: number) {
-  return formatDateTimeLocalized(at, currentLocale());
+  return formatDateTimeLocalized(at, currentLocale(), currentTimeZone());
 }
 function caption(row: AgentScheduledSummary) {
   return formatScheduleCaptionLocalized(
     row.schedule,
     row.timezone,
-    localTimeZone(),
+    currentTimeZone(),
     currentLocale(),
     translate,
   );
