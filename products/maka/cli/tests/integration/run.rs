@@ -107,6 +107,21 @@ impl TestEnv {
     }
 
     pub(super) fn init_root(&mut self, name: &str, base_url: &str, sandbox_mode: &str) -> PathBuf {
+        self.init_root_with(
+            name,
+            base_url,
+            sandbox_mode,
+            ("openai-compatible", "test-model"),
+        )
+    }
+
+    fn init_root_with(
+        &mut self,
+        name: &str,
+        base_url: &str,
+        sandbox_mode: &str,
+        (provider, model): (&str, &str),
+    ) -> PathBuf {
         let root = self.base_dir().join(name);
         self.roots.push(root.clone());
         let settings = serde_json::to_vec(&json!({
@@ -114,13 +129,13 @@ impl TestEnv {
             "connections": [{
                 "slug": "test-gateway",
                 "name": "Test Gateway",
-                "provider": "openai-compatible",
+                "provider": provider,
                 "configuration": { "baseUrl": base_url },
                 "apiKey": "sk-test-run-key",
                 "enabled": true,
-                "enabledModelIds": ["test-model"],
+                "enabledModelIds": [model],
             }],
-            "defaultTarget": { "slug": "test-gateway", "modelId": "test-model" }
+            "defaultTarget": { "slug": "test-gateway", "modelId": model }
         }))
         .unwrap();
         let mut child = self
@@ -571,6 +586,67 @@ async fn run_continues_a_session_started_without_waiting() {
     wait_again.arg("--wait");
     assert_eq!(text_stdout(&run_cli(wait_again, None).await), second);
 
+    wait_for_root_released(&root, Duration::from_secs(10)).await;
+}
+
+#[tokio::test]
+async fn run_continues_a_claude_session_after_agents_md_changes() {
+    let mock = start_mock_ai(|request, _| {
+        let body = &request.raw_body;
+        let replays_old_thinking = body["messages"].to_string().contains("mock-thinking-sig")
+            && body["system"].to_string().contains("Answer briefly.");
+        let drops_old_thinking = body["thinking"]["type"] == "adaptive"
+            && body["thinking"]["block_binding"]["prefix_mismatch_behavior"] == "drop_block"
+            && request.headers["anthropic-beta"].contains("thinking-binding-controls-2026-08-01");
+        if replays_old_thinking && !drops_old_thinking {
+            return TurnPlan::http_error(HttpErrorSpec::new(
+                400,
+                "invalid_request_error",
+                "messages.1.content.0: Invalid `signature` in `thinking` block. \
+                 The block is bound to a different conversation.",
+            ));
+        }
+        let plan = TurnPlan::new().push_reasoning("Considering the request.");
+        let (plan, finish) = if request.last_tool_result().is_some() {
+            (plan.push_text("second reply"), FinishReason::Stop)
+        } else if request.all_text().contains("Second task") {
+            let code = json!({ "code": "text('step');" });
+            let plan = plan.push_tool_call("call_step", "exec", code);
+            (plan, FinishReason::ToolCalls)
+        } else {
+            (plan.push_text("first reply"), FinishReason::Stop)
+        };
+        plan.with_usage(Usage::new(100, 20)).finish(finish)
+    })
+    .await;
+
+    let mut env = TestEnv::new();
+    let root = env.init_root_with(
+        "root-claude",
+        &mock.base_url(),
+        "danger-full-access",
+        ("anthropic", "claude-fable-5-1"),
+    );
+
+    let mut start = env.maka_command();
+    start
+        .args(["run", "--root"])
+        .arg(&root)
+        .arg("--workspace")
+        .arg(&env.workspace)
+        .args(["--no-wait", "First task"]);
+    let receipt = json_stdout(&run_cli(start, None).await);
+    let session = receipt["sessionId"].as_str().expect("session id");
+    let mut wait = session_command(&env, &root, session);
+    wait.arg("--wait");
+    assert_eq!(text_stdout(&run_cli(wait, None).await), "first reply\n");
+
+    std::fs::write(env.workspace.join("AGENTS.md"), "Answer briefly.").unwrap();
+    let mut send = session_command(&env, &root, session);
+    send.arg("Second task");
+    assert_eq!(text_stdout(&run_cli(send, None).await), "second reply\n");
+
+    assert_eq!(mock.request_count(), 4);
     wait_for_root_released(&root, Duration::from_secs(10)).await;
 }
 
