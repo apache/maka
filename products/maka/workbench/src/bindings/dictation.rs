@@ -22,9 +22,11 @@ use recording::Recording;
 
 use super::{ApplicationClient, Client, Owner, execute};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+#[cfg(any(target_os = "macos", windows))]
+use maka_settings_native::dictation::assets::default_voice_assets_dir;
 #[cfg(any(target_os = "macos", windows, test))]
 use maka_settings_native::dictation::{
-    assets::{VoiceAssetManager, WHISPER_BASE_INT8_MODEL_ID, default_voice_assets_dir},
+    assets::{VoiceAssetManager, WHISPER_BASE_INT8_MODEL_ID},
     local_asr::{
         LocalAsrBackendKind, LocalAsrRegistry, LocalWhisperEngine, WhisperAssetPaths,
         inspect_local_asr_readiness, qwen3_asr_model_display_label,
@@ -69,7 +71,7 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", windows))]
 const PCM_CHANNEL_CAPACITY: usize = 1024;
 /// Coalesce queued mic chunks up to 10 seconds (AudioChunk ceiling) so backlogs drain in one shot.
 #[cfg(any(target_os = "macos", windows, test))]
