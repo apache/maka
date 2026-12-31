@@ -737,9 +737,15 @@ function CollapsibleActivity(props: {
   };
   const label = () => (elapsedText() ? `${summaryText()} · ${elapsedText()}` : summaryText());
 
+  const activityInset = () => {
+    const turn = props.history?.bakaTurn;
+    if (turn?.quiet && expanded()) return 0;
+    if (turn?.wake && !turn.wake.last && !expanded()) return 0;
+    return 8;
+  };
   return (
     <If when={visible()}>
-      <View style={{ marginBottom: 8 }}>
+      <View style={{ marginBottom: activityInset() }}>
         <View
           role={canExpand() ? 'button' : undefined}
           accessibilityLabel={label()}
@@ -4513,6 +4519,9 @@ export function ChatScreen(
           ? contextPageHeight(false) + 2 * spacing.hairline
           : pillHeight();
     const transcriptGap = 16;
+    // Keep each wake virtualized. Only the space before a wake belongs to
+    // the group; the header and ordinary messages retain the transcript gap.
+    const listGap = () => (isBaka() && turns().length > 0 ? 0 : transcriptGap);
     const keyboardHeight = () => keyboardFrame().height;
     // The keyboard frame already covers the home indicator; the page's safe area doesn't change.
     const bottomInset = () => keyboardHeight() || insets().bottom;
@@ -5519,7 +5528,7 @@ export function ChatScreen(
         list.scrollToIndex({
           index,
           viewPosition: 1,
-          viewOffset: transcriptTop() - pageHeight() - transcriptGap - anchor.top,
+          viewOffset: transcriptTop() - pageHeight() - listGap() - anchor.top,
           animated,
         });
       } else {
@@ -5723,7 +5732,7 @@ export function ChatScreen(
             // Keep the start gutter stable when the pill hides so reading position doesn't move.
             paddingTop: transcriptLayout().listTop,
             paddingBottom: transcriptBottom() + tailGap(),
-            gap: transcriptGap,
+            gap: listGap(),
           }}
           empty={
             <If
@@ -5774,7 +5783,7 @@ export function ChatScreen(
             </If>
           }
           header={
-            <View style={{ gap: 8 }}>
+            <View style={{ gap: 8, paddingBottom: transcriptGap - listGap() }}>
               <If when={!ctrl.isRoom()}>
                 <ChatRotors
                   style={{ position: 'absolute', width: 0, height: 0 }}
@@ -5987,7 +5996,13 @@ export function ChatScreen(
               return current.kind === 'room' ? null : current;
             };
             return (
-              <View testID={'chat-row:' + index() + ':' + row().key}>
+              <View
+                testID={'chat-row:' + index() + ':' + row().key}
+                style={{
+                  paddingBottom:
+                    isBaka() && turns()[index() + 1]?.wake ? 2 : transcriptGap - listGap(),
+                }}
+              >
                 <If when={searchHit()?.rowKey === row().key || highlighted() === row().key}>
                   <View
                     accessible
