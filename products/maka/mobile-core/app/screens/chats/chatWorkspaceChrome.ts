@@ -42,8 +42,9 @@ export function resolveChatSubtitleLine(input: ChatSubtitleInput): string {
     return input.labels.sideQuestionWithTitle(input.mainChatTitle);
   if (input.side) return input.labels.sideQuestion;
   if (input.isBaka) return input.multiHost ? input.hostName : '';
-  const workspace =
-    input.workspacePath?.split('/').filter(Boolean).pop() || input.labels.defaultWorkspace;
+  const path = input.workspacePath;
+  const separator = path && /^(?:[A-Za-z]:[\\/]|\\\\)/.test(path) ? /[\\/]/ : '/';
+  const workspace = path?.split(separator).filter(Boolean).pop() || input.labels.defaultWorkspace;
   return [input.manualLabel, input.multiHost ? input.hostName : '', workspace]
     .filter(Boolean)
     .join(' · ');
