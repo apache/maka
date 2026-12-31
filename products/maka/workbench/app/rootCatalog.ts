@@ -55,6 +55,7 @@ import {
 } from './scopedRoots';
 import { isObservationCancelled, UiError } from './text';
 import { collectUnread } from './unread';
+import { hiddenInConversations } from './sessionNesting';
 import { workForRoot } from './bakaWorkbench';
 import { mergeBakaChildren } from './conversationGroups';
 
@@ -1247,12 +1248,16 @@ export function createRootCatalog(
       if (read.mirrored || rootId === excluded || !read.window || !read.bakaReady) continue;
       if (!read.root.connected || !read.root.endpoints.includes('agent')) continue;
       if (scopedRoot !== null && rootId !== scopedRoot) continue;
-      const eligible = collectUnread([...read.window.sessions.values()], {
-        isBaka: false,
-        sessionId: read.bakaSessionId ?? null,
-        through: 0,
-        readThrough: 0,
-      }).sessions;
+      const eligible = collectUnread(
+        [...read.window.sessions.values()],
+        {
+          isBaka: false,
+          sessionId: read.bakaSessionId ?? null,
+          through: 0,
+          readThrough: 0,
+        },
+        options?.desktopWorkbench ? workForRoot(rootId)?.native : undefined,
+      ).sessions;
       for (const session of eligible) {
         rows.push({
           ref: { rootId, sessionId: session.id, kind: session.kind },
@@ -1277,11 +1282,11 @@ export function createRootCatalog(
       for (const session of read.groupedSessions.values()) {
         if (
           session.id === bakaSessionId ||
-          (snapshot
-            ? snapshot.native.has(session.id)
-            : bakaSessionId &&
-              (session.parentSessionId === bakaSessionId ||
-                session.ancestorIds?.includes(bakaSessionId)))
+          hiddenInConversations(session, snapshot?.native) ||
+          (!snapshot &&
+            bakaSessionId &&
+            (session.parentSessionId === bakaSessionId ||
+              session.ancestorIds?.includes(bakaSessionId)))
         )
           continue;
         rows.push({

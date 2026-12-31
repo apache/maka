@@ -718,6 +718,10 @@ pub enum RealtimeUpdate {
         output: maka_agent_facts::duplex::Output,
     },
     StopAudio,
+    FcDecision {
+        unit: u64,
+        listen: bool,
+    },
     AwaitPlayout {
         id: String,
         output: maka_agent_facts::duplex::Output,

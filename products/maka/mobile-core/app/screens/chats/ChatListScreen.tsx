@@ -144,6 +144,7 @@ import { interactionBadge, interactionTitle } from '../../approval';
 import { allInboxItems, waitingRoomAgents, hostInboxSync, type InboxItem } from '../../state/inbox';
 import {
   chatTabMembership,
+  isUnreadChat,
   includeRoomAgents,
   roomRemovalPlan,
   type RemovalChoice,
@@ -1248,7 +1249,7 @@ function BakaReadMenu(props: {
 }
 
 function unread(item: ScopedSession) {
-  return !item.session.archived && item.session.hasUnread;
+  return isUnreadChat(item.session);
 }
 
 function projectPreview(items: readonly ScopedSession[], project?: ProjectDisclosure) {

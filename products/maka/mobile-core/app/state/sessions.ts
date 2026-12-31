@@ -83,6 +83,8 @@ import {
   searchConversations,
   catalogWatchGate,
   mergeUnreadRows,
+  isHiddenWorker,
+  isUnreadChat,
   unreadCatalogReady,
   readConfirmation,
   type RemovalChoice,
@@ -603,7 +605,9 @@ export const catalogSessions = computed(() => {
   const bakas = bakasByHost();
   return scopedCatalog().rows.filter(
     ({ rootId, session }) =>
-      bakas[rootId]?.sessionId !== session.id && Boolean(session.archived) === archived,
+      bakas[rootId]?.sessionId !== session.id &&
+      Boolean(session.archived) === archived &&
+      !isHiddenWorker(hostBakaWorkItemForSession(rootId, session.id)),
   );
 });
 
@@ -758,7 +762,8 @@ export function watchUnreadChats(enabled: () => boolean, active: () => boolean) 
           rootId,
           page.items.filter(
             ({ rootId, session }) =>
-              session.hasUnread && !isKnownHostBakaSession(rootId, session.id),
+              isUnreadChat(session) &&
+              !isHiddenWorker(hostBakaWorkItemForSession(rootId, session.id)),
           ),
         );
     }

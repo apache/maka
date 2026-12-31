@@ -1495,3 +1495,102 @@ fn late_realtime_done_cannot_discard_next_turn_tool_continuation() {
         assert_eq!(answer.send, [json!({"type":"response.create"})]);
     }
 }
+
+#[test]
+fn fc_force_before_playout_discards_late_pcm_even_without_a_listen_reply() {
+    let mut fc = MiniCpmOmniFc::default();
+    fc.open(setup()).unwrap();
+    fc.receive(json!({"type":"session.created"})).unwrap();
+    let push = |fc: &mut MiniCpmOmniFc, force_listen| {
+        fc.push_media(Media {
+            force_listen,
+            ..media()
+        })
+        .unwrap()
+    };
+    let delta = |unit, word: &str| json!({"type":"response.spoken.delta","unit_index":unit,"sample_rate":24000,"audio":"AACAPw==","steps":[{"kind":"text","text":word}]});
+    push(&mut fc, false);
+    fc.receive(json!({"type":"response.spoken.delta","unit_index":0,"steps":[{"kind":"text","text":"旧"}]})).unwrap();
+    assert_eq!(push(&mut fc, true).send[0]["input"]["force_listen"], true);
+    push(&mut fc, false);
+    for unit in [0, 1] {
+        assert!(fc.receive(delta(unit, "旧")).unwrap().events.is_empty());
+    }
+    assert!(matches!(
+        fc.receive(delta(2, "新")).unwrap().events.as_slice(),
+        [
+            Event::BakaAudio {
+                output: Output::Fc { unit: 2, .. },
+                ..
+            },
+            Event::Transcript(_)
+        ]
+    ));
+    assert_eq!(
+        fc.receive(json!({"type":"response.spoken.end","unit_index":2,"reason":"turn_eos"}))
+            .unwrap()
+            .events,
+        [Event::ActivityHint(ActivityHint::FcDecision {
+            unit: 2,
+            listen: false
+        })]
+    );
+    assert!(
+        matches!(fc.report_playout(playback(Output::Fc{unit:2,generation:0},Playback::Complete)).events.as_slice(),
+        [Event::Transcript(TranscriptEvent::Finalized{text,interrupted:false,..})] if text=="新")
+    );
+}
+
+#[test]
+fn fc_coalesced_text_needs_the_whole_turns_audio_to_finish() {
+    for cut in [true, false] {
+        let mut fc = MiniCpmOmniFc::default();
+        fc.open(setup()).unwrap();
+        fc.receive(json!({"type":"session.created"})).unwrap();
+        for (unit, word) in ["法国的", "首都是", "巴黎。"].into_iter().enumerate() {
+            fc.push_media(Media {
+                force_listen: false,
+                ..media()
+            })
+            .unwrap();
+            fc.receive(json!({"type":"response.spoken.delta","unit_index":unit,"steps":[{"kind":"text","text":word}]})).unwrap();
+            if unit > 0 {
+                fc.receive(json!({"type":"response.spoken.delta","unit_index":unit,"sample_rate":24000,"audio":"AACAPw=="})).unwrap();
+            }
+            fc.receive(json!({"type":"response.spoken.end","unit_index":unit,"reason":if unit==2{"turn_eos"}else{"slot_eos"}})).unwrap();
+            fc.receive(json!({"type":"response.unit.committed","unit_index":unit}))
+                .unwrap();
+        }
+        let report = |unit, state| {
+            playback(
+                Output::Fc {
+                    generation: 0,
+                    unit,
+                },
+                state,
+            )
+        };
+        assert!(
+            fc.report_playout(report(1, Playback::Complete))
+                .events
+                .is_empty()
+        );
+        let events = fc
+            .report_playout(report(
+                2,
+                if cut {
+                    Playback::Interrupted
+                } else {
+                    Playback::Complete
+                },
+            ))
+            .events;
+        if cut {
+            assert_eq!(events, [Event::StopAudio]);
+        } else {
+            assert!(
+                matches!(events.as_slice(),[Event::Transcript(TranscriptEvent::Finalized{text,interrupted:false,..})] if text=="法国的首都是巴黎。")
+            );
+        }
+    }
+}

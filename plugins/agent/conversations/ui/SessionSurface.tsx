@@ -2813,10 +2813,11 @@ export function createConversationUi(
     (bakaSession()
       ? { isBaka: false, sessionId: bakaSession()!, through: 0, readThrough: 0 }
       : null);
+  const nativeWorkers = () => effectiveFleet()?.bakaWorkbench?.nativeWorkers(host.rootId);
   const unreadSummary = computed<UnreadSummary>(() => {
     const appSessions = notificationSessionsSource();
     const head = resolvedBakaHead();
-    return collectUnread(appSessions ?? browsing.sessions(), head);
+    return collectUnread(appSessions ?? browsing.sessions(), head, nativeWorkers());
   });
   const conversationUnreadSessions = computed(() =>
     unreadSummary().sessions.filter((session) => session.kind !== 'room'),
@@ -2827,16 +2828,6 @@ export function createConversationUi(
       Boolean(side) ||
       (notificationSessionsSource() !== null && notificationBakaHead() !== null),
   );
-  const unreadIds = computed(() => {
-    const ids = new Set<string>();
-    for (const session of conversationUnreadSessions()) {
-      if (!session.archived && session.hasUnread) ids.add(session.id);
-    }
-    for (const session of browsing.sessions()) {
-      if (!session.archived && session.hasUnread) ids.add(session.id);
-    }
-    return ids;
-  });
   const sortByGroup = computed(
     () =>
       platform.idiom !== 'terminal' &&
@@ -2865,6 +2856,7 @@ export function createConversationUi(
       known,
       bakaSession() ?? null,
       stickyBubble(),
+      nativeWorkers(),
     );
   });
   const visibleWorkspaceSessions = computed(() => {
@@ -2882,7 +2874,18 @@ export function createConversationUi(
       bakaSession() ?? null,
       browsing.filter(),
       platform.idiom !== 'terminal',
+      nativeWorkers(),
     );
+  });
+  const unreadIds = computed(() => {
+    const ids = new Set<string>();
+    for (const session of conversationUnreadSessions()) {
+      if (!session.archived && session.hasUnread) ids.add(session.id);
+    }
+    for (const session of visibleWorkspaceSessions()) {
+      if (!session.archived && session.hasUnread) ids.add(session.id);
+    }
+    return ids;
   });
   // Explicit ancestor ids of the selected conversation, resolved once per selection change
   // rather than re-querying on every catalog revision.
@@ -3419,6 +3422,7 @@ export function createConversationUi(
       notificationSessionsRef.set(notificationSessions);
       watchNotifications({
         sessions: notificationSessions,
+        nativeWorkers,
         baka: bakaHead,
         viewing: (id) =>
           viewing(id) || window.sideViewing(id) || (shell()?.roomViewing?.(id) ?? false),
@@ -4000,11 +4004,7 @@ export function createConversationUi(
     removingProject.set(true);
     void (async () => {
       try {
-        const active = await listActiveGroupSessions(
-          host,
-          target,
-          effectiveFleet()?.bakaWorkbench?.nativeWorkers(host.rootId),
-        );
+        const active = await listActiveGroupSessions(host, target, nativeWorkers());
         if (!alive) return;
         if (active.length > 0) {
           openLocalOverlay(() => ({
@@ -6341,7 +6341,7 @@ export function createConversationUi(
                     <ProjectRemoveDialog
                       target={current.target}
                       initialSessions={current.initialSessions}
-                      nativeWorkers={effectiveFleet()?.bakaWorkbench?.nativeWorkers(host.rootId)}
+                      nativeWorkers={nativeWorkers()}
                       blocked={() => connectionLost() || recovering()}
                       archiveSession={async (session) => {
                         await performSessionAction(control, { kind: 'archive', session });

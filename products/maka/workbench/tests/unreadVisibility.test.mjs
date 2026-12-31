@@ -23,12 +23,14 @@ import {
   browserOrder,
   desktopSidebarGroups,
   mergeUnreadSessions,
+  selectBubbledChildren,
   projectSessionLimit,
   projectUnreadSessions,
   withinLimit,
 } from '../app/conversationGroups.ts';
 import { collectUnread, filterNotificationSessions } from '../app/unread.ts';
 import { workspaceSessions } from '../app/sessionNesting.ts';
+import { indexWorkMembers } from '../app/bakaWorkbenchCore.ts';
 
 function makeProject(id, name = id) {
   return { reference: { id }, archived: false, name };
@@ -71,6 +73,73 @@ test('room agents stay reachable in Needs you without adding chats or unread bad
   const unread = collectUnread(sessions, null);
   assert.equal(unread.count, 3);
   assert.deepEqual(ids(unread.sessions), ['pinned', 'existing', 'revoked']);
+});
+
+test('only waiting room members notify while hidden chats stay out of badges and projects', () => {
+  const baka = { isBaka: true, sessionId: 'baka', through: 1, readThrough: 1 };
+  const workers = indexWorkMembers({
+    items: [
+      {
+        mode: 'delegated',
+        members: [{ rootId: 'local', sessionId: 'remote-worker', adopted: false, archived: false }],
+      },
+    ],
+  }).native.get('local');
+  const chat = makeSession('chat');
+  const room = makeSession('room', { kind: 'room', unreadCount: 2 });
+  const member = makeSession('member', {
+    homeRoom: { kind: 'local', roomSessionId: 'room' },
+    activity: 'idle',
+  });
+  const worker = makeSession('remote-worker', { activity: 'idle' });
+  const incoming = [member, worker, room, chat].map((session) => ({
+    ...session,
+    hasUnread: true,
+    tailMessageId: 'new',
+  }));
+  for (const activity of ['idle', 'working', 'waiting']) {
+    const hidden = incoming.slice(0, 2).map((row) => ({ ...row, activity }));
+    assert.equal(collectUnread(hidden, baka, workers).count, 0);
+    assert.deepEqual(
+      filterNotificationSessions(hidden, 'baka', workers).map((s) => s.id),
+      activity === 'waiting' ? ['member'] : [],
+    );
+  }
+  const summary = collectUnread(incoming, baka, workers);
+  assert.equal(summary.count, 2);
+  assert.deepEqual(
+    summary.sessions.map((s) => s.id),
+    ['room', 'chat'],
+  );
+  assert.equal(summary.sessions[0].unreadCount, 2);
+  assert.deepEqual(
+    filterNotificationSessions(incoming, 'baka', workers).map((s) => s.id),
+    ['room', 'chat'],
+  );
+  const bubbles = selectBubbledChildren(
+    [{ ...incoming[1], parentSessionId: 'chat', activity: 'waiting' }],
+    [chat],
+    'baka',
+    null,
+    workers,
+  );
+  const rows = workspaceSessions(
+    mergeUnreadSessions([chat], summary.sessions, bubbles),
+    'baka',
+    'all',
+    true,
+    workers,
+  );
+  const [project] = desktopSidebarGroups(rows, [makeProject('proj-1')], bubbles, {
+    mode: 'project',
+    withEmpty: false,
+    attachBubbles: true,
+  });
+  assert.deepEqual(project.sessions, ['chat']);
+  assert.deepEqual(
+    projectUnreadSessions(project, rows).map((s) => s.id),
+    ['chat'],
+  );
 });
 
 test('collectUnread aligns badge count with non-archived sessions and Baka outbox', () => {

@@ -369,6 +369,9 @@ async fn run(
                     });
                     Event::StopAudio
                 }
+                Update::FcDecision { unit, listen } => {
+                    Event::ActivityHint(ActivityHint::FcDecision { unit, listen })
+                }
                 Update::AwaitPlayout { id, output } => {
                     Event::ActivityHint(ActivityHint::AwaitPlayout { id, output })
                 }
