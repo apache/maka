@@ -74,6 +74,45 @@ pub const QWEN3_0_6B_MODEL_ID: &str = "qwen3-0.6b-q4km";
 pub const QWEN3_1_7B_MODEL_ID: &str = "qwen3-1.7b-q4km";
 pub const QWEN3_4B_MODEL_ID: &str = "qwen3-4b-q4km";
 
+/// Reasoning / thinking levels supported by curated Qwen3 built-in local models.
+///
+/// `ThinkingLevel::Off` remains the default for sub-second low-latency chat and
+/// dictation polishing; selecting `Low`, `Medium`, or `High` enables Qwen3's
+/// native `<think>...</think>` reasoning scratchpad with a bounded token budget.
+pub const SUPPORTED_THINKING_LEVELS: &[ThinkingLevel] = &[
+    ThinkingLevel::Off,
+    ThinkingLevel::Low,
+    ThinkingLevel::Medium,
+    ThinkingLevel::High,
+];
+pub const DEFAULT_THINKING_LEVEL: ThinkingLevel = ThinkingLevel::Off;
+
+/// Canonical effort identifier serialized under `provider_options.builtinLocal.thinkingLevel`.
+pub const fn thinking_level_wire_str(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Off => "none",
+        ThinkingLevel::Minimal => "minimal",
+        ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High => "high",
+        ThinkingLevel::Xhigh => "xhigh",
+        ThinkingLevel::Max => "max",
+        ThinkingLevel::Ultra => "ultra",
+    }
+}
+
+/// Soft upper bound on generated Qwen3 `<think>...</think>` reasoning tokens
+/// for each enabled thinking level so bounded local completions still leave
+/// headroom for the visible final answer.
+pub const fn max_thinking_tokens_for_level(level: ThinkingLevel) -> Option<u64> {
+    match level {
+        ThinkingLevel::Low => Some(256),
+        ThinkingLevel::Medium => Some(1_024),
+        ThinkingLevel::High => Some(2_048),
+        _ => None,
+    }
+}
+
 pub const BUILTIN_LOCAL_MODELS: &[BuiltinLocalModelEntry] = &[
     BuiltinLocalModelEntry {
         id: QWEN3_0_6B_MODEL_ID,
@@ -202,11 +241,11 @@ pub fn builtin_local_model_info(entry: &BuiltinLocalModelEntry) -> ModelInfo {
         context_window: Some(entry.context_window),
         input_limit: Some(entry.context_window.saturating_sub(entry.max_output_tokens)),
         max_output_tokens: Some(entry.max_output_tokens),
-        supports_reasoning_summary: Some(false),
+        supports_reasoning_summary: Some(true),
         capabilities: Some(ModelCapabilities {
             chat: Some(true),
             vision: Some(false),
-            reasoning: Some(false),
+            reasoning: Some(true),
             function_calling: Some(false),
             parallel_tool_calls: Some(false),
             web_search: Some(false),
@@ -217,7 +256,8 @@ pub fn builtin_local_model_info(entry: &BuiltinLocalModelEntry) -> ModelInfo {
             input: vec![ModelModality::Text],
             output: vec![ModelModality::Text],
         }),
-        thinking_levels: Some(vec![ThinkingLevel::Off]),
+        thinking_levels: Some(SUPPORTED_THINKING_LEVELS.to_vec()),
+        default_thinking_level: Some(DEFAULT_THINKING_LEVEL),
         ..ModelInfo::default()
     }
 }
@@ -287,7 +327,49 @@ impl Provider for BuiltinLocal {
                 .filter(|v| !v.is_empty())
                 .unwrap_or(BASE_URL)
                 .to_owned();
-            let thinking_levels = vec![ThinkingLevel::Off];
+            let thinking_levels = request
+                .overrides
+                .as_ref()
+                .and_then(|o| o.thinking_levels.clone())
+                .map(|levels| {
+                    levels
+                        .into_iter()
+                        .filter(|level| SUPPORTED_THINKING_LEVELS.contains(level))
+                        .collect::<Vec<_>>()
+                })
+                .filter(|levels| !levels.is_empty())
+                .unwrap_or_else(|| SUPPORTED_THINKING_LEVELS.to_vec());
+            let default_thinking_level = request
+                .overrides
+                .as_ref()
+                .and_then(|o| o.default_thinking_level)
+                .or_else(|| {
+                    info.default_thinking_level
+                        .filter(|level| thinking_levels.contains(level))
+                })
+                .unwrap_or_else(|| {
+                    thinking_levels
+                        .first()
+                        .copied()
+                        .unwrap_or(DEFAULT_THINKING_LEVEL)
+                });
+            let effective_level = request.thinking_level.unwrap_or(default_thinking_level);
+            if !thinking_levels.contains(&effective_level) {
+                return Err(Error::UnsupportedThinkingLevel);
+            }
+            let disable_thinking = effective_level == ThinkingLevel::Off;
+            let mut builtin_options = serde_json::Map::new();
+            builtin_options.insert("disableThinking".into(), json!(disable_thinking));
+            builtin_options.insert(
+                "thinkingLevel".into(),
+                json!(thinking_level_wire_str(effective_level)),
+            );
+            if let Some(budget) = max_thinking_tokens_for_level(effective_level) {
+                builtin_options.insert("maxThinkingTokens".into(), json!(budget));
+            }
+            let mut provider_options = serde_json::Map::new();
+            provider_options.insert("builtinLocal".into(), Value::Object(builtin_options));
+
             let main_output_limit = request
                 .overrides
                 .as_ref()
@@ -303,11 +385,7 @@ impl Provider for BuiltinLocal {
                 base_url,
                 info,
                 thinking_levels,
-                provider_options: json!({
-                    "builtinLocal": {
-                        "disableThinking": true
-                    }
-                }),
+                provider_options: Value::Object(provider_options),
                 main_output_limit,
                 request_compression: RequestCompression::None,
                 media_transport:
@@ -392,5 +470,142 @@ mod tests {
         assert!(!is_recommended_for_dictation_polish("balanced", false));
         assert!(!is_recommended_for_dictation_polish("quality", false));
         assert!(!is_recommended_for_dictation_polish("unknown", false));
+    }
+
+    #[test]
+    fn model_info_advertises_qwen3_thinking_levels_with_off_default() {
+        for entry in BUILTIN_LOCAL_MODELS {
+            let info = builtin_local_model_info(entry);
+            assert_eq!(info.supports_reasoning_summary, Some(true));
+            assert_eq!(
+                info.capabilities.as_ref().and_then(|c| c.reasoning),
+                Some(true)
+            );
+            assert_eq!(
+                info.thinking_levels.as_deref(),
+                Some(SUPPORTED_THINKING_LEVELS)
+            );
+            assert_eq!(info.default_thinking_level, Some(ThinkingLevel::Off));
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_wires_thinking_level_and_keeps_off_default_and_explicit_override() {
+        let provider = BuiltinLocal;
+        let conn = Connection {
+            id: CONNECTION_ID.into(),
+            revision: 1,
+            configuration: json!({}),
+        };
+        let model_info = builtin_local_model_info(&BUILTIN_LOCAL_MODELS[0]);
+
+        // Default (no thinking_level requested) stays Off for low latency.
+        let default_resolved = provider
+            .resolve(Resolve {
+                service_tier: None,
+                connection: conn.clone(),
+                model: model_info.clone(),
+                overrides: None,
+                thinking_level: None,
+            })
+            .await
+            .expect("default resolve");
+        assert_eq!(default_resolved.thinking_levels, SUPPORTED_THINKING_LEVELS);
+        assert_eq!(
+            default_resolved.provider_options["builtinLocal"]["disableThinking"],
+            json!(true)
+        );
+        assert_eq!(
+            default_resolved.provider_options["builtinLocal"]["thinkingLevel"],
+            json!("none")
+        );
+        assert!(
+            default_resolved.provider_options["builtinLocal"]
+                .get("maxThinkingTokens")
+                .is_none()
+        );
+
+        // Explicit Medium enables thinking with bounded reasoning budget.
+        let medium_resolved = provider
+            .resolve(Resolve {
+                service_tier: None,
+                connection: conn.clone(),
+                model: model_info.clone(),
+                overrides: None,
+                thinking_level: Some(ThinkingLevel::Medium),
+            })
+            .await
+            .expect("medium resolve");
+        assert_eq!(
+            medium_resolved.provider_options["builtinLocal"]["disableThinking"],
+            json!(false)
+        );
+        assert_eq!(
+            medium_resolved.provider_options["builtinLocal"]["thinkingLevel"],
+            json!("medium")
+        );
+        assert_eq!(
+            medium_resolved.provider_options["builtinLocal"]["maxThinkingTokens"],
+            json!(1_024)
+        );
+
+        // Explicit Off (e.g. dictation polish SampleThinking::Least) overrides a connection default of High.
+        let override_high = maka_agent_facts::configuration::ModelOverride {
+            default_thinking_level: Some(ThinkingLevel::High),
+            ..Default::default()
+        };
+        let inherited_high = provider
+            .resolve(Resolve {
+                service_tier: None,
+                connection: conn.clone(),
+                model: model_info.clone(),
+                overrides: Some(override_high.clone()),
+                thinking_level: None,
+            })
+            .await
+            .expect("inherited high resolve");
+        assert_eq!(
+            inherited_high.provider_options["builtinLocal"]["disableThinking"],
+            json!(false)
+        );
+        assert_eq!(
+            inherited_high.provider_options["builtinLocal"]["thinkingLevel"],
+            json!("high")
+        );
+        assert_eq!(
+            inherited_high.provider_options["builtinLocal"]["maxThinkingTokens"],
+            json!(2_048)
+        );
+
+        let forced_off = provider
+            .resolve(Resolve {
+                service_tier: None,
+                connection: conn.clone(),
+                model: model_info.clone(),
+                overrides: Some(override_high),
+                thinking_level: Some(ThinkingLevel::Off),
+            })
+            .await
+            .expect("forced off resolve");
+        assert_eq!(
+            forced_off.provider_options["builtinLocal"]["disableThinking"],
+            json!(true)
+        );
+        assert_eq!(
+            forced_off.provider_options["builtinLocal"]["thinkingLevel"],
+            json!("none")
+        );
+
+        // Unsupported thinking level is explicitly rejected.
+        let unsupported = provider
+            .resolve(Resolve {
+                service_tier: None,
+                connection: conn,
+                model: model_info,
+                overrides: None,
+                thinking_level: Some(ThinkingLevel::Xhigh),
+            })
+            .await;
+        assert!(matches!(unsupported, Err(Error::UnsupportedThinkingLevel)));
     }
 }

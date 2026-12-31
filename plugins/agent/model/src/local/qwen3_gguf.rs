@@ -29,7 +29,8 @@
 
 use super::LocalAccelerationMode;
 use super::tokenizer::{
-    ChatMessage, EncodedChatPrompt, GgufBpeTokenizer, ThinkBlockFilter, Utf8StreamDecoder,
+    ChatMessage, EncodedChatPrompt, GgufBpeTokenizer, LocalStreamDelta, ThinkStreamParser,
+    Utf8StreamDecoder,
 };
 use candle_core::quantized::{GgmlDType, QMatMul, ggml_file, gguf_file};
 use candle_core::{D, DType, Device, Module, Tensor};
@@ -38,10 +39,26 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 const PREFILL_CHUNK_SIZE: usize = 512;
 const KV_CACHE_GROW_CHUNK: usize = 256;
+/// Default memory ceiling (512 MiB) for retained prefix KV cache buffers per
+/// loaded model so multi-turn chats and voice turns stay warm without pinning
+/// gigabytes of VRAM/RAM while idle.
+pub const DEFAULT_PREFIX_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
+/// Up to 2 LRU prefix slots coexist within `max_bytes` so an interleaved
+/// dictation polish request does not immediately thrash an active chat prefix.
+const MAX_PREFIX_CACHE_SLOTS: usize = 2;
+/// Minimum exact token prefix required before checking out a cached KV slot.
+///
+/// ChatML prompts with unrelated system instructions still share the 3-token
+/// header `<|im_start|>system\n`; requiring at least 4 matching tokens prevents
+/// an unrelated prompt (e.g. dictation polish) from stealing a long chat prefix
+/// slot just to reuse 3 header tokens.
+const MIN_PREFIX_REUSE_TOKENS: usize = 4;
 
 /// Incremental slice-backed KV cache whose allocated capacity is strictly capped
 /// at `hard_max_seq_len = min(prompt_len + max_new_tokens, context_length)`.
@@ -91,9 +108,91 @@ impl BoundedKvCache {
         self.capacity
     }
 
-    #[cfg(test)]
+    pub(crate) fn current_seq_len(&self) -> usize {
+        self.current_seq_len
+    }
+
     pub(crate) fn hard_max_seq_len(&self) -> usize {
         self.hard_max_seq_len
+    }
+
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        let tensor_bytes = |t: &Tensor| t.elem_count().saturating_mul(t.dtype().size_in_bytes());
+        self.k
+            .as_ref()
+            .map_or(0, tensor_bytes)
+            .saturating_add(self.v.as_ref().map_or(0, tensor_bytes))
+    }
+
+    /// Re-arm this KV cache for an incoming prompt that shares an exact
+    /// `reuse_len` token prefix, truncating any diverged tail in O(1) and
+    /// updating `hard_max_seq_len` for the new turn's budget.
+    pub(crate) fn prepare_for_reuse(
+        &mut self,
+        reuse_len: usize,
+        prompt_len: usize,
+        max_new_tokens: usize,
+        context_length: usize,
+    ) -> candle_core::Result<()> {
+        if reuse_len > self.current_seq_len {
+            candle_core::bail!(
+                "KV cache reuse length ({reuse_len}) exceeds populated length ({})",
+                self.current_seq_len
+            );
+        }
+        if reuse_len > 0 {
+            let (Some(k_buf), Some(v_buf)) = (&self.k, &self.v) else {
+                candle_core::bail!("KV cache missing backing tensors for reuse_len={reuse_len}");
+            };
+            let k_cap = k_buf.dim(self.dim)?;
+            let v_cap = v_buf.dim(self.dim)?;
+            if k_cap < reuse_len || v_cap < reuse_len || k_cap != v_cap {
+                candle_core::bail!(
+                    "KV cache backing capacity mismatch (k={k_cap}, v={v_cap}, reuse={reuse_len})"
+                );
+            }
+            self.capacity = k_cap;
+        }
+        self.current_seq_len = reuse_len;
+        self.hard_max_seq_len = prompt_len
+            .saturating_add(max_new_tokens)
+            .min(context_length)
+            .max(reuse_len)
+            .max(1);
+        Ok(())
+    }
+
+    /// Shrink the backing K/V storage to exact `retain_len` slots (releasing
+    /// excess capacity back to the allocator / Metal heap).
+    pub(crate) fn compact(&mut self, retain_len: usize) -> candle_core::Result<()> {
+        if retain_len == 0 {
+            self.k = None;
+            self.v = None;
+            self.current_seq_len = 0;
+            self.capacity = 0;
+            self.hard_max_seq_len = 1;
+            return Ok(());
+        }
+        if retain_len > self.current_seq_len {
+            candle_core::bail!(
+                "KV cache compact length ({retain_len}) exceeds populated length ({})",
+                self.current_seq_len
+            );
+        }
+        if let (Some(k_buf), Some(v_buf)) = (&self.k, &self.v) {
+            let k_shrunk = k_buf.narrow(self.dim, 0, retain_len)?.contiguous()?;
+            let v_shrunk = v_buf.narrow(self.dim, 0, retain_len)?.contiguous()?;
+            self.k = Some(k_shrunk);
+            self.v = Some(v_shrunk);
+            self.current_seq_len = retain_len;
+            self.capacity = retain_len;
+            self.hard_max_seq_len = retain_len.max(1);
+        } else {
+            self.current_seq_len = 0;
+            self.capacity = 0;
+            self.hard_max_seq_len = 1;
+        }
+        Ok(())
     }
 
     pub(crate) fn append(
@@ -176,6 +275,11 @@ pub struct Qwen3Config {
 pub struct GenerationOptions {
     pub max_new_tokens: usize,
     pub disable_thinking: bool,
+    /// Optional soft upper bound on generated `<think>...</think>` reasoning
+    /// tokens when `disable_thinking == false`. Once reached, the runtime
+    /// closes the thinking block so remaining `max_new_tokens` produce the
+    /// final visible answer.
+    pub max_thinking_tokens: Option<usize>,
     pub repeat_penalty: f32,
     pub repeat_last_n: usize,
 }
@@ -185,6 +289,7 @@ impl Default for GenerationOptions {
         Self {
             max_new_tokens: 1024,
             disable_thinking: true,
+            max_thinking_tokens: None,
             repeat_penalty: 1.08,
             repeat_last_n: 64,
         }
@@ -201,8 +306,62 @@ pub enum GenerationStopReason {
 #[derive(Clone, Debug)]
 pub struct GenerationSummary {
     pub input_tokens: u64,
+    /// Prompt tokens served directly from the model's warm prefix KV cache
+    /// without re-running prefill forward passes.
+    pub cached_input_tokens: u64,
     pub output_tokens: u64,
+    /// Generated tokens produced inside Qwen3 `<think>...</think>` reasoning
+    /// blocks (subset of `output_tokens`).
+    pub reasoning_tokens: u64,
     pub stop_reason: GenerationStopReason,
+}
+
+/// Snapshot of a loaded model's warm prefix KV cache occupancy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrefixCacheStats {
+    pub entries: usize,
+    pub total_tokens: usize,
+    pub allocated_bytes: usize,
+}
+
+struct PrefixKvCacheEntry {
+    tokens: Vec<u32>,
+    kv_caches: Vec<BoundedKvCache>,
+    last_used: Instant,
+}
+
+impl PrefixKvCacheEntry {
+    fn allocated_bytes(&self) -> usize {
+        self.kv_caches
+            .iter()
+            .map(BoundedKvCache::allocated_bytes)
+            .sum()
+    }
+}
+
+struct PrefixKvCachePool {
+    entries: Vec<PrefixKvCacheEntry>,
+    max_bytes: usize,
+}
+
+impl PrefixKvCachePool {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            max_bytes,
+        }
+    }
+
+    fn total_allocated_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .map(PrefixKvCacheEntry::allocated_bytes)
+            .sum()
+    }
+}
+
+fn longest_common_prefix(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
 /// On-demand row-wise quantized embedding lookup directly from the GGUF file.
@@ -535,6 +694,7 @@ pub struct LoadedQwen3Model {
     output_norm: RmsNorm,
     lm_head: QMatMul,
     inv_freq: Vec<f64>,
+    prefix_cache: Mutex<PrefixKvCachePool>,
 }
 
 impl LoadedQwen3Model {
@@ -618,10 +778,203 @@ impl LoadedQwen3Model {
             output_norm,
             lm_head,
             inv_freq,
+            prefix_cache: Mutex::new(PrefixKvCachePool::new(DEFAULT_PREFIX_CACHE_MAX_BYTES)),
         })
     }
 
-    /// Run streaming causal generation with per-request KV cache and cancellation.
+    /// Release all retained prefix KV cache buffers immediately (dropping
+    /// tensors strictly outside the mutex).
+    pub fn clear_prefix_cache(&self) {
+        let evicted = {
+            let mut pool = self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut pool.entries)
+        };
+        drop(evicted);
+    }
+
+    /// Inspect current warm prefix KV cache occupancy.
+    pub fn prefix_cache_stats(&self) -> PrefixCacheStats {
+        let pool = self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner());
+        PrefixCacheStats {
+            entries: pool.entries.len(),
+            total_tokens: pool.entries.iter().map(|e| e.tokens.len()).sum(),
+            allocated_bytes: pool.total_allocated_bytes(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_prefix_cache_max_bytes(&self, max_bytes: usize) {
+        let evicted = {
+            let mut pool = self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner());
+            pool.max_bytes = max_bytes;
+            if max_bytes == 0 {
+                std::mem::take(&mut pool.entries)
+            } else {
+                Vec::new()
+            }
+        };
+        drop(evicted);
+    }
+
+    fn estimated_kv_bytes_per_token(&self) -> usize {
+        self.config
+            .num_layers
+            .saturating_mul(2)
+            .saturating_mul(self.config.num_kv_heads)
+            .saturating_mul(self.config.head_dim)
+            .saturating_mul(DType::F32.size_in_bytes())
+            .max(1)
+    }
+
+    fn fresh_kv_caches(&self, prompt_len: usize, max_new_tokens: usize) -> Vec<BoundedKvCache> {
+        (0..self.config.num_layers)
+            .map(|_| BoundedKvCache::new(2, prompt_len, max_new_tokens, self.config.context_length))
+            .collect()
+    }
+
+    /// Take exclusive ownership of the best matching cached prefix KV cache (if
+    /// any) and arm it for `prompt_tokens`, leaving at least 1 uncached token
+    /// so exact `last_logits` are always produced without caching logits.
+    fn checkout_prefix_cache(
+        &self,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+    ) -> (Vec<BoundedKvCache>, usize) {
+        let max_reuse = prompt_tokens.len().saturating_sub(1);
+        if max_reuse == 0 {
+            return (self.fresh_kv_caches(prompt_tokens.len(), max_new_tokens), 0);
+        }
+
+        let candidate = {
+            let mut pool = self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let best = pool
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, entry)| {
+                    let common = longest_common_prefix(&entry.tokens, prompt_tokens).min(max_reuse);
+                    (common >= MIN_PREFIX_REUSE_TOKENS).then_some((idx, common))
+                })
+                .max_by_key(|&(_, common)| common);
+            best.map(|(idx, reuse_len)| (pool.entries.swap_remove(idx), reuse_len))
+        };
+
+        let Some((mut entry, reuse_len)) = candidate else {
+            return (self.fresh_kv_caches(prompt_tokens.len(), max_new_tokens), 0);
+        };
+
+        let valid_shape = entry.kv_caches.len() == self.config.num_layers
+            && reuse_len <= self.config.context_length
+            && entry
+                .kv_caches
+                .iter()
+                .all(|kv| kv.current_seq_len() == entry.tokens.len());
+
+        if !valid_shape {
+            drop(entry);
+            return (self.fresh_kv_caches(prompt_tokens.len(), max_new_tokens), 0);
+        }
+
+        for kv in &mut entry.kv_caches {
+            if kv
+                .prepare_for_reuse(
+                    reuse_len,
+                    prompt_tokens.len(),
+                    max_new_tokens,
+                    self.config.context_length,
+                )
+                .is_err()
+            {
+                drop(entry);
+                return (self.fresh_kv_caches(prompt_tokens.len(), max_new_tokens), 0);
+            }
+        }
+
+        (entry.kv_caches, reuse_len)
+    }
+
+    /// Return a clean, layer-synchronized KV cache to the prefix pool subject
+    /// to `max_bytes` compaction and LRU slot limits, dropping any evicted
+    /// tensors strictly outside the mutex.
+    fn checkin_prefix_cache(
+        &self,
+        mut executed_tokens: Vec<u32>,
+        mut kv_caches: Vec<BoundedKvCache>,
+    ) {
+        if executed_tokens.is_empty()
+            || kv_caches.len() != self.config.num_layers
+            || kv_caches
+                .iter()
+                .any(|kv| kv.current_seq_len() != executed_tokens.len())
+        {
+            return;
+        }
+
+        let max_bytes = {
+            let pool = self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner());
+            pool.max_bytes
+        };
+        if max_bytes == 0 {
+            return;
+        }
+
+        let mut entry_bytes: usize = kv_caches.iter().map(BoundedKvCache::allocated_bytes).sum();
+        if entry_bytes > max_bytes {
+            let bytes_per_token = self.estimated_kv_bytes_per_token();
+            let max_tokens = max_bytes / bytes_per_token;
+            if max_tokens == 0 {
+                return;
+            }
+            let retain_len = executed_tokens.len().min(max_tokens);
+            if retain_len == 0 {
+                return;
+            }
+            for kv in &mut kv_caches {
+                if kv.compact(retain_len).is_err() {
+                    return;
+                }
+            }
+            executed_tokens.truncate(retain_len);
+            entry_bytes = kv_caches.iter().map(BoundedKvCache::allocated_bytes).sum();
+            if entry_bytes > max_bytes {
+                return;
+            }
+        }
+
+        let new_entry = PrefixKvCacheEntry {
+            tokens: executed_tokens,
+            kv_caches,
+            last_used: Instant::now(),
+        };
+
+        let evicted = {
+            let mut pool = self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.max_bytes == 0 || entry_bytes > pool.max_bytes {
+                vec![new_entry]
+            } else {
+                let mut evicted = Vec::new();
+                pool.entries.push(new_entry);
+                while pool.entries.len() > MAX_PREFIX_CACHE_SLOTS
+                    || (pool.entries.len() > 1 && pool.total_allocated_bytes() > pool.max_bytes)
+                {
+                    if let Some((oldest_idx, _)) = pool
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, entry)| entry.last_used)
+                    {
+                        evicted.push(pool.entries.swap_remove(oldest_idx));
+                    } else {
+                        break;
+                    }
+                }
+                evicted
+            }
+        };
+        drop(evicted);
+    }
+
+    /// Run streaming causal generation emitting visible text deltas only.
     pub fn generate_chat_stream<F>(
         &self,
         messages: &[ChatMessage],
@@ -632,10 +985,31 @@ impl LoadedQwen3Model {
     where
         F: FnMut(&str) -> Result<(), String>,
     {
+        self.generate_chat_stream_events(messages, options, cancel, |delta| match delta {
+            LocalStreamDelta::Text(text) => on_delta(&text),
+            LocalStreamDelta::Thinking(_) => Ok(()),
+        })
+    }
+
+    /// Run streaming causal generation with safe multi-turn prefix KV cache
+    /// reuse, Qwen3 `<think>...</think>` reasoning stream parsing, optional
+    /// thinking-budget soft close, and per-token cooperative cancellation.
+    pub fn generate_chat_stream_events<F>(
+        &self,
+        messages: &[ChatMessage],
+        options: &GenerationOptions,
+        cancel: &CancellationToken,
+        mut on_delta: F,
+    ) -> Result<GenerationSummary, String>
+    where
+        F: FnMut(LocalStreamDelta) -> Result<(), String>,
+    {
         if cancel.is_cancelled() {
             return Ok(GenerationSummary {
                 input_tokens: 0,
+                cached_input_tokens: 0,
                 output_tokens: 0,
+                reasoning_tokens: 0,
                 stop_reason: GenerationStopReason::Cancelled,
             });
         }
@@ -652,39 +1026,45 @@ impl LoadedQwen3Model {
         let prompt_tokens = budget_chat_prompt_tokens(encoded_segments, max_prompt_tokens)?;
         let input_tokens = prompt_tokens.len() as u64;
 
-        let mut kv_caches: Vec<BoundedKvCache> = (0..self.config.num_layers)
-            .map(|_| {
-                BoundedKvCache::new(
-                    2,
-                    prompt_tokens.len(),
-                    options.max_new_tokens,
-                    self.config.context_length,
-                )
-            })
-            .collect();
+        let (mut kv_caches, reuse_len) =
+            self.checkout_prefix_cache(&prompt_tokens, options.max_new_tokens);
+        let cached_input_tokens = reuse_len as u64;
+        let mut executed_tokens = Vec::with_capacity(
+            prompt_tokens
+                .len()
+                .saturating_add(options.max_new_tokens.min(256)),
+        );
+        executed_tokens.extend_from_slice(&prompt_tokens[..reuse_len]);
 
-        // Prefill prompt in chunks so cancellation stays responsive.
-        let mut offset = 0usize;
+        // Prefill only the uncached suffix in chunks so cancellation stays responsive.
+        let mut offset = reuse_len;
         let mut last_logits: Option<Tensor> = None;
-        for chunk in prompt_tokens.chunks(PREFILL_CHUNK_SIZE) {
+        for chunk in prompt_tokens[reuse_len..].chunks(PREFILL_CHUNK_SIZE) {
             if cancel.is_cancelled() {
+                self.checkin_prefix_cache(executed_tokens, kv_caches);
                 return Ok(GenerationSummary {
                     input_tokens,
+                    cached_input_tokens,
                     output_tokens: 0,
+                    reasoning_tokens: 0,
                     stop_reason: GenerationStopReason::Cancelled,
                 });
             }
             let logits = self
                 .forward_tokens(chunk, offset, &mut kv_caches, &embed_file)
                 .map_err(|err| format!("Local model prefill failed: {err}"))?;
+            executed_tokens.extend_from_slice(chunk);
             offset += chunk.len();
             last_logits = Some(logits);
         }
 
         let Some(mut logits) = last_logits else {
+            self.checkin_prefix_cache(executed_tokens, kv_caches);
             return Ok(GenerationSummary {
                 input_tokens: 0,
+                cached_input_tokens: 0,
                 output_tokens: 0,
+                reasoning_tokens: 0,
                 stop_reason: GenerationStopReason::Stop,
             });
         };
@@ -698,9 +1078,18 @@ impl LoadedQwen3Model {
         recent_tokens.reverse();
 
         let mut utf8 = Utf8StreamDecoder::default();
-        let mut think_filter = ThinkBlockFilter::new(options.disable_thinking);
+        let mut think_parser = ThinkStreamParser::new(options.disable_thinking);
         let mut output_tokens = 0u64;
+        let mut reasoning_tokens = 0u64;
+        let mut forced_think_close = false;
         let mut stop_reason = GenerationStopReason::Length;
+        let kv_hard_limit = kv_caches
+            .first()
+            .map_or(self.config.context_length, BoundedKvCache::hard_max_seq_len)
+            .min(self.config.context_length);
+
+        let think_open_id = self.tokenizer.think_open_id();
+        let think_close_id = self.tokenizer.think_close_id();
 
         for _ in 0..options.max_new_tokens {
             if cancel.is_cancelled() {
@@ -727,15 +1116,47 @@ impl LoadedQwen3Model {
                 recent_tokens.remove(0);
             }
 
-            if let Some(bytes) = self.tokenizer.token_bytes(next_token, true) {
-                let decoded = utf8.push(bytes);
-                let visible = think_filter.push(&decoded);
-                if !visible.is_empty() {
-                    on_delta(&visible)?;
+            if think_open_id == Some(next_token) {
+                let flushed = utf8.finish();
+                if !flushed.is_empty() {
+                    for delta in think_parser.push(&flushed) {
+                        on_delta(delta)?;
+                    }
+                }
+                for delta in think_parser.push("<think>") {
+                    on_delta(delta)?;
+                }
+                if !options.disable_thinking {
+                    reasoning_tokens += 1;
+                }
+            } else if think_close_id == Some(next_token) {
+                let flushed = utf8.finish();
+                if !flushed.is_empty() {
+                    for delta in think_parser.push(&flushed) {
+                        on_delta(delta)?;
+                    }
+                }
+                for delta in think_parser.push("</think>") {
+                    on_delta(delta)?;
+                }
+                if !options.disable_thinking {
+                    reasoning_tokens += 1;
+                }
+            } else {
+                let was_inside_think = think_parser.is_inside_think();
+                if let Some(bytes) = self.tokenizer.token_bytes(next_token, true) {
+                    let decoded = utf8.push(bytes);
+                    for delta in think_parser.push(&decoded) {
+                        on_delta(delta)?;
+                    }
+                }
+                if !options.disable_thinking && (was_inside_think || think_parser.is_inside_think())
+                {
+                    reasoning_tokens += 1;
                 }
             }
 
-            if output_tokens as usize >= options.max_new_tokens {
+            if output_tokens as usize >= options.max_new_tokens || offset >= kv_hard_limit {
                 stop_reason = GenerationStopReason::Length;
                 break;
             }
@@ -743,18 +1164,64 @@ impl LoadedQwen3Model {
             logits = self
                 .forward_tokens(&[next_token], offset, &mut kv_caches, &embed_file)
                 .map_err(|err| format!("Local model decode failed: {err}"))?;
+            executed_tokens.push(next_token);
             offset += 1;
+
+            if !options.disable_thinking
+                && !forced_think_close
+                && think_parser.is_inside_think()
+                && options
+                    .max_thinking_tokens
+                    .is_some_and(|budget| reasoning_tokens as usize >= budget)
+            {
+                forced_think_close = true;
+                let flushed = utf8.finish();
+                if !flushed.is_empty() {
+                    for delta in think_parser.push(&flushed) {
+                        on_delta(delta)?;
+                    }
+                }
+                for delta in think_parser.push("</think>") {
+                    on_delta(delta)?;
+                }
+                if let Some(close_id) = think_close_id
+                    && offset < kv_hard_limit
+                    && (output_tokens as usize) < options.max_new_tokens
+                {
+                    let mut close_tokens = vec![close_id];
+                    for tok in self.tokenizer.encode("\n\n") {
+                        if offset + close_tokens.len() < kv_hard_limit {
+                            close_tokens.push(tok);
+                        }
+                    }
+                    logits = self
+                        .forward_tokens(&close_tokens, offset, &mut kv_caches, &embed_file)
+                        .map_err(|err| format!("Local model think-close failed: {err}"))?;
+                    executed_tokens.extend_from_slice(&close_tokens);
+                    offset += close_tokens.len();
+                }
+            }
         }
 
-        let tail_utf8 = utf8.finish();
-        let tail_visible = format!("{}{}", think_filter.push(&tail_utf8), think_filter.finish());
-        if !tail_visible.is_empty() && stop_reason != GenerationStopReason::Cancelled {
-            on_delta(&tail_visible)?;
+        if stop_reason != GenerationStopReason::Cancelled {
+            let tail_utf8 = utf8.finish();
+            if !tail_utf8.is_empty() {
+                for delta in think_parser.push(&tail_utf8) {
+                    on_delta(delta)?;
+                }
+            }
+            for delta in think_parser.finish() {
+                on_delta(delta)?;
+            }
         }
+
+        self.checkin_prefix_cache(executed_tokens, kv_caches);
 
         Ok(GenerationSummary {
             input_tokens,
+            cached_input_tokens,
             output_tokens,
+            reasoning_tokens,
             stop_reason,
         })
     }
