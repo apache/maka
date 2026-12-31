@@ -640,8 +640,8 @@ impl Owner {
                 };
             }
         }
-        let current = queue
-            .read(session.to_owned())
+        let expected_revision = queue
+            .revision(session.to_owned())
             .await
             .map_err(|e| e.to_string())?;
         let digest = Sha256::digest(format!("background-enqueue/{session}/{key}").as_bytes());
@@ -652,7 +652,7 @@ impl Owner {
         let command = QueueCommand {
             id,
             at,
-            expected_revision: current.revision,
+            expected_revision,
             edit: QueueEdit::Enqueue {
                 request: Box::new(request.clone()),
                 placement,

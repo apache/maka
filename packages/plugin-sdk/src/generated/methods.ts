@@ -743,6 +743,9 @@ export type AgentDeliverRootOperationInput_Action =
       binding: AgentDeliverRootOperationInput_WorkBinding;
     }
   | {
+      kind: 'work_interaction_support';
+    }
+  | {
       kind: 'work_update';
       update: AgentDeliverRootOperationInput_WorkUpdate;
     }
@@ -895,6 +898,7 @@ export type AgentDeliverRootOperationInput_HistoryRowAddress =
     };
 export type AgentDeliverRootOperationInput_FactId = string;
 export type AgentDeliverRootOperationInput_Terminal = 'completed' | 'failed' | 'cancelled';
+export type AgentDeliverRootOperationInput_WorkInteraction = string | string[];
 export type AgentDeliverRootOperationInput_AgentSendDelivery = 'steer' | 'queue';
 export type AgentDeliverRootOperationInput_AgentSessionNotifyMode =
   | 'notify_caller'
@@ -11636,7 +11640,7 @@ export interface AgentDeliverRootOperationInput_WorkSnapshot {
   run?: AgentDeliverRootOperationInput_RunId | null;
   terminal?: AgentDeliverRootOperationInput_Terminal | null;
   summary?: string | null;
-  interaction?: string | null;
+  interaction?: AgentDeliverRootOperationInput_WorkInteraction | null;
 }
 export interface AgentDeliverRootOperationInput_AgentWorkMember {
   rootId: string;
