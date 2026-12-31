@@ -465,7 +465,10 @@ export function SessionTree(props: {
                                 height: 48,
                                 borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
                                 paddingHorizontal: 8,
+                                flexDirection: 'column',
+                                alignItems: 'stretch',
                                 justifyContent: 'center',
+                                gap: 0,
                               }}
                             >
                               <Text

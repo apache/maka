@@ -796,8 +796,10 @@ export function StageLaunchpad(props: {
                     height: 76,
                     padding: 12,
                     ...resolveSheetStyle(theme(), { radius: 12 }),
+                    flexDirection: 'column',
                     justifyContent: 'space-between',
                     alignItems: 'flex-start',
+                    gap: 0,
                   }}
                   hoverStyle={{ backgroundColor: sheetCardStates().hover }}
                   activeStyle={{ backgroundColor: sheetCardStates().press }}
@@ -861,6 +863,7 @@ export function StageLaunchpad(props: {
                       minHeight: 76,
                       padding: 12,
                       ...resolveSheetStyle(theme(), { radius: 12 }),
+                      flexDirection: 'column',
                       justifyContent: 'space-between',
                       alignItems: 'flex-start',
                       gap: 8,
@@ -922,6 +925,7 @@ export function StageLaunchpad(props: {
                         minHeight: 76,
                         padding: 12,
                         ...resolveSheetStyle(theme(), { radius: 12 }),
+                        flexDirection: 'column',
                         justifyContent: 'space-between',
                         alignItems: 'flex-start',
                         gap: 8,

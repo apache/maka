@@ -79,6 +79,7 @@ import { RoleSelect } from '../../../app/RoleSelect';
 import type { RoleSummary } from '../../../app/roleSettingsState';
 import { SessionFamilyTrigger } from '../../../app/SessionFamily';
 import { SessionPermissionsSelect } from '../../../app/SessionPermissionsSelect';
+import { SessionTree } from '../../../app/SessionTree';
 import { SidebarStatusMark } from '../../../app/SidebarStatusMark';
 import { StageFloatingComposer } from '../../../app/StageFloatingComposer';
 import { StageLaunchpad } from '../../../app/StageLaunchpad';
@@ -385,6 +386,9 @@ function Pr11Wave7Workbench() {
   const floatingDraft = signal('Follow up on Wave 7 contrast audit');
   const floatingSent = signal(0);
   const launchpadOpened = signal('');
+  const paramsObj = (host.params as Record<string, unknown> | undefined) ?? {};
+  const launchpadFocus = paramsObj.view === 'launchpad';
+  const sessionTreeOpen = signal(paramsObj.showTree === true);
 
   const mockWork = {
     active: () => true,
@@ -436,6 +440,38 @@ function Pr11Wave7Workbench() {
     query: async (plugin: string, method: string) => {
       if (plugin === 'agent' && method === 'roles') {
         return { roles: SAMPLE_ROLES };
+      }
+      if (plugin === 'agent' && method === 'list') {
+        return {
+          revision: 1,
+          after: null,
+          sessions: [
+            {
+              id: 'sess-tree-child-1',
+              revision: 1,
+              title: 'Subagent Contrast Audit',
+              labels: [],
+              archived: false,
+              pinned: false,
+              activity: 'waiting',
+              workspace: { path: '/Users/dev/maka-ds-pr11-wave7' },
+              appliedRole: { slug: 'design-reviewer', name: 'Design Reviewer' },
+              backend: null,
+            },
+            {
+              id: 'sess-tree-child-2',
+              revision: 1,
+              title: 'Stage Launchpad Grid Verification',
+              labels: [],
+              archived: false,
+              pinned: false,
+              activity: 'working',
+              workspace: { path: '/Users/dev/maka-ds-pr11-wave7' },
+              appliedRole: null,
+              backend: null,
+            },
+          ],
+        };
       }
       if (plugin === 'agent' && method === 'gitRevisions') {
         return {
@@ -547,7 +583,11 @@ function Pr11Wave7Workbench() {
     const usesSheet = sidebarSelectedUsesSheet(t) ? 1 : 0;
     const sbSel = resolveSidebarSelectedRowStyle(t);
     const hasShadow = resolveFloatingElevation(t) ? 1 : 0;
-    return `canvas:${t.surfaces.canvas.background}|sheet:${t.surfaces.sheet.background}|group:${t.surfaces.group.background}|sbSelBg:${sbSel.backgroundColor}|usesSheet:${usesSheet}|shadow:${hasShadow}`;
+    const selMarkFg = usesSheet
+      ? t.surfaces.sheet.foregrounds.secondary
+      : t.surfaces.canvas.foregrounds.secondary;
+    const unselMarkFg = t.surfaces.canvas.foregrounds.secondary;
+    return `canvas:${t.surfaces.canvas.background}|sheet:${t.surfaces.sheet.background}|group:${t.surfaces.group.background}|sbSelBg:${sbSel.backgroundColor}|selMarkFg:${selMarkFg}|unselMarkFg:${unselMarkFg}|usesSheet:${usesSheet}|shadow:${hasShadow}`;
   });
 
   return (
@@ -639,7 +679,7 @@ function Pr11Wave7Workbench() {
 
               {/* Main Split Showcase: Dark Sidebar Canvas (left) + Panel Content (right) */}
               <View style={{ flex: 1, flexDirection: 'row', minHeight: 0 }}>
-                {/* Left Sidebar Surface (surfaces.canvas — becomes #101010 in Paper #101010) */}
+                {/* Left Sidebar Surface (surfaces.canvas - becomes #101010 in Paper #101010) */}
                 <Surface
                   level="canvas"
                   testID="pr11-sidebar-canvas"
@@ -683,6 +723,83 @@ function Pr11Wave7Workbench() {
 
                   {sidebarSection.render(() => 180)}
 
+                  {/* Selected & unselected conversation rows for dark-sidebar SidebarStatusMark check */}
+                  <View style={{ gap: 4 }}>
+                    <View
+                      testID="pr11-selected-conv-row"
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 8,
+                        paddingHorizontal: 8,
+                        height: 32,
+                        borderRadius: 8,
+                        ...resolveSidebarSelectedRowStyle(resolvedTheme()),
+                      }}
+                    >
+                      <Text
+                        style={[
+                          {
+                            flex: 1,
+                            minWidth: 0,
+                            fontSize: FONT_SIZES.secondary,
+                            fontWeight: FONT_WEIGHTS.medium,
+                            color: sidebarSelectedUsesSheet(resolvedTheme())
+                              ? resolvedTheme().surfaces.sheet.foregrounds.text
+                              : resolvedTheme().surfaces.canvas.foregrounds.text,
+                          },
+                          { numberOfLines: 1 },
+                        ]}
+                      >
+                        Selected Wave 7 Chat
+                      </Text>
+                      <SidebarStatusMark
+                        testID="pr11-selected-conv-mark"
+                        kind={() => 'working'}
+                        selected={() => true}
+                      />
+                    </View>
+                    <View
+                      testID="pr11-unselected-conv-row"
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 8,
+                        paddingHorizontal: 8,
+                        height: 32,
+                        borderRadius: 8,
+                      }}
+                    >
+                      <Text
+                        style={[
+                          {
+                            flex: 1,
+                            minWidth: 0,
+                            fontSize: FONT_SIZES.secondary,
+                            color: resolvedTheme().surfaces.canvas.foregrounds.text,
+                          },
+                          { numberOfLines: 1 },
+                        ]}
+                      >
+                        Background Audit Chat
+                      </Text>
+                      <SidebarStatusMark
+                        testID="pr11-unselected-conv-mark"
+                        kind={() => 'working'}
+                        selected={() => false}
+                      />
+                    </View>
+                  </View>
+
+                  <Button
+                    testID="pr11-open-session-tree"
+                    emphasis="quiet"
+                    size="sm"
+                    surface="canvas"
+                    label="Open Session Tree"
+                    onPress={() => sessionTreeOpen.set(true)}
+                  />
+
                   <View style={{ gap: 4, marginTop: 'auto' }}>
                     <Text
                       testID="pr11-state-probe"
@@ -708,16 +825,8 @@ function Pr11Wave7Workbench() {
                 {/* Right Main Panel */}
                 <Scroll style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
                   <View style={{ padding: 16, gap: 16 }}>
-                    {/* Domain 1: Baka Companion Surfaces */}
-                    <Surface level="group" style={{ padding: 12, borderRadius: 12, gap: 10 }}>
-                      <View
-                        style={{
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: 8,
-                        }}
-                      >
+                    <If when={launchpadFocus}>
+                      <Surface level="group" style={{ padding: 12, borderRadius: 12, gap: 12 }}>
                         <Text
                           style={{
                             fontSize: FONT_SIZES.secondary,
@@ -725,142 +834,197 @@ function Pr11Wave7Workbench() {
                             color: resolvedTheme().surfaces.group.foregrounds.text,
                           }}
                         >
-                          Domain 1 · Baka Companion Surfaces
+                          Domain 3 · Stage Launchpad & Session Tree Showcase
                         </Text>
-                        <CollapsedBakaNeedsYou />
-                      </View>
-                      <BakaWorkerPills
-                        pills={() => SAMPLE_WORKER_PILLS}
-                        onOpen={(pill) => workerOpened.set(pill.id)}
-                      />
-                      <BakaHandoffCard
-                        handoff={{
-                          sessionId: 'sess-handoff-1',
-                          title: 'Verify Wave 7 visual polish',
-                          summary: '25 files migrated across Baka, Session/Composer, and Stage.',
-                        }}
-                      />
-                      <View style={{ height: 180 }}>
-                        <BakaTaskBoard work={mockWork} />
-                      </View>
-                      <BakaNote
-                        text={() =>
-                          'Baka finished auditing all 40 themes with 0 contrast violations.'
-                        }
-                      />
-                    </Surface>
+                        <View style={{ height: 540 }}>
+                          <StageLaunchpad
+                            sessionId="sess-stage-focus"
+                            reviewStore={mockReviewStore}
+                            openTerminals={() => launchpadOpened.set('terminals')}
+                            openAgentTerminals={() => launchpadOpened.set('agent-terminals')}
+                            openChanges={() => launchpadOpened.set('changes')}
+                            openFiles={() => launchpadOpened.set('files')}
+                            openFile={() => launchpadOpened.set('file')}
+                            openPullRequest={(pr) => launchpadOpened.set(`pr-${pr.number}`)}
+                          />
+                        </View>
+                      </Surface>
+                    </If>
 
-                    {/* Domain 2: Session, Workspace & Composer Controls */}
-                    <Surface level="group" style={{ padding: 12, borderRadius: 12, gap: 10 }}>
-                      <Text
-                        style={{
-                          fontSize: FONT_SIZES.secondary,
-                          fontWeight: FONT_WEIGHTS.semibold,
-                          color: resolvedTheme().surfaces.group.foregrounds.text,
-                        }}
-                      >
-                        Domain 2 · Session, Workspace & Composer Controls
-                      </Text>
-                      <View
-                        style={{
-                          flexDirection: 'row',
-                          flexWrap: 'wrap',
-                          alignItems: 'center',
-                          gap: 8,
-                        }}
-                      >
-                        <SessionPermissionsSelect owner={null} pending={mockPermissions} />
-                        <RoleSelect
-                          workspace={() => null}
-                          selected={() => selectedRole()}
-                          select={(role) => selectedRole.set(role)}
-                          clear={() => selectedRole.set(null)}
+                    <If when={!launchpadFocus}>
+                      {/* Domain 1: Baka Companion Surfaces */}
+                      <Surface level="group" style={{ padding: 12, borderRadius: 12, gap: 10 }}>
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: FONT_SIZES.secondary,
+                              fontWeight: FONT_WEIGHTS.semibold,
+                              color: resolvedTheme().surfaces.group.foregrounds.text,
+                            }}
+                          >
+                            Domain 1 · Baka Companion Surfaces
+                          </Text>
+                          <CollapsedBakaNeedsYou />
+                        </View>
+                        <BakaWorkerPills
+                          pills={() => SAMPLE_WORKER_PILLS}
+                          onOpen={(pill) => workerOpened.set(pill.id)}
                         />
-                        <ContextGauge
-                          usage={() => ({
-                            tokens: 142_800,
-                            window: 200_000,
-                            approximate: false,
-                            outputTokensPerSecond: 64.2,
-                          })}
+                        <BakaHandoffCard
+                          handoff={{
+                            sessionId: 'sess-handoff-1',
+                            title: 'Verify Wave 7 visual polish',
+                            summary: '25 files migrated across Baka, Session/Composer, and Stage.',
+                          }}
                         />
-                        <SessionFamilyTrigger
-                          children={() => mockSubagents}
-                          workspacePath={() => '/Users/dev/maka-ds-pr11-wave7'}
-                          openSession={() => {}}
+                        <View style={{ height: 180 }}>
+                          <BakaTaskBoard work={mockWork} />
+                        </View>
+                        <BakaNote
+                          text={() =>
+                            'Baka finished auditing all 40 themes with 0 contrast violations.'
+                          }
                         />
-                        <BakaChoiceViewportStrip
-                          openChoices={() => []}
-                          visibility={() => null}
-                          strip={() => ({
-                            visible: true,
-                            openCount: 3,
-                            activeChoice: { sequence: 1, choiceId: 'c1' },
-                            prevTarget: { sequence: 1, choiceId: 'c1' },
-                            nextTarget: { sequence: 2, choiceId: 'c2' },
-                          })}
-                          onJumpChoice={() => choiceJumps.set(choiceJumps() + 1)}
-                          onDismissAll={() => choiceDismissed.set(choiceDismissed() + 1)}
-                        />
-                      </View>
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-                        <View style={{ width: 260 }}>
+                      </Surface>
+
+                      {/* Domain 2: Session, Workspace & Composer Controls */}
+                      <Surface level="group" style={{ padding: 12, borderRadius: 12, gap: 10 }}>
+                        <Text
+                          style={{
+                            fontSize: FONT_SIZES.secondary,
+                            fontWeight: FONT_WEIGHTS.semibold,
+                            color: resolvedTheme().surfaces.group.foregrounds.text,
+                          }}
+                        >
+                          Domain 2 · Session, Workspace & Composer Controls
+                        </Text>
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            flexWrap: 'wrap',
+                            alignItems: 'center',
+                            gap: 8,
+                          }}
+                        >
+                          <SessionPermissionsSelect owner={null} pending={mockPermissions} />
+                          <RoleSelect
+                            workspace={() => null}
+                            selected={() => selectedRole()}
+                            select={(role) => selectedRole.set(role)}
+                            clear={() => selectedRole.set(null)}
+                          />
+                          <ContextGauge
+                            usage={() => ({
+                              tokens: 142_800,
+                              window: 200_000,
+                              approximate: false,
+                              outputTokensPerSecond: 64.2,
+                            })}
+                          />
+                          <SessionFamilyTrigger
+                            children={() => mockSubagents}
+                            workspacePath={() => '/Users/dev/maka-ds-pr11-wave7'}
+                            openSession={() => {}}
+                          />
+                          <BakaChoiceViewportStrip
+                            openChoices={() => []}
+                            visibility={() => null}
+                            strip={() => ({
+                              visible: true,
+                              openCount: 3,
+                              activeChoice: { sequence: 1, choiceId: 'c1' },
+                              prevTarget: { sequence: 1, choiceId: 'c1' },
+                              nextTarget: { sequence: 2, choiceId: 'c2' },
+                            })}
+                            onJumpChoice={() => choiceJumps.set(choiceJumps() + 1)}
+                            onDismissAll={() => choiceDismissed.set(choiceDismissed() + 1)}
+                          />
+                        </View>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                          <View style={{ width: 260 }}>
+                            <WorktreePicker
+                              variant="card"
+                              worktrees={() => SAMPLE_WORKTREES}
+                              activeWorktree={() => activeWorktree()}
+                              onSelect={(path) => activeWorktree.set(path)}
+                            />
+                          </View>
                           <WorktreePicker
-                            variant="card"
+                            variant="pill"
                             worktrees={() => SAMPLE_WORKTREES}
                             activeWorktree={() => activeWorktree()}
                             onSelect={(path) => activeWorktree.set(path)}
                           />
                         </View>
-                        <WorktreePicker
-                          variant="pill"
-                          worktrees={() => SAMPLE_WORKTREES}
-                          activeWorktree={() => activeWorktree()}
-                          onSelect={(path) => activeWorktree.set(path)}
-                        />
-                      </View>
-                    </Surface>
+                      </Surface>
 
-                    {/* Domain 3: Stage Surfaces */}
-                    <Surface level="group" style={{ padding: 12, borderRadius: 12, gap: 12 }}>
-                      <Text
-                        style={{
-                          fontSize: FONT_SIZES.secondary,
-                          fontWeight: FONT_WEIGHTS.semibold,
-                          color: resolvedTheme().surfaces.group.foregrounds.text,
-                        }}
-                      >
-                        Domain 3 · Stage Surfaces
-                      </Text>
-                      <StageFloatingComposer
-                        title={() => 'Wave 7 Design System Session'}
-                        session={() => mockFloatingSession}
-                        stop={() => {}}
-                        exitFullscreen={() => {}}
-                        transcript={() => (
-                          <View style={{ padding: 8 }}>
-                            <Text style={{ color: resolvedTheme().colors.text }}>
-                              Expanded live mini-transcript preview.
-                            </Text>
-                          </View>
-                        )}
-                      />
-                      <View style={{ height: 280 }}>
-                        <StageLaunchpad
-                          sessionId="sess-stage-1"
-                          reviewStore={mockReviewStore}
-                          openTerminals={() => launchpadOpened.set('terminals')}
-                          openAgentTerminals={() => launchpadOpened.set('agent-terminals')}
-                          openChanges={() => launchpadOpened.set('changes')}
-                          openFiles={() => launchpadOpened.set('files')}
-                          openFile={() => launchpadOpened.set('file')}
-                          openPullRequest={(pr) => launchpadOpened.set(`pr-${pr.number}`)}
+                      {/* Domain 3: Stage Surfaces */}
+                      <Surface level="group" style={{ padding: 12, borderRadius: 12, gap: 12 }}>
+                        <Text
+                          style={{
+                            fontSize: FONT_SIZES.secondary,
+                            fontWeight: FONT_WEIGHTS.semibold,
+                            color: resolvedTheme().surfaces.group.foregrounds.text,
+                          }}
+                        >
+                          Domain 3 · Stage Surfaces
+                        </Text>
+                        <StageFloatingComposer
+                          title={() => 'Wave 7 Design System Session'}
+                          session={() => mockFloatingSession}
+                          stop={() => {}}
+                          exitFullscreen={() => {}}
+                          transcript={() => (
+                            <View style={{ padding: 8 }}>
+                              <Text style={{ color: resolvedTheme().colors.text }}>
+                                Expanded live mini-transcript preview.
+                              </Text>
+                            </View>
+                          )}
                         />
-                      </View>
-                    </Surface>
+                        <View style={{ height: 540 }}>
+                          <StageLaunchpad
+                            sessionId="sess-stage-1"
+                            reviewStore={mockReviewStore}
+                            openTerminals={() => launchpadOpened.set('terminals')}
+                            openAgentTerminals={() => launchpadOpened.set('agent-terminals')}
+                            openChanges={() => launchpadOpened.set('changes')}
+                            openFiles={() => launchpadOpened.set('files')}
+                            openFile={() => launchpadOpened.set('file')}
+                            openPullRequest={(pr) => launchpadOpened.set(`pr-${pr.number}`)}
+                          />
+                        </View>
+                      </Surface>
+                    </If>
                   </View>
                 </Scroll>
               </View>
+              <If when={sessionTreeOpen()}>
+                <SessionTree
+                  session={{
+                    id: 'sess-tree-root',
+                    revision: 1,
+                    title: 'Wave 7 Root Conversation',
+                    labels: [],
+                    archived: false,
+                    pinned: false,
+                    workspace: { path: '/Users/dev/maka-ds-pr11-wave7' },
+                    appliedRole: null,
+                    backend: null,
+                  }}
+                  current={() => sessionTreeOpen()}
+                  close={() => sessionTreeOpen.set(false)}
+                  openSession={() => sessionTreeOpen.set(false)}
+                  renderActions={() => <View />}
+                />
+              </If>
             </Surface>
           </BakaNavigationProvider>
         </MakaUiProvider>

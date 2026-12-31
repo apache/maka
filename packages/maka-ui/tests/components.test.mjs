@@ -1622,10 +1622,15 @@ test('PR 11 Wave 7 contrast matrix passes WCAG AA (>=4.5:1) / HC (>=7.0:1) acros
   const themes = [
     ...allBuiltInThemes(),
     ...['#101010', '#333333'].flatMap((sidebarHex) =>
-      [false, true].map((highContrast) => ({
-        label: `paper-light-sidebar(${sidebarHex})/${highContrast ? 'hc' : 'std'}`,
-        theme: resolveTheme({
-          look: { ...presetLooks.paper, sidebar: sidebarHex },
+      [false, true].map((highContrast) => {
+        const theme = resolveTheme({
+          look: {
+            ...presetLooks.paper,
+            cssVars: {
+              ...presetLooks.paper.cssVars,
+              light: { ...presetLooks.paper.cssVars.light, card: sidebarHex },
+            },
+          },
           environment: {
             systemColorScheme: 'light',
             colorSchemePreference: 'light',
@@ -1633,8 +1638,17 @@ test('PR 11 Wave 7 contrast matrix passes WCAG AA (>=4.5:1) / HC (>=7.0:1) acros
             idiom: 'desktop',
           },
           accessibility: { highContrast },
-        }),
-      })),
+        });
+        assert.equal(
+          theme.surfaces.canvas.background.toLowerCase(),
+          sidebarHex.toLowerCase(),
+          `Paper Light dark-sidebar fixture must resolve canvas.background to ${sidebarHex}`,
+        );
+        return {
+          label: `paper-light-sidebar(${sidebarHex})/${highContrast ? 'hc' : 'std'}`,
+          theme,
+        };
+      }),
     ),
   ];
   assert.equal(themes.length, 40);

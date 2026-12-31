@@ -156,6 +156,8 @@ fn pr11_wave7_paper_light_dark_sidebar_polarity_isolation() {
     let mut sheet_hex = "";
     let mut group_hex = "";
     let mut sb_sel_hex = "";
+    let mut sel_mark_fg = "";
+    let mut unsel_mark_fg = "";
     let mut uses_sheet = "";
     for part in probe.split('|') {
         if let Some(v) = part.strip_prefix("canvas:") {
@@ -166,6 +168,10 @@ fn pr11_wave7_paper_light_dark_sidebar_polarity_isolation() {
             group_hex = v;
         } else if let Some(v) = part.strip_prefix("sbSelBg:") {
             sb_sel_hex = v;
+        } else if let Some(v) = part.strip_prefix("selMarkFg:") {
+            sel_mark_fg = v;
+        } else if let Some(v) = part.strip_prefix("unselMarkFg:") {
+            unsel_mark_fg = v;
         } else if let Some(v) = part.strip_prefix("usesSheet:") {
             uses_sheet = v;
         }
@@ -182,9 +188,162 @@ fn pr11_wave7_paper_light_dark_sidebar_polarity_isolation() {
         "Selected sidebar row on Paper Light #101010 must use surfaces.sheet.background"
     );
     assert_ne!(
+        sel_mark_fg.to_lowercase(),
+        unsel_mark_fg.to_lowercase(),
+        "Selected conversation SidebarStatusMark must switch from dark-canvas foreground ({unsel_mark_fg}) to light-sheet foreground ({sel_mark_fg})"
+    );
+    assert_ne!(
         group_hex.to_lowercase(),
         "#101010",
         "Main panel group cards must never inherit dark sidebar #101010"
+    );
+
+    // Selected conversation row mounts both text and SidebarStatusMark inside the light sheet pill
+    let sel_row_style = app
+        .screen()
+        .view_style("id:pr11-selected-conv-row")
+        .unwrap()
+        .unwrap();
+    assert!(
+        sel_row_style.background_color.is_some(),
+        "Selected conversation row must paint its surfaces.sheet background"
+    );
+    assert!(
+        app.screen()
+            .layout("id:pr11-selected-conv-mark")
+            .unwrap()
+            .is_some(),
+        "Selected conversation SidebarStatusMark must render"
+    );
+}
+
+#[test]
+fn pr11_wave7_launchpad_and_session_tree_vertical_button_layouts_stack_without_overflow() {
+    let mut app = start_pr11_migration_fixture(Idiom::Desktop);
+    app.wait_for("id:pr11-migration-root").unwrap();
+
+    // Wait for StageLaunchpad async pulls + worktrees to populate
+    app.wait_for("text:PR #9240").unwrap();
+    app.wait_for("text:maka-main").unwrap();
+
+    // 1. StageLaunchpad New 4-Card Grid ("Terminal" card: 76pt vertical card with top icon and
+    //    bottom-left label; flexDirection: 'row' regression would place the label top-right)
+    let term_card = app
+        .screen()
+        .layout("label:Terminal")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    let term_label = app
+        .screen()
+        .layout("label:Terminal >> text:Terminal")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        term_label.origin.y >= term_card.origin.y + px(36.0),
+        "StageLaunchpad New card label must sit in the bottom half below the top icon row: card={term_card:?}, label={term_label:?}"
+    );
+    assert!(
+        term_label.origin.x <= term_card.origin.x + px(16.0),
+        "StageLaunchpad New card label must stay left-aligned at card padding: card={term_card:?}, label={term_label:?}"
+    );
+    assert!(
+        term_label.origin.x + term_label.size.width
+            <= term_card.origin.x + term_card.size.width + px(0.5),
+        "StageLaunchpad New card label must stay inside card right edge: card={term_card:?}, label={term_label:?}"
+    );
+
+    // 2. StageLaunchpad Suggested PR card (badge row above PR title)
+    let pr_sel = "label:PR #9240 feat(ui,workbench): Wave 7 Baka, Session & Stage migration";
+    let pr_card = app.screen().layout(pr_sel).unwrap().unwrap().bounds;
+    let pr_badge = app
+        .screen()
+        .layout(&format!("{pr_sel} >> text:PR #9240"))
+        .unwrap()
+        .unwrap()
+        .bounds;
+    let pr_title = app
+        .screen()
+        .layout(&format!(
+            "{pr_sel} >> text:feat(ui,workbench): Wave 7 Baka, Session & Stage migration"
+        ))
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        pr_title.origin.y >= pr_badge.origin.y + pr_badge.size.height - px(0.5),
+        "StageLaunchpad Suggested PR title must stack below PR badge row: badge={pr_badge:?}, title={pr_title:?}"
+    );
+    assert!(
+        pr_title.origin.x + pr_title.size.width <= pr_card.origin.x + pr_card.size.width + px(0.5),
+        "StageLaunchpad Suggested PR title must stay inside card right edge: card={pr_card:?}, title={pr_title:?}"
+    );
+
+    // 3. StageLaunchpad Linked Worktree card (branch row above worktree name)
+    let wt_card = app
+        .screen()
+        .layout("label:maka-main")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    let wt_branch = app
+        .screen()
+        .layout("label:maka-main >> text:main")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    let wt_name = app
+        .screen()
+        .layout("label:maka-main >> text:maka-main")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        wt_name.origin.y >= wt_branch.origin.y + wt_branch.size.height - px(0.5),
+        "StageLaunchpad Linked Worktree name must stack below branch header row: branch={wt_branch:?}, name={wt_name:?}"
+    );
+    assert!(
+        wt_name.origin.x + wt_name.size.width <= wt_card.origin.x + wt_card.size.width + px(0.5),
+        "StageLaunchpad Linked Worktree name must stay inside card right edge: card={wt_card:?}, name={wt_name:?}"
+    );
+
+    // 4. SessionTree height-48 conversation row button (title above caption, left-aligned, no overflow)
+    app.press("id:pr11-open-session-tree").unwrap();
+    app.wait_for("text:Subagent Contrast Audit").unwrap();
+    app.wait_for("text:Waiting for you · /Users/dev/maka-ds-pr11-wave7")
+        .unwrap();
+
+    let tree_row_sel = "label:Open Subagent Contrast Audit";
+    let tree_row = app.screen().layout(tree_row_sel).unwrap().unwrap().bounds;
+    let tree_title = app
+        .screen()
+        .layout(&format!("{tree_row_sel} >> text:Subagent Contrast Audit"))
+        .unwrap()
+        .unwrap()
+        .bounds;
+    let tree_caption = app
+        .screen()
+        .layout(&format!(
+            "{tree_row_sel} >> text:Waiting for you · /Users/dev/maka-ds-pr11-wave7"
+        ))
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        tree_caption.origin.y >= tree_title.origin.y + tree_title.size.height - px(0.5),
+        "SessionTree row caption must stack below title: title={tree_title:?}, caption={tree_caption:?}"
+    );
+    assert!(
+        (tree_title.origin.x.0 - tree_caption.origin.x.0).abs() <= 1.0,
+        "SessionTree row title and caption must share left alignment: title={tree_title:?}, caption={tree_caption:?}"
+    );
+    assert!(
+        tree_title.origin.x + tree_title.size.width
+            <= tree_row.origin.x + tree_row.size.width + px(0.5)
+            && tree_caption.origin.x + tree_caption.size.width
+                <= tree_row.origin.x + tree_row.size.width + px(0.5),
+        "SessionTree row title and caption must stay inside row right edge: row={tree_row:?}, title={tree_title:?}, caption={tree_caption:?}"
     );
 }
 

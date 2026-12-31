@@ -307,9 +307,16 @@ test('Wave 7 pure recipes support terminal zero-shadow degradation, HC borders, 
     accessibility: { highContrast: true },
   });
   const paperDarkSidebar = resolveTheme({
-    look: { ...presetLooks.paper, sidebar: '#101010' },
+    look: {
+      ...presetLooks.paper,
+      cssVars: {
+        ...presetLooks.paper.cssVars,
+        light: { ...presetLooks.paper.cssVars.light, card: '#101010' },
+      },
+    },
     environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
   });
+  assert.equal(paperDarkSidebar.surfaces.canvas.background.toLowerCase(), '#101010');
   const term = resolveTheme({
     look: null,
     environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'terminal' },

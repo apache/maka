@@ -2054,7 +2054,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         <If
           when={platform.idiom !== 'terminal' && bakaAvatarState() !== 'has-news' && bakaUnread()}
         >
-          <SidebarStatusMark kind={() => 'unread'} size={14} />
+          <SidebarStatusMark kind={() => 'unread'} size={14} selected={bakaSelected} />
         </If>
       </Button>
       <If
@@ -4047,6 +4047,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                           <SidebarStatusMark
                                             testID={`sidebar-session-status-${key()}`}
                                             kind={shape}
+                                            selected={current}
                                             visible={browserVisible}
                                           />
                                         )}
