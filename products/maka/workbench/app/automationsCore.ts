@@ -85,6 +85,107 @@ export interface EditorDraft {
   mentions: string[];
 }
 
+export type AutomationEditorMode = 'create' | 'edit' | 'duplicate';
+
+export interface StoredAutomationDraft {
+  rootId: string;
+  mode: AutomationEditorMode;
+  taskId: string | null;
+  taskRevision: number | null;
+  draft: EditorDraft;
+}
+
+const AUTOMATION_DRAFT_PREFIX = 'maka.automations.editorDraft.v2:';
+
+export function automationDraftKey(
+  rootId: string,
+  mode: AutomationEditorMode,
+  taskId: string | null,
+): string {
+  return `${AUTOMATION_DRAFT_PREFIX}${JSON.stringify([rootId, mode, taskId])}`;
+}
+
+export function parseAutomationDraftKey(
+  key: string,
+): { rootId: string; mode: AutomationEditorMode; taskId: string | null } | null {
+  if (!key.startsWith(AUTOMATION_DRAFT_PREFIX)) return null;
+  try {
+    const value = JSON.parse(key.slice(AUTOMATION_DRAFT_PREFIX.length)) as unknown;
+    if (!Array.isArray(value) || value.length !== 3) return null;
+    const [rootId, mode, taskId] = value;
+    if (typeof rootId !== 'string') return null;
+    if (mode !== 'create' && mode !== 'edit' && mode !== 'duplicate') return null;
+    if (taskId !== null && typeof taskId !== 'string') return null;
+    return { rootId, mode, taskId };
+  } catch {
+    return null;
+  }
+}
+
+export function parseStoredAutomationDraft(raw: string | null): StoredAutomationDraft | null {
+  if (!raw) return null;
+  try {
+    const value = JSON.parse(raw) as Partial<StoredAutomationDraft> | null;
+    if (!value || typeof value !== 'object' || !value.draft || typeof value.draft !== 'object') {
+      return null;
+    }
+    if (typeof value.rootId !== 'string') return null;
+    if (value.mode !== 'create' && value.mode !== 'edit' && value.mode !== 'duplicate') {
+      return null;
+    }
+    if (value.taskId !== null && typeof value.taskId !== 'string') return null;
+    if (value.taskRevision !== null && typeof value.taskRevision !== 'number') return null;
+    const draft = value.draft as Partial<EditorDraft>;
+    if (
+      typeof draft.title !== 'string' ||
+      typeof draft.intentBody !== 'string' ||
+      typeof draft.triggerKind !== 'string' ||
+      typeof draft.timezone !== 'string' ||
+      typeof draft.scriptSource !== 'string'
+    ) {
+      return null;
+    }
+    return {
+      rootId: value.rootId,
+      mode: value.mode,
+      taskId: value.taskId,
+      taskRevision: value.taskRevision,
+      draft: { ...draft } as EditorDraft,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function restorableAutomationDraft(
+  saved: StoredAutomationDraft | null,
+  rootId: string,
+  mode: AutomationEditorMode,
+  taskId: string | null,
+  taskRevision: number | null,
+): EditorDraft | null {
+  if (!saved || saved.rootId !== rootId || saved.mode !== mode || saved.taskId !== taskId) {
+    return null;
+  }
+  if (mode !== 'create' && saved.taskRevision !== taskRevision) return null;
+  return saved.draft;
+}
+
+export function shouldDiscardAutomationDraft(
+  saved: StoredAutomationDraft | null,
+  rootId: string,
+  mode: AutomationEditorMode,
+  taskId: string | null,
+  taskRevision: number | null,
+): boolean {
+  if (!saved || saved.rootId !== rootId || saved.mode !== mode || saved.taskId !== taskId) {
+    return false;
+  }
+  if (mode === 'create') return true;
+  if (saved.taskRevision === null || taskRevision === null) return true;
+  return saved.taskRevision <= taskRevision;
+}
+
 export type DraftFieldErrorKey =
   | 'intentBody'
   | 'sessionId'

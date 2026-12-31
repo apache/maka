@@ -104,7 +104,7 @@ import {
 } from '../../../../plugins/agent/conversations/ui/sessionPoolCore';
 import { dedupePromptHistory } from './promptHistory';
 import { HostProvider, searchRoomAgents, searchSessions, type Host, type Output } from './host';
-import { InlineCallout, RegionEmptyError } from './Feedback';
+import { EmptyStateCard, InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
 import { toast } from './toastStore';
 import { SettingsSwitchControl } from './SettingsPage';
@@ -219,10 +219,14 @@ import {
   hasChatSpace,
   loadInstalledRoomSpaces,
   normalizeRoomLayout,
+  parseRoomCreateDraft,
   planRoomMessageReveal,
   primarySpaceBinding,
+  roomCreateDraftKey,
+  serializeRoomCreateDraft,
   switchPrimarySpace,
   type InstalledRoomSpaceOption,
+  type RoomCreateDraft,
   type RoomLayout,
 } from './roomSpacesCore';
 import {
@@ -505,12 +509,19 @@ export function createRoomWorkspace(options: {
   const installedRoomSpaces = signal<InstalledRoomSpaceOption[]>([]);
   const createSpace = signal<InstalledRoomSpaceOption | null>(null);
   const createIncludeChat = signal(true);
-  const refreshInstalledSpaces = async () => {
+  const createDirty = signal(false);
+  const createWorkspaceChanged = signal(false);
+  const createSaving = signal(false);
+  const createDraft = signal<RoomCreateDraft | null>(null);
+  const refreshInstalledSpaces = async (
+    generation: number,
+  ): Promise<{ spaces: InstalledRoomSpaceOption[] } | { error: string }> => {
     try {
       const spaces = await loadInstalledRoomSpaces(host);
-      if (alive) installedRoomSpaces.set(spaces);
+      if (alive && generation === navigation) installedRoomSpaces.set(spaces);
+      return { spaces };
     } catch (reason) {
-      if (alive && creating()) error.set(reasonText(reason));
+      return { error: reasonText(reason) };
     }
   };
   const renaming = signal<AgentSession | null>(null);
@@ -522,6 +533,12 @@ export function createRoomWorkspace(options: {
   const findHandlers = new Map<string, () => boolean>();
   let alive = true;
   let navigation = 0;
+  const createDraftStorageKey = () => roomCreateDraftKey(host.rootId);
+  const clearCreateDraftStorage = () =>
+    Storage.removeItem(createDraftStorageKey()).catch((reason) => {
+      console.warn('Could not clear room draft:', reason);
+    });
+  let createDraftHydration: Promise<void> = Promise.resolve();
   const shown = () => options.active() && options.visible();
   const currentRoomId = () => (options.active() ? selected() : null);
   const activeComposer = () => {
@@ -531,6 +548,17 @@ export function createRoomWorkspace(options: {
   const report = (reason: unknown) => {
     toast.show({ tone: 'danger', message: reasonText(reason) });
   };
+  createDraftHydration = (async () => {
+    try {
+      const raw = await Storage.getItem(createDraftStorageKey());
+      if (!alive || !raw) return;
+      const saved = parseRoomCreateDraft(raw, host.rootId);
+      if (saved) createDraft.set(saved);
+      else void clearCreateDraftStorage();
+    } catch (reason) {
+      console.warn('Could not read room draft:', reason);
+    }
+  })();
 
   const historyCache = createSessionHistoryCache<AgentRoomHistoryPage>();
   const hotPool = signal<HotSessionPool>(EMPTY_HOT_POOL);
@@ -737,19 +765,25 @@ export function createRoomWorkspace(options: {
   });
 
   let joinedRevision = 0;
-  const refreshJoined = async () => {
-    const revision = ++joinedRevision;
-    const { rooms } = await host.query('agent', 'joinedRooms', {});
-    if (!alive || revision !== joinedRevision) return;
-    const next = new Map(rooms.map((room) => [room.sessionId, room]));
-    const id = currentRoomId();
-    if (id && qualifiedRoomSession(id) && !next.has(id)) options.selectRoom(null);
-    joined.set(next);
-    joinedError.set('');
+  const joinedLoading = signal(false);
+  const refreshJoined = async (revision: number) => {
+    joinedLoading.set(true);
+    try {
+      const { rooms } = await host.query('agent', 'joinedRooms', {});
+      if (!alive || revision !== joinedRevision) return;
+      const next = new Map(rooms.map((room) => [room.sessionId, room]));
+      const id = currentRoomId();
+      if (id && qualifiedRoomSession(id) && !next.has(id)) options.selectRoom(null);
+      joined.set(next);
+      joinedError.set('');
+    } finally {
+      if (alive && revision === joinedRevision) joinedLoading.set(false);
+    }
   };
   const loadJoined = () => {
-    void refreshJoined().catch((reason) => {
-      if (alive) joinedError.set(reasonText(reason));
+    const revision = ++joinedRevision;
+    void refreshJoined(revision).catch((reason) => {
+      if (alive && revision === joinedRevision) joinedError.set(reasonText(reason));
     });
   };
   effect(() => {
@@ -783,7 +817,7 @@ export function createRoomWorkspace(options: {
     const generation = ++navigation;
     try {
       if (id && qualifiedRoomSession(id)) {
-        if (!joined().has(id)) await refreshJoined();
+        if (!joined().has(id)) await refreshJoined(++joinedRevision);
         if (!joined().has(id)) return false;
       } else if (id && !known().has(id) && !knownMeta().has(id)) await resolveNames([id]);
       if (!alive || generation !== navigation) return false;
@@ -800,14 +834,117 @@ export function createRoomWorkspace(options: {
     }
   };
 
-  const newRoom = () => {
+  const saveCreateDraft = (): RoomCreateDraft | null => {
+    if (!createDirty()) return null;
+    const meaningful =
+      Boolean(createTitle().trim()) ||
+      Boolean(createTopic().trim()) ||
+      createWorkspaceChanged() ||
+      createSpace() !== null;
+    if (!meaningful) {
+      createDraft.set(null);
+      return null;
+    }
+    const draft: RoomCreateDraft = {
+      title: createTitle(),
+      topic: createTopic(),
+      workspace: createWorkspace(),
+      workspaceLabel: createWorkspaceLabel(),
+      space: createSpace(),
+      includeChat: createIncludeChat(),
+    };
+    createDraft.set(draft);
+    return draft;
+  };
+
+  const closeCreate = () => {
+    if (createBusy() || createSaving()) return;
+    if (!createDirty()) {
+      creating.set(false);
+      return;
+    }
+    const draft = saveCreateDraft();
+    if (!draft) {
+      createDirty.set(false);
+      createWorkspaceChanged.set(false);
+      void clearCreateDraftStorage();
+      creating.set(false);
+      return;
+    }
+    createSaving.set(true);
+    error.set('');
+    void Storage.setItem(
+      createDraftStorageKey(),
+      serializeRoomCreateDraft(host.rootId, draft),
+    ).then(
+      () => {
+        if (!alive) return;
+        createSaving.set(false);
+        createDirty.set(false);
+        createWorkspaceChanged.set(false);
+        toast.show({
+          id: 'room.new.draft-saved',
+          tone: 'info',
+          message: tr('Draft saved'),
+        });
+        creating.set(false);
+      },
+      (reason) => {
+        if (!alive) return;
+        createSaving.set(false);
+        console.warn('Could not save room draft:', reason);
+        error.set(tr('Could not save the draft.'));
+      },
+    );
+  };
+
+  const newRoom = async () => {
+    await createDraftHydration;
+    if (!alive) return;
+    const generation = ++navigation;
     options.closeNavigation();
     error.set('');
+    const loadedSpaces = await refreshInstalledSpaces(generation);
+    if (!alive || generation !== navigation) return;
+    const spaces = 'spaces' in loadedSpaces ? loadedSpaces.spaces : null;
+    if ('error' in loadedSpaces) error.set(loadedSpaces.error);
+    createDirty.set(false);
+    createWorkspaceChanged.set(false);
+    const draft = createDraft();
+    if (draft) {
+      const restored = draft.space;
+      const restoredSpace =
+        restored && spaces
+          ? (spaces.find(
+              (space) =>
+                space.packageId === restored.packageId && space.spaceId === restored.spaceId,
+            ) ?? null)
+          : restored;
+      if (spaces === null && restoredSpace) {
+        const options = installedRoomSpaces();
+        if (
+          !options.some(
+            (space) =>
+              space.packageId === restoredSpace.packageId &&
+              space.spaceId === restoredSpace.spaceId,
+          )
+        )
+          installedRoomSpaces.set([...options, restoredSpace]);
+      }
+      createTitle.set(draft.title);
+      createTopic.set(draft.topic);
+      createWorkspace.set(draft.workspace);
+      createWorkspaceLabel.set(draft.workspaceLabel);
+      createSpace.set(restoredSpace);
+      createIncludeChat.set(draft.includeChat);
+      choosingWorkspace.set(false);
+      creating.set(true);
+      return;
+    }
     createTitle.set('');
     createTopic.set('');
     createSpace.set(null);
     createIncludeChat.set(true);
-    void refreshInstalledSpaces();
     const currentAgent = options.agentSession();
     const currentId = currentRoomId();
     const currentRoom = currentId ? known().get(currentId) : undefined;
@@ -887,7 +1024,11 @@ export function createRoomWorkspace(options: {
       }
       if (!alive) return;
       remember([result.session]);
+      void clearCreateDraftStorage();
       batch(() => {
+        createDraft.set(null);
+        createDirty.set(false);
+        createWorkspaceChanged.set(false);
         creating.set(false);
         choosingWorkspace.set(false);
       });
@@ -1646,24 +1787,76 @@ export function createRoomWorkspace(options: {
       return { id, guest, mountKey: guest?.membershipId ?? id };
     });
   });
+  const hasRooms = () => browser.sessions().length > 0 || joined().size > 0;
+  const roomListLoading = () => browser.loading() || joinedLoading();
+  const roomListError = () => browser.error() || joinedError();
 
   const content = () => (
     <HostProvider value={host}>
       <View style={{ flex: 1, minHeight: 0 }}>
         <If when={selected() === null}>
           <Header title={title()} browser={options.browser()} commands={() => {}} />
-          <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 16 }}>
-            <Icon name="rooms" size={32} color={C.muted} />
-            <Button
-              accessibilityLabel={tr('New room')}
-              onPress={newRoom}
-              style={{ ...controlStyle(), paddingHorizontal: 16, backgroundColor: C.surface }}
-              surface="filled"
-              fill={C.surface}
+          <If
+            when={roomListLoading() || Boolean(roomListError())}
+            else={
+              <EmptyStateCard
+                icon="rooms"
+                title={tr(hasRooms() ? 'Select a room' : 'No rooms yet')}
+                detail={
+                  hasRooms()
+                    ? undefined
+                    : tr(
+                        'Create a room to collaborate with people and agents, or join an existing room.',
+                      )
+                }
+              >
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flexWrap: 'wrap',
+                    gap: 8,
+                  }}
+                >
+                  <ActionButton
+                    label={tr('New room')}
+                    icon="plus"
+                    tone="primary"
+                    onPress={newRoom}
+                  />
+                  <ActionButton
+                    label={tr('Join room')}
+                    onPress={() => {
+                      options.closeNavigation();
+                      openRoomJoin();
+                    }}
+                  />
+                </View>
+              </EmptyStateCard>
+            }
+          >
+            <If
+              when={Boolean(roomListError())}
+              else={
+                <View style={{ padding: 24, alignItems: 'center' }}>
+                  <LoadingIndicator label={tr('Loading…')} color={C.muted} />
+                </View>
+              }
             >
-              <Text style={{ ...bodyTextStyle, color: C.text }}>{tr('New room')}</Text>
-            </Button>
-          </View>
+              <RegionEmptyError
+                tone="danger"
+                icon="rooms"
+                title={roomListError()}
+                retry={() => {
+                  void browser.refresh();
+                  loadJoined();
+                }}
+                retryLabel={tr('Retry')}
+                style={{ paddingVertical: 48 }}
+              />
+            </If>
+          </If>
         </If>
         <View
           style={{
@@ -1793,9 +1986,7 @@ export function createRoomWorkspace(options: {
         open={creating() && !choosingWorkspace()}
         size="form"
         onOpen={() => createInput?.focus()}
-        onCancel={() => {
-          if (!createBusy()) creating.set(false);
-        }}
+        onCancel={closeCreate}
       >
         <DialogHeader title={tr('New room')} />
         <View style={{ gap: 10 }}>
@@ -1806,7 +1997,12 @@ export function createRoomWorkspace(options: {
               createInput = node;
             }}
             value={createTitle()}
-            onChange={({ value }) => createTitle.set(value)}
+            disabled={createBusy() || createSaving()}
+            onChange={({ value }) => {
+              if (createBusy() || createSaving()) return;
+              createTitle.set(value);
+              createDirty.set(true);
+            }}
             onSubmit={() => void submitCreate()}
             style={{
               ...inputTextStyle,
@@ -1823,7 +2019,12 @@ export function createRoomWorkspace(options: {
             accessibilityLabel={tr('Room topic')}
             placeholder={tr('Room topic (optional)')}
             value={createTopic()}
-            onChange={({ value }) => createTopic.set(value)}
+            disabled={createBusy() || createSaving()}
+            onChange={({ value }) => {
+              if (createBusy() || createSaving()) return;
+              createTopic.set(value);
+              createDirty.set(true);
+            }}
             onSubmit={() => void submitCreate()}
             style={{
               ...captionTextStyle,
@@ -1836,16 +2037,54 @@ export function createRoomWorkspace(options: {
             }}
             focusStyle={{ borderColor: C.accent }}
           />
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-            <Icon name="folder" size={14} color={C.secondary} />
-            <Text style={{ ...captionTextStyle, color: C.secondary, flex: 1 }}>
-              {createWorkspaceLabel() || tr('Choose workspace')}
+          <View style={{ gap: 4 }}>
+            <Text
+              style={{
+                ...captionTextStyle,
+                color: C.secondary,
+                fontWeight: fontWeights.medium,
+              }}
+            >
+              {tr('Workspace')}
             </Text>
             <Button
-              accessibilityLabel={tr('Change workspace')}
-              onPress={() => choosingWorkspace.set(true)}
-              style={controlStyle()}
+              accessibilityLabel={tr(createWorkspace() ? 'Change workspace' : 'Choose workspace')}
+              disabled={createBusy() || createSaving()}
+              onPress={() => {
+                if (createBusy() || createSaving()) return;
+                choosingWorkspace.set(true);
+              }}
+              style={{
+                width: '100%',
+                minHeight: 42,
+                paddingHorizontal: 10,
+                paddingVertical: 9,
+                borderRadius: inputBorderRadius(),
+                borderWidth: lineWidth(),
+                borderColor: createWorkspace() ? C.line : C.lineSoft,
+                backgroundColor: C.raised,
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 8,
+              }}
+              hoverStyle={{ borderColor: C.accent }}
+              activeStyle={{ backgroundColor: stateLayer('press') }}
+              focusStyle={{ borderColor: C.accent }}
             >
+              <Icon name="folder" size={16} color={C.secondary} />
+              <Text
+                style={[
+                  {
+                    ...bodyTextStyle,
+                    color: createWorkspace() ? C.text : C.muted,
+                    flex: 1,
+                    minWidth: 0,
+                  },
+                  { numberOfLines: 1, textOverflow: 'ellipsis' },
+                ]}
+              >
+                {createWorkspaceLabel() || tr('Choose workspace')}
+              </Text>
               <Text style={{ ...captionTextStyle, color: C.accentText }}>
                 {createWorkspace() ? tr('Change workspace') : tr('Choose workspace')}
               </Text>
@@ -1856,8 +2095,11 @@ export function createRoomWorkspace(options: {
               installed={installedRoomSpaces}
               selected={createSpace}
               includeChat={createIncludeChat}
+              disabled={createBusy() || createSaving()}
               onSelect={(option) => {
+                if (createBusy() || createSaving()) return;
                 createSpace.set(option);
+                createDirty.set(true);
                 if (option) {
                   createIncludeChat.set(
                     option.defaultCompanionSpaces.length === 0 ||
@@ -1865,7 +2107,11 @@ export function createRoomWorkspace(options: {
                   );
                 }
               }}
-              onIncludeChatChange={(next) => createIncludeChat.set(next)}
+              onIncludeChatChange={(next) => {
+                if (createBusy() || createSaving()) return;
+                createIncludeChat.set(next);
+                createDirty.set(true);
+              }}
             />
           </If>
         </View>
@@ -1876,14 +2122,14 @@ export function createRoomWorkspace(options: {
           <ActionButton
             label={tr('Cancel')}
             tone="quiet"
-            onPress={() => creating.set(false)}
-            disabled={createBusy()}
+            onPress={closeCreate}
+            disabled={createBusy() || createSaving()}
           />
           <ActionButton
             label={tr('New room')}
             tone="primary"
             onPress={() => void submitCreate()}
-            disabled={createBusy() || !createTitle().trim()}
+            disabled={createBusy() || createSaving() || !createTitle().trim()}
           />
         </DialogFooter>
       </ModalDialog>
@@ -1898,6 +2144,8 @@ export function createRoomWorkspace(options: {
           }}
           create={async (workspace) => {
             createWorkspace.set(workspace);
+            createWorkspaceChanged.set(true);
+            createDirty.set(true);
             if ('path' in workspace && typeof workspace.path === 'string') {
               createWorkspaceLabel.set(workspaceTailName(workspace.path));
             }

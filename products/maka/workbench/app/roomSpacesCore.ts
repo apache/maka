@@ -18,6 +18,7 @@
  */
 
 import type {
+  AgentWorkspaceSelection,
   MediaTrack,
   Microphone,
   SpaceMediaCommand,
@@ -50,6 +51,105 @@ export interface InstalledRoomSpaceOption {
   description: string;
   defaultCompanionSpaces: string[];
   capabilities: string[];
+}
+
+export interface RoomCreateDraft {
+  title: string;
+  topic: string;
+  workspace: AgentWorkspaceSelection | null;
+  workspaceLabel: string;
+  space: InstalledRoomSpaceOption | null;
+  includeChat: boolean;
+}
+
+export function roomCreateDraftKey(rootId: string): string {
+  return `maka.room.createDraft.v1:${JSON.stringify(rootId)}`;
+}
+
+function parseDraftWorkspace(value: unknown): AgentWorkspaceSelection | null | undefined {
+  if (value === null) return null;
+  if (!value || typeof value !== 'object') return undefined;
+  const record = value as Record<string, unknown>;
+  switch (record.kind) {
+    case 'isolated_git':
+    case 'directory':
+      return typeof record.path === 'string' ? { kind: record.kind, path: record.path } : undefined;
+    case 'project':
+      return typeof record.projectId === 'string' && typeof record.path === 'string'
+        ? { kind: 'project', projectId: record.projectId, path: record.path }
+        : undefined;
+    case 'session':
+      return typeof record.sessionId === 'string'
+        ? { kind: 'session', sessionId: record.sessionId }
+        : undefined;
+    default:
+      return undefined;
+  }
+}
+
+function parseDraftSpace(value: unknown): InstalledRoomSpaceOption | null | undefined {
+  if (value === null) return null;
+  if (!value || typeof value !== 'object') return undefined;
+  const record = value as Record<string, unknown>;
+  const strings = (field: unknown): field is string[] =>
+    Array.isArray(field) && field.every((item) => typeof item === 'string');
+  if (
+    typeof record.packageId !== 'string' ||
+    typeof record.packageRevision !== 'string' ||
+    (record.version !== null && typeof record.version !== 'string') ||
+    typeof record.spaceId !== 'string' ||
+    typeof record.displayName !== 'string' ||
+    typeof record.description !== 'string' ||
+    !strings(record.defaultCompanionSpaces) ||
+    !strings(record.capabilities)
+  ) {
+    return undefined;
+  }
+  return {
+    packageId: record.packageId,
+    packageRevision: record.packageRevision,
+    version: record.version,
+    spaceId: record.spaceId,
+    displayName: record.displayName,
+    description: record.description,
+    defaultCompanionSpaces: [...record.defaultCompanionSpaces],
+    capabilities: [...record.capabilities],
+  };
+}
+
+export function serializeRoomCreateDraft(rootId: string, draft: RoomCreateDraft): string {
+  return JSON.stringify({ rootId, draft });
+}
+
+export function parseRoomCreateDraft(raw: string | null, rootId: string): RoomCreateDraft | null {
+  if (!raw) return null;
+  try {
+    const record = JSON.parse(raw) as { rootId?: unknown; draft?: unknown } | null;
+    if (!record || record.rootId !== rootId || !record.draft || typeof record.draft !== 'object')
+      return null;
+    const draft = record.draft as Record<string, unknown>;
+    if (
+      typeof draft.title !== 'string' ||
+      typeof draft.topic !== 'string' ||
+      typeof draft.workspaceLabel !== 'string' ||
+      typeof draft.includeChat !== 'boolean'
+    ) {
+      return null;
+    }
+    const workspace = parseDraftWorkspace(draft.workspace);
+    const space = parseDraftSpace(draft.space);
+    if (workspace === undefined || space === undefined) return null;
+    return {
+      title: draft.title,
+      topic: draft.topic,
+      workspace,
+      workspaceLabel: draft.workspaceLabel,
+      space,
+      includeChat: draft.includeChat,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function defaultChatBinding(): RoomSpaceBinding {

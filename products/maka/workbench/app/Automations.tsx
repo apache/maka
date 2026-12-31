@@ -26,6 +26,7 @@ import {
   platform,
   Scroll,
   signal,
+  Storage,
   Text,
   View,
   windowSize,
@@ -62,6 +63,7 @@ import {
   countAutomations,
   canBulkClearFinishedAutomations,
   createEditorDraft,
+  automationDraftKey,
   deriveAutomationTitle,
   filterAutomations,
   formatDateValue,
@@ -76,8 +78,12 @@ import {
   isValidTimeZone,
   localTimeZone,
   msToWallClock,
+  parseAutomationDraftKey,
+  parseStoredAutomationDraft,
+  restorableAutomationDraft,
   scheduleOutcomeLabelKey,
   scheduleStatusLabelKey,
+  shouldDiscardAutomationDraft,
   shouldResetClearFinishedConfirmation,
   supportedTimeZones,
   validateAndBuildInput,
@@ -89,6 +95,7 @@ import {
   type EditorDraft,
   type IntervalUnit,
   type RepeatKind,
+  type StoredAutomationDraft,
   type TriggerKind,
 } from './automationsCore';
 import { useHost } from './host';
@@ -105,7 +112,8 @@ import { LoadingIndicator } from './Loading';
 import { appUpdater } from './appUpdater';
 import { hasOpenModalSurface } from './ModalDialog';
 import { currentLocale, tr, type MessageKey } from './locale';
-import { SettingsDiscard, SettingsSwitchControl } from './SettingsPage';
+import { EmptyStateCard } from './Feedback';
+import { SettingsSwitchControl } from './SettingsPage';
 import { settingsValue } from './settingsOperations';
 import { createText, errorText, isObservationCancelled, message, renderText } from './text';
 import { toast } from './toastStore';
@@ -144,6 +152,7 @@ import {
 } from './ui';
 
 const terminal = platform.idiom === 'terminal';
+let automationDraftWrite: Promise<unknown> = Promise.resolve();
 
 export type AutomationsProps = {
   selected(): string | null;
@@ -153,7 +162,9 @@ export type AutomationsProps = {
   titleSlot?(): JSX.Element | undefined;
   commands(): void;
   openConversation(id: string, homeRoomSessionId?: string | null): void;
-  registerLeaveGuard?(guard: ((after: () => void, onCancel?: () => void) => boolean) | null): void;
+  registerLeaveGuard?(
+    guard: ((after: () => void, onCancel?: () => void) => boolean | Promise<boolean>) | null,
+  ): void;
 };
 
 export type ScriptTestState =
@@ -893,6 +904,7 @@ export function AutomationEditor(props: {
   });
   const draft = props.draft;
   const patch = (partial: Partial<EditorDraft>) => {
+    if (props.pending()) return;
     const next = { ...draft(), ...partial };
     props.onDraftChange(next);
     if (submitted()) fieldErrors.set(validateDraft(next).errors);
@@ -948,7 +960,7 @@ export function AutomationEditor(props: {
   const submitted = signal(false);
   const fieldErrors = signal<DraftErrors>({});
   const hasAdvancedValues = () => {
-    const d = props.session.initial;
+    const d = draft();
     return (
       d.timezone !== localTz ||
       d.misfire !== 'skip' ||
@@ -1102,6 +1114,7 @@ export function AutomationEditor(props: {
   const tzUnsupported = () => !isValidTimeZone(draft().timezone);
   const localTimeReadOnly = () => props.pending() || tzUnsupported();
   const handleTimeZoneChange = (timezone: string) => {
+    if (props.pending()) return;
     props.onDraftChange(
       applyDraftTimeZoneChange(
         draft(),
@@ -1221,6 +1234,7 @@ export function AutomationEditor(props: {
             error={errText('intentBody')}
           >
             <Input
+              disabled={props.pending()}
               accessibilityLabel={tr(
                 props.room ? 'Message to post in this Room' : 'Automation message',
               )}
@@ -1290,6 +1304,7 @@ export function AutomationEditor(props: {
             }
           >
             <Input
+              disabled={props.pending()}
               accessibilityLabel={tr(props.room ? 'Scheduled message name' : 'Automation name')}
               value={draft().title}
               placeholder={tr(
@@ -1399,6 +1414,7 @@ export function AutomationEditor(props: {
                 <View style={{ flex: 1, minWidth: 160 }}>
                   <FieldLabel label={tr('Date')} error={errText('onceDate')}>
                     <Input
+                      disabled={props.pending()}
                       accessibilityLabel={tr('Date')}
                       value={draft().onceDate}
                       placeholder="2026-12-04"
@@ -1416,6 +1432,7 @@ export function AutomationEditor(props: {
                 <View style={{ width: 120 }}>
                   <FieldLabel label={tr('Time')} error={errText('onceTime')}>
                     <Input
+                      disabled={props.pending()}
                       accessibilityLabel={tr('Time')}
                       value={draft().onceTime}
                       placeholder="09:00"
@@ -1497,6 +1514,7 @@ export function AutomationEditor(props: {
                     style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}
                   >
                     <Input
+                      disabled={props.pending()}
                       value={draft().repeatDayOfMonth > 0 ? String(draft().repeatDayOfMonth) : ''}
                       placeholder="1"
                       readonly={localTimeReadOnly()}
@@ -1541,6 +1559,7 @@ export function AutomationEditor(props: {
                     style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}
                   >
                     <Input
+                      disabled={props.pending()}
                       accessibilityLabel={tr('Time')}
                       value={draft().repeatTime}
                       placeholder="09:00"
@@ -1590,6 +1609,7 @@ export function AutomationEditor(props: {
                       }}
                     >
                       <Input
+                        disabled={props.pending()}
                         value={draft().intervalAmount}
                         placeholder="30"
                         onChange={({ value }) => patch({ intervalAmount: value })}
@@ -1615,14 +1635,17 @@ export function AutomationEditor(props: {
                     </View>
                     <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
                       <QuickChip
+                        disabled={props.pending()}
                         label={formatIntervalText(15 * 60)}
                         onPress={() => patch({ intervalAmount: '15', intervalUnit: 'minutes' })}
                       />
                       <QuickChip
+                        disabled={props.pending()}
                         label={formatIntervalText(3600)}
                         onPress={() => patch({ intervalAmount: '1', intervalUnit: 'hours' })}
                       />
                       <QuickChip
+                        disabled={props.pending()}
                         label={formatIntervalText(6 * 3600)}
                         onPress={() => patch({ intervalAmount: '6', intervalUnit: 'hours' })}
                       />
@@ -1637,6 +1660,7 @@ export function AutomationEditor(props: {
             <FieldLabel label={tr('Cron expression')} error={errText('cronExpression')}>
               <View style={{ gap: 8 }}>
                 <Input
+                  disabled={props.pending()}
                   accessibilityLabel={tr('Cron expression')}
                   value={draft().cronExpression}
                   placeholder="0 9 * * 1-5"
@@ -1653,6 +1677,7 @@ export function AutomationEditor(props: {
                   <Each of={CRON_PRESETS} key={(preset) => preset[0]}>
                     {(preset) => (
                       <QuickChip
+                        disabled={props.pending()}
                         label={tr(preset()[1])}
                         active={draft().cronExpression.trim() === preset()[0]}
                         onPress={() => patch({ cronExpression: preset()[0] })}
@@ -1703,6 +1728,7 @@ export function AutomationEditor(props: {
                 error={errText('scriptSource')}
               >
                 <Input
+                  disabled={props.pending()}
                   accessibilityLabel={tr('Script condition')}
                   multiline
                   submitBehavior="newline"
@@ -1727,6 +1753,7 @@ export function AutomationEditor(props: {
                   style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}
                 >
                   <Input
+                    disabled={props.pending()}
                     value={draft().scriptIntervalAmount}
                     placeholder="1"
                     onChange={({ value }) => patch({ scriptIntervalAmount: value })}
@@ -1846,6 +1873,7 @@ export function AutomationEditor(props: {
                 <View style={{ width: 150 }}>
                   <FieldLabel label={tr('Maximum runs')} error={errText('maxFires')}>
                     <Input
+                      disabled={props.pending()}
                       value={draft().maxFires}
                       placeholder={tr('Unlimited')}
                       onChange={({ value }) => patch({ maxFires: value })}
@@ -1860,6 +1888,7 @@ export function AutomationEditor(props: {
                   <FieldLabel label={tr('Expires on')} error={errText('expiresDate')}>
                     <View style={{ flexDirection: 'row', gap: 8 }}>
                       <Input
+                        disabled={props.pending()}
                         value={draft().expiresDate}
                         placeholder="YYYY-MM-DD"
                         readonly={localTimeReadOnly()}
@@ -1876,6 +1905,7 @@ export function AutomationEditor(props: {
                       />
                       <If when={draft().expiresDate.trim()}>
                         <Input
+                          disabled={props.pending()}
                           value={draft().expiresTime}
                           placeholder="23:59"
                           readonly={localTimeReadOnly()}
@@ -2607,7 +2637,8 @@ export function Automations(props: AutomationsProps) {
   const loadingDetail = signal(false);
   const editor = signal<EditorSession | null>(null);
   const editorDraft = signal<EditorDraft | null>(null);
-  const pendingDiscard = signal<{ run: () => void; cancel?: () => void } | null>(null);
+  const savedDraft = signal<EditorDraft | null>(null);
+  const draftSaving = signal(false);
   // Bind confirmation to the exact sessionFilter scope that displayed the prompt.
   const confirmClearFinished = signal<{ sessionId: string | null } | null>(null);
   const scriptTest = signal<ScriptTestState>({ kind: 'idle' });
@@ -2647,13 +2678,103 @@ export function Automations(props: AutomationsProps) {
 
   cleanup(() => {
     alive = false;
-    const pendingPrompt = pendingDiscard();
-    if (pendingPrompt) {
-      pendingDiscard.set(null);
-      pendingPrompt.cancel?.();
-    }
     props.registerLeaveGuard?.(null);
   });
+
+  const draftKey = (mode: EditorSession['mode'], taskId: string | null) =>
+    automationDraftKey(host.rootId, mode, taskId);
+
+  const writeAutomationDraft = (current: EditorSession, draft: EditorDraft): Promise<boolean> => {
+    const record: StoredAutomationDraft = {
+      rootId: host.rootId,
+      mode: current.mode,
+      taskId: current.detail?.task.id ?? null,
+      taskRevision: current.detail?.revision ?? null,
+      draft: { ...draft },
+    };
+    const key = draftKey(current.mode, record.taskId);
+    return Storage.setItem(key, JSON.stringify(record)).then(
+      () => true,
+      (reason) => {
+        console.warn('Could not save automation draft:', reason);
+        return false;
+      },
+    );
+  };
+
+  const readAutomationDraft = async (key: string) =>
+    parseStoredAutomationDraft(
+      await Storage.getItem(key).catch((reason) => {
+        console.warn('Could not read automation draft:', reason);
+        return null;
+      }),
+    );
+
+  const removeAutomationDraft = (key: string) => {
+    automationDraftWrite = automationDraftWrite
+      .then(() =>
+        Storage.removeItem(key).catch((reason) => {
+          console.warn('Could not clear automation draft:', reason);
+        }),
+      )
+      .catch((reason) => {
+        console.warn('Could not clear automation draft:', reason);
+      });
+  };
+
+  const clearMatchingAutomationDraft = (current: EditorSession) => {
+    const taskId = current.detail?.task.id ?? null;
+    const key = draftKey(current.mode, taskId);
+    automationDraftWrite = automationDraftWrite
+      .then(async () => {
+        const saved = await readAutomationDraft(key);
+        if (
+          !shouldDiscardAutomationDraft(
+            saved,
+            host.rootId,
+            current.mode,
+            taskId,
+            current.detail?.revision ?? null,
+          )
+        )
+          return;
+        await Storage.removeItem(key).catch((reason) => {
+          console.warn('Could not clear automation draft:', reason);
+        });
+      })
+      .catch((reason) => {
+        console.warn('Could not clear automation draft:', reason);
+      });
+  };
+
+  automationDraftWrite = automationDraftWrite
+    .then(async () => {
+      for (const key of await Storage.keys()) {
+        const owner = parseAutomationDraftKey(key);
+        if (!owner || owner.rootId !== host.rootId) continue;
+        let raw: string | null;
+        try {
+          raw = await Storage.getItem(key);
+        } catch (reason) {
+          console.warn('Could not read automation draft:', reason);
+          continue;
+        }
+        const saved = parseStoredAutomationDraft(raw);
+        if (
+          saved &&
+          saved.rootId === owner.rootId &&
+          saved.mode === owner.mode &&
+          saved.taskId === owner.taskId
+        )
+          continue;
+        await Storage.removeItem(key).catch((reason) => {
+          console.warn('Could not clean automation draft:', reason);
+        });
+      }
+    })
+    .catch((reason) => {
+      console.warn('Could not clean automation drafts:', reason);
+    });
 
   const fetchRemainingPages = async (
     initialRows: AgentScheduledSummary[],
@@ -3021,28 +3142,39 @@ export function Automations(props: AutomationsProps) {
     })();
   });
 
-  const guardDirty = (action: () => void, onCancel?: () => void): boolean => {
+  const guardDirty = async (action: () => void, onCancel?: () => void): Promise<boolean> => {
     const current = editor();
     const draft = editorDraft();
     if (current && draft && isDraftDirty(draft, current.initial)) {
-      const previous = pendingDiscard();
-      if (previous) {
-        pendingDiscard.set(null);
-        previous.cancel?.();
+      const snapshot = { ...draft };
+      const saved = savedDraft();
+      if (saved && !isDraftDirty(snapshot, saved)) {
+        action();
+        return true;
       }
-      pendingDiscard.set({
-        run: () => {
-          pendingDiscard.set(null);
-          editor.set(null);
-          editorDraft.set(null);
-          actionError.set('');
-          saveConflict.set(false);
-          invalidateScriptTest();
-          action();
-        },
-        cancel: onCancel,
+      draftSaving.set(true);
+      let ok = false;
+      try {
+        const write = automationDraftWrite.then(() => writeAutomationDraft(current, snapshot));
+        automationDraftWrite = write;
+        ok = await write;
+      } finally {
+        if (alive) draftSaving.set(false);
+      }
+      if (!alive) return false;
+      toast.show({
+        id: 'automations.draft-saved',
+        tone: ok ? 'info' : 'danger',
+        message: tr(ok ? 'Draft saved' : 'Could not save the draft.'),
       });
-      return false;
+      if (!ok) {
+        onCancel?.();
+        return false;
+      }
+      savedDraft.set(snapshot);
+    } else if (current) {
+      clearMatchingAutomationDraft(current);
+      savedDraft.set(null);
     }
     action();
     return true;
@@ -3051,6 +3183,7 @@ export function Automations(props: AutomationsProps) {
 
   const openEditor = async (mode: 'create' | 'edit' | 'duplicate', taskId?: string) => {
     if (pending()) return;
+    savedDraft.set(null);
     actionError.set('');
     saveConflict.set(false);
     invalidateScriptTest();
@@ -3062,6 +3195,8 @@ export function Automations(props: AutomationsProps) {
         if (!alive) return;
         if (res.kind !== 'task' || !res.detail) {
           actionError.set(message('This automation no longer exists.'));
+          removeAutomationDraft(draftKey('edit', taskId));
+          removeAutomationDraft(draftKey('duplicate', taskId));
           return;
         }
         loaded = res.detail;
@@ -3077,10 +3212,36 @@ export function Automations(props: AutomationsProps) {
       (effect?.kind === 'room_message' ? effect.roomId : effect?.target.sessionId) ??
       props.sessionFilter() ??
       props.selected();
-    await ensureSessionLoaded(defaultSession);
+    await automationDraftWrite;
     if (!alive) return;
     const initial = createEditorDraft(loaded, defaultSession, localTz, Date.now(), mode);
-    editorDraft.set({ ...initial });
+    const key = draftKey(mode, loaded?.task.id ?? null);
+    const saved = await readAutomationDraft(key);
+    if (!alive) return;
+    const restored = restorableAutomationDraft(
+      saved,
+      host.rootId,
+      mode,
+      loaded?.task.id ?? null,
+      loaded?.revision ?? null,
+    );
+    if (
+      !restored &&
+      shouldDiscardAutomationDraft(
+        saved,
+        host.rootId,
+        mode,
+        loaded?.task.id ?? null,
+        loaded?.revision ?? null,
+      )
+    ) {
+      removeAutomationDraft(key);
+    }
+    await ensureSessionLoaded(restored?.sessionId ?? initial.sessionId ?? defaultSession);
+    if (!alive) return;
+    const draft = restored ? { ...initial, ...restored } : { ...initial };
+    editorDraft.set(draft);
+    savedDraft.set(restored ? { ...draft } : null);
     editor.set({ mode, detail: loaded, initial });
   };
 
@@ -3113,8 +3274,11 @@ export function Automations(props: AutomationsProps) {
   };
 
   const handleSave = async (change: AgentScheduleChange) => {
+    const current = editor();
     const result = await runChange(change);
     if (!result || result.kind !== 'committed') return false;
+    if (current) removeAutomationDraft(draftKey(current.mode, current.detail?.task.id ?? null));
+    savedDraft.set(null);
     editor.set(null);
     editorDraft.set(null);
     selectedId.set(result.taskId);
@@ -3157,6 +3321,8 @@ export function Automations(props: AutomationsProps) {
       revision: summary.revision,
     });
     if (res?.kind === 'committed') {
+      removeAutomationDraft(draftKey('edit', summary.id));
+      removeAutomationDraft(draftKey('duplicate', summary.id));
       if (selectedId() === summary.id) {
         selectedId.set(null);
         loadedDetailId = null;
@@ -3288,7 +3454,7 @@ export function Automations(props: AutomationsProps) {
               icon="plus"
               tone="primary"
               disabled={pending()}
-              onPress={() => guardDirty(() => void openEditor('create'))}
+              onPress={() => void guardDirty(() => void openEditor('create'))}
             />
           </If>
         }
@@ -3507,7 +3673,25 @@ export function Automations(props: AutomationsProps) {
                   !roomSectionVisible()
                 }
               >
-                <View style={{ padding: 24, alignItems: 'center', gap: 8 }}>
+                <View style={{ padding: 24, alignItems: 'center', gap: 10 }}>
+                  <View
+                    style={{
+                      width: 40,
+                      height: 40,
+                      borderRadius: radius(12),
+                      backgroundColor: C.raised,
+                      borderWidth: lineWidth(),
+                      borderColor: C.lineSoft,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <Icon
+                      name={search().trim() ? 'search' : 'activity'}
+                      size={18}
+                      color={C.muted}
+                    />
+                  </View>
                   <Text style={{ ...captionTextStyle, color: C.muted, textAlign: 'center' }}>
                     {search().trim()
                       ? tr('No matching automations')
@@ -3515,6 +3699,13 @@ export function Automations(props: AutomationsProps) {
                         ? tr('No finished automations')
                         : tr('No automations yet')}
                   </Text>
+                  <If when={Boolean(search().trim())}>
+                    <ActionButton
+                      label={tr('Clear search')}
+                      tone="quiet"
+                      onPress={() => search.set('')}
+                    />
+                  </If>
                 </View>
               </If>
 
@@ -3585,7 +3776,7 @@ export function Automations(props: AutomationsProps) {
                         accessibilityLabel={item().title}
                         selected={active()}
                         onPress={() =>
-                          guardDirty(() => {
+                          void guardDirty(() => {
                             editor.set(null);
                             editorDraft.set(null);
                             actionError.set('');
@@ -3882,7 +4073,7 @@ export function Automations(props: AutomationsProps) {
                   icon="back"
                   tone="quiet"
                   onPress={() =>
-                    guardDirty(() => {
+                    void guardDirty(() => {
                       editor.set(null);
                       editorDraft.set(null);
                       selectedId.set(null);
@@ -3916,7 +4107,7 @@ export function Automations(props: AutomationsProps) {
                       void loadSessions(null);
                     }
                   }}
-                  pending={pending}
+                  pending={() => pending() || draftSaving()}
                   saveError={actionError}
                   conflict={saveConflict}
                   onDraftChange={(draft) => editorDraft.set(draft)}
@@ -3926,7 +4117,7 @@ export function Automations(props: AutomationsProps) {
                     if (id) void openEditor('edit', id);
                   }}
                   onCancel={() =>
-                    guardDirty(() => {
+                    void guardDirty(() => {
                       editor.set(null);
                       editorDraft.set(null);
                       actionError.set('');
@@ -3957,7 +4148,7 @@ export function Automations(props: AutomationsProps) {
                   onOpenConversation={(id) => {
                     const target = current();
                     const home = id === target.sessionId ? target.homeRoomSessionId : undefined;
-                    guardDirty(() => props.openConversation(id, home));
+                    void guardDirty(() => props.openConversation(id, home));
                   }}
                   onTestScript={(sid, src, tid) => void handleTestScript(sid, src, tid)}
                 />
@@ -3965,25 +4156,21 @@ export function Automations(props: AutomationsProps) {
             </If>
 
             <If when={!editor() && !selectedSummary() && !loading()}>
-              <View
-                style={{
-                  flex: 1,
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  padding: 32,
-                  gap: 12,
-                }}
+              <EmptyStateCard
+                icon="activity"
+                title={tr(
+                  counts().all === 0 && !roomSectionVisible()
+                    ? 'No automations yet'
+                    : counts().all === 0
+                      ? 'Room schedules are managed in their Room'
+                      : 'Select an automation',
+                )}
+                detail={
+                  counts().all === 0 && !roomSectionVisible()
+                    ? tr('Create an automation to run a prompt or script automatically.')
+                    : undefined
+                }
               >
-                <Icon name="activity" color={C.muted} size={28} />
-                <Text style={{ ...bodyTextStyle, color: C.secondary }}>
-                  {tr(
-                    counts().all === 0 && !roomSectionVisible()
-                      ? 'No automations yet'
-                      : counts().all === 0
-                        ? 'Room schedules are managed in their Room'
-                        : 'Select an automation',
-                  )}
-                </Text>
                 <If when={counts().all === 0 && !roomSectionVisible()}>
                   <ActionButton
                     label={tr('New automation')}
@@ -3992,25 +4179,11 @@ export function Automations(props: AutomationsProps) {
                     onPress={() => void openEditor('create')}
                   />
                 </If>
-              </View>
+              </EmptyStateCard>
             </If>
           </View>
         </If>
       </View>
-
-      <If when={pendingDiscard()}>
-        {(proceed) => (
-          <SettingsDiscard
-            name={editorDraft()?.title.trim() || undefined}
-            onDiscard={() => proceed().run()}
-            onKeep={() => {
-              const current = pendingDiscard();
-              pendingDiscard.set(null);
-              current?.cancel?.();
-            }}
-          />
-        )}
-      </If>
     </View>
   );
 }

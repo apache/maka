@@ -1738,13 +1738,15 @@ export function createConversationUi(
   };
   const automationsView = signal<{ sessionId: string | null } | null>(null);
   const automationsOpen = () => !side && automationsView() !== null;
-  let automationsLeaveGuard: ((after: () => void, onCancel?: () => void) => boolean) | null = null;
+  let automationsLeaveGuard:
+    | ((after: () => void, onCancel?: () => void) => boolean | Promise<boolean>)
+    | null = null;
   const closeAutomations = () => {
     if (automationsView() !== null) automationsView.set(null);
   };
-  const withAutomationsLeave = (after: () => void): boolean => {
+  const withAutomationsLeave = async (after: () => void): Promise<boolean> => {
     if (automationsOpen() && automationsLeaveGuard) {
-      return automationsLeaveGuard(after);
+      return Boolean(await automationsLeaveGuard(after));
     }
     after();
     return true;
@@ -1752,10 +1754,16 @@ export function createConversationUi(
   const confirmAutomationsLeave = (): Promise<boolean> => {
     if (!automationsOpen() || !automationsLeaveGuard) return Promise.resolve(true);
     return new Promise<boolean>((resolve) => {
-      automationsLeaveGuard!(
+      const result = automationsLeaveGuard!(
         () => resolve(true),
         () => resolve(false),
       );
+      if (typeof result === 'boolean') resolve(result);
+      else
+        void result.then(
+          (left) => resolve(left),
+          () => resolve(false),
+        );
     });
   };
 
@@ -2975,7 +2983,7 @@ export function createConversationUi(
       effectiveFleet()!.openBakaOn!();
       return;
     }
-    withAutomationsLeave(() => {
+    void withAutomationsLeave(() => {
       if (!alive) return;
       closeAutomations();
       void (async () => {
@@ -3865,7 +3873,7 @@ export function createConversationUi(
     if (current?.kind === 'sessions') closeOverlay(current.instance);
     if (automationsOpen()) {
       if ((automationsView()?.sessionId ?? null) === sessionFilter) return;
-      withAutomationsLeave(() => automationsView.set({ sessionId: sessionFilter }));
+      void withAutomationsLeave(() => automationsView.set({ sessionId: sessionFilter }));
       return;
     }
     automationsView.set({ sessionId: sessionFilter });
@@ -3923,7 +3931,7 @@ export function createConversationUi(
   ): Promise<boolean | 'superseded'> => {
     if (automationsOpen() && automationsLeaveGuard) {
       let deferred: Promise<boolean | 'superseded'> | null = null;
-      const immediate = automationsLeaveGuard(() => {
+      const immediate = await automationsLeaveGuard(() => {
         deferred = commitSelectBrowsed(id, origin);
       });
       return immediate && deferred ? await deferred : false;
@@ -3953,7 +3961,7 @@ export function createConversationUi(
     if (!alive || overlay()?.instance !== instance || selected() !== origin) return false;
     if (automationsOpen() && automationsLeaveGuard) {
       let deferred: Promise<boolean> | null = null;
-      const immediate = automationsLeaveGuard(() => {
+      const immediate = await automationsLeaveGuard(() => {
         closeOverlay(instance);
         deferred = commitOpenRecalled(null, origin, target);
       });
@@ -4164,7 +4172,7 @@ export function createConversationUi(
     changeSession: async (action, origin) => {
       if (action.kind === 'fork' && automationsOpen() && automationsLeaveGuard) {
         let deferred: Promise<boolean> | null = null;
-        const immediate = automationsLeaveGuard(() => {
+        const immediate = await automationsLeaveGuard(() => {
           closeAutomations();
           deferred = changeBrowsedSession(action, origin);
         });
@@ -4175,7 +4183,7 @@ export function createConversationUi(
     },
     create: async (workspace, expectedSessionId, label) => {
       if (automationsOpen() && automationsLeaveGuard) {
-        automationsLeaveGuard(() => {
+        await automationsLeaveGuard(() => {
           closeAutomations();
           void create(workspace, expectedSessionId, label, { intent: 'new-chat' });
         });
@@ -6163,7 +6171,7 @@ export function createConversationUi(
                 selected={selected}
                 sessionFilter={() => automationsView()?.sessionId ?? null}
                 clearSessionFilter={() =>
-                  withAutomationsLeave(() => automationsView.set({ sessionId: null }))
+                  void withAutomationsLeave(() => automationsView.set({ sessionId: null }))
                 }
                 browserHeader={() => browserHeader(selected())}
                 titleSlot={() => {
@@ -6421,7 +6429,7 @@ export function createConversationUi(
                         if (current.kind !== 'change-workspace') {
                           if (automationsOpen() && automationsLeaveGuard) {
                             closeOverlay(current.instance);
-                            automationsLeaveGuard(() => {
+                            void automationsLeaveGuard(() => {
                               closeAutomations();
                               void create(workspace, current.sessionId, label);
                             });
