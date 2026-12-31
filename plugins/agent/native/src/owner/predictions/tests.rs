@@ -805,9 +805,9 @@ async fn compaction_summary_and_context_compact_runs_never_leak_into_predictions
                 if tools_after_last_user(&request) > 0 {
                     return Some(
                         TurnPlan::new()
-                            .push_text("done")
+                            .push_tool_call(format!("{id}-sleep"), "sleep", json!({}))
                             .with_usage(Usage::new(final_input_tokens, 1_000))
-                            .finish(FinishReason::Stop),
+                            .finish(FinishReason::ToolCalls),
                     );
                 }
                 Some(
