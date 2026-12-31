@@ -78,7 +78,10 @@ export function groupHistoryTurns(
     if (user) {
       const origin = row.first.origin;
       const goal = origin?.kind === 'goal' ? origin : null;
-      if (goal || row.text || ch.quotes?.length || ch.attachments?.length) {
+      if (
+        origin?.kind !== 'work_facts_delta' &&
+        (goal || row.text || ch.quotes?.length || ch.attachments?.length)
+      ) {
         turns.push({
           kind: 'agent',
           key: row.key,
