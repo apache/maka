@@ -5985,6 +5985,11 @@ export interface QuoteRef {
   text: string;
   label?: string | null;
   sourceTurnId?: string | null;
+  /**
+   * Complete source text for outbox-backed messages whose quoted excerpt may be partial.
+   * The Host fills this from the canonical Baka outbox before persisting the user input.
+   */
+  sourceSnapshot?: string | null;
   source?: SessionQuoteSource | null;
   note?: QuoteNote | null;
   transcript?: ForwardedTranscript | null;

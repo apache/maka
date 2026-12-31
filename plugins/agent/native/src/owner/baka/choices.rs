@@ -1649,6 +1649,7 @@ impl Owner {
             text: quote_text,
             label: Some("Maka".to_owned()),
             source_turn_id: message.turn_id.clone(),
+            source_snapshot: None,
             source: None,
             note: None,
             is_reply: false,

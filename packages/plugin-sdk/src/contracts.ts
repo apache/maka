@@ -46684,6 +46684,11 @@ export const contracts: {
                   sourceTurnId: {
                     type: ['string', 'null'],
                   },
+                  sourceSnapshot: {
+                    description:
+                      'Complete source text for outbox-backed messages whose quoted excerpt may be partial.\nThe Host fills this from the canonical Baka outbox before persisting the user input.',
+                    type: ['string', 'null'],
+                  },
                   source: {
                     anyOf: [
                       {
@@ -63990,6 +63995,11 @@ export const contracts: {
                     type: ['string', 'null'],
                   },
                   sourceTurnId: {
+                    type: ['string', 'null'],
+                  },
+                  sourceSnapshot: {
+                    description:
+                      'Complete source text for outbox-backed messages whose quoted excerpt may be partial.\nThe Host fills this from the canonical Baka outbox before persisting the user input.',
                     type: ['string', 'null'],
                   },
                   source: {

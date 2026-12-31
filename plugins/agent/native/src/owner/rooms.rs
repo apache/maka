@@ -1227,6 +1227,7 @@ impl Owner {
                     text: quote_text,
                     label: Some(format!("Reply to {replied_author} · {}", replied.id)),
                     source_turn_id: None,
+                    source_snapshot: None,
                     source_message_id: Some(replied.id.clone()),
                     source: None,
                     note: None,
