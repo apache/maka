@@ -771,3 +771,32 @@ test('PR 6 R1 Blocking 1-3: Button custom children skip wrapper View, undefined 
     assert.ok(recipe.pressBackgroundColor, `${name} must have pressBackgroundColor`);
   }
 });
+
+test('PR 7 Wave 3 R1 P1/P2: approval/form components solve status foregrounds against host surface (sheet/modal/panel) across all 36 built-in themes', () => {
+  for (const { theme, label } of allBuiltInThemes()) {
+    const minRatio = theme.highContrast ? 7.0 : 4.5;
+    for (const surface of ['sheet', 'modal', 'panel']) {
+      const bg = theme.surfaces[surface].background;
+      for (const tone of ['danger', 'warning']) {
+        const fg = resolveSurfaceStatusForeground(theme, surface, tone);
+        const ratio = contrast(fg, bg);
+        assert.ok(
+          ratio >= minRatio,
+          `${label} surface=${surface} tone=${tone} contrast ${ratio.toFixed(2)} < ${minRatio}`,
+        );
+      }
+    }
+  }
+
+  for (const rel of [
+    '../../../products/maka/workbench/app/CapabilityRequest.tsx',
+    '../../../products/maka/workbench/app/SessionApprovalRequest.tsx',
+    '../../../products/maka/workbench/app/FormRequest.tsx',
+    '../../../products/maka/workbench/app/SystemPermissionRequest.tsx',
+  ]) {
+    const src = readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
+    assert.match(src, /surface\?: 'sheet' \| 'modal' \| 'panel'/, rel);
+    assert.match(src, /const surface = \(\) => props\.surface \?\? 'sheet';/, rel);
+    assert.equal(src.includes('surfaces.panel.foregrounds'), false, rel);
+  }
+});

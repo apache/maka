@@ -61,8 +61,12 @@ export function CapabilityRequest(props: {
   request: Request;
   sessionId: string;
   showSessionId?: boolean;
+  /** Backing host surface (defaults to `'sheet'` inside InteractionComposer; pass `'modal'` inside ModalDialog). */
+  surface?: 'sheet' | 'modal' | 'panel';
 }) {
   const theme = () => useResolvedTheme();
+  const surface = () => props.surface ?? 'sheet';
+  const fg = () => theme().surfaces[surface()].foregrounds;
   const bodyStyle = () => ({ fontSize: FONT_SIZES.body, lineHeight: theme().terminal ? 16 : 24 });
   const captionStyle = () => ({
     fontSize: FONT_SIZES.secondary,
@@ -151,15 +155,8 @@ export function CapabilityRequest(props: {
         </View>
       </View>
       <View style={{ gap: 8 }}>
-        <Text style={{ ...captionStyle(), color: theme().surfaces.panel.foregrounds.muted }}>
-          {tr('Scope')}
-        </Text>
-        <Text
-          style={[
-            { ...bodyStyle(), color: theme().surfaces.panel.foregrounds.secondary },
-            { userSelect: 'text' },
-          ]}
-        >
+        <Text style={{ ...captionStyle(), color: fg().muted }}>{tr('Scope')}</Text>
+        <Text style={[{ ...bodyStyle(), color: fg().secondary }, { userSelect: 'text' }]}>
           {props.request.target.scope.kind === 'browser_profile'
             ? tr('Browser profile: {browser}', {
                 browser: props.request.target.scope.browserId,
@@ -180,7 +177,7 @@ export function CapabilityRequest(props: {
         <Text
           style={{
             ...bodyStyle(),
-            color: resolveSurfaceStatusForeground(theme(), 'panel', 'warning'),
+            color: resolveSurfaceStatusForeground(theme(), surface(), 'warning'),
           }}
         >
           {tr(
@@ -196,9 +193,7 @@ export function CapabilityRequest(props: {
           paddingTop: 16,
         }}
       >
-        <Text style={{ ...captionStyle(), color: theme().surfaces.panel.foregrounds.muted }}>
-          {tr('Request details')}
-        </Text>
+        <Text style={{ ...captionStyle(), color: fg().muted }}>{tr('Request details')}</Text>
         <Each
           of={[
             ...(props.showSessionId === false ? [] : [[tr('Session'), props.sessionId]]),
@@ -215,12 +210,7 @@ export function CapabilityRequest(props: {
           ]}
         >
           {(detail) => (
-            <Text
-              style={[
-                { ...codeStyle(), color: theme().surfaces.panel.foregrounds.secondary },
-                { userSelect: 'text' },
-              ]}
-            >
+            <Text style={[{ ...codeStyle(), color: fg().secondary }, { userSelect: 'text' }]}>
               {`${detail()[0]}: ${detail()[1]}`}
             </Text>
           )}

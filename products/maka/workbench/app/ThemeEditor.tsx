@@ -603,6 +603,7 @@ function ColorWell(props: {
   change(color: string, save: boolean): void;
 }) {
   const open = signal(false);
+  const popoverMotion = computed(() => dropdownMotionConfig(useResolvedTheme(), 'bottom', 'end'));
   const color = (value: string) => value.slice(0, 7).toLowerCase();
   const thumb = {
     width: 16,
@@ -629,15 +630,11 @@ function ColorWell(props: {
         align="end"
         offset={4}
         margin={8}
-        popupStartingStyle={
-          dropdownMotionConfig(useResolvedTheme(), 'bottom', 'end').popupStartingStyle
-        }
-        popupEndingStyle={
-          dropdownMotionConfig(useResolvedTheme(), 'bottom', 'end').popupEndingStyle
-        }
+        popupStartingStyle={popoverMotion().popupStartingStyle}
+        popupEndingStyle={popoverMotion().popupEndingStyle}
         popupStyle={{
           ...floatingSurfaceStyle(useResolvedTheme(), { padding: 12 }),
-          ...dropdownMotionConfig(useResolvedTheme(), 'bottom', 'end').popupTransitionStyle,
+          ...popoverMotion().popupTransitionStyle,
           width: 248,
           gap: 10,
         }}

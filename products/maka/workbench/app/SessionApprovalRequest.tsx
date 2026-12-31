@@ -69,8 +69,11 @@ function decisionSummary(answer: SessionApprovalAnswer): string {
 export function SessionApprovalRequest(props: {
   child: InteractionRecord;
   answer: SessionApprovalAnswer;
+  /** Backing host surface (defaults to `'sheet'` inside InteractionComposer; pass `'modal'` inside ModalDialog). */
+  surface?: 'sheet' | 'modal' | 'panel';
 }) {
   const theme = () => useResolvedTheme();
+  const surface = () => props.surface ?? 'sheet';
   const bodyStyle = () => ({ fontSize: FONT_SIZES.body, lineHeight: theme().terminal ? 16 : 24 });
   const captionStyle = () => ({
     fontSize: FONT_SIZES.secondary,
@@ -118,13 +121,14 @@ export function SessionApprovalRequest(props: {
           request={capability!}
           sessionId={props.child.execution.sessionId}
           showSessionId={false}
+          surface={surface()}
         />
       </If>
       <If when={props.child.outcome}>
         <Text
           style={{
             ...bodyStyle(),
-            color: resolveSurfaceStatusForeground(theme(), 'panel', 'warning'),
+            color: resolveSurfaceStatusForeground(theme(), surface(), 'warning'),
           }}
         >
           {tr('The child request is already closed. Refresh the parent request.')}

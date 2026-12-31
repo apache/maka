@@ -503,7 +503,7 @@ mount(() => {
                   </If>
                 </Surface>
 
-                <Surface level="panel" bordered radius={12} style={{ padding: 12 }}>
+                <Surface level="sheet" bordered radius={12} style={{ padding: 12 }}>
                   <FormRequest
                     request={SAMPLE_FORM}
                     drafts={formDrafts()}
@@ -574,7 +574,11 @@ mount(() => {
                 detail="Approve or inspect the requested browser origin permission."
                 trailing={<DialogClose onPress={() => modalOpen.set(false)} />}
               />
-              <SessionApprovalRequest child={SAMPLE_CHILD_RECORD} answer={SAMPLE_CHILD_ANSWER} />
+              <SessionApprovalRequest
+                child={SAMPLE_CHILD_RECORD}
+                answer={SAMPLE_CHILD_ANSWER}
+                surface="modal"
+              />
               <DialogFooter>
                 <Button emphasis="quiet" label="Cancel" onPress={() => modalOpen.set(false)} />
                 <Button

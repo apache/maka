@@ -319,6 +319,10 @@ export function DialogHeader(props: {
   wrapTitle?: boolean;
 }) {
   const theme = () => useResolvedTheme();
+  const headerTextStyle = () => ({
+    fontSize: FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
   return (
     <View style={{ gap: 8 }}>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -327,7 +331,7 @@ export function DialogHeader(props: {
           role="header"
           style={[
             {
-              ...textStyle,
+              ...headerTextStyle(),
               fontWeight: FONT_WEIGHTS.semibold,
               color: theme().surfaces.modal.foregrounds.text,
               flexGrow: 1,
@@ -343,7 +347,7 @@ export function DialogHeader(props: {
       <If when={props.detail}>
         <Text
           class={prettyTextClass}
-          style={{ ...textStyle, color: theme().surfaces.modal.foregrounds.secondary }}
+          style={{ ...headerTextStyle(), color: theme().surfaces.modal.foregrounds.secondary }}
         >
           {props.detail}
         </Text>
@@ -383,8 +387,3 @@ export function DialogFooter(props: { children: JSX.Element }) {
     </View>
   );
 }
-
-const textStyle = {
-  fontSize: FONT_SIZES.body,
-  lineHeight: platform.idiom === 'terminal' ? 16 : 20,
-};

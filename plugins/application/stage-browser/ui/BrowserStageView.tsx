@@ -1007,17 +1007,28 @@ function BrowserStageViewBody(props: BrowserStageViewProps) {
                         style={{
                           ...bodyTextStyle(),
                           fontWeight: FONT_WEIGHTS.semibold,
-                          color: colors.text,
+                          color: resolved().surfaces.sheet.foregrounds.text,
                         }}
                       >
                         {t('loadErrorTitle')}
                       </Text>
                     </View>
-                    <Text style={{ ...captionTextStyle(), color: colors.secondary }}>
+                    <Text
+                      style={{
+                        ...captionTextStyle(),
+                        color: resolved().surfaces.sheet.foregrounds.secondary,
+                      }}
+                    >
                       {activeTab().error ?? ''}
                     </Text>
                     <Text
-                      style={[{ ...captionTextStyle(), color: colors.muted }, { numberOfLines: 1 }]}
+                      style={[
+                        {
+                          ...captionTextStyle(),
+                          color: resolved().surfaces.sheet.foregrounds.muted,
+                        },
+                        { numberOfLines: 1 },
+                      ]}
                     >
                       {activeTab().url ?? activeTab().requestedUrl ?? ''}
                     </Text>
@@ -1040,7 +1051,7 @@ function BrowserStageViewBody(props: BrowserStageViewProps) {
                         <Text
                           style={{
                             ...captionTextStyle(),
-                            color: colors.text,
+                            color: resolved().surfaces.inline.foregrounds.text,
                             fontWeight: FONT_WEIGHTS.medium,
                           }}
                         >
@@ -1063,7 +1074,12 @@ function BrowserStageViewBody(props: BrowserStageViewProps) {
                           borderColor: colors.lineSoft,
                         }}
                       >
-                        <Text style={{ ...captionTextStyle(), color: colors.secondary }}>
+                        <Text
+                          style={{
+                            ...captionTextStyle(),
+                            color: resolved().surfaces.sheet.foregrounds.secondary,
+                          }}
+                        >
                           {t('openInSystemBrowser')}
                         </Text>
                       </Button>
@@ -1097,18 +1113,29 @@ function BrowserStageViewBody(props: BrowserStageViewProps) {
                     style={{
                       ...bodyTextStyle(),
                       fontWeight: FONT_WEIGHTS.semibold,
-                      color: colors.text,
+                      color: resolved().surfaces.sheet.foregrounds.text,
                     }}
                   >
                     {activeDisplayTitle()}
                   </Text>
                 </View>
                 <Text
-                  style={[{ ...captionTextStyle(), color: colors.muted }, { numberOfLines: 1 }]}
+                  style={[
+                    {
+                      ...captionTextStyle(),
+                      color: resolved().surfaces.sheet.foregrounds.muted,
+                    },
+                    { numberOfLines: 1 },
+                  ]}
                 >
                   {activeTab().url ?? activeTab().requestedUrl ?? ''}
                 </Text>
-                <Text style={{ ...captionTextStyle(), color: colors.secondary }}>
+                <Text
+                  style={{
+                    ...captionTextStyle(),
+                    color: resolved().surfaces.sheet.foregrounds.secondary,
+                  }}
+                >
                   {isTerminal()
                     ? `${t('terminalUnsupportedTitle')} — ${t('terminalUnsupportedHint')}`
                     : `${t('webviewUnavailableTitle')} — ${t('webviewUnavailableHint')}`}
@@ -1173,7 +1200,12 @@ function BrowserStageViewBody(props: BrowserStageViewProps) {
                         borderColor: colors.lineSoft,
                       }}
                     >
-                      <Text style={{ ...captionTextStyle(), color: colors.secondary }}>
+                      <Text
+                        style={{
+                          ...captionTextStyle(),
+                          color: resolved().surfaces.sheet.foregrounds.secondary,
+                        }}
+                      >
                         {t('sendLinkToChat')}
                       </Text>
                     </Button>

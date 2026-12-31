@@ -42,11 +42,15 @@ export function SystemPermissionRequest(props: {
   sessionId: string;
   requestId: string;
   disabled?: boolean;
+  /** Backing host surface (defaults to `'sheet'` inside InteractionComposer; pass `'modal'` inside ModalDialog). */
+  surface?: 'sheet' | 'modal' | 'panel';
   onCancel(): void;
   onOutcome(outcome: NonNullable<ComputerPermissionStatus['outcome']>): void;
 }) {
   const host = useHost();
   const theme = () => useResolvedTheme();
+  const surface = () => props.surface ?? 'sheet';
+  const fg = () => theme().surfaces[surface()].foregrounds;
   const bodyStyle = () => ({ fontSize: FONT_SIZES.body, lineHeight: theme().terminal ? 16 : 24 });
   const client = computerPermissionClient(host, props.sessionId, props.requestId);
   const error = signal<unknown | null>(null);
@@ -89,19 +93,19 @@ export function SystemPermissionRequest(props: {
           style={{
             ...bodyStyle(),
             fontWeight: FONT_WEIGHTS.medium,
-            color: theme().surfaces.panel.foregrounds.text,
+            color: fg().text,
           }}
         >
           {tr('permissionSetup.waiting')}
         </Text>
-        <Text style={{ ...bodyStyle(), color: theme().surfaces.panel.foregrounds.secondary }}>
+        <Text style={{ ...bodyStyle(), color: fg().secondary }}>
           {tr('permissionSetup.windowHint')}
         </Text>
         <If when={error()}>
           <Text
             style={{
               ...bodyStyle(),
-              color: resolveSurfaceStatusForeground(theme(), 'panel', 'danger'),
+              color: resolveSurfaceStatusForeground(theme(), surface(), 'danger'),
             }}
           >
             {renderText(errorText(error(), 'Could not update the computer permission request.'))}

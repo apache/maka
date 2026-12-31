@@ -105,12 +105,16 @@ export function FormRequest(props: {
   drafts: FormDraft[];
   problems: Array<UiText | null>;
   blocked: boolean;
+  /** Backing host surface (defaults to `'sheet'` inside InteractionComposer; pass `'modal'` inside ModalDialog). */
+  surface?: 'sheet' | 'modal' | 'panel';
   action: (index: number, change: Change) => () => void;
   edit: (index: number, original: string, value: string) => void;
 }) {
   // Native edit callbacks keep the original form identity, just as presented
   // button actions do. Refreshing another request never retargets a field edit.
   const theme = () => useResolvedTheme();
+  const surface = () => props.surface ?? 'sheet';
+  const fg = () => theme().surfaces[surface()].foregrounds;
   const shared = useUiShared();
   const compact = () => windowSize().height < 480;
   const bodyStyle = () => ({ fontSize: FONT_SIZES.body, lineHeight: theme().terminal ? 16 : 24 });
@@ -126,7 +130,7 @@ export function FormRequest(props: {
           style={[
             {
               ...bodyStyle(),
-              color: theme().surfaces.panel.foregrounds.secondary,
+              color: fg().secondary,
               fontWeight: FONT_WEIGHTS.medium,
             },
             { userSelect: 'text' },
@@ -135,22 +139,12 @@ export function FormRequest(props: {
           {props.request.requester.name}
         </Text>
         <If when={props.request.requester.source}>
-          <Text
-            style={[
-              { ...captionStyle(), color: theme().surfaces.panel.foregrounds.muted },
-              { userSelect: 'text' },
-            ]}
-          >
+          <Text style={[{ ...captionStyle(), color: fg().muted }, { userSelect: 'text' }]}>
             {props.request.requester.source}
           </Text>
         </If>
       </View>
-      <Text
-        style={[
-          { ...bodyStyle(), color: theme().surfaces.panel.foregrounds.text },
-          { userSelect: 'text' },
-        ]}
-      >
+      <Text style={[{ ...bodyStyle(), color: fg().text }, { userSelect: 'text' }]}>
         {props.request.message}
       </Text>
       <Each<FormField> of={props.request.fields} key="index">
@@ -185,15 +179,13 @@ export function FormRequest(props: {
                   <Text
                     style={{
                       ...bodyStyle(),
-                      color: theme().surfaces.panel.foregrounds.text,
+                      color: fg().text,
                       fontWeight: FONT_WEIGHTS.medium,
                     }}
                   >
                     {field().label}
                   </Text>
-                  <Text
-                    style={{ ...captionStyle(), color: theme().surfaces.panel.foregrounds.muted }}
-                  >
+                  <Text style={{ ...captionStyle(), color: fg().muted }}>
                     {field().required ? tr('Required') : tr('Optional')}
                   </Text>
                 </View>
@@ -213,12 +205,7 @@ export function FormRequest(props: {
                 </If>
               </View>
               <If when={field().description}>
-                <Text
-                  style={[
-                    { ...bodyStyle(), color: theme().surfaces.panel.foregrounds.muted },
-                    { userSelect: 'text' },
-                  ]}
-                >
+                <Text style={[{ ...bodyStyle(), color: fg().muted }, { userSelect: 'text' }]}>
                   {field().description}
                 </Text>
               </If>
@@ -316,7 +303,7 @@ export function FormRequest(props: {
                   <Text
                     style={{
                       ...bodyStyle(),
-                      color: resolveSurfaceStatusForeground(theme(), 'panel', 'warning'),
+                      color: resolveSurfaceStatusForeground(theme(), surface(), 'warning'),
                     }}
                   >
                     {renderText(props.problems[index()]!)}
