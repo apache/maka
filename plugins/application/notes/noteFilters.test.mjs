@@ -21,6 +21,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  extractDocumentTitle,
   extractFrontmatterStatus,
   parseFrontmatterMeta,
   splitFrontmatter,
@@ -479,13 +480,18 @@ test('updateFrontmatterStatus handles YAML 1.2 block indicators (|2-, >2+) and m
 test('editing quoted property keys updates the existing entry without adding a duplicate', () => {
   const note =
     '\uFEFF---\r\n"status": todo # keep\r\n' +
+    '"Title": Plan # keep\r\n' +
     "'priority': low\r\n" +
-    '"Tags": [ux]\r\nmeta:\r\n  "status": nested\r\n...\r\n# Body\r\n';
-  assert.equal(updateFrontmatterStatus(note, 'done'), note.replace('todo', 'done'));
+    '"Tags": [ux]\r\nmeta:\r\n  "status": nested\r\n  "title": nested\r\n...\r\n# Body\r\n';
+  const edited = updateFrontmatterStatus(note, 'done');
+  assert.equal(edited, note.replace('todo', 'done'));
+  assert.equal(extractDocumentTitle(edited), 'Plan');
+  assert.equal(extractDocumentTitle(note.replace('"Title"', "'title'")), 'Plan');
   assert.equal(updateFrontmatterPriority(note, 'medium'), note.replace('low', 'medium'));
   assert.equal(updateFrontmatterTags(note, ['ux', 'new']), note.replace('[ux]', '[ux, new]'));
   assert.equal(extractFrontmatterStatus(note), 'todo');
   const meta = parseFrontmatterMeta(note);
+  assert.equal(meta.title, 'Plan');
   assert.equal(meta.priority, 'low');
   assert.deepEqual(meta.tags, ['ux']);
 

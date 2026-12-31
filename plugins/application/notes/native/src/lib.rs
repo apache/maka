@@ -2946,12 +2946,6 @@ pub(crate) fn normalize_frontmatter_status(raw: &str, was_quoted: bool) -> Strin
     }
 }
 
-fn is_title_key(key: &str) -> bool {
-    ["title", "'title'", "\"title\""]
-        .iter()
-        .any(|name| key.eq_ignore_ascii_case(name))
-}
-
 fn parse_frontmatter(raw: &str) -> ParsedMeta {
     let (fm, _) = split_frontmatter(raw);
     let mut status = String::new();
@@ -2987,7 +2981,7 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                 let k = key.trim().to_ascii_lowercase();
                 let v = strip_yaml_inline_comment(val.trim());
                 match k.as_str() {
-                    key if is_title_key(key) => {
+                    "title" | "'title'" | "\"title\"" => {
                         let (clean, was_quoted) = unquote_yaml_scalar(v);
                         let clean = clean.trim();
                         if !clean.is_empty()
@@ -3276,7 +3270,9 @@ fn retitle(raw: &str, title: &str) -> Result<String, String> {
         let mut lines = fm.split_inclusive('\n');
         while let Some(line) = lines.next() {
             if let Some((key, raw_value)) = line.split_once(':')
-                && is_title_key(key.trim_end())
+                && ["title", "'title'", "\"title\""]
+                    .iter()
+                    .any(|name| key.trim_end().eq_ignore_ascii_case(name))
             {
                 let (extra, suffix) = title_span(raw_value, lines);
                 let end = start + line.len() + extra;
@@ -3978,8 +3974,9 @@ mod tests {
     #[test]
     fn parse_frontmatter_reads_quoted_property_keys() {
         let parsed = parse_frontmatter(
-            "---\n\"status\": todo # keep\n'priority': low\n\"Tags\": [ux]\nmeta:\n  \"status\": nested\n---\n",
+            "---\n'Title': Spec\n\"status\": todo # keep\n'priority': low\n\"Tags\": [ux]\nmeta:\n  \"title\": nested\n  \"status\": nested\n---\n",
         );
+        assert_eq!(parsed.title.as_deref(), Some("Spec"));
         assert_eq!(parsed.status, "todo");
         assert_eq!(parsed.priority.as_deref(), Some("low"));
         assert_eq!(parsed.tags, ["ux"]);
