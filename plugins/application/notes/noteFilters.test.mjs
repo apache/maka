@@ -631,8 +631,11 @@ test('multiline flow tags respect quotes, comments and the next top-level field'
   assert.equal(updateFrontmatterTags(broken, ['beta']), broken);
 });
 
-test('quotes inside plain tags do not hide commas, brackets or comments', () => {
+test('flow tags distinguish literal quotes and hashes from syntax', () => {
   for (const [list, expected] of [
+    ['[#todo, work]', ['#todo', 'work']],
+    ['[ # keep\n  alpha]', ['alpha']],
+    ['["a\\\\b", "x\\"y"]', ['a\\b', 'x"y']],
     ["[alpha, the '90s]", ['alpha', "the '90s"]],
     ["[alpha,\n  Class of '24, beta] # keep", ['alpha', "Class of '24", 'beta']],
   ]) {
@@ -650,6 +653,7 @@ for (const list of [
   '["alpha\n# [done"]',
   '["alpha\n] done"]',
   '["proj\\\n  ect", proj ect]',
+  '["\\u4e2d\\u6587",\n  beta]',
   '[broken,',
 ]) {
   test('incomplete or unsupported tag lists prevent edits but keep other tags: ' + list, () => {

@@ -2808,8 +2808,12 @@ fn flow_tags(lines: &[&str], start: usize, first: &str) -> Option<(Vec<String>, 
         while let Some((j, ch)) = chars.next() {
             if let Some(q) = quote {
                 if q == '"' && ch == '\\' {
+                    let (_, escaped) = chars.next()?;
+                    if !matches!(escaped, 'n' | 'r' | 't' | '"' | '\\' | '/' | ' ' | '\t') {
+                        return None;
+                    }
                     item.push(ch);
-                    item.push(chars.next()?.1);
+                    item.push(escaped);
                     continue;
                 }
                 if ch == q {
@@ -2832,7 +2836,7 @@ fn flow_tags(lines: &[&str], start: usize, first: &str) -> Option<(Vec<String>, 
                     return (tail.is_empty() || tail.starts_with('#')).then_some((tags, i));
                 }
                 continue;
-            } else if ch == '#' && (j == 0 || line[..j].ends_with([' ', '\t'])) {
+            } else if ch == '#' && ((i != start && j == 0) || line[..j].ends_with([' ', '\t'])) {
                 break;
             } else if item.is_empty() {
                 if matches!(ch, ' ' | '\t') {
@@ -3891,6 +3895,16 @@ mod tests {
     }
 
     #[test]
+    fn parse_frontmatter_distinguishes_leading_hash_tags_from_comments() {
+        let hash = parse_frontmatter("---\ntags: [#todo, work]\n---\nBody");
+        assert_eq!(hash.tags, ["#todo", "work"]);
+        let comment = parse_frontmatter("---\ntags: [ # keep\n  alpha]\n---\nBody");
+        assert_eq!(comment.tags, ["alpha"]);
+        let escaped = parse_frontmatter("---\ntags: [\"a\\\\b\", \"x\\\"y\"]\n---\nBody");
+        assert_eq!(escaped.tags, ["a\\b", "x\"y"]);
+    }
+
+    #[test]
     fn parse_frontmatter_respects_flow_tag_boundaries() {
         let plain = parse_frontmatter("---\ntags: [alpha, the '90s]\n---\nBody");
         assert_eq!(plain.tags, ["alpha", "the '90s"]);
@@ -3902,6 +3916,7 @@ mod tests {
             "[\"alpha\n# [done\"]",
             "[\"alpha\n] done\"]",
             "[\"proj\\\n  ect\", proj ect]",
+            "[\"\\u4e2d\\u6587\",\n  beta]",
             "[broken,",
         ] {
             let raw =

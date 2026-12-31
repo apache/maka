@@ -140,15 +140,16 @@ function scanFlowTags(lines: readonly FrontmatterLine[], start: number, first: s
       if (quote ? !/^[ \t]+\S/.test(raw) : !/^(?:[ \t#\]]|$)/.test(raw)) return null;
       if (item) item += ' ';
     }
-    const line = raw.trimStart();
+    const line = i === start ? raw : raw.trimStart();
     comments.set(i, '');
     for (let j = 0; j < line.length; j += 1) {
       const ch = line[j]!;
       if (quote) {
         if (quote === '"' && ch === '\\') {
           j += 1;
-          if (j === line.length) return null;
-          item += ch + line[j];
+          const escaped = line[j];
+          if (!escaped || !'nrt"\\/ \t'.includes(escaped)) return null;
+          item += ch + escaped;
           continue;
         }
         if (ch === quote) {
@@ -172,7 +173,7 @@ function scanFlowTags(lines: readonly FrontmatterLine[], start: number, first: s
           return { tags, comments, endIdx: i };
         }
         continue;
-      } else if (ch === '#' && (j === 0 || /[ \t]/.test(line[j - 1]!))) {
+      } else if (ch === '#' && (j === 0 ? i !== start : /[ \t]/.test(line[j - 1]!))) {
         comments.set(i, j === 0 ? raw : line.slice(j));
         break;
       } else if (!item) {
