@@ -783,6 +783,118 @@ async fn codex_reads_zstd_rollouts_and_skips_modern_non_conversation_response_it
 }
 
 #[tokio::test]
+async fn codex_keeps_the_sounds_of_users_and_tools() {
+    use maka_session_import::{ExactContent, ExactPart, MediaBody};
+    let asked = "data:audio/wav;base64,YXNrZWQ=";
+    let answered = "data:audio/wav;base64,YW5zd2VyZWQ=";
+    let raw = lines(vec![
+        meta(),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"Say this"},
+            {"type":"input_audio","audio_url":asked}
+        ]}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[
+            {"type":"text","text":"Say this"},
+            {"type":"audio","audio_url":asked}
+        ]}}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call","call_id":"c1","name":"exec","input":"audio(clip)"}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1","output":[
+            {"type":"input_text","text":"Spoken"},
+            {"type":"input_audio","audio_url":answered}
+        ]}}),
+    ]);
+    let (_, sink) = read_exact(&raw, "source").await.unwrap();
+    let mut sounds = Vec::new();
+    for part in sink.messages.into_iter().flat_map(|message| message.parts) {
+        match part {
+            ExactPart::Input { media, .. } => sounds.extend(media),
+            ExactPart::ToolReturn { projection, .. } => {
+                sounds.extend(projection.into_iter().filter_map(|content| match content {
+                    ExactContent::Media(media) => Some(media),
+                    ExactContent::Text(_) => None,
+                }));
+            }
+            ExactPart::Model { .. } => {}
+        }
+    }
+    let heard: Vec<_> = sounds
+        .iter()
+        .map(|sound| match &sound.body {
+            MediaBody::Inline(bytes) => (sound.mime_type.as_str(), bytes.as_slice()),
+            _ => panic!("the sound is stored in the chat itself"),
+        })
+        .collect();
+    assert_eq!(
+        heard,
+        [
+            ("audio/wav", &b"asked"[..]),
+            ("audio/wav", &b"answered"[..])
+        ]
+    );
+}
+
+/// Codex stores the bytes of a local file in the full message, and only its path in the events.
+#[tokio::test]
+async fn codex_pairs_local_sounds_with_their_bytes() {
+    use maka_session_import::{ExactPart, MediaBody};
+    let sound = json!({"type":"input_audio","audio_url":"data:audio/wav;base64,YXNrZWQ="});
+    let picture = json!({"type":"input_image","image_url":"data:image/png;base64,YXNrZWQ="});
+    let missing = "/no/such/folder/asked.wav";
+    let event = json!({"type":"user_message","message":"Listen","local_audio":[missing]});
+    let item = json!({"type":"item_completed","item":{"type":"UserMessage","content":[
+        {"type":"text","text":"Listen"},
+        {"type":"local_audio","path":missing}
+    ]}});
+    let chat = |media: &[&Value], mirror: &Value| {
+        let mut content = vec![json!({"type":"input_text","text":"Listen"})];
+        content.extend(media.iter().copied().cloned());
+        lines(vec![
+            meta(),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":content}}),
+            json!({"type":"event_msg","payload":mirror}),
+        ])
+    };
+    for mirror in [&event, &item] {
+        let (_, sink) = read_exact(&chat(&[&sound], mirror), "source")
+            .await
+            .unwrap();
+        let sounds: Vec<_> = sink
+            .messages
+            .into_iter()
+            .flat_map(|message| message.parts)
+            .filter_map(|part| match part {
+                ExactPart::Input { media, .. } => Some(media),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(sounds.len(), 1);
+        assert!(matches!(&sounds[0].body, MediaBody::Inline(bytes) if bytes == b"asked"));
+
+        // a picture can't stand in for the sound
+        for media in [&[][..], &[&picture][..]] {
+            let error = read_exact(&chat(media, mirror), "source")
+                .await
+                .err()
+                .unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("absent from the selected full record")
+            );
+        }
+    }
+    let two =
+        json!({"type":"user_message","message":"Listen","local_audio":[missing, "/other.wav"]});
+    assert!(read_exact(&chat(&[&sound], &two), "source").await.is_err());
+    assert!(
+        read_exact(&chat(&[&sound, &sound], &two), "source")
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
 async fn codex_reads_delegated_thread_call_outputs_and_skips_configuration_update() {
     let raw = lines(vec![
         meta(),

@@ -368,6 +368,7 @@ pub(crate) async fn media(
     let uri = block
         .get("image_url")
         .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)))
+        .or_else(|| block.get("audio_url").and_then(Value::as_str))
         .or_else(|| source.get("url").and_then(Value::as_str))
         .or_else(|| block.get("path").and_then(Value::as_str))
         .or_else(|| block.get("image_path").and_then(Value::as_str))
