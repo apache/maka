@@ -31,6 +31,11 @@ setup:
 run *args: setup
     node scripts/rust/run-cli.mjs "$@"
 
+# Launch the standalone Native UI Gallery (pass --capture-dir DIR for 2x AppKit screenshots).
+[group('Development')]
+gallery *args: setup
+    cargo run --locked -p maka-desktop-shell --example design_gallery -- "$@"
+
 # Build Maka, the desktop shell and Python worker (--release / --target / --timings).
 [group('Development')]
 build *args: setup

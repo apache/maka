@@ -34,7 +34,11 @@ import {
   type MirrorReply,
   type MirrorSessions,
 } from '../../../../plugins/shared/makaServer';
-import { mergeMountedCatalogHead, updateMountedCatalogStatus } from './catalogStatus';
+import {
+  mergeMountedCatalogHead,
+  rejectsExcludeScheduled,
+  updateMountedCatalogStatus,
+} from './catalogStatus';
 import type { SessionGroup, SessionGroupsView } from './sessionGroups';
 import type { Output } from './host';
 import { readMirror, rootClient, type RootSubscription } from './rootClient';
@@ -550,19 +554,21 @@ export function createRootCatalog(
     let delay = 250;
     const stillWatching = () => owns(read) && read.bakaWorkerSessionId === sessionId;
     const client = rootClient(read.root.rootId);
-    const workerQuery = {
+    let excludeScheduled = Boolean(options?.desktopWorkbench);
+    const workerQuery = () => ({
       kind: 'agent' as const,
       filter: options?.desktopWorkbench ? ('all' as const) : ('active' as const),
       includeArchived: false,
+      ...(excludeScheduled && { excludeScheduled }),
       scope: { kind: 'children' as const, sessionId },
-    };
+    });
     const connect = async () => {
       if (!stillWatching()) return;
       let stream: RootSubscription<AgentSessionPage> | undefined;
       let lastRevision: string | null = null;
       try {
         stream = await client.subscribe('catalog', {
-          ...workerQuery,
+          ...workerQuery(),
           position: { kind: 'start' },
         });
         if (!stillWatching()) {
@@ -583,7 +589,7 @@ export function createRootCatalog(
                   return Promise.resolve({ ...previous, sessions: [], after: null });
                 }
                 return client.query('agent', 'list', {
-                  ...workerQuery,
+                  ...workerQuery(),
                   position: {
                     kind: 'after',
                     cursor: previous.after!,
@@ -599,7 +605,9 @@ export function createRootCatalog(
             // The catalog moved or a page read failed; keep the previous worker list until the next push.
           }
         }
-      } catch {
+      } catch (reason) {
+        // A computer on an earlier version rejects the option; read it without.
+        if (rejectsExcludeScheduled(reason)) excludeScheduled = false;
         // Reconnect with bounded backoff while this Root remains active.
       } finally {
         if (stream && read.bakaWorkerStream === stream) {
@@ -1062,8 +1070,13 @@ export function createRootCatalog(
 
   const recentMentions = async (rootId: string) => {
     const client = rootClient(rootId);
-    const input = { ...listInput('all'), rootsOnly: false, titleQuery: '' };
-    const head = await client.query('agent', 'list', input);
+    const every = { ...listInput('all'), rootsOnly: false, titleQuery: '' };
+    let input: typeof every & { excludeScheduled?: true } = { ...every, excludeScheduled: true };
+    const head = await client.query('agent', 'list', input).catch((reason) => {
+      if (!rejectsExcludeScheduled(reason)) throw reason;
+      input = every;
+      return client.query('agent', 'list', input);
+    });
     if (!head.after) return { sessions: head.sessions, complete: true };
     try {
       const next = await client.query('agent', 'list', {

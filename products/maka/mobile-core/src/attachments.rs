@@ -583,7 +583,8 @@ impl IosAttachments {
         let name = match format.as_str() {
             "md" => "message.md",
             "txt" => "message.txt",
-            _ => return Err(JsError::Type("Expected md or txt".into())),
+            "diagnostics" => "Maka-Diagnostics.txt",
+            _ => return Err(JsError::Type("Expected md, txt or diagnostics".into())),
         };
         if text.len() > share::MAX_TEXT_BYTES || text.trim().is_empty() {
             return Err(JsError::Range("Invalid export length".into()));

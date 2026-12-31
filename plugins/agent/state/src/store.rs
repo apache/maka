@@ -96,6 +96,7 @@ impl CallerFence {
 }
 
 mod admission;
+mod calls;
 mod content;
 pub(crate) mod fallback;
 mod local;
@@ -1208,19 +1209,48 @@ impl Store {
         if !matches!(view.spec.origin, RunOrigin::Local) || view.terminal.is_some() {
             return Err(invalid("Run is not locally claimable"));
         }
+        self.install_claim(run, view.spec.session_id, None).await
+    }
+
+    pub async fn admit_call(
+        &self,
+        spec: RunSpec,
+        at: UnixMillis,
+        contents: Vec<ContentBlob>,
+    ) -> Result<(DriverClaim, Head), StoreError> {
+        if !matches!(spec.origin, RunOrigin::Local)
+            || !matches!(spec.backend, BackendSpec::Realtime { .. })
+        {
+            return Err(invalid("expected local realtime run"));
+        }
+        let run = RunId::new();
+        let claim = self
+            .install_claim(run, spec.session_id.clone(), Some(DriverPurpose::Business))
+            .await?;
+        let commit = self
+            .admit(Admission::with_identity(run, spec, at, contents))
+            .await?;
+        Ok((claim, commit.head))
+    }
+
+    async fn install_claim(
+        &self,
+        run: RunId,
+        session: String,
+        check: Option<DriverPurpose>,
+    ) -> Result<DriverClaim, StoreError> {
         let slot = self.domain.inner.slot(run)?;
         let ticket = Arc::new(Ticket {
             run,
-            session: view.spec.session_id,
+            session,
             slot: slot.clone(),
             purpose: DriverPurpose::Business,
             retirement: tokio_util::sync::CancellationToken::new(),
             active: std::sync::atomic::AtomicBool::new(true),
         });
-        Ok(slot
-            .install(&ticket, None)
+        slot.install(&ticket, check)
             .await
-            .expect("unconditional claim install always succeeds"))
+            .ok_or(StoreError::SessionBusy)
     }
     pub async fn reserve_driver(
         &self,

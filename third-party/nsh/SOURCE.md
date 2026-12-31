@@ -348,6 +348,9 @@ patch hides only lifted editor pads when a subtree detaches, keeping in-tree
 pads available for autofocus, and preserves `input_paused` guards around
 upstream's multiline wheel routing (#6886). Replayed native keys retain their
 originating window rather than being dispatched to the main window.
+Opening a non-focusable AppKit panel keeps the active native editor focused
+in its own window. Hover is picked again when such a panel stops passing
+mouse events through, even if AppKit omits the entry event.
 
 The Web mouse fixtures use upstream's pointer metadata assertions (#3566).
 AppKit selection drags use accessibility frames converted to window

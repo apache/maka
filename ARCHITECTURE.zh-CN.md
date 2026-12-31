@@ -73,3 +73,7 @@ Maka 按职责切分为三层：
 ## 构建、SDK 生成与 CI
 
 `maka-schema`（`tools/schema`）无需编译 V8 或完整产品即可直接从 Rust 契约生成 [`@maka-agent/plugin-sdk`](packages/plugin-sdk/README.zh-CN.md)。CLI 构建产物内嵌默认产品包与工作台代码，用户安装的插件则从不可变包仓库动态加载。本地 `just` 命令与 GitHub Actions 复用 [`scripts/ci.mjs`](scripts/ci.mjs) 中的变更路由与 `cargo nextest` 归档执行逻辑。
+
+## 子系统架构文档
+
+- [全双工悬浮 Baka 架构设计](docs/full-duplex-floating-baka.zh-CN.md)：统一硬件 AEC 双工音频、实时通话 Run、多模型协议适配器、防自激采屏、物理急停与单窗融合玻璃桌面浮层。

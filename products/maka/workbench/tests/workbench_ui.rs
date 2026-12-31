@@ -22,12 +22,16 @@ mod pdf_bridge;
 #[path = "fixtures/table_pointer.rs"]
 mod table_pointer;
 
+#[path = "workbench_ui/baka_realtime_settings.rs"]
+mod baka_realtime_settings;
 #[path = "workbench_ui/baka_root_quick_terminal.rs"]
 mod baka_root_quick_terminal;
 #[path = "workbench_ui/baka_workbench.rs"]
 mod baka_workbench;
 #[path = "workbench_ui/body_image_gallery.rs"]
 mod body_image_gallery;
+#[path = "workbench_ui/builtin_local_models_ui.rs"]
+mod builtin_local_models_ui;
 #[path = "workbench_ui/channel_settings_hub.rs"]
 mod channel_settings_hub;
 #[path = "workbench_ui/compact_stage_image_preview.rs"]
@@ -60,6 +64,16 @@ mod hold_dictation;
 mod import_settings;
 #[path = "workbench_ui/interaction_question_stepper.rs"]
 mod interaction_question_stepper;
+#[path = "workbench_ui/maka_ui_gallery.rs"]
+mod maka_ui_gallery;
+#[path = "workbench_ui/maka_ui_patterns.rs"]
+mod maka_ui_patterns;
+#[path = "workbench_ui/maka_ui_pr5_migration.rs"]
+mod maka_ui_pr5_migration;
+#[path = "workbench_ui/maka_ui_pr6_migration.rs"]
+mod maka_ui_pr6_migration;
+#[path = "workbench_ui/maka_ui_provider.rs"]
+mod maka_ui_provider;
 #[path = "workbench_ui/markdown_file_editor_tables.rs"]
 mod markdown_file_editor_tables;
 #[path = "workbench_ui/markdown_image_layout.rs"]

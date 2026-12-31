@@ -484,6 +484,11 @@ fn configuration_admission_checks_provider_constraints() {
         api.configure(json!({})).unwrap()["baseUrl"],
         "https://api.openai.com/v1"
     );
+    let gateway = "https://relay.test/v1?api-version=preview&model=voice";
+    assert_eq!(
+        api.configure(json!({"baseUrl":gateway})).unwrap()["baseUrl"],
+        gateway
+    );
     for base_url in [
         "ftp://relay.test/v1",
         "https://user:private-secret@relay.test/v1",
@@ -507,7 +512,7 @@ fn configuration_admission_checks_provider_constraints() {
 
 #[tokio::test]
 async fn public_provider_binding_preserves_protocol_contracts_and_explicit_policy() {
-    for name in ["ollama", "localai"] {
+    for name in ["ollama", "localai", "modelbest"] {
         let binding = binding(name);
         assert!(binding.descriptor().anonymous);
         let connection = request(&binding, "custom", ModelOverride::default()).connection;
@@ -519,6 +524,18 @@ async fn public_provider_binding_preserves_protocol_contracts_and_explicit_polic
             matches!(credentials, maka_agent_ports::model::Credentials::RequestHeaders(headers) if headers.is_empty())
         );
     }
+    let relay = binding("openai-compatible");
+    assert!(!relay.descriptor().anonymous);
+    assert!(
+        relay
+            .authorize(
+                request(&relay, "custom", ModelOverride::default()).connection,
+                None,
+                "session".into()
+            )
+            .await
+            .is_err()
+    );
     let required = binding("openai");
     assert!(!required.descriptor().anonymous);
     assert!(
@@ -1195,6 +1212,49 @@ async fn responses_discovery_and_probe_share_the_configured_base() {
             "{provider} at {configured}"
         );
     }
+}
+
+#[tokio::test]
+async fn gateway_query_survives_both_verification_and_chat_preparation() {
+    use super::DiscoveryTransport;
+    use maka_agent_ports::provider::{Context, Verification};
+    use std::sync::{Arc, Mutex};
+    let transport = Arc::new(DiscoveryTransport {
+        requests: Mutex::new(vec![]),
+        response: json!({}),
+    });
+    let provider = binding("localai");
+    let mut chat = request(&provider, "voice", ModelOverride::default());
+    chat.connection.configuration = provider
+        .configure(json!({"baseUrl":"http://relay.test/v1/?tenant=abc&api-version=preview"}))
+        .unwrap();
+    provider
+        .verify(
+            Verification {
+                connection: chat.connection.clone(),
+                credential: None,
+                request_headers: Default::default(),
+                model: ModelInfo::new("voice"),
+                overrides: None,
+                request_body_overlay: None,
+            },
+            Context {
+                transport: transport.clone(),
+                cancellation: Default::default(),
+                interaction: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.requests.lock().unwrap()[0].url,
+        "http://relay.test/v1/chat/completions?tenant=abc&api-version=preview"
+    );
+    let model = provider.prepare(chat).await.unwrap();
+    assert_eq!(
+        model.base_url,
+        "http://relay.test/v1?tenant=abc&api-version=preview"
+    );
 }
 
 #[test]

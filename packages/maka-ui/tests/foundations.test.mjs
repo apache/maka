@@ -161,7 +161,12 @@ test('resolveTheme applies accessibility controls and matches live workbench MOT
   assert.equal(theme.motion.distanceEnter, 0);
   assert.equal(theme.motion.scaleDropdownIn, 1);
   assert.equal(theme.motion.scaleDropdownOut, 1);
-  assert.equal(theme.typography.fontSizes.body, Math.round(FONT_SIZES.body * 1.25 * 100) / 100);
+  // Base fontSizes stay unscaled so NSH windows using set_font_scale() never double-scale.
+  assert.equal(theme.typography.fontSizes.body, FONT_SIZES.body);
+  assert.equal(
+    theme.typography.scaledFontSizes.body,
+    Math.round(FONT_SIZES.body * 1.25 * 100) / 100,
+  );
   assert.equal(theme.typography.baseFontWeight, 500);
   assert.equal(theme.states.focusRing, theme.colors.accent);
 

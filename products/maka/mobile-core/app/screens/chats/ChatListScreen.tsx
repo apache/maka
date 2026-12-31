@@ -735,9 +735,18 @@ function SessionRow(props: {
     } else showToast(tr('Refresh and try again.'));
   };
 
+  const muted = () => s().kind === 'room' && s().muted === true;
+  const roomUnreadCount = () => (s().kind === 'room' ? (s().unreadCount ?? 0) : 0);
+  const numericUnread = () =>
+    s().kind === 'room' &&
+    s().activity !== 'waiting' &&
+    unread(props.item) &&
+    !muted() &&
+    roomUnreadCount() > 0;
   const statusKind = () => {
     if (s().activity === 'waiting') return 'waiting' as const;
-    if (unread(props.item)) return 'unread' as const;
+    if (unread(props.item) && !numericUnread())
+      return s().kind === 'room' ? ('roomUnread' as const) : ('unread' as const);
     return null;
   };
 
@@ -805,7 +814,11 @@ function SessionRow(props: {
         manualMode() && tr('Manual'),
         s().activity === 'waiting' && pendingLabel(),
         prompt(),
-        unread(props.item) && tr('Unread'),
+        unread(props.item) &&
+          (numericUnread()
+            ? tr('{count} unread', { count: formatCount(roomUnreadCount()) })
+            : tr('Unread')),
+        muted() && tr('Muted'),
         selection.editing() && s().kind === 'room' && tr('Room'),
         (selection.editing() || showComputer()) && props.item.hostName,
         unavailable() &&
@@ -916,6 +929,32 @@ function SessionRow(props: {
               {formatRelativeTime(s().updatedAt)}
             </Text>
           </If>
+          <If when={numericUnread()}>
+            <View
+              style={{
+                minWidth: 18,
+                height: 18,
+                paddingHorizontal: 5,
+                borderRadius: 9,
+                backgroundColor: token('glass-destructive'),
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Text
+                style={{
+                  ...type.caption,
+                  fontSize: 11,
+                  lineHeight: 14,
+                  fontWeight: '600',
+                  color: token('glass-primary-fg'),
+                  fontVariant: ['tabular-nums'],
+                }}
+              >
+                {roomUnreadCount() > 99 ? '99+' : String(roomUnreadCount())}
+              </Text>
+            </View>
+          </If>
         </View>
 
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
@@ -955,6 +994,9 @@ function SessionRow(props: {
             <Text style={{ ...type.caption, color: token('muted-foreground') }}>
               {tr('Manual')}
             </Text>
+          </If>
+          <If when={muted()}>
+            <Icon name="mute" color={token('muted-foreground')} size={13} />
           </If>
           <If when={s().kind === 'room' && s().activity === 'idle'}>
             <Text style={{ ...type.caption, color: token('primary') }}>{tr('Room')}</Text>

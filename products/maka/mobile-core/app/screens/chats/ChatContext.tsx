@@ -40,6 +40,7 @@ export type ContextPin = {
   title: string;
   detail: string;
   subtitle?: string;
+  work?: { label: string; needsYou: boolean };
   zoomSource?: string;
 };
 
@@ -50,6 +51,7 @@ export function contextPageHeight(folded: boolean) {
 
 export function ChatContext(props: {
   rootId: string;
+  inline: boolean;
   pins: readonly ContextPin[];
   working: number;
   active: boolean;
@@ -60,6 +62,7 @@ export function ChatContext(props: {
   onOpen: (id: ContextPin['id']) => void;
 }) {
   const height = () => contextPageHeight(props.folded);
+  const title = (pin: ContextPin) => (pin.work ? pin.title + ' · ' + pin.work.label : pin.title);
   const multiple = () => props.pins.length > 1;
   const needsCount = (id: ContextPin['id']) => id === 'goal' || id === 'sides';
   const thumbHeight = () => Math.max(3, (height() - 16) / props.pins.length);
@@ -83,39 +86,45 @@ export function ChatContext(props: {
     <View
       sharedElement={props.pins[props.page]?.zoomSource}
       style={{
-        backgroundColor: token('surface-elevated'),
-        borderRadius: spacing.panelRadius,
-        borderCurve: 'continuous',
-        borderColor: token('separator'),
-        borderWidth: increaseContrast() ? 1 : spacing.hairline,
+        ...(props.inline
+          ? { borderBottomWidth: spacing.hairline, borderColor: token('separator') }
+          : {
+              backgroundColor: token('surface-elevated'),
+              borderRadius: spacing.panelRadius,
+              borderCurve: 'continuous',
+              borderColor: token('separator'),
+              borderWidth: increaseContrast() ? 1 : spacing.hairline,
+              paddingLeft: 14,
+              paddingRight: multiple() ? 0 : 14,
+            }),
         width: '100%',
         flexDirection: 'row',
         alignItems: 'center',
-        paddingLeft: 14,
         gap: 10,
-        paddingRight: multiple() ? 0 : 14,
       }}
     >
-      <View
-        accessibilityElementsHidden
-        style={{
-          height: height() - 16,
-          width: 3,
-          borderRadius: 2,
-          backgroundColor: token('glass-slider-track'),
-        }}
-      >
+      <If when={!props.inline}>
         <View
+          accessibilityElementsHidden
           style={{
-            height: thumbHeight(),
-            marginTop: multiple()
-              ? ((height() - 16 - thumbHeight()) * props.page) / (props.pins.length - 1)
-              : 0,
+            height: height() - 16,
+            width: 3,
             borderRadius: 2,
-            backgroundColor: token('glass-accent'),
+            backgroundColor: token('glass-slider-track'),
           }}
-        />
-      </View>
+        >
+          <View
+            style={{
+              height: thumbHeight(),
+              marginTop: multiple()
+                ? ((height() - 16 - thumbHeight()) * props.page) / (props.pins.length - 1)
+                : 0,
+              borderRadius: 2,
+              backgroundColor: token('glass-accent'),
+            }}
+          />
+        </View>
+      </If>
       <Each of={[layout()]} key={(key) => key}>
         {() => {
           const initialOffset = { y: props.page * height() };
@@ -145,7 +154,7 @@ export function ChatContext(props: {
                   <Button
                     testID={'chat-context-' + pin().id}
                     accessibilityLabel={[
-                      pin().title,
+                      title(pin()),
                       pin().detail,
                       ...(needsCount(pin().id) && props.working
                         ? [tr('Subagents'), tr('{count} running', { count: props.working })]
@@ -157,30 +166,68 @@ export function ChatContext(props: {
                       hostStatusText(props.rootId),
                     ].join(' · ')}
                     onPress={() => open(pin().id)}
+                    activeStyle={
+                      props.inline ? { opacity: 0.65 } : { backgroundColor: token('row-pressed') }
+                    }
                     style={{
                       height: height(),
+                      paddingRight: props.inline && !multiple() ? 18 : 0,
                       justifyContent: 'center',
                       alignItems: 'stretch',
                       flexDirection: 'column',
                     }}
                   >
+                    <If when={props.inline && !multiple()}>
+                      <View
+                        accessibilityElementsHidden
+                        style={{ position: 'absolute', right: 0, top: (height() - 14) / 2 }}
+                      >
+                        <Icon name="chevronRight" size={14} color={token('tertiary-foreground')} />
+                      </View>
+                    </If>
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <If when={props.inline && pin().work?.needsYou}>
+                        <StatusDot kind="waiting" size={6} />
+                      </If>
                       <Text
                         style={{
                           ...type.caption,
-                          color: token('glass-accent'),
+                          color: props.inline ? token('glass-muted') : token('glass-accent'),
                           numberOfLines: 1,
                           textOverflow: 'ellipsis',
                           flexShrink: 1,
                         }}
                       >
-                        {pin().title}
+                        {props.inline && pin().work ? pin().title + ' ·' : title(pin())}
                       </Text>
-                      <StatusDot kind={hostStatusKind(props.rootId)} size={6} />
+                      <If when={props.inline ? pin().work : undefined}>
+                        {(work) => (
+                          <Text
+                            style={{
+                              ...type.caption,
+                              color: work().needsYou ? token('warning-ink') : token('glass-muted'),
+                              numberOfLines: 1,
+                              textOverflow: 'ellipsis',
+                              flexShrink: 1,
+                            }}
+                          >
+                            {work().label}
+                          </Text>
+                        )}
+                      </If>
+                      <If when={!props.inline}>
+                        <StatusDot kind={hostStatusKind(props.rootId)} size={6} />
+                      </If>
+                      <If when={props.inline && props.folded}>
+                        <Text style={{ ...type.caption, color: token('glass-muted') }}>·</Text>
+                      </If>
                       <Text
                         style={{
                           ...type.caption,
-                          color: token('glass-muted'),
+                          color:
+                            props.inline && props.folded
+                              ? token('foreground')
+                              : token('glass-muted'),
                           numberOfLines: 1,
                           textOverflow: 'ellipsis',
                           flex: 1,
@@ -189,7 +236,12 @@ export function ChatContext(props: {
                       >
                         {props.folded && pin().id.startsWith('child:')
                           ? pin().detail
-                          : (props.status ?? (props.folded ? pin().detail : pin().subtitle))}
+                          : (props.status ??
+                            (props.folded
+                              ? pin().detail
+                              : props.inline
+                                ? undefined
+                                : pin().subtitle))}
                       </Text>
                     </View>
                     <If when={!props.folded}>
@@ -220,7 +272,7 @@ export function ChatContext(props: {
           accessibilityLabel={tr('Context')}
           items={props.pins.map((pin) => ({
             id: pin.id,
-            label: pin.id.startsWith('child:') ? pin.title + ' · ' + pin.detail : pin.title,
+            label: pin.id.startsWith('child:') ? pin.title + ' · ' + pin.detail : title(pin),
           }))}
           onSelect={({ id }) => open(id)}
         >
@@ -232,7 +284,25 @@ export function ChatContext(props: {
               justifyContent: 'center',
             }}
           >
-            <Icon name="pin" size={20} color={token('glass-accent')} />
+            <If
+              when={props.inline}
+              else={<Icon name="pin" size={20} color={token('glass-accent')} />}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}>
+                <Text
+                  adjustsFontSizeToFit
+                  style={{
+                    ...type.caption,
+                    color: token('glass-muted'),
+                    numberOfLines: 1,
+                    flexShrink: 1,
+                  }}
+                >
+                  {formatCount(props.page + 1) + '/' + formatCount(props.pins.length)}
+                </Text>
+                <Icon name="chevronDown" size={12} color={token('glass-muted')} />
+              </View>
+            </If>
           </View>
         </MenuButton>
       </If>

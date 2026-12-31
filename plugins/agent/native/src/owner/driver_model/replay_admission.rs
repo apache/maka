@@ -79,7 +79,9 @@ impl<'a> ReplayTarget<'a> {
     pub fn is_chat_completions(self) -> bool {
         matches!(
             self.provider,
-            ProviderKind::OpenaiChatCompletions | ProviderKind::OpenaiCompatible { .. }
+            ProviderKind::OpenaiChatCompletions
+                | ProviderKind::OpenaiCompatible { .. }
+                | ProviderKind::BuiltinLocal
         )
     }
 

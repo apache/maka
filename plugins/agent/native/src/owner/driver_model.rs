@@ -1320,6 +1320,7 @@ impl DriverModel {
                     | maka_model::ProviderKind::OpenaiResponses
                     | maka_model::ProviderKind::OpenResponses(_)
                     | maka_model::ProviderKind::Anthropic
+                    | maka_model::ProviderKind::BuiltinLocal
             );
         let (mut prompt, shared_snapshot) = if retain_prompt {
             box_future(|| {

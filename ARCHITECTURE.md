@@ -73,3 +73,7 @@ Core execution guarantees:
 ## Build, SDK generation, and CI
 
 `maka-schema` (`tools/schema`) exports Rust contracts into [`@maka-agent/plugin-sdk`](packages/plugin-sdk/README.md) without compiling V8 or the full product. CLI builds embed the default product bundle and workbench UI, while installed plugins load dynamically from the package store. Local `just` recipes and GitHub Actions share change-based test routing and `cargo nextest` archive execution in [`scripts/ci.mjs`](scripts/ci.mjs).
+
+## Subsystem architecture documents
+
+- [Full-Duplex Floating Baka Architecture](docs/full-duplex-floating-baka.md): unified hardware-AEC audio, realtime call runs, multi-provider adapters, filtered screen capture, physical stop, and the single-window fused glass desktop overlay.

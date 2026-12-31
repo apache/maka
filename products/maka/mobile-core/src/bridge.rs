@@ -18,12 +18,14 @@
  */
 
 mod consent;
+mod diagnostics;
 mod operation;
 pub mod preview_stream;
 pub(crate) mod refresh;
 
+use diagnostics::Trace;
 use maka_remote_client::{
-    DeviceIdentity, FleetRouter, HostProfile, MirrorRequest, PairingNameError,
+    DeviceIdentity, DialStage, FleetRouter, HostProfile, MirrorRequest, PairingNameError,
     PendingOperationJournal, PendingPairing, RelayAuthorization, RemoteCallHandle,
     RemoteClientError, RemoteHostConnection, RemoteSubscription, RootId, SavedHosts,
     ServerConnectFailure, ServerConnection, ServerDeviceDenial, ServerDirectory, ServerEnrollment,
@@ -40,7 +42,7 @@ use std::{
         Arc, Mutex as SyncMutex, Weak,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     runtime::Handle,
@@ -251,6 +253,7 @@ struct Pending {
 }
 
 struct ActiveHost {
+    connected_at: Instant,
     dictation_scope: Option<consent::Scope>,
     dictation: CancellationToken,
     authority: Authority,
@@ -575,6 +578,7 @@ pub struct HostBridge {
 }
 
 pub struct Bridge {
+    log_key: std::hash::RandomState,
     state: Mutex<State>,
     fleet: FleetRouter,
     operations: Operations,
@@ -654,6 +658,7 @@ impl HostBridge {
             .map(|host| (host.root_id().to_owned(), host.clone()))
             .collect();
         let bridge = Arc::new(Bridge {
+            log_key: Default::default(),
             state: Mutex::new(State {
                 profiles,
                 grants,
@@ -1045,6 +1050,7 @@ impl Bridge {
                     .server
                     .as_ref()
                     .map(|s| s.connection.clone());
+                let started = Instant::now();
                 let server = ServerConnection::enroll(
                     &self.server_path,
                     &self.identity,
@@ -1052,7 +1058,9 @@ impl Bridge {
                     previous.as_ref(),
                 )
                 .await
+                .inspect_err(|cause| self.server_error("enroll", started, cause))
                 .map_err(error)?;
+                self.record_step(Trace::anonymous("server"), "enroll", started, "ok");
                 let _edit = self.profile_edits.lock().await;
                 let mut state = self.state.lock().await;
                 self.retire_directory(&mut state);
@@ -1071,7 +1079,11 @@ impl Bridge {
                     request,
                 } = decode(data)?;
                 let server = self.state.lock().await.mirror_server(generation)?.clone();
-                let result = server.mirror(request).await;
+                let started = Instant::now();
+                let result = server
+                    .mirror(request)
+                    .await
+                    .inspect_err(|cause| self.server_error("mirror", started, cause));
                 self.state.lock().await.mirror_server(generation)?;
                 result.map_err(error)
             }
@@ -1261,12 +1273,16 @@ impl Bridge {
         // In debug builds, inline dial futures can overflow small iOS thread
         // stacks through nested cancellation and dispatch frames.
         let pairing = cancel
-            .run_until_cancelled(Box::pin(PendingPairing::begin(
-                &self.identity,
-                uri.trim(),
-                now,
-                credential.as_deref().map(RelayCredential::authorization),
-                &saved,
+            .run_until_cancelled(Box::pin(self.dial(
+                Trace::anonymous("pair"),
+                DialStage::Ticket,
+                PendingPairing::begin(
+                    &self.identity,
+                    uri.trim(),
+                    now,
+                    credential.as_deref().map(RelayCredential::authorization),
+                    &saved,
+                ),
             )))
             .await
             .ok_or("connection cancelled")?
@@ -1362,20 +1378,34 @@ impl Bridge {
         sas: &str,
         label: &str,
     ) -> Result<Value, String> {
-        let redeemed = Box::pin(pending.pairing.redeem(sas, Some(label.to_owned())))
-            .await
-            .map_err(error)?;
+        let trace = self
+            .trace("pair", pending.pairing.root_id())
+            .with_path(pending.pairing.path_summary());
+        let redeemed = Box::pin(self.dial(
+            trace,
+            DialStage::Redeem,
+            pending.pairing.redeem(sas, Some(label.to_owned())),
+        ))
+        .await
+        .map_err(error)?;
+        let started = Instant::now();
         self.save_redeemed(id, redeemed.profile().clone(), pending.credential)
-            .await?;
+            .await
+            .inspect_err(|_| self.record_step(trace, "save", started, "failed"))?;
         if cancel.is_cancelled() {
             return Err("pairing saved; connection cancelled".into());
         }
         let (_, connection) = cancel
-            .run_until_cancelled(Box::pin(redeemed.admit()))
+            .run_until_cancelled(Box::pin(self.dial(
+                trace,
+                DialStage::Channel,
+                redeemed.admit(),
+            )))
             .await
             .ok_or("pairing saved; connection cancelled")?
             .map_err(error)?;
-        self.install(id, connection, "quic", None).await
+        self.install_observed(trace, id, connection, "quic", None)
+            .await
     }
 
     async fn save_redeemed(
@@ -1517,7 +1547,7 @@ impl Bridge {
             redeem.pause_on_save = true;
         }
         state.clear_admission(root);
-        self.remove_connection(&mut state, root_id);
+        self.end_connection(&mut state, root_id, "disconnect", "ok");
         let snapshot = self.snapshot(&state);
         self.emit("ios.hostState", snapshot.clone());
         Ok(snapshot)
@@ -1581,6 +1611,7 @@ impl Bridge {
                 let state = self.state.lock().await;
                 state.joined_server(generation)?.connection.clone()
             };
+            let started = Instant::now();
             let response = server.directory().await;
             let _edit = self.profile_edits.lock().await;
             let mut state = self.state.lock().await;
@@ -1588,6 +1619,7 @@ impl Bridge {
             let mut directory = match response {
                 Ok(directory) => directory,
                 Err(cause) => {
+                    self.server_error("directory", started, &cause);
                     let auth_rejected = cause.is_auth_rejected();
                     if auth_rejected {
                         self.deny_server(&mut state, DirectorySync::AccessDenied);
@@ -1623,6 +1655,12 @@ impl Bridge {
                     .insert(root.as_str().to_owned());
             }
             if let Some(denial) = device_denial {
+                self.record_step(
+                    Trace::anonymous("server"),
+                    "directory",
+                    started,
+                    "accessDenied",
+                );
                 let roots = directory
                     .hosts
                     .into_iter()
@@ -1693,6 +1731,9 @@ impl Bridge {
                     admissions.push((host.clone(), id, cancel));
                 }
             }
+            if !admissions.is_empty() || manual_root.is_some() {
+                self.record_step(Trace::anonymous("server"), "directory", started, "ok");
+            }
             state.server.as_mut().unwrap().sync = DirectorySync::Ready(directory.clone());
             self.emit("ios.hostState", self.snapshot(&state));
             (directory, admissions)
@@ -1702,13 +1743,22 @@ impl Bridge {
         for (host, id, cancel) in admissions {
             let bridge = self.clone();
             let directory = directory.clone();
+            let manual = manual_root == Some(host.root_id.as_str());
             dials.spawn(async move {
                 let root: RootId = host.root_id.clone().into();
                 let mut can_retry = true;
                 let mut server_failure = ServerConnectFailure::Unknown;
+                let trace = bridge.trace(
+                    if manual { "serverManual" } else { "server" },
+                    root.as_str(),
+                );
                 let result = async {
                     let connection = cancel
-                        .run_until_cancelled(Box::pin(directory.connect(&bridge.identity, &host)))
+                        .run_until_cancelled(Box::pin(bridge.dial(
+                            trace,
+                            DialStage::Endpoint,
+                            directory.connect(&bridge.identity, &host),
+                        )))
                         .await
                         .ok_or("connection cancelled")?
                         .map_err(|cause| {
@@ -1716,7 +1766,9 @@ impl Bridge {
                             server_failure = directory_failure(&cause);
                             error(cause)
                         })?;
-                    bridge.install(id, connection, "quic", None).await
+                    bridge
+                        .install_observed(trace, id, connection, "quic", None)
+                        .await
                 }
                 .await;
                 bridge
@@ -1804,11 +1856,23 @@ impl Bridge {
             (id, profile, credential)
         };
         let mut can_retry = true;
+        let trace = self.trace(
+            if request.automatic {
+                "automatic"
+            } else {
+                "saved"
+            },
+            root,
+        );
         let result = async {
             let connection = cancel
-                .run_until_cancelled(Box::pin(profile.reconnect(
-                    &self.identity,
-                    credential.as_deref().map(RelayCredential::authorization),
+                .run_until_cancelled(Box::pin(self.dial(
+                    trace,
+                    DialStage::Endpoint,
+                    profile.reconnect(
+                        &self.identity,
+                        credential.as_deref().map(RelayCredential::authorization),
+                    ),
                 )))
                 .await
                 .ok_or("connection cancelled")?
@@ -1816,7 +1880,8 @@ impl Bridge {
                     can_retry = retryable(&cause);
                     error(cause)
                 })?;
-            self.install(id, connection, "quic", credential).await
+            self.install_observed(trace, id, connection, "quic", credential)
+                .await
         }
         .await;
         self.finish_admission(root, id, &cancel, &result, can_retry, None)
@@ -1826,6 +1891,10 @@ impl Bridge {
 
     async fn direct(self: &Arc<Self>, direct: Direct) -> Result<Value, String> {
         let root = direct.root_id.as_str();
+        let trace = Trace {
+            route: Some("websocket"),
+            ..self.trace("websocket", root)
+        };
         let cancel = CancellationToken::new();
         let id = {
             let mut state = self.state.lock().await;
@@ -1835,19 +1904,26 @@ impl Bridge {
         };
         let result = async {
             let connection = cancel
-                .run_until_cancelled(Box::pin(RemoteHostConnection::connect_websocket(
-                    direct.endpoint.trim(),
-                    TlsTrust::System,
-                    direct.bearer.into(),
-                    root,
-                    direct
-                        .client_instance
-                        .map_or_else(|| self.peer_id.clone(), Into::into),
-                )))
+                .run_until_cancelled(Box::pin(
+                    self.dial(
+                        trace,
+                        DialStage::WebSocket,
+                        RemoteHostConnection::connect_websocket(
+                            direct.endpoint.trim(),
+                            TlsTrust::System,
+                            direct.bearer.into(),
+                            root,
+                            direct
+                                .client_instance
+                                .map_or_else(|| self.peer_id.clone(), Into::into),
+                        ),
+                    ),
+                ))
                 .await
                 .ok_or("connection cancelled")?
                 .map_err(error)?;
-            self.install(id, connection, "websocket", None).await
+            self.install_observed(trace, id, connection, "websocket", None)
+                .await
         }
         .await;
         self.finish_admission(root, id, &cancel, &result, true, None)
@@ -1936,8 +2012,32 @@ impl Bridge {
             state.cancel_pairing();
         }
         state.clear_admission(root);
-        self.remove_connection(&mut state, root_id);
+        self.end_connection(&mut state, root_id, "unpair", "ok");
         Ok(self.snapshot(&state))
+    }
+
+    async fn install_observed(
+        self: &Arc<Self>,
+        trace: Trace,
+        id: u64,
+        connection: RemoteHostConnection,
+        transport: &str,
+        credential: Option<Arc<RelayCredential>>,
+    ) -> Result<Value, String> {
+        let started = Instant::now();
+        let trace = if transport == "quic" {
+            trace.with_path(connection.path_summary())
+        } else {
+            trace
+        };
+        let installed = self.install(id, connection, transport, credential).await;
+        self.record_step(
+            trace,
+            "install",
+            started,
+            if installed.is_ok() { "ok" } else { "failed" },
+        );
+        installed
     }
 
     async fn install(
@@ -1995,7 +2095,7 @@ impl Bridge {
                 Some((scope.clone(), references))
             });
             let info = json!({
-                "rootId": root_id, "epoch": connection.epoch(),
+                "rootId": root_id, "epoch": connection.epoch(), "logAlias": self.trace("host",root).alias,
                 "session": connection.session(), "generation": id, "endpoints": endpoints,
                 "pathSummary": path_summary(connection.path_summary()), "transport": transport,
             });
@@ -2004,9 +2104,10 @@ impl Bridge {
             } else {
                 None
             };
-            state.connections.insert(
+            let previous = state.connections.insert(
                 root.into(),
                 ActiveHost {
+                    connected_at: Instant::now(),
                     dictation_scope,
                     dictation: retired.child_token(),
                     authority,
@@ -2018,6 +2119,9 @@ impl Bridge {
                     info,
                 },
             );
+            if let Some(active) = previous {
+                self.record_end(root, &active, "retired", "ok");
+            }
             (self.snapshot(&state), uploads)
         };
         let bridge = self.clone();
@@ -2134,8 +2238,34 @@ impl Bridge {
     }
 
     fn remove_connection(&self, state: &mut State, root_id: &RootId) {
+        self.end_connection(state, root_id, "retired", "ok");
+    }
+
+    fn end_connection(
+        &self,
+        state: &mut State,
+        root_id: &RootId,
+        stage: &'static str,
+        outcome: &'static str,
+    ) {
         self.fleet.unregister(root_id);
-        state.connections.remove(root_id.as_str());
+        if let Some(active) = state.connections.remove(root_id.as_str()) {
+            self.record_end(root_id.as_str(), &active, stage, outcome);
+        }
+    }
+
+    fn record_end(
+        &self,
+        root: &str,
+        active: &ActiveHost,
+        stage: &'static str,
+        outcome: &'static str,
+    ) {
+        let trace = Trace {
+            route: diagnostics::route(&active.info),
+            ..self.trace("host", root)
+        };
+        self.record_step(trace, stage, active.connected_at, outcome);
     }
 
     async fn monitor(
@@ -2161,7 +2291,8 @@ impl Bridge {
                         let mut state = self.state.lock().await;
                         if let Some(active) = state.current(root, id) {
                             let mirrored = active.authority == Authority::Server;
-                            self.remove_connection(&mut state, &root_id);
+                            let outcome = disconnected.as_ref().err().map_or("closed", diagnostics::category);
+                            self.end_connection(&mut state, &root_id, "lost", outcome);
                             if let Err(cause) = disconnected
                                 && (mirrored || state.profiles.contains_key(root))
                             {
@@ -2181,7 +2312,13 @@ impl Bridge {
                         if let Some(active) = state.connections.get_mut(root).filter(|active| active.id == id)
                             && active.info["pathSummary"] != path
                         {
+                            let previous = diagnostics::route(&active.info);
                             active.info["pathSummary"] = path.clone();
+                            let route = diagnostics::route(&active.info);
+                            if previous != route {
+                                let trace = Trace { route, ..self.trace("host", root) };
+                                self.record_step(trace, "path", active.connected_at, "ok");
+                            }
                             self.emit("ios.hostPath", json!({ "rootId": root, "generation": id, "pathSummary": path }));
                         }
                     }

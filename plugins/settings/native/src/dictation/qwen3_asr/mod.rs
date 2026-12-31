@@ -41,14 +41,11 @@ use super::assets::{
     QWEN3_ASR_0_6B_Q8_MODEL_ID, QWEN3_ASR_0_6B_VOCAB_ASSET_ID, QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
     QWEN3_ASR_0_6B_WEIGHTS_SHA256, VoiceAssetManager,
 };
-use super::local_asr::{
-    MAX_LOCAL_ASR_SESSION_DURATION_MS, MAX_LOCAL_ASR_SESSION_SAMPLES,
-    decode_wav_to_16khz_mono_pcm16,
-};
+use super::local_asr::decode_wav_to_16khz_mono_pcm16;
 use super::streaming::{
-    AudioChunk, PCM16_BYTES_PER_SAMPLE, TranscriptEvent, UtteranceRangeMs, VOICE_SAMPLE_RATE_HZ,
-    VoiceBackendTier, VoiceEngine, VoiceEngineCapabilities, VoiceError, VoiceSession,
-    VoiceSessionConfig, VoiceSessionState, VoiceSessionStateMachine,
+    AudioChunk, TranscriptEvent, UtteranceRangeMs, VOICE_SAMPLE_RATE_HZ, VoiceBackendTier,
+    VoiceEngine, VoiceEngineCapabilities, VoiceError, VoiceSession, VoiceSessionConfig,
+    VoiceSessionState, VoiceSessionStateMachine,
 };
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -1485,16 +1482,7 @@ impl VoiceEngine for Qwen3AsrEngine {
     }
 
     fn capabilities(&self) -> VoiceEngineCapabilities {
-        VoiceEngineCapabilities {
-            tier: self.device_mode.backend_tier(),
-            streaming: true,
-            built_in_vad: false,
-            second_pass_refinement: true,
-            vocabulary_biasing: false,
-            on_demand_runtime: true,
-            max_audio_bytes: MAX_LOCAL_ASR_SESSION_SAMPLES * PCM16_BYTES_PER_SAMPLE,
-            max_duration_ms: MAX_LOCAL_ASR_SESSION_DURATION_MS,
-        }
+        VoiceEngineCapabilities::local_stream(self.device_mode.backend_tier(), true)
     }
 
     fn start_session(

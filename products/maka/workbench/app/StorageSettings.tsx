@@ -55,15 +55,38 @@ import {
 } from './storageSettingsState';
 import {
   Button,
-  C,
-  captionTextStyle,
-  chartColors,
-  fontSizes,
-  fontWeights,
-  quietFocusStyle,
-  radius,
-  stateLayer,
-} from './ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
+  resolveOnSolidColor,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+
+const storageCaptionStyle = () => {
+  const theme = useResolvedTheme();
+  return { fontSize: theme.typography.fontSizes.secondary, lineHeight: theme.terminal ? 16 : 20 };
+};
+const storageFocusStyle = () => {
+  const theme = useResolvedTheme();
+  return theme.terminal
+    ? { backgroundColor: theme.colors.raised }
+    : {
+        outlineStyle: 'solid' as const,
+        outlineWidth: 2,
+        outlineColor: theme.states.focusRing,
+        outlineOffset: -2,
+      };
+};
+const storageChartColors = () => {
+  const theme = useResolvedTheme();
+  return [
+    theme.colors.accent,
+    ...(theme.dark
+      ? ['#68c4b8', '#b6a3f0', '#daa75d', '#ec93a8', '#a3b3c4']
+      : ['#167f75', '#7460a7', '#93640c', '#a35166', '#627080']),
+  ];
+};
 
 const terminal = platform.idiom === 'terminal';
 
@@ -95,9 +118,9 @@ const categoryIcons: Record<StorageCategoryId, IconName> = {
 };
 
 function categoryColor(id: StorageCategoryId): string {
-  const palette = chartColors();
+  const palette = storageChartColors();
   const idx = categoryOrder.indexOf(id);
-  return palette[idx >= 0 ? idx % palette.length : 0] ?? C.accent;
+  return palette[idx >= 0 ? idx % palette.length : 0] ?? useResolvedTheme().colors.accent;
 }
 
 function compactPath(fullPath: string): string {
@@ -168,18 +191,23 @@ function worktreeStatusLabel(status: StorageWorktreeStatus): string {
 }
 
 function Pill(props: { label: string; tone?: 'neutral' | 'warning' | 'accent' }) {
+  const theme = () => useResolvedTheme();
   const fg = () =>
-    props.tone === 'warning' ? C.warning : props.tone === 'accent' ? C.accentText : C.secondary;
+    props.tone === 'warning'
+      ? resolveSurfaceStatusForeground(theme(), 'group', 'warning')
+      : props.tone === 'accent'
+        ? theme().surfaces.group.foregrounds.accentText
+        : theme().surfaces.group.foregrounds.secondary;
   return (
     <View
       style={{
         paddingHorizontal: terminal ? 4 : 6,
         paddingVertical: terminal ? 0 : 2,
-        borderRadius: radius(6),
-        backgroundColor: C.card,
+        borderRadius: lookRadius(theme().look, 6),
+        backgroundColor: theme().surfaces.group.background,
       }}
     >
-      <Text style={{ ...captionTextStyle, color: fg() }}>{props.label}</Text>
+      <Text style={{ ...storageCaptionStyle(), color: fg() }}>{props.label}</Text>
     </View>
   );
 }
@@ -190,26 +218,37 @@ function SelectBox(props: {
   label: string;
   onToggle(): void;
 }) {
+  const theme = () => useResolvedTheme();
   return (
     <Button
+      emphasis="bare"
+      surface="group"
+      pressScale="icon"
       accessibilityLabel={props.label}
       disabled={props.disabled}
       onPress={props.onToggle}
       style={{
         width: terminal ? 16 : 18,
+        minHeight: terminal ? 16 : 18,
         height: terminal ? 16 : 18,
-        borderRadius: radius(5),
+        paddingHorizontal: 0,
+        paddingVertical: 0,
+        borderRadius: lookRadius(theme().look, 5),
         borderWidth: 1,
-        borderColor: props.checked ? C.accent : C.line,
-        backgroundColor: props.checked ? C.accent : 'transparent',
+        borderColor: props.checked ? theme().colors.accent : theme().colors.line,
+        backgroundColor: props.checked ? theme().colors.accent : 'transparent',
         alignItems: 'center',
         justifyContent: 'center',
         opacity: props.disabled ? 0.4 : 1,
       }}
-      focusStyle={quietFocusStyle()}
+      focusStyle={storageFocusStyle()}
     >
       <If when={props.checked}>
-        <Icon name="check" size={12} color={C.onAction} />
+        <Icon
+          name="check"
+          size={12}
+          color={resolveOnSolidColor(theme().colors.accent, theme()).foreground}
+        />
       </If>
     </Button>
   );
@@ -354,14 +393,19 @@ function StorageOverviewView(props: { owner: StorageSettingsOwner }) {
             <View style={{ gap: 2, minWidth: 0, flex: 1 }}>
               <Text
                 style={{
-                  fontSize: terminal ? fontSizes.heading : fontSizes.display,
-                  fontWeight: fontWeights.semibold,
-                  color: C.text,
+                  fontSize: terminal ? FONT_SIZES.heading : FONT_SIZES.display,
+                  fontWeight: FONT_WEIGHTS.semibold,
+                  color: useResolvedTheme().surfaces.group.foregrounds.text,
                 }}
               >
                 {formatStorageBytes(data().totalBytes)}
               </Text>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>
+              <Text
+                style={{
+                  ...storageCaptionStyle(),
+                  color: useResolvedTheme().surfaces.group.foregrounds.muted,
+                }}
+              >
                 {hovered()
                   ? `${categoryTitle(hovered()!.id)} · ${
                       isPendingCategory(hovered()!.id) ? '…' : formatStorageBytes(hovered()!.bytes)
@@ -392,8 +436,8 @@ function StorageOverviewView(props: { owner: StorageSettingsOwner }) {
             <View
               style={{
                 height: 12,
-                borderRadius: radius(6),
-                backgroundColor: C.card,
+                borderRadius: lookRadius(useResolvedTheme().look, 6),
+                backgroundColor: useResolvedTheme().surfaces.group.background,
                 flexDirection: 'row',
                 overflow: 'hidden',
                 gap: 2,
@@ -408,6 +452,9 @@ function StorageOverviewView(props: { owner: StorageSettingsOwner }) {
                     Math.max(1, Math.round((cat().bytes / totalForBar()) * 1000));
                   return (
                     <Button
+                      emphasis="bare"
+                      surface="group"
+                      pressScale="none"
                       accessibilityLabel={`${categoryTitle(cat().id)}: ${formatStorageBytes(cat().bytes)}`}
                       onPress={() => owner.openCategory(cat().id)}
                       onMouseEnter={() => owner.setHoveredCategory(cat().id)}
@@ -418,8 +465,11 @@ function StorageOverviewView(props: { owner: StorageSettingsOwner }) {
                         flexGrow: weight(),
                         flexBasis: 0,
                         minWidth: 6,
+                        minHeight: 0,
                         height: '100%',
-                        borderRadius: radius(4),
+                        paddingHorizontal: 0,
+                        paddingVertical: 0,
+                        borderRadius: lookRadius(useResolvedTheme().look, 4),
                         backgroundColor: categoryColor(cat().id),
                         opacity: isDimmed() ? 0.3 : 1,
                       }}
@@ -435,6 +485,8 @@ function StorageOverviewView(props: { owner: StorageSettingsOwner }) {
             <Each of={data().categories} key={(c) => c.id}>
               {(cat) => (
                 <Button
+                  emphasis="quiet"
+                  surface="group"
                   accessibilityLabel={categoryTitle(cat().id)}
                   onPress={() => owner.openCategory(cat().id)}
                   onMouseEnter={() => owner.setHoveredCategory(cat().id)}
@@ -459,7 +511,12 @@ function StorageOverviewView(props: { owner: StorageSettingsOwner }) {
                       backgroundColor: categoryColor(cat().id),
                     }}
                   />
-                  <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                  <Text
+                    style={{
+                      ...storageCaptionStyle(),
+                      color: useResolvedTheme().surfaces.group.foregrounds.secondary,
+                    }}
+                  >
                     {categoryTitle(cat().id)}
                   </Text>
                 </Button>
@@ -481,7 +538,9 @@ function StorageOverviewView(props: { owner: StorageSettingsOwner }) {
                 }}
                 style={{
                   backgroundColor:
-                    owner.hoveredCategory() === cat().id ? stateLayer('hover') : 'transparent',
+                    owner.hoveredCategory() === cat().id
+                      ? useResolvedTheme().states.hover
+                      : 'transparent',
                 }}
               >
                 <SettingsRow
@@ -501,7 +560,11 @@ function StorageOverviewView(props: { owner: StorageSettingsOwner }) {
                       <Icon
                         name={categoryIcons[cat().id]}
                         size={16}
-                        color={cat().warning ? C.warning : C.secondary}
+                        color={
+                          cat().warning
+                            ? resolveSurfaceStatusForeground(useResolvedTheme(), 'group', 'warning')
+                            : useResolvedTheme().surfaces.group.foregrounds.secondary
+                        }
                       />
                     </View>
                   }
@@ -509,14 +572,20 @@ function StorageOverviewView(props: { owner: StorageSettingsOwner }) {
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                       <Text
                         style={{
-                          ...captionTextStyle,
-                          fontWeight: fontWeights.medium,
-                          color: cat().warning ? C.warning : C.text,
+                          ...storageCaptionStyle(),
+                          fontWeight: FONT_WEIGHTS.medium,
+                          color: cat().warning
+                            ? resolveSurfaceStatusForeground(useResolvedTheme(), 'group', 'warning')
+                            : useResolvedTheme().surfaces.group.foregrounds.text,
                         }}
                       >
                         {isPendingCategory(cat().id) ? '…' : formatStorageBytes(cat().bytes)}
                       </Text>
-                      <Icon name="right" size={14} color={C.muted} />
+                      <Icon
+                        name="right"
+                        size={14}
+                        color={useResolvedTheme().surfaces.group.foregrounds.muted}
+                      />
                     </View>
                   }
                   onPress={() => owner.openCategory(cat().id)}
@@ -664,18 +733,33 @@ function ConversationsDetail(props: { owner: StorageSettingsOwner }) {
           rowGap: 6,
         }}
       >
-        <Text style={{ ...captionTextStyle, color: C.secondary }}>
+        <Text
+          style={{
+            ...storageCaptionStyle(),
+            color: useResolvedTheme().surfaces.group.foregrounds.secondary,
+          }}
+        >
           {tr('Media & archives: {size}', { size: formatStorageBytes(details().artifactBytes) })}
         </Text>
         <If when={details().importedSnapshotBytes > 0}>
-          <Text style={{ ...captionTextStyle, color: C.secondary }}>
+          <Text
+            style={{
+              ...storageCaptionStyle(),
+              color: useResolvedTheme().surfaces.group.foregrounds.secondary,
+            }}
+          >
             {tr('Imported history: {size}', {
               size: formatStorageBytes(details().importedSnapshotBytes),
             })}
           </Text>
         </If>
         <If when={details().sharedContentBytes > 0}>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>
+          <Text
+            style={{
+              ...storageCaptionStyle(),
+              color: useResolvedTheme().surfaces.group.foregrounds.muted,
+            }}
+          >
             {tr('Shared deduplicated: {size}', {
               size: formatStorageBytes(details().sharedContentBytes),
             })}
@@ -771,7 +855,12 @@ function ConversationsDetail(props: { owner: StorageSettingsOwner }) {
           when={page()!.items.length > 0}
           else={
             <View style={{ ...settingsSectionCardStyle(), padding: 20, alignItems: 'center' }}>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>
+              <Text
+                style={{
+                  ...storageCaptionStyle(),
+                  color: useResolvedTheme().surfaces.group.foregrounds.muted,
+                }}
+              >
                 {tr('No matching conversations')}
               </Text>
             </View>
@@ -819,15 +908,20 @@ function ConversationsDetail(props: { owner: StorageSettingsOwner }) {
                         <View style={{ alignItems: 'flex-end' }}>
                           <Text
                             style={{
-                              ...captionTextStyle,
-                              fontWeight: fontWeights.medium,
-                              color: C.text,
+                              ...storageCaptionStyle(),
+                              fontWeight: FONT_WEIGHTS.medium,
+                              color: useResolvedTheme().surfaces.group.foregrounds.text,
                             }}
                           >
                             {formatStorageBytes(item().reclaimableBytes)}
                           </Text>
                           <If when={item().referencedBytes > item().reclaimableBytes}>
-                            <Text style={{ ...captionTextStyle, color: C.muted }}>
+                            <Text
+                              style={{
+                                ...storageCaptionStyle(),
+                                color: useResolvedTheme().surfaces.group.foregrounds.muted,
+                              }}
+                            >
                               {tr('{size} total', {
                                 size: formatStorageBytes(item().referencedBytes),
                               })}
@@ -903,7 +997,12 @@ function WorktreesDetail(props: { owner: StorageSettingsOwner }) {
               gap: 8,
             }}
           >
-            <Text style={{ ...captionTextStyle, color: C.muted }}>
+            <Text
+              style={{
+                ...storageCaptionStyle(),
+                color: useResolvedTheme().surfaces.group.foregrounds.muted,
+              }}
+            >
               {tr('Total {size}', { size: formatStorageBytes(page()!.totalBytes) })}
             </Text>
             <If when={selectedList().length > 0}>
@@ -947,7 +1046,12 @@ function WorktreesDetail(props: { owner: StorageSettingsOwner }) {
           when={page()!.items.length > 0}
           else={
             <View style={{ ...settingsSectionCardStyle(), padding: 20, alignItems: 'center' }}>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>
+              <Text
+                style={{
+                  ...storageCaptionStyle(),
+                  color: useResolvedTheme().surfaces.group.foregrounds.muted,
+                }}
+              >
                 {tr('No isolated workspaces on disk')}
               </Text>
             </View>
@@ -1000,9 +1104,9 @@ function WorktreesDetail(props: { owner: StorageSettingsOwner }) {
                         </If>
                         <Text
                           style={{
-                            ...captionTextStyle,
-                            fontWeight: fontWeights.medium,
-                            color: C.text,
+                            ...storageCaptionStyle(),
+                            fontWeight: FONT_WEIGHTS.medium,
+                            color: useResolvedTheme().surfaces.group.foregrounds.text,
                           }}
                         >
                           {formatStorageBytes(item().bytes)}
@@ -1058,7 +1162,12 @@ function CheckpointsDetail(props: { owner: StorageSettingsOwner }) {
       >
         <If when={page()!.sharedStorage}>
           <View style={{ ...settingsSectionCardStyle(), padding: 14 }}>
-            <Text style={{ ...captionTextStyle, color: C.muted }}>
+            <Text
+              style={{
+                ...storageCaptionStyle(),
+                color: useResolvedTheme().surfaces.group.foregrounds.muted,
+              }}
+            >
               {tr('Checkpoints are managed by shared storage and cannot be cleared locally.')}
             </Text>
           </View>
@@ -1080,9 +1189,9 @@ function CheckpointsDetail(props: { owner: StorageSettingsOwner }) {
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
                   <Text
                     style={{
-                      ...captionTextStyle,
-                      fontWeight: fontWeights.medium,
-                      color: C.warning,
+                      ...storageCaptionStyle(),
+                      fontWeight: FONT_WEIGHTS.medium,
+                      color: resolveSurfaceStatusForeground(useResolvedTheme(), 'group', 'warning'),
                     }}
                   >
                     {formatStorageBytes(page()!.orphanBytes)}
@@ -1127,7 +1236,12 @@ function CheckpointsDetail(props: { owner: StorageSettingsOwner }) {
           when={page()!.sessions.length > 0}
           else={
             <View style={{ ...settingsSectionCardStyle(), padding: 20, alignItems: 'center' }}>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>
+              <Text
+                style={{
+                  ...storageCaptionStyle(),
+                  color: useResolvedTheme().surfaces.group.foregrounds.muted,
+                }}
+              >
                 {tr('No session checkpoints stored')}
               </Text>
             </View>
@@ -1170,9 +1284,9 @@ function CheckpointsDetail(props: { owner: StorageSettingsOwner }) {
                         <If when={!page()!.sharedStorage}>
                           <Text
                             style={{
-                              ...captionTextStyle,
-                              fontWeight: fontWeights.medium,
-                              color: C.text,
+                              ...storageCaptionStyle(),
+                              fontWeight: FONT_WEIGHTS.medium,
+                              color: useResolvedTheme().surfaces.group.foregrounds.text,
                             }}
                           >
                             {formatStorageBytes(item().reclaimableBytes)}
@@ -1214,7 +1328,13 @@ function SearchMemoryDetail(props: { owner: StorageSettingsOwner }) {
           label={tr('Full-text search indexes')}
           description={tr('Derived recall, memory and room search tables')}
           trailing={
-            <Text style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
+            <Text
+              style={{
+                ...storageCaptionStyle(),
+                fontWeight: FONT_WEIGHTS.medium,
+                color: useResolvedTheme().surfaces.group.foregrounds.text,
+              }}
+            >
               {details().dbstatPending && details().searchIndexBytes === 0
                 ? '…'
                 : formatStorageBytes(details().searchIndexBytes)}
@@ -1227,7 +1347,13 @@ function SearchMemoryDetail(props: { owner: StorageSettingsOwner }) {
             count: details().memoryEntryCount,
           })}
           trailing={
-            <Text style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
+            <Text
+              style={{
+                ...storageCaptionStyle(),
+                fontWeight: FONT_WEIGHTS.medium,
+                color: useResolvedTheme().surfaces.group.foregrounds.text,
+              }}
+            >
               {details().dbstatPending && details().memoryBytes === 0
                 ? '…'
                 : formatStorageBytes(details().memoryBytes)}
@@ -1315,7 +1441,12 @@ function PluginsDetail(props: { owner: StorageSettingsOwner; runtime?: UiRuntime
         when={plugins().length > 0}
         else={
           <View style={{ ...settingsSectionCardStyle(), padding: 20, alignItems: 'center' }}>
-            <Text style={{ ...captionTextStyle, color: C.muted }}>
+            <Text
+              style={{
+                ...storageCaptionStyle(),
+                color: useResolvedTheme().surfaces.group.foregrounds.muted,
+              }}
+            >
               {tr('No plugin storage found')}
             </Text>
           </View>
@@ -1370,15 +1501,21 @@ function PluginsDetail(props: { owner: StorageSettingsOwner; runtime?: UiRuntime
                       </If>
                       <Text
                         style={{
-                          ...captionTextStyle,
-                          fontWeight: fontWeights.medium,
-                          color: item().orphaned ? C.warning : C.text,
+                          ...storageCaptionStyle(),
+                          fontWeight: FONT_WEIGHTS.medium,
+                          color: item().orphaned
+                            ? resolveSurfaceStatusForeground(useResolvedTheme(), 'group', 'warning')
+                            : useResolvedTheme().surfaces.group.foregrounds.text,
                         }}
                       >
                         {formatStorageBytes(item().totalBytes)}
                       </Text>
                       <If when={Boolean(viewContribution())}>
-                        <Icon name="right" size={14} color={C.muted} />
+                        <Icon
+                          name="right"
+                          size={14}
+                          color={useResolvedTheme().surfaces.group.foregrounds.muted}
+                        />
                       </If>
                       <If when={item().orphaned && item().dirName !== null}>
                         <SettingsButton
@@ -1424,7 +1561,13 @@ function SystemDetail(props: { owner: StorageSettingsOwner }) {
           })}
           trailing={
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-              <Text style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
+              <Text
+                style={{
+                  ...storageCaptionStyle(),
+                  fontWeight: FONT_WEIGHTS.medium,
+                  color: useResolvedTheme().surfaces.group.foregrounds.text,
+                }}
+              >
                 {formatStorageBytes(dbReclaimable())}
               </Text>
               <SettingsButton
@@ -1444,7 +1587,13 @@ function SystemDetail(props: { owner: StorageSettingsOwner }) {
           }
           trailing={
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-              <Text style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
+              <Text
+                style={{
+                  ...storageCaptionStyle(),
+                  fontWeight: FONT_WEIGHTS.medium,
+                  color: useResolvedTheme().surfaces.group.foregrounds.text,
+                }}
+              >
                 {formatStorageBytes(details().updatesCacheBytes)}
               </Text>
               <SettingsButton
@@ -1464,7 +1613,13 @@ function SystemDetail(props: { owner: StorageSettingsOwner }) {
           }
           trailing={
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-              <Text style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
+              <Text
+                style={{
+                  ...storageCaptionStyle(),
+                  fontWeight: FONT_WEIGHTS.medium,
+                  color: useResolvedTheme().surfaces.group.foregrounds.text,
+                }}
+              >
                 {formatStorageBytes(details().hostLogsBytes)}
               </Text>
               <SettingsButton
@@ -1483,7 +1638,12 @@ function SystemDetail(props: { owner: StorageSettingsOwner }) {
           label={tr('Core runtime database')}
           description={tr('Shared content store, event log & database indexes')}
           trailing={
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+            <Text
+              style={{
+                ...storageCaptionStyle(),
+                color: useResolvedTheme().surfaces.group.foregrounds.secondary,
+              }}
+            >
               {details().dbstatPending ? '…' : formatStorageBytes(details().databaseCoreBytes)}
             </Text>
           }
@@ -1492,7 +1652,12 @@ function SystemDetail(props: { owner: StorageSettingsOwner }) {
           label={tr('Configuration & credentials')}
           description={tr('Settings, model connections & vault')}
           trailing={
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+            <Text
+              style={{
+                ...storageCaptionStyle(),
+                color: useResolvedTheme().surfaces.group.foregrounds.secondary,
+              }}
+            >
               {formatStorageBytes(details().configBytes)}
             </Text>
           }
@@ -1501,7 +1666,12 @@ function SystemDetail(props: { owner: StorageSettingsOwner }) {
           label={tr('Local drafts & client state')}
           description={tr('Unsent messages, recent workspaces & window state')}
           trailing={
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+            <Text
+              style={{
+                ...storageCaptionStyle(),
+                color: useResolvedTheme().surfaces.group.foregrounds.secondary,
+              }}
+            >
               {formatStorageBytes(details().clientStateBytes)}
             </Text>
           }

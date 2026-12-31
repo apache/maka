@@ -53,6 +53,10 @@ export default localizePackage({
       imports: {},
       contributions: {
         root: { kind: 'root' },
+        bakaRealtime: {
+          kind: 'settings',
+          title: localizedTitle('Baka realtime'),
+        },
         quickTools: {
           kind: 'settings',
           title: localizedTitle('Quick tools'),

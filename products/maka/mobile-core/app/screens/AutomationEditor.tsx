@@ -33,7 +33,6 @@ import {
   isAutomationTargetSession,
   isDraftDirty,
   isValidTimeZone,
-  localTimeZone,
   supportedTimeZones,
   validateAndBuildInput,
   validateAndBuildRoomInput,
@@ -45,7 +44,7 @@ import {
 } from '../../../workbench/app/roomMessage';
 import { activeHostInfo } from '../state/hostPool';
 import { hostMutate, hostQuery } from '../bridge';
-import { currentLocale, tr } from '../locale';
+import { currentLocale, currentTimeZone, tr } from '../locale';
 import { AutomationUnconfirmed, saveAutomation } from '../state/automations';
 import {
   catalogHead,
@@ -116,7 +115,7 @@ export function AutomationEditor(props: {
   const initial = createEditorDraft(
     props.detail,
     props.scope.sessionId ?? null,
-    localTimeZone(),
+    currentTimeZone(),
     Date.now(),
     mode,
   );

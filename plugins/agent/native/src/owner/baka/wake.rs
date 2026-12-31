@@ -43,10 +43,10 @@ pub(super) fn watch_key(worker: &str) -> String {
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-pub(super) struct Watch {
+pub(in crate::owner) struct Watch {
     pub(super) mode: WorkMode,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) delivery_epoch: Option<uuid::Uuid>,
+    pub(in crate::owner) delivery_epoch: Option<uuid::Uuid>,
     pub(super) adopted: bool,
     pub(super) work_item_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,6 +63,14 @@ pub(super) struct Watch {
 }
 
 impl Watch {
+    pub(super) fn is_settled(&self, run: RunId) -> bool {
+        self.notified == Some(run) && self.report == Report::Idle
+    }
+
+    pub(in crate::owner) fn accepts_completion(&self, finished: Option<RunId>) -> bool {
+        self.mode == WorkMode::Delegated && finished.is_none_or(|run| !self.is_settled(run))
+    }
+
     fn has_newer_result(&self, run: RunId) -> bool {
         let latest = self.remote.as_ref().map_or(self.notified, |remote| {
             let snapshot = &remote.snapshot;
@@ -256,17 +264,15 @@ impl Baka {
         }
     }
 
-    pub(in crate::owner) async fn watch_mode(
+    pub(in crate::owner) async fn completion_watch(
         &self,
         worker: &str,
-    ) -> Result<Option<(u64, WorkMode, Option<uuid::Uuid>)>, String> {
+    ) -> Result<Option<(u64, Watch)>, String> {
         let (revision, watch) = self
             .read::<Watch>(&watch_key(worker))
             .await
             .map_err(|e| e.to_string())?;
-        Ok(revision
-            .zip(watch)
-            .map(|(rev, w)| (rev, w.mode, w.delivery_epoch)))
+        Ok(revision.zip(watch))
     }
 
     async fn mark_notified(
@@ -803,11 +809,11 @@ impl Owner {
             let Some(latest) = latest_runs.get(&worker) else {
                 continue;
             };
+            if watch.is_settled(latest.run) {
+                continue;
+            }
             if watch.notified == Some(latest.run) {
-                if watch.report == Report::Pending
-                    && consumed.contains(&latest.run)
-                    && watch.reviewing.is_empty()
-                {
+                if consumed.contains(&latest.run) && watch.reviewing.is_empty() {
                     if !self
                         .store
                         .workers_with_message_completions(&self.prefix, vec![worker.clone()], &baka)
@@ -826,10 +832,7 @@ impl Owner {
                         .await?;
                     continue;
                 }
-                if !(watch.report == Report::Pending
-                    && orphaned.contains(&latest.run)
-                    && latest.terminal.is_some())
-                {
+                if !orphaned.contains(&latest.run) || latest.terminal.is_none() {
                     continue;
                 }
             }
@@ -3138,13 +3141,12 @@ mod tests {
             blocked,
             "direct_question",
         ));
-        let resumed = wake_request_id(&restored, restored_run);
+        let handed_back = wake_request_id(&restored, restored_run);
         let suppressed = wake_request_id(&completed, finished);
         let failure = wake_request_id(&failed, failure);
-        for id in [attention.clone(), failure.clone(), suppressed] {
+        for id in [attention.clone(), failure.clone(), suppressed, handed_back] {
             assert!(queue.entry(baka.clone(), id).await.unwrap().is_none());
         }
-        assert!(queue.entry(baka.clone(), resumed).await.unwrap().is_some());
         assert!(!fx.owner.baka.has_watch(&detached).await.unwrap());
 
         for worker in [&direct, &failed] {
@@ -3155,9 +3157,14 @@ mod tests {
             .await;
         }
         fx.owner.wake_baka_pass().await.unwrap();
-        for id in [attention, failure] {
-            assert!(queue.entry(baka.clone(), id).await.unwrap().is_some());
-        }
+        assert!(
+            queue
+                .entry(baka.clone(), attention)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(queue.entry(baka.clone(), failure).await.unwrap().is_none());
         drop(gate);
         fx.close().await;
     }

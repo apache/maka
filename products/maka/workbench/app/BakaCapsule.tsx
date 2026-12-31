@@ -18,6 +18,7 @@
  */
 
 import {
+  cleanup,
   computed,
   createAnimatedValue,
   effect,
@@ -32,6 +33,9 @@ import {
   type ViewRef,
   windowSize,
 } from 'nsh';
+import { realtime as live, capabilities } from './bakaRealtime';
+import { subscribeStreamFrame } from './streamPacing';
+import { headerHeight } from './floating/FloatingOverlayController';
 import { Popover, Presence } from 'nsh/base';
 import { type BakaSessionSnapshot, visualState, workbenchAvatar } from './bakaAvatarState';
 import {
@@ -44,7 +48,7 @@ import {
 } from './bakaCapsuleLayout';
 import { BakaAppearancePanel } from './BakaAppearancePanel';
 import { BakaRestartDialog } from './BakaRestart';
-import { BakaAvatarView } from './BakaSidebarAvatar';
+import { BakaAvatarView, BakaSidebarAvatar } from './BakaSidebarAvatar';
 import type { BakaWorkbench } from './bakaWorkbench';
 import { standbyWsl, WslComputerRow, type WorkspaceBrowserFleet } from './ComputerFilterPopover';
 import { Icon, type IconName } from './Icon';
@@ -72,6 +76,304 @@ import {
 } from './ui';
 
 export { bakaCapsuleLayout };
+
+export function desktopGlass(active: boolean) {
+  const colors = bakaCapsuleColors(isDark());
+  return {
+    borderWidth: lineWidth(),
+    borderColor: active ? colors.hoverBorder : colors.border,
+    boxShadow: `inset 0 1px 0 ${colors.highlight}`,
+    overflow: 'hidden' as const,
+    maskImage: 'linear-gradient(to bottom, black 0%, black 100%)',
+    backgroundColor: active ? colors.desktopActiveTint : colors.desktopTint,
+    transition: `colors ${active ? 180 : 120}ms ${motion.easeOut}`,
+  };
+}
+
+function CallStatus() {
+  const phase = computed(() => (live.muted() ? 'muted' : live.state().phase));
+  const caption = computed(() => (live.muted() ? '' : live.state().caption));
+  const label = () => {
+    switch (phase()) {
+      case 'muted':
+        return tr('Muted');
+      case 'listening':
+        return tr('Listening');
+      case 'speaking':
+        return tr('Speaking');
+      case 'thinking':
+        return tr('Thinking');
+      default:
+        return tr('Connecting…');
+    }
+  };
+  const bars = signal([0, 0, 0, 0, 0]);
+  effect(() => {
+    if (phase() !== 'listening') return;
+    const level = live.state().level;
+    bars.set([...untracked(bars).slice(1), level]);
+  });
+  return (
+    <View style={{ flex: 1, minWidth: 0, pointerEvents: 'none' }}>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, height: 20 }}>
+        <If
+          when={phase() === 'listening'}
+          else={
+            <Icon
+              name={
+                phase() === 'speaking' ? 'speaker' : phase() === 'muted' ? 'micOff' : 'thinking'
+              }
+              color={C.text}
+              size={16}
+            />
+          }
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+            <Each of={[0, 1, 2, 3, 4]} key={(i) => i}>
+              {(i) => (
+                <View
+                  style={{
+                    height: 20,
+                    width: 2,
+                    borderRadius: 1,
+                    backgroundColor: C.text,
+                    transform: [{ scaleY: 0.2 + 0.8 * bars()[i()]! }],
+                    transition: reduceMotion() ? undefined : `transform 100ms ${motion.easeOut}`,
+                  }}
+                />
+              )}
+            </Each>
+          </View>
+        </If>
+        <Text
+          style={{
+            ...singleLineText,
+            flex: 1,
+            fontSize: fontSizes.secondary,
+            color: C.text,
+            fontWeight: fontWeights.semibold,
+          }}
+        >
+          {label()}
+        </Text>
+      </View>
+      <If when={caption()}>
+        <Text
+          style={{
+            ...singleLineText,
+            textOverflow: 'ellipsis-start',
+            color: C.secondary,
+            fontSize: fontSizes.small,
+            lineHeight: 16,
+          }}
+        >
+          {caption()}
+        </Text>
+      </If>
+    </View>
+  );
+}
+
+function CallButton(props: { label: string; icon: IconName; disabled?: boolean; onPress(): void }) {
+  return (
+    <Button
+      surface="bare"
+      desktop={{ windowDrag: false }}
+      accessibilityLabel={props.label}
+      tooltip={textTooltip(() => props.label)}
+      disabled={live.stopping() || props.disabled}
+      onPress={props.onPress}
+      style={{
+        width: 32,
+        height: 32,
+        borderRadius: 16,
+        alignItems: 'center',
+        justifyContent: 'center',
+      }}
+    >
+      <Icon name={props.icon} color={C.text} size={18} />
+    </Button>
+  );
+}
+
+function CallControls() {
+  const calling = () => live.session() === 'call';
+  const caps = capabilities();
+  const sharing = computed(() => live.state().screen);
+  return (
+    <View focusable={false} style={{ flexDirection: 'row', gap: 4 }}>
+      <If when={calling()}>
+        <CallButton
+          label={live.muted() ? tr('Unmute microphone') : tr('Mute microphone')}
+          icon={live.muted() ? 'micOff' : 'mic'}
+          disabled={live.state().phase === 'connecting'}
+          onPress={live.mute}
+        />
+        <If when={caps[live.preferences().backend].vision}>
+          <CallButton
+            label={sharing() ? tr('Stop sharing screen') : tr('Share screen')}
+            icon={sharing() ? 'eye' : 'eyeOff'}
+            disabled={live.state().phase === 'connecting'}
+            onPress={() => live.change({ screen: !sharing() })}
+          />
+        </If>
+      </If>
+      <CallButton
+        label={calling() ? tr('End live call') : tr('Start live call')}
+        icon={calling() ? 'stop' : 'mic'}
+        disabled={live.session() === 'test'}
+        onPress={live.toggle}
+      />
+    </View>
+  );
+}
+
+export function DesktopCapsule(props: {
+  work: BakaWorkbench;
+  rootId: string;
+  expanded: boolean;
+  progress: number;
+  notice: object | null;
+  toggle?: (() => void) | undefined;
+  hide?: (() => void) | undefined;
+  onContextMenu?: (() => void) | undefined;
+  open(): void;
+}) {
+  const appearance = () => props.work.appearance(props.rootId);
+  const name = () => appearance().displayName || tr('Baka');
+  const calling = computed(() => live.session() === 'call');
+  const tilt = signal(0);
+  effect(() => {
+    tilt.set(0);
+    if (!props.notice || reduceMotion()) return;
+    let start: number | undefined;
+    cleanup(
+      subscribeStreamFrame((now) => {
+        start ??= now;
+        const t = Math.min(1, (now - start) / 680);
+        tilt.set(t === 1 ? 0 : 9 * Math.sin(4 * Math.PI * t) * (1 - t));
+        return t < 1;
+      }),
+    );
+  });
+  return (
+    <View
+      desktop={{ windowDrag: true }}
+      onContextMenu={props.onContextMenu}
+      style={{
+        height: headerHeight - 2 * lineWidth(),
+        flexDirection: 'row',
+        alignItems: 'center',
+        paddingHorizontal: 12,
+        gap: 8,
+      }}
+    >
+      <View
+        style={{
+          width: 36,
+          alignItems: 'center',
+          pointerEvents: 'none',
+          transform: [{ rotate: `${tilt()}deg` }],
+        }}
+      >
+        <If
+          when={appearance().showCapsuleAvatar}
+          else={<Icon name="baka" size={24} color={C.text} />}
+        >
+          <BakaSidebarAvatar
+            appearance={appearance()}
+            state={() => (calling() && live.state().phase === 'thinking' ? 'thinking' : 'idle')}
+            size={() => 36}
+            selected={() => false}
+            cutoutColor={() => C.background}
+            hideBadge
+          />
+        </If>
+      </View>
+      <If
+        when={calling()}
+        else={
+          <Text
+            style={{
+              ...singleLineText,
+              flex: 1,
+              color: C.text,
+              fontSize: fontSizes.body,
+              fontWeight: fontWeights.semibold,
+              pointerEvents: 'none',
+            }}
+          >
+            {name()}
+          </Text>
+        }
+      >
+        <CallStatus />
+      </If>
+      <View focusable={false} style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+        <If when={live.preferences().enabled || calling()}>
+          <CallControls />
+        </If>
+        <If when={props.toggle && props.progress > 0.35}>
+          <Button
+            surface="bare"
+            desktop={{ windowDrag: false }}
+            accessibilityLabel={tr('Open Baka')}
+            tooltip={textTooltip(() => tr('Open Baka'))}
+            onPress={props.open}
+            style={{
+              opacity: props.progress,
+              width: 32,
+              height: 32,
+              alignItems: 'center',
+              justifyContent: 'center',
+              borderRadius: 12,
+            }}
+          >
+            <Icon name="expand" size={15} color={C.secondary} />
+          </Button>
+        </If>
+        <Button
+          surface="bare"
+          desktop={{ windowDrag: false }}
+          accessibilityLabel={props.toggle ? name() : tr('Open Baka')}
+          tooltip={props.toggle ? undefined : textTooltip(() => tr('Open Baka'))}
+          onPress={props.toggle ?? props.open}
+          style={{
+            width: 32,
+            height: 32,
+            alignItems: 'center',
+            justifyContent: 'center',
+            borderRadius: 16,
+          }}
+        >
+          <Icon
+            name={!props.toggle ? 'expand' : props.expanded ? 'up' : 'down'}
+            color={C.text}
+            size={16}
+          />
+        </Button>
+        <If when={props.hide}>
+          <Button
+            surface="bare"
+            desktop={{ windowDrag: false }}
+            accessibilityLabel={tr('Hide floating Baka')}
+            tooltip={textTooltip(() => tr('Hide floating Baka'))}
+            onPress={props.hide}
+            style={{
+              width: 32,
+              height: 32,
+              alignItems: 'center',
+              justifyContent: 'center',
+              borderRadius: 16,
+            }}
+          >
+            <Icon name="minus" size={15} color={C.secondary} />
+          </Button>
+        </If>
+      </View>
+    </View>
+  );
+}
 
 export type BakaChatActions = {
   empty(): boolean;
@@ -151,6 +453,7 @@ export function BakaCapsule(props: {
   const { work, rootId } = props;
   const navigation = useBakaNavigation()!;
   const panel = signal<'menu' | 'appearance' | 'restart' | null>(null);
+  const desktop = () => work.desktopCapsule();
   const popoverOpen = () => panel() === 'menu';
   const hovered = signal(false);
   const pressed = signal(false);
@@ -362,6 +665,14 @@ export function BakaCapsule(props: {
           onPress={() => run(props.chat.trajectory)}
         />
         <Divider />
+        <If when={live.preferences().enabled && props.fleet.localRootId === rootId}>
+          <Shortcut
+            icon={live.session() ? 'stop' : 'mic'}
+            label={live.session() ? tr('End live call') : tr('Start live call')}
+            disabled={live.stopping() || live.session() === 'test'}
+            onPress={() => run(live.toggle)}
+          />
+        </If>
         <Shortcut icon="thinking" label={tr('Memory')} onPress={() => run(props.memory)} />
         <If when={props.notes}>
           <Shortcut icon="note" label={tr('Notes')} onPress={() => run(props.notes!)} />
@@ -462,7 +773,7 @@ export function BakaCapsule(props: {
             height: bounds.size.height,
           })
         }
-        pan={platform.idiom === 'terminal' ? undefined : { x, y }}
+        pan={desktop() || platform.idiom === 'terminal' ? undefined : { x, y }}
         onPanStart={
           platform.idiom === 'terminal'
             ? undefined
@@ -472,10 +783,10 @@ export function BakaCapsule(props: {
               }
         }
         onPanEnd={platform.idiom === 'terminal' ? undefined : drop}
-        style={{ maxWidth: '100%', translate: [x, y] }}
+        style={{ maxWidth: '100%', translate: desktop() ? undefined : [x, y] }}
       >
         <Popover
-          anchor={menuAnchor()}
+          anchor={desktop() ? undefined : menuAnchor()}
           open={popoverOpen()}
           onOpenChange={({ open }) => panel.set(open ? 'menu' : null)}
           placement="bottom"
@@ -492,175 +803,190 @@ export function BakaCapsule(props: {
             maxHeight: Math.min(496, windowSize().height - 96),
           }}
           trigger={
-            <Button
-              testID="baka-capsule"
-              accessibilityLabel={label()}
-              surface="bare"
-              selected={popoverOpen()}
-              onMouseEnter={() => hovered.set(true)}
-              onMouseLeave={() => {
-                hovered.set(false);
-                pressed.set(false);
-              }}
-              onPressDown={() => pressed.set(true)}
-              onPressUp={() => pressed.set(false)}
-              style={{
-                maxWidth: '100%',
-                alignItems: 'center',
-                borderRadius: props.layout.bodyHeight / 2,
-              }}
-            >
-              <If when={props.layout.showAvatar}>
-                <View
-                  testID="baka-capsule-avatar"
-                  style={{
-                    pointerEvents: 'none',
-                    marginBottom: -props.layout.overlap,
-                    transformOrigin: 'bottom',
-                    rotate: lean,
-                  }}
-                >
-                  <BakaAvatarView
-                    appearance={work.appearance(rootId)}
-                    state={state()}
-                    size={props.layout.avatarSize}
-                    hideBadge
-                  />
-                </View>
-              </If>
-              <View
-                testID="baka-capsule-body"
+            desktop() ? (
+              <Button
+                accessibilityLabel={label()}
+                tooltip={textTooltip(name)}
+                style={headerControlStyle()}
+              >
+                <Icon name="more" size={16} color={C.secondary} />
+              </Button>
+            ) : (
+              <Button
+                testID="baka-capsule"
+                accessibilityLabel={label()}
+                surface="bare"
+                selected={popoverOpen()}
+                onMouseEnter={() => hovered.set(true)}
+                onMouseLeave={() => {
+                  hovered.set(false);
+                  pressed.set(false);
+                }}
+                onPressDown={() => pressed.set(true)}
+                onPressUp={() => pressed.set(false)}
                 style={{
-                  position: 'relative',
                   maxWidth: '100%',
-                  height: props.layout.bodyHeight,
-                  flexDirection: 'row',
-                  borderRadius: props.layout.bodyHeight / 2,
-                  boxShadow: lifted()
-                    ? isDark()
-                      ? '0 12px 28px #00000066'
-                      : '0 10px 26px #0c121c3d'
-                    : isDark()
-                      ? '0 4px 14px #00000038'
-                      : '0 3px 12px #0c121c14',
-                  transition: `box-shadow ${motion.release}ms ${motion.easeOut}`,
-                  paddingHorizontal: capsuleWidth() < 96 ? 8 : 12,
-                  justifyContent: 'center',
                   alignItems: 'center',
-                  pointerEvents: 'none',
+                  borderRadius: props.layout.bodyHeight / 2,
                 }}
               >
+                <If when={props.layout.showAvatar}>
+                  <View
+                    testID="baka-capsule-avatar"
+                    style={{
+                      pointerEvents: 'none',
+                      marginBottom: -props.layout.overlap,
+                      transformOrigin: 'bottom',
+                      rotate: lean,
+                    }}
+                  >
+                    <BakaAvatarView
+                      appearance={work.appearance(rootId)}
+                      state={state()}
+                      size={props.layout.avatarSize}
+                      hideBadge
+                    />
+                  </View>
+                </If>
                 <View
-                  testID="baka-capsule-glass"
+                  testID="baka-capsule-body"
                   style={{
-                    position: 'absolute',
-                    top: 0,
-                    bottom: 0,
-                    left: 0,
-                    right: 0,
+                    position: 'relative',
+                    maxWidth: '100%',
+                    height: props.layout.bodyHeight,
+                    flexDirection: 'row',
                     borderRadius: props.layout.bodyHeight / 2,
-                    overflow: 'hidden',
-                    // A mask selects radius-exact PlainBlur instead of the system material on macOS.
-                    maskImage: 'linear-gradient(to bottom, black 0%, black 100%)',
-                    backdropFilter: 'blur(4px)',
-                    backgroundColor: active()
-                      ? colors().activeTint
-                      : hovered()
-                        ? colors().hoverTint
-                        : colors().tint,
-                    borderWidth: lineWidth(),
-                    borderColor: active()
-                      ? colors().activeBorder
-                      : hovered()
-                        ? colors().hoverBorder
-                        : colors().border,
-                    boxShadow: `inset 0 1px 0 ${colors().highlight}`,
-                    transition: glassTransition(),
-                  }}
-                />
-                <View
-                  style={{
-                    flexShrink: 1,
-                    minWidth: 0,
+                    boxShadow: lifted()
+                      ? isDark()
+                        ? '0 12px 28px #00000066'
+                        : '0 10px 26px #0c121c3d'
+                      : isDark()
+                        ? '0 4px 14px #00000038'
+                        : '0 3px 12px #0c121c14',
+                    transition: `box-shadow ${motion.release}ms ${motion.easeOut}`,
+                    paddingHorizontal: capsuleWidth() < 96 ? 8 : 12,
+                    justifyContent: 'center',
                     alignItems: 'center',
-                    gap: 1,
+                    pointerEvents: 'none',
                   }}
                 >
                   <View
-                    style={{ flexDirection: 'row', alignItems: 'center', maxWidth: '100%', gap: 3 }}
+                    testID="baka-capsule-glass"
+                    style={{
+                      position: 'absolute',
+                      top: 0,
+                      bottom: 0,
+                      left: 0,
+                      right: 0,
+                      borderRadius: props.layout.bodyHeight / 2,
+                      overflow: 'hidden',
+                      // A mask selects radius-exact PlainBlur instead of the system material on macOS.
+                      maskImage: 'linear-gradient(to bottom, black 0%, black 100%)',
+                      backdropFilter: 'blur(4px)',
+                      backgroundColor: active()
+                        ? colors().activeTint
+                        : hovered()
+                          ? colors().hoverTint
+                          : colors().tint,
+                      borderWidth: lineWidth(),
+                      borderColor: active()
+                        ? colors().activeBorder
+                        : hovered()
+                          ? colors().hoverBorder
+                          : colors().border,
+                      boxShadow: `inset 0 1px 0 ${colors().highlight}`,
+                      transition: glassTransition(),
+                    }}
+                  />
+                  <View
+                    style={{
+                      flexShrink: 1,
+                      minWidth: 0,
+                      alignItems: 'center',
+                      gap: 1,
+                    }}
                   >
-                    <Text
-                      style={{
-                        ...singleLineText,
-                        flexShrink: 1,
-                        fontSize: fontSizes.secondary,
-                        lineHeight: 16,
-                        fontWeight: fontWeights.semibold,
-                        color: colors().text,
-                      }}
-                    >
-                      {name()}
-                    </Text>
-                    <If when={activity()}>
-                      {(active) => (
-                        <View
-                          style={{
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            gap: 4,
-                            marginStart: 3,
-                            flexShrink: 0,
-                          }}
-                        >
-                          <View
-                            style={{
-                              width: 5,
-                              height: 5,
-                              flexShrink: 0,
-                              borderRadius: 3,
-                              backgroundColor: active().color,
-                            }}
-                          />
-                          <Text
-                            style={{
-                              flexShrink: 0,
-                              fontSize: fontSizes.small,
-                              color: colors().text,
-                            }}
-                          >
-                            {active().label}
-                          </Text>
-                        </View>
-                      )}
-                    </If>
-                    <Icon name="down" color={colors().text} size={13} />
-                  </View>
-                  <If when={multi()}>
                     <View
                       style={{
                         flexDirection: 'row',
                         alignItems: 'center',
                         maxWidth: '100%',
-                        gap: 4,
+                        gap: 3,
                       }}
                     >
-                      <OnlineDot online={work.online(rootId)} />
                       <Text
                         style={{
                           ...singleLineText,
                           flexShrink: 1,
-                          fontSize: fontSizes.micro,
-                          lineHeight: 12,
+                          fontSize: fontSizes.secondary,
+                          lineHeight: 16,
+                          fontWeight: fontWeights.semibold,
                           color: colors().text,
                         }}
                       >
-                        {work.computerName(rootId)}
+                        {name()}
                       </Text>
+                      <If when={activity()}>
+                        {(active) => (
+                          <View
+                            style={{
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 4,
+                              marginStart: 3,
+                              flexShrink: 0,
+                            }}
+                          >
+                            <View
+                              style={{
+                                width: 5,
+                                height: 5,
+                                flexShrink: 0,
+                                borderRadius: 3,
+                                backgroundColor: active().color,
+                              }}
+                            />
+                            <Text
+                              style={{
+                                flexShrink: 0,
+                                fontSize: fontSizes.small,
+                                color: colors().text,
+                              }}
+                            >
+                              {active().label}
+                            </Text>
+                          </View>
+                        )}
+                      </If>
+                      <Icon name="down" color={colors().text} size={13} />
                     </View>
-                  </If>
+                    <If when={multi()}>
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          maxWidth: '100%',
+                          gap: 4,
+                        }}
+                      >
+                        <OnlineDot online={work.online(rootId)} />
+                        <Text
+                          style={{
+                            ...singleLineText,
+                            flexShrink: 1,
+                            fontSize: fontSizes.micro,
+                            lineHeight: 12,
+                            color: colors().text,
+                          }}
+                        >
+                          {work.computerName(rootId)}
+                        </Text>
+                      </View>
+                    </If>
+                  </View>
                 </View>
-              </View>
-            </Button>
+              </Button>
+            )
           }
         >
           {menu()}

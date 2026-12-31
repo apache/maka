@@ -72,6 +72,7 @@ import {
   stateOverlayAlpha,
   type StateOverlay,
 } from '@maka-agent/ui/tokens';
+import { useDelayedLoading } from '@maka-agent/ui';
 import { appearance } from './appearance';
 import {
   contrast,
@@ -121,7 +122,7 @@ export const tooltipTextStyle = () => ({
   numberOfLines: 4,
 });
 
-export type TooltipPlacement = 'top' | 'bottom' | 'left' | 'right';
+type TooltipPlacement = 'top' | 'bottom' | 'left' | 'right';
 
 export function textTooltip(
   text: () => string | undefined,
@@ -310,13 +311,6 @@ export const titleTextStyle = {
   letterSpacing: -0.2,
   fontWeight: fontWeights.semibold,
 };
-/** A settings or top-level page heading. */
-export const pageTitleTextStyle = {
-  fontSize: fontSizes.heading,
-  lineHeight: platform.idiom === 'terminal' ? 16 : 28,
-  ...(platform.idiom === 'terminal' ? {} : { letterSpacing: -0.35 }),
-  fontWeight: fontWeights.semibold,
-};
 /**
  * Semantic motion tokens aligned by usage with `transitions-ds/_tokens.css`.
  * Components read these by intent rather than picking raw millisecond literals.
@@ -331,8 +325,8 @@ export const readingMotion = {
   endingClass: `opacity-0 duration-${motion.overlayExit}`,
 };
 
-export type DropdownPlacement = 'bottom' | 'top' | 'left' | 'right';
-export type DropdownAlign = 'start' | 'center' | 'end';
+type DropdownPlacement = 'bottom' | 'top' | 'left' | 'right';
+type DropdownAlign = 'start' | 'center' | 'end';
 
 function dropdownOrigin(placement: DropdownPlacement, align: DropdownAlign): string {
   if (placement === 'bottom') {
@@ -746,7 +740,7 @@ export const DISCLOSURE_GAP = 8;
  * thinking, tool). The desktop gives them one value so their chevrons and
  * trailing states line up; the terminal keeps its own cell layout.
  */
-export const disclosureInset = (terminal: number) => (platform.idiom === 'terminal' ? terminal : 8);
+const disclosureInset = (terminal: number) => (platform.idiom === 'terminal' ? terminal : 8);
 /**
  * Where a disclosure row's text starts, past its 16-point glyph and gap: the
  * text lane its expanded content shares. The terminal keeps each row's own
@@ -831,17 +825,6 @@ export const quietHoverStyle = () => ({ backgroundColor: stateLayer('hover') });
 export const actionFocusStyle = () =>
   platform.idiom === 'terminal'
     ? { backgroundColor: C.actionHover }
-    : {
-        outlineStyle: 'solid' as const,
-        outlineWidth: 2,
-        outlineColor: focusRingColor(),
-        outlineOffset: 2,
-      };
-/** Keyboard focus on a solid color swatch: an outer accent ring on desktop, accent border on
- * terminal so focus never hides the swatch's own fill. */
-export const swatchFocusStyle = () =>
-  platform.idiom === 'terminal'
-    ? { borderColor: C.accent }
     : {
         outlineStyle: 'solid' as const,
         outlineWidth: 2,
@@ -966,16 +949,16 @@ const SIDEBAR_SHEET_MIN_CONTRAST = 1.07;
 export const sidebarSelectedUsesSheet = () =>
   platform.idiom !== 'terminal' && contrast(C.sheet, C.chrome) >= SIDEBAR_SHEET_MIN_CONTRAST;
 /** The elevation of the look in effect. */
+const depth = lookDepth(() => appearance.look());
+const { sheetElevation, fieldHighlight } = depth;
 export const {
   topHighlightStyle,
   floatingElevation,
   dialogElevation,
-  sheetElevation,
   raisedControlStyle,
   segmentedThumbStyle,
   sidebarSelectedRowStyle,
-  fieldHighlight,
-} = lookDepth(() => appearance.look());
+} = depth;
 /** A container resting on the content panel: a tool's card, a summary, a settings group. Level 0:
  * the sheet's fill and a `lineSoft` line; `lifted` raises it to level 1, as a message is. Fills are
  * kept for state. */
@@ -1087,22 +1070,6 @@ export const actionPressColor = () =>
 export const actionHoverStyle = () => ({ backgroundColor: C.actionHover });
 export const actionActiveStyle = () => ({ backgroundColor: actionPressColor() });
 
-export const SWITCH_TRACK_CLASS = 'w-[32px] h-[16px] p-[3px] flex-row items-center';
-export const SWITCH_THUMB_CLASS =
-  'size-[10px] checked:translate-x-[16px] rtl:checked:-translate-x-[16px] transition-transform duration-200 ease-[cubic-bezier(0.34,1.36,0.64,1)] motion-reduce:transition-none';
-export const switchTrackStyle = (checked: boolean, disabled = false) => ({
-  borderRadius: radius(PILL),
-  backgroundColor: checked && !disabled ? C.accent : C.pressed,
-  ...(platform.idiom === 'terminal'
-    ? {}
-    : { transition: `colors ${motion.hoverIn}ms ${motion.ease}` }),
-});
-export const switchThumbStyle = (checked: boolean, disabled = false) => ({
-  // Inside the track's 3pt padding, so the two corners stay concentric.
-  borderRadius: Math.max(0, radius(PILL) - 3),
-  backgroundColor: checked && !disabled ? C.onAccent : C.secondary,
-});
-
 /**
  * Shared desktop hover/focus reveal classes for message action bars.
  * Always visible on terminal, touch idioms, or while an inline menu/popover is open;
@@ -1117,13 +1084,13 @@ export function hoverRevealClass(options?: { readonly keepVisible?: boolean }): 
   return `opacity-0 group-hover:opacity-100 group-focus-within:opacity-100${transition}`;
 }
 
-export type ButtonSurface = 'quiet' | 'subtle' | 'filled' | 'action' | 'bare';
-export type ButtonPressScale = 'default' | 'icon' | 'none';
+type ButtonSurface = 'quiet' | 'subtle' | 'filled' | 'action' | 'bare';
+type ButtonPressScale = 'default' | 'icon' | 'none';
 
 type BaseButtonProps = Parameters<typeof BaseButton>[0];
 type ButtonForwardProps = Omit<BaseButtonProps, 'hoverStyle' | 'activeStyle'>;
 
-export type ButtonProps = ButtonForwardProps & {
+type ButtonProps = ButtonForwardProps & {
   /**
    * Visual feedback surface (default `'quiet'`).
    * - `'quiet'`: transparent at rest, `stateLayer('hover' | 'press')`.
@@ -1279,71 +1246,7 @@ export function Button(props: ButtonProps) {
  * tasks never flash a 1-frame spinner, and once shown holds it for at least `minHold`
  * (default `motion.feedbackMin`, 500ms).
  */
-export function useDelayedLoading(
-  loading: () => boolean,
-  options?: { delay?: number; minHold?: number },
-): () => boolean {
-  const delay = options?.delay ?? motion.feedbackDelay;
-  const minHold = options?.minHold ?? motion.feedbackMin;
-  const shown = signal(false);
-  let shownAt: number | null = null;
-  let revealTimer: ReturnType<typeof setTimeout> | null = null;
-  let hideTimer: ReturnType<typeof setTimeout> | null = null;
-
-  const clearTimers = () => {
-    if (revealTimer !== null) {
-      clearTimeout(revealTimer);
-      revealTimer = null;
-    }
-    if (hideTimer !== null) {
-      clearTimeout(hideTimer);
-      hideTimer = null;
-    }
-  };
-
-  effect(() => {
-    if (loading()) {
-      if (hideTimer !== null) {
-        clearTimeout(hideTimer);
-        hideTimer = null;
-      }
-      if (untracked(shown) || revealTimer !== null) return;
-      if (delay <= 0) {
-        shownAt = Date.now();
-        shown.set(true);
-        return;
-      }
-      revealTimer = setTimeout(() => {
-        revealTimer = null;
-        shownAt = Date.now();
-        shown.set(true);
-      }, delay);
-      return;
-    }
-    if (revealTimer !== null) {
-      clearTimeout(revealTimer);
-      revealTimer = null;
-    }
-    if (!untracked(shown)) return;
-    const elapsed = shownAt === null ? minHold : Date.now() - shownAt;
-    const remaining = minHold - elapsed;
-    if (remaining <= 0) {
-      shownAt = null;
-      shown.set(false);
-      return;
-    }
-    if (hideTimer === null) {
-      hideTimer = setTimeout(() => {
-        hideTimer = null;
-        shownAt = null;
-        shown.set(false);
-      }, remaining);
-    }
-  });
-
-  cleanup(clearTimers);
-  return shown;
-}
+export { useDelayedLoading };
 
 const LOADING_SWAP_MS = 200;
 

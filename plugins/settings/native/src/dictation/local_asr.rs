@@ -44,10 +44,12 @@ use super::silero_vad::{
     OrtRuntimeSource, ensure_ort_environment, inspect_ort_runtime,
     resolve_ort_dylib_path_with_verification,
 };
+#[cfg(test)]
+use super::streaming::PCM16_BYTES_PER_SAMPLE;
 use super::streaming::{
-    AudioChunk, PCM16_BYTES_PER_SAMPLE, TranscriptEvent, UtteranceRangeMs, VOICE_SAMPLE_RATE_HZ,
-    VoiceBackendTier, VoiceEngine, VoiceEngineCapabilities, VoiceError, VoiceSession,
-    VoiceSessionConfig, VoiceSessionState, VoiceSessionStateMachine,
+    AudioChunk, TranscriptEvent, UtteranceRangeMs, VOICE_SAMPLE_RATE_HZ, VoiceBackendTier,
+    VoiceEngine, VoiceEngineCapabilities, VoiceError, VoiceSession, VoiceSessionConfig,
+    VoiceSessionState, VoiceSessionStateMachine,
 };
 
 use base64::Engine as _;
@@ -90,7 +92,7 @@ pub const DEFAULT_STREAMING_PARTIAL_STEP_SAMPLES: usize = WHISPER_SAMPLE_RATE * 
 const MIN_STREAMING_PRE_ROLL_SAMPLES: usize = WHISPER_SAMPLE_RATE * 400 / 1000;
 /// Extra safety margin added on top of `VadConfig::min_speech_ms` so speech onset is never clipped.
 const STREAMING_PRE_ROLL_PADDING_MS: u64 = 200;
-/// Maximum audio duration accepted in a single local dictation session (10 minutes @ 16 kHz).
+/// Maximum audio duration for one batch decode (10 minutes @ 16 kHz).
 pub const MAX_LOCAL_ASR_SESSION_SAMPLES: usize = WHISPER_SAMPLE_RATE * 600;
 pub const MAX_LOCAL_ASR_SESSION_DURATION_MS: u64 =
     ((MAX_LOCAL_ASR_SESSION_SAMPLES as u64) * 1000) / (VOICE_SAMPLE_RATE_HZ as u64);
@@ -2192,16 +2194,7 @@ impl VoiceEngine for LocalWhisperEngine {
     }
 
     fn capabilities(&self) -> VoiceEngineCapabilities {
-        VoiceEngineCapabilities {
-            tier: VoiceBackendTier::FastCpu,
-            streaming: true,
-            built_in_vad: false,
-            second_pass_refinement: false,
-            vocabulary_biasing: false,
-            on_demand_runtime: true,
-            max_audio_bytes: MAX_LOCAL_ASR_SESSION_SAMPLES * PCM16_BYTES_PER_SAMPLE,
-            max_duration_ms: MAX_LOCAL_ASR_SESSION_DURATION_MS,
-        }
+        VoiceEngineCapabilities::local_stream(VoiceBackendTier::FastCpu, false)
     }
 
     fn start_session(

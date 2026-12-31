@@ -17,6 +17,8 @@
  * under the License.
  */
 
+import { firstCatalogDelivery } from './connectionHistory';
+import { recordStep } from './connectionDiagnostics';
 import {
   activeChoices,
   bakaHead,
@@ -65,6 +67,7 @@ import {
 } from '../bridge';
 import {
   activeHostInfo,
+  logTarget,
   connectedHosts,
   hostById,
   isBootstrapped,
@@ -76,7 +79,8 @@ import {
 } from './hostPool';
 import { tr } from '../locale';
 import {
-  agentLookupInput,
+  lookupInput,
+  searchConversations,
   catalogWatchGate,
   mergeUnreadRows,
   unreadCatalogReady,
@@ -127,6 +131,60 @@ type SessionWindow =
 const sessionsByHost = signal<Record<string, SessionWindow>>({});
 type BakaOutbox = ServiceMethods['agent']['bakaOutbox']['output'];
 const bakasByHost = signal<Record<string, BakaHead>>({});
+type Preferences = ServiceMethods['settings']['watchAssistantPreferences']['output'];
+const appearance = signal<{
+  rootId: string;
+  generation: number;
+  avatar: Preferences['bakaAppearance']['avatar'];
+}>();
+
+export function hostBakaAvatar(rootId: string) {
+  const current = appearance();
+  if (current?.rootId === rootId && current.generation === activeHostInfo(rootId)?.generation)
+    return current.avatar;
+}
+
+export function watchBakaAppearance(selected: () => string | undefined) {
+  effect(() => {
+    const rootId = selected();
+    if (!rootId) return;
+    const generation = computed(() => {
+      const connection = activeHostInfo(rootId);
+      const head = bakasByHost()[rootId];
+      if (
+        connection?.endpoints.includes('settings') &&
+        head?.enabled &&
+        head.generation === connection.generation
+      )
+        return connection.generation;
+    });
+    effect(() => {
+      const epoch = generation();
+      if (epoch === undefined) return;
+      const stop = watchHost<Preferences>(
+        rootId,
+        epoch,
+        'bakaAppearance:' + rootId + ':' + ++subSeq,
+        'watchAssistantPreferences',
+        {},
+        ({ bakaAppearance }) =>
+          appearance.set({ rootId, generation: epoch, avatar: bakaAppearance.avatar }),
+        (cause) => {
+          appearance.set(undefined);
+          console.warn('Could not watch Baka appearance', cause);
+        },
+        undefined,
+        'settings',
+      );
+      onWatchAvailability(stop.setAvailable);
+      cleanup(() => {
+        stop();
+        appearance.set(undefined);
+      });
+    });
+  });
+}
+
 const bakaWorkItemsByHost = signal<Record<string, BakaWorkHostState>>({});
 const knownBakaSessionsByHost = signal<Record<string, ReadonlySet<string>>>({});
 
@@ -784,7 +842,7 @@ export async function findRoomAgents(rootId: string, title: string, generation: 
   const page = await hostQuery<AgentSessionPage>(
     'agent',
     'list',
-    agentLookupInput(title),
+    lookupInput('agent', title),
     rootId,
     generation,
   );
@@ -800,7 +858,14 @@ export function roomInviteCandidates(rootId: () => string | undefined) {
       const generation = activeHostInfo(root)?.generation;
       if (generation !== undefined) return { root, generation, title: query().trim() };
     },
-    ({ root, generation, title }) => findRoomAgents(root, title, generation),
+    async ({ root, generation, title }) =>
+      (
+        await searchConversations(
+          (input) => hostQuery<AgentSessionPage>('agent', 'list', { ...input }, root, generation),
+          'agent',
+          title,
+        )
+      ).sessions.filter((session) => session.homeRoom),
   );
   const agents = computed(() => {
     const root = rootId();
@@ -1232,6 +1297,10 @@ function receiveCatalogHead(rootId: string, hostName: string, head: CatalogHead)
 }
 
 function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubscription) {
+  const firstWatchDelivery = firstCatalogDelivery((step) => {
+    if (activeHostInfo(rootId)?.generation === sub.connectionGeneration)
+      recordStep({ ...logTarget(rootId), ...step });
+  });
   sub.stopCatalog = watchHost<AgentSessionPage>(
     rootId,
     sub.connectionGeneration,
@@ -1239,6 +1308,7 @@ function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubsc
     'catalog',
     catalogInput('all'),
     (page) => {
+      firstWatchDelivery('ok');
       if (showArchived()) return;
       const window = sessionsByHost()[rootId];
       if (sub.headRequest && window?.kind === 'loadingHead' && window.explicit) {
@@ -1254,7 +1324,10 @@ function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubsc
       sub.headRequest = undefined;
       void receiveCatalogHead(rootId, hostName, { generation: sub.connectionGeneration, page });
     },
-    (cause) => sub.catalogWatchError.set(errorMessage(cause)),
+    (cause) => {
+      firstWatchDelivery('failed');
+      sub.catalogWatchError.set(errorMessage(cause));
+    },
     () => sub.catalogWatchError.set(null),
   );
 }

@@ -1,0 +1,504 @@
+{
+  "schemaVersion": 1,
+  "skillId": "maka-design",
+  "package": "@maka-agent/ui",
+  "galleryEntry": "packages/maka-ui/src/gallery/entry.tsx",
+  "galleryCommand": "just gallery",
+  "decisions": [
+    {
+      "id": "ds.foundation.pure-theme-derivation",
+      "layer": "foundations",
+      "kind": "rule",
+      "title": "Derive ResolvedTheme purely from Look + Environment + Accessibility",
+      "symptoms": [
+        "colors diverge between workbench, plugins, and previews",
+        "theme code imports persisted workbench appearance state directly",
+        "high contrast or reduced motion settings are ignored"
+      ],
+      "decision": "Always compute colors, typography, radii, shadows, and motion via resolveTheme({ look, environment, accessibility }) or read the host's live snapshot via useResolvedTheme(). Never read persistence or host global singletons inside UI components.",
+      "signals": [
+        "Direct imports from products/maka/workbench/app/appearance",
+        "Manual isDark ? '#...' : '#...' hex ternaries in component renderers",
+        "Ignoring accessibility.highContrast or accessibility.reducedMotion"
+      ],
+      "skip": [
+        "Host shell persistence layers that serialize/deserialize Look preferences before calling resolveTheme"
+      ],
+      "exports": ["resolveTheme", "presetLooks", "lookIds", "lookTokens", "useResolvedTheme"],
+      "galleryScenarios": ["foundation.surface-contrast", "overview.design-system"],
+      "reference": "references/foundations-and-recipes.md"
+    },
+    {
+      "id": "ds.foundation.surface-contrast",
+      "layer": "foundations",
+      "kind": "rule",
+      "title": "Validate foreground contrast against the actual composited surface and state overlay",
+      "symptoms": [
+        "muted or secondary text looks washed out on cards or settings surfaces",
+        "hover or pressed state makes button labels hard to read",
+        "paper, morandi, or blueprint muted text drops below 4.5:1"
+      ],
+      "decision": "Never check palette colors only against the root background. Solve and verify foreground colors per (foreground x actual surface x state overlay) using auditThemeContrast, auditLookContrast, readableAcross, and compositeSurfaceState: body text >= 4.5:1 (>= 7.0:1 in high contrast), UI icons/dots/borders >= 3.0:1.",
+      "signals": [
+        "Raw opacity-based text dimming (opacity: 0.5) on colored surfaces",
+        "Using panel muted color on a tinted surface or dark canvas without surface-aware token resolution",
+        "Missing auditThemeContrast coverage for custom Look palettes"
+      ],
+      "skip": [
+        "Disabled controls explicitly marked disabled (exempt from WCAG contrast per standard), though focus/status indicators still follow surface rules"
+      ],
+      "exports": [
+        "auditThemeContrast",
+        "auditLookContrast",
+        "contrast",
+        "compositeOver",
+        "compositeSurfaceState",
+        "readable",
+        "readableAcross"
+      ],
+      "galleryScenarios": ["foundation.surface-contrast", "antipattern.low-contrast-muted"],
+      "reference": "references/foundations-and-recipes.md"
+    },
+    {
+      "id": "ds.foundation.typography-tabular-nums",
+      "layer": "foundations",
+      "kind": "rule",
+      "title": "Use semantic type scale and tabular-nums for live counters, timers, and metrics",
+      "symptoms": [
+        "elapsed timers, token counts, or table numbers jitter horizontally while updating",
+        "headings and captions use arbitrary pixel sizes that break UI scaling",
+        "line height clips descenders when font size increases"
+      ],
+      "decision": "Read font sizes from theme.typography.fontSizes (FONT_SIZES) and proportionalLineHeight(fontSize), never hardcode unscaled pixel font ladders. Apply tabular-nums styling on all changing numbers: timers, progress percentages, badge counts, contrast ratios, and aligned numeric columns.",
+      "signals": [
+        "Animated or polling timers/counters rendered without tabular-nums",
+        "Hardcoded fontSize numbers disconnected from theme.typography.fontSizes or uiScale"
+      ],
+      "skip": ["Static prose paragraphs where proportional digits improve reading flow"],
+      "exports": [
+        "FONT_SIZES",
+        "FONT_WEIGHTS",
+        "proportionalLineHeight",
+        "fontFamilies",
+        "resolveSansFont"
+      ],
+      "galleryScenarios": ["foundation.typography-ruler", "antipattern.jittering-numbers"],
+      "reference": "references/foundations-and-recipes.md"
+    },
+    {
+      "id": "ds.recipe.surface-hierarchy",
+      "layer": "recipes",
+      "kind": "rule",
+      "title": "Respect the 7-level semantic surface hierarchy and inset framing contract",
+      "symptoms": [
+        "nested cards flatten into the same background color",
+        "borders disappear or double up inside side panels",
+        "flat lists get unnecessary card boxes while interactive canvases lose framing"
+      ],
+      "decision": "Compose containers strictly along the 7-level SURFACE_LEVELS ladder (canvas -> panel -> group -> sheet -> inline -> floating -> modal) via Surface or resolveSurfaceHierarchy. Keep flat navigational lists directly on panel/canvas, and frame interactive canvases (terminals, editors, previews) in sheet/group with clear focus rings.",
+      "signals": [
+        "Hardcoded backgroundColor hex strings instead of Surface level or theme.surfaces",
+        "Two adjacent nested containers sharing the same surface fill without separation",
+        "Missing surface='canvas' prop on controls placed inside dark/tinted sidebars"
+      ],
+      "skip": [
+        "User-authored rich media or canvas drawings whose internal colors are content rather than chrome"
+      ],
+      "exports": [
+        "SURFACE_LEVELS",
+        "Surface",
+        "Sheet",
+        "resolveSurfaceHierarchy",
+        "resolveSurfaceRecipe",
+        "resolveSurfaceStyle"
+      ],
+      "galleryScenarios": ["recipe.surface-hierarchy", "overview.design-system"],
+      "reference": "references/foundations-and-recipes.md"
+    },
+    {
+      "id": "ds.recipe.mixed-polarity-chrome",
+      "layer": "recipes",
+      "kind": "rule",
+      "title": "Solve mixed-polarity chrome explicitly when dark sidebars pair with light panels",
+      "symptoms": [
+        "dark sidebar icons or pills are unreadable in Paper Light or custom mixed-polarity themes",
+        "dividers look glaring white or invisible on charcoal (#333333) or obsidian (#101010) rails",
+        "light-mode panel colors leak onto dark sidebar chrome"
+      ],
+      "decision": "When a Look defines a dark canvas/sidebar alongside a light main panel (for example Paper Light with a #333333 or #101010 sidebar), pass surface='canvas' to Button, IconButton, StatusDot, Pill, Divider, Callout, and EmptyState inside the rail so recipes derive foregrounds and overlays from theme.surfaces.canvas and sideMarkPalette.",
+      "signals": [
+        "Controls inside a dark sidebar omitting surface='canvas'",
+        "Using theme.colors.text or theme.colors.lineSoft directly on dark chrome"
+      ],
+      "skip": [
+        "Single-polarity views where sidebar and main panel share the same luminance polarity"
+      ],
+      "exports": [
+        "sideMarkPalette",
+        "resolveSurfaceRecipe",
+        "resolveStateLayers",
+        "Button",
+        "StatusDot",
+        "Pill",
+        "Divider"
+      ],
+      "galleryScenarios": ["recipe.mixed-polarity-chrome"],
+      "reference": "references/foundations-and-recipes.md"
+    },
+    {
+      "id": "ds.recipe.concentric-radius",
+      "layer": "recipes",
+      "kind": "rule",
+      "title": "Derive nested corner radii concentrically (outer - inset) rather than from fixed numeric enums",
+      "symptoms": [
+        "inner pills or rows look pinched or visually misaligned inside rounded cards or popovers",
+        "switching to Morandi (large radius) or Terminal (radius 0) breaks corner harmony",
+        "progress bars or pills lose geometric proportion across presets"
+      ],
+      "decision": "Compute container radii from semantic roles (resolveCornerRadius / lookRadius) and derive inner radii concentrically via concentricRadius(outer, inset) or outerConcentricRadius(inner, inset), using capsuleRadius(height) for pills and progress tracks. Never hardcode arbitrary numeric radius literals that ignore the active Look.",
+      "signals": [
+        "Hardcoded borderRadius: 8 or 12 inside padded cards instead of concentricRadius",
+        "Outer and inner containers using the exact same borderRadius despite non-zero padding"
+      ],
+      "skip": [
+        "Full-bleed root window edges or zero-radius Terminal/Brutalist looks where outer radius is already 0"
+      ],
+      "exports": [
+        "concentricRadius",
+        "outerConcentricRadius",
+        "capsuleRadius",
+        "resolveCornerRadius",
+        "lookRadius",
+        "controlWellRadius"
+      ],
+      "galleryScenarios": ["foundation.concentric-radii", "recipe.surface-hierarchy"],
+      "reference": "references/foundations-and-recipes.md"
+    },
+    {
+      "id": "ds.effect.translucent-capsule-fade",
+      "layer": "recipes",
+      "kind": "effect",
+      "title": "Pair Look-derived translucent floating capsules with full-height scroll fade clearance",
+      "symptoms": [
+        "scrolled text collides visually behind a floating header capsule",
+        "translucent overlay uses hardcoded white/black alpha hex that clashes with Paper or Blueprint"
+      ],
+      "decision": "Optional visual effect for floating chat/header capsules: derive capsule tint from the active Look's floating surface via alphaHex/withAlpha and pair it with top fade clearance matching capsule height + vertical padding (typically 72-88 pt) so scrolled content clears cleanly before entering the capsule zone.",
+      "signals": [
+        "Hardcoded #ffffff80 or #14141897 on floating bars",
+        "Top fade height smaller than the floating capsule's vertical footprint"
+      ],
+      "skip": [
+        "Terminal mode, high-contrast mode, or solid opaque toolbars where translucency is intentionally disabled"
+      ],
+      "exports": ["alphaHex", "withAlpha", "resolveSurfaceStyle", "Surface"],
+      "galleryScenarios": ["recipe.capsule-fade"],
+      "reference": "references/foundations-and-recipes.md"
+    },
+    {
+      "id": "ds.component.orthogonal-button",
+      "layer": "components",
+      "kind": "rule",
+      "title": "Compose Button emphasis and tone orthogonally and never import bare nsh/base Button",
+      "symptoms": [
+        "destructive actions cannot be rendered as quiet or subtle without custom styling",
+        "buttons lack press feedback, focus ring, or delayed width-locked loading",
+        "CI ui-button-imports check fails"
+      ],
+      "decision": "Import Button and IconButton exclusively from @maka-agent/ui. Combine emphasis ('primary' | 'default' | 'subtle' | 'quiet' | 'bare') orthogonally with tone ('neutral' | 'danger') and size ('sm' | 'md') so primary+danger (confirm delete) and quiet+danger (inline remove) share one consistent contract.",
+      "signals": [
+        "import { Button } from 'nsh/base'",
+        "Custom Pressable styled to imitate a button without focusVisibleStyle or hover/press layers",
+        "Mutually exclusive variant='danger' props that cannot express quiet danger"
+      ],
+      "skip": ["The internal implementation of packages/maka-ui/src/components/Button.tsx itself"],
+      "exports": ["Button", "IconButton", "resolveButtonRecipe"],
+      "galleryScenarios": ["component.button-matrix"],
+      "reference": "references/components-and-runtime.md"
+    },
+    {
+      "id": "ds.component.selected-vs-hover",
+      "layer": "components",
+      "kind": "rule",
+      "title": "Use dedicated selected surfaces for tabs and segmented controls; never reuse hover fill as selected",
+      "symptoms": [
+        "active tab looks identical to a hovered tab",
+        "multiple competing tab-active styles appear on one screen",
+        "selected state loses contrast in flat Looks like Paper or Mono"
+      ],
+      "decision": "Render mutually exclusive view switches with SegmentedControl (or controls wired to resolveSegmentedRecipe / selected surface tokens) where selectedBackgroundColor is strictly distinct from hoverBackgroundColor, paired with crisp border or subtle lift elevation.",
+      "signals": [
+        "Applying hover background fill for selected={true} tabs",
+        "Hand-rolled tab rows mixing borderless tint, card fill, and underline styles on one screen"
+      ],
+      "skip": ["Single stateless trigger buttons that never hold persistent selection state"],
+      "exports": ["SegmentedControl", "resolveSegmentedRecipe", "Select", "Switch"],
+      "galleryScenarios": ["component.selection-states", "antipattern.hover-as-selected"],
+      "reference": "references/components-and-runtime.md"
+    },
+    {
+      "id": "ds.component.delayed-loading",
+      "layer": "components",
+      "kind": "rule",
+      "title": "Apply 300ms delay + 500ms minimum hold and lock button width during async loading",
+      "symptoms": [
+        "spinners flash briefly on fast (<300ms) local actions",
+        "buttons shrink or jump sideways when text swaps to a spinner",
+        "rapid double-clicks fire duplicate requests while loading"
+      ],
+      "decision": "Use Button's built-in loading prop (backed by useDelayedLoading / createDelayedLoadingController with 300ms reveal delay and 500ms minimum hold) and keep the label mounted at opacity 0 while overlaying the spinner so button width stays locked with zero layout shift.",
+      "signals": [
+        "Conditional rendering {loading ? <Spinner /> : <Text>Save</Text>} that changes button width",
+        "Immediate 0ms spinner mount on fast actions without delay/min-hold"
+      ],
+      "skip": [
+        "Initial full-page skeleton loaders where content is not yet mounted (use CollectionPattern loading skeletons instead)"
+      ],
+      "exports": [
+        "useDelayedLoading",
+        "createDelayedLoadingController",
+        "Button",
+        "AsyncActionPattern"
+      ],
+      "galleryScenarios": ["component.delayed-loading", "pattern.async-action-width-lock"],
+      "reference": "references/components-and-runtime.md"
+    },
+    {
+      "id": "ds.component.status-and-badge-ruler",
+      "layer": "components",
+      "kind": "rule",
+      "title": "Standardize on the 6 pt StatusDot, canonical BadgeAnchor offsets, and 36 pt / 28 pt chrome ruler",
+      "symptoms": [
+        "status dots vary between 5 pt, 6 pt, and 10 pt across panels",
+        "notification badges float at inconsistent top/end coordinates",
+        "header bars and icon toggles misalign between 32 pt and 36 pt"
+      ],
+      "decision": "Use StatusDot (canonical 6 pt STATUS_DOT_SIZE), Pill, Badge, and BadgeAnchor (BADGE_ANCHOR_OFFSETS) for all status indicators and counters. Align panel headers to the unified 36 pt header ruler (INSPECTOR_HEADER_HEIGHT) and icon buttons to the 28x28 pt control ruler (INSPECTOR_CONTROL_SIZE).",
+      "signals": [
+        "Inline View circles with width: 5, 7, 8, or 10 for status dots",
+        "Ad-hoc absolute positioning top/right offsets on badge pills",
+        "Panel headers mixing 32 pt and 36 pt heights"
+      ],
+      "skip": ["Large hero status illustrations inside EmptyState or onboarding banners"],
+      "exports": [
+        "StatusDot",
+        "STATUS_DOT_SIZE",
+        "STATUS_DOT_RADIUS",
+        "Pill",
+        "Badge",
+        "BadgeAnchor",
+        "BADGE_ANCHOR_OFFSETS",
+        "INSPECTOR_HEADER_HEIGHT",
+        "INSPECTOR_CONTROL_SIZE"
+      ],
+      "galleryScenarios": ["component.indicators-and-badges", "foundation.typography-ruler"],
+      "reference": "references/components-and-runtime.md"
+    },
+    {
+      "id": "ds.pattern.single-primary-cta",
+      "layer": "patterns",
+      "kind": "rule",
+      "title": "Enforce Single Primary CTA at the task-container layer, never defensively inside Button",
+      "symptoms": [
+        "two filled primary buttons compete for attention inside the same dialog, card, or toolbar",
+        "users hesitate because Save, Export, and Continue all look equally primary"
+      ],
+      "decision": "Allow at most one emphasis='primary' action per task scope. Enforce this at the container layer via TaskPatternScope, PatternActionBar, TaskPatternPolicyProvider, and validateSinglePrimaryActions (default demote with violation callback; strict throw in dev/tests). Keep Button itself stateless and composable.",
+      "signals": [
+        "Two sibling <Button emphasis='primary' /> elements in the same footer or card",
+        "Skipping PatternActionBar or TaskPatternScope when assembling custom multi-action footers"
+      ],
+      "skip": [
+        "Independent side-by-side sibling task cards that each declare their own separate TaskPatternScope"
+      ],
+      "exports": [
+        "TaskPatternScope",
+        "PatternActionBar",
+        "TaskPatternPolicyProvider",
+        "validateSinglePrimaryActions",
+        "assertSinglePrimaryActions",
+        "SinglePrimaryCtaError"
+      ],
+      "galleryScenarios": ["antipattern.single-primary-cta", "pattern.choice-approval"],
+      "reference": "references/task-patterns.md"
+    },
+    {
+      "id": "ds.pattern.settings-instant-vs-draft",
+      "layer": "patterns",
+      "kind": "rule",
+      "title": "Choose SettingsPattern mode='instant' for atomic toggles and mode='draft' for multi-field/validated forms",
+      "symptoms": [
+        "a simple boolean switch requires clicking a Save button",
+        "editing an API key or multi-field config half-saves invalid state on every keystroke",
+        "leaving a dirty settings page silently discards user edits or loses error feedback on failed save"
+      ],
+      "decision": "Use SettingsPattern with createSettingsController: pick mode='instant' for atomic low-risk toggles (immediate apply + inline failure rollback notice), and mode='draft' for coupled or server-validated fields (sticky dirty bar with Save/Revert, unsaved-leave confirmation ModalDialog that stays open with an inline Callout if Save & leave fails).",
+      "signals": [
+        "Boolean Switch wrapped in a manual Save button form",
+        "TextField network/credential settings persisting on every onChange keystroke",
+        "Closing unsaved-leave dialogs before saveAndLeave settles"
+      ],
+      "skip": ["Read-only diagnostic/inspector properties (use InspectorPattern instead)"],
+      "exports": ["SettingsPattern", "createSettingsController", "resolveSettingsDirtyBarRecipe"],
+      "galleryScenarios": ["pattern.settings-instant-and-draft"],
+      "reference": "references/task-patterns.md"
+    },
+    {
+      "id": "ds.pattern.destructive-undo-vs-confirm",
+      "layer": "patterns",
+      "kind": "rule",
+      "title": "Use DestructiveActionPattern path='undo' for reversible actions and path='confirm' for irreversible deletion",
+      "symptoms": [
+        "archiving or dismissing an item interrupts flow with an annoying confirmation modal",
+        "permanent deletion lacks confirmation or uses a vague 'OK' / 'Confirm' button",
+        "confirmation dialog defaults keyboard focus onto the dangerous Delete button"
+      ],
+      "decision": "Use DestructiveActionPattern with createDestructiveActionController: choose path='undo' when the action can be reversed (immediate execution + timed Undo recovery bar), and path='confirm' only for irreversible operations (ModalDialog with role='alertdialog', initial focus locked on Cancel, and a concrete bottom-right danger CTA verb validated by isConcreteDestructiveVerb — never 'OK' or 'Yes').",
+      "signals": [
+        "Confirmation modal for soft-archive, hide, or removable tag",
+        "Confirm button labeled 'OK', 'Yes', or 'Confirm' instead of 'Delete permanently' or 'Clear history'",
+        "autoFocus placed on the danger CTA inside a confirmation modal"
+      ],
+      "skip": ["Non-destructive navigation or standard form cancellation"],
+      "exports": [
+        "DestructiveActionPattern",
+        "createDestructiveActionController",
+        "isConcreteDestructiveVerb",
+        "ModalDialog"
+      ],
+      "galleryScenarios": [
+        "pattern.destructive-undo-and-confirm",
+        "antipattern.vague-destructive-confirm"
+      ],
+      "reference": "references/task-patterns.md"
+    },
+    {
+      "id": "ds.pattern.choice-approval",
+      "layer": "patterns",
+      "kind": "rule",
+      "title": "Use ChoiceApprovalPattern for human-in-the-loop approvals and structured option selection",
+      "symptoms": [
+        "agent approval cards invent bespoke radio/checkbox styling and inconsistent action footers",
+        "primary Approve CTA is clickable even when required selection is empty"
+      ],
+      "decision": "Use ChoiceApprovalPattern with single or multi selectionMode, structured ChoiceOptionItem entries, requireSelection gating on the single primary CTA, and optional context body for diff/risk previews.",
+      "signals": [
+        "Hand-built approval cards with raw Pressable option rows and unmanaged primary buttons"
+      ],
+      "skip": [
+        "Simple inline dropdown selection inside a form (use Select) or view mode switcher (use SegmentedControl)"
+      ],
+      "exports": [
+        "ChoiceApprovalPattern",
+        "toggleChoiceSelection",
+        "resolveNextChoiceIndex",
+        "resolveChoiceOptionRecipe"
+      ],
+      "galleryScenarios": ["pattern.choice-approval"],
+      "reference": "references/task-patterns.md"
+    },
+    {
+      "id": "ds.pattern.async-action-width-lock",
+      "layer": "patterns",
+      "kind": "rule",
+      "title": "Use AsyncActionPattern for long-running actions with progress reporting and in-place retry",
+      "symptoms": [
+        "failed async buttons silently swallow errors or only flash an ephemeral toast",
+        "determinate uploads/syncs lack progress feedback",
+        "button geometry jumps when transitioning between idle, loading, and retry"
+      ],
+      "decision": "Use AsyncActionPattern (backed by createAsyncActionController) whenever an action performs network, build, or I/O work: preserves width-locked delayed loading, renders determinate progress bar when progress is reported, and surfaces an in-place danger Callout with Retry recovery without losing user context.",
+      "signals": [
+        "Async onPress handler with try/catch that only calls toast() or console.error()",
+        "Unbounded loading spinner with no progress or retry affordance"
+      ],
+      "skip": ["Synchronous local state toggles that complete in <16ms"],
+      "exports": [
+        "AsyncActionPattern",
+        "createAsyncActionController",
+        "resolveAsyncProgressRecipe",
+        "Callout"
+      ],
+      "galleryScenarios": ["pattern.async-action-width-lock"],
+      "reference": "references/task-patterns.md"
+    },
+    {
+      "id": "ds.pattern.collection-and-inspector",
+      "layer": "patterns",
+      "kind": "rule",
+      "title": "Distinguish empty vs. filtered-empty in CollectionPattern and keep InspectorPattern chrome compact",
+      "symptoms": [
+        "searching with zero matches shows the first-run 'No items yet' empty state with a Create button",
+        "inspector sidebars crowd 320 pt widths with oversized headers and empty metadata sections"
+      ],
+      "decision": "Use CollectionPattern (resolveCollectionState) to handle all 5 collection states cleanly (loading skeletons, error+retry, truly empty, filtered-empty with Clear filters, and populated with tabular counts). Use InspectorPattern (filterVisibleInspectorGroups) for 36 pt headers, 28x28 pt controls, and automatic omission of empty property groups.",
+      "signals": [
+        "Single items.length === 0 branch that conflates empty data with active search filter",
+        "Rendering empty inspector property groups or 44 pt headers inside narrow 320 pt sidebars"
+      ],
+      "skip": ["Static 2-3 item option lists where search/filtering is unnecessary"],
+      "exports": [
+        "CollectionPattern",
+        "resolveCollectionState",
+        "formatCollectionCount",
+        "InspectorPattern",
+        "filterVisibleInspectorGroups",
+        "EmptyState"
+      ],
+      "galleryScenarios": ["pattern.collection-states", "pattern.inspector-panel"],
+      "reference": "references/task-patterns.md"
+    },
+    {
+      "id": "ds.pattern.agent-activity-live",
+      "layer": "patterns",
+      "kind": "rule",
+      "title": "Report live tool and agent execution state via AgentActivityPattern with canonical status mapping",
+      "symptoms": [
+        "plugin tool cards invent custom status colors, dots, and elapsed time formatting",
+        "running vs. waiting-for-approval vs. failed agent states look visually ambiguous"
+      ],
+      "decision": "Use AgentActivityPattern (resolveAgentActivityMeta) to render canonical status dot, semantic status pill, host icon, tabular-nums elapsed duration, and scoped recovery/cancel actions across queued, running, needsDecision, failed, and completed states.",
+      "signals": [
+        "Custom ad-hoc status color switch statements for agent/tool execution cards",
+        "Proportional font elapsed timers without tabular-nums"
+      ],
+      "skip": ["Static historical markdown transcripts that have no live execution status"],
+      "exports": ["AgentActivityPattern", "resolveAgentActivityMeta", "resolveAgentActivityRecipe"],
+      "galleryScenarios": ["pattern.agent-activity"],
+      "reference": "references/task-patterns.md"
+    },
+    {
+      "id": "ds.runtime.plugin-ui-contract",
+      "layer": "runtime",
+      "kind": "rule",
+      "title": "Consume theme, icons, and overlays exclusively via @maka-agent/ui and UiContext.ui — never import workbench/app internals",
+      "symptoms": [
+        "first-party or third-party plugin breaks when bundled independently because React/NSH context splits across module graphs",
+        "plugin imports private files from products/maka/workbench/app/"
+      ],
+      "decision": "Build plugins exclusively against @maka-agent/ui (and @maka-agent/ui/tokens for zero-NSH helpers) while receiving live runtime theme, icons, toasts, and overlay coordination from the host via UiContext.ui / MakaUiProvider (UI_RUNTIME_CONTRACT_VERSION). Zero imports from products/maka/workbench/app/.",
+      "signals": [
+        "Relative imports reaching into products/maka/workbench/app/*",
+        "Creating a private theme store inside a plugin instead of reading useResolvedTheme() / useUiRuntime()"
+      ],
+      "skip": [
+        "Workbench host root bootstrap itself, which registers the shared runtime via registerHostUiRuntime / MakaUiProvider"
+      ],
+      "exports": [
+        "MakaUiProvider",
+        "registerHostUiRuntime",
+        "getSharedUiRuntimeContext",
+        "useUiRuntime",
+        "useResolvedTheme",
+        "useUiOverlays",
+        "useUiIcon",
+        "UiIcon",
+        "useUiShared",
+        "createUiThemeAdapter",
+        "UI_RUNTIME_CONTRACT_VERSION"
+      ],
+      "galleryScenarios": ["runtime.plugin-ui-contract"],
+      "reference": "references/components-and-runtime.md"
+    }
+  ]
+}

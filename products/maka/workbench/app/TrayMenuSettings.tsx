@@ -54,22 +54,18 @@ import {
 } from './trayMenuCore';
 import { trayActions, trayMenuPreferences } from './trayMenuPreferences';
 import {
-  C,
-  captionTextStyle,
-  fontSizes,
+  FONT_WEIGHTS,
   IconButton,
-  isTouchIdiom,
-  lineWidth,
-  menuDetailTextStyle,
+  lookRadius,
   PILL,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  sectionHeaderTextStyle,
-} from './ui';
+  proportionalLineHeight,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
 
 const terminal = platform.idiom === 'terminal';
-const alwaysShowControls = () => terminal || isTouchIdiom();
+const isTouch = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+const alwaysShowControls = () => terminal || isTouch();
 
 function systemActionLabel(id: TraySystemActionId): string {
   switch (id) {
@@ -130,17 +126,29 @@ function knownQuickToolLabel(key: string): string {
 }
 
 function TrayStatusPill(props: { label: string }) {
+  const theme = () => useResolvedTheme();
   return (
     <View
       style={{
         paddingHorizontal: 8,
         paddingVertical: 2,
-        borderRadius: radius(PILL),
-        backgroundColor: C.raised,
+        borderRadius: lookRadius(theme().look, PILL),
+        backgroundColor: theme().colors.raised,
         flexShrink: 0,
       }}
     >
-      <Text style={{ ...captionTextStyle, color: C.muted }}>{props.label}</Text>
+      <Text
+        style={{
+          fontSize: theme().typography.fontSizes.secondary,
+          lineHeight: proportionalLineHeight(
+            theme().typography.fontSizes.secondary,
+            theme().terminal,
+          ),
+          color: theme().surfaces.inline.foregrounds.muted,
+        }}
+      >
+        {props.label}
+      </Text>
     </View>
   );
 }
@@ -153,26 +161,32 @@ function TrayReorderControls(props: {
 }) {
   const protectedEntry = () => isProtectedTrayMenuEntry(props.entry());
   const isSeparator = () => props.entry().kind === 'separator';
+  const terminalCellStyle = terminal ? { width: 32, minHeight: 16, height: 16 } : undefined;
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0 }}>
       <IconButton
-        compact
+        size="sm"
+        surface="group"
         icon="up"
         label={tr('Move {name} up', { name: props.label() })}
         tooltip={tr('Move up')}
         disabled={!canMoveTrayMenuItem(props.items(), props.index(), -1)}
         onPress={() => trayMenuPreferences.moveItem(props.index(), -1)}
+        style={terminalCellStyle}
       />
       <IconButton
-        compact
+        size="sm"
+        surface="group"
         icon="down"
         label={tr('Move {name} down', { name: props.label() })}
         tooltip={tr('Move down')}
         disabled={!canMoveTrayMenuItem(props.items(), props.index(), 1)}
         onPress={() => trayMenuPreferences.moveItem(props.index(), 1)}
+        style={terminalCellStyle}
       />
       <IconButton
-        compact
+        size="sm"
+        surface="group"
         icon="trash"
         label={
           protectedEntry()
@@ -184,6 +198,7 @@ function TrayReorderControls(props: {
         tooltip={protectedEntry() ? tr('Always kept in the menu') : tr('Remove')}
         disabled={protectedEntry()}
         onPress={() => trayMenuPreferences.removeItem(props.index())}
+        style={terminalCellStyle}
       />
     </View>
   );
@@ -194,6 +209,8 @@ function TrayMenuSeparatorRow(props: {
   index: () => number;
   entry: () => TrayMenuEntry;
 }) {
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
   const hovered = signal(false);
   const focused = signal(false);
   const controlsVisible = () => alwaysShowControls() || hovered() || focused();
@@ -202,18 +219,27 @@ function TrayMenuSeparatorRow(props: {
     <View
       focusable={!alwaysShowControls()}
       accessibilityLabel={tr('Separator')}
-      focusVisibleStyle={quietFocusStyle()}
+      focusVisibleStyle={
+        theme().terminal
+          ? { backgroundColor: theme().colors.raised }
+          : {
+              outlineStyle: 'solid',
+              outlineWidth: 2,
+              outlineColor: theme().states.focusRing,
+              outlineOffset: -2,
+            }
+      }
       onMouseEnter={() => hovered.set(true)}
       onMouseLeave={() => hovered.set(false)}
       onFocusIn={() => focused.set(true)}
       onFocusOut={() => focused.set(false)}
       style={{
-        height: terminal ? 16 : isTouchIdiom() ? 36 : 26,
+        height: terminal ? 16 : shared.isTouchIdiom() ? 36 : 26,
         paddingHorizontal: settingsInset,
         flexDirection: 'row',
         alignItems: 'center',
         gap: 10,
-        backgroundColor: highlighted() ? quietHoverStyle().backgroundColor : undefined,
+        backgroundColor: highlighted() ? theme().states.hover : undefined,
       }}
     >
       <View
@@ -221,8 +247,8 @@ function TrayMenuSeparatorRow(props: {
         style={{
           flex: 1,
           minWidth: 16,
-          height: lineWidth(),
-          backgroundColor: C.line,
+          height: theme().geometry.lineWidth,
+          backgroundColor: theme().colors.line,
           pointerEvents: 'none',
         }}
       />
@@ -246,6 +272,7 @@ function TrayMenuEntryRow(props: {
   meta: () => TrayMenuRowMeta;
   showLine: () => boolean;
 }) {
+  const theme = () => useResolvedTheme();
   const hovered = signal(false);
   const focused = signal(false);
   const controlsVisible = () => alwaysShowControls() || hovered() || focused();
@@ -256,7 +283,16 @@ function TrayMenuEntryRow(props: {
     <View
       focusable={!alwaysShowControls()}
       accessibilityLabel={props.label()}
-      focusVisibleStyle={quietFocusStyle()}
+      focusVisibleStyle={
+        theme().terminal
+          ? { backgroundColor: theme().colors.raised }
+          : {
+              outlineStyle: 'solid',
+              outlineWidth: 2,
+              outlineColor: theme().states.focusRing,
+              outlineOffset: -2,
+            }
+      }
       onMouseEnter={() => hovered.set(true)}
       onMouseLeave={() => hovered.set(false)}
       onFocusIn={() => focused.set(true)}
@@ -268,7 +304,7 @@ function TrayMenuEntryRow(props: {
         flexDirection: 'row',
         alignItems: 'center',
         gap: 12,
-        backgroundColor: highlighted() ? quietHoverStyle().backgroundColor : undefined,
+        backgroundColor: highlighted() ? theme().states.hover : undefined,
       }}
     >
       <If when={props.showLine()}>
@@ -277,9 +313,11 @@ function TrayMenuEntryRow(props: {
       <View style={{ flex: 1, minWidth: 0, gap: terminal ? 0 : 2 }}>
         <Text
           style={{
-            fontSize: fontSizes.secondary,
+            fontSize: theme().typography.fontSizes.secondary,
             lineHeight: terminal ? 16 : 19,
-            color: props.meta().hidden ? C.muted : C.text,
+            color: props.meta().hidden
+              ? theme().surfaces.group.foregrounds.muted
+              : theme().surfaces.group.foregrounds.text,
             numberOfLines: 1,
             textOverflow: 'ellipsis',
           }}
@@ -290,9 +328,9 @@ function TrayMenuEntryRow(props: {
           <Text
             style={{
               ...(terminal
-                ? { fontSize: fontSizes.secondary, lineHeight: 16 }
-                : menuDetailTextStyle),
-              color: C.muted,
+                ? { fontSize: theme().typography.fontSizes.secondary, lineHeight: 16 }
+                : { fontSize: theme().typography.fontSizes.small, lineHeight: 18 }),
+              color: theme().surfaces.group.foregrounds.muted,
               numberOfLines: 1,
               textOverflow: 'ellipsis',
             }}
@@ -342,6 +380,7 @@ function TrayMenuEntryRow(props: {
 }
 
 function TrayAddSubheader(props: { title: string; line?: boolean }): JSX.Element {
+  const theme = () => useResolvedTheme();
   return (
     <View
       style={{
@@ -353,7 +392,14 @@ function TrayAddSubheader(props: { title: string; line?: boolean }): JSX.Element
       <If when={props.line !== false}>
         <RowLine />
       </If>
-      <Text style={{ ...sectionHeaderTextStyle(), lineHeight: terminal ? 16 : 18 }}>
+      <Text
+        style={{
+          fontSize: theme().typography.fontSizes.small,
+          lineHeight: terminal ? 16 : 18,
+          fontWeight: FONT_WEIGHTS.medium,
+          color: theme().surfaces.group.foregrounds.muted,
+        }}
+      >
         {props.title}
       </Text>
     </View>
@@ -361,6 +407,7 @@ function TrayAddSubheader(props: { title: string; line?: boolean }): JSX.Element
 }
 
 export function TrayMenuSettings() {
+  const theme = () => useResolvedTheme();
   const mac = platform.os === 'macos';
   const addItemsOpen = signal(false);
   const items = () => trayMenuPreferences.items();
@@ -575,7 +622,11 @@ export function TrayMenuSettings() {
           tone={availableAddCount() === 0 && quickToolsEnabled() ? 'muted' : undefined}
           leading={
             canExpandAddItems() ? (
-              <Icon name={addItemsExpanded() ? 'down' : 'right'} size={14} color={C.muted} />
+              <Icon
+                name={addItemsExpanded() ? 'down' : 'right'}
+                size={14}
+                color={theme().surfaces.group.foregrounds.muted}
+              />
             ) : undefined
           }
           trailing={

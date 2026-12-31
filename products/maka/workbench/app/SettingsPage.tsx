@@ -32,8 +32,8 @@ import {
   windowSize,
   type JSX,
 } from 'nsh';
-import type { InputRef, ScrollRef, TextStyle, ViewRef } from 'nsh';
-import { Checkbox, Select, Switch, Tab, Tabs } from 'nsh/base';
+import type { InputRef, ScrollRef, TextStyle, ViewRef, ViewStyle } from 'nsh';
+import { Checkbox, Presence, Select, Tab, Tabs } from 'nsh/base';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { useSettingsReadingPlace } from './SettingsAnchor';
@@ -44,53 +44,24 @@ import { CONTROL_RADIUS } from './sideCardLayout';
 import { tr } from './locale';
 
 import {
-  ActionButton,
+  alphaHex,
   Button,
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  controlFocusStyle,
-  controlStyle,
   controlWellRadius,
-  dropdownMotionProps,
-  filledActiveStyle,
-  filledHoverStyle,
-  floatingStyle,
-  focusRingColor,
-  highContrast,
-  inputBorderRadius,
-  inputTextStyle,
-  ink,
-  interactiveTransition,
-  isDark,
-  layered,
-  lineWidth,
-  menuDetailTextStyle,
-  menuLabelStyle,
-  menuRowStyle,
-  motion,
+  dropdownMotionConfig,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  IconButton,
+  layeredColor,
+  lookRadius,
+  lookShadow,
   PILL,
-  prettyTextClass,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  raisedShadow,
-  segmentedThumbStyle,
-  controlShadow,
-  SearchClearButton,
-  stateLayer,
-  SWITCH_THUMB_CLASS,
-  SWITCH_TRACK_CLASS,
-  switchThumbStyle,
-  switchTrackStyle,
-  textTooltip,
-  fontSizes,
-  fontWeights,
-  sectionHeaderTextStyle,
-  ViewSegmentGroup,
-  ViewSegment,
-} from './ui';
+  resolveSegmentedThumbShadow,
+  resolveSurfaceStatusForeground,
+  SegmentedControl,
+  Switch as UiSwitch,
+  Tooltip,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 const terminal = platform.idiom === 'terminal';
 const touch = platform.idiom === 'phone' || platform.idiom === 'pad';
@@ -145,50 +116,175 @@ const belowRowStyle = {
   alignItems: 'stretch',
   justifyContent: 'center',
 } as const;
-const labelStyle = { fontSize: fontSizes.secondary, lineHeight: terminal ? 16 : 19 };
+const prettyTextClass = terminal ? undefined : 'text-pretty';
+const labelStyle = { fontSize: FONT_SIZES.secondary, lineHeight: terminal ? 16 : 19 };
+const detailTextStyle = { fontSize: FONT_SIZES.small, lineHeight: terminal ? 16 : 18 };
 const descriptionStyle = terminal
-  ? { fontSize: fontSizes.secondary, lineHeight: 16 }
-  : menuDetailTextStyle;
+  ? { fontSize: FONT_SIZES.secondary, lineHeight: 16 }
+  : detailTextStyle;
+const captionTextStyle = { fontSize: FONT_SIZES.secondary, lineHeight: terminal ? 16 : 20 };
+const inputTextStyle = {
+  fontSize: touch ? 16 : FONT_SIZES.body,
+  lineHeight: terminal ? 16 : touch ? 22 : 20,
+};
 const controlLabelStyle: TextStyle = terminal
-  ? { fontSize: fontSizes.secondary }
+  ? { fontSize: FONT_SIZES.secondary }
   : {
-      fontSize: fontSizes.secondary,
+      fontSize: FONT_SIZES.secondary,
       lineHeight: 18,
       transform: [{ translateY: -0.5 }],
     };
 const textGap = terminal ? 0 : 2;
-/** Tinted container card resting on `C.panel` so controls inside can lift cleanly on top. */
-export const settingsSectionCardStyle = () =>
-  terminal
+
+const themeRadius = (n: number) => {
+  const theme = useResolvedTheme();
+  return theme.terminal ? 0 : lookRadius(theme.look, n);
+};
+const inputBorderRadius = () => (terminal ? 0 : themeRadius(8));
+const themeShadow = (scale: number) => {
+  const theme = useResolvedTheme();
+  const shadow = theme.terminal ? null : lookShadow(theme.look, theme.dark, scale);
+  return shadow ? { boxShadow: shadow } : {};
+};
+const controlShadow = () => themeShadow(0.5);
+const raisedShadow = () => themeShadow(1);
+const themeInk = (alpha: number) => `${useResolvedTheme().colors.text}${alphaHex(alpha)}`;
+const themeLayered = (fill: string, state: 'hover' | 'press') => {
+  const theme = useResolvedTheme();
+  if (theme.terminal) return state === 'press' ? theme.colors.pressed : theme.colors.raised;
+  return layeredColor(fill, theme.colors.text, state, theme.dark, theme.highContrast);
+};
+const themeInteractiveTransition = () => {
+  const theme = useResolvedTheme();
+  return theme.terminal || theme.reducedMotion
+    ? {}
+    : {
+        transition: `colors ${theme.motion.hoverOut}ms ${theme.motion.easeOut}, opacity ${theme.motion.hoverOut}ms ${theme.motion.easeOut}`,
+      };
+};
+const themeQuietFocusStyle = () => {
+  const theme = useResolvedTheme();
+  return theme.terminal
+    ? { backgroundColor: theme.colors.raised }
+    : {
+        outlineStyle: 'solid' as const,
+        outlineWidth: 2,
+        outlineColor: theme.states.focusRing,
+        outlineOffset: -2,
+      };
+};
+const themeControlFocusStyle = () => {
+  const theme = useResolvedTheme();
+  return {
+    backgroundColor: theme.states.hover,
+    borderColor: theme.colors.accent,
+  };
+};
+const themeControlDisabledStyle = () => {
+  const theme = useResolvedTheme();
+  return theme.terminal ? { backgroundColor: theme.colors.background } : { opacity: 0.5 };
+};
+const themeSectionHeaderTextStyle = () => {
+  const theme = useResolvedTheme();
+  return {
+    fontSize: theme.typography.fontSizes.small,
+    lineHeight: 20,
+    fontWeight: FONT_WEIGHTS.medium,
+    color: theme.surfaces.panel.foregrounds.muted,
+  };
+};
+const themeFloatingStyle = () => {
+  const theme = useResolvedTheme();
+  return {
+    padding: 4,
+    minHeight: 0,
+    maxWidth:
+      platform.idiom === 'desktop' && platform.os !== 'web'
+        ? ('100%' as const)
+        : Math.max(0, windowSize().width - 16),
+    backgroundColor: theme.surfaces.floating.background,
+    borderWidth: theme.geometry.lineWidth,
+    borderColor: theme.colors.lineSoft,
+    borderRadius: lookRadius(theme.look, 12),
+    ...(theme.terminal || !theme.surfaces.floating.boxShadow
+      ? {}
+      : { boxShadow: theme.surfaces.floating.boxShadow }),
+  };
+};
+const themeMenuRowStyle = () => {
+  const theme = useResolvedTheme();
+  return {
+    minHeight: 32,
+    paddingHorizontal: 8,
+    paddingVertical: theme.terminal ? 8 : 6,
+    borderRadius: lookRadius(theme.look, 8),
+    flexDirection: 'row' as const,
+    alignItems: 'center' as const,
+    justifyContent: 'flex-start' as const,
+    gap: 8,
+  };
+};
+const themeSegmentedThumbStyle = () => {
+  const theme = useResolvedTheme();
+  const shadow = resolveSegmentedThumbShadow(theme);
+  return {
+    backgroundColor: theme.surfaces.sheet.background,
+    ...(shadow ? { boxShadow: shadow } : {}),
+    ...(theme.highContrast
+      ? { borderWidth: theme.geometry.lineWidth, borderColor: theme.colors.line }
+      : {}),
+  };
+};
+
+/** Tinted container card resting on the panel so controls inside can lift cleanly on top. */
+export const settingsSectionCardStyle = () => {
+  const theme = useResolvedTheme();
+  return terminal
     ? { borderRadius: 0, ...raisedShadow() }
     : {
-        backgroundColor: C.surface,
-        borderRadius: radius(12),
+        backgroundColor: theme.colors.surface,
+        borderRadius: lookRadius(theme.look, 12),
       };
-/** Elevated interactive control fill resting inside a `C.surface` settings card. */
-export const settingsControlFill = () => (isDark() ? C.raised : C.sheet);
+};
+/** Elevated interactive control fill resting inside a settings card. */
+export const settingsControlFill = () => {
+  const theme = useResolvedTheme();
+  return theme.dark ? theme.colors.raised : theme.surfaces.sheet.background;
+};
 /** Shared surface framing for selects, steppers, and secondary buttons inside settings cards. */
 export const settingsControlSurfaceStyle = () => {
   if (terminal) return {};
+  const theme = useResolvedTheme();
   const own = controlShadow();
   return {
     backgroundColor: settingsControlFill(),
-    borderWidth: lineWidth(),
-    borderColor: highContrast() ? C.line : isDark() ? C.lineSoft : C.line,
+    borderWidth: theme.geometry.lineWidth,
+    borderColor: theme.highContrast
+      ? theme.colors.line
+      : theme.dark
+        ? theme.colors.lineSoft
+        : theme.colors.line,
     ...own,
   };
 };
-export const settingsControlHoverStyle = () =>
-  terminal ? { backgroundColor: C.pressed } : filledHoverStyle(settingsControlFill());
-export const settingsControlActiveStyle = () => filledActiveStyle(settingsControlFill());
+export const settingsControlHoverStyle = () => {
+  const theme = useResolvedTheme();
+  return terminal
+    ? { backgroundColor: theme.colors.pressed }
+    : { backgroundColor: themeLayered(settingsControlFill(), 'hover') };
+};
+export const settingsControlActiveStyle = () => ({
+  backgroundColor: themeLayered(settingsControlFill(), 'press'),
+});
 
 function SettingsFooter(props: { render: () => JSX.Element | undefined; constrained?: boolean }) {
+  const theme = () => useResolvedTheme();
   const content = props.render();
   return (
     <View
       style={{
         borderTopWidth: 1,
-        borderTopColor: C.lineSoft,
+        borderTopColor: theme().colors.lineSoft,
       }}
     >
       <View
@@ -381,12 +477,13 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
     }
   });
 
-  const tabRadius = () => (terminal ? 0 : radius(PILL));
+  const theme = () => useResolvedTheme();
+  const tabRadius = () => (terminal ? 0 : lookRadius(theme().look, PILL));
   const tabThumbStyle = () => ({
     top: 3,
     bottom: 3,
     borderRadius: tabRadius(),
-    ...segmentedThumbStyle(),
+    ...themeSegmentedThumbStyle(),
   });
 
   return (
@@ -421,7 +518,7 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
                 : {
                     padding: 3,
                     borderRadius: controlWellRadius(tabRadius(), 3),
-                    backgroundColor: ink(0.055),
+                    backgroundColor: themeInk(0.055),
                   }),
             }}
             indicatorStyle={terminal ? undefined : tabThumbStyle()}
@@ -455,25 +552,32 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
                         paddingHorizontal: terminal ? 4 : 11,
                         paddingVertical: 0,
                         borderRadius: tabRadius(),
-                        backgroundColor: terminal && active() ? C.cardRaised : 'transparent',
-                        ...interactiveTransition(),
+                        backgroundColor:
+                          terminal && active() ? theme().surfaces.inline.background : 'transparent',
+                        ...themeInteractiveTransition(),
                       }}
                       hoverStyle={
-                        terminal || active() ? undefined : { backgroundColor: stateLayer('hover') }
+                        terminal || active() ? undefined : { backgroundColor: theme().states.hover }
                       }
-                      activeStyle={terminal || active() ? undefined : quietActiveStyle()}
+                      activeStyle={
+                        terminal || active() ? undefined : { backgroundColor: theme().states.press }
+                      }
                       focusVisibleStyle={
-                        terminal && active() ? { backgroundColor: C.pressed } : quietFocusStyle()
+                        terminal && active()
+                          ? { backgroundColor: theme().colors.pressed }
+                          : themeQuietFocusStyle()
                       }
-                      disabledStyle={controlDisabledStyle}
+                      disabledStyle={themeControlDisabledStyle()}
                     >
                       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                         <Text
                           style={[
                             {
                               ...controlLabelStyle,
-                              fontWeight: active() ? fontWeights.medium : fontWeights.regular,
-                              color: active() ? C.text : C.secondary,
+                              fontWeight: active() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
+                              color: active()
+                                ? theme().surfaces.sheet.foregrounds.text
+                                : theme().surfaces.panel.foregrounds.secondary,
                             },
                             { numberOfLines: 1 },
                           ]}
@@ -484,10 +588,12 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
                           <Text
                             style={[
                               {
-                                fontSize: fontSizes.caption,
+                                fontSize: theme().typography.fontSizes.caption,
                                 lineHeight: terminal ? 16 : 16,
-                                fontWeight: fontWeights.medium,
-                                color: active() ? C.secondary : C.muted,
+                                fontWeight: FONT_WEIGHTS.medium,
+                                color: active()
+                                  ? theme().surfaces.sheet.foregrounds.secondary
+                                  : theme().surfaces.panel.foregrounds.muted,
                               },
                               { numberOfLines: 1 },
                             ]}
@@ -510,12 +616,13 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
 
 /** Text under the title that explains the whole page. */
 export function SettingsLede(props: { children: string }) {
+  const theme = () => useResolvedTheme();
   return (
     <Text
       class={prettyTextClass}
       style={{
         ...descriptionStyle,
-        color: C.muted,
+        color: theme().surfaces.panel.foregrounds.muted,
         paddingHorizontal: settingsHeaderInset,
       }}
     >
@@ -560,7 +667,7 @@ export function SettingsSection(props: {
               <View style={{ minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <Text
                   style={{
-                    ...sectionHeaderTextStyle(),
+                    ...themeSectionHeaderTextStyle(),
                     lineHeight: terminal ? 16 : 20,
                   }}
                 >
@@ -569,15 +676,18 @@ export function SettingsSection(props: {
                 <If when={props.titleTag}>
                   <View
                     style={{
-                      backgroundColor: C.raised,
-                      borderRadius: radius(4),
+                      backgroundColor: useResolvedTheme().colors.raised,
+                      borderRadius: themeRadius(4),
                       paddingHorizontal: 6,
                       flexShrink: 1,
                     }}
                   >
                     <Text
                       style={[
-                        { ...captionTextStyle, color: C.secondary },
+                        {
+                          ...captionTextStyle,
+                          color: useResolvedTheme().surfaces.inline.foregrounds.secondary,
+                        },
                         { numberOfLines: 1, textOverflow: 'ellipsis' },
                       ]}
                     >
@@ -592,7 +702,7 @@ export function SettingsSection(props: {
                 class={prettyTextClass}
                 style={{
                   ...descriptionStyle,
-                  color: C.muted,
+                  color: useResolvedTheme().surfaces.panel.foregrounds.muted,
                 }}
               >
                 {props.subtitle}
@@ -622,7 +732,9 @@ export function SettingsSection(props: {
           class={prettyTextClass}
           style={{
             ...descriptionStyle,
-            color: props.noteWarns ? C.warning : C.muted,
+            color: props.noteWarns
+              ? resolveSurfaceStatusForeground(useResolvedTheme(), 'panel', 'warning')
+              : useResolvedTheme().surfaces.panel.foregrounds.muted,
             paddingHorizontal: settingsHeaderInset,
           }}
         >
@@ -634,6 +746,7 @@ export function SettingsSection(props: {
 }
 
 export function RowLine() {
+  const theme = () => useResolvedTheme();
   return (
     <If when={!terminal}>
       <View
@@ -644,7 +757,7 @@ export function RowLine() {
             left: inset,
             right: inset,
             height: 1,
-            backgroundColor: C.lineSoft,
+            backgroundColor: theme().colors.lineSoft,
           },
           { pointerEvents: 'none' },
         ]}
@@ -682,6 +795,7 @@ function renderSettingsRow(
   trailing: () => JSX.Element | undefined,
   onPress?: () => SettingsRowProps['onPress'],
 ) {
+  const theme = () => useResolvedTheme();
   const clickable = Boolean(onPress?.());
   const hasBelow = 'below' in props;
   const hasLeading = 'leading' in props;
@@ -692,8 +806,13 @@ function renderSettingsRow(
         style={[
           {
             ...labelStyle,
-            fontWeight: props.strongLabel ? fontWeights.medium : undefined,
-            color: props.tone === 'danger' ? C.danger : props.tone === 'muted' ? C.muted : C.text,
+            fontWeight: props.strongLabel ? FONT_WEIGHTS.medium : undefined,
+            color:
+              props.tone === 'danger'
+                ? resolveSurfaceStatusForeground(theme(), 'group', 'danger')
+                : props.tone === 'muted'
+                  ? theme().surfaces.group.foregrounds.muted
+                  : theme().surfaces.group.foregrounds.text,
           },
           { numberOfLines: 1, textOverflow: 'ellipsis' },
         ]}
@@ -701,7 +820,10 @@ function renderSettingsRow(
         {props.label}
       </Text>
       <If when={props.description}>
-        <Text class={prettyTextClass} style={{ ...descriptionStyle, color: C.muted }}>
+        <Text
+          class={prettyTextClass}
+          style={{ ...descriptionStyle, color: theme().surfaces.group.foregrounds.muted }}
+        >
           {props.description}
         </Text>
       </If>
@@ -711,11 +833,21 @@ function renderSettingsRow(
   const trailingBlock = () => (
     <>
       <If when={props.status}>
-        <Text style={[{ ...descriptionStyle, color: C.warning }, passThrough]}>{props.status}</Text>
+        <Text
+          style={[
+            {
+              ...descriptionStyle,
+              color: resolveSurfaceStatusForeground(theme(), 'group', 'warning'),
+            },
+            passThrough,
+          ]}
+        >
+          {props.status}
+        </Text>
       </If>
       {trailing()}
       <If when={props.opens}>
-        <Icon name="right" size={14} color={C.muted} />
+        <Icon name="right" size={14} color={theme().surfaces.group.foregrounds.muted} />
       </If>
     </>
   );
@@ -762,6 +894,10 @@ function renderSettingsRow(
   );
   return clickable ? (
     <Button
+      emphasis="quiet"
+      surface="group"
+      pressScale="none"
+      fullWidth
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       disabled={props.disabled}
       selected={props.selected}
@@ -775,9 +911,11 @@ function renderSettingsRow(
       }
       style={{
         ...(hasBelow ? belowRowStyle : { ...rowStyle, justifyContent: 'flex-start' }),
+        backgroundColor: 'transparent',
+        borderRadius: 0,
       }}
-      focusVisibleStyle={quietFocusStyle()}
-      disabledStyle={controlDisabledStyle}
+      focusVisibleStyle={themeQuietFocusStyle()}
+      disabledStyle={themeControlDisabledStyle()}
     >
       <If when={props.line !== false}>
         <RowLine />
@@ -810,43 +948,21 @@ export function SettingsSwitchControl(props: {
   onChange(): void;
 }) {
   return (
-    <Switch
+    <UiSwitch
       accessibilityLabel={props.accessibilityLabel}
       checked={props.checked}
       disabled={props.disabled}
-      onChange={
-        typeof props.onChange === 'function'
-          ? () => {
-              clearDraftFocus();
-              props.onChange();
-            }
-          : props.onChange
-      }
+      onChange={() => {
+        clearDraftFocus();
+        props.onChange();
+      }}
       hitSlop={terminal ? undefined : 6}
       style={{
         flexShrink: 0,
-        borderRadius: terminal ? 0 : radius(PILL),
-        alignItems: 'center',
-        justifyContent: 'center',
         cursor: props.disabled || terminal ? undefined : 'pointer',
       }}
-      trackClass={SWITCH_TRACK_CLASS}
-      trackStyle={switchTrackStyle(props.checked, props.disabled)}
-      thumbClass={SWITCH_THUMB_CLASS}
-      thumbStyle={switchThumbStyle(props.checked, props.disabled)}
       hoverStyle={terminal || props.disabled ? undefined : { opacity: 0.85 }}
       activeStyle={terminal || props.disabled ? undefined : { opacity: 0.72 }}
-      focusVisibleStyle={
-        terminal
-          ? { backgroundColor: C.raised }
-          : {
-              outlineStyle: 'solid' as const,
-              outlineWidth: 2,
-              outlineColor: focusRingColor(),
-              outlineOffset: 2,
-            }
-      }
-      disabledStyle={controlDisabledStyle}
     />
   );
 }
@@ -900,12 +1016,14 @@ export function SettingsSelect(props: {
   preview?: JSX.Element;
   /** Drawn before each choice in the menu. */
   choicePreview?(value: string): JSX.Element;
+  detailBelowLabel?: boolean;
   trailing?: JSX.Element;
   flush?: boolean;
   onOpen?(): void;
   change(value: string): void;
 }) {
   const current = () => props.choices.find((choice) => choice.value === props.value);
+  const description = () => (props.detailBelowLabel ? current()?.detail : props.description);
   return (
     <View
       style={
@@ -918,10 +1036,18 @@ export function SettingsSelect(props: {
         <RowLine />
       </If>
       <View style={[{ flex: 1, minWidth: 0, gap: textGap }, { pointerEvents: 'none' }]}>
-        <Text style={{ ...labelStyle, color: C.text }}>{props.label}</Text>
-        <If when={props.description}>
-          <Text class={prettyTextClass} style={{ ...descriptionStyle, color: C.muted }}>
-            {props.description}
+        <Text style={{ ...labelStyle, color: useResolvedTheme().surfaces.group.foregrounds.text }}>
+          {props.label}
+        </Text>
+        <If when={description()}>
+          <Text
+            class={prettyTextClass}
+            style={{
+              ...descriptionStyle,
+              color: useResolvedTheme().surfaces.group.foregrounds.muted,
+            }}
+          >
+            {description()}
           </Text>
         </If>
       </View>
@@ -940,17 +1066,28 @@ export function SettingsSelect(props: {
         }}
         accessibilityLabel={props.label}
         disabled={props.disabled}
+        cover={props.detailBelowLabel ? false : undefined}
         offset={4}
         margin={8}
         align="end"
-        {...dropdownMotionProps('bottom', 'end')}
+        {...dropdownMotionConfig(useResolvedTheme(), 'bottom', 'end')}
         popupStyle={{
-          ...floatingStyle(),
-          minWidth: 200,
+          ...themeFloatingStyle(),
+          minWidth: props.detailBelowLabel ? Math.min(440, windowSize().width - 16) : 200,
           maxHeight: Math.min(360, Math.max(0, windowSize().height - 16)),
         }}
         renderGroup={(group) => (
-          <Text style={[menuLabelStyle(), { numberOfLines: 1, textOverflow: 'ellipsis' }]}>
+          <Text
+            style={[
+              {
+                ...themeSectionHeaderTextStyle(),
+                color: useResolvedTheme().surfaces.floating.foregrounds.muted,
+                paddingHorizontal: 8,
+                paddingVertical: 4,
+              },
+              { numberOfLines: 1, textOverflow: 'ellipsis' },
+            ]}
+          >
             {group.title}
           </Text>
         )}
@@ -958,13 +1095,13 @@ export function SettingsSelect(props: {
         trigger={
           <View
             style={{
-              ...interactiveTransition(),
+              ...themeInteractiveTransition(),
               ...settingsControlSurfaceStyle(),
               minHeight: terminal ? 16 : touch ? 36 : 28,
               ...(terminal ? {} : { height: touch ? 36 : 28 }),
               paddingLeft: terminal ? 0 : 10,
               paddingRight: terminal ? 0 : 8,
-              borderRadius: terminal ? radius(8) : radius(PILL),
+              borderRadius: terminal ? themeRadius(8) : themeRadius(PILL),
               flexDirection: 'row',
               alignItems: 'center',
               gap: 6,
@@ -972,24 +1109,28 @@ export function SettingsSelect(props: {
             }}
             hoverStyle={settingsControlHoverStyle()}
             activeStyle={settingsControlActiveStyle()}
-            focusVisibleStyle={quietFocusStyle()}
-            disabledStyle={controlDisabledStyle}
+            focusVisibleStyle={themeQuietFocusStyle()}
+            disabledStyle={themeControlDisabledStyle()}
           >
             {props.preview}
             <Text
               style={[
-                { ...controlLabelStyle, color: C.text, minWidth: 0 },
+                {
+                  ...controlLabelStyle,
+                  color: useResolvedTheme().surfaces.inline.foregrounds.text,
+                  minWidth: 0,
+                },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >
               {current()?.title ?? props.placeholder ?? ''}
             </Text>
-            <If when={current()?.detail}>
+            <If when={!props.detailBelowLabel && current()?.detail}>
               <Text
                 style={[
                   {
                     ...controlLabelStyle,
-                    color: C.muted,
+                    color: useResolvedTheme().surfaces.inline.foregrounds.muted,
                     flexShrink: 1,
                     minWidth: 0,
                   },
@@ -999,26 +1140,45 @@ export function SettingsSelect(props: {
                 {`· ${current()?.detail}`}
               </Text>
             </If>
-            <Icon name="down" color={C.muted} size={14} />
+            <Icon
+              name="down"
+              color={useResolvedTheme().surfaces.inline.foregrounds.muted}
+              size={14}
+            />
           </View>
         }
-        itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
+        itemClass={`rounded-lg focus:bg-[${useResolvedTheme().states.hover}]`}
         renderItem={(item) => (
-          <View style={menuRowStyle()}>
+          <View style={themeMenuRowStyle()}>
             {props.choicePreview?.(item.value)}
             <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-              <Text style={{ ...captionTextStyle, color: item.disabled ? C.muted : C.text }}>
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  color: item.disabled
+                    ? useResolvedTheme().surfaces.floating.foregrounds.muted
+                    : useResolvedTheme().surfaces.floating.foregrounds.text,
+                }}
+              >
                 {item.title}
               </Text>
-              <If when={(item as SettingsChoice).detail}>
-                <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
-                  {(item as SettingsChoice).detail}
+              <If when={props.choices[item.index]?.detail}>
+                <Text
+                  style={{
+                    ...detailTextStyle,
+                    color: useResolvedTheme().surfaces.floating.foregrounds.muted,
+                  }}
+                >
+                  {props.choices[item.index]?.detail}
                 </Text>
               </If>
             </View>
             <View style={{ width: 16 }}>
               <If when={item.value === props.value}>
-                <Icon name="check" color={C.accentText} />
+                <Icon
+                  name="check"
+                  color={useResolvedTheme().surfaces.floating.foregrounds.accentText}
+                />
               </If>
             </View>
           </View>
@@ -1035,12 +1195,14 @@ function SettingsStepperButton(props: {
   disabled?: boolean;
   onPress(): void;
 }) {
+  const theme = () => useResolvedTheme();
   return (
     <Button
       pressScale="icon"
-      surface="quiet"
+      emphasis="quiet"
+      surface="group"
       accessibilityLabel={props.label}
-      tooltip={textTooltip(() => props.label)}
+      tooltip={<Tooltip content={props.label} />}
       disabled={props.disabled}
       onPress={() => {
         clearDraftFocus();
@@ -1048,16 +1210,27 @@ function SettingsStepperButton(props: {
       }}
       style={{
         width: terminal ? 24 : touch ? 34 : 26,
+        minHeight: terminal ? 16 : 0,
+        paddingHorizontal: 0,
+        paddingVertical: 0,
         ...(terminal ? { height: 16 } : { alignSelf: 'stretch' }),
-        borderRadius: terminal ? 0 : radius(PILL),
+        borderRadius: terminal ? 0 : themeRadius(PILL),
         alignItems: 'center',
         justifyContent: 'center',
         flexShrink: 0,
       }}
-      focusVisibleStyle={quietFocusStyle()}
-      disabledStyle={controlDisabledStyle}
+      focusVisibleStyle={themeQuietFocusStyle()}
+      disabledStyle={themeControlDisabledStyle()}
     >
-      <Icon name={props.icon} size={13} color={props.disabled ? C.muted : C.secondary} />
+      <Icon
+        name={props.icon}
+        size={13}
+        color={
+          props.disabled
+            ? theme().surfaces.inline.foregrounds.muted
+            : theme().surfaces.inline.foregrounds.secondary
+        }
+      />
     </Button>
   );
 }
@@ -1090,7 +1263,7 @@ export function SettingsStepper(props: {
               : {
                   ...settingsControlSurfaceStyle(),
                   height: touch ? 36 : 28,
-                  borderRadius: radius(PILL),
+                  borderRadius: themeRadius(PILL),
                   overflow: 'hidden',
                 }),
           }}
@@ -1106,7 +1279,7 @@ export function SettingsStepper(props: {
               ...controlLabelStyle,
               minWidth: props.valueWidth ?? 28,
               textAlign: 'center',
-              color: C.text,
+              color: useResolvedTheme().surfaces.inline.foregrounds.text,
               fontVariant: ['tabular-nums'],
             }}
           >
@@ -1124,33 +1297,37 @@ export function SettingsStepper(props: {
   );
 }
 
-const fieldStyle = (disabled?: boolean, error?: boolean) => ({
-  ...inputTextStyle,
-  ...(touch
-    ? { fontSize: 16, lineHeight: 22 }
-    : terminal
-      ? {}
-      : { fontSize: fontSizes.secondary, lineHeight: 18 }),
-  color: disabled ? C.muted : C.text,
-  placeholderColor: C.muted,
-  backgroundColor: terminal ? C.panel : settingsControlFill(),
-  borderWidth: lineWidth(),
-  borderColor: error ? C.danger : C.line,
-  borderRadius: inputBorderRadius(),
-  paddingHorizontal: terminal ? 0 : 10,
-  paddingVertical: terminal ? 0 : 4,
-  ...controlShadow(),
-});
+const fieldStyle = (disabled?: boolean, error?: boolean) => {
+  const theme = useResolvedTheme();
+  return {
+    ...inputTextStyle,
+    ...(touch
+      ? { fontSize: 16, lineHeight: 22 }
+      : terminal
+        ? {}
+        : { fontSize: theme.typography.fontSizes.secondary, lineHeight: 18 }),
+    color: disabled
+      ? theme.surfaces.inline.foregrounds.muted
+      : theme.surfaces.inline.foregrounds.text,
+    placeholderColor: theme.surfaces.inline.foregrounds.muted,
+    backgroundColor: terminal ? theme.surfaces.panel.background : settingsControlFill(),
+    borderWidth: theme.geometry.lineWidth,
+    borderColor: error ? theme.colors.danger : theme.colors.line,
+    borderRadius: inputBorderRadius(),
+    paddingHorizontal: terminal ? 0 : 10,
+    paddingVertical: terminal ? 0 : 4,
+    ...controlShadow(),
+  };
+};
 
 export const settingsSegmentStyle = () =>
   ({
-    ...controlStyle(),
-    ...(terminal
-      ? {}
-      : touch
-        ? { minHeight: 32, height: 32, paddingVertical: 0 }
-        : { minHeight: 24, height: 24, paddingVertical: 0 }),
+    minHeight: terminal ? 16 : touch ? 32 : 24,
+    ...(terminal ? {} : { height: touch ? 32 : 24 }),
     paddingHorizontal: 10,
+    paddingVertical: terminal ? 8 : 0,
+    borderRadius: terminal ? themeRadius(8) : themeRadius(PILL),
+    justifyContent: 'center',
     alignItems: 'center',
     flexShrink: 0,
   }) as const;
@@ -1168,26 +1345,26 @@ export function SettingsSegmented(props: {
       label={props.label}
       description={props.description}
       trailing={
-        <ViewSegmentGroup
+        <SegmentedControl
+          size="sm"
           accessibilityLabel={props.label}
+          value={(props.value ?? '') as string}
+          disabled={props.disabled}
+          options={props.choices.map((choice) => ({
+            value: choice.value,
+            label: choice.title,
+            disabled: choice.disabled,
+          }))}
+          onChange={(next) => {
+            clearDraftFocus();
+            props.change(next);
+          }}
           style={{
             flexShrink: 1,
             ...(terminal ? { gap: 4, padding: 0, backgroundColor: 'transparent' } : {}),
           }}
-        >
-          <Each of={props.choices} key={(choice) => choice.value}>
-            {(choice) => (
-              <ViewSegment
-                label={choice().title}
-                style={settingsSegmentStyle()}
-                textStyle={controlLabelStyle}
-                selected={choice().value === props.value}
-                disabled={props.disabled || choice().disabled}
-                onPress={() => props.change(choice().value)}
-              />
-            )}
-          </Each>
-        </ViewSegmentGroup>
+          segmentStyle={settingsSegmentStyle()}
+        />
       }
     />
   );
@@ -1282,7 +1459,7 @@ export function SettingsInlineInput(props: {
         minWidth: 0,
         height: terminal ? 16 : 28,
       }}
-      focusStyle={{ borderColor: C.accent }}
+      focusStyle={{ borderColor: useResolvedTheme().colors.accent }}
     />
   );
 }
@@ -1301,6 +1478,7 @@ export function SettingsSearch(props: {
   contained?: boolean;
   sidebar?: boolean;
 }) {
+  const theme = () => useResolvedTheme();
   if (terminal) {
     return (
       <Input
@@ -1319,12 +1497,14 @@ export function SettingsSearch(props: {
         autoCorrect={false}
         style={{
           ...fieldStyle(),
-          backgroundColor: props.contained ? C.panel : C.background,
+          backgroundColor: props.contained
+            ? theme().surfaces.panel.background
+            : theme().colors.background,
           height: 16,
           paddingHorizontal: inset,
           ...(props.contained ? { flex: 1, minWidth: 160 } : {}),
         }}
-        focusStyle={{ borderColor: C.accent }}
+        focusStyle={{ borderColor: theme().colors.accent }}
       />
     );
   }
@@ -1341,22 +1521,26 @@ export function SettingsSearch(props: {
         height: props.sidebar ? sidebarRowHeight() : touch ? 36 : props.contained ? 28 : 30,
         paddingHorizontal: props.sidebar ? 8 : 10,
         backgroundColor: focused()
-          ? C.background
+          ? theme().colors.background
           : props.contained
             ? settingsControlFill()
-            : C.surface,
-        borderWidth: lineWidth(),
-        borderColor: focused() ? ink(isDark() ? 0.32 : 0.24) : C.line,
-        borderRadius: props.sidebar ? radius(CONTROL_RADIUS) : inputBorderRadius(),
+            : theme().colors.surface,
+        borderWidth: theme().geometry.lineWidth,
+        borderColor: focused() ? themeInk(theme().dark ? 0.32 : 0.24) : theme().colors.line,
+        borderRadius: props.sidebar ? themeRadius(CONTROL_RADIUS) : inputBorderRadius(),
         ...controlShadow(),
-        ...interactiveTransition(),
+        ...themeInteractiveTransition(),
         ...(props.contained ? { flex: 1, minWidth: 160 } : {}),
       }}
     >
       <Icon
         name="search"
         size={props.sidebar ? sidebarIconSize() : 14}
-        color={focused() ? C.text : C.muted}
+        color={
+          focused()
+            ? theme().surfaces.inline.foregrounds.text
+            : theme().surfaces.inline.foregrounds.muted
+        }
       />
       <Input
         ref={(node) => {
@@ -1385,26 +1569,41 @@ export function SettingsSearch(props: {
           ...inputTextStyle,
           ...(touch
             ? { fontSize: 16, lineHeight: 22 }
-            : { fontSize: fontSizes.secondary, lineHeight: 18 }),
+            : { fontSize: theme().typography.fontSizes.secondary, lineHeight: 18 }),
           flex: 1,
           minWidth: 0,
           height: '100%',
-          color: C.text,
-          placeholderColor: C.muted,
+          color: theme().surfaces.inline.foregrounds.text,
+          placeholderColor: theme().surfaces.inline.foregrounds.muted,
           backgroundColor: 'transparent',
           borderWidth: 0,
           paddingHorizontal: 0,
           paddingVertical: 0,
         }}
       />
-      <SearchClearButton
-        compact
-        visible={props.value.length > 0}
-        onPress={() => {
-          props.change('');
-          input?.focus();
-        }}
-      />
+      <Presence
+        when={props.value.length > 0}
+        class={`transition-[opacity,transform] duration-${theme().motion.indicatorIn} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`}
+        startingClass="opacity-0 scale-[0.75]"
+        endingClass={`opacity-0 scale-[0.75] duration-${theme().motion.indicatorOut}`}
+        style={{ flexShrink: 0, pointerEvents: props.value.length > 0 ? 'auto' : 'none' }}
+      >
+        <IconButton
+          size="sm"
+          surface="group"
+          icon="close"
+          iconSize={12}
+          label={tr('Clear')}
+          disabled={props.value.length === 0}
+          onPress={() => {
+            if (props.value.length > 0) {
+              props.change('');
+              input?.focus();
+            }
+          }}
+          style={{ width: 20, minHeight: 20, height: 20, borderRadius: themeRadius(PILL) }}
+        />
+      </Presence>
     </View>
   );
 }
@@ -1482,9 +1681,17 @@ export function SettingsInput(props: {
           { pointerEvents: 'none' },
         ]}
       >
-        <Text style={{ ...labelStyle, color: C.text }}>{props.label}</Text>
+        <Text style={{ ...labelStyle, color: useResolvedTheme().surfaces.group.foregrounds.text }}>
+          {props.label}
+        </Text>
         <If when={props.description}>
-          <Text class={prettyTextClass} style={{ ...descriptionStyle, color: C.muted }}>
+          <Text
+            class={prettyTextClass}
+            style={{
+              ...descriptionStyle,
+              color: useResolvedTheme().surfaces.group.foregrounds.muted,
+            }}
+          >
             {props.description}
           </Text>
         </If>
@@ -1528,7 +1735,7 @@ export function SettingsInput(props: {
                 ...(touch ? { fontSize: 16, lineHeight: 22 } : {}),
                 height: terminal ? 16 : touch ? 36 : 28,
               }}
-              focusStyle={{ borderColor: C.accent }}
+              focusStyle={{ borderColor: useResolvedTheme().colors.accent }}
             />
           }
         >
@@ -1542,8 +1749,12 @@ export function SettingsInput(props: {
                     height: touch ? 36 : 28,
                     paddingRight: 2,
                     backgroundColor: settingsControlFill(),
-                    borderWidth: lineWidth(),
-                    borderColor: props.error ? C.danger : focused() ? C.accent : C.line,
+                    borderWidth: useResolvedTheme().geometry.lineWidth,
+                    borderColor: props.error
+                      ? useResolvedTheme().colors.danger
+                      : focused()
+                        ? useResolvedTheme().colors.accent
+                        : useResolvedTheme().colors.line,
                     borderRadius: inputBorderRadius(),
                     ...controlShadow(),
                   }
@@ -1583,9 +1794,14 @@ export function SettingsInput(props: {
                       ...inputTextStyle,
                       ...(touch
                         ? { fontSize: 16, lineHeight: 22 }
-                        : { fontSize: fontSizes.secondary, lineHeight: 18 }),
-                      color: props.disabled ? C.muted : C.text,
-                      placeholderColor: C.muted,
+                        : {
+                            fontSize: useResolvedTheme().typography.fontSizes.secondary,
+                            lineHeight: 18,
+                          }),
+                      color: props.disabled
+                        ? useResolvedTheme().surfaces.inline.foregrounds.muted
+                        : useResolvedTheme().surfaces.inline.foregrounds.text,
+                      placeholderColor: useResolvedTheme().surfaces.inline.foregrounds.muted,
                       flex: 1,
                       minWidth: 0,
                       alignSelf: 'stretch',
@@ -1594,11 +1810,13 @@ export function SettingsInput(props: {
                       paddingVertical: 0,
                     }
               }
-              focusStyle={terminal ? { borderColor: C.accent } : undefined}
+              focusStyle={terminal ? { borderColor: useResolvedTheme().colors.accent } : undefined}
             />
             <Button
+              emphasis="quiet"
+              surface="group"
               accessibilityLabel={toggleLabel()}
-              tooltip={textTooltip(toggleLabel)}
+              tooltip={<Tooltip content={toggleLabel()} />}
               selected={revealed()}
               disabled={props.disabled}
               onPress={() => revealed.set(!revealed())}
@@ -1606,38 +1824,60 @@ export function SettingsInput(props: {
                 terminal
                   ? {
                       height: 16,
+                      minHeight: 16,
                       paddingHorizontal: 4,
+                      paddingVertical: 0,
+                      backgroundColor: 'transparent',
                       alignItems: 'center',
                       justifyContent: 'center',
                       flexShrink: 0,
                     }
                   : {
                       width: 24,
+                      minHeight: 22,
                       height: 22,
-                      borderRadius: radius(6),
+                      paddingHorizontal: 0,
+                      paddingVertical: 0,
+                      backgroundColor: 'transparent',
+                      borderRadius: themeRadius(6),
                       alignItems: 'center',
                       justifyContent: 'center',
                       flexShrink: 0,
                     }
               }
-              hoverStyle={quietHoverStyle()}
-              activeStyle={quietActiveStyle()}
-              focusStyle={quietFocusStyle()}
-              disabledStyle={controlDisabledStyle}
+              focusStyle={themeQuietFocusStyle()}
+              disabledStyle={themeControlDisabledStyle()}
             >
               <Icon
                 name={revealed() ? 'eyeOff' : 'eye'}
-                color={revealed() ? C.text : C.muted}
+                color={
+                  revealed()
+                    ? useResolvedTheme().surfaces.inline.foregrounds.text
+                    : useResolvedTheme().surfaces.inline.foregrounds.muted
+                }
                 size={14}
               />
             </Button>
           </View>
         </If>
         <If when={props.error}>
-          <Text style={{ ...descriptionStyle, color: C.danger }}>{props.error}</Text>
+          <Text
+            style={{
+              ...descriptionStyle,
+              color: resolveSurfaceStatusForeground(useResolvedTheme(), 'group', 'danger'),
+            }}
+          >
+            {props.error}
+          </Text>
         </If>
         <If when={!props.error && props.note}>
-          <Text class={prettyTextClass} style={{ ...descriptionStyle, color: C.muted }}>
+          <Text
+            class={prettyTextClass}
+            style={{
+              ...descriptionStyle,
+              color: useResolvedTheme().surfaces.group.foregrounds.muted,
+            }}
+          >
             {props.note}
           </Text>
         </If>
@@ -1687,10 +1927,10 @@ export function SettingsTextArea(props: {
   const measured = signal(0);
   const text = () => ({
     ...inputTextStyle,
-    ...(touch ? { fontSize: 16 } : terminal ? {} : { fontSize: fontSizes.secondary }),
+    ...(touch ? { fontSize: 16 } : terminal ? {} : { fontSize: FONT_SIZES.secondary }),
     lineHeight,
     ...(props.monospace
-      ? { fontFamily: 'monospace', fontSize: touch ? 16 : fontSizes.secondary }
+      ? { fontFamily: 'monospace', fontSize: touch ? 16 : FONT_SIZES.secondary }
       : {}),
   });
   return (
@@ -1717,10 +1957,10 @@ export function SettingsTextArea(props: {
             ...text(),
             paddingVertical: padding,
             paddingHorizontal: terminal ? 0 : 12,
-            borderRadius: terminal ? 0 : radius(12),
+            borderRadius: terminal ? 0 : themeRadius(12),
             flex: 1,
           }}
-          focusStyle={{ borderColor: C.accent }}
+          focusStyle={{ borderColor: useResolvedTheme().colors.accent }}
         />
         <If when={!terminal}>
           {/* Lays the text out at the editor's width to learn whether it overflows. */}
@@ -1763,25 +2003,80 @@ export function SettingsTextArea(props: {
         </If>
       </View>
       <If when={props.error}>
-        <Text style={{ ...descriptionStyle, color: C.danger }}>{props.error}</Text>
+        <Text
+          style={{
+            ...descriptionStyle,
+            color: resolveSurfaceStatusForeground(useResolvedTheme(), 'group', 'danger'),
+          }}
+        >
+          {props.error}
+        </Text>
       </If>
     </View>
   );
 }
 
+export type SettingsButtonProps = {
+  ref?: (node: ViewRef) => void;
+  label: string;
+  accessibilityLabel?: string;
+  onPressDown?: () => void;
+  onPressUp?: () => void;
+  onPress(): void;
+  disabled?: boolean;
+  /** Async work in flight: locks button width and shows a spinner after 300ms (min-hold 500ms). */
+  loading?: boolean;
+  selected?: boolean;
+  tone?: 'primary' | 'default' | 'quiet' | 'danger';
+  icon?: Parameters<typeof Icon>[0]['name'];
+  /** Shows only the icon; the label still names the button. */
+  iconOnly?: boolean;
+  /** Optional base fill for `tone="default"` so hover/active layers match an overridden background. */
+  fill?: string;
+  tooltip?: string | JSX.Element;
+  autoFocus?: boolean;
+  style?: ViewStyle;
+};
+
 /** A command in a section header, a row or the footer. */
-export function SettingsButton(props: Parameters<typeof ActionButton>[0]) {
+export function SettingsButton(props: SettingsButtonProps) {
   const raisedSurface = () =>
     !terminal && !props.selected && props.tone !== 'primary' && props.tone !== 'quiet';
+  const fillColor = () => props.fill ?? (raisedSurface() ? settingsControlFill() : undefined);
+  const emphasis = () =>
+    props.tone === 'primary' ? 'primary' : props.tone === 'quiet' ? 'quiet' : 'default';
+  const buttonTone = () => (props.tone === 'danger' ? 'danger' : 'neutral');
+  const segment = () =>
+    !terminal && Boolean(props.selected) && props.tone !== 'primary' && props.tone !== 'quiet';
   return (
-    <ActionButton
-      {...props}
-      fill={props.fill ?? (raisedSurface() ? settingsControlFill() : undefined)}
+    <Button
+      ref={props.ref}
+      emphasis={emphasis()}
+      tone={buttonTone()}
+      surface="group"
+      size="sm"
+      fill={fillColor()}
+      pressScale={segment() ? 'none' : props.iconOnly ? 'icon' : undefined}
+      label={props.iconOnly ? undefined : props.label}
+      accessibilityLabel={props.accessibilityLabel ?? props.label}
+      icon={props.icon}
+      loading={props.loading}
+      selected={props.selected}
+      disabled={props.disabled}
+      autoFocus={props.autoFocus}
+      tooltip={
+        props.tooltip ?? (props.iconOnly ? (props.accessibilityLabel ?? props.label) : undefined)
+      }
+      onPressDown={props.onPressDown}
+      onPressUp={props.onPressUp}
+      onPress={props.onPress}
       style={
         terminal
           ? props.style
           : {
               ...(raisedSurface() ? settingsControlSurfaceStyle() : {}),
+              ...(props.fill ? { backgroundColor: props.fill } : {}),
+              ...(props.iconOnly ? { paddingHorizontal: 6 } : {}),
               minHeight: touch ? 36 : 28,
               height: touch ? 36 : 28,
               paddingVertical: 0,
@@ -1829,7 +2124,11 @@ export function SettingsFormFooter(
 }
 
 /** A failed read, where its data would be, with the way back. */
-export function SettingsProblem(props: { message?: string; retry?: () => void }) {
+export function SettingsProblem(props: {
+  message?: string;
+  retry?: () => void;
+  surface?: 'panel' | 'group' | 'modal';
+}) {
   return (
     <View
       style={{
@@ -1841,7 +2140,20 @@ export function SettingsProblem(props: { message?: string; retry?: () => void })
       }}
     >
       <If when={props.message}>
-        <Text style={[{ ...captionTextStyle, color: C.danger, flex: 1 }, { userSelect: 'text' }]}>
+        <Text
+          style={[
+            {
+              ...captionTextStyle,
+              color: resolveSurfaceStatusForeground(
+                useResolvedTheme(),
+                props.surface ?? 'panel',
+                'danger',
+              ),
+              flex: 1,
+            },
+            { userSelect: 'text' },
+          ]}
+        >
           {props.message}
         </Text>
       </If>
@@ -1884,10 +2196,17 @@ export function SettingsConfirm(props: {
         <DialogHeader icon={props.titleIcon} title={props.title} detail={props.body} wrapTitle />
         {props.children}
         <If when={props.note}>
-          <Text style={{ ...captionTextStyle, color: C.secondary }}>{props.note}</Text>
+          <Text
+            style={{
+              ...captionTextStyle,
+              color: useResolvedTheme().surfaces.modal.foregrounds.secondary,
+            }}
+          >
+            {props.note}
+          </Text>
         </If>
         <If when={props.error}>
-          <SettingsProblem message={props.error} />
+          <SettingsProblem message={props.error} surface="modal" />
         </If>
       </Scroll>
       <DialogFooter>
@@ -1941,23 +2260,37 @@ export function SettingsConsentCheck(props: {
         minHeight: terminal ? 16 : 40,
         paddingHorizontal: terminal ? 4 : 12,
         paddingVertical: terminal ? 2 : 10,
-        borderRadius: terminal ? radius(6) : radius(12),
+        borderRadius: terminal ? themeRadius(6) : themeRadius(12),
         ...(terminal
           ? {}
           : {
-              backgroundColor: C.raised,
-              borderWidth: lineWidth(),
-              borderColor: props.checked && !props.disabled ? C.line : C.lineSoft,
+              backgroundColor: useResolvedTheme().colors.raised,
+              borderWidth: useResolvedTheme().geometry.lineWidth,
+              borderColor:
+                props.checked && !props.disabled
+                  ? useResolvedTheme().colors.line
+                  : useResolvedTheme().colors.lineSoft,
             }),
         cursor: props.disabled || terminal ? undefined : 'pointer',
       }}
       hoverStyle={
-        terminal || props.disabled ? undefined : { backgroundColor: layered(C.raised, 'hover') }
+        terminal || props.disabled
+          ? undefined
+          : { backgroundColor: themeLayered(useResolvedTheme().colors.raised, 'hover') }
       }
-      focusStyle={controlFocusStyle()}
-      disabledStyle={controlDisabledStyle}
+      focusStyle={themeControlFocusStyle()}
+      disabledStyle={themeControlDisabledStyle()}
     >
-      <Text style={{ ...labelStyle, color: C.text, flex: 1, minWidth: 0 }}>{props.label}</Text>
+      <Text
+        style={{
+          ...labelStyle,
+          color: useResolvedTheme().surfaces.inline.foregrounds.text,
+          flex: 1,
+          minWidth: 0,
+        }}
+      >
+        {props.label}
+      </Text>
     </Checkbox>
   );
 }

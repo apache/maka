@@ -199,6 +199,7 @@ impl Configuration {
     fn read(
         value: &serde_json::Value,
         default_compression: RequestCompression,
+        realtime: bool,
     ) -> Result<Self, Error> {
         let mut raw = value.clone();
         if default_compression != RequestCompression::None
@@ -213,9 +214,12 @@ impl Configuration {
         }
         let mut configuration: Self =
             serde_json::from_value(raw).map_err(|_| Error::InvalidConfiguration)?;
-        configuration.base_url = maka_agent_facts::configuration::validation::normalize_base_url(
-            &configuration.base_url,
-        )
+        use maka_agent_facts::configuration::validation;
+        configuration.base_url = if realtime {
+            validation::normalize_endpoint_url(&configuration.base_url)
+        } else {
+            validation::normalize_base_url(&configuration.base_url)
+        }
         .map_err(|_| Error::InvalidConfiguration)?;
         Ok(configuration)
     }
@@ -240,7 +244,11 @@ impl ApiProvider {
     }
 
     pub(super) fn configuration(&self, value: &serde_json::Value) -> Result<Configuration, Error> {
-        Configuration::read(value, self.default_request_compression())
+        Configuration::read(
+            value,
+            self.default_request_compression(),
+            !self.facts.realtime.is_empty(),
+        )
     }
 
     fn configuration_defaults(&self) -> serde_json::Value {

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Scroll, Text, effect, signal } from 'nsh';
+import { platform, Scroll, Text, effect, signal } from 'nsh';
 import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { tr } from './locale';
 import {
@@ -27,7 +27,7 @@ import {
   SettingsSection,
   SettingsSwitch,
 } from './SettingsPage';
-import { C, captionTextStyle } from './ui';
+import { FONT_SIZES, useResolvedTheme } from '@maka-agent/ui';
 
 type UpdateTarget = { deploymentId: string; configRevision: number; policyRevision: number };
 type UpdatePolicy = 'manual' | 'nightly';
@@ -170,10 +170,18 @@ export function HostUpdates({
       />
       <Scroll style={{ flexShrink: 1, minHeight: 0 }} contentStyle={{ gap: 12 }}>
         <If when={error()}>
-          <SettingsProblem message={error()} />
+          <SettingsProblem message={error()} surface="modal" />
         </If>
         <If when={busy() && !status()}>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Loading…')}</Text>
+          <Text
+            style={{
+              fontSize: FONT_SIZES.secondary,
+              lineHeight: platform.idiom === 'terminal' ? 16 : 20,
+              color: useResolvedTheme().surfaces.modal.foregrounds.muted,
+            }}
+          >
+            {tr('Loading…')}
+          </Text>
         </If>
         <If when={status()}>
           {(current) => (
@@ -189,7 +197,7 @@ export function HostUpdates({
                   .join(' · ')}
               />
               <If when={current().lastError}>
-                {(message) => <SettingsProblem message={message()} />}
+                {(message) => <SettingsProblem message={message()} surface="group" />}
               </If>
               <If
                 when={

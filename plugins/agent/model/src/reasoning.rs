@@ -197,7 +197,9 @@ pub fn anchor_thinking_level(
         ProviderKind::OpenaiResponses => configured_responses_effort(options, "openai"),
         ProviderKind::OpenResponses(_) => configured_responses_effort(options, "openResponses"),
         ProviderKind::Anthropic => options["anthropic"]["effort"].as_str(),
-        ProviderKind::OpenaiChatCompletions | ProviderKind::OpenaiCompatible { .. } => None,
+        ProviderKind::OpenaiChatCompletions
+        | ProviderKind::OpenaiCompatible { .. }
+        | ProviderKind::BuiltinLocal => None,
     }?;
     parse_effort_str(effort)
 }
@@ -247,7 +249,8 @@ pub fn ephemeral_effort_directive(
         }
         ProviderKind::OpenResponses(_)
         | ProviderKind::OpenaiChatCompletions
-        | ProviderKind::OpenaiCompatible { .. } => None,
+        | ProviderKind::OpenaiCompatible { .. }
+        | ProviderKind::BuiltinLocal => None,
     }
 }
 
