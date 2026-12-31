@@ -5442,7 +5442,6 @@
   "{count} in progress": "{count}개 진행 중",
   "{count} more waiting for you": "답변 대기 {count}개 더",
   "Never started": "시작된 적 없음",
-  "{count} more rooms": "방 {count}개 더",
   "{count} more conversations": "대화 {count}개 더",
   "Whisper Small (CPU · Balanced quality)": "Whisper Small (CPU · 균형 고품질)",
   "Balanced high-quality cross-platform CPU offline recognition via ONNX Runtime, better for Chinese and English mixed speech.": "ONNX Runtime 기반 크로스 플랫폼 균형 고품질 CPU 오프라인 음성 인식. 중국어·영어 혼용 발화에 더 정확합니다.",

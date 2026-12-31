@@ -174,13 +174,7 @@ import {
   type RoomComposerHandle,
   type RoomComposerPromptAction,
 } from './RoomComposer';
-import {
-  SIDEBAR_STACK_GAP,
-  SidebarFoldRow,
-  SidebarSectionChevron,
-  SidebarStackEdge,
-  SidebarStackedRows,
-} from './SidebarFoldRow';
+import { SidebarFoldRow, SidebarSectionChevron } from './SidebarFoldRow';
 import {
   assignIdentityColors,
   identityColor,
@@ -449,10 +443,8 @@ export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDire
 
 type RoomRow = AgentSession | JoinedRoom;
 const roomId = (room: RoomRow) => ('membershipId' in room ? room.sessionId : room.id);
-const ROOM_LIMIT = 5;
-// Hiding two or three rows saves less than the extra press costs.
-const ROOM_FOLD_FROM = 9;
-const ROOM_ROWS_BELOW = 5.5;
+// The half row at the end shows that the list goes on, so a list one row longer is shown whole.
+const ROOM_ROWS = 6.5;
 
 export function createRoomWorkspace(options: {
   deploymentRevision?: () => number | undefined;
@@ -1110,9 +1102,6 @@ export function createRoomWorkspace(options: {
   );
 
   const sharedRooms = computed(() => [...joined().values()]);
-  const hasWaitingRoom = () =>
-    browser.sessions().some((room) => room.activity === 'waiting') ||
-    sharedRooms().some((room) => room.activity === 'waiting');
 
   const roomActions = (session: AgentSession, extra?: JSX.Element) => (
     <>
@@ -1203,7 +1192,7 @@ export function createRoomWorkspace(options: {
     );
   };
 
-  const roomRow = (room: () => RoomRow, shown: () => boolean) => {
+  const roomRow = (room: () => RoomRow, shown: () => boolean, pressing: (id: string) => void) => {
     const clipped = signal(false);
     const active = () => currentRoomId() === roomId(room());
     const waiting = () => room().activity === 'waiting';
@@ -1259,7 +1248,10 @@ export function createRoomWorkspace(options: {
             onPress={({ modifiers }) => {
               const id = roomId(room());
               if (modifiers.alt && options.openBeside && !active()) options.openBeside(id);
-              else options.openRoom(id);
+              else {
+                pressing(id);
+                options.openRoom(id);
+              }
             }}
             style={{
               flexDirection: 'row',
@@ -1385,73 +1377,20 @@ export function createRoomWorkspace(options: {
     );
   };
 
-  const allRooms = signal(false);
-  const headerHovered = signal(false);
   /** Rooms shared by others sit in the same list; a globe in the tile tells them. */
   const roomRows = computed<RoomRow[]>(() => [...browser.sessions(), ...sharedRooms()]);
   const roomColors = computed((known?: IdentityColors) =>
     assignIdentityColors(roomRows().map(roomId), known),
   );
-  /** What stays out of the fold keeps its place in the order, below the edge the others lie under. */
-  const foldedRooms = computed(() => {
-    const list = roomRows();
-    const pinned = list.filter((item) => 'pinned' in item && item.pinned).length;
-    const head = list.length < ROOM_FOLD_FROM ? list.length : Math.max(ROOM_LIMIT, pinned);
-    const id = currentRoomId();
-    const rest = list.slice(head);
-    const runs: { key: string; stays: boolean; rooms: RoomRow[] }[] = [];
-    for (const item of rest) {
-      const stays =
-        roomId(item) === id ||
-        item.activity === 'waiting' ||
-        ('hasUnread' in item && item.hasUnread);
-      const last = runs.at(-1);
-      if (last && last.stays === stays) last.rooms.push(item);
-      else runs.push({ key: `${stays}:${roomId(item)}`, stays, rooms: [item] });
-    }
-    const hidden = runs.reduce((sum, run) => sum + (run.stays ? 0 : run.rooms.length), 0);
-    return { above: list.slice(0, head), rest, runs, hidden };
-  });
-  const foldable = () => foldedRooms().hidden > 0;
-  const moreRooms = () => browser.hasMore() && (allRooms() || foldedRooms().rest.length === 0);
-  // A finger needs a whole row to press, and a terminal has no half rows.
-  const stacked = () => platform.idiom !== 'terminal' && !isTouchIdiom();
-  const foldLabel = () =>
-    allRooms() ? tr('Show less') : tr('{count} more rooms', { count: foldedRooms().hidden });
-  const toggleRooms = () => {
-    animateDisclosure();
-    allRooms.set(!allRooms());
-  };
-  const roomsAbove = (shown: () => boolean) => (
+  const roomsHeight = () =>
+    (roomRows().length + (browser.hasMore() ? 1 : 0) + (showRoomsLoading() ? 1 : 0)) *
+    sidebarRowHeight();
+  const roomList = (shown: () => boolean, pressing: (id: string) => void) => (
     <>
-      <Each of={foldedRooms().above} key={roomId}>
-        {(room) => roomRow(room, shown)}
+      <Each of={roomRows()} key={roomId}>
+        {(room) => roomRow(room, shown, pressing)}
       </Each>
-      <If when={foldable()}>
-        <If
-          when={stacked()}
-          else={<SidebarFoldRow label={foldLabel()} open={allRooms()} toggle={toggleRooms} />}
-        >
-          <View style={{ height: allRooms() ? 0 : SIDEBAR_STACK_GAP }} />
-        </If>
-      </If>
-    </>
-  );
-  const roomsBelow = (shown: () => boolean) => (
-    <>
-      <Each of={foldedRooms().runs} key={(run) => run.key}>
-        {(run) => (
-          <SidebarStackedRows
-            open={run().stays || allRooms()}
-            height={run().rooms.length * sidebarRowHeight()}
-          >
-            <Each of={run().rooms} key={roomId}>
-              {(room) => roomRow(room, () => shown() && (run().stays || allRooms()))}
-            </Each>
-          </SidebarStackedRows>
-        )}
-      </Each>
-      <If when={moreRooms()}>
+      <If when={browser.hasMore()}>
         <SidebarFoldRow
           label={tr('Show more')}
           open={false}
@@ -1466,28 +1405,18 @@ export function createRoomWorkspace(options: {
       </If>
     </>
   );
-  const foldHeight = () => {
-    if (!foldable()) return 0;
-    if (!stacked()) return sidebarRowHeight();
-    return allRooms() ? 0 : SIDEBAR_STACK_GAP;
-  };
-  const roomsBelowHeight = () => {
-    const { rest, hidden } = foldedRooms();
-    const rows = rest.length - (allRooms() ? 0 : hidden);
-    return (rows + (moreRooms() ? 1 : 0) + (showRoomsLoading() ? 1 : 0)) * sidebarRowHeight();
-  };
 
   const browserErrorHeight = signal(88);
   const joinedErrorHeight = signal(88);
   const noticesHeight = () =>
     (!appUpdater.isInstalling() && Boolean(browser.error()) ? browserErrorHeight() : 0) +
     (Boolean(joinedError()) ? joinedErrorHeight() : 0);
-  const edgeTop = () => noticesHeight() + foldedRooms().above.length * sidebarRowHeight();
-  const roomsAboveHeight = () => edgeTop() + foldHeight();
-  const navigationContentHeight = () =>
-    expanded()
-      ? roomsAboveHeight() + Math.min(roomsBelowHeight(), sidebarRowHeight() * ROOM_ROWS_BELOW)
-      : 0;
+  const navigationContentHeight = () => {
+    if (!expanded()) return 0;
+    const rooms = roomsHeight();
+    const window = sidebarRowHeight() * ROOM_ROWS;
+    return noticesHeight() + (rooms <= window + sidebarRowHeight() ? rooms : window);
+  };
 
   const navigationView = (layout?: {
     visible?: () => boolean;
@@ -1497,7 +1426,8 @@ export function createRoomWorkspace(options: {
     listMarginEnd?: number;
   }) => {
     const shown = () => layout?.visible?.() ?? true;
-    const above = () => (
+    let pressedId: string | null = null;
+    const list = () => (
       <>
         <If when={!appUpdater.isInstalling() && Boolean(browser.error())}>
           <View
@@ -1533,40 +1463,58 @@ export function createRoomWorkspace(options: {
             />
           </View>
         </If>
-        {roomsAbove(shown)}
+        {roomList(shown, (id) => {
+          pressedId = id;
+        })}
       </>
-    );
-    const edge = () => (
-      <If when={foldable() && stacked()}>
-        <SidebarStackEdge
-          label={foldLabel()}
-          open={allRooms()}
-          top={edgeTop()}
-          toggle={toggleRooms}
-        />
-      </If>
     );
     const listHeight = () => {
       const limit = layout?.contentHeight?.();
       return limit === undefined ? undefined : Math.min(navigationContentHeight(), limit);
     };
-    // The first rooms and the edge stay in place while the rest scrolls, unless the window is too
-    // low to leave the rest any room.
-    const held = () =>
-      listHeight()! - roomsAboveHeight() >= Math.min(roomsBelowHeight(), sidebarRowHeight() * 2.6);
-    let rest: ScrollRef | undefined;
-    let restOffset = 0;
-    const scrollStyle = () => ({
-      contentStyle: layout?.contentStyle?.(),
-      scrollbarInset: layout?.scrollbarInset?.(),
+    const offset = signal(0);
+    const inView = (index: number) => {
+      const height = listHeight();
+      if (!expanded()) return false;
+      if (height === undefined) return true;
+      const row = sidebarRowHeight();
+      const top = noticesHeight() + index * row - offset();
+      return top + row * 0.25 >= 0 && top + row * 0.75 <= height;
+    };
+    const hiddenMark = computed<'blocked' | 'unread' | null>(() => {
+      let mark: 'unread' | null = null;
+      for (const [index, room] of roomRows().entries()) {
+        const waiting = room.activity === 'waiting';
+        const unread =
+          'hasUnread' in room && room.hasUnread === true && roomId(room) !== currentRoomId();
+        if ((!waiting && !unread) || inView(index)) continue;
+        if (waiting) return 'blocked';
+        mark = 'unread';
+      }
+      return mark;
     });
-    const whole = () => (
-      <View>
-        {above()}
-        {roomsBelow(shown)}
-        {edge()}
-      </View>
-    );
+    let scroll: ScrollRef | undefined;
+    const listedRoomId = computed(() => {
+      const id = currentRoomId();
+      return roomRows().some((room) => roomId(room) === id) ? id : null;
+    });
+    // A room opened from elsewhere comes into sight; one pressed here stays under the pointer.
+    effect(() => {
+      const id = listedRoomId();
+      const pressed = pressedId === id;
+      pressedId = null;
+      if (pressed) return;
+      untracked(() => {
+        const height = listHeight();
+        const index = roomRows().findIndex((room) => roomId(room) === id);
+        if (index < 0 || height === undefined || inView(index)) return;
+        const middle = noticesHeight() + (index + 0.5) * sidebarRowHeight();
+        const end = Math.max(0, noticesHeight() + roomsHeight() - height);
+        const y = Math.min(end, Math.max(0, middle - height / 2));
+        if (scroll) scroll.scrollTo({ y, animated: !reduceMotion() });
+        else offset.set(y);
+      });
+    });
     return (
       <HostProvider value={host}>
         <View
@@ -1574,8 +1522,8 @@ export function createRoomWorkspace(options: {
           style={{
             flexShrink: 0,
             minHeight: 0,
-            // The rows slide out from under the section's edge, never over the section below. The
-            // edge reaches past the scrollbar, which sits outside the column.
+            // The rows never slide over the section below. The clip reaches past the scrollbar,
+            // which sits outside the column.
             overflow: 'hidden',
             marginEnd: layout?.listMarginEnd ?? 0,
             paddingEnd: -(layout?.listMarginEnd ?? 0),
@@ -1592,8 +1540,6 @@ export function createRoomWorkspace(options: {
             <Button
               accessibilityLabel={tr('Rooms')}
               expanded={expanded()}
-              onMouseEnter={() => headerHovered.set(true)}
-              onMouseLeave={() => headerHovered.set(false)}
               onPress={() => {
                 animateDisclosure();
                 expanded.set(!expanded());
@@ -1617,20 +1563,11 @@ export function createRoomWorkspace(options: {
               >
                 {tr('Rooms')}
               </Text>
-              <SidebarSectionChevron open={expanded()} shown={headerHovered()} />
-              <If
-                when={
-                  !expanded() &&
-                  (hasWaitingRoom() ||
-                    browser
-                      .sessions()
-                      .some((room) => room.hasUnread && room.id !== currentRoomId()))
-                }
-              >
-                <SidebarStatusMark
-                  kind={() => (hasWaitingRoom() ? 'blocked' : 'unread')}
-                  size={14}
-                />
+              <SidebarSectionChevron open={expanded()} />
+              <If when={hiddenMark()}>
+                {(kind) => (
+                  <SidebarStatusMark testID="sidebar-rooms-hidden-mark" kind={kind} size={14} />
+                )}
               </If>
             </Button>
             <Menu
@@ -1668,57 +1605,28 @@ export function createRoomWorkspace(options: {
             </Menu>
           </View>
           <If when={expanded()}>
-            <If when={listHeight() !== undefined} else={whole()}>
-              <If
-                when={held()}
-                else={
-                  <Scroll
-                    style={{
-                      height: listHeight()!,
-                      minHeight: 0,
-                      marginEnd: layout?.listMarginEnd ?? 0,
-                    }}
-                    {...scrollStyle()}
-                    fadingEdgeLength={12}
-                  >
-                    {whole()}
-                  </Scroll>
-                }
+            <If when={listHeight() !== undefined} else={list()}>
+              <Scroll
+                ref={(node) => {
+                  scroll = node;
+                  // NSH does not clear a ref when its element unmounts.
+                  cleanup(() => {
+                    scroll = undefined;
+                  });
+                }}
+                contentOffset={{ y: untracked(offset) }}
+                onScroll={(event) => offset.set(event.offset.y)}
+                style={{
+                  height: listHeight()!,
+                  minHeight: 0,
+                  marginEnd: layout?.listMarginEnd ?? 0,
+                }}
+                contentStyle={layout?.contentStyle?.()}
+                scrollbarInset={layout?.scrollbarInset?.()}
+                fadingEdgeLength={18}
               >
-                <View>
-                  <View
-                    onWheel={({ delta, deltaMode }) => {
-                      const room = roomsBelowHeight() - (listHeight()! - roomsAboveHeight());
-                      if (room <= 0) return;
-                      const step = delta.y * (deltaMode === 'lines' ? sidebarRowHeight() : 1);
-                      rest?.scrollTo({
-                        y: Math.max(0, Math.min(room, restOffset + step)),
-                        animated: false,
-                      });
-                    }}
-                  >
-                    {above()}
-                  </View>
-                  <Scroll
-                    ref={(node) => {
-                      rest = node;
-                    }}
-                    onScroll={({ offset }) => {
-                      restOffset = offset.y;
-                    }}
-                    style={{
-                      height: Math.max(0, listHeight()! - roomsAboveHeight()),
-                      minHeight: 0,
-                      marginEnd: layout?.listMarginEnd ?? 0,
-                    }}
-                    {...scrollStyle()}
-                    fadingEdgeLength={24}
-                  >
-                    {roomsBelow(shown)}
-                  </Scroll>
-                  {edge()}
-                </View>
-              </If>
+                {list()}
+              </Scroll>
             </If>
           </If>
         </View>
@@ -2131,7 +2039,6 @@ export function createRoomWorkspace(options: {
     navigation: navigationView,
     navigationExpanded: () => expanded(),
     navigationContentHeight,
-    navigationUnfolded: () => allRooms() && foldedRooms().rest.length > 0,
     overlays,
     content,
     flush: () => activeComposer()?.flush() ?? Promise.resolve(),

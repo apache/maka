@@ -328,7 +328,6 @@ export function RoomView(props: {
     navigation: rooms.navigation,
     navigationExpanded: rooms.navigationExpanded,
     navigationContentHeight: rooms.navigationContentHeight,
-    navigationUnfolded: rooms.navigationUnfolded,
     sides: sidePanes,
     closeSide: () => void setSide(null),
     preferredSide,
