@@ -824,7 +824,7 @@ impl Recorder {
     pub(super) fn observe_keepalive(
         &self,
         id: u64,
-        stats: maka_remote_client::ConnectionStats,
+        stats: &maka_remote_client::ConnectionStats,
     ) -> Option<TimedTrace> {
         let mut active = self.recording.active.lock().unwrap();
         let live = active.hosts.get_mut(&id)?;

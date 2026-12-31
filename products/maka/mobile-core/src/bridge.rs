@@ -2394,7 +2394,7 @@ impl Bridge {
                 self.record_step(change.trace, "path", change.started, "ok");
             }
             if let Some(stats) = stats()
-                && let Some(change) = logs.observe_keepalive(active.id, stats)
+                && let Some(change) = logs.observe_keepalive(active.id, &stats)
             {
                 self.record_step(change.trace, "path", change.started, "ok");
             }

@@ -2704,44 +2704,81 @@ async fn diagnostics_relay_gap_restores_same_address_and_loss_has_only_last_know
 
 #[tokio::test]
 async fn diagnostics_keepalive_counts_change_only_when_enabled() {
-    let (_dir, host, _app, _events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+    let (dir, host, _app, _events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
     let bridge = &host.bridge;
+    let recorder = bridge.logs.as_ref().unwrap();
+    let mut stats = ConnectionStats::default();
+    stats.frame_tx.ping = 5;
+    stats.frame_rx.ping = 4;
+    stats.udp_tx.datagrams = 20;
+    stats.udp_rx.datagrams = 19;
+
+    // Default-off: zero in-memory retention, zero stats() calls, zero files written.
+    let mut disabled = bridge.trace("automatic", "root");
+    assert_eq!(disabled.epoch, 0);
+    assert!(disabled.update_keepalive(&stats).is_none());
+    assert!(disabled.context["keepalive"].is_null());
+    recorder.track(42, disabled);
+    assert!(recorder.active(42).is_none());
+    assert!(recorder.observe_keepalive(42, &stats).is_none());
+    assert!(!dir.path().join("Diagnostics").exists());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_id, _token, _anchor) = progress_host(bridge, &listener, "disabled-keepalive").await;
+    let mut stats_called = false;
+    {
+        let mut state = bridge.state.lock().await;
+        let active = state.connections.get_mut("disabled-keepalive").unwrap();
+        active.info["transport"] = json!("quic");
+        bridge.sample_path(active, None, || {
+            stats_called = true;
+            Some(stats.clone())
+        });
+    }
+    assert!(!stats_called);
+    assert!(!dir.path().join("Diagnostics").exists());
+
     bridge
         .diagnostic_request(json!({"kind":"configure","policy":{"enabled":true,"hours":24,"mb":5}}))
         .await
         .unwrap();
     let mut trace = bridge.trace("automatic", "root");
-    let mut stats = ConnectionStats::default();
-    assert!(trace.update_keepalive(stats).is_some());
-    assert!(trace.update_keepalive(stats).is_none());
+    let mut zero = ConnectionStats::default();
+    assert!(trace.update_keepalive(&zero).is_some());
+    assert!(trace.update_keepalive(&zero).is_none());
 
-    stats.frame_tx.ping = 5;
-    stats.frame_rx.ping = 4;
-    stats.udp_tx.datagrams = 20;
-    stats.udp_rx.datagrams = 19;
-    let change = trace.update_keepalive(stats).unwrap();
+    zero.frame_tx.ping = 5;
+    zero.frame_rx.ping = 4;
+    zero.udp_tx.datagrams = 20;
+    zero.udp_rx.datagrams = 19;
+    let change = trace.update_keepalive(&zero).unwrap();
     assert_eq!(
         change.context["keepalive"],
         json!({"pingTx":5,"pingRx":4,"udpTx":20,"udpRx":19})
     );
-    let recorder = bridge.logs.as_ref().unwrap();
     recorder.track(42, trace);
-    let change = recorder.observe_keepalive(42, stats).unwrap();
+    assert!(recorder.observe_keepalive(42, &zero).is_none());
+    zero.frame_tx.ping = 6;
+    zero.frame_rx.ping = 5;
+    let change = recorder.observe_keepalive(42, &zero).unwrap();
     bridge.record_step(change.trace, "path", change.started, "ok");
     let rows = bridge
         .diagnostic_request(json!({"kind":"preview"}))
         .await
         .unwrap();
     assert!(rows.as_array().unwrap().iter().any(|row| {
-        row["context"]["keepalive"] == json!({"pingTx":5,"pingRx":4,"udpTx":20,"udpRx":19})
+        row["context"]["keepalive"] == json!({"pingTx":6,"pingRx":5,"udpTx":20,"udpRx":19})
     }));
-
-    let mut disabled = Trace {
-        source: "automatic",
-        ..Trace::default()
-    };
-    assert!(disabled.update_keepalive(stats).is_none());
-    assert!(disabled.context["keepalive"].is_null());
+    // Enabled QUIC sampling calls stats() once.
+    let mut enabled_calls = 0;
+    {
+        let state = bridge.state.lock().await;
+        let active = state.connections.get("disabled-keepalive").unwrap();
+        bridge.sample_path(active, None, || {
+            enabled_calls += 1;
+            Some(zero.clone())
+        });
+    }
+    assert_eq!(enabled_calls, 1);
 }
 
 #[tokio::test]

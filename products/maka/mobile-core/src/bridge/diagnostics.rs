@@ -207,7 +207,7 @@ impl Trace {
         Some(change)
     }
 
-    pub fn update_keepalive(&mut self, stats: ConnectionStats) -> Option<Self> {
+    pub fn update_keepalive(&mut self, stats: &ConnectionStats) -> Option<Self> {
         if self.epoch == 0 {
             return None;
         }
