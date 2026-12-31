@@ -144,5 +144,7 @@ mod storage_system_and_nav;
 mod stream_reveal;
 #[path = "workbench_ui/terminal_sidebar.rs"]
 mod terminal_sidebar;
+#[path = "workbench_ui/unread_sync.rs"]
+mod unread_sync;
 #[path = "workbench_ui/video_view_card.rs"]
 mod video_view_card;

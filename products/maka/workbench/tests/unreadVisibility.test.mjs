@@ -563,3 +563,62 @@ test('mergeUnreadSessions never drops a waiting child when bubble snapshot is st
     );
   }
 });
+
+test('mergeUnreadSessions ignores same-revision and lower-revision stale unread snapshots over read rows', () => {
+  const loaded = [
+    // Real markRead keeps revision=5 while setting lastReadMessageId === tailMessageId.
+    makeSession('s-read-same-rev', {
+      revision: 5,
+      hasUnread: false,
+      tailMessageId: 'm-2',
+      lastReadMessageId: 'm-2',
+    }),
+    makeSession('s-read-higher-rev', {
+      revision: 6,
+      hasUnread: false,
+      tailMessageId: 'm-2',
+      lastReadMessageId: 'm-2',
+    }),
+    makeSession('s-new-reply-same-rev', {
+      revision: 5,
+      hasUnread: false,
+      tailMessageId: 'm-1',
+      lastReadMessageId: 'm-1',
+    }),
+  ];
+  const unread = [
+    // Stale activeOrUnread snapshot from before markRead at the exact same revision 5.
+    makeSession('s-read-same-rev', {
+      revision: 5,
+      hasUnread: true,
+      tailMessageId: 'm-2',
+      lastReadMessageId: 'm-1',
+    }),
+    // Lower revision stale snapshot.
+    makeSession('s-read-higher-rev', {
+      revision: 5,
+      hasUnread: true,
+      tailMessageId: 'm-2',
+      lastReadMessageId: 'm-1',
+    }),
+    // New assistant reply m-2 arrived at the same revision 5 before browsing caught up.
+    makeSession('s-new-reply-same-rev', {
+      revision: 5,
+      hasUnread: true,
+      tailMessageId: 'm-2',
+      lastReadMessageId: 'm-1',
+    }),
+  ];
+
+  const merged = mergeUnreadSessions(loaded, unread);
+  assert.equal(merged[0].id, 's-read-same-rev');
+  assert.equal(merged[0].revision, 5);
+  assert.equal(merged[0].hasUnread, false);
+  assert.equal(merged[0].lastReadMessageId, 'm-2');
+  assert.equal(merged[1].id, 's-read-higher-rev');
+  assert.equal(merged[1].revision, 6);
+  assert.equal(merged[1].hasUnread, false);
+  assert.equal(merged[2].id, 's-new-reply-same-rev');
+  assert.equal(merged[2].hasUnread, true);
+  assert.equal(merged[2].tailMessageId, 'm-2');
+});
