@@ -30,6 +30,7 @@ import {
   hasBareButtonImport,
   hasLegacyWorkbenchUiImport,
   isLegacyUiGuardedFile,
+  LEGACY_SETTINGS_UI_ALLOWED,
 } from './ui-button-imports.mjs';
 
 test('ignores comments, strings, templates, JSX text, and type-only imports while catching real value imports', () => {
@@ -92,6 +93,16 @@ test('detects legacy workbench/app/ui.tsx imports in guarded Settings and plugin
   assert.equal(isLegacyUiGuardedFile('plugins/shared/ChannelSettingsKit.tsx'), true);
   assert.equal(isLegacyUiGuardedFile('products/maka/workbench/app/NewFeatureSettings.tsx'), true);
   assert.equal(isLegacyUiGuardedFile('products/maka/workbench/app/SettingsPreset.tsx'), true);
+  assert.equal(isLegacyUiGuardedFile('products/maka/workbench/app/SettingsPage.tsx'), true);
+  assert.equal(isLegacyUiGuardedFile('products/maka/workbench/app/ConnectionForm.tsx'), true);
+  assert.equal(isLegacyUiGuardedFile('products/maka/workbench/app/CommunityPlugins.tsx'), true);
+  assert.equal(isLegacyUiGuardedFile('plugins/application/screenshot/ui.tsx'), true);
+  assert.equal(isLegacyUiGuardedFile('plugins/application/quick-qa/ui/panel.tsx'), true);
+  assert.equal(isLegacyUiGuardedFile('plugins/application/quick-notes/ui/capturePanel.tsx'), true);
+  assert.equal(
+    isLegacyUiGuardedFile('plugins/workspace/workspace-files/ui/SearchCapture.tsx'),
+    true,
+  );
   assert.equal(isLegacyUiGuardedFile('products/maka/workbench/app/App.tsx'), false);
 
   assert.equal(
@@ -185,6 +196,7 @@ test('detects legacy workbench/app/ui.tsx imports in guarded Settings and plugin
 });
 
 test('repository contains no unapproved bare nsh/base Button or ratcheted legacy ui.tsx imports', () => {
+  assert.equal(LEGACY_SETTINGS_UI_ALLOWED.size, 0);
   assert.deepEqual(findViolations(), []);
   assert.deepEqual(findLegacyUiViolations(), []);
   assert.deepEqual(findStaleLegacyAllowlistEntries(), []);

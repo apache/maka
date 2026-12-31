@@ -38,18 +38,7 @@ import {
   SettingsSwitch,
   settingsInset,
 } from './SettingsPage';
-import {
-  C,
-  layered,
-  lineWidth,
-  PILL,
-  quietFocusStyle,
-  radius,
-  stateLayer,
-  fontSizes,
-  fontWeights,
-  menuDetailTextStyle,
-} from './ui';
+import { FONT_WEIGHTS, layeredColor, lookRadius, PILL, useResolvedTheme } from '@maka-agent/ui';
 
 function widgetLabel(widget: ComposerToolbarWidget): string {
   switch (widget) {
@@ -69,14 +58,15 @@ function widgetLabel(widget: ComposerToolbarWidget): string {
 }
 
 function FixedAnchor(props: { icon: 'plus' | 'send'; color: string }) {
+  const theme = () => useResolvedTheme();
   return (
     <View
       accessibilityElementsHidden
       style={{
         width: 28,
         height: 28,
-        borderRadius: radius(PILL),
-        backgroundColor: C.cardRaised,
+        borderRadius: lookRadius(theme().look, PILL),
+        backgroundColor: theme().surfaces.inline.background,
         alignItems: 'center',
         justifyContent: 'center',
         flexShrink: 0,
@@ -108,6 +98,20 @@ function GripDots(props: { color: string }) {
 }
 
 export function ComposerToolbarSettings(props: { scrollTick?: () => number } = {}) {
+  const theme = () => useResolvedTheme();
+  const detailTextStyle = () => ({
+    fontSize: theme().typography.fontSizes.small,
+    lineHeight: theme().terminal ? 16 : 18,
+  });
+  const focusRingStyle = () =>
+    theme().terminal
+      ? { backgroundColor: theme().colors.raised }
+      : {
+          outlineStyle: 'solid' as const,
+          outlineWidth: 2,
+          outlineColor: theme().states.focusRing,
+          outlineOffset: -2,
+        };
   const selected = signal<ComposerToolbarWidget | null>(null);
 
   const isOff = (widget: ComposerToolbarWidget) =>
@@ -174,20 +178,31 @@ export function ComposerToolbarSettings(props: { scrollTick?: () => number } = {
           }}
         >
           <View style={{ gap: 2 }}>
-            <Text style={{ fontSize: fontSizes.secondary, lineHeight: 19, color: C.text }}>
+            <Text
+              style={{
+                fontSize: theme().typography.fontSizes.secondary,
+                lineHeight: 19,
+                color: theme().surfaces.group.foregrounds.text,
+              }}
+            >
               {tr('Toolbar layout')}
             </Text>
-            <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+            <Text
+              style={{
+                ...detailTextStyle(),
+                color: theme().surfaces.group.foregrounds.muted,
+              }}
+            >
               {tr('Drag widgets to change their order or move them across the spacer.')}
             </Text>
           </View>
           <View
             accessibilityLabel={tr('Composer toolbar layout')}
             style={{
-              backgroundColor: C.panel,
-              borderWidth: lineWidth(),
-              borderColor: C.line,
-              borderRadius: radius(8),
+              backgroundColor: theme().surfaces.panel.background,
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: theme().colors.line,
+              borderRadius: lookRadius(theme().look, 8),
               padding: 6,
               flexDirection: 'row',
               alignItems: 'center',
@@ -195,7 +210,7 @@ export function ComposerToolbarSettings(props: { scrollTick?: () => number } = {
               minHeight: 44,
             }}
           >
-            <FixedAnchor icon="plus" color={C.muted} />
+            <FixedAnchor icon="plus" color={theme().surfaces.inline.foregrounds.muted} />
             <DragGhostOverlay
               active={() => {
                 const s = drag();
@@ -228,11 +243,11 @@ export function ComposerToolbarSettings(props: { scrollTick?: () => number } = {
                           flex: 1,
                           minWidth: 20,
                           height: 28,
-                          borderRadius: radius(6),
-                          borderWidth: lineWidth(),
+                          borderRadius: lookRadius(theme().look, 6),
+                          borderWidth: theme().geometry.lineWidth,
                           borderStyle: 'dashed',
-                          borderColor: overSpacer() ? C.accent : C.line,
-                          backgroundColor: overSpacer() ? stateLayer('selected') : 'transparent',
+                          borderColor: overSpacer() ? theme().colors.accent : theme().colors.line,
+                          backgroundColor: overSpacer() ? theme().states.selected : 'transparent',
                           alignItems: 'center',
                           justifyContent: 'center',
                           paddingHorizontal: 4,
@@ -242,9 +257,11 @@ export function ComposerToolbarSettings(props: { scrollTick?: () => number } = {
                         <Text
                           style={[
                             {
-                              fontSize: fontSizes.caption,
+                              fontSize: theme().typography.fontSizes.caption,
                               lineHeight: 16,
-                              color: overSpacer() ? C.accentText : C.muted,
+                              color: overSpacer()
+                                ? theme().surfaces.panel.foregrounds.accentText
+                                : theme().surfaces.panel.foregrounds.muted,
                               flexShrink: 1,
                               minWidth: 0,
                             },
@@ -276,11 +293,12 @@ export function ComposerToolbarSettings(props: { scrollTick?: () => number } = {
                         height: 30,
                         paddingLeft: 6,
                         paddingRight: 8,
-                        borderRadius: radius(PILL),
-                        backgroundColor: C.card,
-                        borderWidth: lineWidth(),
+                        borderRadius: lookRadius(theme().look, PILL),
+                        backgroundColor: theme().surfaces.group.background,
+                        borderWidth: theme().geometry.lineWidth,
                         borderStyle: isOff(widget) ? 'dashed' : 'solid',
-                        borderColor: selected() === widget ? C.accent : C.line,
+                        borderColor:
+                          selected() === widget ? theme().colors.accent : theme().colors.line,
                         flexDirection: 'row',
                         alignItems: 'center',
                         gap: 4,
@@ -289,16 +307,28 @@ export function ComposerToolbarSettings(props: { scrollTick?: () => number } = {
                         cursor: drag()?.id === widget ? 'grabbing' : 'grab',
                         opacity: drag()?.id === widget ? 0.35 : 1,
                       }}
-                      hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
-                      focusStyle={quietFocusStyle()}
+                      hoverStyle={{
+                        backgroundColor: theme().terminal
+                          ? theme().colors.raised
+                          : layeredColor(
+                              theme().surfaces.group.background,
+                              theme().colors.text,
+                              'hover',
+                              theme().dark,
+                              theme().highContrast,
+                            ),
+                      }}
+                      focusStyle={focusRingStyle()}
                     >
-                      <GripDots color={C.muted} />
+                      <GripDots color={theme().surfaces.group.foregrounds.muted} />
                       <Text
                         style={[
                           {
-                            ...menuDetailTextStyle,
-                            fontWeight: fontWeights.medium,
-                            color: isOff(widget) ? C.muted : C.text,
+                            ...detailTextStyle(),
+                            fontWeight: FONT_WEIGHTS.medium,
+                            color: isOff(widget)
+                              ? theme().surfaces.group.foregrounds.muted
+                              : theme().surfaces.group.foregrounds.text,
                             flexShrink: 1,
                             minWidth: 0,
                           },
@@ -321,14 +351,14 @@ export function ComposerToolbarSettings(props: { scrollTick?: () => number } = {
                       left: drag()?.indicatorOffset ?? 0,
                       width: 2,
                       borderRadius: 1,
-                      backgroundColor: C.accent,
+                      backgroundColor: theme().colors.accent,
                     },
                     { pointerEvents: 'none' },
                   ]}
                 />
               </If>
             </View>
-            <FixedAnchor icon="send" color={C.secondary} />
+            <FixedAnchor icon="send" color={theme().surfaces.inline.foregrounds.secondary} />
           </View>
           <View
             style={{
@@ -340,7 +370,11 @@ export function ComposerToolbarSettings(props: { scrollTick?: () => number } = {
           >
             <Text
               style={[
-                { ...menuDetailTextStyle, color: C.muted, flex: 1 },
+                {
+                  ...detailTextStyle(),
+                  color: theme().surfaces.group.foregrounds.muted,
+                  flex: 1,
+                },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >

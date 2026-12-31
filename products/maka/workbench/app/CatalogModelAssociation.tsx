@@ -37,14 +37,20 @@ import { errorText, renderText } from './text';
 import { SettingsButton, SettingsRow, SettingsSearch } from './SettingsPage';
 import {
   Button,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  quietActiveStyle,
-  radius,
-  stateLayer,
-} from './ui';
+  FONT_SIZES,
+  lookRadius,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+
+const assocBodyStyle = () => ({
+  fontSize: FONT_SIZES.body,
+  lineHeight: useResolvedTheme().terminal ? 16 : 24,
+});
+const assocCaptionStyle = () => ({
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: useResolvedTheme().terminal ? 16 : 20,
+});
 
 type CatalogModel = ServiceMethods['settings']['catalogModels']['output']['models'][number];
 
@@ -200,33 +206,49 @@ function CatalogModelPicker(props: {
         }}
         style={{ flex: 1, minHeight: 0 }}
         empty={
-          <Text style={{ ...captionTextStyle, color: C.muted }}>
+          <Text
+            style={{
+              ...assocCaptionStyle(),
+              color: useResolvedTheme().surfaces.modal.foregrounds.muted,
+            }}
+          >
             {loading() ? tr('Loading…') : tr('No matches.')}
           </Text>
         }
       >
         {(item, index) => (
           <Button
+            emphasis="quiet"
+            surface="panel"
             accessibilityLabel={`${item().reference.provider} / ${item().reference.modelId}`}
             selected={selected() === index()}
             disabled={props.settings.busy()}
             onPress={inputAction(choose, item().reference)}
             style={{
+              minHeight: 56,
               height: 56,
               paddingHorizontal: 10,
+              paddingVertical: 0,
               gap: 2,
+              flexDirection: 'column',
+              alignItems: 'stretch',
               justifyContent: 'center',
-              borderRadius: radius(8),
-              backgroundColor: selected() === index() ? stateLayer('selected') : 'transparent',
+              borderRadius: lookRadius(useResolvedTheme().look, 8),
+              backgroundColor:
+                selected() === index() ? useResolvedTheme().states.selected : 'transparent',
             }}
-            hoverStyle={{ backgroundColor: stateLayer('hover') }}
-            activeStyle={quietActiveStyle()}
-            disabledStyle={controlDisabledStyle}
+            hoverStyle={{ backgroundColor: useResolvedTheme().states.hover }}
+            activeStyle={{ backgroundColor: useResolvedTheme().states.press }}
+            disabledStyle={
+              useResolvedTheme().terminal
+                ? { backgroundColor: useResolvedTheme().colors.background }
+                : { opacity: 0.5 }
+            }
           >
             <Text
               style={{
-                ...bodyTextStyle,
-                color: C.text,
+                ...assocBodyStyle(),
+                color: useResolvedTheme().surfaces.modal.foregrounds.text,
                 numberOfLines: 1,
                 textOverflow: 'ellipsis',
               }}
@@ -235,8 +257,8 @@ function CatalogModelPicker(props: {
             </Text>
             <Text
               style={{
-                ...captionTextStyle,
-                color: C.muted,
+                ...assocCaptionStyle(),
+                color: useResolvedTheme().surfaces.modal.foregrounds.muted,
                 numberOfLines: 1,
                 textOverflow: 'ellipsis',
               }}
@@ -245,7 +267,14 @@ function CatalogModelPicker(props: {
         )}
       </List>
       <If when={failure()}>
-        <Text style={{ ...captionTextStyle, color: C.danger }}>{failure()}</Text>
+        <Text
+          style={{
+            ...assocCaptionStyle(),
+            color: resolveSurfaceStatusForeground(useResolvedTheme(), 'modal', 'danger'),
+          }}
+        >
+          {failure()}
+        </Text>
         <DialogFooter>
           <SettingsButton
             label={tr('Retry')}

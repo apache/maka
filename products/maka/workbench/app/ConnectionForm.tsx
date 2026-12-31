@@ -68,19 +68,20 @@ import {
   settingsInset,
 } from './SettingsPage';
 import {
-  C,
-  captionTextStyle,
+  alphaHex,
   controlWellRadius,
-  ink,
-  menuDetailTextStyle,
-  motion,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
   PILL,
-  quietFocusStyle,
-  radius,
-  segmentedThumbStyle,
-  stateLayer,
-  fontWeights,
-} from './ui';
+  resolveSegmentedThumbShadow,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+
+const formCaptionStyle = () => ({
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: platform.idiom === 'terminal' ? 16 : 20,
+});
 
 const terminal = platform.idiom === 'terminal';
 const MODEL_FILTER_THRESHOLD = 8;
@@ -112,7 +113,9 @@ function VariantMethodSwitch(p: {
         change={p.onChange}
       />
     );
-  const pill = () => radius(PILL);
+  const theme = () => useResolvedTheme();
+  const pill = () => lookRadius(theme().look, PILL);
+  const thumbShadow = () => resolveSegmentedThumbShadow(theme());
   const tabStyle = () =>
     ({
       minHeight: 24,
@@ -134,23 +137,31 @@ function VariantMethodSwitch(p: {
             padding: 2,
             gap: 2,
             borderRadius: controlWellRadius(pill(), 2),
-            backgroundColor: ink(0.055),
+            backgroundColor: `${theme().colors.text}${alphaHex(0.055)}`,
             opacity: p.disabled ? 0.5 : 1,
           }}
           indicatorStyle={{
             top: 2,
             bottom: 2,
-            ...segmentedThumbStyle(),
+            backgroundColor: theme().surfaces.sheet.background,
+            ...(thumbShadow() ? { boxShadow: thumbShadow()! } : {}),
+            ...(theme().highContrast
+              ? { borderWidth: theme().geometry.lineWidth, borderColor: theme().colors.line }
+              : {}),
             borderRadius: pill(),
           }}
         >
           <Each of={p.choices} key={(c) => c.value}>
             {(c) => {
               const sel = () => p.value === c().value;
-              const color = () => (sel() ? C.text : C.secondary);
+              const color = () =>
+                sel()
+                  ? theme().surfaces.sheet.foregrounds.text
+                  : theme().surfaces.group.foregrounds.secondary;
               const txt = () => ({
-                ...menuDetailTextStyle,
-                fontWeight: fontWeights.medium,
+                fontSize: FONT_SIZES.small,
+                lineHeight: theme().terminal ? 16 : 18,
+                fontWeight: FONT_WEIGHTS.medium,
                 color: color(),
                 numberOfLines: 1,
               });
@@ -159,13 +170,25 @@ function VariantMethodSwitch(p: {
                   selected={sel()}
                   disabled={p.disabled}
                   onPress={() => !p.disabled && !sel() && p.onChange(c().value)}
-                  style={{ ...tabStyle(), transitionDuration: reduceMotion() ? 0 : motion.hoverIn }}
-                  hoverStyle={{ backgroundColor: sel() ? 'transparent' : stateLayer('hover') }}
+                  style={{
+                    ...tabStyle(),
+                    transitionDuration: reduceMotion() ? 0 : theme().motion.hoverIn,
+                  }}
+                  hoverStyle={{ backgroundColor: sel() ? 'transparent' : theme().states.hover }}
                   activeStyle={{
-                    backgroundColor: sel() ? 'transparent' : stateLayer('press'),
+                    backgroundColor: sel() ? 'transparent' : theme().states.press,
                     opacity: 0.72,
                   }}
-                  focusVisibleStyle={quietFocusStyle()}
+                  focusVisibleStyle={
+                    theme().terminal
+                      ? { backgroundColor: theme().colors.raised }
+                      : {
+                          outlineStyle: 'solid',
+                          outlineWidth: 2,
+                          outlineColor: theme().states.focusRing,
+                          outlineOffset: -2,
+                        }
+                  }
                 >
                   <Text style={txt()}>{c().title}</Text>
                 </Tab>
@@ -359,7 +382,14 @@ function ConnectionStandardForm(props: {
       trailing={
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
           <If when={isDefault(id())}>
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Default')}</Text>
+            <Text
+              style={{
+                ...formCaptionStyle(),
+                color: useResolvedTheme().surfaces.group.foregrounds.secondary,
+              }}
+            >
+              {tr('Default')}
+            </Text>
           </If>
           <SettingsButton
             label={tr('Edit model {id}', { id: id() })}
@@ -513,7 +543,7 @@ function ConnectionStandardForm(props: {
                 paddingRight: settingsInset,
                 paddingVertical: terminal ? 0 : 8,
                 borderBottomWidth: terminal ? 0 : 1,
-                borderBottomColor: C.lineSoft,
+                borderBottomColor: useResolvedTheme().colors.lineSoft,
               }}
             >
               <If when={showsModelFilter()}>
@@ -852,7 +882,14 @@ function ConnectionFooter(props: { owner: ModelSettingsOwner; note?: string }) {
   return (
     <>
       <If when={props.note}>
-        <Text style={{ ...captionTextStyle, color: C.muted, flex: 1, minWidth: 160 }}>
+        <Text
+          style={{
+            ...formCaptionStyle(),
+            color: useResolvedTheme().surfaces.group.foregrounds.muted,
+            flex: 1,
+            minWidth: 160,
+          }}
+        >
           {props.note}
         </Text>
       </If>

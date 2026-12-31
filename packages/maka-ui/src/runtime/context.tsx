@@ -17,7 +17,16 @@
  * under the License.
  */
 
-import { colorScheme, context, platform, reduceMotion, Text, type Context, type JSX } from 'nsh';
+import {
+  colorScheme,
+  computed,
+  context,
+  platform,
+  reduceMotion,
+  Text,
+  type Context,
+  type JSX,
+} from 'nsh';
 import { resolveTheme, type ResolvedTheme } from '../tokens/index.ts';
 import {
   createRuntimeRegistry,
@@ -106,7 +115,7 @@ let cachedDefaultRuntime: UiRuntimeContract<JSX.Element> | null = null;
 
 function createStandaloneFallbackRuntime(): UiRuntimeContract<JSX.Element> {
   if (cachedDefaultRuntime) return cachedDefaultRuntime;
-  const resolved = (): ResolvedTheme =>
+  const resolved = computed<ResolvedTheme>(() =>
     resolveTheme({
       look: null,
       environment: {
@@ -117,7 +126,8 @@ function createStandaloneFallbackRuntime(): UiRuntimeContract<JSX.Element> {
       accessibility: {
         reducedMotion: reduceMotion(),
       },
-    });
+    }),
+  );
   const toast = () => {};
   cachedDefaultRuntime = {
     contractVersion: UI_RUNTIME_CONTRACT_VERSION,
@@ -164,6 +174,8 @@ export function useUiRuntime(): UiRuntimeContract<JSX.Element> {
 }
 
 function resolveThemeForRuntime(runtime: UiRuntimeContract<JSX.Element>): ResolvedTheme {
+  const direct = runtime.theme.resolved?.();
+  if (direct) return direct;
   return resolveThemeFromUiTheme(
     runtime.theme,
     {

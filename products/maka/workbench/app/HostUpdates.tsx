@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Scroll, Text, effect, signal } from 'nsh';
+import { platform, Scroll, Text, effect, signal } from 'nsh';
 import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { tr } from './locale';
 import {
@@ -27,7 +27,7 @@ import {
   SettingsSection,
   SettingsSwitch,
 } from './SettingsPage';
-import { C, captionTextStyle } from './ui';
+import { FONT_SIZES, useResolvedTheme } from '@maka-agent/ui';
 
 type UpdateTarget = { deploymentId: string; configRevision: number; policyRevision: number };
 type UpdatePolicy = 'manual' | 'nightly';
@@ -173,7 +173,15 @@ export function HostUpdates({
           <SettingsProblem message={error()} />
         </If>
         <If when={busy() && !status()}>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Loading…')}</Text>
+          <Text
+            style={{
+              fontSize: FONT_SIZES.secondary,
+              lineHeight: platform.idiom === 'terminal' ? 16 : 20,
+              color: useResolvedTheme().surfaces.modal.foregrounds.muted,
+            }}
+          >
+            {tr('Loading…')}
+          </Text>
         </If>
         <If when={status()}>
           {(current) => (
