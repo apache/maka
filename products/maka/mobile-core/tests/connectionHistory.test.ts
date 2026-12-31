@@ -23,7 +23,7 @@ import {
   appendStep,
   copyLog,
   diagnosticFile,
-  firstCatalogDelivery,
+  DiagnosticTimers,
   matchesStep,
   type ConnectionStep,
   type ConnectionEntry,
@@ -198,12 +198,16 @@ test('each catalog watch reports only its first delivery or error, not list read
   const record = (step: ConnectionStep) => {
     log = appendStep(log, step);
   };
-  const a = firstCatalogDelivery(record);
-  const b = firstCatalogDelivery(record);
-  a('ok');
-  b('failed');
-  a('failed');
-  b('ok');
+  const deliveries = new DiagnosticTimers();
+  deliveries.reset(true);
+  const a = {};
+  const b = {};
+  deliveries.start(a);
+  deliveries.start(b);
+  record(deliveries.firstCatalogDelivery(a, 'ok')!);
+  record(deliveries.firstCatalogDelivery(b, 'failed')!);
+  assert.equal(deliveries.firstCatalogDelivery(a, 'failed'), undefined);
+  assert.equal(deliveries.firstCatalogDelivery(b, 'ok'), undefined);
   assert.deepEqual(
     log.map((e) => [e.stage, e.outcome]),
     [
@@ -211,6 +215,26 @@ test('each catalog watch reports only its first delivery or error, not list read
       ['firstWatchDelivery', 'ok'],
     ],
   );
+});
+
+test('disabled catalog watches do not read the clock and old timers cannot survive reset', (t) => {
+  const clock = t.mock.method(Date, 'now');
+  const deliveries = new DiagnosticTimers();
+  const watch = {};
+  deliveries.start(watch);
+  assert.equal(deliveries.firstCatalogDelivery(watch, 'ok'), undefined);
+  assert.equal(deliveries.startProbe(), undefined);
+  assert.equal(clock.mock.callCount(), 0);
+  deliveries.reset(true);
+  deliveries.start(watch);
+  deliveries.reset(false);
+  deliveries.start({});
+  deliveries.reset(true);
+  assert.equal(deliveries.firstCatalogDelivery(watch, 'failed'), undefined);
+  assert.equal(clock.mock.callCount(), 1);
+  deliveries.start(watch);
+  deliveries.reset(true);
+  assert.equal(deliveries.firstCatalogDelivery(watch, 'ok'), undefined);
 });
 
 test('an unfinished dial keeps the real endpoint without claiming a failure or success', () => {

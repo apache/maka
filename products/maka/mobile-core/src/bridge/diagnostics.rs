@@ -214,7 +214,7 @@ impl Trace {
         self
     }
 
-    fn event(&self, stage: impl Serialize, started: Instant, outcome: &str) -> Value {
+    pub(super) fn event(&self, stage: impl Serialize, started: Instant, outcome: &str) -> Value {
         let mut row = json!(self);
         row["stage"] = json!(stage);
         row["outcome"] = json!(outcome);

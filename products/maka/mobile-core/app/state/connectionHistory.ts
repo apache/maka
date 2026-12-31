@@ -107,21 +107,35 @@ export type ConnectionFilter = {
     | (typeof routes)[number];
 };
 
-// A catalog subscription and an explicit list query can race. Only the
-// subscription callbacks belong to this measurement, not UI application.
-export function firstCatalogDelivery(report: (step: ConnectionStep) => void) {
-  const started = Date.now();
-  let pending = true;
-  return (outcome: 'ok' | 'failed') => {
-    if (!pending) return;
-    pending = false;
-    report({
-      source: 'catalog',
-      stage: 'firstWatchDelivery',
-      outcome,
-      ms: Math.max(0, Date.now() - started),
-    });
-  };
+export class DiagnosticTimers {
+  private pending?: WeakMap<object, number>;
+
+  reset(enabled: boolean) {
+    this.pending = enabled ? new WeakMap() : undefined;
+  }
+
+  start(watch: object) {
+    this.pending?.set(watch, Date.now());
+  }
+
+  startProbe() {
+    if (!this.pending) return;
+    const probe = {};
+    this.start(probe);
+    return probe;
+  }
+
+  take(watch: object): number | undefined {
+    const started = this.pending?.get(watch);
+    if (started === undefined) return;
+    this.pending?.delete(watch);
+    return Math.max(0, Date.now() - started);
+  }
+
+  firstCatalogDelivery(watch: object, outcome: 'ok' | 'failed'): ConnectionStep | undefined {
+    const ms = this.take(watch);
+    if (ms !== undefined) return { source: 'catalog', stage: 'firstWatchDelivery', outcome, ms };
+  }
 }
 
 function duration(ms: number) {

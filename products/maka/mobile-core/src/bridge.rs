@@ -256,7 +256,6 @@ struct Pending {
 }
 
 struct ActiveHost {
-    connected_at: Instant,
     dictation_scope: Option<consent::Scope>,
     dictation: CancellationToken,
     authority: Authority,
@@ -1656,41 +1655,45 @@ impl Bridge {
                     matches!(joined.sync, DirectorySync::Unavailable(_)),
                 )
             };
-            let started = Instant::now();
-            let mut trace = self.server_trace(&server);
-            if let Some(root) = manual_root
-                && trace.epoch != 0
-            {
-                trace.source = "serverManual";
-                trace.context["requestedRoot"] = json!(root);
-            }
-            // Ordinary healthy polls must not fill the log every 15 seconds.
-            if initial || manual_root.is_some() {
-                trace = self.checkpoint(trace, "directory", started);
-            }
-            let directory_attempt = trace.attempt;
-            let parts = SyncMutex::new(Vec::new());
+            let observation = self.logs.as_ref().and_then(|logs| {
+                let mut trace = self.server_trace(&server);
+                if let Some(root) = manual_root
+                    && trace.epoch != 0
+                {
+                    trace.source = "serverManual";
+                    trace.context["requestedRoot"] = json!(root);
+                }
+                logs.directory(trace, initial || manual_root.is_some())
+            });
             let response = server
-                .directory_observed(|origin, relay, stage, elapsed, cause| {
-                    if self.recording(&trace) {
-                        parts
-                            .lock()
-                            .unwrap()
-                            .push(Self::directory_part(origin, relay, stage, elapsed, cause));
-                    }
-                })
+                .directory_observed(
+                    || {
+                        if let Some(log) = &observation {
+                            log.begin();
+                        }
+                    },
+                    |origin, relay, stage, cause| {
+                        if let Some(log) = &observation {
+                            log.part(|elapsed| {
+                                Self::directory_part(origin, relay, stage, elapsed, cause)
+                            });
+                        }
+                    },
+                )
                 .await;
-            if self.recording(&trace) {
-                trace.context["requests"] = json!(parts.into_inner().unwrap());
-                trace.context["requestElapsedMs"] = json!(started.elapsed().as_millis());
+            if let Some(log) = &observation {
+                log.complete();
             }
             let _edit = self.profile_edits.lock().await;
             let mut state = self.state.lock().await;
             state.joined_server(generation)?;
+            let observation = observation.and_then(log_store::DirectoryTrace::finish);
             let mut directory = match response {
                 Ok(directory) => directory,
                 Err(cause) => {
-                    self.server_error(trace, "directory", started, &cause);
+                    if let Some(log) = observation {
+                        self.server_error(log.trace, "directory", log.started, &cause);
+                    }
                     let auth_rejected = cause.is_auth_rejected();
                     if auth_rejected {
                         self.deny_server(&mut state, DirectorySync::AccessDenied);
@@ -1726,7 +1729,9 @@ impl Bridge {
                     .insert(root.as_str().to_owned());
             }
             if let Some(denial) = device_denial {
-                self.record_step(trace, "directory", started, "accessDenied");
+                if let Some(log) = observation {
+                    self.record_step(log.trace, "directory", log.started, "accessDenied");
+                }
                 let roots = directory
                     .hosts
                     .into_iter()
@@ -1797,12 +1802,16 @@ impl Bridge {
                     admissions.push((host.clone(), id, cancel));
                 }
             }
-            if recovering && self.recording(&trace) {
-                trace.context["recovered"] = json!(true);
-            }
-            if !admissions.is_empty() || initial || recovering || manual_root.is_some() {
-                self.record_step(trace, "directory", started, "ok");
-            }
+            let directory_attempt = observation.and_then(|mut log| {
+                let parent = log.trace.attempt.map(|id| (log.trace.epoch, id));
+                if recovering {
+                    log.trace.context["recovered"] = json!(true);
+                }
+                if !admissions.is_empty() || initial || recovering || manual_root.is_some() {
+                    self.record_step(log.trace, "directory", log.started, "ok");
+                }
+                parent
+            });
             state.server.as_mut().unwrap().sync = DirectorySync::Ready(directory.clone());
             self.emit("ios.hostState", self.snapshot(&state));
             (directory, admissions, directory_attempt)
@@ -1826,7 +1835,11 @@ impl Bridge {
                     .peer(host.peer_id.as_str())
                     .candidates(&host.relay_urls, &[]);
                 if trace.epoch != 0 {
-                    trace.context["directoryAttempt"] = json!(directory_attempt);
+                    if let Some((epoch, parent)) = directory_attempt
+                        && epoch == trace.epoch
+                    {
+                        trace.context["directoryAttempt"] = json!(parent);
+                    }
                     trace.context["online"] = json!(host.online);
                     trace.context["lastHeartbeatAtMs"] = json!(host.last_heartbeat_at_ms);
                 }
@@ -2200,7 +2213,6 @@ impl Bridge {
             let previous = state.connections.insert(
                 root.into(),
                 ActiveHost {
-                    connected_at: Instant::now(),
                     dictation_scope,
                     dictation: retired.child_token(),
                     authority,
@@ -2353,7 +2365,9 @@ impl Bridge {
         stage: &'static str,
         cause: Option<&RemoteClientError>,
     ) {
-        if let Some(mut trace) = self.logs.as_ref().and_then(|logs| logs.finish(active.id)) {
+        if let Some(log_store::TimedTrace { mut trace, started }) =
+            self.logs.as_ref().and_then(|logs| logs.finish(active.id))
+        {
             let outcome = if let Some(cause) = cause {
                 trace.failure(cause);
                 diagnostics::category(cause)
@@ -2362,7 +2376,7 @@ impl Bridge {
             } else {
                 "ok"
             };
-            self.record_step(trace, stage, active.connected_at, outcome);
+            self.record_step(trace, stage, started, outcome);
         }
     }
 
@@ -2372,7 +2386,7 @@ impl Bridge {
             && active.info["transport"] == "quic"
             && let Some(change) = logs.observe_path(active.id, summary)
         {
-            self.record_step(change, "path", active.connected_at, "ok");
+            self.record_step(change.trace, "path", change.started, "ok");
         }
     }
 

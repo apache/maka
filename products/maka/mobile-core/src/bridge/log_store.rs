@@ -510,9 +510,26 @@ enum Message {
     Request(Request, oneshot::Sender<Result<Value, String>>),
 }
 
+#[derive(Default)]
+struct Active {
+    hosts: BTreeMap<u64, TimedTrace>,
+    directories: BTreeMap<u64, DirectoryRequest>,
+}
+
+struct DirectoryRequest {
+    live: TimedTrace,
+    part_started: Instant,
+    parts: Vec<Value>,
+}
+
+pub(super) struct TimedTrace {
+    pub trace: Trace,
+    pub started: Instant,
+}
+
 struct Recording {
     epoch: tokio::sync::watch::Sender<u64>,
-    active: SyncMutex<BTreeMap<u64, Trace>>,
+    active: SyncMutex<Active>,
 }
 
 impl Recording {
@@ -523,7 +540,7 @@ impl Recording {
     fn reset(&self, epoch: u64) {
         let mut active = self.active.lock().unwrap();
         self.epoch.send_replace(epoch);
-        active.clear();
+        *active = Active::default();
     }
 }
 
@@ -531,6 +548,55 @@ impl Recording {
 pub(super) struct Recorder {
     tx: Arc<SyncSender<Message>>,
     recording: Arc<Recording>,
+}
+
+// Refreshes from different memberships can overlap or be cancelled independently.
+pub(super) struct DirectoryTrace<'a> {
+    recorder: &'a Recorder,
+    id: u64,
+}
+
+impl DirectoryTrace<'_> {
+    pub(super) fn begin(&self) {
+        let mut active = self.recorder.recording.active.lock().unwrap();
+        if let Some(request) = active.directories.get_mut(&self.id) {
+            request.part_started = Instant::now();
+        }
+    }
+
+    pub(super) fn part(&self, make: impl FnOnce(Duration) -> Value) {
+        let mut active = self.recorder.recording.active.lock().unwrap();
+        if let Some(request) = active.directories.get_mut(&self.id) {
+            request.parts.push(make(request.part_started.elapsed()));
+        }
+    }
+
+    pub(super) fn complete(&self) {
+        let mut active = self.recorder.recording.active.lock().unwrap();
+        if let Some(request) = active.directories.get_mut(&self.id) {
+            request.live.trace.context["requestElapsedMs"] =
+                json!(request.live.started.elapsed().as_millis());
+        }
+    }
+
+    pub(super) fn finish(self) -> Option<TimedTrace> {
+        let mut active = self.recorder.recording.active.lock().unwrap();
+        let mut request = active.directories.remove(&self.id)?;
+        request.live.trace.context["requests"] = Value::Array(request.parts);
+        Some(request.live)
+    }
+}
+
+impl Drop for DirectoryTrace<'_> {
+    fn drop(&mut self) {
+        self.recorder
+            .recording
+            .active
+            .lock()
+            .unwrap()
+            .directories
+            .remove(&self.id);
+    }
 }
 
 struct Worker {
@@ -685,7 +751,7 @@ impl Recorder {
         store.prune(now(), 0)?;
         let recording = Arc::new(Recording {
             epoch: tokio::sync::watch::Sender::new(u64::from(store.policy.enabled)),
-            active: SyncMutex::new(BTreeMap::new()),
+            active: SyncMutex::default(),
         });
         let (tx, rx) = mpsc::sync_channel(256);
         let recorder = Self {
@@ -717,29 +783,62 @@ impl Recorder {
     pub(super) fn track(&self, id: u64, trace: Trace) {
         let mut active = self.recording.active.lock().unwrap();
         if trace.epoch != 0 && self.epoch() == trace.epoch {
-            active.insert(id, trace);
+            active.hosts.insert(
+                id,
+                TimedTrace {
+                    trace,
+                    started: Instant::now(),
+                },
+            );
         }
     }
 
     pub(super) fn active(&self, id: u64) -> Option<Trace> {
-        self.recording.active.lock().unwrap().get(&id).cloned()
+        self.recording
+            .active
+            .lock()
+            .unwrap()
+            .hosts
+            .get(&id)
+            .map(|live| live.trace.clone())
     }
 
-    pub(super) fn finish(&self, id: u64) -> Option<Trace> {
-        self.recording.active.lock().unwrap().remove(&id)
+    pub(super) fn finish(&self, id: u64) -> Option<TimedTrace> {
+        self.recording.active.lock().unwrap().hosts.remove(&id)
     }
 
     pub(super) fn observe_path(
         &self,
         id: u64,
         path: Option<maka_remote_client::PathSummary>,
-    ) -> Option<Trace> {
-        self.recording
-            .active
-            .lock()
-            .unwrap()
-            .get_mut(&id)?
-            .update_path(path)
+    ) -> Option<TimedTrace> {
+        let mut active = self.recording.active.lock().unwrap();
+        let live = active.hosts.get_mut(&id)?;
+        Some(TimedTrace {
+            trace: live.trace.update_path(path)?,
+            started: live.started,
+        })
+    }
+
+    pub(super) fn directory(&self, trace: Trace, checkpoint: bool) -> Option<DirectoryTrace<'_>> {
+        let id = trace.attempt?;
+        let mut active = self.recording.active.lock().unwrap();
+        if self.epoch() != trace.epoch {
+            return None;
+        }
+        let started = Instant::now();
+        if checkpoint {
+            self.push(trace.epoch, trace.event("directory", started, "observed"));
+        }
+        active.directories.insert(
+            id,
+            DirectoryRequest {
+                live: TimedTrace { trace, started },
+                part_started: started,
+                parts: Vec::new(),
+            },
+        );
+        Some(DirectoryTrace { recorder: self, id })
     }
 
     pub(super) fn push(&self, ticket: u64, mut event: Value) {

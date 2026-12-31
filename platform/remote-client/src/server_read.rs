@@ -1368,20 +1368,22 @@ impl ServerConnection {
     }
 
     pub async fn directory(&self) -> Result<ServerDirectory, ServerReadError> {
-        self.directory_observed(|_, _, _, _, _| {}).await
+        self.directory_observed(|| {}, |_, _, _, _| {}).await
     }
 
     pub async fn directory_observed(
         &self,
-        report: impl Fn(&str, bool, &'static str, Duration, Option<&ServerReadError>),
+        begin: impl Fn(),
+        report: impl Fn(&str, bool, &'static str, Option<&ServerReadError>),
     ) -> Result<ServerDirectory, ServerReadError> {
         let token = self.token.clone();
+        let begin = &begin;
         let report = &report;
         let (snapshot, health) = self
             .run_with_failover(move |c| {
                 let token = token.clone();
                 async move {
-                    let started = std::time::Instant::now();
+                    begin();
 
                     tokio::try_join!(
                         async {
@@ -1390,7 +1392,6 @@ impl ServerConnection {
                                 c.origin.as_str(),
                                 c.is_relay_backed(),
                                 "directory",
-                                started.elapsed(),
                                 result.as_ref().err(),
                             );
                             result
@@ -1401,7 +1402,6 @@ impl ServerConnection {
                                 c.origin.as_str(),
                                 c.is_relay_backed(),
                                 "health",
-                                started.elapsed(),
                                 result.as_ref().err(),
                             );
                             result

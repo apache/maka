@@ -94,9 +94,21 @@ async fn with_directory<T>(
     health_status: u16,
     call: impl Future<Output = T>,
 ) -> T {
+    with_directory_hook(listener, status, directory, health_status, call, async {}).await
+}
+
+async fn with_directory_hook<T>(
+    listener: &TcpListener,
+    status: u16,
+    directory: &Value,
+    health_status: u16,
+    call: impl Future<Output = T>,
+    before_reply: impl Future<Output = ()>,
+) -> T {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     let serve = async {
+        let mut hook = Some(before_reply);
         loop {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = BufReader::new(socket);
@@ -119,7 +131,12 @@ async fn with_directory<T>(
             let (code, body) = match request.split_whitespace().nth(1).unwrap() {
                 "/api/v1/devices/join" => (200, json!({"deviceToken": "device-secret"})),
                 "/api/v1/health" => (health_status, json!({"ok": true, "relayUrls": []})),
-                "/api/v1/directory" => (status, directory.clone()),
+                "/api/v1/directory" => {
+                    if let Some(hook) = hook.take() {
+                        hook.await;
+                    }
+                    (status, directory.clone())
+                }
                 path => panic!("unexpected request: {path}"),
             };
             let body = body.to_string();
@@ -2749,4 +2766,75 @@ async fn diagnostics_switch_during_handshake_drops_only_the_observer() {
         .unwrap();
     assert_eq!(rows[0]["stage"], "waitConnected");
     assert_eq!(rows[0]["outcome"], "observed");
+}
+
+#[tokio::test]
+async fn diagnostics_directory_reset_keeps_request_but_severs_old_dial_parent() {
+    for reset in ["clear", "toggle", "same"] {
+        let (_dir, host, _app, _events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+        let bridge = &host.bridge;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = "b".repeat(64);
+        let peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+        let directory = roster(bridge, &root, &peer, true);
+        let join = json!({"serverUrl":format!("http://{}",listener.local_addr().unwrap()),"inviteToken":"invite","deviceName":"Phone"});
+        let joined =
+            directory_fixture(bridge, &listener, "ios.enrollServer", join, 200, &directory).await;
+        let configure = async |enabled: bool| {
+            bridge
+                .diagnostic_request(
+                    json!({"kind":"configure","policy":{"enabled":enabled,"hours":24,"mb":5}}),
+                )
+                .await
+                .unwrap();
+        };
+        configure(true).await;
+        let refresh = bridge.dispatch(
+            "ios.refreshServer",
+            json!({"generation":joined["server"]["generation"]}),
+        );
+        let switch = async {
+            let rows = bridge
+                .diagnostic_request(json!({"kind":"preview"}))
+                .await
+                .unwrap();
+            assert_eq!(rows[0]["stage"], "directory");
+            assert_eq!(rows[0]["outcome"], "observed");
+            match reset {
+                "clear" => {
+                    bridge
+                        .diagnostic_request(json!({"kind":"clear"}))
+                        .await
+                        .unwrap();
+                }
+                "toggle" => {
+                    configure(false).await;
+                    configure(true).await;
+                }
+                _ => {}
+            }
+        };
+        let ready = with_directory_hook(&listener, 200, &directory, 200, refresh, switch)
+            .await
+            .unwrap();
+        assert_eq!(ready["server"]["sync"], "ready");
+        let rows = bridge
+            .diagnostic_request(json!({"kind":"preview"}))
+            .await
+            .unwrap();
+        let rows = rows.as_array().unwrap();
+        let dial = rows.iter().find(|e| e["peerId"] == peer).unwrap();
+        if reset == "same" {
+            let parent = rows.iter().find(|e| e["stage"] == "directory").unwrap();
+            assert!(parent["attempt"].is_number());
+            assert_eq!(dial["context"]["directoryAttempt"], parent["attempt"]);
+        } else {
+            assert!(dial["context"].get("directoryAttempt").is_none());
+            assert!(
+                !rows
+                    .iter()
+                    .any(|e| e["stage"] == "directory" && e["outcome"] != "observed")
+            );
+        }
+    }
 }

@@ -17,8 +17,7 @@
  * under the License.
  */
 
-import { firstCatalogDelivery } from './connectionHistory';
-import { recordStep } from './connectionDiagnostics';
+import { diagnosticTimers, recordStep } from './connectionDiagnostics';
 import {
   activeChoices,
   bakaHead,
@@ -67,7 +66,6 @@ import {
 } from '../bridge';
 import {
   activeHostInfo,
-  logTarget,
   connectedHosts,
   hostById,
   isBootstrapped,
@@ -1301,12 +1299,14 @@ function receiveCatalogHead(rootId: string, hostName: string, head: CatalogHead)
   return applySessionPage(rootId, hostName, head);
 }
 
+function reportCatalogDelivery(rootId: string, sub: SessionSubscription, outcome: 'ok' | 'failed') {
+  const step = diagnosticTimers.firstCatalogDelivery(sub, outcome);
+  if (step && activeHostInfo(rootId)?.generation === sub.connectionGeneration)
+    recordStep({ root: rootId, ...step, generation: sub.connectionGeneration });
+}
+
 function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubscription) {
-  const target = logTarget(rootId);
-  const firstWatchDelivery = firstCatalogDelivery((step) => {
-    if (activeHostInfo(rootId)?.generation === sub.connectionGeneration)
-      recordStep({ ...target, ...step, generation: sub.connectionGeneration });
-  });
+  diagnosticTimers.start(sub);
   sub.stopCatalog = watchHost<AgentSessionPage>(
     rootId,
     sub.connectionGeneration,
@@ -1314,7 +1314,7 @@ function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubsc
     'catalog',
     catalogInput('all'),
     (page) => {
-      firstWatchDelivery('ok');
+      reportCatalogDelivery(rootId, sub, 'ok');
       if (showArchived()) return;
       const window = sessionsByHost()[rootId];
       if (sub.headRequest && window?.kind === 'loadingHead' && window.explicit) {
@@ -1331,7 +1331,7 @@ function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubsc
       void receiveCatalogHead(rootId, hostName, { generation: sub.connectionGeneration, page });
     },
     (cause) => {
-      firstWatchDelivery('failed');
+      reportCatalogDelivery(rootId, sub, 'failed');
       sub.catalogWatchError.set(errorMessage(cause));
     },
     () => sub.catalogWatchError.set(null),
