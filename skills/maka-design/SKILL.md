@@ -29,7 +29,7 @@ Start from the symptom you observe or the surface you are building:
 | Two primary buttons compete inside one card, footer, or modal | `ds.pattern.single-primary-cta` | `rule` | [Task Patterns](references/task-patterns.md) | `antipattern.single-primary-cta` |
 | Building settings, approvals, deletions, lists, inspectors, or tool cards | `ds.pattern.settings-instant-vs-draft`, `ds.pattern.destructive-undo-vs-confirm`, `ds.pattern.choice-approval`, `ds.pattern.collection-and-inspector`, `ds.pattern.agent-activity-live` | `rule` | [Task Patterns](references/task-patterns.md) | `pattern.settings-instant-and-draft`, `pattern.destructive-undo-and-confirm`, `pattern.choice-approval`, `pattern.collection-states`, `pattern.inspector-panel`, `pattern.agent-activity` |
 | Building a plugin UI without importing private `workbench/app/` files | `ds.runtime.plugin-ui-contract`, `ds.foundation.pure-theme-derivation` | `rule` | [Components & Runtime](references/components-and-runtime.md) | `runtime.plugin-ui-contract` |
-| Reviewing a PR or verifying visual hierarchy before shipping | All decisions + anti-patterns | `rule` | [Anti-Patterns & Verification](references/anti-patterns-and-verification.md), [Generated Decision Index](references/index.md) | `overview.design-system`, `antipattern.single-primary-cta` |
+| Reviewing a PR or verifying visual hierarchy before shipping | All decisions + anti-patterns | `rule` | [Anti-Patterns & Verification](references/anti-patterns-and-verification.md), [decisions.json](decisions.json) (bundled: `references/index.md`) | `overview.design-system`, `antipattern.single-primary-cta` |
 
 ## Core Decision Trees
 
@@ -43,4 +43,4 @@ Start from the symptom you observe or the surface you are building:
 1. Launch the standalone native Gallery: `just gallery` (or `cargo run --locked -p maka-desktop-shell --example design_gallery`).
 2. Inspect the linked Gallery scenario across presets (`default`, `paper`, `morandi`, `terminal`, `blueprint`, `contrast`), Light/Dark, High Contrast, and Mixed Dark Sidebar.
 3. Run automated assertions: `node --test packages/maka-ui/tests/*.test.mjs` and QuickJS harness tests in `products/maka/workbench/tests/workbench_ui/`.
-4. Read [Generated Decision Index](references/index.md) for the complete machine-verified map of decision IDs, exported symbols, and Gallery scenario IDs.
+4. When loaded through Maka's `Skill` tool, read `references/index.md` (`resource: { path: "references/index.md" }`, generated at build time from [decisions.json](decisions.json)) for the complete machine-verified map of decision IDs, exported symbols, and Gallery scenario IDs; in a repository checkout, open [decisions.json](decisions.json) directly.

@@ -284,6 +284,23 @@ test('skills/maka-design/decisions.json matches real @maka-agent/ui barrel expor
     for (const match of content.matchAll(/`(ds\.[a-z]+\.[a-z0-9-]+)`/g)) {
       assert.ok(seenDecisionIds.has(match[1]), file + ' cites unknown decision ID ' + match[1]);
     }
+    const proseWithoutFences = content.replace(/```[\s\S]*?```/g, '');
+    for (const linkMatch of proseWithoutFences.matchAll(/(?<!!)\[[^\]]+\]\(([^)]+)\)/g)) {
+      const target = linkMatch[1].trim();
+      if (
+        target.startsWith('http://') ||
+        target.startsWith('https://') ||
+        target.startsWith('mailto:') ||
+        target.startsWith('#')
+      ) {
+        continue;
+      }
+      const targetPath = target.split('#')[0];
+      assert.ok(
+        existsSync(resolve(dirname(file), targetPath)),
+        file + ' has broken relative Markdown link: ' + target,
+      );
+    }
   }
 });
 
