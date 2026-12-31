@@ -96,9 +96,11 @@ function Fixture() {
 
   void realtime.initialize(async () => 'baka');
 
+  const opened = signal(false);
   const input: SettingsPageInput = {
     settings: {
       attach: () => () => {},
+      openConnections: () => opened.set(true),
     },
   };
 
@@ -114,6 +116,9 @@ function Fixture() {
             `fired:call=${callTriggers()},launcher=${launcherTriggers()},typing=${typingTriggers()}`
           }
         </Text>
+        <If when={opened()}>
+          <Text>connections opened</Text>
+        </If>
         <BakaRealtimeSettings quick={quick} input={input} />
       </View>
     </MakaUiProvider>

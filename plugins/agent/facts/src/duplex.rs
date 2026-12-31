@@ -50,3 +50,32 @@ pub struct Playout {
     pub through_ms: u64,
     pub state: Playback,
 }
+
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RealtimeProtocol {
+    OpenaiLive,
+    OpenaiRealtime,
+    GeminiLive,
+    Minicpm,
+}
+
+impl RealtimeProtocol {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::OpenaiLive => "openai_live",
+            Self::OpenaiRealtime => "openai_realtime",
+            Self::GeminiLive => "gemini_live",
+            Self::Minicpm => "minicpm",
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::OpenaiLive => "gpt-live-1.2",
+            Self::OpenaiRealtime => "gpt-realtime",
+            Self::GeminiLive => "gemini-live-duplex-1",
+            Self::Minicpm => "MiniCPM-o-5.5",
+        }
+    }
+}

@@ -20,7 +20,9 @@ use super::*;
 use maka_agent_api::contract::BakaOutboxRead;
 use maka_agent_facts::durable::RunId;
 use maka_event_log::CommitTopic;
-use maka_model::duplex::{ActionRequest, Context, Event, Input, Setup, TranscriptEvent};
+use maka_model::duplex::{
+    ActionRequest, Context, ContextSupport, Event, Input, Setup, TranscriptEvent,
+};
 use maka_plugin_core::operation::{
     OperationCleanup, OperationOutcome, OperationReply, OperationResult, Receipt,
 };
@@ -212,13 +214,14 @@ pub(crate) async fn drive(
     input: mpsc::Sender<Input>,
     mut interrupt: watch::Receiver<u64>,
     started: UnixMillis,
+    support: ContextSupport,
 ) -> Result<(), String> {
     let mut evidence = None;
     let mut delivery = Ok(());
     let mut changes = call.owner.baka_changes();
     let mut runs = call.owner.store.subscribe_topic(CommitTopic::RunFinished);
     let mut watches = call.owner.store.subscribe_topic(CommitTopic::BakaWatches);
-    let tools_only = matches!(&call.spec.backend, BackendSpec::Realtime { provider, .. } if provider == "gemini");
+    let tools_only = support == ContextSupport::ToolResultOnly;
     if !tools_only && !events.is_closed() {
         changes.mark_changed();
         let mut text = String::new();

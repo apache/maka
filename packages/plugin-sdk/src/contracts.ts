@@ -49159,10 +49159,13 @@ export const contracts: {
             type: 'object',
             properties: {
               backend: {
-                type: 'string',
+                $ref: '#/$defs/RealtimeProtocol',
               },
-              url: {
-                type: 'string',
+              connectionId: {
+                type: ['string', 'null'],
+              },
+              model: {
+                type: ['string', 'null'],
               },
               screen: {
                 type: 'boolean',
@@ -49172,7 +49175,13 @@ export const contracts: {
               },
             },
             additionalProperties: false,
-            required: ['backend', 'url', 'screen', 'test'],
+            required: ['backend', 'screen', 'test'],
+            $defs: {
+              RealtimeProtocol: {
+                type: 'string',
+                enum: ['openai_live', 'openai_realtime', 'gemini_live', 'minicpm'],
+              },
+            },
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
@@ -49304,6 +49313,50 @@ export const contracts: {
                     additionalProperties: false,
                   },
                 ],
+              },
+            },
+          },
+          resources: {},
+        },
+        realtimeConnections: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'RealtimeConnections',
+            type: 'object',
+            properties: {
+              backend: {
+                $ref: '#/$defs/RealtimeProtocol',
+              },
+            },
+            additionalProperties: false,
+            required: ['backend'],
+            $defs: {
+              RealtimeProtocol: {
+                type: 'string',
+                enum: ['openai_live', 'openai_realtime', 'gemini_live', 'minicpm'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'Array_of_RealtimeConnection',
+            type: 'array',
+            items: {
+              $ref: '#/$defs/RealtimeConnection',
+            },
+            $defs: {
+              RealtimeConnection: {
+                type: 'object',
+                properties: {
+                  connectionId: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                },
+                required: ['connectionId', 'name'],
               },
             },
           },

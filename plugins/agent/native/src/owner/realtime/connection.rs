@@ -17,72 +17,81 @@
  * under the License.
  */
 use super::{Owner, failure};
-use maka_agent_facts::configuration::{ConnectionVersionBasis, CredentialVersionBasis, validation};
+use maka_agent_api::contract::RealtimeStart;
+use maka_agent_facts::{
+    configuration::{ConnectionVersionBasis, CredentialVersionBasis},
+    duplex::RealtimeProtocol,
+};
 use maka_agent_ports::{
     model::{Connect, Credentials},
     provider::Connection,
 };
+use maka_config::connection_summaries::ConnectionSummary;
 use maka_model::{
     ModelError, SendAuthorization,
-    duplex::{
-        Event, Input, RealtimeModelAdapter, Session, Setup, gemini_live,
-        minicpm_omni_fc::{self, InputMode, MiniCpmOmniFc},
-        openai_live,
-    },
+    duplex::{Event, Input, RealtimeModelAdapter, Session, Setup},
 };
 use maka_network::Policy;
-use std::{
-    net::IpAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) fn model(backend: &str) -> Result<&'static str, String> {
-    match backend {
-        "mini" => Ok("MiniCPM-o5.5"),
-        "openai" => Ok("gpt-live-1.2"),
-        "gemini" => Ok("gemini-live-duplex-1"),
-        _ => Err("Unknown realtime backend".into()),
-    }
-}
-
-fn mini_url(raw: &str) -> Result<String, String> {
-    if raw.trim().is_empty() {
-        return Ok(minicpm_omni_fc::URL.into());
-    }
-    let mut url = reqwest::Url::parse(raw.trim()).map_err(failure)?;
-    let host = url.host_str().ok_or("Missing MiniCPM host")?;
-    if !(host == "localhost"
-        || host
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback()))
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-    {
-        return Err("MiniCPM requires a local loopback URL without credentials or fragment".into());
-    }
+fn endpoint(
+    base: &str,
+    protocol: RealtimeProtocol,
+    model: &str,
+    screen: bool,
+) -> Result<String, String> {
+    use RealtimeProtocol::*;
+    let mut url = reqwest::Url::parse(base.trim()).map_err(failure)?;
     let scheme = match url.scheme() {
-        "http" | "ws" => "ws",
-        "https" | "wss" => "wss",
-        _ => return Err("Expected a MiniCPM HTTP or WebSocket URL".into()),
+        "http" => "ws",
+        "https" => "wss",
+        _ => return Err("Expected an HTTP or HTTPS connection".into()),
     };
     url.set_scheme(scheme)
-        .map_err(|_| "Invalid MiniCPM URL scheme")?;
-    if url.path() == "/" {
-        url.set_path("/backend");
+        .map_err(|_| "Invalid realtime URL scheme")?;
+    let path = url.path().trim_end_matches('/');
+    let suffix = match protocol {
+        OpenaiLive => "/live/sessions",
+        OpenaiRealtime => "/realtime",
+        GeminiLive => "/interactions/live",
+        Minicpm if path.ends_with("/v1") => "/realtime",
+        Minicpm if path.is_empty() => "/backend",
+        Minicpm => return Ok(url.into()),
+    };
+    if !path.ends_with(suffix) {
+        url.set_path(&format!("{path}{suffix}"));
+    }
+    if suffix == "/realtime" {
+        if !url.query_pairs().any(|(k, _)| k == "model") {
+            url.query_pairs_mut().append_pair("model", model);
+        }
+        if protocol == Minicpm && !url.query_pairs().any(|(k, _)| k == "mode") {
+            url.query_pairs_mut()
+                .append_pair("mode", if screen { "omni" } else { "audio" });
+        }
     }
     Ok(url.into())
 }
 
+fn headers(protocol: RealtimeProtocol, credentials: Credentials) -> Vec<(String, String)> {
+    match credentials {
+        Credentials::RequestHeaders(headers) => headers.into_iter().collect(),
+        Credentials::ApiKey(key) if key.is_empty() => vec![],
+        Credentials::ApiKey(key) if protocol == RealtimeProtocol::GeminiLive => {
+            vec![("x-goog-api-key".into(), key)]
+        }
+        Credentials::ApiKey(key) => vec![("authorization".into(), format!("Bearer {key}"))],
+    }
+}
+
 struct Binding {
     connection: ConnectionVersionBasis,
-    credential: CredentialVersionBasis,
+    credential: Option<CredentialVersionBasis>,
     network: maka_config::network::NetworkConfiguration,
     checked: AtomicU64,
 }
@@ -99,9 +108,7 @@ impl Binding {
             .map_err(|e| ModelError::LocalAuthorization(e.to_string()))?;
         if !current.is_some_and(|row| {
             row.connection.revision == self.connection.revision
-                && row
-                    .credential
-                    .is_some_and(|key| key.basis() == &self.credential)
+                && row.credential.as_ref().map(|key| key.basis()) == self.credential.as_ref()
                 && row.network.proxy == self.network.proxy
                 && row.network.password == self.network.password
         }) {
@@ -114,180 +121,105 @@ impl Binding {
     }
 }
 
-fn matches_api_key(
-    configuration: &serde_json::Value,
-    refresh_at: Option<u64>,
-    base: &str,
-) -> Result<bool, String> {
-    let Some(configured) = configuration["baseUrl"].as_str() else {
-        return Ok(false);
-    };
-    Ok(refresh_at.is_none()
-        && validation::normalize_base_url(configured)?.trim_end_matches('/') == base)
-}
-
-async fn api_key(
+pub(super) async fn candidates(
     owner: &Owner,
-    session: Option<&str>,
-    provider: &str,
-    base: &str,
-) -> Result<(String, Binding), String> {
-    let store = &owner.configuration;
-    let mut catalog = store.connection_summaries().await.map_err(failure)?;
-    if let Some(default) = catalog.default_target {
-        catalog
-            .connections
-            .sort_by_key(|row| row.basis.connection_id != default.connection_id);
-    }
-    for candidate in catalog.connections {
-        if !candidate.enabled
-            || candidate.provider.package_id != maka_providers::api::ID
-            || candidate.provider.name != provider
-        {
-            continue;
-        }
-        let checked = store.change_revision();
-        let Some(material) = store
-            .observe_enabled_connection(candidate.basis.connection_id.clone())
-            .await
-            .map_err(failure)?
-        else {
-            continue;
-        };
-        let row = material.connection;
-        if row.provider != candidate.provider || row.revision != candidate.basis.revision {
-            return Err("Realtime provider connection changed during setup".into());
-        }
-        let Some(key) = material.credential else {
-            continue;
-        };
-        if !matches_api_key(&row.configuration, key.credential().refresh_at, base)? {
-            continue;
-        }
-        let snapshot = owner.catalog.snapshot.read().await.clone()?;
-        let definition = maka_providers::definition(&row.provider, snapshot)?;
-        let connection = Connection {
-            id: row.connection_id,
-            revision: row.revision,
-            configuration: row.configuration,
-        };
-        let Credentials::ApiKey(secret) = definition
-            .authorize(
-                connection,
-                Some(key.credential().clone()),
-                session.unwrap_or("realtime-probe").to_owned(),
-            )
-            .await
-            .map_err(failure)?
-        else {
-            continue;
-        };
-        return Ok((
-            secret,
-            Binding {
-                connection: candidate.basis,
-                credential: key.basis().clone(),
-                network: material.network,
-                checked: AtomicU64::new(checked),
-            },
-        ));
-    }
-    Err(format!(
-        "Configure an enabled {provider} connection with an API key at {base} for realtime calls"
-    ))
+    protocol: RealtimeProtocol,
+) -> Result<Vec<ConnectionSummary>, String> {
+    let mut catalog = owner
+        .configuration
+        .connection_summaries()
+        .await
+        .map_err(failure)?;
+    catalog
+        .connections
+        .retain(|row| row.enabled && maka_providers::supports_realtime(&row.provider, protocol));
+    Ok(catalog.connections)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     owner: &Arc<Owner>,
-    backend: &str,
-    url: &str,
-    screen: bool,
-    mut setup: Setup,
+    config: &RealtimeStart,
+    adapter: Box<dyn RealtimeModelAdapter>,
+    setup: Setup,
     input: mpsc::Receiver<Input>,
     events: mpsc::Sender<Event>,
     stop: CancellationToken,
-    test: bool,
 ) -> Result<(), String> {
-    let session = if test {
-        setup.bootstrap = Default::default();
+    let session = if config.test {
         None
     } else {
         Some(owner.require_work_baka().await?)
     };
-    let (connect, adapter, binding): (Connect, Box<dyn RealtimeModelAdapter>, _) = match backend {
-        "mini" => {
-            let mode = if screen {
-                InputMode::Omni
-            } else {
-                InputMode::Audio
-            };
-            (
-                Connect {
-                    url: mini_url(url)?,
-                    headers: vec![],
-                },
-                Box::new(MiniCpmOmniFc::new(mode)),
-                None,
-            )
-        }
-        "openai" => {
-            let (key, binding) = api_key(
-                owner,
-                session.as_deref(),
-                "openai",
-                "https://api.openai.com/v1",
-            )
-            .await?;
-            (
-                Connect {
-                    url: openai_live::URL.into(),
-                    headers: vec![("authorization".into(), format!("Bearer {key}"))],
-                },
-                Box::<openai_live::OpenAiLive>::default(),
-                Some(binding),
-            )
-        }
-        "gemini" => {
-            let (key, binding) = api_key(
-                owner,
-                session.as_deref(),
-                "google",
-                "https://generativelanguage.googleapis.com/v1beta",
-            )
-            .await?;
-            (
-                Connect {
-                    url: gemini_live::URL.into(),
-                    headers: vec![("x-goog-api-key".into(), key)],
-                },
-                Box::<gemini_live::GeminiLive>::default(),
-                Some(binding),
-            )
-        }
-        _ => return Err("Unknown realtime backend".into()),
+    let store = &owner.configuration;
+    let id = config
+        .connection_id
+        .as_ref()
+        .ok_or("Choose a model connection")?;
+    let checked = store.change_revision();
+    let material = store
+        .observe_enabled_connection(id.clone())
+        .await
+        .map_err(failure)?
+        .filter(|material| {
+            maka_providers::supports_realtime(&material.connection.provider, config.backend)
+        })
+        .ok_or("Choose a model connection")?;
+    let row = material.connection;
+    let snapshot = owner.catalog.snapshot.read().await.clone()?;
+    let definition = maka_providers::definition(&row.provider, snapshot)?;
+    let url = endpoint(
+        row.configuration["baseUrl"]
+            .as_str()
+            .ok_or("Missing realtime base URL")?,
+        config.backend,
+        &setup.model,
+        config.screen,
+    )?;
+    let credential = material.credential.as_ref().map(|key| key.credential());
+    if credential.is_some_and(|key| key.refresh_at.is_some()) {
+        return Err("Realtime connections require an API key or anonymous access".into());
+    }
+    let credentials = definition
+        .authorize(
+            Connection {
+                id: row.connection_id,
+                revision: row.revision,
+                configuration: row.configuration,
+            },
+            credential.cloned(),
+            session.as_deref().unwrap_or("realtime-probe").to_owned(),
+        )
+        .await
+        .map_err(failure)?;
+    let connect = Connect {
+        url,
+        headers: headers(config.backend, credentials),
     };
-    let policy = match &binding {
-        None => Policy::default(),
-        Some(binding) => {
-            Policy::from_host_settings(&binding.network.proxy, binding.network.password.as_deref())
-                .await
-                .map_err(failure)?
-        }
-    };
-    let binding = binding.map(Arc::new);
+    let policy = Policy::from_host_settings(
+        &material.network.proxy,
+        material.network.password.as_deref(),
+    )
+    .await
+    .map_err(failure)?;
+    let binding = Arc::new(Binding {
+        connection: ConnectionVersionBasis {
+            connection_id: id.clone(),
+            revision: row.revision,
+        },
+        credential: material.credential.map(|key| key.basis().clone()),
+        network: material.network,
+        checked: AtomicU64::new(checked),
+    });
     let guard = Arc::clone(owner);
     let authorize: SendAuthorization = Arc::new(move || {
         if guard.stop.is_cancelled() || session.as_deref().is_some_and(|id| !guard.baka.is(id)) {
             return Box::pin(async { Err(ModelError::Cancelled) });
         }
-        if let Some(binding) = &binding {
-            let revision = guard.configuration.change_revision();
-            if revision != binding.checked.load(Ordering::Relaxed) {
-                let binding = Arc::clone(binding);
-                let store = Arc::clone(&guard.configuration);
-                return Box::pin(async move { binding.recheck(&store, revision).await });
-            }
+        let revision = guard.configuration.change_revision();
+        if revision != binding.checked.load(Ordering::Relaxed) {
+            let binding = Arc::clone(&binding);
+            let store = Arc::clone(&guard.configuration);
+            return Box::pin(async move { binding.recheck(&store, revision).await });
         }
         Box::pin(async { Ok(()) })
     });
@@ -309,17 +241,206 @@ pub(crate) async fn run(
 }
 
 #[test]
-fn realtime_api_key_skips_incomplete_oauth_and_other_provider_endpoints() {
-    use serde_json::json;
-    let base = "https://api.openai.com/v1";
-    let rows = [
-        (json!({}), None),
-        (json!({"baseUrl":base}), Some(1)),
-        (json!({"baseUrl":"https://example.org/v1"}), None),
-        (json!({"baseUrl":format!("{base}/")}), None),
-    ];
-    let selected = rows
-        .iter()
-        .position(|(row, refresh)| matches_api_key(row, *refresh, base).unwrap());
-    assert_eq!(selected, Some(3));
+fn realtime_endpoints_preserve_gateway_paths_and_query_parameters() {
+    use RealtimeProtocol::*;
+    for (protocol, base, screen, want) in [
+        (
+            OpenaiLive,
+            "https://gateway/api/v1/",
+            false,
+            "wss://gateway/api/v1/live/sessions",
+        ),
+        (
+            OpenaiLive,
+            "https://gateway/live/sessions?version=1",
+            false,
+            "wss://gateway/live/sessions?version=1",
+        ),
+        (
+            OpenaiRealtime,
+            "http://local/v1?tenant=demo",
+            false,
+            "ws://local/v1/realtime?tenant=demo&model=a%2Fb",
+        ),
+        (
+            OpenaiRealtime,
+            "https://gateway/realtime?model=x",
+            false,
+            "wss://gateway/realtime?model=x",
+        ),
+        (
+            GeminiLive,
+            "https://example.org/v1beta",
+            true,
+            "wss://example.org/v1beta/interactions/live",
+        ),
+        (
+            Minicpm,
+            "http://192.168.1.3:19095",
+            true,
+            "ws://192.168.1.3:19095/backend",
+        ),
+        (
+            Minicpm,
+            "https://api.modelbest.ai/v1",
+            true,
+            "wss://api.modelbest.ai/v1/realtime?model=a%2Fb&mode=omni",
+        ),
+        (
+            Minicpm,
+            "http://127.0.0.1:8066/v1/",
+            false,
+            "ws://127.0.0.1:8066/v1/realtime?model=a%2Fb&mode=audio",
+        ),
+        (
+            Minicpm,
+            "https://relay/p/realtime?custom=1",
+            true,
+            "wss://relay/p/realtime?custom=1",
+        ),
+        (
+            Minicpm,
+            "https://relay/backend",
+            false,
+            "wss://relay/backend",
+        ),
+    ] {
+        assert_eq!(endpoint(base, protocol, "a/b", screen).unwrap(), want);
+    }
+}
+
+#[test]
+fn realtime_authentication_respects_anonymous_connections() {
+    use RealtimeProtocol::*;
+    assert!(headers(Minicpm, Credentials::RequestHeaders(Default::default())).is_empty());
+    assert!(headers(OpenaiRealtime, Credentials::ApiKey(String::new())).is_empty());
+    assert_eq!(
+        headers(OpenaiRealtime, Credentials::ApiKey("key".into())),
+        [("authorization".into(), "Bearer key".into())]
+    );
+    assert_eq!(
+        headers(GeminiLive, Credentials::ApiKey("key".into())),
+        [("x-goog-api-key".into(), "key".into())]
+    );
+}
+
+#[tokio::test]
+async fn realtime_connects_to_the_selected_keyless_gateway() {
+    use crate::owner::settings_test_support::{Boundary, Script, mock_ai};
+    use futures_util::{SinkExt, StreamExt};
+    use maka_agent_facts::configuration::{CatalogMutationResult, RemoveCatalogConnectionInput};
+    use maka_model::duplex::{ActivityHint, adapter};
+    use serde_json::{Value, json};
+    use tokio_tungstenite::tungstenite::{Message, handshake::server::Request};
+
+    let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async { None }).await;
+    let fx = Boundary::open(mock, true).await;
+    for protocol in [RealtimeProtocol::GeminiLive, RealtimeProtocol::OpenaiLive] {
+        assert!(candidates(&fx.owner, protocol).await.unwrap().is_empty());
+    }
+    let relays = candidates(&fx.owner, RealtimeProtocol::OpenaiRealtime)
+        .await
+        .unwrap();
+    assert_eq!(relays[0].basis.connection_id, fx.connection_id);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!(
+        "http://{}/gateway/v1?tenant=test",
+        listener.local_addr().unwrap()
+    );
+    let revision = fx.config.connection_summaries().await.unwrap().revision;
+    let create = serde_json::from_value(json!({
+        "expectedCatalogRevision": revision,
+        "connection": {
+            "slug": "omni", "name": "Omni", "enabled": true, "enabledModelIds": [],
+            "provider": {
+                "scope": "profile", "name": "localai",
+                "packageId": "maka.providers", "entryId": "maka.providers"
+            },
+            "configuration": {"baseUrl": base}
+        }
+    }))
+    .unwrap();
+    let CatalogMutationResult::Committed {
+        connection: Some(basis),
+        ..
+    } = fx.config.create_connection(create).await.unwrap()
+    else {
+        panic!("gateway not created")
+    };
+    let config: RealtimeStart = serde_json::from_value(json!({
+        "connectionId":basis.connection_id,"backend":"openai_realtime","screen":false,"test":true
+    }))
+    .unwrap();
+    let setup = || Setup {
+        interrupt: Default::default(),
+        model: config.backend.default_model().into(),
+        system: "test".into(),
+        tools: vec![],
+        bootstrap: Default::default(),
+    };
+    let (input, rx) = mpsc::channel(1);
+    let (tx, mut events) = mpsc::channel(1);
+    let client = run(
+        &fx.owner,
+        &config,
+        adapter(config.backend, false),
+        setup(),
+        rx,
+        tx,
+        Default::default(),
+    );
+    let gateway = async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_hdr_async(tcp, |req: &Request, reply| {
+            assert_eq!(
+                req.uri().to_string(),
+                "/gateway/v1/realtime?tenant=test&model=gpt-realtime"
+            );
+            assert!(!req.headers().contains_key("authorization"));
+            assert!(!req.headers().contains_key("x-goog-api-key"));
+            Ok(reply)
+        })
+        .await
+        .unwrap();
+        let frame = ws.next().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(frame.to_text().unwrap()).unwrap()["type"],
+            "session.update"
+        );
+        ws.send(Message::text(r#"{"type":"session.updated"}"#))
+            .await
+            .unwrap();
+        assert_eq!(
+            events.recv().await,
+            Some(Event::ActivityHint(ActivityHint::Ready))
+        );
+        input.send(Input::Close).await.unwrap();
+        assert_eq!(events.recv().await, None);
+        Ok::<_, String>(())
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::try_join!(client, gateway)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    fx.config
+        .remove_connection(RemoveCatalogConnectionInput { expected: basis })
+        .await
+        .unwrap();
+    let remaining = candidates(&fx.owner, config.backend).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].basis.connection_id, fx.connection_id);
+    let stale = run(
+        &fx.owner,
+        &config,
+        adapter(config.backend, false),
+        setup(),
+        mpsc::channel(1).1,
+        mpsc::channel(1).0,
+        Default::default(),
+    )
+    .await;
+    assert_eq!(stale.unwrap_err(), "Choose a model connection");
+    fx.shutdown().await;
 }

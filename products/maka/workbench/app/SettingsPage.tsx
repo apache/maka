@@ -1016,12 +1016,14 @@ export function SettingsSelect(props: {
   preview?: JSX.Element;
   /** Drawn before each choice in the menu. */
   choicePreview?(value: string): JSX.Element;
+  detailBelowLabel?: boolean;
   trailing?: JSX.Element;
   flush?: boolean;
   onOpen?(): void;
   change(value: string): void;
 }) {
   const current = () => props.choices.find((choice) => choice.value === props.value);
+  const description = () => (props.detailBelowLabel ? current()?.detail : props.description);
   return (
     <View
       style={
@@ -1037,7 +1039,7 @@ export function SettingsSelect(props: {
         <Text style={{ ...labelStyle, color: useResolvedTheme().surfaces.group.foregrounds.text }}>
           {props.label}
         </Text>
-        <If when={props.description}>
+        <If when={description()}>
           <Text
             class={prettyTextClass}
             style={{
@@ -1045,7 +1047,7 @@ export function SettingsSelect(props: {
               color: useResolvedTheme().surfaces.group.foregrounds.muted,
             }}
           >
-            {props.description}
+            {description()}
           </Text>
         </If>
       </View>
@@ -1064,13 +1066,14 @@ export function SettingsSelect(props: {
         }}
         accessibilityLabel={props.label}
         disabled={props.disabled}
+        cover={props.detailBelowLabel ? false : undefined}
         offset={4}
         margin={8}
         align="end"
         {...dropdownMotionConfig(useResolvedTheme(), 'bottom', 'end')}
         popupStyle={{
           ...themeFloatingStyle(),
-          minWidth: 200,
+          minWidth: props.detailBelowLabel ? Math.min(440, windowSize().width - 16) : 200,
           maxHeight: Math.min(360, Math.max(0, windowSize().height - 16)),
         }}
         renderGroup={(group) => (
@@ -1122,7 +1125,7 @@ export function SettingsSelect(props: {
             >
               {current()?.title ?? props.placeholder ?? ''}
             </Text>
-            <If when={current()?.detail}>
+            <If when={!props.detailBelowLabel && current()?.detail}>
               <Text
                 style={[
                   {
@@ -1159,14 +1162,14 @@ export function SettingsSelect(props: {
               >
                 {item.title}
               </Text>
-              <If when={(item as SettingsChoice).detail}>
+              <If when={props.choices[item.index]?.detail}>
                 <Text
                   style={{
                     ...detailTextStyle,
                     color: useResolvedTheme().surfaces.floating.foregrounds.muted,
                   }}
                 >
-                  {(item as SettingsChoice).detail}
+                  {props.choices[item.index]?.detail}
                 </Text>
               </If>
             </View>

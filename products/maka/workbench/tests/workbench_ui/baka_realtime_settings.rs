@@ -48,13 +48,15 @@ impl BakaRealtimeSettingsHost {
         "test-baka-realtime:".into()
     }
 
-    pub async fn probe_realtime(this: Instance<Self>, _input: Value) -> Result<Value, String> {
-        drop(this);
-        Ok(json!({"latencyMs": 18, "vision":true}))
-    }
-
     pub fn query(&self, endpoint: String, method: String, input: Value) -> Value {
         assert_eq!(endpoint, "agent");
+        if method == "realtimeConnections" {
+            return match input["backend"].as_str().unwrap() {
+                "minicpm" => json!([{"connectionId":"local","name":"ModelBest"}]),
+                "openai_realtime" => json!([{"connectionId":"gateway","name":"Omni Gateway"}]),
+                _ => json!([]),
+            };
+        }
         if method == "bakaOutbox" {
             assert_eq!(input, json!({"limit":0}));
             return json!({"activeSessionId":self.session["id"]});
@@ -80,9 +82,10 @@ impl BakaRealtimeSettingsHost {
 
     pub fn realtime_capabilities(&self) -> Value {
         json!({
-            "mini": { "vision": true, "tools": true },
-            "openai": { "vision": false, "tools": true },
-            "gemini": { "vision": true, "tools": true },
+            "minicpm": { "vision": true, "tools": true, "defaultModel":"MiniCPM-o-5.5" },
+            "openai_live": { "vision": false, "tools": false, "defaultModel":"gpt-live-1.2" },
+            "openai_realtime": { "vision": false, "tools": true, "defaultModel":"gpt-realtime" },
+            "gemini_live": { "vision": true, "tools": true, "defaultModel":"gemini-live-duplex-1" },
         })
     }
 }
@@ -263,7 +266,7 @@ fn recording_intercepts_registered_global_hotkeys_and_restores_dispatch_after_ex
 fn desktop_control_uses_baka_metadata_even_with_an_external_backend() {
     let mut app = baka_realtime_settings_app();
     app.wait_for("text:Quick typing").unwrap();
-    app.press("text:Full duplex").unwrap();
+    app.press("text:Live interaction").unwrap();
     let screen = "role:switch[Allow screen access during live calls]";
     let desktop = "role:switch[Allow desktop control during live calls]";
     app.wait_for("text:Turn on screen access first.").unwrap();
@@ -293,4 +296,25 @@ fn desktop_control_uses_baka_metadata_even_with_an_external_backend() {
         app.screen().accessibility_state(desktop).unwrap().checked,
         Some(nsh_core::Checked::False)
     );
+}
+
+#[test]
+fn protocol_selection_lists_connections_without_probing() {
+    let mut app = baka_realtime_settings_app();
+    app.wait_for("text:Quick typing").unwrap();
+    app.press("text:Live interaction").unwrap();
+    app.wait_for("text:ModelBest").unwrap();
+    app.press("text:MiniCPM-o").unwrap();
+    app.wait_for("text:gpt-realtime · OpenAI Realtime-compatible servers")
+        .unwrap();
+    app.press("text:OpenAI Realtime").unwrap();
+    app.wait_for("text:Omni Gateway").unwrap();
+    app.wait_for("text:Not tested").unwrap();
+    app.wait_for_gone("text:Gemini Live", std::time::Duration::from_secs(2))
+        .unwrap();
+    app.press("text:OpenAI Realtime").unwrap();
+    app.press("text:Gemini Live").unwrap();
+    app.wait_for("text:No matching connections.").unwrap();
+    app.press("text:Add a connection").unwrap();
+    app.wait_for("text:connections opened").unwrap();
 }

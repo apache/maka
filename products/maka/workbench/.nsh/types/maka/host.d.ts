@@ -635,7 +635,6 @@ export declare class ApplicationHost {
   stopRealtime(): Promise<void>;
   muteRealtime(muted: boolean): void;
   nextRealtime(): Promise<unknown>;
-  probeRealtime(input: unknown): Promise<unknown>;
   legacyDictationKey(): boolean;
   messageDictation(): MessageDictation;
   openLocalPath(path: string): Promise<void>;

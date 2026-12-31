@@ -6607,7 +6607,7 @@ mod prompt_tests {
         let (call, setup) = driver::open(
             &fx.owner,
             &request,
-            "openai".into(),
+            "openai_live".into(),
             "live".into(),
             false,
             Default::default(),
@@ -6633,9 +6633,17 @@ mod prompt_tests {
         drop(tx);
         let (input, _output) = mpsc::channel(8);
         let started = maka_agent_facts::durable::UnixMillis(now() as i64 - 800);
-        driver::drive(call, &request, events, input, watch::channel(0).1, started)
-            .await
-            .unwrap();
+        driver::drive(
+            call,
+            &request,
+            events,
+            input,
+            watch::channel(0).1,
+            started,
+            live.capabilities().context,
+        )
+        .await
+        .unwrap();
         tokio::time::timeout(Duration::from_secs(20), async {
             script.wait_for("帮我查一下").await;
             fx.wait_idle(&session).await;

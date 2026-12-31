@@ -22,9 +22,7 @@ mod screen;
 
 use maka_audio_duplex::{FRAME_SAMPLES, Frame, SAMPLE_RATE, Subscription};
 use maka_computer_use::desktop::PhysicalStopMonitor;
-use maka_model::duplex::{
-    Audio, Context, ContextSupport, Input, Media, RealtimeCapabilities, Vision,
-};
+use maka_model::duplex::{Audio, Context, Input, Media, RealtimeCapabilities, Vision};
 use maka_workbench::bindings::DeviceSession;
 use playback::PlaybackQueue;
 use screen::Screen;
@@ -212,7 +210,7 @@ impl Capture {
         if let Some(media) = self.encode(frame, caps, screen)? {
             send(input, Input::Media(media))?;
         }
-        if caps.context == ContextSupport::Delegation && was_speaking && !self.speaking() {
+        if caps.user_endpoint && was_speaking && !self.speaking() {
             send(
                 input,
                 Input::Context(Context::UserEndpoint {

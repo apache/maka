@@ -149,7 +149,7 @@ pub(in crate::owner) async fn fixture() -> (Boundary, String, mpsc::UnboundedRec
     let (call, setup) = driver::open(
         &fx.owner,
         &request,
-        "mini".into(),
+        "minicpm".into(),
         "live".into(),
         true,
         Default::default(),
@@ -243,7 +243,7 @@ async fn realtime_desktop_follows_baka_access_when_switching_to_an_external_cli(
         driver::open(
             &fx.owner,
             &request,
-            "mini".into(),
+            "minicpm".into(),
             "live".into(),
             true,
             Default::default(),
@@ -293,7 +293,12 @@ async fn realtime_desktop_follows_baka_access_when_switching_to_an_external_cli(
 async fn realtime_desktop_requires_screen_and_settles_one_host_call_per_provider_id() {
     let (fx, _, mut calls) = fixture().await;
     let request = fx.request();
-    for (backend, screen) in [("mini", false), ("gemini", false), ("openai", true)] {
+    for (backend, screen) in [
+        ("minicpm", false),
+        ("gemini_live", false),
+        ("openai_live", true),
+        ("openai_realtime", true),
+    ] {
         let (mut call, setup) = driver::open(
             &fx.owner,
             &request,
@@ -312,7 +317,7 @@ async fn realtime_desktop_requires_screen_and_settles_one_host_call_per_provider
     let (call, setup) = driver::open(
         &fx.owner,
         &request,
-        "mini".into(),
+        "minicpm".into(),
         "live".into(),
         true,
         Default::default(),
@@ -356,6 +361,7 @@ async fn realtime_desktop_requires_screen_and_settles_one_host_call_per_provider
         input,
         watch::channel(0).1,
         UnixMillis(0),
+        mini.capabilities().context,
     )
     .await
     .unwrap();
@@ -363,7 +369,7 @@ async fn realtime_desktop_requires_screen_and_settles_one_host_call_per_provider
         panic!()
     };
     let frame = mini.append_context(result).unwrap().send.remove(0);
-    assert_eq!(frame["type"], "tool_result");
+    assert_eq!(frame["type"], "input.tool_result");
     assert_eq!(frame["tool_call_id"], "window-list");
     let text = frame["content"].as_str().unwrap();
     let value: Value = serde_json::from_str(text).unwrap_or_else(|_| panic!("{text}"));
@@ -391,7 +397,7 @@ async fn realtime_desktop_interrupt_reaches_running_host_and_gemini() {
     let (call, setup) = driver::open(
         &fx.owner,
         &request,
-        "gemini".into(),
+        "gemini_live".into(),
         "live".into(),
         true,
         esc.clone(),
@@ -422,7 +428,15 @@ async fn realtime_desktop_interrupt_reaches_running_host_and_gemini() {
         .unwrap();
     drop(tx);
     let (input, mut output) = mpsc::channel(1);
-    let drive = driver::drive(call, &request, events, input, interrupt, UnixMillis(0));
+    let drive = driver::drive(
+        call,
+        &request,
+        events,
+        input,
+        interrupt,
+        UnixMillis(0),
+        duplex::ContextSupport::ToolResultOnly,
+    );
     let interrupt = async {
         let (received, stop, _) = calls.recv().await.unwrap();
         assert_eq!(received, args);
@@ -456,7 +470,7 @@ async fn realtime_desktop_retains_target_between_batches_and_honors_host_denial(
     let (mut call, _) = driver::open(
         &fx.owner,
         &request,
-        "gemini".into(),
+        "gemini_live".into(),
         "live".into(),
         true,
         Default::default(),
@@ -505,7 +519,7 @@ async fn realtime_escape_cancels_the_whole_queued_unit_but_not_new_desktop_calls
     let (call, setup) = driver::open(
         &fx.owner,
         &request,
-        "mini".into(),
+        "minicpm".into(),
         "live".into(),
         true,
         esc.clone(),
@@ -540,7 +554,15 @@ async fn realtime_escape_cancels_the_whole_queued_unit_but_not_new_desktop_calls
             ("queued", json!({"op":"windows"})),
         ],
     );
-    let drive = driver::drive(call, &request, events, input, interrupt, UnixMillis(0));
+    let drive = driver::drive(
+        call,
+        &request,
+        events,
+        input,
+        interrupt,
+        UnixMillis(0),
+        duplex::ContextSupport::StandaloneEvent,
+    );
     let user = async {
         let (args, stopped, _) = calls.recv().await.unwrap();
         assert_eq!(args["steps"][0]["op"], "press");

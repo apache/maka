@@ -2851,6 +2851,10 @@ pub fn contract() -> Contract {
                     method::<BakaOutboxRead, BakaOutbox>(MethodMode::Query),
                 ),
                 (
+                    "realtimeConnections".into(),
+                    method::<RealtimeConnections, Vec<RealtimeConnection>>(MethodMode::Query),
+                ),
+                (
                     "realtimeCall".into(),
                     method::<RealtimeStart, RealtimeUpdate>(MethodMode::Subscription),
                 ),

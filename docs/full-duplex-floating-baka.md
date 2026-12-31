@@ -27,7 +27,7 @@ Full-Duplex Floating Baka extends **Baka** (Maka's persistent personal coordinat
 
 The architecture enforces three non-negotiable invariants:
 
-1. **One Baka identity across all surfaces and backends**: Ending a voice call never stops background workers, closing the floating panel preserves conversation state, and switching the realtime backend between local MiniCPM-o 5.5, OpenAI Realtime, and Gemini Live keeps the exact same Baka persona, memory, work items, and durable history.
+1. **One Baka identity across all surfaces and backends**: Ending a voice call never stops background workers, closing the floating panel preserves conversation state, and switching the realtime backend between MiniCPM-o, OpenAI Live, OpenAI Realtime, and Gemini Live keeps the exact same Baka persona, memory, work items, and durable history.
 2. **Two clock loops, one source of truth**: The real-time media loop runs separately from the durable, idempotent orchestration loop (seconds to hours). Local audio capture/playout and barge-in interruption respond at 20 ms frame granularity, while upstream media follows each backend's cadence (1 s audio units on MiniCPM-o 5.5, 500 ms underlying screen capture throttled to 1 s realtime JPEG encoding). All durable state, tool authorization, approval records, and conversation history remain owned exclusively by the existing Baka Session in `plugins/agent`.
 3. **Zero intrusion and zero extra model configuration**: The floating overlay does not steal keyboard focus by default, lets pointer events pass through inactive regions, excludes itself from continuous screen capture to prevent visual self-excitation feedback loops (where a vision model captures and reacts to Baka's own overlay UI), respects user-dragged coordinates unconditionally, and requires no separate summary model configuration.
 
@@ -107,16 +107,16 @@ All realtime backends implement `RealtimeModelAdapter` in `plugins/agent/model/s
 - **Outputs (`Event`)**: `BakaAudio { bytes, output }`, `StopAudio`, `Transcript(TranscriptEvent::Updated | Finalized)`, `Action(ActionRequest::ToolCall | Delegation)`, `ActivityHint(Ready | Status | Rejected | AwaitPlayout | UnitStarted)`, and `Closed(String)`.
 - **Structured capabilities (`RealtimeCapabilities`)**: Declares `input_hz`, `output_hz`, `encoding` (`Audio::Float32 | Pcm16`), `unit_samples`, `vision` (`RequiredJpegPerUnit | OptionalJpeg | None`), `context` (`StandaloneEvent | Delegation | ToolResultOnly`), and `silence_interval`.
 
-### Three Backend Adapters
+### Four duplex protocols
 
-| Dimension | Local MiniCPM-o 5.5 Function Calling (`mini` / `MiniCPM-o5.5`) | OpenAI Realtime (`openai` / `gpt-live-1.2`) | Gemini Live (`gemini` / `gemini-live-duplex-1`) |
-| :--- | :--- | :--- | :--- |
-| **Adapter file** | `plugins/agent/model/src/duplex/minicpm_omni_fc.rs` | `plugins/agent/model/src/duplex/openai_live.rs` | `plugins/agent/model/src/duplex/gemini_live.rs` |
-| **Endpoint** | Loopback-only WebSocket (default `ws://127.0.0.1:19095/backend`, credentials/fragments rejected) | `wss://api.openai.com/v1/live/sessions` (reuses OpenAI credentials) | `wss://generativelanguage.googleapis.com/v1beta/interactions/live` (reuses Gemini credentials) |
-| **Audio I/O** | 16 kHz Float32 in (1 s / 16,000-sample units), 24 kHz out | 24 kHz PCM16 in/out | 16 kHz PCM16 in, 24 kHz PCM16 out |
-| **Vision** | `RequiredJpegPerUnit` (omni mode) or `None` (audio mode) | `None` | `OptionalJpeg` |
-| **Context & action mode** | `ContextSupport::StandaloneEvent`, native `ToolCall` | `ContextSupport::Delegation`, time-anchored `Delegation` + `Thinking`/`Commentary` | `ContextSupport::ToolResultOnly`, native `ToolCall` |
-| **Playout & finalization** | Unit-level playout confirmation (`Output::Fc { generation, unit }`); defers side-effecting calls until unit commit | Stream-level confirmation (`Output::Stream`); multi-turn `UserEndpoint` finalization on continuous input clock | Stream-level confirmation + `100 ms` `silence_interval` keep-clock; no fake user turns when no tool is pending |
+| Protocol | Default model | Relative path | Audio in and out | Vision | Actions |
+| --- | --- | --- | --- | --- | --- |
+| OpenAI Live (`openai_live`) | `gpt-live-1.2` | `/live/sessions` | PCM16 24 kHz | None | `session.start`, `delegation` |
+| OpenAI Realtime (`openai_realtime`) | `gpt-realtime` | `/realtime?model=…` | PCM16 24 kHz | None | `session.update`, `function_call_output` |
+| Gemini Live (`gemini_live`) | `gemini-live-duplex-1` | `/interactions/live` | PCM16 16 / 24 kHz | `OptionalJpeg` | `ToolResultOnly` |
+| MiniCPM-o (`minicpm`) | `MiniCPM-o-5.5` | `/backend`, `/v1/realtime?model=…&mode=…` | Float32 16 / 24 kHz | `omni` / `audio` | `input.standalone_event`, `input.tool_result` |
+
+OpenAI Realtime uses server VAD to commit audio and generate replies. When the server disables turn detection, local `UserEndpoint` commits audio and requests a response. GA and Beta audio share playout confirmation and cancellation.
 
 ### Multi-Turn `UserEndpoint` Finalization on OpenAI Live
 
@@ -137,13 +137,13 @@ The following three server-side capabilities are integration requirements for th
 Interim recognition captions (`TranscriptEvent::Updated`) stay transient in memory (forwarded through the Host to the client for live subtitles) and are never written to SQLite. Only finalized utterances cross into Host persistence as `CallUtterance { call_id, sequence, occurred_at, speaker, text, interrupted, outbox_ref }`:
 
 - **User side**: Finalized at turn endpoints (`UserEndpoint` or provider finalization).
-- **Baka side**: Finalized strictly against real loudspeaker playout (`Played::Complete` or `Played::Interrupted { aligned_prefix }`). On MiniCPM-o 5.5 and OpenAI Live, mid-utterance interruption persists only the provably played prefix with `interrupted = true`, avoiding speculative character slicing from raw sample counts. On Gemini Live, an interrupted Baka utterance is discarded rather than persisted as `interrupted = true`.
+- **Baka side**: Finalized strictly against real loudspeaker playout (`Played::Complete` or `Played::Interrupted { aligned_prefix }`). On MiniCPM-o 5.5 and OpenAI Live, mid-utterance interruption persists only the provably played prefix with `interrupted = true`, avoiding speculative character slicing from raw sample counts. On Gemini Live and OpenAI Realtime, an interrupted Baka utterance is discarded rather than persisted as `interrupted = true`.
 - **Occurrence vs commit ordering**: When a backend provides `start_ms` (OpenAI Live), `occurred_at` is anchored to call start plus `start_ms`; for MiniCPM-o 5.5 and Gemini Live (`start_ms` is `None`), `occurred_at` uses the Host finalization timestamp. In all cases, `sequence` records Host commit order, preventing out-of-order corruption when a fast tool settles before a final transcript arrives.
 
 ### Dual-Side Prefix Cache Preservation
 
 - **Baka main session (Model and external Executor)**: System prompt and tool definitions stay stable across turns, while memory snapshots refresh at context compaction boundaries as well as on backend switches, memory expiration, or policy changes. Finalized `CallUtterance` facts and tool settlements append monotonically to the active Run. `DelegateToMainModel` queues work serially inside the **same** Baka Session (never spawning a detached temporary conversation), keeping the main model or external executor prefix cache warm. In the main conversation stream (`plugins/agent/conversations/ui/Conversation.tsx`), each non-empty call (`utterance_count > 0`) collapses into a single inline `VoiceCallCard` (`products/maka/workbench/app/VoiceCallCard.tsx`) without advancing the unread `readThrough` watermark.
-- **Local MiniCPM-o 5.5**: `session.init` carries only the stable system prompt and fixed-order `system.tools`; dynamic context and background worker updates append after `session.created` via `standalone_event`.
+- **Local MiniCPM-o 5.5**: `session.init` carries only the stable system prompt and fixed-order `system.tools`; dynamic context and background worker updates append after `session.created` via `input.standalone_event`.
 
 ### Three-Tier Context Projection (L0 / L1 / L2) and `LiveDigestCache`
 
@@ -166,7 +166,7 @@ The two voice actions in `voice_actions(&provider)` are:
 
 - `DelegateToMainModel`: Queues complex orchestration, desktop manipulation, or targeted worker control in the same Baka Session so the realtime voice loop stays non-blocking.
 - `RespondBakaChoice`: Resolves an open choice card directly by voice, **subject to a strict anti-self-approval invariant**:
-  1. It is offered only to backends with reliable user transcripts (explicitly omitted for `mini`).
+  1. It is offered only to backends with reliable user transcripts (explicitly omitted for `minicpm`).
   2. `VoiceChoice.utterance_id` is hidden from the model JSON schema (`#[schemars(skip)]`).
   3. In `plugins/agent/native/src/owner/realtime/driver.rs`, any model-supplied `utteranceId` field is rejected with `unexpected_utterance_id`. Instead, the Host driver injects the `FactId` of the latest committed `CallSpeaker::User` utterance, and `plugins/agent/native/src/owner/baka/choices.rs` validates that evidence before committing the choice.
 - Direct Baka tools in the realtime catalog execute through the call's cancellation token, so a foreground `Interrupt` cancels only the in-flight foreground tool.
@@ -232,13 +232,9 @@ When an overlay request is active (`request() !== null`) and dictation is not ru
 
 `products/maka/workbench/app/BakaRealtimeSettings.tsx` and `bakaRealtime.ts` consolidate all configuration into a single settings section (`Baka realtime`), persisted locally under `maka.baka.realtime`:
 
-- **Mode switch**: `Desktop overlay only` (typing and hold-to-talk dictation) vs `Full duplex`.
-- **Backend presets**:
-  - `Local MiniCPM-o 5.5`: Default `http://127.0.0.1:19095`, probes live status (`Online`, `Warmed up`, `omni` or `audio` mode).
-  - `OpenAI Realtime`: Reuses configured OpenAI credentials.
-  - `Gemini Live`: Reuses configured Gemini credentials.
-  - Each preset displays factual capability badges (`Voice`, `See screen`, `Use tools`) from `host.realtimeCapabilities()` and offers one-click `Test connection and microphone` (runs a real `RealtimeStart { test: true }` handshake plus live microphone level readout).
-- **Screen permission & shortcuts**: Explicit `Allow screen access during live calls` toggle (noting automatic Baka overlay exclusion), read-only display of the fixed `Quick typing` shortcut (`mod+alt+shift+b` / `⌘⌥⇧B`), and custom shortcut recorders with conflict detection for `Hold to talk` and `Toggle live call`.
+- **Mode switch**: `Desktop overlay only` (typing and hold-to-talk dictation) vs `Live interaction`.
+- All four protocols share a connection picker and model ID field. The `realtimeConnections` query lists matching connections. Connections owns the endpoint, credentials and proxy. Only an explicit connection test opens a test socket and shows latency and microphone levels.
+- Enable screen access to make desktop control available, subject to the Baka conversation's permissions. Esc interrupts the current action. Quick typing, hold to talk and toggle live call have editable shortcuts with conflict detection.
 
 ### Main-Window `VoiceCallCard`
 
@@ -254,6 +250,6 @@ When an overlay request is active (`request() !== null`) and dictation is not ru
 | **Desktop realtime device runner** | `products/maka/desktop-shell/src/realtime.rs`, `realtime/{playback,screen}.rs`, `products/maka/workbench/src/bindings/realtime.rs` |
 | **Host contracts & durable facts** | `plugins/agent/api/src/contract.rs`, `contract/baka.rs`, `plugins/agent/facts/src/{duplex,durable}.rs`, `plugins/agent/state/migrations/0127_realtime_calls.sql` |
 | **Host realtime orchestration & context** | `plugins/agent/native/src/owner/realtime.rs`, `realtime/{connection,context,driver,stream}.rs`, `owner/baka.rs`, `owner/baka/choices.rs`, `owner/send.rs` |
-| **Protocol adapters** | `plugins/agent/model/src/duplex/{mod,minicpm_omni_fc,openai_live,gemini_live}.rs` |
+| **Protocol adapters** | `plugins/agent/model/src/duplex/{mod,minicpm_omni_fc,openai_live,openai_realtime,gemini_live}.rs` |
 | **Fused glass overlay & `voice_relay`** | `products/maka/workbench/app/floating/{BakaCapsuleWindow,BakaFloatingPanel,FloatingOutbox,RelayBar}.tsx`, `floating/{FloatingOverlayController,voiceRelay,relayJournal,watchFloating,windowBounds}.ts` |
 | **Capsule, settings & call card** | `products/maka/workbench/app/{BakaCapsule,BakaRealtimeSettings,VoiceCallCard}.tsx`, `app/bakaRealtime.ts`, `plugins/agent/conversations/ui/{Conversation,SessionSurface}.tsx` |

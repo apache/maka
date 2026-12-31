@@ -28,6 +28,16 @@ pub mod image_generation;
 mod metadata;
 mod usage;
 pub use facts::AudioTranscriptionProtocol;
+
+pub fn supports_realtime(
+    provider: &maka_agent_facts::provider::Identity,
+    protocol: maka_agent_facts::duplex::RealtimeProtocol,
+) -> bool {
+    provider.package_id == api::ID
+        && facts::provider_facts(&provider.name)
+            .is_ok_and(|p| !p.retired && p.realtime.contains(&protocol))
+}
+
 pub use metadata::{model_metadata, model_request};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
