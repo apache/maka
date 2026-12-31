@@ -481,13 +481,17 @@ export function workItemTooltip(input: {
   clipped: boolean;
   hasComputers: boolean;
   preview?: string;
+  mode?: WorkItem['mode'];
+  manualLabel?: string;
 }): string | undefined {
-  const preview = distinctWorkItemPreview(input.title, input.preview);
-  if (!preview || preview === input.rowTitle.trim()) {
-    return input.clipped ? input.rowTitle : undefined;
-  }
-  const titleText = input.clipped || input.hasComputers ? input.rowTitle : undefined;
-  return titleText ? `${titleText}\n${preview}` : preview;
+  const distinct = distinctWorkItemPreview(input.title, input.preview);
+  const preview = distinct && distinct !== input.rowTitle.trim() ? distinct : undefined;
+  const modeLabel = input.mode === 'direct' ? input.manualLabel?.trim() || undefined : undefined;
+  const detail = [modeLabel, preview].filter(Boolean).join(' · ') || undefined;
+  if (!detail) return input.clipped ? input.rowTitle : undefined;
+  const titleText =
+    input.clipped || (Boolean(preview) && input.hasComputers) ? input.rowTitle : undefined;
+  return titleText ? `${titleText}\n${detail}` : detail;
 }
 
 type Snapshot = Output<'agent', 'bakaWorkItems'>;

@@ -3848,13 +3848,17 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             const current = session();
                             if (!current) return undefined;
                             const parentLabel = creatorTitle();
+                            const ref = entry()?.ref;
+                            const workItem = ref?.kind === 'agent' ? work?.itemFor(ref) : undefined;
                             const about = isMirrored()
                               ? tr('Offline mirror · Read only')
-                              : managed()
-                                ? tr('Managed by {name}', { name: bakaName() })
-                                : parentLabel
-                                  ? tr('From {title}', { title: parentLabel })
-                                  : branch();
+                              : workItem?.mode === 'direct'
+                                ? tr('Manual')
+                                : workItem?.mode === 'delegated'
+                                  ? tr('Managed by {name}', { name: bakaName() })
+                                  : parentLabel
+                                    ? tr('From {title}', { title: parentLabel })
+                                    : branch();
                             const when = formatSidebarRelativeTime(
                               current.updatedAt,
                               Date.now(),

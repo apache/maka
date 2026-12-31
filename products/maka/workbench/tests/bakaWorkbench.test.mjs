@@ -670,6 +670,75 @@ test('workItemPreview picks the highest-priority non-empty member preview and no
     }),
     undefined,
   );
+  assert.equal(
+    workItemTooltip({
+      title: 'Build package',
+      rowTitle: 'Build package',
+      clipped: false,
+      hasComputers: false,
+      mode: 'delegated',
+      manualLabel: 'Manual',
+    }),
+    undefined,
+  );
+  assert.equal(
+    workItemTooltip({
+      title: 'Build package',
+      rowTitle: 'Build package',
+      clipped: false,
+      hasComputers: false,
+      mode: 'direct',
+      manualLabel: 'Manual',
+    }),
+    'Manual',
+  );
+  assert.equal(
+    workItemTooltip({
+      title: 'Build package',
+      rowTitle: 'Build package',
+      clipped: true,
+      hasComputers: false,
+      mode: 'direct',
+      manualLabel: 'Manual',
+    }),
+    'Build package\nManual',
+  );
+  assert.equal(
+    workItemTooltip({
+      title: 'Build package',
+      rowTitle: 'Build package',
+      clipped: false,
+      hasComputers: false,
+      preview: 'Running cargo test',
+      mode: 'direct',
+      manualLabel: 'Manual',
+    }),
+    'Manual · Running cargo test',
+  );
+  assert.equal(
+    workItemTooltip({
+      title: 'Build package',
+      rowTitle: 'Build package on Studio',
+      clipped: false,
+      hasComputers: true,
+      preview: 'Running cargo test',
+      mode: 'direct',
+      manualLabel: 'Manual',
+    }),
+    'Build package on Studio\nManual · Running cargo test',
+  );
+  assert.equal(
+    workItemTooltip({
+      title: 'Build package',
+      rowTitle: 'Build package on Studio',
+      clipped: false,
+      hasComputers: true,
+      preview: 'Running cargo test',
+      mode: 'delegated',
+      manualLabel: 'Manual',
+    }),
+    'Build package on Studio\nRunning cargo test',
+  );
 });
 
 test('switching away keeps only ready runtimes on their original live admission', () => {

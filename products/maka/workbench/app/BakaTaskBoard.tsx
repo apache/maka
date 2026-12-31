@@ -253,6 +253,8 @@ function TaskRow(props: {
                 clipped: clipped() || (Boolean(computers()) && computerClipped()),
                 hasComputers: Boolean(computers()),
                 preview: preview(),
+                mode: hasActiveMember() ? item().mode : undefined,
+                manualLabel: tr('Manual'),
               }),
             props.compact ? 'right' : undefined,
           )}
@@ -333,8 +335,17 @@ function TaskRow(props: {
               {String(item().members.length)}
             </Text>
           </If>
-          <If when={!props.compact && hasActiveMember() && item().mode === 'direct'}>
-            <Text style={{ fontSize: fontSizes.small, color: C.secondary }}>{tr('Manual')}</Text>
+          <If when={hasActiveMember() && item().mode === 'direct'}>
+            <Text
+              style={{
+                ...singleLineText,
+                fontSize: props.compact ? fontSizes.caption : fontSizes.small,
+                color: C.secondary,
+                flexShrink: 0,
+              }}
+            >
+              {tr('Manual')}
+            </Text>
           </If>
           <If when={!props.compact && item().mutedNeedsYou}>
             <Text style={{ fontSize: fontSizes.small, color: C.muted }}>{tr('Muted')}</Text>
