@@ -425,7 +425,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const listDockWidth = signal<number | null>(null);
   const sectionsHeight = signal<number | null>(null);
   const browserVisible = () => props.visible?.() ?? true;
-  const sidebarWork = work ? createSidebarWorkSection(work, hovered, browserVisible) : null;
+  const sidebarWork = work ? createSidebarWorkSection(work, browserVisible) : null;
   const unreadSummary = computed<UnreadSummary>(() => {
     if (props.unread) return props.unread();
     return collectUnread(
@@ -1795,10 +1795,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   );
   const sectionHeights = () => sections().heights;
   const leaveSidebar = () => {
-    const fresh = untracked(() => fitSections(sidebarSectionLayout()));
     const held = untracked(sectionHeights);
-    if (fresh.tasks !== held.tasks || fresh.rooms !== held.rooms) animateDisclosure();
     hovered.set(false);
+    const fresh = untracked(() => fitSections(sidebarSectionLayout()));
+    if (fresh.tasks !== held.tasks || fresh.rooms !== held.rooms) animateDisclosure();
   };
   const chatsHeader = () => (
     <View style={{ flexShrink: 0 }}>

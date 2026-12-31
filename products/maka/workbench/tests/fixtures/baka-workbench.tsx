@@ -250,6 +250,13 @@ function Fixture() {
     items = [...items.filter((item) => item.id !== remote.id), remote];
     notify({ sessionId: 'baka-root', items });
   });
+  nshHost.on('finish-task', (id: unknown) => {
+    const target = String(id);
+    items = items.map((item) =>
+      item.id === target ? { ...item, bucket: 'done', statusOverride: null } : item,
+    );
+    notify({ sessionId: 'baka-root', items });
+  });
   nshHost.on('work-finished', () => {
     items = items.map((item) => ({ ...item, bucket: 'done', statusOverride: null }));
     notify({ sessionId: 'baka-root', items });

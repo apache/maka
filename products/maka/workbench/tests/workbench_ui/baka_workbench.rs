@@ -568,29 +568,40 @@ fn task_board_sections_collapse_and_expand_independently() {
 }
 
 #[test]
-fn sidebar_running_tasks_fold_past_two_and_wait_for_the_pointer_to_leave() {
+fn sidebar_running_tasks_fold_past_two_and_tighten_immediately_while_hovered() {
     let mut app = workbench();
     let running_row = "id:navigation >> role:button[Build package, In progress]";
     let remote = "id:navigation >> role:button[Check build on Studio, In progress]";
     let fold = "id:navigation >> role:button[3 in progress]";
+    let height = |app: &nsh_testing::Headless, selector: &str| {
+        app.screen()
+            .layout(selector)
+            .unwrap()
+            .unwrap()
+            .bounds
+            .size
+            .height
+    };
+    let bottom = |app: &nsh_testing::Headless, selector: &str| {
+        let bounds = app.screen().layout(selector).unwrap().unwrap().bounds;
+        bounds.origin.y + bounds.size.height
+    };
 
     app.wait_for(WAITING).unwrap();
     app.wait_for(NOTES).unwrap();
     app.wait_for(running_row).unwrap();
     assert!(!app.screen().matches("id:sidebar-tasks-running").unwrap());
 
+    // Even while the pointer hovers over the sidebar, a third running task folds immediately.
     app.hover(running_row).unwrap();
     app.send_host_event("remote-task", serde_json::json!(true))
         .unwrap();
     app.wait_for("id:computer-filter-trigger").unwrap();
-    assert!(app.screen().matches(running_row).unwrap());
-    assert!(!app.screen().matches(fold).unwrap());
-
-    app.hover("id:main").unwrap();
     app.wait_for(fold).unwrap();
     app.wait_for_gone(running_row, Duration::from_secs(2))
         .unwrap();
     assert!(app.screen().matches(WAITING).unwrap());
+
     app.press(fold).unwrap();
     app.wait_for(remote).unwrap();
     app.wait_for(running_row).unwrap();
@@ -599,9 +610,70 @@ fn sidebar_running_tasks_fold_past_two_and_wait_for_the_pointer_to_leave() {
         Some(true)
     );
 
+    let top = |app: &nsh_testing::Headless, selector: &str| {
+        app.screen()
+            .layout(selector)
+            .unwrap()
+            .unwrap()
+            .bounds
+            .origin
+            .y
+    };
+    let rooms_header = "id:navigation >> role:button[Rooms]";
+
+    // Finishing a task while still hovered removes the row and tightens the card immediately without blank placeholders.
+    app.hover(running_row).unwrap();
+    let list_before = height(&app, "id:sidebar-tasks-list");
+    let card_before = height(&app, "id:sidebar-baka");
+    let section_gap_before = top(&app, rooms_header).0 - bottom(&app, "id:sidebar-baka").0;
+    app.send_host_event("finish-task", serde_json::json!("remote"))
+        .unwrap();
+    app.wait_for_gone(remote, Duration::from_secs(2)).unwrap();
+    app.wait_for_gone(fold, Duration::from_secs(2)).unwrap();
+    let list_after_one = height(&app, "id:sidebar-tasks-list");
+    let card_after_one = height(&app, "id:sidebar-baka");
+    assert!(
+        list_after_one < list_before,
+        "sidebar-tasks-list must shrink immediately on task completion (before={list_before:?}, after={list_after_one:?})"
+    );
+    assert!(
+        card_after_one < card_before,
+        "sidebar-baka card must tighten immediately on task completion (before={card_before:?}, after={card_after_one:?})"
+    );
+    assert!(
+        (bottom(&app, "id:sidebar-baka").0 - bottom(&app, running_row).0).abs() <= 2.0,
+        "card bottom must stay flush with the last remaining row with no blank placeholder gap"
+    );
+    let section_gap_after_one = top(&app, rooms_header).0 - bottom(&app, "id:sidebar-baka").0;
+    assert!(
+        (section_gap_after_one - section_gap_before).abs() <= 0.5,
+        "outer gap between Baka card and Rooms must stay unchanged (before={section_gap_before}, after={section_gap_after_one})"
+    );
+
+    // Finishing one more task while hovered tightens the card by another row immediately.
+    app.hover(NOTES).unwrap();
+    app.send_host_event("finish-task", serde_json::json!("build"))
+        .unwrap();
+    app.wait_for_gone(running_row, Duration::from_secs(2))
+        .unwrap();
+    let list_after_two = height(&app, "id:sidebar-tasks-list");
+    let card_after_two = height(&app, "id:sidebar-baka");
+    assert!(
+        list_after_two < list_after_one,
+        "sidebar-tasks-list must shrink again when a second running task ends (prev={list_after_one:?}, next={list_after_two:?})"
+    );
+    assert!(
+        card_after_two < card_after_one,
+        "sidebar-baka card must tighten again when a second running task ends (prev={card_after_one:?}, next={card_after_two:?})"
+    );
+    assert!(
+        (bottom(&app, "id:sidebar-baka").0 - bottom(&app, NOTES).0).abs() <= 2.0,
+        "card bottom must remain flush with the last row after another task finishes"
+    );
+
+    // Clearing all remaining tasks while still hovered removes the list immediately.
     app.send_host_event("work-finished", serde_json::json!(true))
         .unwrap();
-    app.hover("id:main").unwrap();
     app.wait_for_gone("id:sidebar-tasks-list", Duration::from_secs(2))
         .unwrap();
 }
