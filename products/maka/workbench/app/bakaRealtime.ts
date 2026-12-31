@@ -89,7 +89,10 @@ export const protocols = {
   gemini_live: { title: 'Gemini Live', detail: 'Google Gemini Live · Vertex AI' },
   minicpm: { title: 'MiniCPM-o', detail: 'ModelBest API · llama-omni-server / minicpmo-serve' },
 } satisfies Record<Backend, { title: string; detail: string }>;
-type Capabilities = Record<Backend, { vision: boolean; tools: boolean; defaultModel: string }>;
+type Capabilities = Record<
+  Backend,
+  { vision: boolean; tools: boolean; userText: boolean; defaultModel: string }
+>;
 export const capabilities = () => host.realtimeCapabilities() as Capabilities;
 
 type Preferences = {
@@ -116,9 +119,17 @@ type Snapshot = {
   level: number;
   latencyMs: number | null;
   screen: boolean;
+  userText: boolean;
   caption: string;
   error: string | null;
 };
+
+export function isCallTextActive(
+  session: 'test' | 'call' | null,
+  state: Pick<Snapshot, 'userText'>,
+) {
+  return session === 'call' && state.userText;
+}
 
 const storageKey = 'maka.baka.realtime';
 const defaults: Preferences = {
@@ -134,6 +145,7 @@ const idle: Snapshot = {
   level: 0,
   latencyMs: null,
   screen: false,
+  userText: false,
   caption: '',
   error: null,
 };
@@ -522,6 +534,17 @@ function createRealtime() {
       error.set(report(reason));
     }
   };
+  const sendText = async (text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed || !isCallTextActive(session(), state())) return false;
+    try {
+      await host.sendRealtimeText(trimmed);
+      return true;
+    } catch (reason) {
+      error.set(report(reason));
+      return false;
+    }
+  };
   return {
     initialize,
     ensureSession: () => openBaka(),
@@ -540,6 +563,7 @@ function createRealtime() {
     stop,
     toggle,
     mute,
+    sendText,
   };
 }
 

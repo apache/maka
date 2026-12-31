@@ -31,7 +31,7 @@ import {
   withAlpha,
 } from '@maka-agent/ui';
 import { tr } from '../locale';
-import { realtime } from '../bakaRealtime';
+import { isCallTextActive, realtime } from '../bakaRealtime';
 import {
   confirmSend,
   dismissSend,
@@ -103,57 +103,63 @@ function Action(props: { icon: IconName; label: string; press(): void }) {
 }
 
 export function RelayBar(props: {
-  sessionId: string;
+  sessionId: string | null;
+  compact?: boolean;
   open(): boolean;
   editor: Editor | null;
-  edit(): void;
+  edit(kind?: 'quick' | 'call'): void;
   release(note?: string | null): void;
 }) {
   const host = useHost();
   const { sessionId } = props;
-  const client = host.session(sessionId, 'voice_relay');
+  const callText = computed(() => isCallTextActive(realtime.session(), realtime.state()));
   const state = signal<RelayState>({ kind: 'idle' });
-  const relay = createRelay({
-    change: state.set,
-    prepare: async (raw) => (await dictationPreferences.polishTranscript(raw)).text,
-    journal: createRelayJournal({
-      load: () => loadDraft(client),
-      save: (revision, text) => saveDraft(client, revision, { text }),
-      pending: () => pendingSends(client),
-      recover: (id) => recoverSend(client, id),
-      restore: (id, revision) => restoreSend(client, id, revision),
-      dismiss: (id) => dismissSend(client, id),
-      async reserve(revision) {
-        const observed = await host.query('agent', 'observe', { sessionId });
-        return reserveSend(client, revision, steerSelection(observed));
-      },
-      async confirm(id) {
-        return roomResult<Output<'agent', 'send'>>((await confirmSend(client, id)).reply);
-      },
-    }),
-    stop: (delivery) =>
-      stopRelay(delivery, {
-        async retract(expectedRevision) {
-          const { reply } = await host.control('editQueue', {
-            sessionId,
-            expectedRevision,
-            edit: { kind: 'retract', messageId: delivery.messageId },
-          });
-          return roomResult<Output<'agent', 'editQueue'>>(reply);
-        },
-        work: () =>
-          host.query('agent', 'work', {
-            sessionId,
-            target: { kind: 'message', messageId: delivery.messageId },
+  const relay = sessionId
+    ? (() => {
+        const client = host.session(sessionId, 'voice_relay');
+        return createRelay({
+          change: state.set,
+          prepare: async (raw) => (await dictationPreferences.polishTranscript(raw)).text,
+          journal: createRelayJournal({
+            load: () => loadDraft(client),
+            save: (revision, text) => saveDraft(client, revision, { text }),
+            pending: () => pendingSends(client),
+            recover: (id) => recoverSend(client, id),
+            restore: (id, revision) => restoreSend(client, id, revision),
+            dismiss: (id) => dismissSend(client, id),
+            async reserve(revision) {
+              const observed = await host.query('agent', 'observe', { sessionId });
+              return reserveSend(client, revision, steerSelection(observed));
+            },
+            async confirm(id) {
+              return roomResult<Output<'agent', 'send'>>((await confirmSend(client, id)).reply);
+            },
           }),
-        async stop(runId) {
-          const { reply } = await host.control('stop', { sessionId, runId });
-          if (!roomResult<Output<'agent', 'stop'>>(reply).requested)
-            throw Error(tr('Could not stop the response.'));
-        },
-      }),
-  });
-  void relay.resume();
+          stop: (delivery) =>
+            stopRelay(delivery, {
+              async retract(expectedRevision) {
+                const { reply } = await host.control('editQueue', {
+                  sessionId,
+                  expectedRevision,
+                  edit: { kind: 'retract', messageId: delivery.messageId },
+                });
+                return roomResult<Output<'agent', 'editQueue'>>(reply);
+              },
+              work: () =>
+                host.query('agent', 'work', {
+                  sessionId,
+                  target: { kind: 'message', messageId: delivery.messageId },
+                }),
+              async stop(runId) {
+                const { reply } = await host.control('stop', { sessionId, runId });
+                if (!roomResult<Output<'agent', 'stop'>>(reply).requested)
+                  throw Error(tr('Could not stop the response.'));
+              },
+            }),
+        });
+      })()
+    : null;
+  void relay?.resume();
   const checking = computed(() => state().kind === 'checking');
   const unresolved = computed(() => {
     const s = state();
@@ -174,40 +180,63 @@ export function RelayBar(props: {
       return;
     }
     cleanup(
-      keymap.bind('enter', () => void relay.confirm(), { when: 'always', overFocused: true }),
+      keymap.bind('enter', () => void relay?.confirm(), { when: 'always', overFocused: true }),
     );
   });
   let composing = false;
   effect(() => {
+    if (props.editor?.kind === 'call' && !callText()) {
+      props.release();
+    }
+  });
+  effect(() => {
     const editor = props.editor;
     reviewing.set(false);
     if (!editor || checking()) return;
-    if (untracked(busy) || untracked(phase) !== 'idle') {
+    if (editor.kind === 'call' && !untracked(callText)) {
       props.release();
       return;
     }
-    relay.pause();
+    const liveTyping = editor.kind === 'call';
+    if (!liveTyping && (untracked(busy) || untracked(phase) !== 'idle')) {
+      props.release();
+      return;
+    }
+    relay?.pause();
     composing = false;
     const initial = untracked(state);
     text.set(
       editor.kind === 'note'
         ? editor.initial
-        : initial.kind === 'preview' || initial.kind === 'error'
-          ? initial.text
-          : '',
+        : liveTyping
+          ? ''
+          : initial.kind === 'preview' || initial.kind === 'error'
+            ? initial.text
+            : '',
     );
     cleanup(keymap.bind('escape', cancel, { when: 'always', overFocused: true }));
   });
   function cancel() {
     const editor = props.editor;
     props.release();
-    if (editor?.kind !== 'note') void relay.cancel();
+    if (editor?.kind !== 'note' && editor?.kind !== 'call') void relay?.cancel();
   }
   function submit() {
     const editor = props.editor;
     if (!editor || composing) return;
-    if (editor.kind === 'quick' && busy()) return;
     if (editor.kind === 'note') return props.release(text());
+    if (editor.kind === 'call') {
+      if (!callText()) {
+        props.release();
+        return;
+      }
+      const trimmed = text().trim();
+      if (!trimmed) return;
+      void realtime.sendText(trimmed);
+      props.release();
+      return;
+    }
+    if (busy() || !relay) return;
     if (!text().trim()) return;
     void relay.confirm(text());
     props.release();
@@ -221,15 +250,16 @@ export function RelayBar(props: {
   effect(() => {
     if (!props.open()) {
       abort();
-      relay.pause();
+      relay?.pause();
     }
   });
   cleanup(() => {
     abort();
-    relay.dispose();
+    relay?.dispose();
     props.release();
   });
   const dictate = async () => {
+    if (!relay) return;
     relay.pause();
     try {
       if (!recording) {
@@ -257,12 +287,14 @@ export function RelayBar(props: {
       relay.dictationFailed(localizeDictationError(reason));
     }
   };
-  const mic = () => supportsDictation() && dictationPreferences.enabled() && !reviewing();
+  const mic = () =>
+    !!relay && supportsDictation() && dictationPreferences.enabled() && !reviewing() && !callText();
   function busy() {
     return (
       checking() || !!unresolved() || state().kind === 'sending' || state().kind === 'preparing'
     );
   }
+  const promptLabel = () => (callText() ? tr('Message live call') : tr('Quick reply'));
   const label = () => {
     const s = state();
     if (s.kind === 'sent') return s.delivery.kind === 'queued' ? tr('Retract or stop') : tr('Stop');
@@ -271,7 +303,7 @@ export function RelayBar(props: {
     if (s.kind === 'pending') return tr('Delivery not confirmed. Check status before retrying.');
     if (s.kind === 'preparing') return s.raw;
     if (s.kind === 'sending') return tr('Sending…');
-    return tr('Quick reply');
+    return promptLabel();
   };
   const summary = () => {
     const s = state();
@@ -303,7 +335,7 @@ export function RelayBar(props: {
     <View
       style={{
         flexShrink: 0,
-        marginTop: 10,
+        marginTop: props.compact ? 2 : 10,
         borderRadius: controlRadius,
         backgroundColor: withAlpha(fgText(), 0.07),
         paddingHorizontal: 8,
@@ -316,7 +348,7 @@ export function RelayBar(props: {
           {unresolved()!.text}
         </Text>
       </If>
-      <If when={preview() && props.editor?.kind !== 'note'}>
+      <If when={preview() && props.editor?.kind !== 'note' && props.editor?.kind !== 'call'}>
         <Text
           style={{
             ...captionStyle(),
@@ -339,7 +371,11 @@ export function RelayBar(props: {
                 value={text()}
                 onChange={({ value }) => text.set(value)}
                 placeholder={
-                  editor().kind === 'note' ? tr('Add a note (optional)') : tr('Quick reply')
+                  editor().kind === 'note'
+                    ? tr('Add a note (optional)')
+                    : editor().kind === 'call'
+                      ? tr('Message live call')
+                      : tr('Quick reply')
                 }
                 onCompositionChange={({ composing: active }) => {
                   composing = active;
@@ -350,13 +386,13 @@ export function RelayBar(props: {
               />
             )}
           </Each>
-          <If when={props.editor?.kind === 'quick' && text().trim()}>
+          <If when={props.editor?.kind === 'quick' && !!relay && text().trim()}>
             <Action
               icon="eye"
               label={tr('Preview')}
               press={() => {
                 reviewing.set(true);
-                void relay.preview(text());
+                void relay?.preview(text());
               }}
             />
           </If>
@@ -380,8 +416,8 @@ export function RelayBar(props: {
           <Button
             emphasis="bare"
             surface="floating"
-            disabled={busy()}
-            accessibilityLabel={tr('Quick reply')}
+            disabled={!callText() && busy()}
+            accessibilityLabel={promptLabel()}
             tooltip={
               <Tooltip
                 content={(() => {
@@ -392,9 +428,9 @@ export function RelayBar(props: {
             }
             onPress={() => {
               if (reviewing()) {
-                relay.pause();
+                relay?.pause();
                 reviewing.set(false);
-              } else props.edit();
+              } else props.edit(callText() ? 'call' : 'quick');
             }}
             style={{
               flex: 1,
@@ -423,11 +459,16 @@ export function RelayBar(props: {
               label={tr('Copy')}
               press={() => void writeClipboardText(unresolved()!.text).catch(reportClipboardError)}
             />
-            <Action icon="refresh" label={tr('Check status')} press={() => void relay.resume()} />
+            <Action icon="refresh" label={tr('Check status')} press={() => void relay?.resume()} />
             <Action icon="close" label={tr('Dismiss')} press={cancel} />
           </If>
-          <If when={state().kind === 'sent'}>
-            <Button emphasis="bare" surface="floating" disabled={stopping()} onPress={relay.stop}>
+          <If when={state().kind === 'sent' && !!relay}>
+            <Button
+              emphasis="bare"
+              surface="floating"
+              disabled={stopping()}
+              onPress={() => void relay?.stop()}
+            >
               <Text style={{ ...bodyStyle(), color: fgText() }}>{label()}</Text>
             </Button>
           </If>
@@ -447,7 +488,7 @@ export function RelayBar(props: {
               surface="floating"
               onPress={() => {
                 props.release();
-                void relay.confirm();
+                void relay?.confirm();
               }}
               accessibilityLabel={tr('Send now')}
               style={{

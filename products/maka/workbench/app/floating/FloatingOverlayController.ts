@@ -222,7 +222,7 @@ export function solveOverlay(
     input.dictating
       ? 420
       : input.realtime === 'call'
-        ? 332
+        ? 364
         : input.realtime
           ? input.canHide
             ? 236

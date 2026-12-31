@@ -2213,6 +2213,10 @@ export type AgentRealtimePushInput_RealtimeCommand =
       reason: string;
     }
   | {
+      kind: 'text';
+      text: string;
+    }
+  | {
       kind: 'interrupt';
     }
   | {
@@ -7664,6 +7668,7 @@ export interface ServiceMethods {
             kind: 'ready';
             id: string;
             sidecarUserTranscript?: boolean;
+            userText?: boolean;
           }
         | {
             kind: 'audio';

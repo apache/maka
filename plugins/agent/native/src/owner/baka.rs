@@ -7068,6 +7068,7 @@ mod prompt_tests {
             &request,
             events,
             continuity_rx,
+            None,
             input,
             watch::channel(0).1,
             started,

@@ -5487,6 +5487,8 @@
   "Toggle live call": "切換語音通話",
   "Start live call": "開始通話",
   "End live call": "結束通話",
+  "Type in live call": "通話中打字",
+  "Message live call": "在通話中傳訊息",
   "Listening": "聆聽中",
   "Speaking": "說話中",
   "Mute microphone": "將麥克風靜音",

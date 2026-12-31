@@ -26,7 +26,7 @@ import type { Editor } from './voiceRelay';
 export function BakaFloatingPanel(props: {
   input: FloatingSessionInput;
   editor: Editor | null;
-  edit(): void;
+  edit(kind?: 'quick' | 'call'): void;
   release(note?: string | null): void;
   layout: Layout;
   conversation(input: FloatingSessionInput): JSX.Element;

@@ -219,6 +219,7 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
             context: ContextSupport::StandaloneEvent,
             user_endpoint: false,
             emits_user_transcript: RealtimeProtocol::Minicpm.emits_user_transcript(),
+            user_text: true,
             silence_interval: None,
             window: WindowSpec {
                 policy: WindowPolicy::ClientRoll,
@@ -306,6 +307,9 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
         match context {
             Context::Background(text) if !self.draining => Ok(Batch::send(
                 json!({"type":"input.standalone_event","event_id":uuid::Uuid::new_v4(),"content":text}),
+            )),
+            Context::UserText(text) if !self.draining => Ok(Batch::send(
+                json!({"type":"input.standalone_event","event_id":uuid::Uuid::new_v4(),"content":format!("User (typed): {text}")}),
             )),
             Context::ToolResult { id, text, .. } => {
                 if !self.outstanding.remove(&id) {

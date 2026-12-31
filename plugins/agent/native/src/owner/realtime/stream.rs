@@ -36,7 +36,9 @@ use uuid::Uuid;
 
 pub(in crate::owner) struct Link {
     id: Uuid,
+    user_text: bool,
     input: mpsc::Sender<Input>,
+    typed: mpsc::Sender<driver::TypedText>,
     interrupt: watch::Sender<u64>,
     actions: tokio_util::sync::CancellationToken,
     sidecar: Option<(mpsc::Sender<sidecar_asr::SidecarInput>, Arc<AtomicU64>)>,
@@ -102,6 +104,29 @@ pub(crate) async fn push(
 }
 
 async fn send(owner: &Owner, packet: RealtimePush) -> Result<(), String> {
+    if let RealtimeCommand::Text { text } = packet.command {
+        let text = text.trim().to_owned();
+        if text.is_empty() {
+            return Err("realtime_text_empty".into());
+        }
+        let typed = {
+            let active = owner.baka.realtime.lock().unwrap();
+            let link = active
+                .as_ref()
+                .filter(|l| l.id == packet.id)
+                .ok_or("realtime_call_inactive")?;
+            if !link.user_text {
+                return Err("realtime_user_text_unsupported".into());
+            }
+            link.typed.clone()
+        };
+        let (reply, outcome) = oneshot::channel();
+        typed
+            .send(driver::TypedText { text, reply })
+            .await
+            .map_err(|_| "realtime_driver_closed")?;
+        return outcome.await.map_err(|_| "realtime_driver_closed")?;
+    }
     let tx = {
         let active = owner.baka.realtime.lock().unwrap();
         let link = active
@@ -155,6 +180,7 @@ async fn send(owner: &Owner, packet: RealtimePush) -> Result<(), String> {
             RealtimeCommand::Media { .. }
             | RealtimeCommand::Playout { .. }
             | RealtimeCommand::UserEndpoint { .. } => {}
+            RealtimeCommand::Text { .. } => unreachable!(),
         }
         link.input.clone()
     };
@@ -174,7 +200,8 @@ async fn send(owner: &Owner, packet: RealtimePush) -> Result<(), String> {
             Input::Context(maka_model::duplex::Context::UserEndpoint { through_ms })
         }
         RealtimeCommand::Hangup => Input::Close,
-        RealtimeCommand::Interrupt
+        RealtimeCommand::Text { .. }
+        | RealtimeCommand::Interrupt
         | RealtimeCommand::StopActions
         | RealtimeCommand::UserSpeechStarted { .. }
         | RealtimeCommand::UserSpeechAudio { .. }
@@ -206,8 +233,13 @@ pub(crate) async fn call(
         .filter(|m| !m.is_empty())
         .unwrap_or_else(|| config.backend.default_model())
         .to_owned();
+    let adapter = maka_model::duplex::adapter(config.backend, config.screen);
+    let caps = adapter.capabilities();
+    let support = caps.context;
+    let user_text = caps.user_text;
     let id = Uuid::new_v4();
     let (input, rx) = mpsc::channel(16);
+    let (typed, typed_rx) = mpsc::channel(16);
     let (events, mut output) = mpsc::channel(32);
     let (interrupt, interrupted) = watch::channel(0);
     let stop = context.scope().cancellation.child_token();
@@ -219,7 +251,9 @@ pub(crate) async fn call(
         }
         *active = Some(Link {
             id,
+            user_text,
             input: input.clone(),
+            typed,
             interrupt: interrupt.clone(),
             actions: actions.clone(),
             sidecar: None,
@@ -230,8 +264,6 @@ pub(crate) async fn call(
         .services
         .request(context.scope().identity.clone(), actions)?;
     let result: Result<RealtimeUpdate, String> = async {
-        let adapter = maka_model::duplex::adapter(config.backend, config.screen);
-        let caps = adapter.capabilities();
         let configured_limit = connection::resolve_configured_limit(&owner, &config, &model).await;
         let (call, setup, sidecar_config, sidecar_user_transcript) = if config.test {
             (
@@ -285,7 +317,6 @@ pub(crate) async fn call(
         let continuity: Option<Arc<dyn ContinuitySource>> = call
             .as_ref()
             .map(|_| Arc::new(ContinuityBridge { tx: continuity_tx }) as Arc<dyn ContinuitySource>);
-        let support = caps.context;
         let drive = async {
             if let Some(call) = call {
                 driver::drive(
@@ -293,6 +324,7 @@ pub(crate) async fn call(
                     &request,
                     queue,
                     continuity_rx,
+                    Some(typed_rx),
                     input.clone(),
                     interrupted,
                     super::timestamp(),
@@ -327,6 +359,7 @@ pub(crate) async fn call(
                         RealtimeUpdate::Ready {
                             id,
                             sidecar_user_transcript,
+                            user_text,
                         }
                     }
                     Event::ActivityHint(ActivityHint::Rejected(reason)) => return Err(reason),
@@ -419,9 +452,12 @@ async fn realtime_stop_actions_cancels_host_desktop_while_media_is_still_open() 
     )
     .await
     .unwrap();
+    let (typed, _typed_rx) = mpsc::channel(1);
     *fx.owner.baka.realtime.lock().unwrap() = Some(Link {
         id,
+        user_text: true,
         input,
+        typed,
         interrupt,
         actions: request.scope().cancellation.clone(),
         sidecar: None,
@@ -471,5 +507,152 @@ async fn realtime_stop_actions_cancels_host_desktop_while_media_is_still_open() 
     fx.owner.baka.realtime.lock().unwrap().take();
     call.close().await.unwrap();
     request.finish().await.unwrap();
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn realtime_text_persists_user_utterance_and_forwards_context() {
+    use crate::owner::baka::realtime_desktop::fixture;
+    use maka_agent_api::contract::BakaOutboxRead;
+    use maka_model::duplex::{Context as DuplexContext, ContextSupport};
+
+    let (fx, _, _) = fixture().await;
+    let request = fx.request();
+    let id = Uuid::new_v4();
+    let (input, mut model_in) = mpsc::channel(4);
+    let (events_tx, events_rx) = mpsc::channel(4);
+    let (typed_tx, typed_rx) = mpsc::channel(4);
+    let (interrupt, interrupted) = watch::channel(0);
+    let (call, _) = driver::open(
+        &fx.owner,
+        &request,
+        maka_agent_facts::duplex::RealtimeProtocol::OpenaiRealtime,
+        "gpt-realtime".into(),
+        false,
+        true,
+        None,
+        interrupt.clone(),
+    )
+    .await
+    .unwrap();
+    let call_id = call.execution().run_id;
+    let session_id = call.execution().session_id.clone();
+    *fx.owner.baka.realtime.lock().unwrap() = Some(Link {
+        id,
+        user_text: true,
+        input: input.clone(),
+        typed: typed_tx,
+        interrupt,
+        actions: request.scope().cancellation.clone(),
+        sidecar: None,
+    });
+
+    let (_continuity_tx, continuity_rx) = mpsc::channel(1);
+    let driver_task = driver::drive(
+        call,
+        &request,
+        events_rx,
+        continuity_rx,
+        Some(typed_rx),
+        input,
+        interrupted,
+        super::timestamp(),
+        ContextSupport::ToolResultOnly,
+        None,
+    );
+    let test_flow = async {
+        assert_eq!(
+            send(
+                &fx.owner,
+                RealtimePush {
+                    id,
+                    command: RealtimeCommand::Text { text: "   ".into() },
+                },
+            )
+            .await
+            .unwrap_err(),
+            "realtime_text_empty"
+        );
+
+        send(
+            &fx.owner,
+            RealtimePush {
+                id,
+                command: RealtimeCommand::Text {
+                    text: "  check deploy logs  ".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+        match model_in.recv().await {
+            Some(Input::Context(DuplexContext::UserText(text))) => {
+                assert_eq!(text, "check deploy logs");
+            }
+            _ => panic!("expected Context::UserText forwarded to model"),
+        }
+
+        let outbox = fx
+            .owner
+            .baka_outbox(&BakaOutboxRead {
+                session_id: Some(session_id),
+                call_id: Some(call_id),
+                after: 0,
+                before: None,
+                tail: false,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(outbox.utterances.len(), 1);
+        assert_eq!(outbox.utterances[0].speaker, CallSpeaker::User);
+        assert_eq!(outbox.utterances[0].text, "check deploy logs");
+
+        drop(events_tx);
+    };
+
+    let (driver_res, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(driver_task, test_flow)
+    })
+    .await
+    .unwrap();
+    driver_res.unwrap();
+    fx.owner.baka.realtime.lock().unwrap().take();
+    request.finish().await.unwrap();
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn realtime_text_rejects_unsupported_backend() {
+    use crate::owner::baka::realtime_desktop::fixture;
+
+    let (fx, _, _) = fixture().await;
+    let id = Uuid::new_v4();
+    let (input, _model_in) = mpsc::channel(1);
+    let (typed, _typed_rx) = mpsc::channel(1);
+    let interrupt = watch::Sender::default();
+    *fx.owner.baka.realtime.lock().unwrap() = Some(Link {
+        id,
+        user_text: false,
+        input,
+        typed,
+        interrupt,
+        actions: tokio_util::sync::CancellationToken::new(),
+        sidecar: None,
+    });
+    let err = send(
+        &fx.owner,
+        RealtimePush {
+            id,
+            command: RealtimeCommand::Text {
+                text: "hello".into(),
+            },
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "realtime_user_text_unsupported");
+    fx.owner.baka.realtime.lock().unwrap().take();
     fx.shutdown().await;
 }

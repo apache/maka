@@ -5487,6 +5487,8 @@
   "Toggle live call": "开关连麦",
   "Start live call": "开始连麦",
   "End live call": "结束连麦",
+  "Type in live call": "通话中打字",
+  "Message live call": "在通话中发消息",
   "Listening": "正在听",
   "Speaking": "正在说话",
   "Mute microphone": "静音麦克风",

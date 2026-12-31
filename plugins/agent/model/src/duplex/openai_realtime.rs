@@ -37,6 +37,7 @@ pub struct OpenAiRealtime {
     draining: bool,
     manual_turns: bool,
     response: Option<String>,
+    response_pending: bool,
     interrupted: Option<String>,
     speech: BTreeMap<String, Speech>,
     pending: BTreeMap<String, PendingCall>,
@@ -67,16 +68,29 @@ impl OpenAiRealtime {
         out.events.push(Event::StopAudio);
     }
 
-    fn resume(&mut self, out: &mut Batch) {
-        if self.resume && !self.draining && self.calls.is_empty() && self.response.is_none() {
+    fn request_response(&mut self, out: &mut Batch) {
+        if self.draining {
+            return;
+        }
+        if self.calls.is_empty() && self.response.is_none() && !self.response_pending {
             self.resume = false;
+            self.response_pending = true;
             out.send.push(json!({"type":"response.create"}));
+        } else {
+            self.resume = true;
+        }
+    }
+
+    fn resume(&mut self, out: &mut Batch) {
+        if self.resume {
+            self.request_response(out);
         }
     }
 
     fn clear_active_state(&mut self) {
         self.ready = false;
         self.response = None;
+        self.response_pending = false;
         self.interrupted = None;
         self.speech.clear();
         self.pending.clear();
@@ -96,6 +110,7 @@ impl RealtimeModelAdapter for OpenAiRealtime {
             context: ContextSupport::ToolResultOnly,
             user_endpoint: true,
             emits_user_transcript: RealtimeProtocol::OpenaiRealtime.emits_user_transcript(),
+            user_text: true,
             silence_interval: None,
             window: WindowSpec {
                 policy: WindowPolicy::ServerSliding,
@@ -174,11 +189,30 @@ impl RealtimeModelAdapter for OpenAiRealtime {
     fn append_context(&mut self, context: Context) -> Result<Batch, String> {
         let mut out = Batch::default();
         match context {
+            Context::UserText(text) => {
+                if !self.ready || self.draining {
+                    return Err("Realtime session not ready".into());
+                }
+                if self.response.is_some() {
+                    self.interrupt(&mut out);
+                } else if !self.speech.is_empty() {
+                    out.events.push(Event::StopAudio);
+                }
+                out.send.push(json!({
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": text}]
+                    }
+                }));
+                self.request_response(&mut out);
+            }
             Context::UserEndpoint { .. } => {
                 // Server VAD commits and answers on its own. A second commit would target an empty buffer.
                 if self.manual_turns && !self.draining {
                     out.send.push(json!({"type":"input_audio_buffer.commit"}));
-                    out.send.push(json!({"type":"response.create"}));
+                    self.request_response(&mut out);
                 }
             }
             Context::ToolResult { id, text, .. } => {
@@ -273,7 +307,10 @@ impl RealtimeModelAdapter for OpenAiRealtime {
                         interrupted: false,
                     }));
             }
-            "response.created" => self.response = Some(field(&v["response"], "id")?.into()),
+            "response.created" => {
+                self.response_pending = false;
+                self.response = Some(field(&v["response"], "id")?.into());
+            }
             "response.output_audio.delta"
             | "response.audio.delta"
             | "response.output_audio_transcript.delta"
@@ -345,6 +382,7 @@ impl RealtimeModelAdapter for OpenAiRealtime {
                 let id = field(response, "id")?.to_owned();
                 if self.response.as_ref() == Some(&id) {
                     self.response = None;
+                    self.response_pending = false;
                     self.pending.clear();
                 }
                 if let Some(usage) = response.get("usage")

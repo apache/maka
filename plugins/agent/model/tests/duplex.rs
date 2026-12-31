@@ -757,6 +757,269 @@ async fn saturated_output_does_not_block_interrupt_silence_or_shutdown() {
     .unwrap();
 }
 
+#[test]
+fn user_text_capabilities_and_frames_across_all_adapters() {
+    use maka_model::duplex::{minicpm_omni_fc::InputMode, openai_realtime::OpenAiRealtime};
+
+    assert!(OpenAiRealtime::default().capabilities().user_text);
+    assert!(
+        MiniCpmOmniFc::new(InputMode::Audio)
+            .capabilities()
+            .user_text
+    );
+    assert!(MiniCpmOmniFc::new(InputMode::Omni).capabilities().user_text);
+    assert!(!OpenAiLive::default().capabilities().user_text);
+    assert!(!GeminiLive::default().capabilities().user_text);
+
+    // 1. OpenAI Realtime: idle, active interruption, and pending tool call queue
+    let mut rt = OpenAiRealtime::default();
+    rt.open(setup()).unwrap();
+    assert!(
+        rt.append_context(Context::UserText("early".into()))
+            .is_err()
+    );
+    rt.receive(
+        json!({"type":"session.updated","session":{"turn_detection":{"type":"server_vad"}}}),
+    )
+    .unwrap();
+
+    let idle = rt
+        .append_context(Context::UserText("check the logs".into()))
+        .unwrap();
+    assert!(idle.events.is_empty());
+    assert_eq!(idle.send.len(), 2);
+    assert_eq!(
+        idle.send[0],
+        json!({
+            "type": "conversation.item.create",
+            "item": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "check the logs"}]
+            }
+        })
+    );
+    assert_eq!(idle.send[1], json!({"type": "response.create"}));
+
+    rt.receive(json!({"type":"response.created","response":{"id":"r1"}}))
+        .unwrap();
+    let interrupted = rt
+        .append_context(Context::UserText("stop and run tests".into()))
+        .unwrap();
+    assert_eq!(interrupted.events, vec![Event::StopAudio]);
+    assert_eq!(interrupted.send.len(), 3);
+    assert_eq!(
+        interrupted.send[0],
+        json!({"type":"response.cancel","response_id":"r1"})
+    );
+    assert_eq!(interrupted.send[1]["type"], "conversation.item.create");
+    assert_eq!(
+        interrupted.send[1]["item"]["content"][0]["text"],
+        "stop and run tests"
+    );
+    assert_eq!(interrupted.send[2], json!({"type":"response.create"}));
+
+    rt.receive(json!({"type":"response.created","response":{"id":"r2"}}))
+        .unwrap();
+    rt.receive(json!({
+        "type":"response.output_item.done",
+        "item":{"type":"function_call","call_id":"c1","status":"completed","name":"add","arguments":"{}"}
+    })).unwrap();
+    rt.receive(json!({"type":"response.done","response":{"id":"r2","status":"completed"}}))
+        .unwrap();
+    let queued = rt
+        .append_context(Context::UserText("also check readme".into()))
+        .unwrap();
+    assert_eq!(queued.send.len(), 1);
+    assert_eq!(queued.send[0]["type"], "conversation.item.create");
+    assert_eq!(
+        queued.send[0]["item"]["content"][0]["text"],
+        "also check readme"
+    );
+    let after_tool = rt.append_context(result("c1")).unwrap();
+    assert_eq!(after_tool.send.len(), 2);
+    assert_eq!(after_tool.send[0]["type"], "conversation.item.create");
+    assert_eq!(after_tool.send[1], json!({"type":"response.create"}));
+
+    // 2. MiniCPM-o 5.5 FC: input.standalone_event with explicit User (typed) prefix
+    let mut fc = MiniCpmOmniFc::new(InputMode::Audio);
+    fc.open(setup()).unwrap();
+    fc.receive(json!({"type":"session.created"})).unwrap();
+    let fc_batch = fc
+        .append_context(Context::UserText("check the logs".into()))
+        .unwrap();
+    assert_eq!(fc_batch.send.len(), 1);
+    assert_eq!(fc_batch.send[0]["type"], "input.standalone_event");
+    assert!(
+        fc_batch.send[0]["event_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
+    assert_eq!(fc_batch.send[0]["content"], "User (typed): check the logs");
+
+    // 3. OpenAI Live: unsupported (session.instructions.append is persistent developer instructions)
+    let mut live = OpenAiLive::default();
+    live.open(setup()).unwrap();
+    live.receive(json!({"type":"session.started"})).unwrap();
+    assert!(
+        live.append_context(Context::UserText("check the logs".into()))
+            .is_err()
+    );
+
+    // 4. Gemini Live: unsupported
+    let mut gemini = GeminiLive::default();
+    gemini.open(setup()).unwrap();
+    gemini
+        .receive(json!({"event_type":"interaction.created","interaction_id":"g1"}))
+        .unwrap();
+    assert!(
+        gemini
+            .append_context(Context::UserText("check the logs".into()))
+            .is_err()
+    );
+}
+
+#[test]
+fn openai_realtime_user_text_never_sends_duplicate_response_create_in_flight() {
+    use maka_model::duplex::openai_realtime::OpenAiRealtime;
+
+    let mut rt = OpenAiRealtime::default();
+    rt.open(setup()).unwrap();
+    rt.receive(
+        json!({"type":"session.updated","session":{"turn_detection":{"type":"server_vad"}}}),
+    )
+    .unwrap();
+
+    // Case A: ToolResult triggers resume() -> response.create is in flight (no response.created yet),
+    // then queued UserText arrives immediately in driver order. Must NOT emit a second response.create.
+    rt.receive(json!({"type":"response.created","response":{"id":"r1"}}))
+        .unwrap();
+    rt.receive(json!({
+        "type":"response.output_item.done",
+        "item":{"type":"function_call","call_id":"c1","status":"completed","name":"add","arguments":"{}"}
+    }))
+    .unwrap();
+    rt.receive(json!({"type":"response.done","response":{"id":"r1","status":"completed"}}))
+        .unwrap();
+
+    let tool_out = rt.append_context(result("c1")).unwrap();
+    assert_eq!(tool_out.send.len(), 2);
+    assert_eq!(tool_out.send[0]["type"], "conversation.item.create");
+    assert_eq!(tool_out.send[1], json!({"type":"response.create"}));
+
+    let queued_text = rt
+        .append_context(Context::UserText("follow up while response pending".into()))
+        .unwrap();
+    assert_eq!(queued_text.send.len(), 1);
+    assert_eq!(queued_text.send[0]["type"], "conversation.item.create");
+    assert_eq!(
+        queued_text.send[0]["item"]["content"][0]["text"],
+        "follow up while response pending"
+    );
+
+    // Once r2 starts and finishes, resume() emits the single deferred response.create.
+    rt.receive(json!({"type":"response.created","response":{"id":"r2"}}))
+        .unwrap();
+    let after_r2 = rt
+        .receive(json!({"type":"response.done","response":{"id":"r2","status":"completed"}}))
+        .unwrap();
+    assert_eq!(after_r2.send, vec![json!({"type":"response.create"})]);
+
+    // Finish r3 so Case B starts from idle.
+    rt.receive(json!({"type":"response.created","response":{"id":"r3"}}))
+        .unwrap();
+    rt.receive(json!({"type":"response.done","response":{"id":"r3","status":"completed"}}))
+        .unwrap();
+
+    // Case B: Two rapid UserText messages within 1 RTT before response.created arrives.
+    let first = rt
+        .append_context(Context::UserText("first line".into()))
+        .unwrap();
+    assert_eq!(first.send.len(), 2);
+    assert_eq!(first.send[0]["type"], "conversation.item.create");
+    assert_eq!(first.send[1], json!({"type":"response.create"}));
+
+    let second = rt
+        .append_context(Context::UserText("second line".into()))
+        .unwrap();
+    assert_eq!(second.send.len(), 1);
+    assert_eq!(second.send[0]["type"], "conversation.item.create");
+    assert_eq!(second.send[0]["item"]["content"][0]["text"], "second line");
+
+    rt.receive(json!({"type":"response.created","response":{"id":"r4"}}))
+        .unwrap();
+    let after_r4 = rt
+        .receive(json!({"type":"response.done","response":{"id":"r4","status":"completed"}}))
+        .unwrap();
+    assert_eq!(after_r4.send, vec![json!({"type":"response.create"})]);
+}
+
+#[test]
+fn openai_realtime_user_text_stops_trailing_playout_after_response_done() {
+    use maka_model::duplex::openai_realtime::OpenAiRealtime;
+
+    let mut rt = OpenAiRealtime::default();
+    rt.open(setup()).unwrap();
+    rt.receive(
+        json!({"type":"session.updated","session":{"turn_detection":{"type":"server_vad"}}}),
+    )
+    .unwrap();
+
+    rt.receive(json!({"type":"response.created","response":{"id":"r1"}}))
+        .unwrap();
+    rt.receive(json!({
+        "type":"response.output_audio.delta",
+        "response_id":"r1",
+        "item_id":"item_1",
+        "delta": STANDARD.encode([1u8, 0, 2, 0])
+    }))
+    .unwrap();
+    rt.receive(json!({
+        "type":"response.output_audio_transcript.delta",
+        "response_id":"r1",
+        "delta":"Still speaking on speaker"
+    }))
+    .unwrap();
+    let done = rt
+        .receive(json!({"type":"response.done","response":{"id":"r1","status":"completed"}}))
+        .unwrap();
+    assert!(done.events.iter().any(|e| matches!(
+        e,
+        Event::ActivityHint(ActivityHint::AwaitPlayout { id, .. }) if id == "r1"
+    )));
+
+    // Generation finished (self.response is None), but speaker playout for r1 is still draining.
+    let typed = rt
+        .append_context(Context::UserText("interrupt trailing audio".into()))
+        .unwrap();
+    assert_eq!(typed.events, vec![Event::StopAudio]);
+    assert!(
+        !typed.send.iter().any(|f| f["type"] == "response.cancel"),
+        "completed response must not emit response.cancel"
+    );
+    assert_eq!(typed.send.len(), 2);
+    assert_eq!(typed.send[0]["type"], "conversation.item.create");
+    assert_eq!(typed.send[1], json!({"type":"response.create"}));
+
+    // Local playback stops and reports Interrupted -> adapter truncates item_1 cleanly.
+    let truncated = rt.report_playout(Playout {
+        output: Output::Stream("r1".into()),
+        from_ms: 0,
+        through_ms: 350,
+        transcript_id: None,
+        state: Playback::Interrupted,
+    });
+    assert_eq!(
+        truncated.send,
+        vec![json!({
+            "type": "conversation.item.truncate",
+            "item_id": "item_1",
+            "content_index": 0,
+            "audio_end_ms": 350
+        })]
+    );
+}
+
 #[tokio::test]
 async fn cancellation_during_handshake() {
     use tokio::sync::mpsc;
@@ -3722,6 +3985,174 @@ async fn fc_draining_hangup_before_last_unit_commit_sends_session_close_once() {
 
         ws0.close(None).await.unwrap();
         assert_eq!(output.recv().await, Some(Event::Closed("closed".into())));
+        task.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn user_text_sent_during_reconnect_is_buffered_and_delivered_after_rebuild() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::{
+        net::TcpListener,
+        sync::{Notify, mpsc},
+        time::{Duration, timeout},
+    };
+    use tokio_tungstenite::tungstenite::Message;
+
+    struct GateContinuity {
+        entered: std::sync::Arc<Notify>,
+        release: std::sync::Arc<Notify>,
+    }
+    impl ContinuitySource for GateContinuity {
+        fn prewarm(&self, _: Option<u32>) {}
+        fn rebuild_bootstrap(&self, _budget: RollBudget) -> ContinuityFuture {
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                Ok(continuity_bootstrap())
+            })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let connect = maka_agent_ports::model::Connect {
+        url: format!("ws://{}/realtime", listener.local_addr().unwrap()),
+        headers: vec![],
+    };
+    let entered = std::sync::Arc::new(Notify::new());
+    let release = std::sync::Arc::new(Notify::new());
+    let continuity = std::sync::Arc::new(GateContinuity {
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    // Tiny 2-slot input channel so any missed drain immediately deadlocks.
+    let (tx, input) = mpsc::channel(2);
+    let (events, mut output) = mpsc::channel(16);
+    let session = Session {
+        connect,
+        adapter: adapter(RealtimeProtocol::OpenaiRealtime, false),
+        setup: setup(),
+        input,
+        events,
+        configured_limit_tokens: None,
+        continuity: Some(continuity),
+    };
+    let task = tokio::spawn(async move {
+        executor()
+            .run_realtime(
+                &maka_network::Policy::default(),
+                allow(),
+                session,
+                Default::default(),
+            )
+            .await
+    });
+
+    timeout(Duration::from_secs(5), async {
+        let decode = |m: Message| serde_json::from_str::<Value>(m.to_text().unwrap()).unwrap();
+        let (conn1, _) = listener.accept().await.unwrap();
+        let mut ws1 = tokio_tungstenite::accept_async(conn1).await.unwrap();
+        let _ = decode(ws1.next().await.unwrap().unwrap());
+        ws1.send(Message::text(r#"{"type":"session.updated"}"#))
+            .await
+            .unwrap();
+        assert_eq!(
+            output.recv().await,
+            Some(Event::ActivityHint(ActivityHint::Ready))
+        );
+
+        // Trigger a recoverable rebuild and wait until supervisor is inside rebuild_bootstrap.
+        ws1.send(Message::text(
+            json!({"type": "error", "error": {"code": "session_expired", "message": "expired"}})
+                .to_string(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(output.recv().await, Some(Event::StopAudio));
+        assert_eq!(
+            output.recv().await,
+            Some(Event::ActivityHint(ActivityHint::EpochDrained { epoch: 0 }))
+        );
+        entered.notified().await;
+
+        // While reconnecting, send two typed user texts plus media over the 2-slot channel.
+        tx.send(Input::Context(Context::UserText(
+            "first while reconnecting".into(),
+        )))
+        .await
+        .unwrap();
+        tx.send(Input::Media(Media {
+            audio: vec![0; 4800],
+            jpeg: None,
+            force_listen: false,
+        }))
+        .await
+        .unwrap();
+        tx.send(Input::Context(Context::UserText(
+            "second while reconnecting".into(),
+        )))
+        .await
+        .unwrap();
+        tx.send(Input::Media(Media {
+            audio: vec![0; 4800],
+            jpeg: None,
+            force_listen: false,
+        }))
+        .await
+        .unwrap();
+
+        // Release rebuild; verify ws2 receives both deferred typed texts with only one in-flight response.create.
+        release.notify_one();
+        let (conn2, _) = listener.accept().await.unwrap();
+        let mut ws2 = tokio_tungstenite::accept_async(conn2).await.unwrap();
+        let init2 = decode(ws2.next().await.unwrap().unwrap());
+        assert_eq!(init2["type"], "session.update");
+        ws2.send(Message::text(r#"{"type":"session.updated"}"#))
+            .await
+            .unwrap();
+        assert_eq!(
+            output.recv().await,
+            Some(Event::ActivityHint(ActivityHint::Ready))
+        );
+
+        let f1 = decode(ws2.next().await.unwrap().unwrap());
+        let f2 = decode(ws2.next().await.unwrap().unwrap());
+        let f3 = decode(ws2.next().await.unwrap().unwrap());
+        assert_eq!(f1["type"], "conversation.item.create");
+        assert_eq!(f1["item"]["content"][0]["text"], "first while reconnecting");
+        assert_eq!(f2["type"], "response.create");
+        assert_eq!(f3["type"], "conversation.item.create");
+        assert_eq!(
+            f3["item"]["content"][0]["text"],
+            "second while reconnecting"
+        );
+        // Must not send a second overlapping response.create before response.created/done.
+        assert!(
+            timeout(Duration::from_millis(80), ws2.next())
+                .await
+                .is_err(),
+            "must not emit duplicate response.create while first is pending"
+        );
+
+        // Once the first response finishes, the queued follow-up response.create fires.
+        ws2.send(Message::text(
+            r#"{"type":"response.created","response":{"id":"r1"}}"#,
+        ))
+        .await
+        .unwrap();
+        ws2.send(Message::text(
+            r#"{"type":"response.done","response":{"id":"r1","status":"completed"}}"#,
+        ))
+        .await
+        .unwrap();
+        let f4 = decode(ws2.next().await.unwrap().unwrap());
+        assert_eq!(f4["type"], "response.create");
+
+        tx.send(Input::Close).await.unwrap();
         task.await.unwrap().unwrap();
     })
     .await

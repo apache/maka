@@ -49495,6 +49495,10 @@ export const contracts: {
                     type: 'boolean',
                     default: false,
                   },
+                  userText: {
+                    type: 'boolean',
+                    default: false,
+                  },
                 },
                 additionalProperties: false,
                 required: ['kind', 'id'],
@@ -49803,6 +49807,20 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'turnId', 'reason'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'text',
+                      },
+                      text: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'text'],
                   },
                   {
                     type: 'object',

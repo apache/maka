@@ -720,6 +720,9 @@ pub enum RealtimeCommand {
         turn_id: u64,
         reason: String,
     },
+    Text {
+        text: String,
+    },
     Interrupt,
     StopActions,
     Hangup,
@@ -733,6 +736,8 @@ pub enum RealtimeUpdate {
         id: uuid::Uuid,
         #[serde(default)]
         sidecar_user_transcript: bool,
+        #[serde(default)]
+        user_text: bool,
     },
     Audio {
         data: String,

@@ -99,6 +99,7 @@ pub struct RealtimeCapabilities {
     pub context: ContextSupport,
     pub user_endpoint: bool,
     pub emits_user_transcript: bool,
+    pub user_text: bool,
     pub silence_interval: Option<Duration>,
     pub window: WindowSpec,
     pub session_relative_clock: bool,
@@ -216,6 +217,7 @@ pub struct Media {
 
 pub enum Context {
     Background(String),
+    UserText(String),
     UserEndpoint {
         through_ms: u64,
     },
