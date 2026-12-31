@@ -177,6 +177,7 @@ export function PersonalTerminals(props: {
                             paddingLeft: 8,
                             paddingRight: 4,
                             paddingVertical: 0,
+                            backgroundColor: 'transparent',
                             borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 7),
                             flexDirection: 'row',
                             alignItems: 'center',

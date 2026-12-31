@@ -459,7 +459,7 @@ function Pr8MigrationHarness() {
                   <Surface
                     level="panel"
                     bordered
-                    style={{ flex: 1, minWidth: 420, height: 470, padding: 12 }}
+                    style={{ flex: 1, minWidth: 420, height: 530, padding: 12 }}
                   >
                     <View style={{ flex: 1, minHeight: 0, gap: 8 }}>
                       <SelectionQuestionGuard question={selectionQuestion} textSelection />
@@ -516,7 +516,7 @@ function Pr8MigrationHarness() {
     <Window
       id="pr8-migration"
       title="Maka Design System PR 8 — Wave 4 Real Components"
-      defaultSize={{ width: 1360, height: 860 }}
+      defaultSize={{ width: 1360, height: 900 }}
       backgroundColor={resolved().surfaces.panel.background}
     >
       {content}

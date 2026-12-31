@@ -24,6 +24,7 @@ import { WorkbenchInput } from '../WorkbenchInput';
 import {
   Button,
   FONT_SIZES,
+  lookRadius,
   resolveButtonRecipe,
   Tooltip,
   useResolvedTheme,
@@ -80,13 +81,14 @@ function Action(props: { icon: IconName; label: string; press(): void }) {
   return (
     <Button
       emphasis="bare"
+      surface="floating"
       accessibilityLabel={props.label}
       tooltip={<Tooltip content={props.label} />}
       onPress={props.press}
       style={{
         width: 32,
         height: 32,
-        borderRadius: 8,
+        borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
         alignItems: 'center',
         justifyContent: 'center',
       }}
@@ -94,7 +96,7 @@ function Action(props: { icon: IconName; label: string; press(): void }) {
       <Icon
         name={props.icon}
         size={16}
-        color={resolveButtonRecipe(theme(), { emphasis: 'bare' }).iconColor}
+        color={resolveButtonRecipe(theme(), { emphasis: 'bare', surface: 'floating' }).iconColor}
       />
     </Button>
   );
@@ -434,6 +436,7 @@ export function RelayBar(props: {
           <If when={preview()}>
             <Button
               emphasis="bare"
+              surface="floating"
               onPress={() => {
                 props.release();
                 void relay.confirm();
@@ -443,7 +446,7 @@ export function RelayBar(props: {
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 4,
-                borderRadius: 8,
+                borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
                 backgroundColor: withAlpha(fgText(), 0.09),
                 paddingHorizontal: 8,
                 height: 32,
@@ -458,7 +461,9 @@ export function RelayBar(props: {
               <Icon
                 name="send"
                 size={15}
-                color={resolveButtonRecipe(theme(), { emphasis: 'bare' }).iconColor}
+                color={
+                  resolveButtonRecipe(theme(), { emphasis: 'bare', surface: 'floating' }).iconColor
+                }
               />
             </Button>
           </If>

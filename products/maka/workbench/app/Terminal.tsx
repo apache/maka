@@ -641,7 +641,9 @@ export function Terminal(props: {
               minHeight: 28,
               paddingHorizontal: 10,
               paddingVertical: 0,
-              borderRadius: PILL,
+              borderRadius: useResolvedTheme().terminal
+                ? 0
+                : lookRadius(useResolvedTheme().look, PILL),
               flexDirection: 'row',
               alignItems: 'center',
               gap: 6,

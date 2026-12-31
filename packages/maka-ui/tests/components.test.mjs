@@ -1008,5 +1008,76 @@ test('PR 8 Wave 4 contrast matrix holds across all 36 themes + Paper Light dark 
       contrast(exitDot, theme.surfaces.panel.background) >= minUiRatio,
       `${label} Terminal exit dot contrast < ${minUiRatio}`,
     );
+
+    // 5. Floating bare button icon contrast (RelayBar Action & Confirm)
+    const floatingBareIcon = resolveButtonRecipe(theme, {
+      emphasis: 'bare',
+      surface: 'floating',
+    }).iconColor;
+    assert.ok(
+      contrast(floatingBareIcon, floatingBg) >= minTextRatio,
+      `${label} floating bare icon contrast < ${minTextRatio}`,
+    );
   }
+
+  // Structural regression guards for PR 8 Wave 4 R1 review findings:
+  // - Terminals.tsx: selected shell-tab inner Button must stay backgroundColor: 'transparent'
+  //   so it never double-paints states.selected over the outer shell-tab container.
+  const terminalsSrc = readFileSync(
+    fileURLToPath(new URL('../../../products/maka/workbench/app/Terminals.tsx', import.meta.url)),
+    'utf8',
+  );
+  const shellTabBlock = terminalsSrc.slice(
+    terminalsSrc.indexOf('testID={`shell-tab-'),
+    terminalsSrc.indexOf('/* Compact split / zoom / new-shell utility cluster */'),
+  );
+  assert.match(
+    shellTabBlock,
+    /selected=\{selected\(\)\}[\s\S]*?backgroundColor:\s*'transparent'/,
+    'Terminals.tsx selected shell-tab inner Button must explicitly keep backgroundColor: transparent',
+  );
+
+  // - Terminal.tsx: Scroll to bottom pill must flatten borderRadius to 0 in terminal mode
+  const terminalSrc = readFileSync(
+    fileURLToPath(new URL('../../../products/maka/workbench/app/Terminal.tsx', import.meta.url)),
+    'utf8',
+  );
+  const scrollPillBlock = terminalSrc.slice(
+    terminalSrc.indexOf('testID="terminal-scroll-bottom"'),
+    terminalSrc.indexOf('/* Clean exit footer'),
+  );
+  assert.match(
+    scrollPillBlock,
+    /borderRadius:\s*useResolvedTheme\(\)\.terminal\s*\?\s*0\s*:\s*lookRadius\(useResolvedTheme\(\)\.look,\s*PILL\)/,
+    'Terminal.tsx scroll-to-bottom pill must derive borderRadius from terminal ? 0 : lookRadius(look, PILL)',
+  );
+
+  // - TokenCount.tsx: interactive button must retain quiet hover/active feedback without stretching
+  const tokenCountSrc = readFileSync(
+    fileURLToPath(new URL('../../../products/maka/workbench/app/TokenCount.tsx', import.meta.url)),
+    'utf8',
+  );
+  assert.match(
+    tokenCountSrc,
+    /<Button[\s\S]*?emphasis="quiet"[\s\S]*?alignSelf:\s*'flex-start'/,
+    'TokenCount.tsx must use compact emphasis="quiet" with alignSelf: flex-start',
+  );
+
+  // - RelayBar.tsx: floating actions must pass surface: floating and terminal-safe lookRadius
+  const relayBarSrc = readFileSync(
+    fileURLToPath(
+      new URL('../../../products/maka/workbench/app/floating/RelayBar.tsx', import.meta.url),
+    ),
+    'utf8',
+  );
+  assert.equal(
+    (relayBarSrc.match(/surface:\s*'floating'/g) ?? []).length >= 2,
+    true,
+    'RelayBar.tsx must solve floating bare button icon colors with surface: floating',
+  );
+  assert.doesNotMatch(
+    relayBarSrc,
+    /borderRadius:\s*8\b/,
+    'RelayBar.tsx must not hardcode borderRadius: 8 instead of terminal ? 0 : lookRadius(look, 8)',
+  );
 });

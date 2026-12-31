@@ -57,8 +57,8 @@ export type ButtonSize = 'sm' | 'md';
 
 export type ButtonPressScale = 'default' | 'icon' | 'none';
 
-/** Backing surface context for transparent or surface-aware controls (supports mixed-polarity sidebars). */
-export type ControlSurface = 'panel' | 'canvas' | 'group';
+/** Backing surface context for transparent or surface-aware controls (supports mixed-polarity sidebars and floating overlays). */
+export type ControlSurface = 'panel' | 'canvas' | 'group' | 'floating';
 
 export type ButtonRecipeInput = {
   emphasis?: ButtonEmphasis;

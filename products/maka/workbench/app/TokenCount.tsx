@@ -56,14 +56,14 @@ export function TokenCount(props: {
       else={<Text style={{ ...textStyle(), userSelect: 'text' }}>{text()}</Text>}
     >
       <Button
-        emphasis="bare"
+        emphasis="quiet"
         accessibilityLabel={`${name()} · ${action()}`}
         tooltip={<Tooltip content={action()} />}
         onPress={() => exact.set(!exact())}
         style={{
           alignSelf: 'flex-start',
           minHeight: 0,
-          paddingHorizontal: 0,
+          paddingHorizontal: 2,
           paddingVertical: 0,
           borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 4),
           cursor: 'pointer',
