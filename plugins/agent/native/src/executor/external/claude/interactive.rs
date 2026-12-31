@@ -888,12 +888,16 @@ fn input_deadline(prompt: &str) -> tokio::time::Instant {
         + runtime::SETUP_TIMEOUT
         + Duration::from_secs(prompt.len() as u64 / (32 * 1024))
 }
-/// Whether a transcript row's content records this input. Claude writes the image
-/// markers first and records a pasted prompt between `<pasted_content id="…">` tags.
+/// Claude Code may insert one ASCII space after the last image marker, even
+/// before a pasted-content tag. Other whitespace belongs to the prompt.
 fn matches_input(content: &Value, input: &input::Submitted) -> bool {
+    let matches_prompt = |text: &str| text == input.prompt || matches_pasted(text, &input.prompt);
     content_text(content)
         .strip_prefix(input.markers.as_str())
-        .is_some_and(|text| text == input.prompt || matches_pasted(text, &input.prompt))
+        .is_some_and(|text| {
+            matches_prompt(text)
+                || (!input.markers.is_empty() && text.strip_prefix(' ').is_some_and(matches_prompt))
+        })
         && content.as_array().map_or(input.images == 0, |blocks| {
             !blocks.iter().any(|b| b["type"] == "tool_result")
                 && blocks.iter().filter(|b| b["type"] == "image").count() == input.images
@@ -1233,6 +1237,39 @@ impl LiveTurn<'_> {
         }
         Ok(None)
     }
+}
+
+#[test]
+fn image_separator_preserves_exact_prompt_matching() {
+    use serde_json::json;
+
+    let pasted =
+        "[Image #1] \n\n<pasted_content id=\"0db2\">\na\nb\nc\nd\n</pasted_content id=\"0db2\">\n";
+    for (text, prompt, expected) in [
+        ("[Image #1]short", "short", true),
+        ("[Image #1] short", "short", true),
+        (pasted, "a\nb\nc\nd", true),
+        ("[Image #1]  short", "  short", true),
+        ("[Image #1]  short", " short", true),
+        ("[Image #1]  short", "short", false),
+        ("[Image #1]\tshort", "short", false),
+        ("[Image #1] short ", "short", false),
+        ("[Image #2] short", "short", false),
+    ] {
+        let input = input::Submitted {
+            markers: "[Image #1]".into(),
+            prompt: prompt.into(),
+            images: 1,
+        };
+        let content = json!([{"type":"text","text":text},{"type":"image"}]);
+        assert_eq!(matches_input(&content, &input), expected, "{text:?}");
+    }
+    let plain = input::Submitted {
+        markers: String::new(),
+        prompt: "short".into(),
+        images: 0,
+    };
+    assert!(!matches_input(&json!(" short"), &plain));
 }
 
 #[cfg(test)]
