@@ -134,14 +134,10 @@ impl BoundedKvCache {
     }
 
     pub(crate) fn allocated_bytes(&self) -> usize {
-        let tensor_bytes = |t: &Tensor| {
-            let logical = t.elem_count().saturating_mul(t.dtype().size_in_bytes());
-            retained_tensor_bytes(logical, t.device().is_metal())
-        };
         self.k
             .as_ref()
-            .map_or(0, tensor_bytes)
-            .saturating_add(self.v.as_ref().map_or(0, tensor_bytes))
+            .map_or(0, tensor_retained_bytes)
+            .saturating_add(self.v.as_ref().map_or(0, tensor_retained_bytes))
     }
 
     /// Re-arm this KV cache for an incoming prompt that shares an exact
@@ -185,15 +181,20 @@ impl BoundedKvCache {
                 );
             }
             if k_cap < target_cap {
-                let add_slots = target_cap - reuse_len;
-                let prefix_k = k_buf.narrow(self.dim, 0, reuse_len)?;
-                let prefix_v = v_buf.narrow(self.dim, 0, reuse_len)?;
-                let mut ext_shape = k_buf.dims().to_vec();
-                ext_shape[self.dim] = add_slots;
-                let k_ext = Tensor::zeros(ext_shape.clone(), k_buf.dtype(), k_buf.device())?;
-                let v_ext = Tensor::zeros(ext_shape, v_buf.dtype(), v_buf.device())?;
-                *k_buf = Tensor::cat(&[&prefix_k, &k_ext], self.dim)?;
-                *v_buf = Tensor::cat(&[&prefix_v, &v_ext], self.dim)?;
+                // Allocate fresh contiguous backing buffers at target_cap and copy the
+                // contiguous reused prefix once via slice_set (unlike Tensor::cat on a
+                // non-contiguous multi-KV-head narrow view, which returns a non-contiguous
+                // tensor in Candle 0.9.2 and breaks subsequent slice_set calls).
+                let prefix_k = k_buf.narrow(self.dim, 0, reuse_len)?.contiguous()?;
+                let prefix_v = v_buf.narrow(self.dim, 0, reuse_len)?.contiguous()?;
+                let mut new_shape = k_buf.dims().to_vec();
+                new_shape[self.dim] = target_cap;
+                let k_fresh = Tensor::zeros(new_shape.clone(), k_buf.dtype(), k_buf.device())?;
+                k_fresh.slice_set(&prefix_k, self.dim, 0)?;
+                let v_fresh = Tensor::zeros(new_shape, v_buf.dtype(), v_buf.device())?;
+                v_fresh.slice_set(&prefix_v, self.dim, 0)?;
+                *k_buf = k_fresh;
+                *v_buf = v_fresh;
                 self.capacity = target_cap;
             } else {
                 self.capacity = k_cap;
@@ -433,6 +434,24 @@ pub(crate) fn retained_tensor_bytes(logical_bytes: usize, is_metal: bool) -> usi
     } else {
         logical_bytes
     }
+}
+
+/// Measure actual retained bytes for a K or V tensor.
+///
+/// On Apple Silicon Metal, reads the underlying `MTLBuffer::length()` directly
+/// via `storage_and_layout()` so pooled larger-buffer reuse is accounted for
+/// accurately against the 512 MiB cap; falls back to `retained_tensor_bytes`
+/// on CPU and non-Metal targets.
+fn tensor_retained_bytes(t: &Tensor) -> usize {
+    let logical = t.elem_count().saturating_mul(t.dtype().size_in_bytes());
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let (storage, _) = t.storage_and_layout();
+        if let candle_core::Storage::Metal(metal) = &*storage {
+            return metal.buffer().length().max(logical);
+        }
+    }
+    retained_tensor_bytes(logical, t.device().is_metal())
 }
 
 /// Resolve effective `(disable_thinking, max_thinking_tokens)` clamped against

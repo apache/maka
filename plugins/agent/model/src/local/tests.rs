@@ -3002,6 +3002,377 @@ fn prepare_for_reuse_preallocates_target_capacity_once_and_matches_cold_prefill(
     assert_eq!(warm_out, cold_out);
 }
 
+/// Regression test for multi-KV-head non-contiguous narrow views during
+/// `prepare_for_reuse()` when `reuse_len < old_capacity < target_cap`.
+///
+/// In Candle 0.9.2, calling `Tensor::cat` on a non-contiguous `narrow(2, 0, reuse_len)`
+/// with `num_kv_heads > 1` returns a non-contiguous tensor that breaks the next
+/// `append()` with `RequiresContiguous { op: "slice-set" }`.
+#[test]
+fn prepare_for_reuse_multi_kv_head_noncontiguous_prefix_matches_cold_on_cpu_and_metal() {
+    let verify_kv_device = |label: &str, device: &Device| {
+        const KV_HEADS: usize = 4;
+        const HEAD_DIM: usize = 8;
+        // Turn 1: prompt=16, max_new=4 -> old_capacity=20, populate 16 slots.
+        let mut kv = BoundedKvCache::new(2, 16, 4, 128);
+        assert_eq!(kv.capacity(), 20);
+        let init_k = Tensor::arange(0f32, (KV_HEADS * 16 * HEAD_DIM) as f32, device)
+            .unwrap()
+            .reshape((1, KV_HEADS, 16, HEAD_DIM))
+            .unwrap();
+        let init_v = (&init_k + 1000.0).unwrap();
+        let _ = kv
+            .append(&init_k, &init_v)
+            .expect("initial multi-kv append");
+
+        // Turn 2: reuse_len=10 < old_capacity=20 < target_cap=48 (prompt=32, max_new=16).
+        kv.prepare_for_reuse(10, 32, 16, 128)
+            .unwrap_or_else(|e| panic!("[{label}] prepare_for_reuse failed: {e}"));
+        assert_eq!(kv.current_seq_len(), 10);
+        assert_eq!(kv.capacity(), 48);
+
+        // Append remaining 22 tokens in 2 chunks; slice_set must succeed without RequiresContiguous.
+        let suffix_k1 =
+            Tensor::arange(5000f32, 5000f32 + (KV_HEADS * 11 * HEAD_DIM) as f32, device)
+                .unwrap()
+                .reshape((1, KV_HEADS, 11, HEAD_DIM))
+                .unwrap();
+        let suffix_v1 = (&suffix_k1 + 1000.0).unwrap();
+        let _ = kv
+            .append(&suffix_k1, &suffix_v1)
+            .unwrap_or_else(|e| panic!("[{label}] suffix chunk 1 append failed: {e}"));
+
+        let suffix_k2 =
+            Tensor::arange(9000f32, 9000f32 + (KV_HEADS * 11 * HEAD_DIM) as f32, device)
+                .unwrap()
+                .reshape((1, KV_HEADS, 11, HEAD_DIM))
+                .unwrap();
+        let suffix_v2 = (&suffix_k2 + 1000.0).unwrap();
+        let (out_k, out_v) = kv
+            .append(&suffix_k2, &suffix_v2)
+            .unwrap_or_else(|e| panic!("[{label}] suffix chunk 2 append failed: {e}"));
+        assert_eq!(kv.capacity(), 48);
+
+        let expected_k = Tensor::cat(
+            &[
+                &init_k.narrow(2, 0, 10).unwrap().contiguous().unwrap(),
+                &suffix_k1,
+                &suffix_k2,
+            ],
+            2,
+        )
+        .unwrap();
+        let expected_v = Tensor::cat(
+            &[
+                &init_v.narrow(2, 0, 10).unwrap().contiguous().unwrap(),
+                &suffix_v1,
+                &suffix_v2,
+            ],
+            2,
+        )
+        .unwrap();
+        let k_diff = (&out_k - &expected_k)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        let v_diff = (&out_v - &expected_v)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(
+            k_diff < 1e-5 && v_diff < 1e-5,
+            "[{label}] diff k={k_diff} v={v_diff}"
+        );
+    };
+
+    verify_kv_device("CPU", &Device::Cpu);
+    let (pref_dev, pref_mode) = super::select_device();
+    if pref_dev.is_metal() {
+        verify_kv_device("Metal", &pref_dev);
+    }
+
+    // End-to-end LoadedQwen3Model multi-turn check with num_kv_heads = 2 (q_heads = 4).
+    let dir = TempDirGuard::new("maka-multi-kv-head-e2e");
+    let gguf = dir.path().join("multi_kv_qwen3.gguf");
+    {
+        const HIDDEN: usize = 16;
+        const FFN: usize = 32;
+        const Q_HEADS: usize = 4;
+        const KV_HEADS: usize = 2;
+        const HEAD_DIM: usize = 4;
+        const VOCAB: usize = 16;
+
+        let vocab: [&str; VOCAB] = [
+            "hello",
+            "Ġworld",
+            "!",
+            "Ċ",
+            "Ġ",
+            "a",
+            "b",
+            "user",
+            "system",
+            "assistant",
+            "ok",
+            "<|endoftext|>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<think>",
+            "</think>",
+        ];
+        let token_types: [u32; VOCAB] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3];
+
+        let mut emb = vec![0.0f32; VOCAB * HIDDEN];
+        for r in 0..VOCAB {
+            for c in 0..HIDDEN {
+                let phase = (r as f32 + 1.0) * 0.41 + (c as f32 + 1.0) * 0.73;
+                emb[r * HIDDEN + c] = phase.sin() * 0.75 + (phase * 0.5).cos() * 0.25;
+            }
+        }
+        let mut out_w = vec![0.0f32; VOCAB * HIDDEN];
+        for r in 0..VOCAB {
+            for c in 0..HIDDEN {
+                if r >= 11 {
+                    out_w[r * HIDDEN + c] = -5.0;
+                } else {
+                    let phase = (r as f32 + 1.0) * 0.57 - (c as f32 + 1.0) * 0.31;
+                    out_w[r * HIDDEN + c] = phase.cos() * 1.4;
+                }
+            }
+        }
+        let fill_wave = |len: usize, seed: f32| -> Vec<f32> {
+            (0..len)
+                .map(|i| ((i as f32 + 1.0) * seed).sin() * 0.25)
+                .collect()
+        };
+        let tensors: Vec<(&str, Vec<u64>, Vec<f32>)> = vec![
+            ("token_embd.weight", vec![HIDDEN as u64, VOCAB as u64], emb),
+            ("output_norm.weight", vec![HIDDEN as u64], vec![1.0; HIDDEN]),
+            ("output.weight", vec![HIDDEN as u64, VOCAB as u64], out_w),
+            (
+                "blk.0.attn_norm.weight",
+                vec![HIDDEN as u64],
+                vec![1.0; HIDDEN],
+            ),
+            (
+                "blk.0.attn_q.weight",
+                vec![HIDDEN as u64, (Q_HEADS * HEAD_DIM) as u64],
+                fill_wave(HIDDEN * Q_HEADS * HEAD_DIM, 0.37),
+            ),
+            (
+                "blk.0.attn_k.weight",
+                vec![HIDDEN as u64, (KV_HEADS * HEAD_DIM) as u64],
+                fill_wave(HIDDEN * KV_HEADS * HEAD_DIM, 0.53),
+            ),
+            (
+                "blk.0.attn_v.weight",
+                vec![HIDDEN as u64, (KV_HEADS * HEAD_DIM) as u64],
+                fill_wave(HIDDEN * KV_HEADS * HEAD_DIM, 0.71),
+            ),
+            (
+                "blk.0.attn_output.weight",
+                vec![(Q_HEADS * HEAD_DIM) as u64, HIDDEN as u64],
+                fill_wave(Q_HEADS * HEAD_DIM * HIDDEN, 0.29),
+            ),
+            (
+                "blk.0.attn_q_norm.weight",
+                vec![HEAD_DIM as u64],
+                vec![1.0; HEAD_DIM],
+            ),
+            (
+                "blk.0.attn_k_norm.weight",
+                vec![HEAD_DIM as u64],
+                vec![1.0; HEAD_DIM],
+            ),
+            (
+                "blk.0.ffn_norm.weight",
+                vec![HIDDEN as u64],
+                vec![1.0; HIDDEN],
+            ),
+            (
+                "blk.0.ffn_gate.weight",
+                vec![HIDDEN as u64, FFN as u64],
+                fill_wave(HIDDEN * FFN, 0.19),
+            ),
+            (
+                "blk.0.ffn_up.weight",
+                vec![HIDDEN as u64, FFN as u64],
+                fill_wave(HIDDEN * FFN, 0.23),
+            ),
+            (
+                "blk.0.ffn_down.weight",
+                vec![FFN as u64, HIDDEN as u64],
+                fill_wave(FFN * HIDDEN, 0.43),
+            ),
+        ];
+
+        let mut hdr = Vec::new();
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        let push_kv_str = |buf: &mut Vec<u8>, k: &str, v: &str| {
+            push_str(buf, k);
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            push_str(buf, v);
+        };
+        let push_kv_u32 = |buf: &mut Vec<u8>, k: &str, v: u32| {
+            push_str(buf, k);
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        };
+        let push_kv_f32 = |buf: &mut Vec<u8>, k: &str, v: f32| {
+            push_str(buf, k);
+            buf.extend_from_slice(&6u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        };
+
+        hdr.extend_from_slice(b"GGUF");
+        hdr.extend_from_slice(&3u32.to_le_bytes());
+        hdr.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        hdr.extend_from_slice(&14u64.to_le_bytes());
+        push_kv_str(&mut hdr, "general.architecture", "qwen3");
+        push_kv_u32(&mut hdr, "qwen3.block_count", 1);
+        push_kv_u32(&mut hdr, "qwen3.embedding_length", HIDDEN as u32);
+        push_kv_u32(&mut hdr, "qwen3.attention.head_count", Q_HEADS as u32);
+        push_kv_u32(&mut hdr, "qwen3.attention.head_count_kv", KV_HEADS as u32);
+        push_kv_u32(&mut hdr, "qwen3.attention.key_length", HEAD_DIM as u32);
+        push_kv_u32(&mut hdr, "qwen3.context_length", 128);
+        push_kv_f32(&mut hdr, "qwen3.rope.freq_base", 10_000.0);
+        push_kv_f32(&mut hdr, "qwen3.attention.layer_norm_rms_epsilon", 1e-6);
+        push_kv_u32(&mut hdr, "tokenizer.ggml.eos_token_id", 11);
+
+        push_str(&mut hdr, "tokenizer.ggml.tokens");
+        hdr.extend_from_slice(&9u32.to_le_bytes());
+        hdr.extend_from_slice(&8u32.to_le_bytes());
+        hdr.extend_from_slice(&(VOCAB as u64).to_le_bytes());
+        for tok in vocab {
+            push_str(&mut hdr, tok);
+        }
+        push_str(&mut hdr, "tokenizer.ggml.token_type");
+        hdr.extend_from_slice(&9u32.to_le_bytes());
+        hdr.extend_from_slice(&4u32.to_le_bytes());
+        hdr.extend_from_slice(&(VOCAB as u64).to_le_bytes());
+        for ty in token_types {
+            hdr.extend_from_slice(&ty.to_le_bytes());
+        }
+        push_str(&mut hdr, "tokenizer.ggml.merges");
+        hdr.extend_from_slice(&9u32.to_le_bytes());
+        hdr.extend_from_slice(&8u32.to_le_bytes());
+        hdr.extend_from_slice(&0u64.to_le_bytes());
+        push_kv_str(&mut hdr, "tokenizer.ggml.model", "gpt2");
+
+        let mut data = Vec::new();
+        let mut offsets = Vec::with_capacity(tensors.len());
+        for (_, _, values) in &tensors {
+            let rem = data.len() % 32;
+            if rem != 0 {
+                data.resize(data.len() + (32 - rem), 0);
+            }
+            offsets.push(data.len() as u64);
+            for v in values {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        for ((name, dims, _), offset) in tensors.iter().zip(offsets.iter()) {
+            push_str(&mut hdr, name);
+            hdr.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in dims {
+                hdr.extend_from_slice(&d.to_le_bytes());
+            }
+            hdr.extend_from_slice(&0u32.to_le_bytes());
+            hdr.extend_from_slice(&offset.to_le_bytes());
+        }
+        let rem = hdr.len() % 32;
+        if rem != 0 {
+            hdr.resize(hdr.len() + (32 - rem), 0);
+        }
+        hdr.extend_from_slice(&data);
+        fs::write(&gguf, hdr).expect("write multi_kv gguf");
+    }
+
+    let turn1 = vec![
+        ChatMessage {
+            role: "system",
+            content: "ok hello world".into(),
+        },
+        ChatMessage {
+            role: "user",
+            content: "hello a".into(),
+        },
+    ];
+    let turn2 = vec![
+        ChatMessage {
+            role: "system",
+            content: "ok hello world".into(),
+        },
+        ChatMessage {
+            role: "user",
+            content: "hello a".into(),
+        },
+        ChatMessage {
+            role: "assistant",
+            content: "ok hello world! a b".into(),
+        },
+        ChatMessage {
+            role: "user",
+            content: "hello b a ok hello world!".into(),
+        },
+    ];
+    let opts = GenerationOptions {
+        max_new_tokens: 6,
+        disable_thinking: true,
+        max_thinking_tokens: None,
+        repeat_penalty: 1.05,
+        repeat_last_n: 32,
+    };
+
+    let run_e2e = |label: &str, device: Device, mode: LocalAccelerationMode| {
+        let warm =
+            LoadedQwen3Model::load_from_gguf(&gguf, device.clone(), mode).expect("load warm");
+        let cold = LoadedQwen3Model::load_from_gguf(&gguf, device, mode).expect("load cold");
+        cold.set_prefix_cache_max_bytes(0);
+
+        for (idx, msgs) in [&turn1, &turn2].iter().enumerate() {
+            let mut warm_out = String::new();
+            let warm_sum = warm
+                .generate_chat_stream(msgs, &opts, &CancellationToken::new(), |d| {
+                    warm_out.push_str(d);
+                    Ok(())
+                })
+                .unwrap_or_else(|e| panic!("[{label}] turn {} warm failed: {e}", idx + 1));
+            let mut cold_out = String::new();
+            let cold_sum = cold
+                .generate_chat_stream(msgs, &opts, &CancellationToken::new(), |d| {
+                    cold_out.push_str(d);
+                    Ok(())
+                })
+                .expect("cold turn");
+            assert_eq!(warm_out, cold_out, "[{label}] turn {} mismatch", idx + 1);
+            assert_eq!(warm_sum.output_tokens, cold_sum.output_tokens);
+            if idx == 1 {
+                assert!(warm_sum.cached_input_tokens > 0);
+            }
+        }
+    };
+    run_e2e("CPU", Device::Cpu, LocalAccelerationMode::Cpu);
+    if pref_dev.is_metal() {
+        run_e2e("Metal", pref_dev, pref_mode);
+    }
+}
+
 #[test]
 fn metal_retained_bytes_accounting_and_compact_detaches_oversized_backing_storage() {
     // Qwen3-0.6B: 28 layers * 2 tensors = 56 tensors; 8 kv_heads * 128 head_dim * 4B = 4096 B/tok/tensor.
@@ -3046,18 +3417,19 @@ fn metal_retained_bytes_accounting_and_compact_detaches_oversized_backing_storag
         "compact() must copy into a fresh backing tensor and release the 32-slot storage"
     );
 
-    // Also verify real Metal GPU (when available) power-of-two accounting + compact copy.
+    // Also verify real Metal GPU (when available) buffer().length() accounting + compact copy.
     let (pref_dev, _) = super::select_device();
     if pref_dev.is_metal() {
         let mut metal_kv = BoundedKvCache::new(2, 30, 0, 64);
         let mk = Tensor::zeros((1, 8, 30, 128), candle_core::DType::F32, &pref_dev).unwrap();
         let mv = Tensor::zeros((1, 8, 30, 128), candle_core::DType::F32, &pref_dev).unwrap();
         let _ = metal_kv.append(&mk, &mv).expect("metal append");
-        // Logical per tensor: 8 * 30 * 128 * 4 = 122,880 B -> Metal pow2 = 131,072 B; K+V = 262,144 B.
-        assert_eq!(metal_kv.allocated_bytes(), 262_144);
+        // Logical per tensor: 8 * 30 * 128 * 4 = 122,880 B -> Metal buffer >= 131,072 B; K+V >= 262,144 B.
+        assert!(metal_kv.allocated_bytes() >= 262_144);
         metal_kv.compact(16).expect("metal compact 30 -> 16");
-        // Logical per tensor: 8 * 16 * 128 * 4 = 65,536 B (exact pow2); K+V = 131,072 B.
-        assert_eq!(metal_kv.allocated_bytes(), 131_072);
+        assert_eq!(metal_kv.capacity(), 16);
+        // Logical per tensor: 8 * 16 * 128 * 4 = 65,536 B -> Metal buffer >= 65,536 B; K+V >= 131,072 B.
+        assert!(metal_kv.allocated_bytes() >= 131_072);
     }
 
     // If budget is smaller than a single token's retained bytes, check-in drops the slot.
@@ -3605,7 +3977,7 @@ fn control_token_guards_drop_orphan_close_duplicate_open_and_bpe_split_close_fal
     assert_eq!(dup_sum.reasoning_tokens, 4);
 
     // 3. BPE-split fallback when think_close_id == None:
-    //    Vocab has NO dedicated "<think>" or "</think>" special tokens—only BPE pieces
+    //    Vocab has NO dedicated "<think>" or "</think>" special tokens - only BPE pieces
     //    "<", "think", "</", ">". Soft-close encodes "</think>" via BPE and injects
     //    into KV cache before closing ThinkStreamParser so the model transitions to "ok".
     let bpe_vocab: [&str; 16] = [
