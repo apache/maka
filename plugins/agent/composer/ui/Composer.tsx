@@ -710,16 +710,25 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
     const permission = state?.permission();
     if (!dictationPreferences.enabled() || !state || !permission) return null;
     const request = permission === 'request';
+    const hasAction = request || platform.os !== 'linux';
     return {
       tone: 'info',
       message: tr(request ? 'dictation.permission.required' : microphonePermissionKey()),
-      action: {
-        label: tr(
-          request ? 'Allow' : platform.os === 'windows' ? 'Open settings' : 'Open System Settings',
-        ),
-        disabled: state.authorizing(),
-        onPress: () => void state.authorize(),
-      },
+      ...(hasAction
+        ? {
+            action: {
+              label: tr(
+                request
+                  ? 'Allow'
+                  : platform.os === 'windows'
+                    ? 'Open settings'
+                    : 'Open System Settings',
+              ),
+              disabled: state.authorizing(),
+              onPress: () => void state.authorize(),
+            },
+          }
+        : {}),
       onDismiss: state.dismissPermission,
     };
   };

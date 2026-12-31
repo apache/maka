@@ -629,7 +629,7 @@ export declare class ApplicationHost {
   dictationStoragePrefix(): string;
   dictationMicrophoneStatus(): string;
   authorizeDictationMicrophone(): Promise<void>;
-  dictationMicrophones(): (unknown)[];
+  dictationMicrophones(): Promise<(unknown)[]>;
   realtimeCapabilities(): unknown;
   resolveRealtimeEndpoint(input: unknown): string;
   startRealtime(input: unknown): Promise<void>;

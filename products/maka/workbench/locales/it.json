@@ -4051,6 +4051,7 @@
   "dictation.error.macos_required": "La dettatura richiede macOS.",
   "dictation.error.microphone_in_use": "Un’altra applicazione sta usando il microfono.",
   "dictation.error.microphone_permission_denied": "Consenti a Maka l’accesso al microfono in Impostazioni di Sistema.",
+  "dictation.error.microphone_permission_denied_linux": "Consenti a Maka l’accesso al microfono nelle impostazioni audio o dei permessi di sistema.",
   "dictation.error.microphone_permission_denied_windows": "In Impostazioni, consenti alle app desktop di accedere al microfono.",
   "dictation.error.microphone_start_failed": "Impossibile avviare il microfono.",
   "dictation.error.model_connection_required": "Scegli prima una connessione al modello DeepSeek nelle Impostazioni.",

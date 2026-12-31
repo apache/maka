@@ -124,8 +124,11 @@ test('web stage launchpad hides interactive terminals while preserving other wor
   assert.deepEqual(noWorkspaceIds, []);
 });
 
-test('supportsDictationOnPlatform is false on web so Settings hides the declared dictation page', () => {
+test('supportsDictationOnPlatform is enabled on macOS, Windows, and Linux desktop and hidden on web/terminal', () => {
   assert.equal(supportsDictationOnPlatform('web', 'desktop'), false);
   assert.equal(supportsDictationOnPlatform('macos', 'desktop'), true);
+  assert.equal(supportsDictationOnPlatform('windows', 'desktop'), true);
+  assert.equal(supportsDictationOnPlatform('linux', 'desktop'), true);
   assert.equal(supportsDictationOnPlatform('macos', 'terminal'), false);
+  assert.equal(supportsDictationOnPlatform('linux', 'terminal'), false);
 });

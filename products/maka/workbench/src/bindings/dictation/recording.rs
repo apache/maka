@@ -17,27 +17,32 @@
  * under the License.
  */
 
+use maka_audio_duplex::SAMPLE_RATE;
 #[cfg(any(target_os = "macos", windows))]
-use maka_audio_duplex::Frame;
-use maka_audio_duplex::{SAMPLE_RATE, Subscription};
+use maka_audio_duplex::{Frame, Subscription};
+#[cfg(any(target_os = "macos", windows))]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU32, Ordering},
+};
 use std::{
     fs::File,
     io::{self, Seek, Write},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
-    },
 };
 
+#[cfg(any(target_os = "macos", windows))]
 static DICTATING: AtomicBool = AtomicBool::new(false);
 
+#[cfg(any(target_os = "macos", windows))]
 struct Lease;
+#[cfg(any(target_os = "macos", windows))]
 impl Drop for Lease {
     fn drop(&mut self) {
         DICTATING.store(false, Ordering::Release);
     }
 }
 
+#[cfg(any(target_os = "macos", windows))]
 pub(super) struct Recording {
     input: Subscription,
     file: File,
@@ -46,8 +51,8 @@ pub(super) struct Recording {
     _directory: Arc<tempfile::TempDir>,
     _lease: Arc<Lease>,
 }
+#[cfg(any(target_os = "macos", windows))]
 impl Recording {
-    #[cfg(any(target_os = "macos", windows))]
     pub(super) fn start(
         device: &str,
         directory: Arc<tempfile::TempDir>,

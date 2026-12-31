@@ -1614,17 +1614,9 @@ impl ApplicationHost {
         .await
     }
 
-    pub fn dictation_microphones(&self) -> Vec<serde_json::Value> {
-        match maka_audio_duplex::microphones() {
-            Ok(devices) => devices
-                .into_iter()
-                .map(|mic| serde_json::json!(mic))
-                .collect(),
-            Err(error) => {
-                log::warn!("Microphone enumeration failed: {error}");
-                Vec::new()
-            }
-        }
+    pub async fn dictation_microphones(this: Instance<Self>) -> Vec<serde_json::Value> {
+        drop(this);
+        dictation::microphones().await
     }
 
     pub fn realtime_capabilities(&self) -> JsonValue {

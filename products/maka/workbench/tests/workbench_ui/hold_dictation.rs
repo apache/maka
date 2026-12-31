@@ -120,7 +120,8 @@ impl HoldDictationTestHost {
         self.state.prefix.clone()
     }
 
-    pub fn dictation_microphones(&self) -> Vec<Value> {
+    pub async fn dictation_microphones(this: Instance<Self>) -> Vec<Value> {
+        drop(this);
         vec![json!({ "id": "built-in-mic", "name": "MacBook Pro Microphone" })]
     }
 

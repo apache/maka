@@ -1222,7 +1222,7 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
 }
 
 export const supportsDictationOnPlatform = (os: string, idiom: string): boolean =>
-  (os === 'macos' || os === 'windows') && idiom !== 'terminal';
+  (os === 'macos' || os === 'windows' || os === 'linux') && idiom !== 'terminal';
 
 export function protocolSupportsModelAndHints(
   protocol: DictationProtocol | null | undefined,
