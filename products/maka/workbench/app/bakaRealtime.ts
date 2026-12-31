@@ -28,10 +28,10 @@ import {
 } from './quick-commands';
 import type {
   CatalogMutationResult,
+  RealtimeProtocol,
   SettingsConnectionsPage,
   SettingsConnectionsRead,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
-import type { AgentRealtimeCallInput_RealtimeProtocol } from '../../../../packages/plugin-sdk/src/generated/methods';
 import { createHost, uiHost } from './host';
 import { settingsValue } from './settingsReply';
 import { tr } from './locale';
@@ -42,7 +42,42 @@ export const supportsRealtime = () =>
   platform.idiom !== 'terminal' &&
   (platform.os === 'macos' || platform.os === 'windows');
 
-export type Backend = AgentRealtimeCallInput_RealtimeProtocol;
+export type Backend = RealtimeProtocol;
+
+export type RealtimeEndpointPreviewInput = {
+  baseUrl: string;
+  backend: Backend;
+  model?: string;
+  screen: boolean;
+  endpoint?: string;
+};
+
+export type RealtimeEndpointPreview =
+  | { kind: 'ok'; url: string }
+  | { kind: 'error'; message: string };
+
+export function previewRealtimeEndpoint(
+  input: RealtimeEndpointPreviewInput,
+): RealtimeEndpointPreview | null {
+  const nativeResolve = (host as { resolveRealtimeEndpoint?: (arg: unknown) => string })
+    .resolveRealtimeEndpoint;
+  if (typeof nativeResolve !== 'function') return null;
+  const payload = {
+    baseUrl: input.baseUrl,
+    backend: input.backend,
+    model: input.model?.trim() || undefined,
+    screen: input.screen,
+    endpoint: input.endpoint?.trim() || undefined,
+  };
+  try {
+    return { kind: 'ok', url: nativeResolve.call(host, payload) };
+  } catch (reason) {
+    return {
+      kind: 'error',
+      message: reason instanceof Error ? reason.message : String(reason),
+    };
+  }
+}
 export const protocols = {
   openai_live: { title: 'OpenAI Live', detail: 'OpenAI gpt-live-1 / 1.2 · Azure Foundry Live' },
   openai_realtime: {
@@ -62,6 +97,7 @@ type Preferences = {
   backend: Backend;
   connectionId?: string | null;
   model?: string;
+  endpoint?: string;
   screen: boolean;
   typing: string | null;
   hold: string | null;
@@ -195,6 +231,7 @@ function parsePreferences(raw: string) {
     !Object.hasOwn(protocols, backend) ||
     (value.connectionId != null && typeof value.connectionId !== 'string') ||
     (value.model != null && typeof value.model !== 'string') ||
+    (value.endpoint != null && typeof value.endpoint !== 'string') ||
     typeof value.screen !== 'boolean' ||
     (typing !== null &&
       (typeof typing !== 'string' || !isRecordableShortcut(typing, apple, keys))) ||
@@ -213,6 +250,7 @@ function parsePreferences(raw: string) {
       backend,
       connectionId: value.connectionId,
       model: value.model ?? undefined,
+      endpoint: value.endpoint ?? undefined,
       screen: value.screen,
       typing,
       hold: value.hold,
@@ -320,11 +358,13 @@ function createRealtime() {
     }
   };
   const input = (test: boolean) => {
-    const { backend, connectionId, model, screen } = preferences();
+    const { backend, connectionId, model, endpoint, screen } = preferences();
+    const trimmedEndpoint = endpoint?.trim();
     return {
       backend,
       connectionId,
       model: model?.trim() || undefined,
+      ...(trimmedEndpoint ? { endpoint: trimmedEndpoint } : {}),
       screen: screen && capabilities()[backend].vision,
       test,
     };
@@ -408,15 +448,27 @@ function createRealtime() {
   const change = (patch: Partial<Preferences>) => {
     if (!ready()) return;
     const previous = preferences();
+    const connectionChanged =
+      patch.connectionId !== undefined && patch.connectionId !== previous.connectionId;
     const next =
       patch.backend && patch.backend !== previous.backend
-        ? { ...previous, connectionId: undefined, model: undefined, screen: false, ...patch }
-        : { ...previous, ...patch };
+        ? {
+            ...previous,
+            connectionId: undefined,
+            model: undefined,
+            endpoint: undefined,
+            screen: false,
+            ...patch,
+          }
+        : connectionChanged && !Object.hasOwn(patch, 'endpoint')
+          ? { ...previous, endpoint: undefined, ...patch }
+          : { ...previous, ...patch };
     const disconnect =
       !next.enabled ||
       next.backend !== previous.backend ||
       next.connectionId !== previous.connectionId ||
-      next.model !== previous.model;
+      next.model !== previous.model ||
+      next.endpoint !== previous.endpoint;
     if (disconnect || next.screen !== previous.screen) {
       if (session() || stopping()) void stop(!disconnect && session() === 'call' && !stopping());
       else state.set(idle);

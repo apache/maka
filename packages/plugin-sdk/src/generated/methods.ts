@@ -2172,11 +2172,6 @@ export type AgentReadRemoteImageOutput_AgentFileContent =
       mimeType: string;
     };
 export type AgentReadRemoteImageOutput_AgentFileKind = 'file' | 'directory' | 'symlink' | 'other';
-export type AgentRealtimeCallInput_RealtimeProtocol =
-  | 'openai_live'
-  | 'openai_realtime'
-  | 'gemini_live'
-  | 'minicpm';
 export type AgentRealtimeCallOutput_Output =
   | {
       Fc: {
@@ -2188,11 +2183,6 @@ export type AgentRealtimeCallOutput_Output =
   | {
       Stream: string;
     };
-export type AgentRealtimeConnectionsInput_RealtimeProtocol =
-  | 'openai_live'
-  | 'openai_realtime'
-  | 'gemini_live'
-  | 'minicpm';
 export type AgentRealtimePushInput_RealtimeCommand =
   | {
       kind: 'media';
@@ -7648,9 +7638,10 @@ export interface ServiceMethods {
     realtimeCall: {
       mode: 'subscription';
       input: {
-        backend: AgentRealtimeCallInput_RealtimeProtocol;
+        backend: Runtime.RealtimeProtocol;
         connectionId?: string | null;
         model?: string | null;
+        endpoint?: string | null;
         screen: boolean;
         test: boolean;
       };
@@ -7689,7 +7680,7 @@ export interface ServiceMethods {
     realtimeConnections: {
       mode: 'query';
       input: {
-        backend: AgentRealtimeConnectionsInput_RealtimeProtocol;
+        backend: Runtime.RealtimeProtocol;
       };
       output: AgentRealtimeConnectionsOutput_RealtimeConnection[];
     };
@@ -10056,6 +10047,9 @@ export interface ServiceMethods {
         | {
             kind: 'ready';
             connection: Runtime.ConnectionVersionBasis;
+          }
+        | {
+            kind: 'empty';
           }
         | {
             kind: 'failed';
@@ -12762,6 +12756,7 @@ export interface AgentReadPatchOutput_AgentWorkspacePatch {
 export interface AgentRealtimeConnectionsOutput_RealtimeConnection {
   connectionId: string;
   name: string;
+  baseUrl?: string | null;
   [k: string]: unknown | undefined;
 }
 /**

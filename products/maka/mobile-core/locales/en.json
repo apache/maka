@@ -1448,5 +1448,6 @@
   "Weekday Sun short": "Sun",
   "Mute notifications": "Mute notifications",
   "Muted": "Muted",
-  "{count} unread": "{count} unread"
+  "{count} unread": "{count} unread",
+  "No models were discovered from this endpoint. You can add a model manually.": "No models were discovered from this endpoint. You can add a model manually."
 }

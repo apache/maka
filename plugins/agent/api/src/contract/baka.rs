@@ -670,6 +670,8 @@ pub struct RealtimeConnections {
 pub struct RealtimeConnection {
     pub connection_id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
@@ -678,6 +680,8 @@ pub struct RealtimeStart {
     pub backend: maka_agent_facts::duplex::RealtimeProtocol,
     pub connection_id: Option<String>,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
     pub screen: bool,
     pub test: bool,
 }

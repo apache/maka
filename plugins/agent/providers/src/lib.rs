@@ -29,13 +29,24 @@ mod metadata;
 mod usage;
 pub use facts::AudioTranscriptionProtocol;
 
+pub fn realtime_protocols(
+    provider: &maka_agent_facts::provider::Identity,
+) -> Vec<maka_agent_facts::duplex::RealtimeProtocol> {
+    if provider.package_id != api::ID {
+        return Vec::new();
+    }
+    facts::provider_facts(&provider.name)
+        .ok()
+        .filter(|p| !p.retired)
+        .map(|p| p.realtime.clone())
+        .unwrap_or_default()
+}
+
 pub fn supports_realtime(
     provider: &maka_agent_facts::provider::Identity,
     protocol: maka_agent_facts::duplex::RealtimeProtocol,
 ) -> bool {
-    provider.package_id == api::ID
-        && facts::provider_facts(&provider.name)
-            .is_ok_and(|p| !p.retired && p.realtime.contains(&protocol))
+    realtime_protocols(provider).contains(&protocol)
 }
 
 pub use metadata::{model_metadata, model_request};

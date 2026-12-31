@@ -51,6 +51,8 @@ import type {
 import {
   quickToolsSettings,
   quickToolView,
+  type ConnectionsIntent,
+  type OpenConnectionsOptions,
   type SettingsPageInput,
   type SettingsPageNavigation,
   type SettingsRoute,
@@ -427,11 +429,13 @@ export function ModelSettings(props: {
         operations.error.set('');
         operations.notice.set('');
       }
+      if (target.id !== 'connections') connectionsIntent.set(null);
       anchor.set(null);
       pending.set(null);
       props.route.set({ instance: target.instance.instance, id: target.id });
     });
   };
+  const connectionsIntent = signal<ConnectionsIntent | null>(null);
   const query = signal('');
   const composing = signal(false);
   const field = signal<InputRef | null>(null);
@@ -753,9 +757,29 @@ export function ModelSettings(props: {
   });
   const input = (contribution: UiContributionRef): SettingsPageInput<JSX.Element> => ({
     settings: {
-      openConnections() {
+      openConnections(options?: OpenConnectionsOptions) {
         const target = pages().find((item) => item.id === 'connections');
-        if (target) choose({ from: contribution.key, to: target.key });
+        if (!target) return;
+        connectionsIntent.set(
+          options
+            ? {
+                ...options,
+                returnToKey: contribution.key,
+              }
+            : null,
+        );
+        choose({ from: contribution.key, to: target.key });
+      },
+      connectionsIntent: () => connectionsIntent(),
+      completeConnectionsIntent(connectionId?: string) {
+        const intent = connectionsIntent();
+        if (!intent) return;
+        connectionsIntent.set(null);
+        if (connectionId) intent.onConnectionSaved?.(connectionId);
+        choose({ from: contribution.key, to: intent.returnToKey });
+      },
+      clearConnectionsIntent() {
+        connectionsIntent.set(null);
       },
       attach(value) {
         const registration = { key: contribution.key, value };
@@ -786,6 +810,7 @@ export function ModelSettings(props: {
     toast.show({ id: SETTINGS_NOTICE_TOAST_ID, tone: 'info', message });
   });
   cleanup(() => {
+    connectionsIntent.set(null);
     if (lastNotice) toast.dismiss(SETTINGS_NOTICE_TOAST_ID);
     if (!operations.pending().length) operations.notice.set('');
   });

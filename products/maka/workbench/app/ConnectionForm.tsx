@@ -92,6 +92,15 @@ const modelViewportHeight = () =>
 const blocked = (o: ModelSettingsOwner) =>
   o.busy() || o.loading() || !!o.openingProvider() || !o.pendingKnown() || o.pending().length > 0;
 
+const showsBaseUrlInMainForm = (
+  owner: ModelSettingsOwner,
+  provider: {
+    readonly descriptor: { readonly customEndpoint?: boolean; readonly discovery: boolean };
+  },
+) =>
+  owner.editableBaseUrl() &&
+  (Boolean(provider.descriptor.customEndpoint) || !provider.descriptor.discovery);
+
 const submitConnection = (owner: ModelSettingsOwner) => () => {
   const form = owner.editor();
   if (!form || blocked(owner) || (form.baseline && !owner.dirty())) return;
@@ -304,7 +313,7 @@ function ConnectionStandardForm(props: {
       hasPlanSelect() ||
         keyed() ||
         owner.offersDictation() ||
-        form().provider.descriptor.customEndpoint ||
+        showsBaseUrlInMainForm(owner, form().provider) ||
         form().baseline,
     );
   const submit = submitConnection(owner);
@@ -452,7 +461,7 @@ function ConnectionStandardForm(props: {
               onPress={inputAction(owner.toggleDictation, owner.action())}
             />
           </If>
-          <If when={form().provider.descriptor.customEndpoint}>
+          <If when={showsBaseUrlInMainForm(owner, form().provider)}>
             <SettingsInput
               label={tr('Base URL')}
               value={form().baseUrl}
@@ -484,7 +493,9 @@ function ConnectionStandardForm(props: {
       >
         <UsageAccessKey owner={owner} requiresTeam={usageAuthentication() === 'team_access_key'} />
       </If>
-      <If when={form().baseline}>
+      <If
+        when={form().baseline && (form().provider.descriptor.discovery || owner.modelCount() > 0)}
+      >
         <SettingsSection
           title={tr('Models')}
           subtitle={modelsSummary()}
@@ -493,7 +504,9 @@ function ConnectionStandardForm(props: {
               ? tr(
                   'Could not fetch models. Check the provider credential, endpoint and network, or add a model manually.',
                 )
-              : undefined
+              : owner.discovery() === 'empty'
+                ? tr('No models were discovered from this endpoint. You can add a model manually.')
+                : undefined
           }
           noteWarns={owner.discovery() === 'failed'}
           trailing={
@@ -799,7 +812,7 @@ export function ConnectionAdvanced(props: { settings: ModelSettingsOwner }) {
           disabled={disabled()}
           readonly={!!form().baseline}
         />
-        <If when={owner.editableBaseUrl() && !form().provider.descriptor.customEndpoint}>
+        <If when={owner.editableBaseUrl() && !showsBaseUrlInMainForm(owner, form().provider)}>
           <SettingsInput
             label={tr('Base URL')}
             value={form().baseUrl}

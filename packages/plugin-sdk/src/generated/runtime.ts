@@ -2562,6 +2562,7 @@ export type SettingsConnectionDetail =
 export type ApiProtocol = 'openai-chat-completions' | 'openai-responses' | 'anthropic-messages';
 export type ModelModality = 'text' | 'image' | 'audio' | 'pdf' | 'video';
 export type RelayServiceTier = 'fast';
+export type RealtimeProtocol = 'openai_live' | 'openai_realtime' | 'gemini_live' | 'minicpm';
 export type UsageAuthentication = 'provider' | 'access_key' | 'team_access_key';
 export type SettingsCredentialLoginResult =
   | {
@@ -7992,6 +7993,7 @@ export interface SettingsConnectionSummary {
   enabled: boolean;
   enabledModelCount: number;
   usageLimits: boolean;
+  discovery: boolean;
 }
 /**
  * Durable recipient, not a registration lease. Re-loading the same package can
@@ -8123,6 +8125,7 @@ export interface SettingsProviderSummary {
   identity: Identity;
   label: string;
   authentication: SettingsProviderAuthenticationSummary[];
+  realtime?: RealtimeProtocol[];
 }
 export interface SettingsProviderAuthenticationSummary {
   label: string;

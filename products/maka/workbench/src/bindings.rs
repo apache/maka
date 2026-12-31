@@ -1631,6 +1631,10 @@ impl ApplicationHost {
         realtime::capabilities()
     }
 
+    pub fn resolve_realtime_endpoint(&self, input: JsonValue) -> Result<String, String> {
+        realtime::resolve_endpoint(input)
+    }
+
     pub async fn start_realtime(this: Instance<Self>, input: JsonValue) -> Result<(), String> {
         let owner = this.with(realtime::desktop)?;
         realtime::start(&owner, input)

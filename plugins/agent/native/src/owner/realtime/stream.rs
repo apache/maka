@@ -57,6 +57,7 @@ pub(crate) async fn connections(
         .map(|row| RealtimeConnection {
             connection_id: row.basis.connection_id,
             name: row.name,
+            base_url: row.base_url,
         })
         .collect())
 }

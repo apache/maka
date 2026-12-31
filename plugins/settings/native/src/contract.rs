@@ -449,6 +449,7 @@ pub struct ConnectionSummary {
     pub enabled: bool,
     pub enabled_model_count: usize,
     pub usage_limits: bool,
+    pub discovery: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -567,6 +568,8 @@ pub struct ProviderSummary {
     pub identity: maka_agent_facts::provider::Identity,
     pub label: String,
     pub authentication: Vec<ProviderAuthenticationSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub realtime: Vec<maka_agent_facts::duplex::RealtimeProtocol>,
 }
 #[derive(Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1063,6 +1066,7 @@ pub enum SetupResult {
     Ready {
         connection: maka_agent_facts::configuration::ConnectionVersionBasis,
     },
+    Empty,
     Failed,
     Superseded,
 }

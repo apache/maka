@@ -4896,7 +4896,6 @@
   "Optional language code, such as en or zh.": "Codice lingua facoltativo, ad esempio it, en o zh.",
   "Optional names or terms to guide recognition.": "Nomi o termini facoltativi per guidare il riconoscimento.",
   "Names, acronyms, or domain terms": "Nomi, acronimi o termini tecnici",
-  "Enter an API key to enable dictation.": "Inserisci una chiave API per abilitare la dettatura.",
   "Proactive discovery currently runs on native API model connections.": "Il rilevamento proattivo utilizza attualmente connessioni di modelli API nativi.",
   "Add a native API model connection in Models settings to run discovery.": "Aggiungi una connessione di modello API nativo nelle impostazioni Modelli per eseguire il rilevamento proattivo.",
   "Import": "Importazione",
@@ -5477,7 +5476,6 @@
   "Could not import the MiniCPM connection ({reason}). Choose a connection in Settings.": "Impossibile importare la connessione MiniCPM ({reason}). Scegli una connessione nelle impostazioni.",
   "Live interaction": "Interazione in tempo reale",
   "gpt-realtime · OpenAI Realtime-compatible servers": "gpt-realtime · Server compatibili con OpenAI Realtime",
-  "For a server without an API key, choose LocalAI or ModelBest and enter its URL.": "Per un server senza chiave API, scegli LocalAI o ModelBest e inserisci il suo URL.",
   "Test connection and microphone": "Prova connessione e microfono",
   "Allow screen access during live calls": "Consenti l’accesso allo schermo durante le chiamate",
   "The Baka overlay is automatically excluded.": "La finestra mobile di Baka viene esclusa automaticamente.",
@@ -5500,5 +5498,11 @@
   "Stop sharing screen": "Interrompi condivisione",
   "Download local model": "Scarica modello locale",
   "Offline Q&A, private summarization, and high-accuracy polishing": "Domande offline, riassunti privati e rifinitura ad alta precisione",
-  "Use {model}": "Usa {model}"
+  "Use {model}": "Usa {model}",
+  "Auto": "Automatico",
+  "Compatible with {protocol}": "Compatibile con {protocol}",
+  "No models were discovered from this endpoint. You can add a model manually.": "Nessun modello rilevato automaticamente da questo endpoint. Puoi aggiungere un modello manualmente.",
+  "Optional path or WebSocket URL": "Percorso opzionale o URL WebSocket",
+  "Realtime endpoint": "Endpoint in tempo reale",
+  "Show all providers": "Mostra tutti i provider"
 }

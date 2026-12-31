@@ -61,6 +61,37 @@ pub(super) fn capabilities() -> Value {
     all
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EndpointPreviewInput {
+    base_url: String,
+    backend: RealtimeProtocol,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    screen: bool,
+    #[serde(default)]
+    endpoint: Option<String>,
+}
+
+pub(super) fn resolve_endpoint(input: Value) -> Result<String, String> {
+    let parsed: EndpointPreviewInput =
+        serde_json::from_value(input).map_err(|error| error.to_string())?;
+    let model = parsed
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| parsed.backend.default_model());
+    maka_agent_facts::duplex::resolve_realtime_endpoint(
+        &parsed.base_url,
+        parsed.backend,
+        model,
+        parsed.screen,
+        parsed.endpoint.as_deref(),
+    )
+}
+
 #[derive(Default)]
 pub(super) struct Controller {
     run: OnceLock<DeviceRunner>,

@@ -631,6 +631,7 @@ export declare class ApplicationHost {
   authorizeDictationMicrophone(): Promise<void>;
   dictationMicrophones(): (unknown)[];
   realtimeCapabilities(): unknown;
+  resolveRealtimeEndpoint(input: unknown): string;
   startRealtime(input: unknown): Promise<void>;
   stopRealtime(): Promise<void>;
   muteRealtime(muted: boolean): void;
