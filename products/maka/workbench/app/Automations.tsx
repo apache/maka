@@ -3695,7 +3695,7 @@ export function Automations(props: AutomationsProps) {
               <Text
                 style={{
                   ...resolveSecondaryTextStyle(theme()),
-                  color: theme().colors.danger,
+                  color: leftColumnText().danger,
                   paddingHorizontal: 12,
                   paddingBottom: 8,
                 }}
@@ -3718,7 +3718,7 @@ export function Automations(props: AutomationsProps) {
                 <Text
                   style={{
                     ...resolveSecondaryTextStyle(theme()),
-                    color: theme().colors.danger,
+                    color: leftColumnText().danger,
                     flex: 1,
                   }}
                 >
@@ -4124,7 +4124,7 @@ export function Automations(props: AutomationsProps) {
                       <Text
                         style={{
                           ...resolveSecondaryTextStyle(theme()),
-                          color: theme().colors.danger,
+                          color: leftColumnText().danger,
                           flex: 1,
                         }}
                       >

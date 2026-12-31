@@ -2586,20 +2586,79 @@ export function resolveInteractiveSurfaceTextColors(
   options: { readonly includeSelected?: boolean; readonly backdrop?: string } = {},
 ): InteractiveSurfaceTextColors {
   const host = theme.surfaces[surface];
-  const restBg = options.backdrop ?? host.background;
-  const hoverBg = theme.terminal
-    ? theme.colors.raised
-    : resolveOpaqueLayer(host.states.hover, restBg);
-  const pressBg = theme.terminal
-    ? theme.colors.pressed
-    : resolveOpaqueLayer(host.states.press, restBg);
-  const selectedBg = theme.terminal
-    ? theme.colors.raised
-    : resolveOpaqueLayer(host.states.selected, restBg);
-  const bgs = options.includeSelected
-    ? [restBg, hoverBg, pressBg, selectedBg]
-    : [restBg, hoverBg, pressBg];
-  const ctx = { dark: darkBackground(restBg), highContrast: theme.highContrast };
+  const restBg =
+    options.backdrop !== undefined
+      ? resolveOpaqueLayer(options.backdrop, host.background)
+      : host.background;
+  const restDark = darkBackground(restBg);
+  const hasExplicitBackdrop = options.backdrop !== undefined && !theme.terminal;
+
+  let hoverBg: string;
+  let pressBg: string;
+  let selectedBg: string;
+  const bgs: string[] = [restBg];
+
+  if (theme.terminal) {
+    hoverBg = theme.colors.raised;
+    pressBg = theme.colors.pressed;
+    selectedBg = theme.colors.raised;
+    bgs.push(hoverBg, pressBg);
+    if (options.includeSelected) bgs.push(selectedBg);
+  } else if (hasExplicitBackdrop) {
+    // host.states.{hover,press,selected} are 6-digit opaque hexes pre-composited onto
+    // host.background, so resolveOpaqueLayer(host.states.*, restBg) would ignore options.backdrop.
+    // Composite translucent theme.states.* overlays (mirroring resolveButtonRecipe's tinted-state
+    // clamp) and default+fill layeredColor states directly onto restBg so every real Button
+    // emphasis path (subtle, quiet, default+fill) is covered.
+    const minRatio = theme.highContrast ? 7.0 : 4.5;
+    const clampBackdropState = (candidate: string, state: 'hover' | 'press'): string => {
+      const opaque = resolveOpaqueLayer(candidate, restBg);
+      if (Math.max(contrast('#ffffff', opaque), contrast('#0d1016', opaque)) >= minRatio) {
+        return opaque;
+      }
+      const toward = restDark ? '#000000' : '#ffffff';
+      return mix(restBg, toward, state === 'press' ? 0.18 : 0.1);
+    };
+    const quietOnBackdrop = clampBackdropState(theme.states.quiet, 'hover');
+    const hoverOnBackdrop = clampBackdropState(theme.states.hover, 'hover');
+    const pressOnBackdrop = clampBackdropState(theme.states.press, 'press');
+    const selectedOnBackdrop = clampBackdropState(theme.states.selected, 'hover');
+    const layeredHover = layeredColor(
+      restBg,
+      host.foregrounds.text,
+      'hover',
+      restDark,
+      theme.highContrast,
+    );
+    const layeredPress = layeredColor(
+      restBg,
+      host.foregrounds.text,
+      'press',
+      restDark,
+      theme.highContrast,
+    );
+    hoverBg = hoverOnBackdrop;
+    pressBg = pressOnBackdrop;
+    selectedBg = selectedOnBackdrop;
+    bgs.push(quietOnBackdrop, hoverOnBackdrop, pressOnBackdrop, layeredHover, layeredPress);
+    if (options.includeSelected) {
+      bgs.push(selectedOnBackdrop);
+      if (darkBackground(host.states.selected) === restDark) {
+        bgs.push(host.states.selected);
+      }
+      if (darkBackground(theme.surfaces.group.states.selected) === restDark) {
+        bgs.push(theme.surfaces.group.states.selected);
+      }
+    }
+  } else {
+    hoverBg = resolveOpaqueLayer(host.states.hover, restBg);
+    pressBg = resolveOpaqueLayer(host.states.press, restBg);
+    selectedBg = resolveOpaqueLayer(host.states.selected, restBg);
+    bgs.push(hoverBg, pressBg);
+    if (options.includeSelected) bgs.push(selectedBg);
+  }
+
+  const ctx = { dark: restDark, highContrast: theme.highContrast };
 
   return {
     restBg,

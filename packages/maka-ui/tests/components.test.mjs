@@ -2774,7 +2774,8 @@ test('PR 14 Wave 10 WCAG matrix: Feedback surfaces, QuickLauncher/Discovery/Auto
       }
     }
 
-    // 5. Wave 10 R1 P1: Automations left column polarity isolation + normal/Room task rows across 40 themes
+    // 5. Wave 10 R1/R2 P1: Automations left column, QuickLauncher scope pill, and CurrentDiff
+    // viewed pill verified against ACTUAL resolveButtonRecipe backgrounds across all 40 themes
     const autoLeftBg =
       darkBackground(theme.surfaces.canvas.background) !== theme.dark
         ? theme.surfaces.group.background
@@ -2790,12 +2791,19 @@ test('PR 14 Wave 10 WCAG matrix: Feedback surfaces, QuickLauncher/Discovery/Auto
       includeSelected: true,
       backdrop: autoLeftBg,
     });
-    for (const [st, bg] of [
-      ['rest', autoLeftText.restBg],
-      ['hover', autoLeftText.hoverBg],
-      ['press', autoLeftText.pressBg],
-      ['selected', autoLeftText.selectedBg],
+    const autoSubtleBtn = resolveButtonRecipe(theme, {
+      emphasis: 'subtle',
+      surface: 'panel',
+      backdrop: autoLeftBg,
+    });
+    const autoSelectedRowBg = resolveSelectedRowStyle(theme).backgroundColor;
+    for (const [st, rawBg] of [
+      ['rest', autoSubtleBtn.backgroundColor ?? autoLeftBg],
+      ['hover', autoSubtleBtn.hoverBackgroundColor ?? autoLeftBg],
+      ['press', autoSubtleBtn.pressBackgroundColor ?? autoLeftBg],
+      ['selected', autoSelectedRowBg],
     ]) {
+      const bg = resolveOpaqueLayer(rawBg, autoLeftBg);
       for (const [role, fg] of [
         ['text', autoLeftText.text],
         ['secondary', autoLeftText.secondary],
@@ -2805,9 +2813,58 @@ test('PR 14 Wave 10 WCAG matrix: Feedback surfaces, QuickLauncher/Discovery/Auto
       ]) {
         assert.ok(
           contrast(fg, bg) >= minText,
-          `${label}: Automations left-column ${role} on ${st} (${contrast(fg, bg).toFixed(2)} < ${minText})`,
+          `${label}: Automations left-column Button ${role} on real ${st} (${bg}, ${contrast(fg, bg).toFixed(2)} < ${minText})`,
         );
       }
+    }
+
+    // QuickLauncher scope pill: real default + fill=pressed Button backgrounds on floating
+    const scopePillBtn = resolveButtonRecipe(theme, {
+      emphasis: 'default',
+      surface: 'floating',
+      fill: theme.colors.pressed,
+    });
+    const scopePillSolved = resolveInteractiveSurfaceTextColors(theme, 'floating', {
+      backdrop: theme.colors.pressed,
+    });
+    for (const [st, rawBg] of [
+      ['rest', scopePillBtn.backgroundColor ?? theme.colors.pressed],
+      ['hover', scopePillBtn.hoverBackgroundColor ?? theme.colors.pressed],
+      ['press', scopePillBtn.pressBackgroundColor ?? theme.colors.pressed],
+    ]) {
+      const bg = resolveOpaqueLayer(rawBg, theme.colors.pressed);
+      for (const [role, fg] of [
+        ['text', scopePillSolved.text],
+        ['secondary', scopePillSolved.secondary],
+        ['muted', scopePillSolved.muted],
+      ]) {
+        assert.ok(
+          contrast(fg, bg) >= minText,
+          `${label}: QuickLauncher scope pill Button ${role} on real ${st} (${bg}, ${contrast(fg, bg).toFixed(2)} < ${minText})`,
+        );
+      }
+    }
+
+    // CurrentDiff viewed pill: real default + fill=added Button backgrounds on panel
+    const viewedPillBtn = resolveButtonRecipe(theme, {
+      emphasis: 'default',
+      surface: 'panel',
+      fill: theme.colors.added,
+      selected: true,
+    });
+    const viewedPillSolved = resolveInteractiveSurfaceTextColors(theme, 'panel', {
+      backdrop: theme.colors.added,
+    });
+    for (const [st, rawBg] of [
+      ['rest', theme.colors.added],
+      ['hover', viewedPillBtn.hoverBackgroundColor ?? theme.colors.added],
+      ['press', viewedPillBtn.pressBackgroundColor ?? theme.colors.added],
+    ]) {
+      const bg = resolveOpaqueLayer(rawBg, theme.colors.added);
+      assert.ok(
+        contrast(viewedPillSolved.success, bg) >= minText,
+        `${label}: CurrentDiff viewed pill Button success on real ${st} (${bg}, ${contrast(viewedPillSolved.success, bg).toFixed(2)} < ${minText})`,
+      );
     }
 
     // 6. Wave 10 R1 P1: RegionEmptyError Button explicit rest/hover/press contrast on panel & chrome
