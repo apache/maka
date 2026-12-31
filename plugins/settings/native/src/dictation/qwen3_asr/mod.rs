@@ -35,11 +35,11 @@ pub(crate) mod candle_model;
 pub mod mel;
 pub mod tokenizer;
 
+#[cfg(test)]
+use super::assets::QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH;
 use super::assets::{
-    AssetInstallStatus, QWEN3_ASR_0_6B_CONFIG_ASSET_ID, QWEN3_ASR_0_6B_MERGES_ASSET_ID,
-    QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH, QWEN3_ASR_0_6B_Q8_GGUF_SHA256_RELATIVE_PATH,
-    QWEN3_ASR_0_6B_Q8_MODEL_ID, QWEN3_ASR_0_6B_VOCAB_ASSET_ID, QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
-    QWEN3_ASR_0_6B_WEIGHTS_SHA256, VoiceAssetManager,
+    AssetInstallStatus, QWEN3_ASR_0_6B_Q8_MODEL_ID, VoiceAssetManager,
+    qwen3_derived_gguf_spec_for_model, qwen3_expected_source_sha256,
 };
 use super::local_asr::decode_wav_to_16khz_mono_pcm16;
 use super::streaming::{
@@ -314,16 +314,34 @@ pub struct Qwen3AsrAssetPaths {
     pub source_weights_sha256: Option<String>,
 }
 
-/// Resolve the sibling derived Q8_0 GGUF cache path inside a `VoiceAssetManager` root.
-pub fn qwen3_derived_gguf_path(assets: &VoiceAssetManager) -> PathBuf {
-    assets.root_dir().join(QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH)
+/// Resolve the sibling derived Q8_0 GGUF cache path for a specific Qwen3-ASR model tier.
+pub fn qwen3_derived_gguf_path_for_model(
+    assets: &VoiceAssetManager,
+    model_id: &str,
+) -> Option<PathBuf> {
+    let spec = qwen3_derived_gguf_spec_for_model(model_id)?;
+    Some(assets.root_dir().join(spec.gguf_rel_path))
 }
 
-/// Resolve the sibling SHA-256 sidecar path for the derived Q8_0 GGUF cache.
+/// Resolve the sibling SHA-256 sidecar path for a specific Qwen3-ASR model tier.
+pub fn qwen3_derived_gguf_sha256_path_for_model(
+    assets: &VoiceAssetManager,
+    model_id: &str,
+) -> Option<PathBuf> {
+    let spec = qwen3_derived_gguf_spec_for_model(model_id)?;
+    Some(assets.root_dir().join(spec.gguf_sha256_rel_path))
+}
+
+/// Resolve the sibling derived Q8_0 GGUF cache path inside a `VoiceAssetManager` root (0.6B default).
+pub fn qwen3_derived_gguf_path(assets: &VoiceAssetManager) -> PathBuf {
+    qwen3_derived_gguf_path_for_model(assets, QWEN3_ASR_0_6B_Q8_MODEL_ID)
+        .expect("0.6B derived GGUF spec must exist")
+}
+
+/// Resolve the sibling SHA-256 sidecar path for the derived Q8_0 GGUF cache (0.6B default).
 pub fn qwen3_derived_gguf_sha256_path(assets: &VoiceAssetManager) -> PathBuf {
-    assets
-        .root_dir()
-        .join(QWEN3_ASR_0_6B_Q8_GGUF_SHA256_RELATIVE_PATH)
+    qwen3_derived_gguf_sha256_path_for_model(assets, QWEN3_ASR_0_6B_Q8_MODEL_ID)
+        .expect("0.6B derived GGUF SHA-256 spec must exist")
 }
 
 /// Compute the streaming SHA-256 of `gguf_path` and atomically write it to `sha_path`.
@@ -689,10 +707,16 @@ pub fn validate_qwen3_q8_gguf_header(
 /// When `verify_hashes` is `false`, performs a fast stat/header check (0 SHA-256 reads) suitable
 /// for hot-path `FileStamp` cache checks. When `verify_hashes` is `true`, validates full
 /// SHA-256 digests for all 4 Qwen3 assets (including the derived Q8_0 GGUF sidecar digest).
-pub fn resolve_qwen3_asset_paths_checked(
+pub fn resolve_qwen3_asset_paths_for_model_checked(
     assets: &VoiceAssetManager,
+    model_id: &str,
     verify_hashes: bool,
 ) -> Result<Qwen3AsrAssetPaths, VoiceError> {
+    let Some(gguf_spec) = qwen3_derived_gguf_spec_for_model(model_id) else {
+        return Err(VoiceError::InvalidConfig(format!(
+            "Unsupported local Qwen3-ASR model '{model_id}'"
+        )));
+    };
     let resolve_one = |asset_id: &str| -> Result<PathBuf, VoiceError> {
         match assets.status(asset_id, verify_hashes) {
             Ok(AssetInstallStatus::Installed {
@@ -720,29 +744,43 @@ pub fn resolve_qwen3_asset_paths_checked(
         }
     };
 
-    let config_path = resolve_one(QWEN3_ASR_0_6B_CONFIG_ASSET_ID)?;
-    let vocab_path = resolve_one(QWEN3_ASR_0_6B_VOCAB_ASSET_ID)?;
-    let merges_path = resolve_one(QWEN3_ASR_0_6B_MERGES_ASSET_ID)?;
-    let q8_gguf_path = resolve_one(QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID)?;
+    let config_path = resolve_one(gguf_spec.config_asset_id)?;
+    let vocab_path = resolve_one(gguf_spec.vocab_asset_id)?;
+    let merges_path = resolve_one(gguf_spec.merges_asset_id)?;
+    let primary_weight_id = gguf_spec.weight_asset_ids.first().copied().ok_or_else(|| {
+        VoiceError::InvalidConfig(format!("Model '{model_id}' has no weight assets"))
+    })?;
+    let q8_gguf_path = resolve_one(primary_weight_id)?;
+    let source_weights_sha256 = qwen3_expected_source_sha256(assets.catalog(), gguf_spec);
 
     Ok(Qwen3AsrAssetPaths {
         config_path,
         vocab_path,
         merges_path,
         q8_gguf_path,
-        source_weights_sha256: Some(QWEN3_ASR_0_6B_WEIGHTS_SHA256.to_owned()),
+        source_weights_sha256,
     })
 }
 
-/// Resolve all verified Qwen3-ASR asset paths from `VoiceAssetManager`.
-///
-/// The derived Q8_0 GGUF is the single Installed source of truth for Qwen3 weights;
-/// raw `model.safetensors` is quantized and removed during install and never hashed
-/// or quantized on the inference path.
+pub fn resolve_qwen3_asset_paths_for_model(
+    assets: &VoiceAssetManager,
+    model_id: &str,
+) -> Result<Qwen3AsrAssetPaths, VoiceError> {
+    resolve_qwen3_asset_paths_for_model_checked(assets, model_id, true)
+}
+
+pub fn resolve_qwen3_asset_paths_checked(
+    assets: &VoiceAssetManager,
+    verify_hashes: bool,
+) -> Result<Qwen3AsrAssetPaths, VoiceError> {
+    resolve_qwen3_asset_paths_for_model_checked(assets, QWEN3_ASR_0_6B_Q8_MODEL_ID, verify_hashes)
+}
+
+/// Resolve all verified Qwen3-ASR asset paths from `VoiceAssetManager` (0.6B default).
 pub fn resolve_qwen3_asset_paths(
     assets: &VoiceAssetManager,
 ) -> Result<Qwen3AsrAssetPaths, VoiceError> {
-    resolve_qwen3_asset_paths_checked(assets, true)
+    resolve_qwen3_asset_paths_for_model_checked(assets, QWEN3_ASR_0_6B_Q8_MODEL_ID, true)
 }
 
 /// Low-level synchronous backend executed strictly inside `Qwen3AsrWorker`'s blocking thread.
@@ -942,8 +980,16 @@ pub struct Qwen3AsrWorker {
 
 impl Qwen3AsrWorker {
     pub fn from_asset_manager(assets: VoiceAssetManager) -> Self {
+        Self::from_asset_manager_for_model(assets, QWEN3_ASR_0_6B_Q8_MODEL_ID)
+    }
+
+    pub fn from_asset_manager_for_model(
+        assets: VoiceAssetManager,
+        model_id: impl Into<String>,
+    ) -> Self {
+        let model_id = model_id.into();
         Self::spawn_with_loader(move |cancel| {
-            let paths = resolve_qwen3_asset_paths(&assets)?;
+            let paths = resolve_qwen3_asset_paths_for_model(&assets, &model_id)?;
             CandleQwen3Backend::load(&paths, None, cancel)
         })
     }
@@ -1374,16 +1420,29 @@ pub struct Qwen3AsrEngine {
 
 impl Qwen3AsrEngine {
     pub fn from_asset_manager(assets: VoiceAssetManager) -> Self {
+        Self::from_asset_manager_for_model(assets, QWEN3_ASR_0_6B_Q8_MODEL_ID)
+    }
+
+    pub fn from_asset_manager_for_model(
+        assets: VoiceAssetManager,
+        model_id: impl Into<String>,
+    ) -> Self {
+        let model_id = model_id.into();
+        let worker = Qwen3AsrWorker::from_asset_manager_for_model(assets, model_id.clone());
         Self {
-            model_id: QWEN3_ASR_0_6B_Q8_MODEL_ID.into(),
+            model_id,
             device_mode: probe_qwen3_device(),
-            worker: Qwen3AsrWorker::from_asset_manager(assets),
+            worker,
         }
     }
 
     pub fn from_paths(paths: Qwen3AsrAssetPaths) -> Self {
+        Self::from_paths_for_model(QWEN3_ASR_0_6B_Q8_MODEL_ID, paths)
+    }
+
+    pub fn from_paths_for_model(model_id: impl Into<String>, paths: Qwen3AsrAssetPaths) -> Self {
         Self {
-            model_id: QWEN3_ASR_0_6B_Q8_MODEL_ID.into(),
+            model_id: model_id.into(),
             device_mode: probe_qwen3_device(),
             worker: Qwen3AsrWorker::from_paths(paths),
         }
@@ -3615,5 +3674,261 @@ languag e
             1,
             "backend must be dropped before unload_and_wait resolves"
         );
+    }
+
+    #[test]
+    fn qwen3_1_7b_config_parses_dynamic_encoder_and_decoder_dimensions() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        fs::write(
+            &cfg_path,
+            r#"{
+              "thinker_config": {
+                "audio_token_id": 151676,
+                "audio_start_token_id": 151669,
+                "audio_end_token_id": 151670,
+                "audio_config": {
+                  "d_model": 1024,
+                  "encoder_layers": 24,
+                  "encoder_attention_heads": 16,
+                  "encoder_ffn_dim": 4096,
+                  "num_mel_bins": 128,
+                  "max_source_positions": 1500,
+                  "n_window": 50,
+                  "n_window_infer": 800,
+                  "conv_chunksize": 500,
+                  "output_dim": 2048
+                },
+                "text_config": {
+                  "vocab_size": 151936,
+                  "hidden_size": 2048,
+                  "intermediate_size": 6144,
+                  "num_hidden_layers": 28,
+                  "num_attention_heads": 16,
+                  "num_key_value_heads": 8,
+                  "head_dim": 128,
+                  "rms_norm_eps": 1e-6,
+                  "rope_theta": 1000000.0,
+                  "rope_scaling": {
+                    "mrope_interleaved": true,
+                    "mrope_section": [24, 20, 20]
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let cfg = Qwen3AsrConfig::from_file(&cfg_path).expect("parse 1.7B config");
+        assert_eq!(cfg.thinker_config.audio_config.d_model, 1024);
+        assert_eq!(cfg.thinker_config.audio_config.encoder_layers, 24);
+        assert_eq!(cfg.thinker_config.audio_config.encoder_attention_heads, 16);
+        assert_eq!(cfg.thinker_config.audio_config.encoder_ffn_dim, 4096);
+        assert_eq!(cfg.thinker_config.audio_config.output_dim, 2048);
+        assert_eq!(cfg.thinker_config.text_config.hidden_size, 2048);
+        assert_eq!(cfg.thinker_config.text_config.intermediate_size, 6144);
+        assert_eq!(cfg.thinker_config.text_config.num_hidden_layers, 28);
+        assert_eq!(cfg.thinker_config.text_config.num_attention_heads, 16);
+        assert_eq!(cfg.thinker_config.text_config.num_key_value_heads, 8);
+        assert_eq!(cfg.thinker_config.text_config.head_dim, 128);
+        assert_eq!(
+            cfg.thinker_config.text_config.mrope_section(),
+            vec![24, 20, 20]
+        );
+        assert!(cfg.thinker_config.text_config.mrope_interleaved());
+    }
+
+    #[test]
+    fn quantize_safetensors_shards_combines_multiple_shards_and_rejects_duplicates() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let write_shard = |name: &str, entries: &[(&str, Vec<usize>, Vec<f32>)]| -> PathBuf {
+            let mut header = serde_json::Map::new();
+            let mut data = Vec::<u8>::new();
+            for (tensor_name, shape, values) in entries {
+                let start = data.len();
+                for v in values {
+                    data.extend_from_slice(&v.to_le_bytes());
+                }
+                let end = data.len();
+                header.insert(
+                    (*tensor_name).to_owned(),
+                    serde_json::json!({
+                        "dtype": "F32",
+                        "shape": shape,
+                        "data_offsets": [start, end],
+                    }),
+                );
+            }
+            let header_bytes = serde_json::to_vec(&header).unwrap();
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+            raw.extend_from_slice(&header_bytes);
+            raw.extend_from_slice(&data);
+            let p = dir.path().join(name);
+            fs::write(&p, raw).unwrap();
+            p
+        };
+
+        let shard1 = write_shard(
+            "model-00001-of-00002.safetensors",
+            &[
+                (
+                    "thinker.model.embed_tokens.weight",
+                    vec![2, 32],
+                    vec![0.25; 64],
+                ),
+                ("thinker.lm_head.weight", vec![2, 32], vec![0.5; 64]),
+            ],
+        );
+        let shard2 = write_shard(
+            "model-00002-of-00002.safetensors",
+            &[("thinker.model.norm.weight", vec![32], vec![1.0; 32])],
+        );
+
+        let out_gguf = dir.path().join("qwen3-asr-1.7b-q8_0.gguf");
+        let out_sha = dir.path().join("qwen3-asr-1.7b-q8_0.gguf.sha256");
+        let combined_sha = crate::dictation::assets::qwen3_combined_source_sha256(&[
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ]);
+
+        candle_model::quantize_safetensors_shards_to_q8_gguf(
+            &[shard1.as_path(), shard2.as_path()],
+            &out_gguf,
+            Some(&out_sha),
+            Some(&combined_sha),
+            &CancellationToken::new(),
+            None,
+        )
+        .expect("multi-shard quantization must succeed");
+
+        validate_qwen3_q8_gguf_header(&out_gguf, Some(&combined_sha))
+            .expect("derived GGUF must pass header and combined source_sha256 validation");
+        assert!(out_sha.is_file());
+
+        // Duplicate tensor key across shards must fail closed.
+        let dup_shard = write_shard(
+            "dup.safetensors",
+            &[("thinker.model.norm.weight", vec![32], vec![1.0; 32])],
+        );
+        let err = candle_model::quantize_safetensors_shards_to_q8_gguf(
+            &[shard2.as_path(), dup_shard.as_path()],
+            &dir.path().join("dup.gguf"),
+            None,
+            None,
+            &CancellationToken::new(),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Duplicate safetensors tensor"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[tokio::test]
+    #[ignore = "requires local Qwen3-ASR-1.7B weights in MAKA_QWEN3_17B_ASSETS_ROOT and MAKA_SMOKE_WAV"]
+    async fn real_metal_qwen3_asr_1_7b_q8_smoke_test() {
+        use crate::dictation::assets::{
+            QWEN3_ASR_1_7B_Q8_GGUF_RELATIVE_PATH, QWEN3_ASR_1_7B_Q8_GGUF_SHA256_RELATIVE_PATH,
+            QWEN3_ASR_1_7B_Q8_MODEL_ID, QWEN3_ASR_1_7B_WEIGHTS_1_RELATIVE_PATH,
+            QWEN3_ASR_1_7B_WEIGHTS_1_SHA256, QWEN3_ASR_1_7B_WEIGHTS_2_RELATIVE_PATH,
+            QWEN3_ASR_1_7B_WEIGHTS_2_SHA256, qwen3_combined_source_sha256,
+        };
+        use std::time::Instant;
+
+        let assets_root = PathBuf::from(
+            std::env::var("MAKA_QWEN3_17B_ASSETS_ROOT")
+                .expect("set MAKA_QWEN3_17B_ASSETS_ROOT to VoiceAssetManager root"),
+        );
+        let wav_path = PathBuf::from(
+            std::env::var("MAKA_SMOKE_WAV").expect("set MAKA_SMOKE_WAV to 16kHz mono WAV fixture"),
+        );
+        let gguf_path = assets_root.join(QWEN3_ASR_1_7B_Q8_GGUF_RELATIVE_PATH);
+        let sha_path = assets_root.join(QWEN3_ASR_1_7B_Q8_GGUF_SHA256_RELATIVE_PATH);
+        let combined_sha = qwen3_combined_source_sha256(&[
+            QWEN3_ASR_1_7B_WEIGHTS_1_SHA256,
+            QWEN3_ASR_1_7B_WEIGHTS_2_SHA256,
+        ]);
+
+        if !candle_model::is_valid_q8_gguf(&gguf_path, Some(&combined_sha)) {
+            let shard1 = assets_root.join(QWEN3_ASR_1_7B_WEIGHTS_1_RELATIVE_PATH);
+            let shard2 = assets_root.join(QWEN3_ASR_1_7B_WEIGHTS_2_RELATIVE_PATH);
+            let t_quant = Instant::now();
+            candle_model::quantize_safetensors_shards_to_q8_gguf(
+                &[shard1.as_path(), shard2.as_path()],
+                &gguf_path,
+                Some(&sha_path),
+                Some(&combined_sha),
+                &CancellationToken::new(),
+                None,
+            )
+            .expect("quantize 1.7B shards to Q8_0 GGUF");
+            println!(
+                "QUANTIZE_1_7B_MS={:.2}",
+                t_quant.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+
+        let gguf_bytes = fs::metadata(&gguf_path).unwrap().len();
+        println!(
+            "DERIVED_1_7B_GGUF_BYTES={gguf_bytes} ({:.3} GiB / {:.2} GB)",
+            gguf_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            gguf_bytes as f64 / 1_000_000_000.0
+        );
+
+        let manager = VoiceAssetManager::for_local_reads(assets_root);
+        let paths = resolve_qwen3_asset_paths_for_model(&manager, QWEN3_ASR_1_7B_Q8_MODEL_ID)
+            .expect("resolve verified 1.7B paths via VoiceAssetManager");
+
+        let wav_bytes = fs::read(&wav_path).expect("read smoke WAV");
+        let pcm16 = decode_wav_to_16khz_mono_pcm16(&wav_bytes).expect("decode smoke WAV");
+        let audio_sec = pcm16.len() as f64 / 16_000.0;
+        println!("AUDIO_DURATION_SEC={audio_sec:.3}");
+
+        let engine = Qwen3AsrEngine::from_paths_for_model(QWEN3_ASR_1_7B_Q8_MODEL_ID, paths);
+        assert_eq!(engine.model_id(), QWEN3_ASR_1_7B_Q8_MODEL_ID);
+        assert_eq!(engine.device_mode(), Qwen3DeviceMode::Metal);
+
+        let t_cold = Instant::now();
+        let cold_text = engine
+            .transcribe_wav(wav_bytes.clone(), None, CancellationToken::new())
+            .await
+            .expect("cold Metal 1.7B transcription");
+        let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+        println!("COLD_LOAD_PLUS_BATCH_MS={cold_ms:.2}");
+        println!("COLD_TEXT={cold_text}");
+        assert!(!cold_text.trim().is_empty(), "transcript must be non-empty");
+
+        let t_warm = Instant::now();
+        let warm_text = engine
+            .transcribe_wav(
+                wav_bytes.clone(),
+                Some("zh-CN".into()),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("warm Metal 1.7B zh-CN transcription");
+        let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+        let rtf = (warm_ms / 1000.0) / audio_sec;
+        println!("WARM_BATCH_ZH_MS={warm_ms:.2}");
+        println!("WARM_RTF={rtf:.4}");
+        println!("WARM_ZH_TEXT={warm_text}");
+        assert!(
+            warm_text.contains("Rust")
+                && warm_text.contains("Metal")
+                && warm_text.contains("SQLite"),
+            "Expected bilingual technical terms in 1.7B transcript, got: {warm_text}"
+        );
+
+        // Print current process RSS via ps for real Apple Silicon memory telemetry.
+        if let Ok(out) = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            && let Ok(kb) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>()
+        {
+            println!("RESIDENT_RSS_MB={:.1}", kb as f64 / 1024.0);
+        }
     }
 }

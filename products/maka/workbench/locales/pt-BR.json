@@ -5517,5 +5517,14 @@
   "Realtime voice model": "Modelo de voz em tempo real",
   "System default": "Padrão do sistema",
   "Text model": "Modelo de texto",
-  "Voice mode": "Modo de voz"
+  "Voice mode": "Modo de voz",
+  "Qwen3-ASR 1.7B (Q8_0)": "Qwen3-ASR 1.7B (Q8_0)",
+  "Qwen3-ASR 1.7B (Apple Silicon GPU · Highest accuracy)": "Qwen3-ASR 1.7B (GPU Apple Silicon · Máxima precisão)",
+  "Qwen3-ASR 1.7B (CPU · Highest accuracy, slower)": "Qwen3-ASR 1.7B (CPU · Máxima precisão, mais lento)",
+  "Flagship highest-accuracy offline recognition accelerated by Apple Silicon Metal GPU.": "Reconhecimento offline de máxima precisão acelerado pela GPU Metal do Apple Silicon.",
+  "Flagship highest-accuracy cross-platform CPU offline recognition. Much slower on CPU; 16 GB RAM recommended.": "Reconhecimento offline multiplataforma de máxima precisão na CPU. Muito mais lento na CPU; 16 GB de RAM recomendados.",
+  "Apple Silicon Metal GPU (~4.38 GB download, ~2.3 GB on disk)": "GPU Metal do Apple Silicon (~4,38 GB de download, ~2,3 GB em disco)",
+  "Apple Silicon Metal GPU highest-accuracy recognition": "Reconhecimento de máxima precisão na GPU Metal do Apple Silicon",
+  "Cross-platform CPU (~4.38 GB download, ~2.3 GB on disk · slower, 16 GB RAM recommended)": "CPU multiplataforma (~4,38 GB de download, ~2,3 GB em disco · mais lento, 16 GB de RAM recomendados)",
+  "Cross-platform CPU highest-accuracy recognition (slower, 16 GB RAM recommended)": "Reconhecimento de máxima precisão na CPU multiplataforma (mais lento, 16 GB de RAM recomendados)"
 }

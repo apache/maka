@@ -2436,3 +2436,83 @@ test('auto-enable and auto-select refuse connections missing a required dictatio
   assert.equal(committedTargets.length, 1);
   assert.equal(committedTargets[0].connectionId, 'conn-local');
 });
+
+test('Qwen3-ASR 1.7B flagship tier helpers and 5-asset bundle summarization', async () => {
+  const core = await import('../app/dictationSettingsCore.ts');
+  assert.equal(core.QWEN3_ASR_1_7B_LOCAL_VOICE_MODEL_ID, 'qwen3-asr-1.7b-q8');
+  assert.equal(core.QWEN3_ASR_1_7B_BUNDLE_IDS.length, 5);
+  assert.equal(core.isQwen3AsrModelId('qwen3-asr-0.6b-q8'), true);
+  assert.equal(core.isQwen3AsrModelId('qwen3-asr-1.7b-q8'), true);
+  assert.equal(core.isQwen3AsrModelId('whisper-base-int8'), false);
+  assert.equal(core.isOnnxWhisperModelId('qwen3-asr-1.7b-q8'), false);
+
+  assert.equal(
+    core.qwen3_1_7bModelOptionTitleKey('metal'),
+    'Qwen3-ASR 1.7B (Apple Silicon GPU · Highest accuracy)',
+  );
+  assert.equal(
+    core.qwen3_1_7bModelOptionTitleKey('cpu'),
+    'Qwen3-ASR 1.7B (CPU · Highest accuracy, slower)',
+  );
+  assert.equal(
+    core.qwen3_1_7bAssetDescriptionKey('metal', true),
+    'Apple Silicon Metal GPU (~4.38 GB download, ~2.3 GB on disk)',
+  );
+  assert.equal(
+    core.qwen3_1_7bAssetDescriptionKey('metal', false),
+    'Apple Silicon Metal GPU highest-accuracy recognition',
+  );
+  assert.equal(
+    core.qwen3_1_7bAssetDescriptionKey('cpu', true),
+    'Cross-platform CPU (~4.38 GB download, ~2.3 GB on disk · slower, 16 GB RAM recommended)',
+  );
+
+  const mockAssets = [
+    {
+      id: 'qwen3-asr-1.7b-config',
+      state: 'installed',
+      verified: true,
+      expectedBytes: 6194,
+      installedBytes: 6194,
+      downloadedBytes: 6194,
+    },
+    {
+      id: 'qwen3-asr-1.7b-vocab',
+      state: 'installed',
+      verified: true,
+      expectedBytes: 2776833,
+      installedBytes: 2776833,
+      downloadedBytes: 2776833,
+    },
+    {
+      id: 'qwen3-asr-1.7b-merges',
+      state: 'installed',
+      verified: true,
+      expectedBytes: 1671853,
+      installedBytes: 1671853,
+      downloadedBytes: 1671853,
+    },
+    {
+      id: 'qwen3-asr-1.7b-weights-1',
+      state: 'installed',
+      verified: true,
+      expectedBytes: 4220320824,
+      installedBytes: 2463489152,
+      downloadedBytes: 2463489152,
+    },
+    {
+      id: 'qwen3-asr-1.7b-weights-2',
+      state: 'installed',
+      verified: true,
+      expectedBytes: 478200688,
+      installedBytes: 0,
+      downloadedBytes: 0,
+    },
+  ];
+  assert.equal(core.hasQwen3Asr17bAssets({ assets: mockAssets }), true);
+  assert.equal(core.hasQwen3Asr17bAssets({ assets: [] }), false);
+  const summary = core.summarizeVoiceAssetGroup(mockAssets);
+  assert.equal(summary.state, 'installed');
+  assert.equal(summary.verified, true);
+  assert.equal(summary.installedBytes, 6194 + 2776833 + 1671853 + 2463489152);
+});
