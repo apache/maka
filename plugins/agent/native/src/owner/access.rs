@@ -696,7 +696,9 @@ impl RunAccess {
             }
             backend => is_external_backend_spec(backend),
         };
-        if !external_cli {
+        if external_cli {
+            current.permissions.access = WorkspaceAccess::DangerFullAccess;
+        } else {
             Owner::apply_native_access(&mut current);
         }
         // Access mode is current configuration; actual effects enforce the Scope's sandbox floor.

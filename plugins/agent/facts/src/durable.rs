@@ -167,6 +167,12 @@ pub enum BackendSpec {
         descriptor: ContentRef,
     },
 }
+
+impl BackendSpec {
+    pub fn is_external(&self) -> bool {
+        matches!(self, Self::Executor { selection, .. } if selection.is_external())
+    }
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RunSpec {

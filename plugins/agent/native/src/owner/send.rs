@@ -456,11 +456,15 @@ impl Owner {
         let running_external_cli = executor
             .as_ref()
             .is_some_and(|executor| is_external_selection(&executor.selection));
-        if !running_external_cli {
+        let mcp_sandbox_floor = if running_external_cli {
+            mcp_configuration.permissions.access = WorkspaceAccess::DangerFullAccess;
+            &maka_sandbox::Sandbox::Disabled
+        } else {
             Owner::apply_native_access(&mut mcp_configuration);
-        }
+            parent.sandbox_floor()
+        };
         let mcp_floor = self
-            .capture_sandbox(&mcp_configuration, parent.sandbox_floor())
+            .capture_sandbox(&mcp_configuration, mcp_sandbox_floor)
             .await?;
         let is_baka = self.settings.baka && self.baka.is(id);
         let read_only_discovery =
