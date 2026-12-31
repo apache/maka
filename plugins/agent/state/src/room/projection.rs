@@ -23,8 +23,8 @@ use super::*;
 use maka_agent_facts::{
     artifact::{ArtifactKind, PublishedArtifact, upload_artifact_id},
     attachment::{AttachmentKind, AttachmentRef, StorageRef},
-    input::{RoomMentionTarget, extract_room_session_references, normalize_plain_room_mentions},
-    room::{format_guest_agent_label, is_valid_room_avatar_id},
+    input::extract_room_session_references,
+    room::is_valid_room_avatar_id,
 };
 use serde::{Deserialize, Serialize};
 
@@ -194,19 +194,7 @@ impl RoomStore {
             .query(super::invite::Read(move |db: &Connection| {
                 let m = super::invite::authorize(db, &owner, &peer, &id)?;
                 let names = roster(db, &owner, &m.room)?;
-                let self_address = if agent {
-                    format!("guest_agent_{id}")
-                } else {
-                    format!("guest_human_{id}")
-                };
-                let targets = resolve_guest_mentions(
-                    &m.room,
-                    &names,
-                    &self_address,
-                    m.chat_only,
-                    &text,
-                    &mentions,
-                )?;
+                let targets = normalize_mentions(&m.room, &names, &text, &mentions)?;
                 let author = if agent {
                     RoomAuthor::GuestAgent {
                         membership_id: id,
@@ -469,15 +457,6 @@ impl Statement for Project {
                 if text.trim().is_empty() {
                     return Err(invalid("Room post cannot be empty"));
                 }
-                let self_address = format!("guest_human_{}", self.membership);
-                let resolved_mentions = resolve_guest_mentions(
-                    room,
-                    &members,
-                    &self_address,
-                    member.chat_only,
-                    text,
-                    mentions,
-                )?;
                 self.store
                     .post_statement(Post {
                         session: room.clone(),
@@ -489,7 +468,7 @@ impl Statement for Project {
                         },
                         content: text.clone().into(),
                         reply_to: reply_to.clone(),
-                        mentions: resolved_mentions,
+                        mentions: normalize_mentions(room, &members, text, mentions)?,
                         deliveries: Vec::new(),
                         published_evidence: Vec::new(),
                     })
@@ -1087,168 +1066,4 @@ fn normalize_mentions(
         }
     }
     Ok(normalized)
-}
-
-fn resolve_guest_mentions(
-    room: &str,
-    members: &[RosterEntry],
-    self_address: &str,
-    chat_only: bool,
-    text: &str,
-    explicit_mentions: &[String],
-) -> Result<Vec<String>, StoreError> {
-    if chat_only || !text.contains('@') {
-        return normalize_mentions(room, members, text, explicit_mentions);
-    }
-    let scan_text = normalize_guest_post_text(room, members, self_address, text, explicit_mentions);
-    normalize_mentions(room, members, &scan_text, explicit_mentions)
-}
-
-fn normalize_guest_post_text(
-    room: &str,
-    members: &[RosterEntry],
-    self_address: &str,
-    text: &str,
-    explicit_mentions: &[String],
-) -> String {
-    if !text.contains('@') {
-        return text.to_owned();
-    }
-    let mut aliases = HashMap::new();
-    for entry in members {
-        aliases.insert(member_id(room, &entry.address), entry.address.as_str());
-        aliases.insert(entry.address.clone(), entry.address.as_str());
-    }
-    let preferred_addresses: HashSet<&str> = explicit_mentions
-        .iter()
-        .filter_map(|target| {
-            let trimmed = target.trim();
-            let id = trimmed.strip_prefix("maka://session/").unwrap_or(trimmed);
-            aliases.get(id).copied()
-        })
-        .collect();
-
-    let mut targets = Vec::new();
-    for entry in members {
-        let excluded = entry.address == self_address
-            || entry.address == "human"
-            || entry.address.starts_with("guest_human_")
-            || entry.address.starts_with("maka://root/");
-        let target = (!excluded).then(|| member_id(room, &entry.address));
-        let preferred = !excluded && preferred_addresses.contains(entry.address.as_str());
-        if entry.address.starts_with("guest_agent_") {
-            let qualified = format_guest_agent_label(&entry.name, entry.owner_name.as_deref());
-            targets.push(RoomMentionTarget {
-                display_name: qualified.clone(),
-                target: target.clone(),
-                preferred,
-            });
-            if qualified != entry.name {
-                targets.push(RoomMentionTarget {
-                    display_name: entry.name.clone(),
-                    target,
-                    preferred,
-                });
-            }
-        } else {
-            targets.push(RoomMentionTarget {
-                display_name: entry.name.clone(),
-                target,
-                preferred,
-            });
-        }
-    }
-    normalize_plain_room_mentions(text, &targets)
-}
-
-#[cfg(test)]
-mod plain_mention_tests {
-    use super::*;
-
-    fn roster_entry(address: &str, name: &str, owner_name: Option<&str>) -> RosterEntry {
-        RosterEntry {
-            address: address.into(),
-            name: name.into(),
-            owner_name: owner_name.map(str::to_owned),
-            avatar_id: None,
-        }
-    }
-
-    #[test]
-    fn resolves_collab_guest_plain_mentions_and_skips_humans_self_remote_and_chat_only() {
-        let room = "s_room_1";
-        let remote_addr = format!("maka://root/{}/session/s_remote", "b".repeat(64));
-        let members = vec![
-            roster_entry("human", "Owner", None),
-            roster_entry("s_dev", "开发工程师", None),
-            roster_entry("guest_human_m1", "Alice", None),
-            roster_entry("guest_human_m2", "Bob", None),
-            roster_entry("guest_agent_m1", "Baka", Some("Alice")),
-            roster_entry("guest_agent_m2", "Baka", Some("Bob")),
-            roster_entry(&remote_addr, "RemoteDev", None),
-        ];
-
-        let text = "请@开发工程师 和 @Baka · Bob 看看，忽略 @Owner @Bob @Alice @RemoteDev";
-        let collab_targets =
-            resolve_guest_mentions(room, &members, "guest_human_m1", false, text, &[]).unwrap();
-        assert_eq!(
-            collab_targets,
-            vec!["s_dev".to_owned(), "guest_agent_m2".to_owned()]
-        );
-
-        let self_agent_targets = resolve_guest_mentions(
-            room,
-            &members,
-            "guest_agent_m1",
-            false,
-            "@Baka · Alice 不要唤醒自己，@开发工程师 帮忙看下",
-            &[],
-        )
-        .unwrap();
-        assert_eq!(self_agent_targets, vec!["s_dev".to_owned()]);
-
-        let chat_only_targets = resolve_guest_mentions(
-            room,
-            &members,
-            "guest_human_m1",
-            true,
-            "@Owner @开发工程师 @Baka · Bob 仅聊天不唤醒",
-            &[],
-        )
-        .unwrap();
-        assert!(chat_only_targets.is_empty());
-    }
-
-    #[test]
-    fn guest_plain_mentions_fail_closed_on_duplicates_and_disambiguate_with_explicit_mentions() {
-        let room = "s_room_2";
-        let members = vec![
-            roster_entry("guest_human_m1", "Alice", None),
-            roster_entry("s_dev_1", "开发工程师", None),
-            roster_entry("s_dev_2", "开发工程师", None),
-        ];
-        let dev2_projected = member_id(room, "s_dev_2");
-
-        let ambiguous = resolve_guest_mentions(
-            room,
-            &members,
-            "guest_human_m1",
-            false,
-            "@开发工程师 看一下",
-            &[],
-        )
-        .unwrap();
-        assert!(ambiguous.is_empty());
-
-        let disambiguated = resolve_guest_mentions(
-            room,
-            &members,
-            "guest_human_m1",
-            false,
-            "@开发工程师 看一下",
-            std::slice::from_ref(&dev2_projected),
-        )
-        .unwrap();
-        assert_eq!(disambiguated, vec!["s_dev_2".to_owned()]);
-    }
 }

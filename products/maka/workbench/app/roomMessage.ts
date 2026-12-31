@@ -895,6 +895,27 @@ export function visibleRoomExtraMentions(input: {
   return visible;
 }
 
+function normalizeMentionId(id: string): string {
+  const trimmed = id.trim();
+  return trimmed.startsWith('maka://session/') ? trimmed.slice('maka://session/'.length) : trimmed;
+}
+
+export function visibleRoomMessageMentions(input: {
+  text: string;
+  mentions?: readonly string[] | null;
+}): string[] {
+  const inline = new Set(extractInlineMentionIds(input.text).map(normalizeMentionId));
+  const visible: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of input.mentions ?? []) {
+    const id = normalizeMentionId(raw);
+    if (!id || inline.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    visible.push(id);
+  }
+  return visible;
+}
+
 export function planReplyAutoMention(input: {
   sender: string | null;
   selfSessionId: string;

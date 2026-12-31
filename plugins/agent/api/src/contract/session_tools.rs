@@ -594,7 +594,7 @@ pub struct SessionSendInput {
     pub expected_run_id: Option<RunId>,
     #[serde(default)]
     pub attachments: Vec<String>,
-    /// Agent Session IDs to notify when posting in a Room.
+    /// Agent member or Session IDs to wake when posting in a Room; plain-text `@Name` in `message` does not wake members.
     #[serde(default)]
     pub mentions: Vec<String>,
     /// Existing Room messageId being replied to.

@@ -1120,6 +1120,49 @@ export function RoomDeliveryStrip(props: {
   );
 }
 
+export function RoomMentionStrip(props: {
+  mentions: readonly string[];
+  name(id: string): string;
+  align?: 'left' | 'right';
+  onOpenAgent(id: string): void;
+}) {
+  return (
+    <If when={props.mentions.length > 0}>
+      <View
+        style={{
+          flexDirection: 'row',
+          flexWrap: 'wrap',
+          justifyContent: props.align === 'right' ? 'flex-end' : 'flex-start',
+          gap: 6,
+        }}
+      >
+        <Each of={props.mentions} key={(id) => id}>
+          {(mention) => {
+            const label = () => '@' + props.name(mention());
+            return (
+              <Button
+                accessibilityLabel={label()}
+                onPress={() => props.onOpenAgent(mention())}
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 3,
+                  borderRadius: radius(PILL),
+                  backgroundColor: C.accent + '14',
+                }}
+                hoverStyle={{ backgroundColor: C.accent + '24' }}
+                activeStyle={{ backgroundColor: C.accent + '34' }}
+                focusStyle={quietFocusStyle()}
+              >
+                <Text style={{ fontSize: fontSizes.small, color: C.accentText }}>{label()}</Text>
+              </Button>
+            );
+          }}
+        </Each>
+      </View>
+    </If>
+  );
+}
+
 /** Calm single-line organic presence indicator at the bottom of the timeline when Agents are working. */
 export function RoomWorkingFooter(props: {
   sessionId?: string;

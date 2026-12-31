@@ -372,15 +372,6 @@ impl RoomStore {
             .await
     }
 
-    pub async fn mention_members(&self, session: &str) -> Result<Vec<RoomMember>, StoreError> {
-        self.data
-            .query(MentionMembersQuery {
-                owner: self.owner.clone(),
-                session: session.to_owned(),
-            })
-            .await
-    }
-
     pub async fn active_default_responder(
         &self,
         session: &str,
@@ -2114,62 +2105,6 @@ impl Query for StateQuery {
             pinned,
             layout: Some(layout),
         })
-    }
-}
-
-struct MentionMembersQuery {
-    owner: RunOwner,
-    session: String,
-}
-
-impl Query for MentionMembersQuery {
-    type Output = Vec<RoomMember>;
-
-    fn execute(self, c: &Connection) -> Result<Vec<RoomMember>, StoreError> {
-        let owner = serde_json::to_string(&self.owner)?;
-        let mut members = Vec::new();
-        let mut stmt = c.prepare_cached(
-            "SELECT m.member_session,
-                    m.added_at,
-                    COALESCE(NULLIF(TRIM(m.display_name), ''), NULLIF(TRIM(json_extract(s.configuration, '$.title')), ''), s.id)
-             FROM agent_room_members m
-             JOIN session_control s ON s.id = m.member_session
-             WHERE m.owner = ?1 AND m.session = ?2
-               AND s.archived = 0
-               AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id = s.id AND d.remove_session = 1)
-             ORDER BY m.added_at ASC, m.member_session ASC",
-        )?;
-        let rows = stmt.query_map(params![owner, self.session], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, added_at, title) = row?;
-            members.push(RoomMember::projected(id, title, Some(unsigned(added_at)?)));
-        }
-        members.extend(load_remote_members(c, &owner, &self.session)?);
-        let mut guests = c.prepare_cached(
-            "SELECT membership_id, human_display_name, agent_title, created_at
-             FROM agent_room_chat_members
-             WHERE owner = ? AND room = ? AND status = 'active' AND mode = 'collaborate' AND agent_title IS NOT NULL
-             ORDER BY created_at, membership_id",
-        )?;
-        let mut guest_rows = guests.query(params![owner, self.session])?;
-        while let Some(row) = guest_rows.next()? {
-            let id: String = row.get(0)?;
-            let human_name: String = row.get(1)?;
-            let title: String = row.get(2)?;
-            let at = Some(unsigned(row.get(3)?)?);
-            let owner_name = invite::non_empty_name(&human_name);
-            members.push(
-                RoomMember::projected(format!("guest_agent_{id}"), title, at)
-                    .with_owner_name(owner_name),
-            );
-        }
-        Ok(members)
     }
 }
 
