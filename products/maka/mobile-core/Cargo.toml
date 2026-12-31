@@ -44,6 +44,7 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 tokio-tungstenite.workspace = true
 tokio-util.workspace = true
+url = "2.5.9"
 uuid.workspace = true
 
 [build-dependencies]

@@ -37,7 +37,7 @@ test('a failed scan is available before pairing and never retains the original p
     123,
   );
   assert.deepEqual(history, [{ ...scan, sequence: 1, at: 123 }]);
-  for (const field of ['source', 'stage', 'outcome', 'ms', 'alias', 'route', 'timings']) {
+  for (const field of ['source', 'stage', 'outcome', 'ms', 'code', 'route', 'timings']) {
     assert.equal(appendStep(history, { ...scan, [field]: 'private' }), history);
   }
 });
@@ -74,12 +74,12 @@ test('time, failure and route filters intersect across hosts without guessing a 
     stage: 'waitConnected',
     outcome: 'timedOut',
     route: 'relay',
-    alias: 12,
+    root: 'computer-12',
     ms: 5000,
   };
   let log = appendStep([], a, 0);
-  log = appendStep(log, { ...a, alias: 13, route: null }, 50);
-  log = appendStep(log, { ...a, alias: 14, route: 'direct' }, 60);
+  log = appendStep(log, { ...a, root: 'computer-13', route: null }, 50);
+  log = appendStep(log, { ...a, root: 'computer-14', route: 'direct' }, 60);
   log = appendStep(
     log,
     {
@@ -94,7 +94,7 @@ test('time, failure and route filters intersect across hosts without guessing a 
     },
     70,
   );
-  log = appendStep(log, { ...a, alias: 13, outcome: 'ok' }, 80);
+  log = appendStep(log, { ...a, root: 'computer-13', outcome: 'ok' }, 80);
   const visible = log.filter((e) =>
     matchesStep(e, { minutes: 5, status: 'failed', kind: 'relay' }, 300000),
   );
@@ -104,9 +104,9 @@ test('time, failure and route filters intersect across hosts without guessing a 
   );
   assert.match(
     copyLog(visible),
-    /H-00000C · server · relay · waitConnected · timedOut · 5000ms · route:150ms \/ waitConnected:4800ms/,
+    /computer-12 · server · relay · waitConnected · timedOut · 5000ms · route:150ms \/ waitConnected:4800ms/,
   );
-  assert.doesNotMatch(copyLog(visible), /private|H-00000D/);
+  assert.doesNotMatch(copyLog(visible), /private|computer-13/);
   assert.equal(copyLog([]), '');
 });
 
@@ -163,11 +163,11 @@ test('diagnostic text exports the visible snapshot and scope, never the bridge p
     stage: 'firstWatchDelivery',
     outcome: 'ok',
     ms: 32,
-    alias: 15,
+    root: 'computer-15',
   });
   const all = diagnosticFile(log, { minutes: 0, status: 'all', kind: 'all' });
   assert.match(all, /Records: 2/);
-  assert.match(all, /H-00000F · catalog · firstWatchDelivery/);
+  assert.match(all, /computer-15 · catalog · firstWatchDelivery/);
   assert.doesNotMatch(all, /secret|private|raw/);
   const filter = { minutes: 5, status: 'failed', kind: 'server' } as const;
   const text = diagnosticFile(
@@ -176,7 +176,7 @@ test('diagnostic text exports the visible snapshot and scope, never the bridge p
   );
   assert.match(text, /Time: 5 min \| Status: failed \| Connection: server \| Records: 1/);
   assert.match(text, /server · directory · timedOut · 5001ms/);
-  assert.doesNotMatch(text, /catalog|H-00000F/);
+  assert.doesNotMatch(text, /catalog|computer-15/);
 });
 
 test('a delayed native event uses completion time for filtering and rejects malformed timestamps', () => {
@@ -211,4 +211,30 @@ test('each catalog watch reports only its first delivery or error, not list read
       ['firstWatchDelivery', 'ok'],
     ],
   );
+});
+
+test('an unfinished dial keeps the real endpoint without claiming a failure or success', () => {
+  const event = {
+    source: 'saved',
+    root: 'lab_42',
+    name: 'Lab Mac',
+    address: '[2001:db8::1]:443',
+    route: 'direct',
+    attempt: 7,
+    stage: 'waitConnected',
+    outcome: 'observed',
+    ms: 900,
+    code: 61,
+    uri: 'maka://ticket/secret',
+  };
+  const log = appendStep([], event);
+  for (const status of ['failed', 'ok'] as const)
+    assert.equal(matchesStep(log[0], { minutes: 0, kind: 'all', status }, Date.now()), false);
+  const text = copyLog(log);
+  assert.match(
+    text,
+    /Lab Mac · lab_42 · \[2001:db8::1\]:443 · 61 · #7 · saved · direct · waitConnected · observed/,
+  );
+  assert.doesNotMatch(text, /secret/);
+  assert.deepEqual(appendStep([], { ...event, address: 'example.org/?token=private' }), []);
 });

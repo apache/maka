@@ -193,7 +193,7 @@ import { replaceMemberRoutes } from './state/bakaWorkItems';
 import { ActionButton, BannerNotice, ScreenHeader } from './ui';
 
 type OnboardingRoute =
-  | { name: 'networkLog' }
+  | { name: 'networkLog'; volume?: string }
   | { name: 'welcome' }
   | { name: 'scan'; purpose: 'pair' | 'server' }
   | { name: 'confirm' }
@@ -222,7 +222,7 @@ type ChatsRoute =
 type InboxRoute = { name: 'pending' } | { name: 'review'; item: InboxItem; binding?: string };
 type SettingsRoute =
   | { name: 'automations'; scope: AutomationScope }
-  | { name: 'networkLog' }
+  | { name: 'networkLog'; volume?: string }
   | { name: 'notifications' }
   | { name: 'serverSettings' }
   | { name: 'server'; invitation?: ServerInvite }
@@ -301,7 +301,14 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
     <View style={{ flex: 1, backgroundColor: token('canvas') }}>
       <NavStack state={nav} style={{ flex: 1 }}>
         {(route) => {
-          if (route.name === 'networkLog') return <NetworkLogScreen onBack={() => nav.pop()} />;
+          if (route.name === 'networkLog')
+            return (
+              <NetworkLogScreen
+                volume={route.volume}
+                onOpen={(volume) => nav.push({ name: 'networkLog', volume })}
+                onBack={() => nav.pop()}
+              />
+            );
           if (route.name === 'server') {
             return (
               <ServerEnrollmentScreen
@@ -1316,7 +1323,14 @@ function MainTabShell() {
           }
         />
       );
-    if (route.name === 'networkLog') return <NetworkLogScreen onBack={() => settingsNav.pop()} />;
+    if (route.name === 'networkLog')
+      return (
+        <NetworkLogScreen
+          volume={route.volume}
+          onOpen={(volume) => settingsNav.push({ name: 'networkLog', volume })}
+          onBack={() => settingsNav.pop()}
+        />
+      );
     if (route.name === 'notifications')
       return <NotificationsSettingsScreen onBack={() => settingsNav.pop()} />;
     if (route.name === 'serverSettings')

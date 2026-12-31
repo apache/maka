@@ -36,6 +36,10 @@ use tokio_util::sync::CancellationToken;
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T>>>;
 
 pub trait MobilePlatform: Send + Sync + 'static {
+    fn protect_diagnostics(&self, _directory: &Path) -> Result<(), String> {
+        Err("Private diagnostics storage is unavailable".into())
+    }
+
     fn load_identity(&self, support_dir: &Path) -> Result<DeviceIdentity, String> {
         load_file_identity(support_dir)
     }

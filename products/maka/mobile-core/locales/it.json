@@ -1,4 +1,13 @@
 {
+  "Last observed stage": "Ultima fase osservata",
+  "Logs include computer names, host IDs and real network addresses.": "I log includono nomi dei computer, ID degli host e indirizzi di rete reali.",
+  "Only on this iPhone. No upload or backup. Turning off recording keeps existing logs until they expire.": "Solo su questo iPhone. Nessun caricamento o backup. Se disattivi la registrazione, i log restano fino alla scadenza.",
+  "Record connection logs": "Registra connessioni",
+  "Keep for": "Conserva per",
+  "Total space": "Spazio massimo",
+  "Connection logs": "Log di connessione",
+  "This launch": "Avvio attuale",
+  "Clear all diagnostic records": "Cancella tutti i dati diagnostici",
   "Latest failure": "Ultimo errore",
   "Export: {scope} ({count})": "Esporta: {scope} ({count})",
   "Clear filters": "Rimuovi filtri",

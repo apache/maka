@@ -1,4 +1,13 @@
 {
+  "Last observed stage": "마지막으로 확인된 단계",
+  "Logs include computer names, host IDs and real network addresses.": "로그에는 컴퓨터 이름, 호스트 ID 및 실제 네트워크 주소가 포함됩니다.",
+  "Only on this iPhone. No upload or backup. Turning off recording keeps existing logs until they expire.": "이 iPhone에만 저장합니다. 업로드하거나 백업하지 않습니다. 기록을 꺼도 기존 로그는 만료일까지 유지됩니다.",
+  "Record connection logs": "연결 로그 기록",
+  "Keep for": "보관 기간",
+  "Total space": "최대 용량",
+  "Connection logs": "연결 로그",
+  "This launch": "이번 실행",
+  "Clear all diagnostic records": "모든 진단 기록 지우기",
   "Latest failure": "최근 실패",
   "Export: {scope} ({count})": "내보내기: {scope}({count}개)",
   "Clear filters": "필터 지우기",

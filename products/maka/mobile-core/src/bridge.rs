@@ -19,6 +19,7 @@
 
 mod consent;
 mod diagnostics;
+mod log_store;
 mod operation;
 pub mod preview_stream;
 pub(crate) mod refresh;
@@ -59,6 +60,8 @@ const UPLOAD_RECEIPT_TIMEOUT: Duration = Duration::from_secs(15);
 const CHAT_MUTATION_TIMEOUT: Duration = Duration::from_secs(30);
 pub const ALLOWED_HOST_CALLS: &[&str] = &[
     "ios.bootstrap",
+    #[cfg(any(target_os = "ios", test))]
+    "ios.diagnostics",
     "ios.takeSessionHead",
     "ios.notificationActions",
     "ios.liveActivity",
@@ -578,7 +581,7 @@ pub struct HostBridge {
 }
 
 pub struct Bridge {
-    log_key: std::hash::RandomState,
+    logs: Option<log_store::Recorder>,
     state: Mutex<State>,
     fleet: FleetRouter,
     operations: Operations,
@@ -657,8 +660,22 @@ impl HostBridge {
             .hosts()
             .map(|host| (host.root_id().to_owned(), host.clone()))
             .collect();
+        let logs = if cfg!(any(
+            target_os = "ios",
+            all(test, not(target_os = "android"))
+        )) {
+            let dir = support_dir.join("Diagnostics");
+            let sender = channel.clone();
+            tokio::task::spawn_blocking(move || log_store::Recorder::open(dir, sender))
+                .await
+                .map_err(error)?
+                .map_err(|e| log::error!("Diagnostics unavailable: {}", e.kind()))
+                .ok()
+        } else {
+            None
+        };
         let bridge = Arc::new(Bridge {
-            log_key: Default::default(),
+            logs,
             state: Mutex::new(State {
                 profiles,
                 grants,
@@ -968,6 +985,7 @@ impl Bridge {
 
     async fn dispatch(self: &Arc<Self>, name: &str, data: Value) -> Result<Value, String> {
         match name {
+            "ios.diagnostics" => self.diagnostic_request(data).await,
             "ios.notificationActions" => {
                 let [view, remind]: [String; 2] = decode(data)?;
                 crate::platform::platform().register_notification_actions(&view, &remind);
@@ -981,6 +999,9 @@ impl Bridge {
                 })
                 .await
                 .map_err(error)?;
+                if let Some(logs) = &self.logs {
+                    snapshot["diagnosticEpoch"] = json!(logs.epoch());
+                }
                 if available {
                     snapshot["liveActivityAvailable"] = json!(true);
                 }
@@ -1043,6 +1064,7 @@ impl Bridge {
             "ios.enrollServer" => {
                 let _enrollment = self.server_enrollment.lock().await;
                 let input: ServerEnrollment = decode(data)?;
+                let trace = self.trace("server", "").endpoint(&input.server_url);
                 let previous = self
                     .state
                     .lock()
@@ -1051,6 +1073,7 @@ impl Bridge {
                     .as_ref()
                     .map(|s| s.connection.clone());
                 let started = Instant::now();
+                let trace = self.checkpoint(trace, "enroll", started);
                 let server = ServerConnection::enroll(
                     &self.server_path,
                     &self.identity,
@@ -1058,9 +1081,9 @@ impl Bridge {
                     previous.as_ref(),
                 )
                 .await
-                .inspect_err(|cause| self.server_error("enroll", started, cause))
+                .inspect_err(|cause| self.server_error(trace.clone(), "enroll", started, cause))
                 .map_err(error)?;
-                self.record_step(Trace::anonymous("server"), "enroll", started, "ok");
+                self.record_step(trace, "enroll", started, "ok");
                 let _edit = self.profile_edits.lock().await;
                 let mut state = self.state.lock().await;
                 self.retire_directory(&mut state);
@@ -1080,10 +1103,10 @@ impl Bridge {
                 } = decode(data)?;
                 let server = self.state.lock().await.mirror_server(generation)?.clone();
                 let started = Instant::now();
-                let result = server
-                    .mirror(request)
-                    .await
-                    .inspect_err(|cause| self.server_error("mirror", started, cause));
+                let trace = self.server_trace(&server);
+                let result = server.mirror(request).await.inspect_err(|cause| {
+                    self.server_error(trace.clone(), "mirror", started, cause)
+                });
                 self.state.lock().await.mirror_server(generation)?;
                 result.map_err(error)
             }
@@ -1274,7 +1297,7 @@ impl Bridge {
         // stacks through nested cancellation and dispatch frames.
         let pairing = cancel
             .run_until_cancelled(Box::pin(self.dial(
-                Trace::anonymous("pair"),
+                &self.trace("pair", ""),
                 DialStage::Ticket,
                 PendingPairing::begin(
                     &self.identity,
@@ -1380,9 +1403,10 @@ impl Bridge {
     ) -> Result<Value, String> {
         let trace = self
             .trace("pair", pending.pairing.root_id())
+            .named(pending.pairing.host_name())
             .with_path(pending.pairing.path_summary());
         let redeemed = Box::pin(self.dial(
-            trace,
+            &trace,
             DialStage::Redeem,
             pending.pairing.redeem(sas, Some(label.to_owned())),
         ))
@@ -1391,13 +1415,13 @@ impl Bridge {
         let started = Instant::now();
         self.save_redeemed(id, redeemed.profile().clone(), pending.credential)
             .await
-            .inspect_err(|_| self.record_step(trace, "save", started, "failed"))?;
+            .inspect_err(|_| self.record_step(trace.clone(), "save", started, "failed"))?;
         if cancel.is_cancelled() {
             return Err("pairing saved; connection cancelled".into());
         }
         let (_, connection) = cancel
             .run_until_cancelled(Box::pin(self.dial(
-                trace,
+                &trace,
                 DialStage::Channel,
                 redeemed.admit(),
             )))
@@ -1607,11 +1631,20 @@ impl Bridge {
         };
         let (directory, admissions) = {
             let _refresh = refresh.lock().await;
-            let server = {
+            let (server, initial) = {
                 let state = self.state.lock().await;
-                state.joined_server(generation)?.connection.clone()
+                let joined = state.joined_server(generation)?;
+                (
+                    joined.connection.clone(),
+                    matches!(joined.sync, DirectorySync::Loading),
+                )
             };
             let started = Instant::now();
+            let mut trace = self.server_trace(&server);
+            // Ordinary healthy polls must not fill the log every 15 seconds.
+            if initial || manual_root.is_some() {
+                trace = self.checkpoint(trace, "directory", started);
+            }
             let response = server.directory().await;
             let _edit = self.profile_edits.lock().await;
             let mut state = self.state.lock().await;
@@ -1619,7 +1652,7 @@ impl Bridge {
             let mut directory = match response {
                 Ok(directory) => directory,
                 Err(cause) => {
-                    self.server_error("directory", started, &cause);
+                    self.server_error(trace, "directory", started, &cause);
                     let auth_rejected = cause.is_auth_rejected();
                     if auth_rejected {
                         self.deny_server(&mut state, DirectorySync::AccessDenied);
@@ -1655,12 +1688,7 @@ impl Bridge {
                     .insert(root.as_str().to_owned());
             }
             if let Some(denial) = device_denial {
-                self.record_step(
-                    Trace::anonymous("server"),
-                    "directory",
-                    started,
-                    "accessDenied",
-                );
+                self.record_step(trace, "directory", started, "accessDenied");
                 let roots = directory
                     .hosts
                     .into_iter()
@@ -1731,8 +1759,8 @@ impl Bridge {
                     admissions.push((host.clone(), id, cancel));
                 }
             }
-            if !admissions.is_empty() || manual_root.is_some() {
-                self.record_step(Trace::anonymous("server"), "directory", started, "ok");
+            if !admissions.is_empty() || trace.attempt.is_some() {
+                self.record_step(trace, "directory", started, "ok");
             }
             state.server.as_mut().unwrap().sync = DirectorySync::Ready(directory.clone());
             self.emit("ios.hostState", self.snapshot(&state));
@@ -1748,14 +1776,16 @@ impl Bridge {
                 let root: RootId = host.root_id.clone().into();
                 let mut can_retry = true;
                 let mut server_failure = ServerConnectFailure::Unknown;
-                let trace = bridge.trace(
-                    if manual { "serverManual" } else { "server" },
-                    root.as_str(),
-                );
+                let trace = bridge
+                    .trace(
+                        if manual { "serverManual" } else { "server" },
+                        root.as_str(),
+                    )
+                    .named(&host.display_name);
                 let result = async {
                     let connection = cancel
                         .run_until_cancelled(Box::pin(bridge.dial(
-                            trace,
+                            &trace,
                             DialStage::Endpoint,
                             directory.connect(&bridge.identity, &host),
                         )))
@@ -1856,18 +1886,20 @@ impl Bridge {
             (id, profile, credential)
         };
         let mut can_retry = true;
-        let trace = self.trace(
-            if request.automatic {
-                "automatic"
-            } else {
-                "saved"
-            },
-            root,
-        );
+        let trace = self
+            .trace(
+                if request.automatic {
+                    "automatic"
+                } else {
+                    "saved"
+                },
+                root,
+            )
+            .named(profile.host_name());
         let result = async {
             let connection = cancel
                 .run_until_cancelled(Box::pin(self.dial(
-                    trace,
+                    &trace,
                     DialStage::Endpoint,
                     profile.reconnect(
                         &self.identity,
@@ -1893,7 +1925,9 @@ impl Bridge {
         let root = direct.root_id.as_str();
         let trace = Trace {
             route: Some("websocket"),
-            ..self.trace("websocket", root)
+            ..self
+                .trace("websocket", root)
+                .endpoint(direct.endpoint.trim())
         };
         let cancel = CancellationToken::new();
         let id = {
@@ -1906,7 +1940,7 @@ impl Bridge {
             let connection = cancel
                 .run_until_cancelled(Box::pin(
                     self.dial(
-                        trace,
+                        &trace,
                         DialStage::WebSocket,
                         RemoteHostConnection::connect_websocket(
                             direct.endpoint.trim(),
@@ -2095,7 +2129,7 @@ impl Bridge {
                 Some((scope.clone(), references))
             });
             let info = json!({
-                "rootId": root_id, "epoch": connection.epoch(), "logAlias": self.trace("host",root).alias,
+                "rootId": root_id, "epoch": connection.epoch(),
                 "session": connection.session(), "generation": id, "endpoints": endpoints,
                 "pathSummary": path_summary(connection.path_summary()), "transport": transport,
             });
@@ -2316,7 +2350,7 @@ impl Bridge {
                             active.info["pathSummary"] = path.clone();
                             let route = diagnostics::route(&active.info);
                             if previous != route {
-                                let trace = Trace { route, ..self.trace("host", root) };
+                                let trace = Trace { route, ..self.trace("host", root) }.with_path(calls.path_summary());
                                 self.record_step(trace, "path", active.connected_at, "ok");
                             }
                             self.emit("ios.hostPath", json!({ "rootId": root, "generation": id, "pathSummary": path }));

@@ -1,4 +1,13 @@
 {
+  "Last observed stage": "Zuletzt beobachtet",
+  "Logs include computer names, host IDs and real network addresses.": "Protokolle enthalten Computernamen, Host-IDs und echte Netzwerkadressen.",
+  "Only on this iPhone. No upload or backup. Turning off recording keeps existing logs until they expire.": "Nur auf diesem iPhone. Kein Upload oder Backup. Nach dem Deaktivieren bleiben Protokolle bis zum Ablauf erhalten.",
+  "Record connection logs": "Verbindungen protokollieren",
+  "Keep for": "Aufbewahrung",
+  "Total space": "Speicherlimit",
+  "Connection logs": "Verbindungsprotokolle",
+  "This launch": "Dieser Start",
+  "Clear all diagnostic records": "Alle Diagnoseeinträge löschen",
   "Latest failure": "Letzter Fehler",
   "Export: {scope} ({count})": "Export: {scope} ({count})",
   "Clear filters": "Filter löschen",

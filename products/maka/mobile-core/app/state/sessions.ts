@@ -1297,9 +1297,10 @@ function receiveCatalogHead(rootId: string, hostName: string, head: CatalogHead)
 }
 
 function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubscription) {
+  const target = logTarget(rootId);
   const firstWatchDelivery = firstCatalogDelivery((step) => {
     if (activeHostInfo(rootId)?.generation === sub.connectionGeneration)
-      recordStep({ ...logTarget(rootId), ...step });
+      recordStep({ ...target, ...step });
   });
   sub.stopCatalog = watchHost<AgentSessionPage>(
     rootId,

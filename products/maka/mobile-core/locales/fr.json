@@ -1,4 +1,13 @@
 {
+  "Last observed stage": "Dernière étape observée",
+  "Logs include computer names, host IDs and real network addresses.": "Les journaux incluent les noms des ordinateurs, les identifiants des hôtes et les adresses réseau réelles.",
+  "Only on this iPhone. No upload or backup. Turning off recording keeps existing logs until they expire.": "Uniquement sur cet iPhone. Aucun envoi ni sauvegarde. Après désactivation, les journaux restent disponibles jusqu’à expiration.",
+  "Record connection logs": "Journaliser les connexions",
+  "Keep for": "Durée de conservation",
+  "Total space": "Espace maximal",
+  "Connection logs": "Journaux de connexion",
+  "This launch": "Lancement actuel",
+  "Clear all diagnostic records": "Effacer tous les diagnostics",
   "Latest failure": "Dernier échec",
   "Export: {scope} ({count})": "Exporter : {scope} ({count})",
   "Clear filters": "Effacer les filtres",

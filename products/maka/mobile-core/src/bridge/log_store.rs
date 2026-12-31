@@ -1,0 +1,595 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::*;
+use std::{
+    collections::VecDeque,
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    path::Path,
+    sync::mpsc::{self, RecvTimeoutError, SyncSender},
+};
+use uuid::Uuid;
+
+// Each volume is independently viewable and exportable below the 1 MiB
+// text-sharing limit. A launch always starts a new volume on its first write.
+const VOLUME: usize = 256 * 1024;
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Policy {
+    enabled: bool,
+    hours: u64,
+    mb: usize,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hours: 24,
+            mb: 5,
+        }
+    }
+}
+
+impl Policy {
+    fn validate(self) -> io::Result<Self> {
+        if matches!(self.hours, 1 | 6 | 24 | 72) && matches!(self.mb, 1 | 5 | 10) {
+            Ok(self)
+        } else {
+            Err(io::Error::other("Invalid diagnostics limits"))
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Volume {
+    id: String,
+    first: u64,
+    bytes: usize,
+    current: bool,
+}
+
+struct Store {
+    dir: PathBuf,
+    policy: Policy,
+    volumes: VecDeque<Volume>,
+    bytes: usize,
+}
+
+fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut tmp = tempfile::Builder::new()
+        .suffix(".writing")
+        .tempfile_in(path.parent().unwrap())?;
+    tmp.write_all(data)?;
+    tmp.as_file().sync_data()?;
+    tmp.persist(path).map_err(|err| err.error)?;
+    Ok(())
+}
+
+fn timestamp(line: &[u8]) -> io::Result<u64> {
+    serde_json::from_slice::<Value>(line)?["at"]
+        .as_u64()
+        .ok_or_else(|| io::Error::other("Missing diagnostic time"))
+}
+
+impl Store {
+    fn open(dir: PathBuf) -> io::Result<Self> {
+        let mut store = Self {
+            dir,
+            policy: Policy::default(),
+            volumes: VecDeque::new(),
+            bytes: 0,
+        };
+        if !store.dir.try_exists()? {
+            return Ok(store);
+        }
+        store.prepare()?;
+        let settings = store.dir.join("policy.json");
+        if settings.try_exists()? {
+            store.policy = serde_json::from_slice::<Policy>(&fs::read(settings)?)?.validate()?;
+        }
+        for item in fs::read_dir(&store.dir)? {
+            let path = item?.path();
+            match path.extension().and_then(|s| s.to_str()) {
+                Some("writing") => {
+                    fs::remove_file(path)?;
+                    continue;
+                }
+                Some("jsonl") => {}
+                _ => continue,
+            }
+            let data = fs::read(&path)?;
+            // A killed writer can leave a torn final line. Never parse it as a fact.
+            let Some(end) = data.iter().rposition(|c| *c == b'\n') else {
+                fs::remove_file(path)?;
+                continue;
+            };
+            let bytes = end + 1;
+            if bytes != data.len() {
+                OpenOptions::new()
+                    .write(true)
+                    .open(&path)?
+                    .set_len(bytes as u64)?
+            }
+            let first = timestamp(data.split(|c| *c == b'\n').next().unwrap())?;
+            store.volumes.push_back(Volume {
+                id: path.file_name().unwrap().to_string_lossy().into_owned(),
+                first,
+                bytes,
+                current: false,
+            });
+            store.bytes += bytes;
+        }
+        store.volumes.make_contiguous().sort_by_key(|v| v.first);
+        Ok(store)
+    }
+
+    fn prepare(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            if !self.dir.try_exists()? {
+                fs::DirBuilder::new().mode(0o700).create(&self.dir)?;
+            }
+            fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
+        }
+        #[cfg(not(unix))]
+        fs::create_dir_all(&self.dir)?;
+        #[cfg(target_os = "ios")]
+        crate::platform::platform()
+            .protect_diagnostics(&self.dir)
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+
+    fn configure(&mut self, next: Policy, now: u64) -> io::Result<()> {
+        next.validate()?;
+        // Increasing retention must not revive rows that expired during suspension.
+        self.prune(now, 0)?;
+        self.prepare()?;
+        replace(&self.dir.join("policy.json"), &serde_json::to_vec(&next)?)?;
+        self.policy = next;
+        self.prune(now, 0)
+    }
+
+    fn remove_first(&mut self) -> io::Result<()> {
+        let v = &self.volumes[0];
+        match fs::remove_file(self.dir.join(&v.id)) {
+            Ok(()) => {}
+            Err(e) if v.bytes == 0 && e.kind() == ErrorKind::NotFound => {} // failed first append
+            Err(e) => return Err(e),
+        }
+        self.bytes -= v.bytes;
+        self.volumes.pop_front();
+        Ok(())
+    }
+
+    fn prune(&mut self, now: u64, extra: usize) -> io::Result<()> {
+        let cutoff = now.saturating_sub(self.policy.hours * 3600000);
+        while let Some(v) = self.volumes.front() {
+            if self.bytes + extra > self.policy.mb * 1_000_000 {
+                self.remove_first()?;
+                continue;
+            }
+            if v.first > cutoff {
+                break;
+            }
+            let path = self.dir.join(&v.id);
+            let data = fs::read(&path)?;
+            let mut expired = 0;
+            let mut first = None;
+            for line in data.split_inclusive(|c| *c == b'\n') {
+                let at = timestamp(line)?;
+                if at > cutoff {
+                    first = Some(at);
+                    break;
+                }
+                expired += line.len();
+            }
+            if let Some(at) = first {
+                let kept = &data[expired..];
+                replace(&path, kept)?;
+                let v = self.volumes.front_mut().unwrap();
+                self.bytes -= v.bytes - kept.len();
+                v.bytes = kept.len();
+                v.first = at;
+                break;
+            }
+            self.remove_first()?;
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, event: &Value, now: u64) -> io::Result<()> {
+        if !self.policy.enabled {
+            return Ok(());
+        }
+
+        let mut line = serde_json::to_vec(event)?;
+        line.push(b'\n');
+        if line.len() > VOLUME {
+            return Err(io::Error::other("Oversized diagnostic record"));
+        }
+        self.prune(now, line.len())?;
+        if !self
+            .volumes
+            .back()
+            .is_some_and(|v| v.current && v.bytes + line.len() <= VOLUME)
+        {
+            let id = format!("{}.jsonl", Uuid::now_v7());
+
+            self.volumes.push_back(Volume {
+                id,
+                first: now,
+                bytes: 0,
+                current: true,
+            });
+        }
+        let v = self.volumes.back_mut().unwrap();
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options
+            .create(true)
+            .append(true)
+            .open(self.dir.join(&v.id))?;
+        file.write_all(&line)?;
+        file.sync_data()?;
+        v.bytes += line.len();
+        self.bytes += line.len();
+        Ok(())
+    }
+
+    fn read(&self, id: &str) -> io::Result<Vec<Value>> {
+        let Some(v) = self.volumes.iter().find(|v| v.id == id) else {
+            return Ok(vec![]);
+        };
+        let text = fs::read_to_string(self.dir.join(&v.id))?;
+        let mut seen = BTreeSet::new();
+        let mut rows = vec![];
+        for line in text.lines().rev() {
+            let row: Value = serde_json::from_str(line)?;
+            if let Some(id) = row["attempt"].as_u64()
+                && !seen.insert(id)
+            {
+                continue;
+            }
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+enum Request {
+    List,
+    Preview,
+    Read { id: String },
+    Configure { policy: Policy },
+    Clear,
+}
+
+enum Message {
+    Record(u64, Value),
+    Request(Request, oneshot::Sender<Result<Value, String>>),
+}
+
+#[derive(Clone)]
+pub(super) struct Recorder {
+    tx: SyncSender<Message>,
+    epoch: Arc<AtomicU64>,
+}
+
+struct Worker {
+    store: Store,
+    channel: HostChannel,
+    epoch: Arc<AtomicU64>,
+    generation: u64,
+    fault: bool,
+}
+
+impl Worker {
+    fn notify(&self, value: Value) {
+        self.channel
+            .send("ios.connectionDiagnostic", value)
+            .expect("valid event");
+    }
+
+    fn request(&mut self, request: Request, at: u64) -> io::Result<Value> {
+        let barrier = match request {
+            Request::Configure { policy } => {
+                let changed = self.store.policy.enabled != policy.enabled;
+                self.store.configure(policy, at)?;
+                changed
+            }
+            Request::Clear => {
+                while !self.store.volumes.is_empty() {
+                    self.store.remove_first()?;
+                }
+                self.fault = false;
+                true
+            }
+            Request::List => {
+                self.store.prune(at, 0)?;
+                false
+            }
+            Request::Preview => {
+                self.store.prune(at, 0)?;
+                let Some(volume) = self.store.volumes.back().filter(|v| v.current) else {
+                    return Ok(json!([]));
+                };
+                let mut rows = self.store.read(&volume.id)?;
+                rows.truncate(4);
+                return Ok(Value::Array(rows));
+            }
+            Request::Read { id } => {
+                self.store.prune(at, 0)?;
+                return Ok(Value::Array(self.store.read(&id)?));
+            }
+        };
+        // Invalidate outstanding measurements, including callbacks queued after clear.
+        if barrier {
+            self.generation += 1;
+            let epoch = if self.store.policy.enabled && !self.fault {
+                self.generation
+            } else {
+                0
+            };
+            self.epoch.store(epoch, Ordering::Release);
+        }
+        Ok(
+            json!({"policy":self.store.policy,"epoch":self.epoch.load(Ordering::Acquire),
+            "volumes":self.store.volumes,"fault":self.fault}),
+        )
+    }
+
+    fn run(mut self, rx: mpsc::Receiver<Message>) {
+        loop {
+            let command = if self.store.volumes.is_empty() {
+                rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else {
+                rx.recv_timeout(Duration::from_secs(30))
+            };
+            let result = match command {
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    let before = self.store.bytes;
+                    self.store.prune(now(), 0).map(|_| {
+                        if before != self.store.bytes {
+                            self.notify(json!({"changed":true}))
+                        }
+                    })
+                }
+                Ok(Message::Record(ticket, event)) => {
+                    if ticket == 0 || ticket != self.epoch.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let at = event["at"].as_u64().expect("record time");
+                    self.store.append(&event, at).map(|_| {
+                        // No identifying fields in the HostChannel inbox. Details
+                        // are requested only while a log view is open.
+                        self.notify(json!({"at":at,"stage":event["stage"],"source":event["source"],"outcome":event["outcome"]}));
+                    })
+                }
+                Ok(Message::Request(request, reply)) => {
+                    let result = self.request(request, now());
+                    // The caller can detach while this command is in the queue.
+                    let _ = reply.send(result.map_err(error));
+                    continue;
+                }
+            };
+            if let Err(err) = result {
+                log::error!("Connection log write failed: {}", err.kind());
+                self.fault = true;
+                self.epoch.store(0, Ordering::Release);
+                self.notify(json!({"fault":true}));
+            }
+        }
+    }
+}
+
+impl Recorder {
+    pub(super) fn open(dir: PathBuf, channel: HostChannel) -> io::Result<Self> {
+        let mut store = Store::open(dir)?;
+        store.prune(now(), 0)?;
+        let epoch = Arc::new(AtomicU64::new(u64::from(store.policy.enabled)));
+        let (tx, rx) = mpsc::sync_channel(256);
+        let recorder = Self {
+            tx,
+            epoch: epoch.clone(),
+        };
+        let worker = Worker {
+            store,
+            channel,
+            epoch,
+            generation: 1,
+            fault: false,
+        };
+        std::thread::Builder::new()
+            .name("connection-log".into())
+            .spawn(move || worker.run(rx))?;
+        Ok(recorder)
+    }
+
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    pub(super) fn push(&self, ticket: u64, mut event: Value) {
+        event["at"] = json!(now());
+        if ticket != 0
+            && ticket == self.epoch()
+            && self.tx.try_send(Message::Record(ticket, event)).is_err()
+        {
+            log::warn!("Connection diagnostic writer unavailable; event not recorded");
+        }
+    }
+
+    pub(super) async fn request(&self, data: Value) -> Result<Value, String> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .try_send(Message::Request(decode(data)?, tx))
+            .map_err(error)?;
+        rx.await.map_err(error)?
+    }
+}
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock before epoch")
+        .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn append(s: &mut Store, mut event: Value, at: u64) -> io::Result<()> {
+        event["at"] = json!(at);
+        s.append(&event, at)
+    }
+    fn event() -> Value {
+        json!({"source":"saved","stage":"waitConnected","outcome":"observed","attempt":1})
+    }
+
+    #[test]
+    fn disabled_by_default_and_restart_recovers_last_complete_stage() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("logs");
+        let mut s = Store::open(dir.clone()).unwrap();
+        let at = now();
+        append(&mut s, event(), at).unwrap();
+        assert!(!dir.exists());
+        s.configure(
+            Policy {
+                enabled: true,
+                ..Policy::default()
+            },
+            at,
+        )
+        .unwrap();
+        append(&mut s, json!({"stage":"channel","attempt":1}), at).unwrap();
+        append(&mut s, event(), at + 1).unwrap();
+        let file = s.volumes[0].id.clone();
+        OpenOptions::new()
+            .append(true)
+            .open(dir.join(&file))
+            .unwrap()
+            .write_all(b"{\"partial")
+            .unwrap();
+        let mut s = Store::open(dir).unwrap();
+        let rows = s.read(&file).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["stage"], "waitConnected");
+        assert_eq!(rows[0]["outcome"], "observed");
+        append(&mut s, event(), at + 2).unwrap();
+        assert_eq!(s.volumes.len(), 2);
+        s.configure(
+            Policy {
+                enabled: false,
+                hours: 1,
+                mb: 1,
+            },
+            at + 3,
+        )
+        .unwrap();
+        append(&mut s, event(), at + 4).unwrap();
+        s.prune(at + 3600001, 0).unwrap();
+        assert!(s.read(&file).unwrap().is_empty());
+        s.prune(at + 3600002, 0).unwrap();
+        assert!(s.volumes.is_empty());
+    }
+
+    #[test]
+    fn smaller_budget_evicts_oldest_files_even_while_disabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut s = Store::open(temp.path().join("logs")).unwrap();
+        let at = now();
+        s.configure(
+            Policy {
+                enabled: true,
+                ..Policy::default()
+            },
+            at,
+        )
+        .unwrap();
+        for n in 0..12 {
+            append(&mut s, json!({"name":"x".repeat(100000),"n":n}), at + n).unwrap();
+        }
+        let first = s.volumes[0].id.clone();
+        s.configure(
+            Policy {
+                enabled: false,
+                mb: 1,
+                hours: 24,
+            },
+            at + 12,
+        )
+        .unwrap();
+        assert!(s.bytes <= 1_000_000);
+        assert!(!s.dir.join(first).exists());
+        assert_eq!(s.read(&s.volumes.back().unwrap().id).unwrap()[0]["n"], 11);
+        assert!(
+            s.configure(
+                Policy {
+                    hours: 0,
+                    ..Policy::default()
+                },
+                at
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_is_a_barrier_for_queued_and_in_flight_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("logs");
+        let r = Recorder::open(dir.clone(), HostChannel::new()).unwrap();
+        let configure =
+            |enabled| json!({"kind":"configure","policy":{"enabled":enabled,"hours":6,"mb":1}});
+        r.request(configure(true)).await.unwrap();
+        let epoch = r.epoch();
+        r.push(epoch, event());
+        r.request(json!({"kind":"clear"})).await.unwrap();
+        r.push(epoch, event());
+        assert_eq!(
+            r.request(json!({"kind":"list"})).await.unwrap()["volumes"],
+            json!([])
+        );
+        let active = r.epoch();
+        r.push(active, event());
+        r.request(configure(false)).await.unwrap();
+        r.push(active, json!({"stage":"discard"}));
+        let snapshot = r.request(json!({"kind":"list"})).await.unwrap();
+        let rows = r
+            .request(json!({"kind":"read","id":snapshot["volumes"][0]["id"]}))
+            .await
+            .unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["stage"], "waitConnected");
+        drop(r);
+        let s = Store::open(dir).unwrap();
+        assert!(!s.policy.enabled);
+        assert_eq!((s.policy.hours, s.policy.mb), (6, 1));
+    }
+}
