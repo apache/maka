@@ -46,7 +46,7 @@ export interface DisplayTurn {
   };
   baka?: BakaPublication;
   quiet?: QuietRunStats;
-  wake?: { index: number; metric: QuietTurnMetric };
+  wake?: { index: number; last: boolean; metric: QuietTurnMetric };
   goalObjective?: string;
 }
 
@@ -307,7 +307,10 @@ export function groupBakaActivity(
       }
       case 'quietTurn': {
         const { turn, metric } = wakes.get(item.turnKey)!;
-        rows.push({ ...turn, wake: { index: item.index, metric } });
+        rows.push({
+          ...turn,
+          wake: { index: item.index, last: item.index + 1 === item.total, metric },
+        });
         break;
       }
     }
