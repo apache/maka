@@ -33,13 +33,15 @@ import { Icon } from '../../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../../products/maka/workbench/app/locale';
 import {
   Button,
-  C,
-  captionTextStyle,
-  fontWeights,
-  lineWidth,
-  radius,
-  textTooltip,
-} from '../../../../../products/maka/workbench/app/ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  PILL,
+  Tooltip,
+  lookRadius,
+  resolveButtonRecipe,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { formatTimestamp, normalizeVideoSrcInput, type VideoMarker } from '../markdownCodec';
 
 export interface CapturedVideoFrame {
@@ -373,14 +375,23 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
       finishCapture(pending.mode, pending.time, frame);
     };
 
+    const theme = () => useResolvedTheme();
+    const r = (n: number) => (theme().terminal ? 0 : lookRadius(theme().look, n));
+    const caption = () => ({
+      fontSize: FONT_SIZES.secondary,
+      lineHeight: theme().terminal ? 16 : 20,
+    });
+    const loadBtn = () =>
+      resolveButtonRecipe(theme(), { emphasis: 'primary', size: 'sm', surface: 'group' });
+
     return (
       <View
         style={{
           marginVertical: 8,
-          borderRadius: radius(12),
-          borderWidth: lineWidth(),
-          borderColor: props.selected ? C.accent : C.lineSoft,
-          backgroundColor: C.card,
+          borderRadius: r(12),
+          borderWidth: theme().geometry.lineWidth,
+          borderColor: props.selected ? theme().colors.accent : theme().colors.lineSoft,
+          backgroundColor: theme().surfaces.group.background,
           overflow: 'hidden',
         }}
       >
@@ -388,43 +399,62 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
           when={src().length > 0}
           else={
             <View style={{ padding: 12, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <Icon name="play" size={14} color={C.muted} />
+              <Icon name="play" size={14} color={theme().surfaces.group.foregrounds.muted} />
               <Input
                 value={urlDraft()}
                 onChange={({ value }) => urlDraft.set(value)}
                 onSubmit={commitSrc}
                 placeholder={tr('Video URL or local file path…')}
-                style={{ ...captionTextStyle, flex: 1, minWidth: 0, color: C.text }}
+                style={{
+                  ...caption(),
+                  flex: 1,
+                  minWidth: 0,
+                  color: theme().surfaces.group.foregrounds.text,
+                }}
               />
               <Button
+                emphasis="subtle"
+                surface="group"
+                size="sm"
                 accessibilityLabel={tr('Embed video')}
                 onPress={commitSrc}
                 style={{
+                  minHeight: 0,
                   height: 28,
                   paddingHorizontal: 10,
-                  borderRadius: radius(8),
-                  backgroundColor: C.raised,
+                  paddingVertical: 0,
+                  borderRadius: r(8),
                   justifyContent: 'center',
                 }}
               >
                 <Text
-                  style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}
+                  style={{
+                    ...caption(),
+                    color: theme().surfaces.group.foregrounds.text,
+                    fontWeight: FONT_WEIGHTS.medium,
+                  }}
                 >
                   {tr('Embed')}
                 </Text>
               </Button>
               <Button
+                emphasis="quiet"
+                surface="group"
+                size="sm"
                 accessibilityLabel={tr('Remove block')}
                 onPress={() => props.deleteNode()}
                 style={{
+                  minHeight: 0,
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
                   width: 28,
                   height: 28,
-                  borderRadius: radius(8),
+                  borderRadius: r(8),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
               >
-                <Icon name="trash" size={14} color={C.muted} />
+                <Icon name="trash" size={14} color={theme().surfaces.group.foregrounds.muted} />
               </Button>
             </View>
           }
@@ -435,11 +465,17 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
               else={
                 <View style={{ padding: 12, gap: 4 }}>
                   <Text
-                    style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}
+                    style={{
+                      ...caption(),
+                      color: theme().surfaces.group.foregrounds.text,
+                      fontWeight: FONT_WEIGHTS.medium,
+                    }}
                   >
                     {title() || src()}
                   </Text>
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>{src()}</Text>
+                  <Text style={{ ...caption(), color: theme().surfaces.group.foregrounds.muted }}>
+                    {src()}
+                  </Text>
                 </View>
               }
             >
@@ -458,32 +494,37 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                   >
                     <Text
                       style={{
-                        ...captionTextStyle,
+                        ...caption(),
                         color: '#ffffff',
-                        fontWeight: fontWeights.medium,
+                        fontWeight: FONT_WEIGHTS.medium,
                       }}
                     >
                       {title() || tr('Video')}
                     </Text>
                     <Button
+                      emphasis="primary"
+                      surface="group"
+                      size="sm"
                       accessibilityLabel={tr('Load video')}
                       onPress={loadAssetOnDemand}
                       style={{
+                        minHeight: 0,
                         height: 32,
                         paddingHorizontal: 14,
-                        borderRadius: radius(8),
-                        backgroundColor: C.accent,
+                        paddingVertical: 0,
+                        borderRadius: r(8),
                         flexDirection: 'row',
                         alignItems: 'center',
+                        justifyContent: 'center',
                         gap: 6,
                       }}
                     >
-                      <Icon name="play" size={14} color={C.onAccent} />
+                      <Icon name="play" size={14} color={loadBtn().iconColor} />
                       <Text
                         style={{
-                          ...captionTextStyle,
-                          color: C.onAccent,
-                          fontWeight: fontWeights.semibold,
+                          ...caption(),
+                          color: loadBtn().foregroundColor,
+                          fontWeight: FONT_WEIGHTS.semibold,
                         }}
                       >
                         {resolvingAsset() ? tr('Loading video…') : tr('Load video')}
@@ -534,14 +575,14 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                 width: '100%',
                 justifyContent: 'center',
                 paddingHorizontal: 10,
-                backgroundColor: C.card,
+                backgroundColor: theme().surfaces.group.background,
               }}
             >
               <View
                 style={{
                   height: 4,
-                  borderRadius: radius(2),
-                  backgroundColor: C.raised,
+                  borderRadius: r(2),
+                  backgroundColor: theme().surfaces.inline.background,
                   width: '100%',
                   overflow: 'hidden',
                 }}
@@ -550,7 +591,7 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                   style={{
                     height: 4,
                     width: `${Math.round(progressRatio() * 1000) / 10}%`,
-                    backgroundColor: C.accent,
+                    backgroundColor: theme().colors.accent,
                   }}
                 />
               </View>
@@ -564,11 +605,14 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                 paddingHorizontal: 10,
                 paddingVertical: 6,
                 gap: 6,
-                borderTopWidth: lineWidth(),
-                borderTopColor: C.lineSoft,
+                borderTopWidth: theme().geometry.lineWidth,
+                borderTopColor: theme().colors.lineSoft,
               }}
             >
               <Button
+                emphasis="quiet"
+                surface="group"
+                size="sm"
                 accessibilityLabel={paused() ? tr('Play') : tr('Pause')}
                 onPress={() => {
                   if (needsOnDemandLoad()) {
@@ -578,46 +622,72 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                   paused.set(!paused());
                 }}
                 style={{
+                  minHeight: 0,
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
                   width: 26,
                   height: 26,
-                  borderRadius: radius(6),
+                  borderRadius: r(6),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
               >
-                <Icon name={paused() ? 'play' : 'pause'} size={14} color={C.text} />
+                <Icon
+                  name={paused() ? 'play' : 'pause'}
+                  size={14}
+                  color={theme().surfaces.group.foregrounds.text}
+                />
               </Button>
 
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>
+              <Text style={{ ...caption(), color: theme().surfaces.group.foregrounds.secondary }}>
                 {duration() !== null
                   ? `${formatTimestamp(currentTime())} / ${formatTimestamp(duration()!)}`
                   : formatTimestamp(currentTime())}
               </Text>
 
               <Button
+                emphasis="quiet"
+                surface="group"
+                size="sm"
                 accessibilityLabel={tr('Playback rate')}
                 onPress={cycleRate}
                 style={{
+                  minHeight: 0,
                   height: 24,
                   paddingHorizontal: 6,
-                  borderRadius: radius(6),
+                  paddingVertical: 0,
+                  borderRadius: r(6),
                   justifyContent: 'center',
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.muted }}>{RATES[rateIdx()]}x</Text>
+                <Text style={{ ...caption(), color: theme().surfaces.group.foregrounds.muted }}>
+                  {RATES[rateIdx()]}x
+                </Text>
               </Button>
 
               <Button
+                emphasis="quiet"
+                surface="group"
+                size="sm"
                 accessibilityLabel={muted() ? tr('Unmute video') : tr('Mute video')}
                 onPress={() => muted.set(!muted())}
                 style={{
+                  minHeight: 0,
                   height: 24,
                   paddingHorizontal: 6,
-                  borderRadius: radius(6),
+                  paddingVertical: 0,
+                  borderRadius: r(6),
                   justifyContent: 'center',
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: muted() ? C.accentText : C.muted }}>
+                <Text
+                  style={{
+                    ...caption(),
+                    color: muted()
+                      ? theme().surfaces.group.foregrounds.accentText
+                      : theme().surfaces.group.foregrounds.muted,
+                  }}
+                >
                   {muted() ? tr('Muted') : tr('Sound')}
                 </Text>
               </Button>
@@ -625,76 +695,118 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
               <View style={{ flex: 1 }} />
 
               <Button
+                emphasis="quiet"
+                surface="group"
+                size="sm"
                 accessibilityLabel={tr('Mark timestamp')}
-                tooltip={textTooltip(() =>
-                  tr('Bookmark @{time}', { time: formatTimestamp(currentTime()) }),
-                )}
+                tooltip={
+                  <Tooltip
+                    content={tr('Bookmark @{time}', { time: formatTimestamp(currentTime()) })}
+                  />
+                }
                 onPress={() => addingMarker.set(!addingMarker())}
                 style={{
+                  minHeight: 0,
                   height: 24,
                   paddingHorizontal: 7,
-                  borderRadius: radius(6),
+                  paddingVertical: 0,
+                  borderRadius: r(6),
                   flexDirection: 'row',
                   alignItems: 'center',
+                  justifyContent: 'center',
                   gap: 4,
                 }}
               >
-                <Icon name="pin" size={12} color={C.secondary} />
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                <Icon name="pin" size={12} color={theme().surfaces.group.foregrounds.secondary} />
+                <Text style={{ ...caption(), color: theme().surfaces.group.foregrounds.secondary }}>
                   @{formatTimestamp(currentTime())}
                 </Text>
               </Button>
 
               <Button
+                emphasis="subtle"
+                surface="group"
+                size="sm"
                 accessibilityLabel={tr('Capture video frame')}
-                tooltip={textTooltip(() =>
-                  capturing()
-                    ? tr('Capturing frame…')
-                    : tr('Capture frame @{time} (Insert or Quote)', {
-                        time: formatTimestamp(currentTime()),
-                      }),
-                )}
+                tooltip={
+                  <Tooltip
+                    content={
+                      capturing()
+                        ? tr('Capturing frame…')
+                        : tr('Capture frame @{time} (Insert or Quote)', {
+                            time: formatTimestamp(currentTime()),
+                          })
+                    }
+                  />
+                }
                 disabled={capturing()}
                 onPress={() => requestCapture('preview')}
                 style={{
+                  minHeight: 0,
                   height: 24,
                   paddingHorizontal: 8,
-                  borderRadius: radius(6),
+                  paddingVertical: 0,
+                  borderRadius: r(6),
                   flexDirection: 'row',
                   alignItems: 'center',
+                  justifyContent: 'center',
                   gap: 4,
-                  backgroundColor: C.raised,
-                  opacity: capturing() ? 0.5 : 1,
                 }}
               >
-                <Icon name="camera" size={13} color={C.accentText} />
-                <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Frame')}</Text>
+                <Icon
+                  name="camera"
+                  size={13}
+                  color={theme().surfaces.group.foregrounds.accentText}
+                />
+                <Text style={{ ...caption(), color: theme().surfaces.group.foregrounds.text }}>
+                  {tr('Frame')}
+                </Text>
               </Button>
 
               <Button
+                emphasis="quiet"
+                surface="group"
+                size="sm"
                 accessibilityLabel={tr('Remove video')}
                 onPress={() => props.deleteNode()}
                 style={{
+                  minHeight: 0,
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
                   width: 26,
                   height: 26,
-                  borderRadius: radius(6),
+                  borderRadius: r(6),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
               >
-                <Icon name="trash" size={13} color={C.muted} />
+                <Icon name="trash" size={13} color={theme().surfaces.group.foregrounds.muted} />
               </Button>
             </View>
 
             <If when={loadError() !== null}>
               <View style={{ paddingHorizontal: 10, paddingBottom: 6 }}>
-                <Text style={{ ...captionTextStyle, color: C.danger }}>{loadError()!}</Text>
+                <Text
+                  style={{
+                    ...caption(),
+                    color: resolveSurfaceStatusForeground(theme(), 'group', 'danger'),
+                  }}
+                >
+                  {loadError()!}
+                </Text>
               </View>
             </If>
 
             <If when={captureError() !== null}>
               <View style={{ paddingHorizontal: 10, paddingBottom: 6 }}>
-                <Text style={{ ...captionTextStyle, color: C.danger }}>{captureError()!}</Text>
+                <Text
+                  style={{
+                    ...caption(),
+                    color: resolveSurfaceStatusForeground(theme(), 'group', 'danger'),
+                  }}
+                >
+                  {captureError()!}
+                </Text>
               </View>
             </If>
 
@@ -706,9 +818,9 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                   gap: 10,
                   paddingHorizontal: 10,
                   paddingVertical: 8,
-                  borderTopWidth: lineWidth(),
-                  borderTopColor: C.lineSoft,
-                  backgroundColor: C.raised,
+                  borderTopWidth: theme().geometry.lineWidth,
+                  borderTopColor: theme().colors.lineSoft,
+                  backgroundColor: theme().surfaces.inline.background,
                 }}
               >
                 <Image
@@ -716,7 +828,7 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                   style={{
                     width: 72,
                     height: 42,
-                    borderRadius: radius(6),
+                    borderRadius: r(6),
                     backgroundColor: '#000000',
                     objectFit: 'cover',
                   }}
@@ -724,19 +836,22 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                 <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                   <Text
                     style={{
-                      ...captionTextStyle,
-                      color: C.text,
-                      fontWeight: fontWeights.medium,
+                      ...caption(),
+                      color: theme().surfaces.inline.foregrounds.text,
+                      fontWeight: FONT_WEIGHTS.medium,
                     }}
                   >
                     {tr('Frame @{time}', { time: formatTimestamp(capturedFrame()?.time ?? 0) })}
                   </Text>
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>
+                  <Text style={{ ...caption(), color: theme().surfaces.inline.foregrounds.muted }}>
                     {formatFrameDimensions(capturedFrame())}
                   </Text>
                 </View>
                 <If when={Boolean(callbacks.insertFrameImage)}>
                   <Button
+                    emphasis="default"
+                    surface="group"
+                    size="sm"
                     accessibilityLabel={tr('Insert captured frame into note')}
                     disabled={insertingFrame()}
                     onPress={() => {
@@ -754,20 +869,26 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                       });
                     }}
                     style={{
+                      minHeight: 0,
                       height: 24,
                       paddingHorizontal: 8,
-                      borderRadius: radius(6),
-                      backgroundColor: C.card,
-                      borderWidth: lineWidth(),
-                      borderColor: C.lineSoft,
+                      paddingVertical: 0,
+                      borderRadius: r(6),
+                      backgroundColor: theme().surfaces.group.background,
+                      borderWidth: theme().geometry.lineWidth,
+                      borderColor: theme().colors.lineSoft,
                       justifyContent: 'center',
-                      opacity: insertingFrame() ? 0.5 : 1,
                     }}
                   >
-                    <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Insert')}</Text>
+                    <Text style={{ ...caption(), color: theme().surfaces.group.foregrounds.text }}>
+                      {tr('Insert')}
+                    </Text>
                   </Button>
                 </If>
                 <Button
+                  emphasis="default"
+                  surface="group"
+                  size="sm"
                   accessibilityLabel={tr('Attach captured frame to Session')}
                   onPress={() => {
                     const frame = capturedFrame();
@@ -781,29 +902,41 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                     });
                   }}
                   style={{
+                    minHeight: 0,
                     height: 24,
                     paddingHorizontal: 8,
-                    borderRadius: radius(6),
-                    backgroundColor: C.card,
-                    borderWidth: lineWidth(),
-                    borderColor: C.accent,
+                    paddingVertical: 0,
+                    borderRadius: r(6),
+                    backgroundColor: theme().surfaces.group.background,
+                    borderWidth: theme().geometry.lineWidth,
+                    borderColor: theme().colors.accent,
                     justifyContent: 'center',
                   }}
                 >
-                  <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Quote')}</Text>
+                  <Text
+                    style={{ ...caption(), color: theme().surfaces.group.foregrounds.accentText }}
+                  >
+                    {tr('Quote')}
+                  </Text>
                 </Button>
                 <Button
+                  emphasis="quiet"
+                  surface="group"
+                  size="sm"
                   accessibilityLabel={tr('Dismiss frame preview')}
                   onPress={() => capturedFrame.set(null)}
                   style={{
+                    minHeight: 0,
+                    paddingHorizontal: 0,
+                    paddingVertical: 0,
                     width: 22,
                     height: 22,
-                    borderRadius: radius(6),
+                    borderRadius: r(6),
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
                 >
-                  <Icon name="close" size={12} color={C.muted} />
+                  <Icon name="close" size={12} color={theme().surfaces.inline.foregrounds.muted} />
                 </Button>
               </View>
             </If>
@@ -818,7 +951,9 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                   paddingBottom: 8,
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.accentText }}>
+                <Text
+                  style={{ ...caption(), color: theme().surfaces.group.foregrounds.accentText }}
+                >
                   @{formatTimestamp(currentTime())}
                 </Text>
                 <Input
@@ -827,20 +962,31 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                   onSubmit={commitMarker}
                   placeholder={tr('Note at this timestamp…')}
                   autoFocus
-                  style={{ ...captionTextStyle, flex: 1, minWidth: 0, color: C.text }}
+                  style={{
+                    ...caption(),
+                    flex: 1,
+                    minWidth: 0,
+                    color: theme().surfaces.group.foregrounds.text,
+                  }}
                 />
                 <Button
+                  emphasis="subtle"
+                  surface="group"
+                  size="sm"
                   accessibilityLabel={tr('Save marker')}
                   onPress={commitMarker}
                   style={{
+                    minHeight: 0,
                     height: 24,
                     paddingHorizontal: 8,
-                    borderRadius: radius(6),
-                    backgroundColor: C.raised,
+                    paddingVertical: 0,
+                    borderRadius: r(6),
                     justifyContent: 'center',
                   }}
                 >
-                  <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Add')}</Text>
+                  <Text style={{ ...caption(), color: theme().surfaces.group.foregrounds.text }}>
+                    {tr('Add')}
+                  </Text>
                 </Button>
               </View>
             </If>
@@ -863,41 +1009,62 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                       gap: 4,
                       paddingHorizontal: 8,
                       paddingVertical: 3,
-                      borderRadius: radius(999),
-                      backgroundColor: C.raised,
-                      borderWidth: lineWidth(),
-                      borderColor: C.lineSoft,
+                      borderRadius: r(PILL),
+                      backgroundColor: theme().surfaces.inline.background,
+                      borderWidth: theme().geometry.lineWidth,
+                      borderColor: theme().colors.lineSoft,
                     }}
                   >
                     <Button
+                      emphasis="bare"
+                      surface="group"
                       accessibilityLabel={tr('Seek to {time}', {
                         time: formatTimestamp(marker.time),
                       })}
                       onPress={() => seekTo(marker.time, true)}
-                      style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'flex-start',
+                        gap: 4,
+                      }}
                     >
                       <Text
                         style={{
-                          ...captionTextStyle,
-                          color: C.accentText,
-                          fontWeight: fontWeights.medium,
+                          ...caption(),
+                          color: theme().surfaces.inline.foregrounds.accentText,
+                          fontWeight: FONT_WEIGHTS.medium,
                         }}
                       >
                         @{formatTimestamp(marker.time)}
                       </Text>
-                      <Text style={{ ...captionTextStyle, color: C.text }}>{marker.label}</Text>
+                      <Text
+                        style={{ ...caption(), color: theme().surfaces.inline.foregrounds.text }}
+                      >
+                        {marker.label}
+                      </Text>
                     </Button>
                     <Button
+                      emphasis="quiet"
+                      surface="group"
+                      size="sm"
                       accessibilityLabel={tr('Delete marker')}
                       onPress={() => removeMarker(idx)}
                       style={{
+                        minHeight: 0,
+                        paddingHorizontal: 0,
+                        paddingVertical: 0,
                         width: 16,
                         height: 16,
                         alignItems: 'center',
                         justifyContent: 'center',
                       }}
                     >
-                      <Icon name="close" size={10} color={C.muted} />
+                      <Icon
+                        name="close"
+                        size={10}
+                        color={theme().surfaces.inline.foregrounds.muted}
+                      />
                     </Button>
                   </View>
                 ))}

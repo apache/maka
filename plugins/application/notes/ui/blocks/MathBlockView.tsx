@@ -22,16 +22,13 @@ import { Input, TextView, type RichNodeViewProps } from 'nsh/base';
 import { Icon } from '../../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../../products/maka/workbench/app/locale';
 import {
-  bodyTextStyle,
   Button,
-  C,
-  captionTextStyle,
-  codeTextStyle,
-  fontWeights,
-  lineWidth,
-  radius,
-  stateLayer,
-} from '../../../../../products/maka/workbench/app/ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
+  resolveButtonRecipe,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 export interface MathBlockCallbacks {
   quoteFormula?: (source: string) => void;
@@ -85,14 +82,27 @@ export function createMathBlockView(callbacks?: MathBlockCallbacks) {
       };
     });
 
+    const theme = () => useResolvedTheme();
+    const r = (n: number) => (theme().terminal ? 0 : lookRadius(theme().look, n));
+    const caption = () => ({
+      fontSize: FONT_SIZES.secondary,
+      lineHeight: theme().terminal ? 16 : 20,
+    });
+    const body = () => ({
+      fontSize: FONT_SIZES.body,
+      lineHeight: theme().terminal ? 16 : 24,
+    });
+    const primaryBtn = () =>
+      resolveButtonRecipe(theme(), { emphasis: 'primary', size: 'sm', surface: 'group' });
+
     return (
       <View
         style={{
           marginVertical: 8,
-          borderRadius: radius(10),
-          borderWidth: lineWidth(),
-          borderColor: props.selected ? C.accent : C.lineSoft,
-          backgroundColor: C.panel,
+          borderRadius: r(10),
+          borderWidth: theme().geometry.lineWidth,
+          borderColor: props.selected ? theme().colors.accent : theme().colors.lineSoft,
+          backgroundColor: theme().surfaces.panel.background,
           overflow: 'hidden',
         }}
       >
@@ -103,48 +113,70 @@ export function createMathBlockView(callbacks?: MathBlockCallbacks) {
             justifyContent: 'space-between',
             paddingHorizontal: 10,
             paddingVertical: 5,
-            borderBottomWidth: lineWidth(),
-            borderBottomColor: C.lineSoft,
-            backgroundColor: C.chrome,
+            borderBottomWidth: theme().geometry.lineWidth,
+            borderBottomColor: theme().colors.lineSoft,
+            backgroundColor: theme().surfaces.group.background,
           }}
         >
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-            <Icon name="calculator" size={12} color={C.accentText} />
-            <Text style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
+            <Icon
+              name="calculator"
+              size={12}
+              color={theme().surfaces.group.foregrounds.accentText}
+            />
+            <Text
+              style={{
+                ...caption(),
+                color: theme().surfaces.group.foregrounds.text,
+                fontWeight: FONT_WEIGHTS.medium,
+              }}
+            >
               {tr('Math Formula')}
             </Text>
           </View>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
             <If when={Boolean(callbacks?.quoteFormula)}>
               <Button
+                emphasis="subtle"
+                surface="group"
+                size="sm"
                 accessibilityLabel={tr('Quote formula to Agent')}
                 onPress={() => callbacks?.quoteFormula?.(source())}
                 style={{
+                  minHeight: 0,
                   paddingHorizontal: 7,
                   paddingVertical: 3,
-                  borderRadius: radius(6),
-                  backgroundColor: stateLayer('hover'),
+                  borderRadius: r(6),
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Quote')}</Text>
+                <Text
+                  style={{ ...caption(), color: theme().surfaces.group.foregrounds.accentText }}
+                >
+                  {tr('Quote')}
+                </Text>
               </Button>
             </If>
             <Button
+              emphasis={editing() ? 'primary' : 'subtle'}
+              surface="group"
+              size="sm"
               focusable={editing() ? false : undefined}
               accessibilityLabel={editing() ? tr('Apply formula') : tr('Edit LaTeX source')}
               onPress={() => (editing() ? commit() : openEditor())}
               style={{
+                minHeight: 0,
                 paddingHorizontal: 7,
                 paddingVertical: 3,
-                borderRadius: radius(6),
-                backgroundColor: editing() ? C.accent : stateLayer('hover'),
+                borderRadius: r(6),
               }}
             >
               <Text
                 style={{
-                  ...captionTextStyle,
-                  color: editing() ? C.onAccent : C.text,
-                  fontWeight: fontWeights.medium,
+                  ...caption(),
+                  color: editing()
+                    ? primaryBtn().foregroundColor
+                    : theme().surfaces.group.foregrounds.text,
+                  fontWeight: FONT_WEIGHTS.medium,
                 }}
               >
                 {editing() ? tr('Done') : tr('Edit')}
@@ -157,9 +189,9 @@ export function createMathBlockView(callbacks?: MathBlockCallbacks) {
           <View
             style={{
               padding: 10,
-              borderBottomWidth: lineWidth(),
-              borderBottomColor: C.lineSoft,
-              backgroundColor: C.surface,
+              borderBottomWidth: theme().geometry.lineWidth,
+              borderBottomColor: theme().colors.lineSoft,
+              backgroundColor: theme().surfaces.group.background,
               gap: 6,
             }}
           >
@@ -186,17 +218,19 @@ export function createMathBlockView(callbacks?: MathBlockCallbacks) {
               multiline
               placeholder="\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}"
               style={{
-                ...codeTextStyle,
-                color: C.text,
+                fontFamily: 'monospace',
+                fontSize: FONT_SIZES.secondary,
+                lineHeight: theme().terminal ? 16 : 20,
+                color: theme().surfaces.panel.foregrounds.text,
                 minHeight: 68,
                 padding: 8,
-                borderRadius: radius(6),
-                borderWidth: lineWidth(),
-                borderColor: C.line,
-                backgroundColor: C.panel,
+                borderRadius: r(6),
+                borderWidth: theme().geometry.lineWidth,
+                borderColor: theme().colors.line,
+                backgroundColor: theme().surfaces.panel.background,
               }}
             />
-            <Text style={{ ...captionTextStyle, color: C.muted }}>
+            <Text style={{ ...caption(), color: theme().surfaces.group.foregrounds.muted }}>
               {tr(
                 'Supports KaTeX / AMS LaTeX (fractions, roots, matrices, aligned, cases, Greek, integrals).',
               )}
@@ -216,8 +250,16 @@ export function createMathBlockView(callbacks?: MathBlockCallbacks) {
           <If
             when={previewMarkdown().length > 0}
             else={
-              <Button onPress={openEditor} style={{ padding: 6 }}>
-                <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Empty formula')}</Text>
+              <Button
+                emphasis="quiet"
+                surface="panel"
+                size="sm"
+                onPress={openEditor}
+                style={{ minHeight: 0, padding: 6 }}
+              >
+                <Text style={{ ...caption(), color: theme().surfaces.panel.foregrounds.muted }}>
+                  {tr('Empty formula')}
+                </Text>
               </Button>
             }
           >
@@ -225,8 +267,8 @@ export function createMathBlockView(callbacks?: MathBlockCallbacks) {
               markdown={previewMarkdown()}
               style={{ width: '100%' }}
               styles={{
-                root: { ...bodyTextStyle, color: C.text },
-                paragraph: bodyTextStyle,
+                root: { ...body(), color: theme().surfaces.panel.foregrounds.text },
+                paragraph: body(),
               }}
             />
           </If>

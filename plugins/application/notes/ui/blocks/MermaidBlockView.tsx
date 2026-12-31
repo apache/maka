@@ -22,15 +22,7 @@ import { Editor, type RichNodeViewProps } from 'nsh/base';
 import { Icon } from '../../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../../products/maka/workbench/app/locale';
 import { MermaidView } from '../../../../../products/maka/workbench/app/MermaidView';
-import {
-  Button,
-  C,
-  captionTextStyle,
-  fontWeights,
-  lineWidth,
-  radius,
-  stateLayer,
-} from '../../../../../products/maka/workbench/app/ui';
+import { Button, FONT_SIZES, FONT_WEIGHTS, lookRadius, useResolvedTheme } from '@maka-agent/ui';
 
 export interface MermaidBlockCallbacks {
   quoteDiagram?: (source: string) => void;
@@ -73,14 +65,21 @@ export function createMermaidBlockView(callbacks?: MermaidBlockCallbacks) {
       };
     });
 
+    const theme = () => useResolvedTheme();
+    const r = (n: number) => (theme().terminal ? 0 : lookRadius(theme().look, n));
+    const caption = () => ({
+      fontSize: FONT_SIZES.secondary,
+      lineHeight: theme().terminal ? 16 : 20,
+    });
+
     return (
       <View
         style={{
           marginVertical: 8,
-          borderRadius: radius(10),
-          borderWidth: lineWidth(),
-          borderColor: props.selected ? C.accent : C.lineSoft,
-          backgroundColor: C.panel,
+          borderRadius: r(10),
+          borderWidth: theme().geometry.lineWidth,
+          borderColor: props.selected ? theme().colors.accent : theme().colors.lineSoft,
+          backgroundColor: theme().surfaces.panel.background,
           overflow: 'hidden',
         }}
       >
@@ -91,47 +90,72 @@ export function createMermaidBlockView(callbacks?: MermaidBlockCallbacks) {
             justifyContent: 'space-between',
             paddingHorizontal: 10,
             paddingVertical: 6,
-            borderBottomWidth: lineWidth(),
-            borderBottomColor: C.lineSoft,
-            backgroundColor: C.chrome,
+            borderBottomWidth: theme().geometry.lineWidth,
+            borderBottomColor: theme().colors.lineSoft,
+            backgroundColor: theme().surfaces.group.background,
           }}
         >
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-            <Icon name="children" size={12} color={C.accentText} />
-            <Text style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
+            <Icon name="children" size={12} color={theme().surfaces.group.foregrounds.accentText} />
+            <Text
+              style={{
+                ...caption(),
+                color: theme().surfaces.group.foregrounds.text,
+                fontWeight: FONT_WEIGHTS.medium,
+              }}
+            >
               {tr('Mermaid diagram')}
             </Text>
           </View>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
             <If when={Boolean(callbacks?.quoteDiagram)}>
               <Button
+                emphasis="quiet"
+                surface="group"
+                size="sm"
                 accessibilityLabel={tr('Quote diagram to Agent')}
                 onPress={() => callbacks?.quoteDiagram?.(source())}
                 style={{
+                  minHeight: 0,
                   height: 22,
                   paddingHorizontal: 8,
-                  borderRadius: radius(6),
+                  paddingVertical: 0,
+                  borderRadius: r(6),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Quote')}</Text>
+                <Text style={{ ...caption(), color: theme().surfaces.group.foregrounds.secondary }}>
+                  {tr('Quote')}
+                </Text>
               </Button>
             </If>
             <Button
+              emphasis="quiet"
+              surface="group"
+              size="sm"
+              selected={editing()}
               focusable={editing() ? false : undefined}
               accessibilityLabel={editing() ? tr('Apply diagram') : tr('Edit Mermaid source')}
               onPress={() => (editing() ? commit() : openEditor())}
               style={{
+                minHeight: 0,
                 height: 22,
                 paddingHorizontal: 8,
-                borderRadius: radius(6),
-                backgroundColor: editing() ? stateLayer('selected') : 'transparent',
+                paddingVertical: 0,
+                borderRadius: r(6),
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
             >
-              <Text style={{ ...captionTextStyle, color: editing() ? C.accentText : C.secondary }}>
+              <Text
+                style={{
+                  ...caption(),
+                  color: editing()
+                    ? theme().surfaces.group.foregrounds.accentText
+                    : theme().surfaces.group.foregrounds.secondary,
+                }}
+              >
                 {editing() ? tr('Done') : tr('Edit')}
               </Text>
             </Button>
@@ -142,9 +166,9 @@ export function createMermaidBlockView(callbacks?: MermaidBlockCallbacks) {
           <View
             style={{
               padding: 10,
-              borderBottomWidth: lineWidth(),
-              borderBottomColor: C.lineSoft,
-              backgroundColor: C.card,
+              borderBottomWidth: theme().geometry.lineWidth,
+              borderBottomColor: theme().colors.lineSoft,
+              backgroundColor: theme().surfaces.group.background,
             }}
           >
             <Editor
@@ -156,10 +180,10 @@ export function createMermaidBlockView(callbacks?: MermaidBlockCallbacks) {
               onBlur={() => focused.set(false)}
               style={{
                 height: 140,
-                borderRadius: radius(8),
-                borderWidth: lineWidth(),
-                borderColor: C.lineSoft,
-                backgroundColor: C.panel,
+                borderRadius: r(8),
+                borderWidth: theme().geometry.lineWidth,
+                borderColor: theme().colors.lineSoft,
+                backgroundColor: theme().surfaces.panel.background,
                 overflow: 'hidden',
               }}
             />

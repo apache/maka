@@ -17,9 +17,9 @@
  * under the License.
  */
 
-import { platform, Text } from 'nsh';
+import { Text } from 'nsh';
 import { tr } from './locale';
-import { C, codeTextStyle, lineWidth, radius, secondaryTextStyle } from './ui';
+import { FONT_SIZES, lookRadius, useResolvedTheme } from '@maka-agent/ui';
 
 /** One look for every code block: in a reply, and a diagram's source. */
 export const codeBlockActions = () => [
@@ -28,8 +28,18 @@ export const codeBlockActions = () => [
 ];
 
 export function CodeBlockAction(props: { action: { id: string; label?: string | null } }) {
+  const theme = () => useResolvedTheme();
   return (
-    <Text style={[{ ...secondaryTextStyle, color: C.muted }, { userSelect: 'none' }]}>
+    <Text
+      style={[
+        {
+          fontSize: FONT_SIZES.secondary,
+          lineHeight: theme().terminal ? 16 : 20,
+          color: theme().surfaces.panel.foregrounds.muted,
+        },
+        { userSelect: 'none' },
+      ]}
+    >
       {props.action.id === 'wrap' ? tr('Wrap code') : (props.action.label ?? props.action.id)}
     </Text>
   );
@@ -37,22 +47,28 @@ export function CodeBlockAction(props: { action: { id: string; label?: string | 
 
 /** `corner` is the block's radius in the default look. */
 export function codeBlockStyles(color: string, corner: number) {
+  const theme = useResolvedTheme();
+  const secondaryText = {
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme.terminal ? 16 : 20,
+  };
   return {
     codeBlock: {
-      backgroundColor: C.card,
-      borderColor: C.lineSoft,
-      borderRadius: radius(corner),
-      borderWidth: lineWidth(),
+      backgroundColor: theme.surfaces.group.background,
+      borderColor: theme.colors.lineSoft,
+      borderRadius: theme.terminal ? 0 : lookRadius(theme.look, corner),
+      borderWidth: theme.geometry.lineWidth,
     },
-    codeBlockCode: { ...codeTextStyle, color },
-    codeBlockHeader:
-      platform.idiom === 'terminal'
-        ? { color: C.muted }
-        : { color: C.muted, paddingHorizontal: 12, paddingTop: 8 },
+    codeBlockCode: {
+      fontFamily: 'monospace' as const,
+      fontSize: FONT_SIZES.secondary,
+      lineHeight: theme.terminal ? 16 : 20,
+      color,
+    },
+    codeBlockHeader: theme.terminal
+      ? { color: theme.surfaces.group.foregrounds.muted }
+      : { color: theme.surfaces.group.foregrounds.muted, paddingHorizontal: 12, paddingTop: 8 },
     // The desktop starts the language where the code starts.
-    codeBlockLanguage:
-      platform.idiom === 'terminal'
-        ? secondaryTextStyle
-        : { ...secondaryTextStyle, paddingLeft: 4 },
+    codeBlockLanguage: theme.terminal ? secondaryText : { ...secondaryText, paddingLeft: 4 },
   };
 }

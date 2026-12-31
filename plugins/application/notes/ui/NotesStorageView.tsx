@@ -38,16 +38,15 @@ import { createText, errorText } from '../../../../products/maka/workbench/app/t
 import { toast } from '../../../../products/maka/workbench/app/toastStore';
 import {
   Button,
-  C,
-  bodyTextStyle,
-  captionTextStyle,
-  fontSizes,
-  fontWeights,
-  quietFocusStyle,
-  radius,
-  sheetStyle,
-  stateLayer,
-} from '../../../../products/maka/workbench/app/ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  PILL,
+  lookRadius,
+  resolveButtonRecipe,
+  resolveFocusRingStyle,
+  resolveSheetStyle,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import {
   formatNoteUri,
   type NoteAssetInfo,
@@ -314,6 +313,19 @@ export function NotesStorageView(props: {
     })();
   };
 
+  const theme = () => useResolvedTheme();
+  const r = (n: number) => (theme().terminal ? 0 : lookRadius(theme().look, n));
+  const caption = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const body = () => ({
+    fontSize: FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : 24,
+  });
+  const primaryCheckBtn = () =>
+    resolveButtonRecipe(theme(), { emphasis: 'primary', size: 'sm', surface: 'panel' });
+
   const filters: readonly { id: AssetFilter; label: () => string }[] = [
     { id: 'all', label: () => tr('All ({count})', { count: stats().all }) },
     { id: 'unlinked', label: () => tr('Unlinked ({count})', { count: stats().unlinked }) },
@@ -342,7 +354,7 @@ export function NotesStorageView(props: {
             <SettingsProblem message={error()} retry={() => void load(false)} />
           </If>
 
-          <View style={{ ...sheetStyle(12), padding: 16, gap: 12 }}>
+          <View style={{ ...resolveSheetStyle(theme(), { radius: 12 }), padding: 16, gap: 12 }}>
             <View
               style={{
                 flexDirection: 'row',
@@ -355,14 +367,14 @@ export function NotesStorageView(props: {
               <View style={{ gap: 2, flexShrink: 1 }}>
                 <Text
                   style={{
-                    fontSize: fontSizes.title,
-                    fontWeight: fontWeights.semibold,
-                    color: C.text,
+                    fontSize: FONT_SIZES.title,
+                    fontWeight: FONT_WEIGHTS.semibold,
+                    color: theme().surfaces.sheet.foregrounds.text,
                   }}
                 >
                   {formatStorageBytes(data()!.totalBytes)}
                 </Text>
-                <Text style={{ ...captionTextStyle, color: C.muted }}>
+                <Text style={{ ...caption(), color: theme().surfaces.sheet.foregrounds.muted }}>
                   {stats().unlinked > 0
                     ? tr('{count} attachments · {unlinked} not in personal notes ({size})', {
                         count: data()!.assets.length,
@@ -373,7 +385,7 @@ export function NotesStorageView(props: {
                         count: data()!.assets.length,
                       })}
                 </Text>
-                <Text style={{ ...captionTextStyle, color: C.muted }}>
+                <Text style={{ ...caption(), color: theme().surfaces.sheet.foregrounds.muted }}>
                   {tr(
                     'Only saved personal notes and local drafts are checked. Workspace Markdown files are not scanned.',
                   )}
@@ -408,22 +420,28 @@ export function NotesStorageView(props: {
                 const active = () => filter() === item().id;
                 return (
                   <Button
-                    focusStyle={quietFocusStyle()}
+                    emphasis="quiet"
+                    surface="panel"
+                    size="sm"
+                    selected={active()}
+                    focusStyle={resolveFocusRingStyle(theme())}
                     onPress={() => filter.set(item().id)}
                     style={{
+                      minHeight: 0,
                       paddingHorizontal: 10,
                       paddingVertical: 5,
-                      borderRadius: radius(999),
+                      borderRadius: r(PILL),
                       borderWidth: 1,
-                      borderColor: active() ? C.accent : C.line,
-                      backgroundColor: active() ? stateLayer('selected') : 'transparent',
+                      borderColor: active() ? theme().colors.accent : theme().colors.line,
                     }}
                   >
                     <Text
                       style={{
-                        ...captionTextStyle,
-                        fontWeight: active() ? fontWeights.semibold : fontWeights.regular,
-                        color: active() ? C.accent : C.muted,
+                        ...caption(),
+                        fontWeight: active() ? FONT_WEIGHTS.semibold : FONT_WEIGHTS.regular,
+                        color: active()
+                          ? theme().surfaces.panel.foregrounds.accentText
+                          : theme().surfaces.panel.foregrounds.muted,
                       }}
                     >
                       {item().label()}
@@ -439,13 +457,13 @@ export function NotesStorageView(props: {
             else={
               <View
                 style={{
-                  ...sheetStyle(12),
+                  ...resolveSheetStyle(theme(), { radius: 12 }),
                   padding: 20,
                   alignItems: 'center',
                   gap: 6,
                 }}
               >
-                <Text style={{ ...bodyTextStyle, color: C.muted }}>
+                <Text style={{ ...body(), color: theme().surfaces.sheet.foregrounds.muted }}>
                   {data()!.assets.length === 0
                     ? tr('No note attachments stored yet.')
                     : tr('No attachments match this filter.')}
@@ -468,32 +486,43 @@ export function NotesStorageView(props: {
                     <View
                       style={{
                         borderTopWidth: index() > 0 ? 1 : 0,
-                        borderTopColor: C.line,
+                        borderTopColor: theme().colors.line,
                       }}
                     >
                       <SettingsRow
                         leading={
                           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                             <Button
-                              focusStyle={quietFocusStyle()}
+                              emphasis={checked() ? 'primary' : 'quiet'}
+                              surface="panel"
+                              size="sm"
+                              focusStyle={resolveFocusRingStyle(theme())}
                               onPress={() => toggleSelected(asset().id)}
                               accessibilityLabel={tr('Select attachment')}
                               style={{
+                                minHeight: 0,
+                                paddingHorizontal: 0,
+                                paddingVertical: 0,
                                 width: 18,
                                 height: 18,
-                                borderRadius: radius(4),
+                                borderRadius: r(4),
                                 borderWidth: 1,
-                                borderColor: checked() ? C.accent : C.line,
-                                backgroundColor: checked() ? C.accent : 'transparent',
+                                borderColor: checked()
+                                  ? theme().colors.accent
+                                  : theme().colors.line,
                                 alignItems: 'center',
                                 justifyContent: 'center',
                               }}
                             >
                               <If when={checked()}>
-                                <Icon name="check" size={12} color={C.onAccent} />
+                                <Icon name="check" size={12} color={primaryCheckBtn().iconColor} />
                               </If>
                             </Button>
-                            <Icon name={assetIcon(asset().mimeType)} size={16} color={C.muted} />
+                            <Icon
+                              name={assetIcon(asset().mimeType)}
+                              size={16}
+                              color={theme().surfaces.panel.foregrounds.muted}
+                            />
                           </View>
                         }
                         label={compactAssetId(asset().id)}
@@ -502,9 +531,9 @@ export function NotesStorageView(props: {
                           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
                             <Text
                               style={{
-                                ...bodyTextStyle,
-                                fontWeight: fontWeights.medium,
-                                color: C.text,
+                                ...body(),
+                                fontWeight: FONT_WEIGHTS.medium,
+                                color: theme().surfaces.panel.foregrounds.text,
                               }}
                             >
                               {formatStorageBytes(asset().byteLength)}
@@ -538,7 +567,12 @@ export function NotesStorageView(props: {
                           }}
                         >
                           <If when={asset().referencedBy.length > 0}>
-                            <Text style={{ ...captionTextStyle, color: C.muted }}>
+                            <Text
+                              style={{
+                                ...caption(),
+                                color: theme().surfaces.panel.foregrounds.muted,
+                              }}
+                            >
                               {tr('Used in:')}
                             </Text>
                             <Each of={asset().referencedBy} key={(ref) => ref.id}>
@@ -550,32 +584,45 @@ export function NotesStorageView(props: {
                                       style={{
                                         paddingHorizontal: 8,
                                         paddingVertical: 2,
-                                        borderRadius: radius(999),
+                                        borderRadius: r(PILL),
                                         borderWidth: 1,
-                                        borderColor: C.line,
+                                        borderColor: theme().colors.line,
                                       }}
                                     >
-                                      <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                                      <Text
+                                        style={{
+                                          ...caption(),
+                                          color: theme().surfaces.panel.foregrounds.secondary,
+                                        }}
+                                      >
                                         {ref().title}
                                       </Text>
                                     </View>
                                   }
                                 >
                                   <Button
-                                    focusStyle={quietFocusStyle()}
+                                    emphasis="subtle"
+                                    surface="panel"
+                                    size="sm"
+                                    focusStyle={resolveFocusRingStyle(theme())}
                                     onPress={() => {
                                       props.input.openStageUri?.(formatNoteUri(ref().id));
                                     }}
                                     style={{
+                                      minHeight: 0,
                                       paddingHorizontal: 8,
                                       paddingVertical: 2,
-                                      borderRadius: radius(999),
+                                      borderRadius: r(PILL),
                                       borderWidth: 1,
-                                      borderColor: C.line,
-                                      backgroundColor: stateLayer('hover'),
+                                      borderColor: theme().colors.line,
                                     }}
                                   >
-                                    <Text style={{ ...captionTextStyle, color: C.accent }}>
+                                    <Text
+                                      style={{
+                                        ...caption(),
+                                        color: theme().surfaces.panel.foregrounds.accentText,
+                                      }}
+                                    >
                                       {ref().title}
                                     </Text>
                                   </Button>
@@ -588,13 +635,18 @@ export function NotesStorageView(props: {
                               style={{
                                 paddingHorizontal: 8,
                                 paddingVertical: 2,
-                                borderRadius: radius(999),
+                                borderRadius: r(PILL),
                                 borderWidth: 1,
-                                borderColor: C.line,
-                                backgroundColor: stateLayer('hover'),
+                                borderColor: theme().colors.line,
+                                backgroundColor: theme().surfaces.panel.states.hover,
                               }}
                             >
-                              <Text style={{ ...captionTextStyle, color: C.muted }}>
+                              <Text
+                                style={{
+                                  ...caption(),
+                                  color: theme().surfaces.panel.foregrounds.muted,
+                                }}
+                              >
                                 {tr('In unsaved draft')}
                               </Text>
                             </View>

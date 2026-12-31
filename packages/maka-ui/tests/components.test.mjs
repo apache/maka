@@ -46,6 +46,7 @@ import {
   resolveReadableToneAcross,
   resolveReadableToneForeground,
   resolveSegmentedRecipe,
+  resolveSheetStyle,
   resolveStatusDotColor,
   resolveSurfaceStatusForeground,
   resolveSurfaceStyle,
@@ -1018,5 +1019,129 @@ test('PR 8 Wave 4 contrast matrix holds across all 36 themes + Paper Light dark 
       contrast(floatingBareIcon, floatingBg) >= minTextRatio,
       `${label} floating bare icon contrast < ${minTextRatio}`,
     );
+  }
+});
+
+test('PR 9 Wave 5 contrast matrix holds across all 36 themes + Paper Light dark sidebars (#101010 / #333333)', () => {
+  const themes = [];
+  for (const [id, look] of Object.entries(presetLooks)) {
+    for (const appearance of ['light', 'dark']) {
+      for (const highContrast of [false, true]) {
+        themes.push({
+          label: `${id} ${appearance}${highContrast ? ' HC' : ''}`,
+          theme: resolveTheme({
+            look,
+            environment: { systemColorScheme: appearance, os: 'macos', idiom: 'desktop' },
+            accessibility: { highContrast },
+          }),
+        });
+      }
+    }
+  }
+  for (const sidebarHex of ['#101010', '#333333']) {
+    const customPaper = {
+      ...presetLooks.paper,
+      cssVars: {
+        ...presetLooks.paper.cssVars,
+        light: { ...presetLooks.paper.cssVars.light, card: sidebarHex },
+      },
+    };
+    for (const highContrast of [false, true]) {
+      themes.push({
+        label: `Paper Light dark-sidebar ${sidebarHex}${highContrast ? ' HC' : ''}`,
+        theme: resolveTheme({
+          look: customPaper,
+          environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+          accessibility: { highContrast },
+        }),
+      });
+    }
+  }
+
+  for (const { label, theme } of themes) {
+    const minText = theme.highContrast ? 7.0 : 4.5;
+
+    // 1. resolveSheetStyle (NotesBubbleMenu, NotesStorageView)
+    const sheet = resolveSheetStyle(theme, { radius: 12 });
+    assert.equal(sheet.backgroundColor, theme.surfaces.sheet.background, label);
+    assert.ok(
+      contrast(theme.surfaces.sheet.foregrounds.text, sheet.backgroundColor) >= minText,
+      `${label}: sheet text contrast below ${minText}`,
+    );
+    assert.ok(
+      contrast(theme.surfaces.sheet.foregrounds.accentText, sheet.backgroundColor) >= minText,
+      `${label}: sheet accentText contrast below ${minText}`,
+    );
+
+    // 2. NotesFullscreenSidebar / NotesOutlinePanel canvas-surface text & selected quiet button recipe
+    const canvasBg = theme.surfaces.canvas.background;
+    const canvasSelectedBtn = resolveButtonRecipe(theme, {
+      emphasis: 'quiet',
+      size: 'sm',
+      surface: 'canvas',
+      selected: true,
+    });
+    const canvasSelectedBg = resolveOpaqueLayer(canvasSelectedBtn.backgroundColor, canvasBg);
+    assert.ok(
+      contrast(theme.surfaces.canvas.foregrounds.text, canvasBg) >= minText,
+      `${label}: canvas text contrast below ${minText}`,
+    );
+    assert.ok(
+      contrast(canvasSelectedBtn.foregroundColor, canvasSelectedBg) >= minText,
+      `${label}: canvas selected button foreground contrast below ${minText}`,
+    );
+    assert.ok(
+      contrast(canvasSelectedBtn.iconColor, canvasSelectedBg) >= minText,
+      `${label}: canvas selected button icon contrast below ${minText}`,
+    );
+
+    // 3. web-nsh App compact Back button (subtle on canvas) & authError danger text on group
+    const backBtn = resolveButtonRecipe(theme, {
+      emphasis: 'subtle',
+      size: 'sm',
+      surface: 'canvas',
+    });
+    const backBg = resolveOpaqueLayer(backBtn.backgroundColor, canvasBg);
+    assert.ok(
+      contrast(backBtn.foregroundColor, backBg) >= minText,
+      `${label}: web-nsh canvas subtle button foreground contrast below ${minText}`,
+    );
+    assert.ok(
+      contrast(backBtn.iconColor, backBg) >= minText,
+      `${label}: web-nsh canvas subtle button icon contrast below ${minText}`,
+    );
+
+    // 4. NotesReviewBar Accept (primary on group) & NotesStageView Confirm Delete (danger on floating)
+    const acceptBtn = resolveButtonRecipe(theme, {
+      emphasis: 'primary',
+      size: 'sm',
+      surface: 'group',
+    });
+    assert.ok(
+      contrast(acceptBtn.foregroundColor, acceptBtn.backgroundColor) >= 4.5,
+      `${label}: NotesReviewBar Accept button contrast below 4.5`,
+    );
+    const deleteBtn = resolveButtonRecipe(theme, {
+      emphasis: 'primary',
+      tone: 'danger',
+      size: 'sm',
+      surface: 'floating',
+    });
+    assert.ok(
+      contrast(deleteBtn.foregroundColor, deleteBtn.backgroundColor) >= 4.5,
+      `${label}: NotesStageView Delete confirm button contrast below 4.5`,
+    );
+
+    // 5. Status foregrounds across all migrated surfaces (panel, group, sheet, floating, canvas)
+    for (const surface of ['panel', 'group', 'sheet', 'floating', 'canvas']) {
+      const bg = theme.surfaces[surface].background;
+      for (const tone of ['success', 'warning', 'danger']) {
+        const fg = resolveSurfaceStatusForeground(theme, surface, tone);
+        assert.ok(
+          contrast(fg, bg) >= minText,
+          `${label}: status ${tone} on ${surface} contrast below ${minText}`,
+        );
+      }
+    }
   }
 });

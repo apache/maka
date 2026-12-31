@@ -55,6 +55,11 @@ const ALLOWED = new Set([
  * migrated 31 Workbench files across complete `viewers/**` (9), complete `floating/**` (3),
  * Media/Image preview (7), Terminals & Find Bars (6), and Startup/Leaf primitives (6), locking
  * 2 complete Workbench subdirectories + 49 Workbench modules + 5 complete plugin UI packages.
+ * Wave 5 (PR 9) converged `resolveSheetStyle` in `@maka-agent/ui`, migrated 26 production files
+ * across complete `plugins/application/notes/**` (17), complete `products/maka/web-nsh/**` (4),
+ * and 5 Workbench leaf primitives (BrandIcon, PluginIcon, ProfileAvatar, SourceText, codeBlockLook),
+ * locking 6 complete plugin UI packages + complete `web-nsh/**` + 2 Workbench subdirectories
+ * + 54 Workbench modules onto `@maka-agent/ui`.
  */
 export const LEGACY_SETTINGS_UI_ALLOWED = new Set([]);
 
@@ -63,13 +68,15 @@ const PLUGIN_SETTINGS_RE =
   /^plugins\/(?:(?:.+\/)?(?:[^/]*[Ss]ettings[^/]*\.tsx?|ChannelSettingsKit\.tsx)|(?:.+\/)?settings\/.+\.tsx?)$/u;
 const WORKBENCH_SETTINGS_RE = /^products\/maka\/workbench\/app\/[^/]*Settings[^/]*\.tsx$/u;
 const MIGRATED_PLUGIN_PACKAGES_RE =
-  /^plugins\/(?:workspace\/workspace-files|application\/(?:quick-qa|quick-notes|screenshot|stage-browser))\/.+\.tsx?$/u;
+  /^plugins\/(?:workspace\/workspace-files|application\/(?:quick-qa|quick-notes|screenshot|stage-browser|notes))\/.+\.tsx?$/u;
+const MIGRATED_WEB_NSH_RE = /^products\/maka\/web-nsh\/.+\.tsx?$/u;
 const MIGRATED_WORKBENCH_SUBDIRS_RE =
   /^products\/maka\/workbench\/app\/(?:viewers|floating)\/.+\.tsx?$/u;
 const MIGRATED_PLUGIN_UI_FILES = new Set([]);
 const MIGRATED_WORKBENCH_UI_FILES = new Set([
   'products/maka/workbench/app/AppliedRoleDetails.tsx',
   'products/maka/workbench/app/Bootstrap.tsx',
+  'products/maka/workbench/app/BrandIcon.tsx',
   'products/maka/workbench/app/BuiltinLocalModelsSection.tsx',
   'products/maka/workbench/app/CapabilityRequest.tsx',
   'products/maka/workbench/app/CatalogModelAssociation.tsx',
@@ -93,6 +100,8 @@ const MIGRATED_WORKBENCH_UI_FILES = new Set([
   'products/maka/workbench/app/MirrorBrowser.tsx',
   'products/maka/workbench/app/ModalDialog.tsx',
   'products/maka/workbench/app/PairingCode.tsx',
+  'products/maka/workbench/app/PluginIcon.tsx',
+  'products/maka/workbench/app/ProfileAvatar.tsx',
   'products/maka/workbench/app/ProjectMcpConsent.tsx',
   'products/maka/workbench/app/ProjectRestoreDialog.tsx',
   'products/maka/workbench/app/ProviderPicker.tsx',
@@ -102,6 +111,7 @@ const MIGRATED_WORKBENCH_UI_FILES = new Set([
   'products/maka/workbench/app/SessionCompactionPrompt.tsx',
   'products/maka/workbench/app/SidebarFoldRow.tsx',
   'products/maka/workbench/app/SidebarUpdateButton.tsx',
+  'products/maka/workbench/app/SourceText.tsx',
   'products/maka/workbench/app/StartupProgressEntry.tsx',
   'products/maka/workbench/app/SystemPermissionRequest.tsx',
   'products/maka/workbench/app/Terminal.tsx',
@@ -117,6 +127,7 @@ const MIGRATED_WORKBENCH_UI_FILES = new Set([
   'products/maka/workbench/app/UsageLimits.tsx',
   'products/maka/workbench/app/VideoViewCard.tsx',
   'products/maka/workbench/app/WhatsNew.tsx',
+  'products/maka/workbench/app/codeBlockLook.tsx',
 ]);
 
 /** Returns true if `relPath` is inside a migrated/ratcheted domain forbidden from importing legacy `ui.tsx`. */
@@ -125,6 +136,7 @@ export function isLegacyUiGuardedFile(relPath) {
     PLUGIN_SETTINGS_RE.test(relPath) ||
     WORKBENCH_SETTINGS_RE.test(relPath) ||
     MIGRATED_PLUGIN_PACKAGES_RE.test(relPath) ||
+    MIGRATED_WEB_NSH_RE.test(relPath) ||
     MIGRATED_WORKBENCH_SUBDIRS_RE.test(relPath) ||
     MIGRATED_PLUGIN_UI_FILES.has(relPath) ||
     MIGRATED_WORKBENCH_UI_FILES.has(relPath)

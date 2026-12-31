@@ -23,14 +23,15 @@ import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import {
   Button,
-  C,
-  captionTextStyle,
-  fontWeights,
-  radius,
-  sheetStyle,
-  stateLayer,
-  textTooltip,
-} from '../../../../products/maka/workbench/app/ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  Tooltip,
+  lookRadius,
+  resolveButtonRecipe,
+  resolveSheetStyle,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import type { SlashItem } from './editorExtensions';
 import type { ExternalLinkSpan, InlineNoteLinkSpan } from './noteLinks';
 import type { CollectionDocSummary } from './store';
@@ -109,11 +110,21 @@ function isMarkOrHeadingActive(
 }
 
 export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element | undefined {
+  const theme = () => useResolvedTheme();
+  const r = (n: number) => (theme().terminal ? 0 : lookRadius(theme().look, n));
+  const caption = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const fg = () => theme().surfaces.sheet.foregrounds;
+  const primaryBtn = () =>
+    resolveButtonRecipe(theme(), { emphasis: 'primary', size: 'sm', surface: 'floating' });
+
   if (props.slashQuery() !== null && props.slashItems().length > 0) {
     return (
       <View
         style={{
-          ...sheetStyle(12),
+          ...resolveSheetStyle(theme(), { radius: 12 }),
           width: 280,
           maxHeight: 260,
           padding: 6,
@@ -123,32 +134,35 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
           <Each of={props.slashItems()} key={(item) => item.id}>
             {(item, idx) => (
               <Button
+                emphasis="quiet"
+                surface="floating"
+                size="sm"
+                selected={idx() === props.slashIndex()}
                 accessibilityLabel={tr(item().label)}
                 onPress={() => props.onRunSlashItem(item())}
                 style={{
                   minHeight: 34,
                   paddingHorizontal: 8,
                   paddingVertical: 5,
-                  borderRadius: radius(8),
-                  backgroundColor:
-                    idx() === props.slashIndex() ? stateLayer('selected') : 'transparent',
+                  borderRadius: r(8),
                   flexDirection: 'row',
                   alignItems: 'center',
+                  justifyContent: 'flex-start',
                   gap: 8,
                 }}
               >
-                <Icon name={item().icon} size={14} color={C.accentText} />
+                <Icon name={item().icon} size={14} color={fg().accentText} />
                 <View style={{ flex: 1, minWidth: 0 }}>
                   <Text
                     style={{
-                      ...captionTextStyle,
-                      color: C.text,
-                      fontWeight: fontWeights.medium,
+                      ...caption(),
+                      color: fg().text,
+                      fontWeight: FONT_WEIGHTS.medium,
                     }}
                   >
                     {tr(item().label)}
                   </Text>
-                  <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
+                  <Text style={[{ ...caption(), color: fg().muted }, { numberOfLines: 1 }]}>
                     {tr(item().detail)}
                   </Text>
                 </View>
@@ -164,7 +178,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
     return (
       <View
         style={{
-          ...sheetStyle(12),
+          ...resolveSheetStyle(theme(), { radius: 12 }),
           width: 280,
           maxHeight: 240,
           padding: 6,
@@ -174,31 +188,34 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
           <Each of={props.wikiItems()} key={(item) => item.key}>
             {(item, idx) => (
               <Button
+                emphasis="quiet"
+                surface="floating"
+                size="sm"
+                selected={idx() === props.wikiIndex()}
                 accessibilityLabel={tr('Link to {title}', { title: item().title })}
                 onPress={() => props.onRunWikiItem(item())}
                 style={{
                   minHeight: 34,
                   paddingHorizontal: 8,
                   paddingVertical: 5,
-                  borderRadius: radius(8),
-                  backgroundColor:
-                    idx() === props.wikiIndex() ? stateLayer('selected') : 'transparent',
+                  borderRadius: r(8),
                   flexDirection: 'row',
                   alignItems: 'center',
+                  justifyContent: 'flex-start',
                   gap: 8,
                 }}
               >
-                <Icon name={item().isNew ? 'plus' : 'link'} size={13} color={C.accentText} />
+                <Icon name={item().isNew ? 'plus' : 'link'} size={13} color={fg().accentText} />
                 <View style={{ flex: 1, minWidth: 0 }}>
                   <Text
                     style={[
-                      { ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium },
+                      { ...caption(), color: fg().text, fontWeight: FONT_WEIGHTS.medium },
                       { numberOfLines: 1 },
                     ]}
                   >
                     {item().title}
                   </Text>
-                  <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
+                  <Text style={[{ ...caption(), color: fg().muted }, { numberOfLines: 1 }]}>
                     {item().subtitle}
                   </Text>
                 </View>
@@ -218,7 +235,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
         <View
           testID="notes-inline-link-bar"
           style={{
-            ...sheetStyle(10),
+            ...resolveSheetStyle(theme(), { radius: 10 }),
             flexDirection: 'row',
             alignItems: 'center',
             paddingHorizontal: 8,
@@ -227,24 +244,28 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
             maxWidth: 340,
           }}
         >
-          <Icon name="globe" size={13} color={C.accentText} />
+          <Icon name="globe" size={13} color={fg().accentText} />
           <Text
             style={[
-              { ...captionTextStyle, color: C.secondary, flexShrink: 1, minWidth: 0 },
+              { ...caption(), color: fg().secondary, flexShrink: 1, minWidth: 0 },
               { numberOfLines: 1, textOverflow: 'ellipsis' },
             ]}
           >
             {caretLink.span.href}
           </Text>
           <Button
+            emphasis="primary"
+            surface="floating"
+            size="sm"
             testID="notes-inline-link-open"
             accessibilityLabel={tr('Open link')}
             onPress={() => props.onOpenCaretLink?.()}
             style={{
+              minHeight: 0,
               height: 24,
               paddingHorizontal: 8,
-              borderRadius: radius(6),
-              backgroundColor: C.accent,
+              paddingVertical: 0,
+              borderRadius: r(6),
               alignItems: 'center',
               justifyContent: 'center',
               flexShrink: 0,
@@ -252,9 +273,9 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
           >
             <Text
               style={{
-                ...captionTextStyle,
-                color: C.onAccent,
-                fontWeight: fontWeights.semibold,
+                ...caption(),
+                color: primaryBtn().foregroundColor,
+                fontWeight: FONT_WEIGHTS.semibold,
               }}
             >
               {tr('Open')}
@@ -268,7 +289,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
         <View
           testID="notes-inline-link-ambiguous"
           style={{
-            ...sheetStyle(10),
+            ...resolveSheetStyle(theme(), { radius: 10 }),
             width: 300,
             maxHeight: 220,
             padding: 6,
@@ -284,10 +305,14 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
               paddingVertical: 2,
             }}
           >
-            <Icon name="info" size={13} color={C.warning} />
+            <Icon
+              name="info"
+              size={13}
+              color={resolveSurfaceStatusForeground(theme(), 'sheet', 'warning')}
+            />
             <Text
               style={[
-                { ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium, flex: 1 },
+                { ...caption(), color: fg().text, fontWeight: FONT_WEIGHTS.medium, flex: 1 },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >
@@ -298,23 +323,27 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
             <Each of={caretLink.candidates} key={(candidate) => candidate.key}>
               {(candidate) => (
                 <Button
+                  emphasis="quiet"
+                  surface="floating"
+                  size="sm"
                   accessibilityLabel={tr('Open linked page {title}', { title: candidate().title })}
                   onPress={() => props.onSelectAmbiguousCandidate?.(candidate())}
                   style={{
                     minHeight: 32,
                     paddingHorizontal: 8,
                     paddingVertical: 4,
-                    borderRadius: radius(6),
+                    borderRadius: r(6),
                     flexDirection: 'row',
                     alignItems: 'center',
+                    justifyContent: 'flex-start',
                     gap: 8,
                   }}
                 >
-                  <Icon name="note" size={12} color={C.accentText} />
+                  <Icon name="note" size={12} color={fg().accentText} />
                   <View style={{ flex: 1, minWidth: 0 }}>
                     <Text
                       style={[
-                        { ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium },
+                        { ...caption(), color: fg().text, fontWeight: FONT_WEIGHTS.medium },
                         { numberOfLines: 1, textOverflow: 'ellipsis' },
                       ]}
                     >
@@ -322,7 +351,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
                     </Text>
                     <Text
                       style={[
-                        { ...captionTextStyle, color: C.muted },
+                        { ...caption(), color: fg().muted },
                         { numberOfLines: 1, textOverflow: 'ellipsis' },
                       ]}
                     >
@@ -342,7 +371,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
       <View
         testID="notes-inline-link-bar"
         style={{
-          ...sheetStyle(10),
+          ...resolveSheetStyle(theme(), { radius: 10 }),
           flexDirection: 'row',
           alignItems: 'center',
           paddingHorizontal: 8,
@@ -354,15 +383,15 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
         <Icon
           name={exists ? 'note' : canCreate ? 'plus' : 'info'}
           size={13}
-          color={exists ? C.accentText : C.muted}
+          color={exists ? fg().accentText : fg().muted}
         />
         <View style={{ flexShrink: 1, minWidth: 0 }}>
           <Text
             style={[
               {
-                ...captionTextStyle,
-                color: exists ? C.text : C.secondary,
-                fontWeight: fontWeights.medium,
+                ...caption(),
+                color: exists ? fg().text : fg().secondary,
+                fontWeight: FONT_WEIGHTS.medium,
               },
               { numberOfLines: 1, textOverflow: 'ellipsis' },
             ]}
@@ -374,7 +403,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
           {exists ? (
             <Text
               style={[
-                { ...captionTextStyle, color: C.muted },
+                { ...caption(), color: fg().muted },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >
@@ -384,6 +413,10 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
         </View>
         {exists || canCreate ? (
           <Button
+            emphasis={exists ? 'primary' : 'quiet'}
+            surface="floating"
+            size="sm"
+            selected={!exists}
             testID={exists ? 'notes-inline-link-open' : 'notes-inline-link-create'}
             accessibilityLabel={
               exists
@@ -392,10 +425,11 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
             }
             onPress={exists ? () => props.onOpenCaretLink?.() : () => props.onCreateCaretLink?.()}
             style={{
+              minHeight: 0,
               height: 24,
               paddingHorizontal: 8,
-              borderRadius: radius(6),
-              backgroundColor: exists ? C.accent : stateLayer('selected'),
+              paddingVertical: 0,
+              borderRadius: r(6),
               alignItems: 'center',
               justifyContent: 'center',
               flexShrink: 0,
@@ -403,9 +437,9 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
           >
             <Text
               style={{
-                ...captionTextStyle,
-                color: exists ? C.onAccent : C.accentText,
-                fontWeight: fontWeights.semibold,
+                ...caption(),
+                color: exists ? primaryBtn().foregroundColor : fg().accentText,
+                fontWeight: FONT_WEIGHTS.semibold,
               }}
             >
               {exists ? tr('Open') : tr('Create note')}
@@ -421,11 +455,13 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
     return isMarkOrHeadingActive(props.editor, name, attrs);
   };
 
-  const formatBtnStyle = (on: boolean) => ({
+  const formatBtnStyle = () => ({
+    minHeight: 0,
+    paddingHorizontal: 0,
+    paddingVertical: 0,
     width: 28,
     height: 28,
-    borderRadius: radius(6),
-    backgroundColor: on ? stateLayer('selected') : 'transparent',
+    borderRadius: r(6),
     alignItems: 'center' as const,
     justifyContent: 'center' as const,
   });
@@ -434,14 +470,14 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
     return (
       <View
         style={{
-          ...sheetStyle(10),
+          ...resolveSheetStyle(theme(), { radius: 10 }),
           flexDirection: 'row',
           alignItems: 'center',
           padding: 6,
           gap: 6,
         }}
       >
-        <Icon name="ask" size={14} color={C.accentText} />
+        <Icon name="ask" size={14} color={fg().accentText} />
         <Input
           value={props.askDraft()}
           onChange={({ value }) => props.onAskDraftChange(value)}
@@ -449,43 +485,59 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
           placeholder={tr('Comment on selection…')}
           autoFocus
           style={{
-            ...captionTextStyle,
+            ...caption(),
             width: 240,
             height: 26,
             paddingHorizontal: 8,
-            borderRadius: radius(6),
-            backgroundColor: C.panel,
-            color: C.text,
+            borderRadius: r(6),
+            backgroundColor: theme().surfaces.panel.background,
+            color: theme().surfaces.panel.foregrounds.text,
           }}
         />
         <Button
+          emphasis="primary"
+          surface="floating"
+          size="sm"
           accessibilityLabel={tr('Send')}
           onPress={props.onSubmitAsk}
           style={{
+            minHeight: 0,
             height: 26,
             paddingHorizontal: 10,
-            borderRadius: radius(6),
-            backgroundColor: C.accent,
+            paddingVertical: 0,
+            borderRadius: r(6),
             alignItems: 'center',
             justifyContent: 'center',
           }}
         >
-          <Text style={{ ...captionTextStyle, color: C.onAccent, fontWeight: fontWeights.medium }}>
+          <Text
+            style={{
+              ...caption(),
+              color: primaryBtn().foregroundColor,
+              fontWeight: FONT_WEIGHTS.medium,
+            }}
+          >
             {tr('Send')}
           </Text>
         </Button>
         <Button
+          emphasis="quiet"
+          surface="floating"
+          size="sm"
           accessibilityLabel={tr('Close')}
           onPress={props.onCancelAsk}
           style={{
+            minHeight: 0,
+            paddingHorizontal: 0,
+            paddingVertical: 0,
             width: 24,
             height: 24,
-            borderRadius: radius(6),
+            borderRadius: r(6),
             alignItems: 'center',
             justifyContent: 'center',
           }}
         >
-          <Icon name="close" size={12} color={C.muted} />
+          <Icon name="close" size={12} color={fg().muted} />
         </Button>
       </View>
     );
@@ -494,7 +546,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
   return (
     <View
       style={{
-        ...sheetStyle(10),
+        ...resolveSheetStyle(theme(), { radius: 10 }),
         flexDirection: 'row',
         alignItems: 'center',
         padding: 4,
@@ -502,29 +554,37 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
       }}
     >
       <Button
+        emphasis="quiet"
+        surface="floating"
+        size="sm"
+        selected={active('bold')}
         accessibilityLabel={tr('Bold')}
         onPress={() => props.editor.run(toggleMark('bold'))}
-        style={formatBtnStyle(active('bold'))}
+        style={formatBtnStyle()}
       >
         <Text
           style={{
-            ...captionTextStyle,
-            color: active('bold') ? C.accentText : C.text,
-            fontWeight: fontWeights.bold,
+            ...caption(),
+            color: active('bold') ? fg().accentText : fg().text,
+            fontWeight: FONT_WEIGHTS.bold,
           }}
         >
           B
         </Text>
       </Button>
       <Button
+        emphasis="quiet"
+        surface="floating"
+        size="sm"
+        selected={active('italic')}
         accessibilityLabel={tr('Italic')}
         onPress={() => props.editor.run(toggleMark('italic'))}
-        style={formatBtnStyle(active('italic'))}
+        style={formatBtnStyle()}
       >
         <Text
           style={{
-            ...captionTextStyle,
-            color: active('italic') ? C.accentText : C.text,
+            ...caption(),
+            color: active('italic') ? fg().accentText : fg().text,
             fontStyle: 'italic',
           }}
         >
@@ -532,14 +592,18 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
         </Text>
       </Button>
       <Button
+        emphasis="quiet"
+        surface="floating"
+        size="sm"
+        selected={active('strike')}
         accessibilityLabel={tr('Strikethrough')}
         onPress={() => props.editor.run(toggleMark('strike'))}
-        style={formatBtnStyle(active('strike'))}
+        style={formatBtnStyle()}
       >
         <Text
           style={{
-            ...captionTextStyle,
-            color: active('strike') ? C.accentText : C.text,
+            ...caption(),
+            color: active('strike') ? fg().accentText : fg().text,
             textDecorationLine: 'line-through',
           }}
         >
@@ -547,21 +611,29 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
         </Text>
       </Button>
       <Button
+        emphasis="quiet"
+        surface="floating"
+        size="sm"
+        selected={active('code')}
         accessibilityLabel={tr('Inline code')}
         onPress={() => props.editor.run(toggleMark('code'))}
-        style={formatBtnStyle(active('code'))}
+        style={formatBtnStyle()}
       >
-        <Icon name="code" size={14} color={active('code') ? C.accentText : C.text} />
+        <Icon name="code" size={14} color={active('code') ? fg().accentText : fg().text} />
       </Button>
       <If
         when={props.linkEditing()}
         else={
           <Button
+            emphasis="quiet"
+            surface="floating"
+            size="sm"
+            selected={active('link')}
             accessibilityLabel={tr('Add or edit link')}
             onPress={props.onStartLinkEdit}
-            style={formatBtnStyle(active('link'))}
+            style={formatBtnStyle()}
           >
-            <Icon name="link" size={13} color={active('link') ? C.accentText : C.text} />
+            <Icon name="link" size={13} color={active('link') ? fg().accentText : fg().text} />
           </Button>
         }
       >
@@ -572,97 +644,135 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
           placeholder="https://…"
           autoFocus
           style={{
-            ...captionTextStyle,
+            ...caption(),
             width: 150,
             height: 24,
             paddingHorizontal: 6,
-            borderRadius: radius(5),
-            backgroundColor: C.panel,
-            color: C.text,
+            borderRadius: r(5),
+            backgroundColor: theme().surfaces.panel.background,
+            color: theme().surfaces.panel.foregrounds.text,
           }}
         />
       </If>
-      <View style={{ width: 1, height: 16, backgroundColor: C.lineSoft, marginHorizontal: 2 }} />
+      <View
+        style={{
+          width: 1,
+          height: 16,
+          backgroundColor: theme().colors.lineSoft,
+          marginHorizontal: 2,
+        }}
+      />
       <Button
+        emphasis="quiet"
+        surface="floating"
+        size="sm"
+        selected={active('heading', { level: 1 })}
         accessibilityLabel={tr('Heading 1')}
         onPress={() => props.editor.run(command('toggleHeading', { level: 1 }))}
-        style={formatBtnStyle(active('heading', { level: 1 }))}
+        style={formatBtnStyle()}
       >
         <Text
           style={{
-            ...captionTextStyle,
-            color: active('heading', { level: 1 }) ? C.accentText : C.text,
-            fontWeight: fontWeights.semibold,
+            ...caption(),
+            color: active('heading', { level: 1 }) ? fg().accentText : fg().text,
+            fontWeight: FONT_WEIGHTS.semibold,
           }}
         >
           H1
         </Text>
       </Button>
       <Button
+        emphasis="quiet"
+        surface="floating"
+        size="sm"
+        selected={active('heading', { level: 2 })}
         accessibilityLabel={tr('Heading 2')}
         onPress={() => props.editor.run(command('toggleHeading', { level: 2 }))}
-        style={formatBtnStyle(active('heading', { level: 2 }))}
+        style={formatBtnStyle()}
       >
         <Text
           style={{
-            ...captionTextStyle,
-            color: active('heading', { level: 2 }) ? C.accentText : C.text,
-            fontWeight: fontWeights.semibold,
+            ...caption(),
+            color: active('heading', { level: 2 }) ? fg().accentText : fg().text,
+            fontWeight: FONT_WEIGHTS.semibold,
           }}
         >
           H2
         </Text>
       </Button>
       <Button
+        emphasis="quiet"
+        surface="floating"
+        size="sm"
+        selected={active('heading', { level: 3 })}
         accessibilityLabel={tr('Heading 3')}
         onPress={() => props.editor.run(command('toggleHeading', { level: 3 }))}
-        style={formatBtnStyle(active('heading', { level: 3 }))}
+        style={formatBtnStyle()}
       >
         <Text
           style={{
-            ...captionTextStyle,
-            color: active('heading', { level: 3 }) ? C.accentText : C.text,
-            fontWeight: fontWeights.semibold,
+            ...caption(),
+            color: active('heading', { level: 3 }) ? fg().accentText : fg().text,
+            fontWeight: FONT_WEIGHTS.semibold,
           }}
         >
           H3
         </Text>
       </Button>
-      <View style={{ width: 1, height: 16, backgroundColor: C.lineSoft, marginHorizontal: 2 }} />
+      <View
+        style={{
+          width: 1,
+          height: 16,
+          backgroundColor: theme().colors.lineSoft,
+          marginHorizontal: 2,
+        }}
+      />
       <Button
+        emphasis="quiet"
+        surface="floating"
+        size="sm"
         accessibilityLabel={tr('Quote to Session')}
-        tooltip={textTooltip(() => tr('Quote to Session · ⌘L'))}
+        tooltip={<Tooltip content={tr('Quote to Session · ⌘L')} />}
         onPress={props.onQuoteSelection}
         style={{
+          minHeight: 0,
           height: 28,
           paddingHorizontal: 8,
-          borderRadius: radius(6),
+          paddingVertical: 0,
+          borderRadius: r(6),
           flexDirection: 'row',
           alignItems: 'center',
+          justifyContent: 'center',
           gap: 4,
         }}
       >
-        <Icon name="snippet" size={13} color={C.secondary} />
-        <Text style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
+        <Icon name="snippet" size={13} color={fg().secondary} />
+        <Text style={{ ...caption(), color: fg().text, fontWeight: FONT_WEIGHTS.medium }}>
           {tr('Quote')}
         </Text>
       </Button>
       <Button
+        emphasis="quiet"
+        surface="floating"
+        size="sm"
+        selected
         accessibilityLabel={tr('Ask Agent')}
-        tooltip={textTooltip(() => `${tr('Ask Agent')} · ⌘K`)}
+        tooltip={<Tooltip content={`${tr('Ask Agent')} · ⌘K`} />}
         onPress={props.onStartAsk}
         style={{
+          minHeight: 0,
           height: 28,
           paddingHorizontal: 8,
-          borderRadius: radius(6),
-          backgroundColor: stateLayer('selected'),
+          paddingVertical: 0,
+          borderRadius: r(6),
           flexDirection: 'row',
           alignItems: 'center',
+          justifyContent: 'center',
           gap: 4,
         }}
       >
-        <Icon name="ask" size={14} color={C.accentText} />
-        <Text style={{ ...captionTextStyle, color: C.accentText, fontWeight: fontWeights.medium }}>
+        <Icon name="ask" size={14} color={fg().accentText} />
+        <Text style={{ ...caption(), color: fg().accentText, fontWeight: FONT_WEIGHTS.medium }}>
           {tr('Ask Agent')}
         </Text>
       </Button>

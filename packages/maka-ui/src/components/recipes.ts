@@ -689,7 +689,7 @@ export function resolveButtonRecipe(
       borderColor: undefined,
       borderWidth: 0,
       foregroundColor: fg,
-      iconColor: tone === 'danger' ? fg : selected ? surfaceFg.accentText : surfaceFg.muted,
+      iconColor: tone === 'danger' || selected ? fg : surfaceFg.muted,
       boxShadow: undefined,
       focusRingColor,
       focusBorderColor,
@@ -1662,6 +1662,35 @@ export function resolveSelectedRowStyle(
 ): { readonly backgroundColor: string } {
   return {
     backgroundColor: theme.terminal ? theme.colors.raised : theme.surfaces[surface].states.selected,
+  };
+}
+
+/**
+ * Pure sheet card/container surface recipe shared by panels, bubble menus, storage cards,
+ * and editor blocks. Omits `boxShadow` in terminal mode and when `lifted` is false.
+ */
+export function resolveSheetStyle(
+  theme: ResolvedTheme,
+  options: { readonly radius?: number; readonly lifted?: boolean } = {},
+): {
+  readonly backgroundColor: string;
+  readonly borderWidth: number;
+  readonly borderColor: string;
+  readonly borderRadius: number;
+  readonly boxShadow?: string;
+} {
+  const surface = resolveSurfaceStyle(theme, {
+    level: 'sheet',
+    radius: options.radius ?? 12,
+    lifted: options.lifted ?? false,
+    bordered: true,
+  });
+  return {
+    backgroundColor: surface.backgroundColor,
+    borderWidth: surface.borderWidth,
+    borderColor: surface.borderColor ?? theme.colors.lineSoft,
+    borderRadius: surface.borderRadius,
+    ...(surface.boxShadow ? { boxShadow: surface.boxShadow } : {}),
   };
 }
 

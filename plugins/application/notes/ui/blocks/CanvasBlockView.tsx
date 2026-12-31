@@ -29,14 +29,7 @@ import {
 import { Input, type RichNodeViewProps } from 'nsh/base';
 import { Icon } from '../../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../../products/maka/workbench/app/locale';
-import {
-  Button,
-  C,
-  captionTextStyle,
-  lineWidth,
-  radius,
-  stateLayer,
-} from '../../../../../products/maka/workbench/app/ui';
+import { Button, FONT_SIZES, lookRadius, useResolvedTheme } from '@maka-agent/ui';
 import type { CanvasStroke } from '../markdownCodec';
 
 const PALETTE = ['#3B82F6', '#10B981', '#F59E0B', '#EF4444', '#8B5CF6', '#94A3B8'] as const;
@@ -295,14 +288,21 @@ export function createCanvasBlockView(callbacks?: CanvasBlockCallbacks) {
       { id: 'eraser', icon: 'close', label: 'Eraser' },
     ] as const;
 
+    const theme = () => useResolvedTheme();
+    const r = (n: number) => (theme().terminal ? 0 : lookRadius(theme().look, n));
+    const caption = () => ({
+      fontSize: FONT_SIZES.secondary,
+      lineHeight: theme().terminal ? 16 : 20,
+    });
+
     return (
       <View
         style={{
           marginVertical: 8,
-          borderRadius: radius(12),
-          borderWidth: lineWidth(),
-          borderColor: props.selected ? C.accent : C.lineSoft,
-          backgroundColor: C.card,
+          borderRadius: r(12),
+          borderWidth: theme().geometry.lineWidth,
+          borderColor: props.selected ? theme().colors.accent : theme().colors.lineSoft,
+          backgroundColor: theme().surfaces.group.background,
           overflow: 'hidden',
         }}
       >
@@ -314,23 +314,32 @@ export function createCanvasBlockView(callbacks?: CanvasBlockCallbacks) {
             paddingHorizontal: 10,
             paddingVertical: 6,
             gap: 6,
-            borderBottomWidth: lineWidth(),
-            borderBottomColor: C.lineSoft,
+            borderBottomWidth: theme().geometry.lineWidth,
+            borderBottomColor: theme().colors.lineSoft,
           }}
         >
-          <Icon name="pen" size={13} color={C.secondary} />
+          <Icon name="pen" size={13} color={theme().surfaces.group.foregrounds.secondary} />
           <If
             when={editingTitle()}
             else={
               <Button
+                emphasis="quiet"
+                surface="group"
+                size="sm"
                 accessibilityLabel={tr('Rename sketch')}
                 onPress={() => {
                   titleDraft.set(title());
                   editingTitle.set(true);
                 }}
-                style={{ paddingHorizontal: 4, height: 22, justifyContent: 'center' }}
+                style={{
+                  minHeight: 0,
+                  paddingHorizontal: 4,
+                  paddingVertical: 0,
+                  height: 22,
+                  justifyContent: 'center',
+                }}
               >
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                <Text style={{ ...caption(), color: theme().surfaces.group.foregrounds.secondary }}>
                   {title() || tr('Sketch')}
                 </Text>
               </Button>
@@ -344,13 +353,13 @@ export function createCanvasBlockView(callbacks?: CanvasBlockCallbacks) {
               placeholder={tr('Sketch title…')}
               autoFocus
               style={{
-                ...captionTextStyle,
+                ...caption(),
                 width: 120,
                 height: 22,
                 paddingHorizontal: 6,
-                borderRadius: radius(5),
-                backgroundColor: C.panel,
-                color: C.text,
+                borderRadius: r(5),
+                backgroundColor: theme().surfaces.panel.background,
+                color: theme().surfaces.panel.foregrounds.text,
               }}
             />
           </If>
@@ -361,13 +370,19 @@ export function createCanvasBlockView(callbacks?: CanvasBlockCallbacks) {
                 const active = () => tool() === item().id;
                 return (
                   <Button
+                    emphasis="quiet"
+                    surface="group"
+                    size="sm"
+                    selected={active()}
                     accessibilityLabel={tr(item().label)}
                     onPress={() => tool.set(item().id)}
                     style={{
+                      minHeight: 0,
+                      paddingHorizontal: 0,
+                      paddingVertical: 0,
                       width: 24,
                       height: 24,
-                      borderRadius: radius(6),
-                      backgroundColor: active() ? stateLayer('selected') : 'transparent',
+                      borderRadius: r(6),
                       alignItems: 'center',
                       justifyContent: 'center',
                     }}
@@ -375,7 +390,11 @@ export function createCanvasBlockView(callbacks?: CanvasBlockCallbacks) {
                     <Icon
                       name={item().icon}
                       size={12}
-                      color={active() ? C.accentText : C.secondary}
+                      color={
+                        active()
+                          ? theme().surfaces.group.foregrounds.accentText
+                          : theme().surfaces.group.foregrounds.secondary
+                      }
                     />
                   </Button>
                 );
@@ -389,6 +408,8 @@ export function createCanvasBlockView(callbacks?: CanvasBlockCallbacks) {
             <Each of={[...PALETTE]} key={(hex) => hex}>
               {(hex, idx) => (
                 <Button
+                  emphasis="bare"
+                  surface="group"
                   accessibilityLabel={tr('Select ink color {color}', { color: hex() })}
                   onPress={() => {
                     colorIdx.set(idx());
@@ -397,10 +418,10 @@ export function createCanvasBlockView(callbacks?: CanvasBlockCallbacks) {
                   style={{
                     width: 15,
                     height: 15,
-                    borderRadius: radius(8),
+                    borderRadius: r(8),
                     backgroundColor: hex(),
                     borderWidth: colorIdx() === idx() && tool() !== 'eraser' ? 2 : 0,
-                    borderColor: C.text,
+                    borderColor: theme().surfaces.group.foregrounds.text,
                   }}
                 />
               )}
@@ -408,13 +429,18 @@ export function createCanvasBlockView(callbacks?: CanvasBlockCallbacks) {
           </View>
 
           <Button
+            emphasis="subtle"
+            surface="group"
+            size="sm"
             accessibilityLabel={tr('Cycle stroke thickness')}
             onPress={() => widthIdx.set((widthIdx() + 1) % WIDTHS.length)}
             style={{
+              minHeight: 0,
               height: 22,
               paddingHorizontal: 6,
-              borderRadius: radius(6),
-              backgroundColor: C.panel,
+              paddingVertical: 0,
+              borderRadius: r(6),
+              backgroundColor: theme().surfaces.panel.background,
               alignItems: 'center',
               justifyContent: 'center',
             }}
@@ -423,57 +449,80 @@ export function createCanvasBlockView(callbacks?: CanvasBlockCallbacks) {
               style={{
                 width: 12,
                 height: Math.max(2, Math.round(WIDTHS[widthIdx()]!)),
-                borderRadius: radius(4),
-                backgroundColor: C.text,
+                borderRadius: r(4),
+                backgroundColor: theme().surfaces.panel.foregrounds.text,
               }}
             />
           </Button>
 
           <Button
+            emphasis="quiet"
+            surface="group"
+            size="sm"
             accessibilityLabel={tr('Undo stroke')}
             disabled={undoStack().length === 0}
             onPress={undoStroke}
             style={{
+              minHeight: 0,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               width: 24,
               height: 24,
-              borderRadius: radius(6),
+              borderRadius: r(6),
               alignItems: 'center',
               justifyContent: 'center',
-              opacity: undoStack().length === 0 ? 0.35 : 1,
             }}
           >
-            <Icon name="undo" size={12} color={C.secondary} />
+            <Icon name="undo" size={12} color={theme().surfaces.group.foregrounds.secondary} />
           </Button>
           <Button
+            emphasis="quiet"
+            surface="group"
+            size="sm"
             accessibilityLabel={tr('Redo stroke')}
             disabled={redoStack().length === 0}
             onPress={redoStroke}
             style={{
+              minHeight: 0,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               width: 24,
               height: 24,
-              borderRadius: radius(6),
+              borderRadius: r(6),
               alignItems: 'center',
               justifyContent: 'center',
-              opacity: redoStack().length === 0 ? 0.35 : 1,
             }}
           >
-            <Icon name="redo" size={12} color={C.secondary} />
+            <Icon name="redo" size={12} color={theme().surfaces.group.foregrounds.secondary} />
           </Button>
           <Button
+            emphasis="quiet"
+            surface="group"
+            size="sm"
             accessibilityLabel={tall() ? tr('Compact canvas height') : tr('Expand canvas height')}
             onPress={() => tall.set(!tall())}
             style={{
+              minHeight: 0,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               width: 24,
               height: 24,
-              borderRadius: radius(6),
+              borderRadius: r(6),
               alignItems: 'center',
               justifyContent: 'center',
             }}
           >
-            <Icon name={tall() ? 'minimize' : 'expand'} size={12} color={C.secondary} />
+            <Icon
+              name={tall() ? 'minimize' : 'expand'}
+              size={12}
+              color={theme().surfaces.group.foregrounds.secondary}
+            />
           </Button>
           <If when={Boolean(callbacks?.quoteSketch) && strokes().length > 0}>
             <Button
+              emphasis="quiet"
+              surface="group"
+              size="sm"
               accessibilityLabel={tr('Quote sketch to Agent')}
               onPress={() =>
                 callbacks?.quoteSketch?.({
@@ -483,30 +532,39 @@ export function createCanvasBlockView(callbacks?: CanvasBlockCallbacks) {
                 })
               }
               style={{
+                minHeight: 0,
                 height: 22,
                 paddingHorizontal: 7,
-                borderRadius: radius(6),
+                paddingVertical: 0,
+                borderRadius: r(6),
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
             >
-              <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Quote')}</Text>
+              <Text style={{ ...caption(), color: theme().surfaces.group.foregrounds.accentText }}>
+                {tr('Quote')}
+              </Text>
             </Button>
           </If>
           <Button
+            emphasis="quiet"
+            surface="group"
+            size="sm"
             accessibilityLabel={tr('Clear canvas')}
             disabled={strokes().length === 0}
             onPress={clearCanvas}
             style={{
+              minHeight: 0,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               width: 24,
               height: 24,
-              borderRadius: radius(6),
+              borderRadius: r(6),
               alignItems: 'center',
               justifyContent: 'center',
-              opacity: strokes().length === 0 ? 0.35 : 1,
             }}
           >
-            <Icon name="trash" size={12} color={C.muted} />
+            <Icon name="trash" size={12} color={theme().surfaces.group.foregrounds.muted} />
           </Button>
         </View>
 

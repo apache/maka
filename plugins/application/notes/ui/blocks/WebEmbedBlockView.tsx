@@ -23,13 +23,12 @@ import { Icon } from '../../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../../products/maka/workbench/app/locale';
 import {
   Button,
-  C,
-  captionTextStyle,
-  fontWeights,
-  lineWidth,
-  radius,
-  stateLayer,
-} from '../../../../../products/maka/workbench/app/ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 const HEIGHTS = [280, 420, 600] as const;
 
@@ -101,14 +100,21 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
       setTimeout(() => copied.set(false), 1200);
     };
 
+    const theme = () => useResolvedTheme();
+    const r = (n: number) => (theme().terminal ? 0 : lookRadius(theme().look, n));
+    const caption = () => ({
+      fontSize: FONT_SIZES.secondary,
+      lineHeight: theme().terminal ? 16 : 20,
+    });
+
     return (
       <View
         style={{
           marginVertical: 8,
-          borderRadius: radius(12),
-          borderWidth: lineWidth(),
-          borderColor: props.selected ? C.accent : C.lineSoft,
-          backgroundColor: C.card,
+          borderRadius: r(12),
+          borderWidth: theme().geometry.lineWidth,
+          borderColor: props.selected ? theme().colors.accent : theme().colors.lineSoft,
+          backgroundColor: theme().surfaces.group.background,
           overflow: 'hidden',
         }}
       >
@@ -123,42 +129,65 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
                   paddingHorizontal: 10,
                   paddingVertical: 8,
                   gap: 8,
-                  borderBottomWidth: live() ? lineWidth() : 0,
-                  borderBottomColor: C.lineSoft,
+                  borderBottomWidth: live() ? theme().geometry.lineWidth : 0,
+                  borderBottomColor: theme().colors.lineSoft,
                 }}
               >
-                <Icon name="globe" size={14} color={C.accentText} />
+                <Icon
+                  name="globe"
+                  size={14}
+                  color={theme().surfaces.group.foregrounds.accentText}
+                />
                 <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
                   <Text
                     style={[
-                      { ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium },
+                      {
+                        ...caption(),
+                        color: theme().surfaces.group.foregrounds.text,
+                        fontWeight: FONT_WEIGHTS.medium,
+                      },
                       { numberOfLines: 1 },
                     ]}
                   >
                     {title()}
                   </Text>
-                  <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
+                  <Text
+                    style={[
+                      { ...caption(), color: theme().surfaces.group.foregrounds.muted },
+                      { numberOfLines: 1 },
+                    ]}
+                  >
                     {url()}
                   </Text>
                 </View>
 
                 <If when={platform.idiom !== 'terminal'}>
                   <Button
+                    emphasis={live() ? 'quiet' : 'subtle'}
+                    surface="group"
+                    size="sm"
+                    selected={live()}
                     accessibilityLabel={
                       live() ? tr('Collapse web embed') : tr('Load interactive page')
                     }
                     onPress={() => live.set(!live())}
                     style={{
+                      minHeight: 0,
                       height: 24,
                       paddingHorizontal: 8,
-                      borderRadius: radius(6),
-                      backgroundColor: live() ? stateLayer('selected') : C.raised,
+                      paddingVertical: 0,
+                      borderRadius: r(6),
                       alignItems: 'center',
                       justifyContent: 'center',
                     }}
                   >
                     <Text
-                      style={{ ...captionTextStyle, color: live() ? C.accentText : C.secondary }}
+                      style={{
+                        ...caption(),
+                        color: live()
+                          ? theme().surfaces.group.foregrounds.accentText
+                          : theme().surfaces.group.foregrounds.secondary,
+                      }}
                     >
                       {live() ? tr('Hide') : tr('Preview')}
                     </Text>
@@ -167,90 +196,145 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
 
                 <If when={live() && platform.idiom !== 'terminal'}>
                   <Button
+                    emphasis="quiet"
+                    surface="group"
+                    size="sm"
                     accessibilityLabel={tr('Cycle embed height')}
                     onPress={() => heightIdx.set((heightIdx() + 1) % HEIGHTS.length)}
                     style={{
+                      minHeight: 0,
+                      paddingHorizontal: 0,
+                      paddingVertical: 0,
                       width: 24,
                       height: 24,
-                      borderRadius: radius(6),
+                      borderRadius: r(6),
                       alignItems: 'center',
                       justifyContent: 'center',
                     }}
                   >
-                    <Icon name="expand" size={12} color={C.secondary} />
+                    <Icon
+                      name="expand"
+                      size={12}
+                      color={theme().surfaces.group.foregrounds.secondary}
+                    />
                   </Button>
                 </If>
 
                 <If when={Boolean(callbacks?.quoteWeb)}>
                   <Button
+                    emphasis="quiet"
+                    surface="group"
+                    size="sm"
                     accessibilityLabel={tr('Quote webpage to Agent')}
                     onPress={() => callbacks?.quoteWeb?.({ url: url(), title: title() })}
                     style={{
+                      minHeight: 0,
                       height: 24,
                       paddingHorizontal: 7,
-                      borderRadius: radius(6),
+                      paddingVertical: 0,
+                      borderRadius: r(6),
                       alignItems: 'center',
                       justifyContent: 'center',
                     }}
                   >
-                    <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Quote')}</Text>
+                    <Text
+                      style={{ ...caption(), color: theme().surfaces.group.foregrounds.accentText }}
+                    >
+                      {tr('Quote')}
+                    </Text>
                   </Button>
                 </If>
 
                 <Button
+                  emphasis="quiet"
+                  surface="group"
+                  size="sm"
                   accessibilityLabel={tr('Edit web embed')}
                   onPress={openEdit}
                   style={{
+                    minHeight: 0,
+                    paddingHorizontal: 0,
+                    paddingVertical: 0,
                     width: 24,
                     height: 24,
-                    borderRadius: radius(6),
+                    borderRadius: r(6),
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
                 >
-                  <Icon name="edit" size={12} color={C.secondary} />
+                  <Icon
+                    name="edit"
+                    size={12}
+                    color={theme().surfaces.group.foregrounds.secondary}
+                  />
                 </Button>
 
                 <Button
+                  emphasis="quiet"
+                  surface="group"
+                  size="sm"
                   accessibilityLabel={tr('Copy URL')}
                   onPress={copyUrl}
                   style={{
+                    minHeight: 0,
+                    paddingHorizontal: 0,
+                    paddingVertical: 0,
                     width: 24,
                     height: 24,
-                    borderRadius: radius(6),
+                    borderRadius: r(6),
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
                 >
-                  <Icon name={copied() ? 'check' : 'copy'} size={12} color={C.secondary} />
+                  <Icon
+                    name={copied() ? 'check' : 'copy'}
+                    size={12}
+                    color={theme().surfaces.group.foregrounds.secondary}
+                  />
                 </Button>
 
                 <Button
+                  emphasis="quiet"
+                  surface="group"
+                  size="sm"
                   accessibilityLabel={tr('Open in browser')}
                   onPress={() => void openUrl(url())}
                   style={{
+                    minHeight: 0,
+                    paddingHorizontal: 0,
+                    paddingVertical: 0,
                     width: 24,
                     height: 24,
-                    borderRadius: radius(6),
+                    borderRadius: r(6),
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
                 >
-                  <Icon name="link" size={13} color={C.secondary} />
+                  <Icon
+                    name="link"
+                    size={13}
+                    color={theme().surfaces.group.foregrounds.secondary}
+                  />
                 </Button>
 
                 <Button
+                  emphasis="quiet"
+                  surface="group"
+                  size="sm"
                   accessibilityLabel={tr('Remove web embed')}
                   onPress={() => props.deleteNode()}
                   style={{
+                    minHeight: 0,
+                    paddingHorizontal: 0,
+                    paddingVertical: 0,
                     width: 24,
                     height: 24,
-                    borderRadius: radius(6),
+                    borderRadius: r(6),
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
                 >
-                  <Icon name="trash" size={13} color={C.muted} />
+                  <Icon name="trash" size={13} color={theme().surfaces.group.foregrounds.muted} />
                 </Button>
               </View>
               <If when={live() && platform.idiom !== 'terminal'}>
@@ -267,7 +351,7 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
             style={{ padding: 10, gap: 8 }}
           >
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <Icon name="globe" size={14} color={C.muted} />
+              <Icon name="globe" size={14} color={theme().surfaces.group.foregrounds.muted} />
               <Input
                 value={urlDraft()}
                 onChange={({ value }) => {
@@ -281,18 +365,25 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
                 placeholder="https://example.com"
                 autoFocus
                 style={{
-                  ...captionTextStyle,
+                  ...caption(),
                   flex: 1,
                   height: 28,
                   paddingHorizontal: 8,
-                  borderRadius: radius(6),
-                  backgroundColor: C.panel,
-                  color: C.text,
+                  borderRadius: r(6),
+                  backgroundColor: theme().surfaces.panel.background,
+                  color: theme().surfaces.panel.foregrounds.text,
                 }}
               />
             </View>
             <If when={urlError().length > 0}>
-              <Text style={{ ...captionTextStyle, color: C.danger }}>{urlError()}</Text>
+              <Text
+                style={{
+                  ...caption(),
+                  color: resolveSurfaceStatusForeground(theme(), 'group', 'danger'),
+                }}
+              >
+                {urlError()}
+              </Text>
             </If>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
               <Input
@@ -304,41 +395,54 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
                 }}
                 placeholder={tr('Optional title…')}
                 style={{
-                  ...captionTextStyle,
+                  ...caption(),
                   flex: 1,
                   height: 26,
                   paddingHorizontal: 8,
-                  borderRadius: radius(6),
-                  backgroundColor: C.panel,
-                  color: C.text,
+                  borderRadius: r(6),
+                  backgroundColor: theme().surfaces.panel.background,
+                  color: theme().surfaces.panel.foregrounds.text,
                 }}
               />
               <If when={Boolean(url())}>
                 <Button
+                  emphasis="quiet"
+                  surface="group"
+                  size="sm"
                   accessibilityLabel={tr('Cancel')}
                   onPress={() => editing.set(false)}
                   style={{
+                    minHeight: 0,
                     height: 26,
                     paddingHorizontal: 8,
-                    borderRadius: radius(6),
+                    paddingVertical: 0,
+                    borderRadius: r(6),
                     justifyContent: 'center',
                   }}
                 >
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Cancel')}</Text>
+                  <Text style={{ ...caption(), color: theme().surfaces.group.foregrounds.muted }}>
+                    {tr('Cancel')}
+                  </Text>
                 </Button>
               </If>
               <Button
+                emphasis="subtle"
+                surface="group"
+                size="sm"
                 accessibilityLabel={tr('Embed webpage')}
                 onPress={commitUrl}
                 style={{
+                  minHeight: 0,
                   height: 26,
                   paddingHorizontal: 10,
-                  borderRadius: radius(6),
-                  backgroundColor: C.raised,
+                  paddingVertical: 0,
+                  borderRadius: r(6),
                   justifyContent: 'center',
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Embed')}</Text>
+                <Text style={{ ...caption(), color: theme().surfaces.group.foregrounds.text }}>
+                  {tr('Embed')}
+                </Text>
               </Button>
             </View>
           </View>
