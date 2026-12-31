@@ -58,6 +58,14 @@ import {
   type OutgoingLinkItem,
   type TreeEdit,
 } from '../../../../../../plugins/application/notes/ui/NotesSidebar';
+import {
+  stableLinkChipKey,
+  type InlineNoteLinkSpan,
+} from '../../../../../../plugins/application/notes/ui/noteLinks';
+import {
+  NotesInlineLinkChip,
+  resolveNoteLinkChipLook,
+} from '../../../../../../plugins/application/notes/ui/NotesStageView';
 import { NotesTasksView } from '../../../../../../plugins/application/notes/ui/NotesTasksView';
 import { NotesToolCard } from '../../../../../../plugins/application/notes/ui/NotesToolCard';
 import type {
@@ -310,6 +318,44 @@ function initialPresetFromParams(): PresetMode {
   return 'light';
 }
 
+const SAMPLE_LINK_SPAN: InlineNoteLinkSpan = {
+  kind: 'wikilink',
+  syntax: 'wikilink',
+  from: 10,
+  to: 32,
+  raw: '[[design/sheet-recipe]]',
+  target: 'design/sheet-recipe',
+  label: 'Sheet Surface Recipe',
+};
+
+let inlineChipMountCount = 0;
+
+function InlineLinkChipShowcase(props: { resolved(): ResolvedTheme; onOpen(): void }) {
+  inlineChipMountCount += 1;
+  const mountsAtCreate = inlineChipMountCount;
+  const chipKey = stableLinkChipKey(SAMPLE_LINK_SPAN, 0, 'resolved:personal:design/sheet-recipe');
+  const look = () => resolveNoteLinkChipLook(props.resolved(), 'resolved');
+  return (
+    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+      <NotesInlineLinkChip
+        kind="resolved"
+        label="Open linked page Sheet Surface Recipe"
+        testID="notes-inline-link-chip-live"
+        onPress={props.onOpen}
+      />
+      <Text
+        testID="pr9-chip-probe"
+        style={{
+          fontSize: FONT_SIZES.caption,
+          color: props.resolved().surfaces.panel.foregrounds.muted,
+        }}
+      >
+        {`chipKey:${chipKey}|mounts:${mountsAtCreate}|icon:${look().iconColor}`}
+      </Text>
+    </View>
+  );
+}
+
 function Pr9Probes(props: { mode(): PresetMode; resolved(): ResolvedTheme }) {
   const editorStyles = () => buildNotesEditorStyles(false);
   const codeStyles = () => codeBlockStyles(props.resolved().surfaces.group.foregrounds.text, 8);
@@ -553,6 +599,10 @@ function Pr9MigrationHarness() {
             <View style={{ flex: 1, minHeight: 0, flexDirection: 'row' }}>
               <Scroll style={{ flex: 1, minWidth: 0 }} contentStyle={{ padding: 14, gap: 12 }}>
                 <Pr9Probes mode={mode} resolved={resolved} />
+                <InlineLinkChipShowcase
+                  resolved={resolved}
+                  onOpen={() => openedNoteCount.set(openedNoteCount() + 1)}
+                />
 
                 {/* Row 1: Real NotesBubbleMenu + Real Leaf Primitives + Web-NSH FileUploadButton */}
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 12 }}>

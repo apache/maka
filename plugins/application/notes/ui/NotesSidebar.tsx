@@ -49,6 +49,8 @@ import {
   resolveDividerColor,
   resolveFloatingSurfaceStyle,
   resolveMenuRowStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneForeground,
   resolveSurfaceStatusForeground,
   useResolvedTheme,
   type ResolvedTheme,
@@ -438,6 +440,14 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
   const borderCol = () => resolveDividerColor(theme(), { surface });
   const selectedQuietBtn = () =>
     resolveButtonRecipe(theme(), { emphasis: 'quiet', size: 'sm', surface, selected: true });
+  const selectedRowBg = () =>
+    resolveOpaqueLayer(surfStates().selected, theme().surfaces[surface].background);
+  const selectedHighPriorityFg = () =>
+    resolveReadableToneForeground(fg().accentText, selectedRowBg(), theme());
+  const selectedRowSecondaryFg = () =>
+    resolveReadableToneForeground(fg().secondary, selectedRowBg(), theme());
+  const selectedRowMutedFg = () =>
+    resolveReadableToneForeground(fg().muted, selectedRowBg(), theme());
   const filterState = signal<NoteFilterState>(DEFAULT_NOTE_FILTER_STATE);
   const filtersExpanded = signal(false);
   const showAllTags = signal(false);
@@ -1494,7 +1504,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                                   {
                                     fontSize: FONT_SIZES.caption,
                                     lineHeight: 16,
-                                    color: fg().secondary,
+                                    color: selected() ? selectedRowSecondaryFg() : fg().secondary,
                                     flexShrink: 0,
                                   },
                                   { numberOfLines: 1 },
@@ -1509,7 +1519,13 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                                   {
                                     fontSize: FONT_SIZES.caption,
                                     lineHeight: 16,
-                                    color: rowMeta().isHighPriority ? fg().accentText : fg().muted,
+                                    color: rowMeta().isHighPriority
+                                      ? selected()
+                                        ? selectedHighPriorityFg()
+                                        : fg().accentText
+                                      : selected()
+                                        ? selectedRowMutedFg()
+                                        : fg().muted,
                                     fontWeight: rowMeta().isHighPriority
                                       ? FONT_WEIGHTS.medium
                                       : FONT_WEIGHTS.regular,
@@ -1527,7 +1543,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                                   {
                                     fontSize: FONT_SIZES.caption,
                                     lineHeight: 16,
-                                    color: fg().muted,
+                                    color: selected() ? selectedRowMutedFg() : fg().muted,
                                     flex: 1,
                                     minWidth: 0,
                                   },

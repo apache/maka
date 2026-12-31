@@ -30,6 +30,8 @@ import {
   Tooltip,
   lookRadius,
   resolveButtonRecipe,
+  resolveOpaqueLayer,
+  resolveReadableToneForeground,
   resolveSurfaceStatusForeground,
   useResolvedTheme,
   type ResolvedTheme,
@@ -138,6 +140,17 @@ function smallBadgeStyle(theme: ResolvedTheme, selected = false) {
       : theme.surfaces.group.states.hover,
     justifyContent: 'center' as const,
   };
+}
+
+function smallBadgeForeground(theme: ResolvedTheme, selected = false): string {
+  const badgeBg = resolveOpaqueLayer(
+    selected ? theme.surfaces.group.states.selected : theme.surfaces.group.states.hover,
+    theme.surfaces.group.background,
+  );
+  const baseTone = selected
+    ? theme.surfaces.group.foregrounds.accentText
+    : theme.surfaces.group.foregrounds.secondary;
+  return resolveReadableToneForeground(baseTone, badgeBg, theme);
 }
 
 export function NotesTasksView(props: NotesTasksViewProps) {
@@ -467,7 +480,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                     style={{
                       ...caption(),
                       fontSize: 10,
-                      color: theme().surfaces.group.foregrounds.secondary,
+                      color: smallBadgeForeground(theme()),
                     }}
                   >
                     {priBadge()!}
@@ -580,10 +593,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                 style={{
                   ...caption(),
                   fontSize: 10,
-                  color:
-                    note().status === 'in-progress'
-                      ? theme().surfaces.group.foregrounds.accentText
-                      : theme().surfaces.group.foregrounds.secondary,
+                  color: smallBadgeForeground(theme(), note().status === 'in-progress'),
                 }}
               >
                 {formatNoteStatusLabel(note().status)}
@@ -595,7 +605,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                   style={{
                     ...caption(),
                     fontSize: 10,
-                    color: theme().surfaces.group.foregrounds.secondary,
+                    color: smallBadgeForeground(theme()),
                   }}
                 >
                   {priBadge()!}

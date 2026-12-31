@@ -639,7 +639,13 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                 />
               </Button>
 
-              <Text style={{ ...caption(), color: theme().surfaces.group.foregrounds.secondary }}>
+              <Text
+                style={{
+                  ...caption(),
+                  color: theme().surfaces.group.foregrounds.secondary,
+                  fontVariant: ['tabular-nums'],
+                }}
+              >
                 {duration() !== null
                   ? `${formatTimestamp(currentTime())} / ${formatTimestamp(duration()!)}`
                   : formatTimestamp(currentTime())}
@@ -718,7 +724,13 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                 }}
               >
                 <Icon name="pin" size={12} color={theme().surfaces.group.foregrounds.secondary} />
-                <Text style={{ ...caption(), color: theme().surfaces.group.foregrounds.secondary }}>
+                <Text
+                  style={{
+                    ...caption(),
+                    color: theme().surfaces.group.foregrounds.secondary,
+                    fontVariant: ['tabular-nums'],
+                  }}
+                >
                   @{formatTimestamp(currentTime())}
                 </Text>
               </Button>

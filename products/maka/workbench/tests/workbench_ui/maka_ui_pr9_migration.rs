@@ -222,3 +222,109 @@ fn pr9_wave5_migrated_surfaces_render_cleanly_in_terminal_idiom() {
         "NotesReviewBar Accept button must use 0 borderRadius in terminal idiom"
     );
 }
+
+#[test]
+fn pr9_wave5_inline_link_chip_updates_colors_live_on_theme_switch_without_remount() {
+    let mut app = start_pr9_migration_fixture(Idiom::Desktop);
+    app.wait_for("id:notes-inline-link-chip-live").unwrap();
+
+    let read_chip_probe = |app: &nsh_testing::Headless| -> (String, String, String) {
+        let raw = app
+            .screen()
+            .match_texts("id:pr9-chip-probe")
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let mut parts = raw.split('|');
+        let key = parts
+            .next()
+            .unwrap()
+            .strip_prefix("chipKey:")
+            .unwrap()
+            .to_string();
+        let mounts = parts
+            .next()
+            .unwrap()
+            .strip_prefix("mounts:")
+            .unwrap()
+            .to_string();
+        let icon = parts
+            .next()
+            .unwrap()
+            .strip_prefix("icon:")
+            .unwrap()
+            .to_string();
+        (key, mounts, icon)
+    };
+
+    let (light_key, light_mounts, light_icon) = read_chip_probe(&app);
+    let light_style = app
+        .screen()
+        .view_style("id:notes-inline-link-chip-live")
+        .unwrap()
+        .unwrap();
+    assert_eq!(light_mounts, "1", "chip should mount once initially");
+
+    // Switch to Dark theme: stableLinkChipKey and mount count stay identical while live colors update.
+    app.press("label:Dark").unwrap();
+    app.wait_for("text:theme:dark|dark:1|hc:0|term:0").unwrap();
+    let (dark_key, dark_mounts, dark_icon) = read_chip_probe(&app);
+    let dark_style = app
+        .screen()
+        .view_style("id:notes-inline-link-chip-live")
+        .unwrap()
+        .unwrap();
+    assert_eq!(dark_key, light_key, "stableLinkChipKey must stay unchanged");
+    assert_eq!(
+        dark_mounts, "1",
+        "chip must not remount across theme switches"
+    );
+    assert_ne!(
+        dark_style.background_color, light_style.background_color,
+        "inline link chip background_color must update live on Light -> Dark"
+    );
+    assert_ne!(
+        dark_style.border_colors, light_style.border_colors,
+        "inline link chip border_colors must update live on Light -> Dark"
+    );
+    assert_ne!(
+        dark_icon, light_icon,
+        "inline link chip icon color must update live on Light -> Dark"
+    );
+
+    // Switch to Paper Light (#101010 dark sidebar): stableLinkChipKey stays identical while colors & radii update.
+    app.press("label:Paper #101010").unwrap();
+    app.wait_for("text:theme:paper-mixed|dark:0|hc:0|term:0")
+        .unwrap();
+    let (paper_key, paper_mounts, paper_icon) = read_chip_probe(&app);
+    let paper_style = app
+        .screen()
+        .view_style("id:notes-inline-link-chip-live")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        paper_key, light_key,
+        "stableLinkChipKey must stay unchanged"
+    );
+    assert_eq!(
+        paper_mounts, "1",
+        "chip must not remount on Paper Light switch"
+    );
+    assert_ne!(
+        paper_style.background_color, dark_style.background_color,
+        "inline link chip background_color must update live on Dark -> Paper Light"
+    );
+    assert_ne!(
+        paper_style.border_colors, dark_style.border_colors,
+        "inline link chip border_colors must update live on Dark -> Paper Light"
+    );
+    assert_ne!(
+        paper_icon, dark_icon,
+        "inline link chip icon color must update live on Dark -> Paper Light"
+    );
+    assert_ne!(
+        paper_style.corner_radii, light_style.corner_radii,
+        "inline link chip borderRadius must update live for Paper look"
+    );
+}

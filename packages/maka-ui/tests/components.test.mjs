@@ -1146,5 +1146,88 @@ test('PR 9 Wave 5 contrast matrix holds across all 36 themes + Paper Light dark 
         );
       }
     }
+
+    // 6. R2 contrast regressions (all 40 themes including Paper Light #101010/#333333, Default Light, Paper Dark, Morandi Dark)
+    // 6a. NotesSidebar selected high-priority note metadata (canvas & floating)
+    for (const surface of ['canvas', 'floating']) {
+      const selectedRowBg = resolveOpaqueLayer(
+        theme.surfaces[surface].states.selected,
+        theme.surfaces[surface].background,
+      );
+      for (const role of ['accentText', 'secondary', 'muted']) {
+        const solvedFg = resolveReadableToneForeground(
+          theme.surfaces[surface].foregrounds[role],
+          selectedRowBg,
+          theme,
+        );
+        assert.ok(
+          contrast(solvedFg, selectedRowBg) >= minText,
+          `${label}: NotesSidebar selected ${surface} ${role} contrast below ${minText}`,
+        );
+      }
+    }
+
+    // 6b. NotesTasksView in-progress & priority smallBadge foregrounds over group selected/hover layers
+    for (const [isSelected, role] of [
+      [true, 'accentText'],
+      [false, 'secondary'],
+    ]) {
+      const badgeBg = resolveOpaqueLayer(
+        isSelected ? theme.surfaces.group.states.selected : theme.surfaces.group.states.hover,
+        theme.surfaces.group.background,
+      );
+      const badgeFg = resolveReadableToneForeground(
+        theme.surfaces.group.foregrounds[role],
+        badgeBg,
+        theme,
+      );
+      assert.ok(
+        contrast(badgeFg, badgeBg) >= minText,
+        `${label}: NotesTasksView smallBadge (selected=${isSelected}) contrast below ${minText}`,
+      );
+    }
+
+    // 6c. NotesBubbleMenu selected Slash/Wiki row title & subtitle over sheet selected row fill
+    const sheetSelectedBtn = resolveButtonRecipe(theme, {
+      emphasis: 'quiet',
+      size: 'sm',
+      surface: 'sheet',
+      selected: true,
+    });
+    const sheetSelectedRowBg = resolveOpaqueLayer(
+      sheetSelectedBtn.backgroundColor,
+      theme.surfaces.sheet.background,
+    );
+    for (const role of ['text', 'muted']) {
+      const solvedRowFg = resolveReadableToneForeground(
+        theme.surfaces.sheet.foregrounds[role],
+        sheetSelectedRowBg,
+        theme,
+      );
+      assert.ok(
+        contrast(solvedRowFg, sheetSelectedRowBg) >= minText,
+        `${label}: NotesBubbleMenu selected row ${role} contrast below ${minText}`,
+      );
+    }
+
+    // 6d. NotesReviewBar Discard button (quiet danger on group) across rest, hover, and press backgrounds
+    const discardBtn = resolveButtonRecipe(theme, {
+      emphasis: 'quiet',
+      tone: 'danger',
+      size: 'sm',
+      surface: 'group',
+    });
+    const groupBg = theme.surfaces.group.background;
+    for (const [stateName, layer] of [
+      ['rest', discardBtn.backgroundColor],
+      ['hover', discardBtn.hoverBackgroundColor],
+      ['press', discardBtn.pressBackgroundColor],
+    ]) {
+      const effectiveBg = resolveOpaqueLayer(layer, groupBg);
+      assert.ok(
+        contrast(discardBtn.foregroundColor, effectiveBg) >= minText,
+        `${label}: NotesReviewBar Discard ${stateName} contrast below ${minText}`,
+      );
+    }
   }
 });

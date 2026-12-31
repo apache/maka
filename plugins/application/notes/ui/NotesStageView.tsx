@@ -64,8 +64,11 @@ import {
   lookRadius,
   resolveButtonRecipe,
   resolveFloatingSurfaceStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneForeground,
   resolveSurfaceStatusForeground,
   useResolvedTheme,
+  type ResolvedTheme,
 } from '@maka-agent/ui';
 import { buildNotesEditorConfig, SLASH_ITEMS, type SlashItem } from './editorExtensions';
 import { buildNotesEditorStyles, NOTES_EDITOR_CLASSES } from './editorTheme';
@@ -200,6 +203,110 @@ function parentPathOf(path: WorkspacePath): WorkspacePath | null {
   } catch {
     return null;
   }
+}
+
+export type NoteLinkChipKind = 'resolved' | 'ambiguous' | 'missing';
+
+export interface NoteLinkChipLook {
+  readonly backgroundColor: string;
+  readonly borderColor: string;
+  readonly borderWidth: number;
+  readonly borderRadius: number;
+  readonly iconColor: string;
+}
+
+export function resolveNoteLinkChipLook(
+  theme: ResolvedTheme,
+  kind: NoteLinkChipKind,
+): NoteLinkChipLook {
+  const panelBg = theme.surfaces.panel.background;
+  const accent = theme.surfaces.panel.foregrounds.accentText;
+  const warn = resolveSurfaceStatusForeground(theme, 'panel', 'warning');
+  const borderRadius = theme.terminal ? 0 : lookRadius(theme.look, 4);
+  const borderWidth = theme.geometry.lineWidth;
+  if (kind === 'resolved') {
+    const backgroundColor = theme.states.selected;
+    const chipBg = resolveOpaqueLayer(backgroundColor, panelBg);
+    return {
+      backgroundColor,
+      borderColor: theme.dark ? `${accent}66` : theme.colors.line,
+      borderWidth,
+      borderRadius,
+      iconColor: resolveReadableToneForeground(accent, chipBg, theme),
+    };
+  }
+  if (kind === 'ambiguous') {
+    const backgroundColor = `${warn}24`;
+    const chipBg = resolveOpaqueLayer(backgroundColor, panelBg);
+    return {
+      backgroundColor,
+      borderColor: `${warn}66`,
+      borderWidth,
+      borderRadius,
+      iconColor: resolveReadableToneForeground(warn, chipBg, theme),
+    };
+  }
+  const backgroundColor = theme.surfaces.group.background;
+  const baseMissing = theme.dark
+    ? theme.surfaces.group.foregrounds.secondary
+    : theme.surfaces.group.foregrounds.muted;
+  return {
+    backgroundColor,
+    borderColor: theme.colors.lineSoft,
+    borderWidth,
+    borderRadius,
+    iconColor: resolveReadableToneForeground(baseMissing, backgroundColor, theme),
+  };
+}
+
+export function NotesInlineLinkChip(props: {
+  readonly kind: NoteLinkChipKind;
+  readonly canCreate?: boolean;
+  readonly label: string;
+  readonly testID?: string;
+  onPress(): void;
+}) {
+  const look = () => resolveNoteLinkChipLook(useResolvedTheme(), props.kind);
+  return (
+    <Button
+      emphasis="quiet"
+      surface="panel"
+      size="sm"
+      testID={props.testID}
+      accessibilityLabel={props.label}
+      tooltip={<Tooltip content={props.label} />}
+      onPress={props.onPress}
+      style={{
+        minHeight: 0,
+        paddingVertical: 0,
+        height: 16,
+        minWidth: 16,
+        paddingHorizontal: 4,
+        marginLeft: 3,
+        transform: [{ translateY: 2.5 }],
+        borderRadius: look().borderRadius,
+        backgroundColor: look().backgroundColor,
+        borderWidth: look().borderWidth,
+        borderColor: look().borderColor,
+        alignItems: 'center',
+        justifyContent: 'center',
+      }}
+    >
+      <Icon
+        name={
+          props.kind === 'resolved'
+            ? 'right'
+            : props.kind === 'ambiguous'
+              ? 'info'
+              : props.canCreate
+                ? 'plus'
+                : 'info'
+        }
+        size={10}
+        color={look().iconColor}
+      />
+    </Button>
+  );
 }
 
 export function NotesStageView(props: {
@@ -1383,13 +1490,6 @@ export function NotesStageView(props: {
         editor.setDecorations('notes-links', []);
         return;
       }
-      const chipBgResolved = t.states.selected;
-      const chipBorderResolved = dark ? `${accent}66` : t.colors.line;
-      const chipIconResolved = accent;
-      const chipBgAmbiguous = `${warn}24`;
-      const chipBorderAmbiguous = `${warn}66`;
-      const chipIconAmbiguous = warn;
-      const chipIconMissing = dark ? t.surfaces.panel.foregrounds.secondary : muted;
       const occurrenceCounts = new Map<string, number>();
       const decorations = spans.flatMap((span, idx) => {
         const res = resolutions[idx]!;
@@ -1434,60 +1534,13 @@ export function NotesStageView(props: {
           side: 1,
           spec: { key: chipKey },
           view: () => (
-            <Button
-              emphasis="quiet"
-              surface="panel"
-              size="sm"
+            <NotesInlineLinkChip
+              kind={res.kind}
+              canCreate={canCreate}
+              label={label}
               testID={`notes-inline-link-chip-${idx}`}
-              accessibilityLabel={label}
-              tooltip={<Tooltip content={label} />}
               onPress={() => activateInlineNoteLink(span)}
-              style={{
-                minHeight: 0,
-                paddingVertical: 0,
-                height: 16,
-                minWidth: 16,
-                paddingHorizontal: 4,
-                marginLeft: 3,
-                transform: [{ translateY: 2.5 }],
-                borderRadius: t.terminal ? 0 : lookRadius(t.look, 4),
-                backgroundColor:
-                  res.kind === 'resolved'
-                    ? chipBgResolved
-                    : res.kind === 'ambiguous'
-                      ? chipBgAmbiguous
-                      : t.surfaces.group.background,
-                borderWidth: t.geometry.lineWidth,
-                borderColor:
-                  res.kind === 'resolved'
-                    ? chipBorderResolved
-                    : res.kind === 'ambiguous'
-                      ? chipBorderAmbiguous
-                      : t.colors.lineSoft,
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}
-            >
-              <Icon
-                name={
-                  res.kind === 'resolved'
-                    ? 'right'
-                    : res.kind === 'ambiguous'
-                      ? 'info'
-                      : canCreate
-                        ? 'plus'
-                        : 'info'
-                }
-                size={10}
-                color={
-                  res.kind === 'resolved'
-                    ? chipIconResolved
-                    : res.kind === 'ambiguous'
-                      ? chipIconAmbiguous
-                      : chipIconMissing
-                }
-              />
-            </Button>
+            />
           ),
         });
         return entries;
@@ -4335,7 +4388,13 @@ export function NotesStageView(props: {
                   color: pFg().text,
                 }}
               />
-              <Text style={{ ...caption(), color: gFg().muted }}>
+              <Text
+                style={{
+                  ...caption(),
+                  color: gFg().muted,
+                  fontVariant: ['tabular-nums'],
+                }}
+              >
                 {findMatches().length > 0
                   ? `${findIndex() + 1} / ${findMatches().length}`
                   : findQuery().trim()

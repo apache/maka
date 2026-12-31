@@ -28,6 +28,8 @@ import {
   Tooltip,
   lookRadius,
   resolveButtonRecipe,
+  resolveOpaqueLayer,
+  resolveReadableToneForeground,
   resolveSheetStyle,
   resolveSurfaceStatusForeground,
   useResolvedTheme,
@@ -126,6 +128,12 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
       surface: 'sheet',
       selected: true,
     });
+  const selectedRowBg = () =>
+    resolveOpaqueLayer(selectedQuietBtn().backgroundColor, theme().surfaces.sheet.background);
+  const selectedRowTitleFg = () =>
+    resolveReadableToneForeground(fg().text, selectedRowBg(), theme());
+  const selectedRowSubtitleFg = () =>
+    resolveReadableToneForeground(fg().muted, selectedRowBg(), theme());
 
   if (props.slashQuery() !== null && props.slashItems().length > 0) {
     return (
@@ -169,13 +177,21 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
                   <Text
                     style={{
                       ...caption(),
-                      color: fg().text,
+                      color: idx() === props.slashIndex() ? selectedRowTitleFg() : fg().text,
                       fontWeight: FONT_WEIGHTS.medium,
                     }}
                   >
                     {tr(item().label)}
                   </Text>
-                  <Text style={[{ ...caption(), color: fg().muted }, { numberOfLines: 1 }]}>
+                  <Text
+                    style={[
+                      {
+                        ...caption(),
+                        color: idx() === props.slashIndex() ? selectedRowSubtitleFg() : fg().muted,
+                      },
+                      { numberOfLines: 1 },
+                    ]}
+                  >
                     {tr(item().detail)}
                   </Text>
                 </View>
@@ -228,13 +244,25 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
                 <View style={{ flex: 1, minWidth: 0 }}>
                   <Text
                     style={[
-                      { ...caption(), color: fg().text, fontWeight: FONT_WEIGHTS.medium },
+                      {
+                        ...caption(),
+                        color: idx() === props.wikiIndex() ? selectedRowTitleFg() : fg().text,
+                        fontWeight: FONT_WEIGHTS.medium,
+                      },
                       { numberOfLines: 1 },
                     ]}
                   >
                     {item().title}
                   </Text>
-                  <Text style={[{ ...caption(), color: fg().muted }, { numberOfLines: 1 }]}>
+                  <Text
+                    style={[
+                      {
+                        ...caption(),
+                        color: idx() === props.wikiIndex() ? selectedRowSubtitleFg() : fg().muted,
+                      },
+                      { numberOfLines: 1 },
+                    ]}
+                  >
                     {item().subtitle}
                   </Text>
                 </View>

@@ -27,7 +27,6 @@ import {
   FONT_WEIGHTS,
   lookRadius,
   resolveButtonRecipe,
-  resolveSurfaceStatusForeground,
   useResolvedTheme,
 } from '@maka-agent/ui';
 import type { NoteDiffHunk } from './noteDiff';
@@ -75,6 +74,14 @@ export function NotesReviewBar(props: NotesReviewBarProps) {
       surface: 'group',
       disabled: props.busy?.() ?? false,
     });
+  const discardBtn = () =>
+    resolveButtonRecipe(theme(), {
+      emphasis: 'quiet',
+      tone: 'danger',
+      size: 'sm',
+      surface: 'group',
+      disabled: props.busy?.() ?? false,
+    });
 
   return (
     <View
@@ -100,6 +107,7 @@ export function NotesReviewBar(props: NotesReviewBarProps) {
             ...caption(),
             color: theme().surfaces.group.foregrounds.text,
             fontWeight: FONT_WEIGHTS.medium,
+            fontVariant: ['tabular-nums'],
           }}
         >
           {`${tr('Review')} · ${Math.min(props.activeIndex() + 1, props.hunks().length)}/${props.hunks().length} (+${totals().added} / -${totals().removed})`}
@@ -258,7 +266,7 @@ export function NotesReviewBar(props: NotesReviewBarProps) {
             <Text
               style={{
                 ...caption(),
-                color: resolveSurfaceStatusForeground(theme(), 'group', 'danger'),
+                color: discardBtn().foregroundColor,
               }}
             >
               {tr('Discard')}
