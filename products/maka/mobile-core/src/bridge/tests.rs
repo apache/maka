@@ -81,23 +81,15 @@ async fn directory_fixture(
         status,
         directory,
         200,
-        bridge.dispatch(method, input),
+        // Keep the large dispatch future out of nested fixture and join! frames.
+        Box::pin(bridge.dispatch(method, input)),
+        async {},
     )
     .await
     .unwrap()
 }
 
 async fn with_directory<T>(
-    listener: &TcpListener,
-    status: u16,
-    directory: &Value,
-    health_status: u16,
-    call: impl Future<Output = T>,
-) -> T {
-    with_directory_hook(listener, status, directory, health_status, call, async {}).await
-}
-
-async fn with_directory_hook<T>(
     listener: &TcpListener,
     status: u16,
     directory: &Value,
@@ -1668,6 +1660,7 @@ async fn dictation_checks_live_directory_grants_even_when_health_is_down() {
             directory,
             500,
             bridge.verify_dictation(&root, generation, "deepseek", 7),
+            async {},
         )
         .await
     };
@@ -2527,6 +2520,7 @@ async fn diagnostics_separate_health_failure_and_first_directory_recovery_withou
                 "ios.refreshServer",
                 json!({"generation":joined["server"]["generation"]}),
             ),
+            async {},
         )
         .await
         .unwrap();
@@ -2814,7 +2808,7 @@ async fn diagnostics_directory_reset_keeps_request_but_severs_old_dial_parent() 
                 _ => {}
             }
         };
-        let ready = with_directory_hook(&listener, 200, &directory, 200, refresh, switch)
+        let ready = with_directory(&listener, 200, &directory, 200, refresh, switch)
             .await
             .unwrap();
         assert_eq!(ready["server"]["sync"], "ready");
