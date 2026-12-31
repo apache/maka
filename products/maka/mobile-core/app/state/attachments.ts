@@ -593,6 +593,7 @@ export function createAttachmentComposer(
         return;
       }
       if (code === 'memory') return showToast(memoryIssue());
+      if (code === 'too_large') return showToast(tr('A file exceeds 16 MiB. No files were added.'));
       if (code === 'SCAN_TOO_LARGE') {
         showToast(tr('Scan up to 10 pages and 16 MiB at a time.'));
         return;
