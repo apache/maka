@@ -78,7 +78,7 @@ pub const BUILTIN_LOCAL_MODELS: &[BuiltinLocalModelEntry] = &[
     BuiltinLocalModelEntry {
         id: QWEN3_0_6B_MODEL_ID,
         display_name: "Qwen3 0.6B (Fast)",
-        description: "Ultra-fast Apache-2.0 local Q4_K_M model ideal for offline dictation polishing and lightweight tasks.",
+        description: "Ultra-fast local Q4_K_M model ideal for offline dictation polishing and lightweight tasks.",
         tier: "fast",
         version: "qwen3-0.6b-q4km-50968a44",
         license: "Apache-2.0",
@@ -92,7 +92,7 @@ pub const BUILTIN_LOCAL_MODELS: &[BuiltinLocalModelEntry] = &[
     BuiltinLocalModelEntry {
         id: QWEN3_1_7B_MODEL_ID,
         display_name: "Qwen3 1.7B (Balanced)",
-        description: "Balanced Apache-2.0 local Q4_K_M model for higher-quality offline polishing and general chat.",
+        description: "Balanced local Q4_K_M model for higher-quality offline polishing and general chat.",
         tier: "balanced",
         version: "qwen3-1.7b-q4km-d7f544ee",
         license: "Apache-2.0",
@@ -106,7 +106,7 @@ pub const BUILTIN_LOCAL_MODELS: &[BuiltinLocalModelEntry] = &[
     BuiltinLocalModelEntry {
         id: QWEN3_4B_MODEL_ID,
         display_name: "Qwen3 4B (Quality)",
-        description: "High-accuracy Apache-2.0 local Q4_K_M model for offline Q&A, private summarization, and complex dictation polishing.",
+        description: "High-accuracy local Q4_K_M model for offline Q&A, private summarization, and complex dictation polishing.",
         tier: "quality",
         version: "qwen3-4b-q4km-22c9fc8a",
         license: "Apache-2.0",

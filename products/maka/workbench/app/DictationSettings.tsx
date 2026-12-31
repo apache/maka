@@ -1251,7 +1251,7 @@ export function DictationSettings(props: {
                 </If>
 
                 <SettingsRow
-                  label={tr('Whisper Base (INT8 · MIT)')}
+                  label={tr('Whisper Base (INT8)')}
                   description={joinMeta(
                     whisperGroup().state === 'not_installed'
                       ? tr('Multilingual on-device recognition (~153 MB).')
@@ -1335,7 +1335,7 @@ export function DictationSettings(props: {
                 />
 
                 <SettingsRow
-                  label={tr('Whisper Small (INT8 · MIT)')}
+                  label={tr('Whisper Small (INT8)')}
                   description={joinMeta(
                     whisperSmallGroup().state === 'not_installed'
                       ? tr('Balanced high-quality multilingual on-device recognition (~358 MB).')
@@ -1427,7 +1427,7 @@ export function DictationSettings(props: {
 
                 <If when={qwen3Supported()}>
                   <SettingsRow
-                    label={tr('Qwen3-ASR 0.6B (Q8_0 · Apache-2.0)')}
+                    label={tr('Qwen3-ASR 0.6B (Q8_0)')}
                     description={joinMeta(
                       tr(
                         qwen3AssetDescriptionKey(
