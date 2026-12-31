@@ -506,12 +506,12 @@ export function createRoomWorkspace(options: {
   const createWorkspaceChanged = signal(false);
   const createSaving = signal(false);
   const createDraft = signal<RoomCreateDraft | null>(null);
-  const refreshInstalledSpaces = async (): Promise<
-    { spaces: InstalledRoomSpaceOption[] } | { error: string }
-  > => {
+  const refreshInstalledSpaces = async (
+    generation: number,
+  ): Promise<{ spaces: InstalledRoomSpaceOption[] } | { error: string }> => {
     try {
       const spaces = await loadInstalledRoomSpaces(host);
-      if (alive) installedRoomSpaces.set(spaces);
+      if (alive && generation === navigation) installedRoomSpaces.set(spaces);
       return { spaces };
     } catch (reason) {
       return { error: reasonText(reason) };
@@ -758,8 +758,7 @@ export function createRoomWorkspace(options: {
 
   let joinedRevision = 0;
   const joinedLoading = signal(false);
-  const refreshJoined = async () => {
-    const revision = ++joinedRevision;
+  const refreshJoined = async (revision: number) => {
     joinedLoading.set(true);
     try {
       const { rooms } = await host.query('agent', 'joinedRooms', {});
@@ -774,8 +773,9 @@ export function createRoomWorkspace(options: {
     }
   };
   const loadJoined = () => {
-    void refreshJoined().catch((reason) => {
-      if (alive) joinedError.set(reasonText(reason));
+    const revision = ++joinedRevision;
+    void refreshJoined(revision).catch((reason) => {
+      if (alive && revision === joinedRevision) joinedError.set(reasonText(reason));
     });
   };
   effect(() => {
@@ -809,7 +809,7 @@ export function createRoomWorkspace(options: {
     const generation = ++navigation;
     try {
       if (id && qualifiedRoomSession(id)) {
-        if (!joined().has(id)) await refreshJoined();
+        if (!joined().has(id)) await refreshJoined(++joinedRevision);
         if (!joined().has(id)) return false;
       } else if (id && !known().has(id) && !knownMeta().has(id)) await resolveNames([id]);
       if (!alive || generation !== navigation) return false;
@@ -896,7 +896,7 @@ export function createRoomWorkspace(options: {
     const generation = ++navigation;
     options.closeNavigation();
     error.set('');
-    const loadedSpaces = await refreshInstalledSpaces();
+    const loadedSpaces = await refreshInstalledSpaces(generation);
     if (!alive || generation !== navigation) return;
     const spaces = 'spaces' in loadedSpaces ? loadedSpaces.spaces : null;
     if ('error' in loadedSpaces) error.set(loadedSpaces.error);
