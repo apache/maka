@@ -313,6 +313,10 @@ pub(crate) enum UserTranscriptState {
         turn_id: u64,
         fact_id: FactId,
     },
+    TypedReady {
+        fact_id: FactId,
+        dropped_watermark: u64,
+    },
     Failed {
         turn_id: u64,
         error: SidecarAsrError,
@@ -346,6 +350,17 @@ impl UserTranscriptTracker {
         };
     }
 
+    pub(crate) fn note_typed_user_text(&mut self, sealed: Option<FactId>, dropped_watermark: u64) {
+        // Typed text must never advance latest_turn_id, so subsequent sidecar speech turns
+        // starting at turn_id=1 (or continuing monotonically) are never rejected as stale.
+        if let Some(fact_id) = sealed {
+            self.state = UserTranscriptState::TypedReady {
+                fact_id,
+                dropped_watermark,
+            };
+        }
+    }
+
     pub(crate) fn note_speech_started(&mut self, turn_id: u64, occurred_at: UnixMillis) {
         if self.latest_turn_id.is_some_and(|latest| turn_id < latest) {
             return;
@@ -361,9 +376,20 @@ impl UserTranscriptTracker {
         self.latest_turn_id
     }
 
+    fn speech_turn_supersedes_current(&self, turn_id: u64) -> bool {
+        match self.latest_turn_id {
+            None => true,
+            Some(latest) if turn_id > latest => true,
+            Some(latest) if turn_id == latest => {
+                !matches!(self.state, UserTranscriptState::TypedReady { .. })
+            }
+            Some(_) => false,
+        }
+    }
+
     pub(crate) fn note_speech_audio(&mut self, turn_id: u64) -> Option<UnixMillis> {
         let Some(occurred_at) = self.started_at_by_turn.remove(&turn_id) else {
-            if self.latest_turn_id.is_none_or(|latest| turn_id >= latest) {
+            if self.speech_turn_supersedes_current(turn_id) {
                 self.latest_turn_id = Some(turn_id);
                 self.state = UserTranscriptState::Failed {
                     turn_id,
@@ -374,7 +400,7 @@ impl UserTranscriptTracker {
             }
             return None;
         };
-        if self.latest_turn_id.is_none_or(|latest| turn_id >= latest) {
+        if self.speech_turn_supersedes_current(turn_id) {
             self.latest_turn_id = Some(turn_id);
             self.state = UserTranscriptState::InFlight { turn_id };
         }
@@ -383,7 +409,7 @@ impl UserTranscriptTracker {
 
     pub(crate) fn note_speech_failed(&mut self, turn_id: u64, reason: String) {
         self.started_at_by_turn.remove(&turn_id);
-        if self.latest_turn_id.is_none_or(|latest| turn_id >= latest) {
+        if self.speech_turn_supersedes_current(turn_id) {
             self.latest_turn_id = Some(turn_id);
             self.state = UserTranscriptState::Failed {
                 turn_id,
@@ -397,7 +423,9 @@ impl UserTranscriptTracker {
         turn_id: u64,
         result: Result<Option<FactId>, SidecarAsrError>,
     ) {
-        if self.latest_turn_id != Some(turn_id) {
+        if self.latest_turn_id != Some(turn_id)
+            || matches!(self.state, UserTranscriptState::TypedReady { .. })
+        {
             return;
         }
         self.state = match result {
@@ -722,22 +750,38 @@ pub(crate) async fn resolve_voice_choice_evidence(
     tracker: &mut UserTranscriptTracker,
     sidecar: &mut Option<SidecarDriver>,
 ) -> Result<FactId, VoiceChoiceEvidenceError> {
-    if let Some(driver) = sidecar.as_mut() {
+    let dropped = if let Some(driver) = sidecar.as_mut() {
         driver.drain_ready(call, request, tracker).await;
-        let dropped = driver.dropped_turn();
-        if dropped > 0
-            && tracker
-                .latest_turn_id()
-                .is_none_or(|latest| dropped >= latest)
-        {
+        driver.dropped_turn()
+    } else {
+        0
+    };
+    if let UserTranscriptState::TypedReady {
+        fact_id,
+        dropped_watermark,
+    } = tracker.state()
+    {
+        if dropped > *dropped_watermark {
             return Err(VoiceChoiceEvidenceError::SidecarAsrFailed(
                 "Sidecar voice transcription queue overflowed while capturing the latest user utterance."
                     .into(),
             ));
         }
+        return Ok(*fact_id);
+    }
+    if dropped > 0
+        && tracker
+            .latest_turn_id()
+            .is_none_or(|latest| dropped >= latest)
+    {
+        return Err(VoiceChoiceEvidenceError::SidecarAsrFailed(
+            "Sidecar voice transcription queue overflowed while capturing the latest user utterance."
+                .into(),
+        ));
     }
     let waiting_turn_id = match tracker.state() {
         UserTranscriptState::Ready { fact_id, .. } => return Ok(*fact_id),
+        UserTranscriptState::TypedReady { fact_id, .. } => return Ok(*fact_id),
         UserTranscriptState::Idle => return Err(VoiceChoiceEvidenceError::MissingUserUtterance),
         UserTranscriptState::Failed { error, .. } => return Err(error.to_evidence_error()),
         UserTranscriptState::InFlight { turn_id } => *turn_id,
@@ -763,7 +807,7 @@ pub(crate) async fn resolve_voice_choice_evidence(
             UserTranscriptState::Ready { turn_id, fact_id } if *turn_id == waiting_turn_id => {
                 return Ok(*fact_id);
             }
-            UserTranscriptState::Ready { .. } => {
+            UserTranscriptState::Ready { .. } | UserTranscriptState::TypedReady { .. } => {
                 return Err(VoiceChoiceEvidenceError::SupersededByNewUtterance);
             }
             UserTranscriptState::InFlight { turn_id } if *turn_id != waiting_turn_id => {
@@ -1020,5 +1064,72 @@ mod tests {
             assert!(parsed["action"].as_str().is_some_and(|s| s.contains("UI")));
             assert_eq!(parsed["retryable"], false);
         }
+    }
+
+    #[test]
+    fn typed_text_interleaved_with_sidecar_speech_preserves_turn_ids_and_evidence() {
+        let mut tracker = UserTranscriptTracker::default();
+        let typed_1 = fact_id("speech", "call:User:typed:0");
+        let speech_1 = fact_id("speech", "call:User:sidecar:1");
+        let typed_2 = fact_id("speech", "call:User:typed:1");
+        let speech_2 = fact_id("speech", "call:User:sidecar:2");
+
+        // 1. Typing before any sidecar speech must NOT advance latest_turn_id.
+        tracker.note_typed_user_text(Some(typed_1), 0);
+        assert_eq!(tracker.latest_turn_id(), None);
+        assert_eq!(
+            tracker.state(),
+            &UserTranscriptState::TypedReady {
+                fact_id: typed_1,
+                dropped_watermark: 0,
+            }
+        );
+
+        // 2. Subsequent sidecar speech turn 1 is accepted (not rejected as stale).
+        tracker.note_speech_started(1, UnixMillis(1000));
+        assert_eq!(tracker.latest_turn_id(), Some(1));
+        assert_eq!(
+            tracker.state(),
+            &UserTranscriptState::InFlight { turn_id: 1 }
+        );
+        assert_eq!(tracker.note_speech_audio(1), Some(UnixMillis(1000)));
+
+        // 3. User types while turn 1 ASR is still in flight; latest_turn_id stays Some(1).
+        tracker.note_typed_user_text(Some(typed_2), 0);
+        assert_eq!(tracker.latest_turn_id(), Some(1));
+        assert_eq!(
+            tracker.state(),
+            &UserTranscriptState::TypedReady {
+                fact_id: typed_2,
+                dropped_watermark: 0,
+            }
+        );
+
+        // 4. Late completion for earlier speech turn 1 must NOT clobber newer typed_2 evidence.
+        tracker.apply_sidecar_result(1, Ok(Some(speech_1)));
+        assert_eq!(
+            tracker.state(),
+            &UserTranscriptState::TypedReady {
+                fact_id: typed_2,
+                dropped_watermark: 0,
+            }
+        );
+
+        // 5. Next sidecar speech turn 2 cleanly supersedes typed_2.
+        tracker.note_speech_started(2, UnixMillis(2000));
+        assert_eq!(tracker.latest_turn_id(), Some(2));
+        assert_eq!(
+            tracker.state(),
+            &UserTranscriptState::InFlight { turn_id: 2 }
+        );
+        assert_eq!(tracker.note_speech_audio(2), Some(UnixMillis(2000)));
+        tracker.apply_sidecar_result(2, Ok(Some(speech_2)));
+        assert_eq!(
+            tracker.state(),
+            &UserTranscriptState::Ready {
+                turn_id: 2,
+                fact_id: speech_2,
+            }
+        );
     }
 }

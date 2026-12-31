@@ -522,3 +522,22 @@ test('cancelling a pending save clears only its own committed revision before re
     assert.equal(reopened.text, outcome === 'saved' ? '' : 'another draft', outcome);
   }
 });
+
+test('createRelayInput binds call and quick editor targets independently', () => {
+  let current = null;
+  const input = createRelayInput(
+    () => current,
+    (next) => {
+      current = next;
+    },
+  );
+  input.edit('call');
+  assert.deepEqual(current, { kind: 'call' });
+  // Opening quick while call editor is active does not overwrite the bound target.
+  input.edit('quick');
+  assert.deepEqual(current, { kind: 'call' });
+  input.release();
+  assert.equal(current, null);
+  input.edit('quick');
+  assert.deepEqual(current, { kind: 'quick' });
+});

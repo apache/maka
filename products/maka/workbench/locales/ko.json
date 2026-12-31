@@ -5487,6 +5487,8 @@
   "Toggle live call": "통화 전환",
   "Start live call": "통화 시작",
   "End live call": "통화 종료",
+  "Type in live call": "통화 중 입력",
+  "Message live call": "통화 중 메시지 보내기",
   "Listening": "듣는 중",
   "Speaking": "말하는 중",
   "Mute microphone": "마이크 음소거",

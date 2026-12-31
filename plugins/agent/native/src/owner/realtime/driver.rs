@@ -33,6 +33,11 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 const MAX_ACTION_RECEIPTS: usize = 16;
 
+pub(crate) struct TypedText {
+    pub(crate) text: String,
+    pub(crate) reply: oneshot::Sender<Result<(), String>>,
+}
+
 #[derive(Default)]
 pub(super) struct Updates {
     through: u64,
@@ -354,6 +359,7 @@ pub(crate) async fn drive(
     request: &NativeRequest,
     mut events: mpsc::Receiver<Event>,
     mut continuity: mpsc::Receiver<ContinuityRequest>,
+    mut typed: Option<mpsc::Receiver<TypedText>>,
     input: mpsc::Sender<Input>,
     mut interrupt: watch::Receiver<u64>,
     mut epoch_started: UnixMillis,
@@ -362,6 +368,7 @@ pub(crate) async fn drive(
 ) -> Result<(), String> {
     let mut tracker = sidecar_asr::UserTranscriptTracker::default();
     let mut sidecar = sidecar.map(sidecar_asr::SidecarDriver::new);
+    let mut typed_no: u64 = 0;
     let mut delivery = Ok(());
     let mut receipts: VecDeque<ActionReceipt> = VecDeque::with_capacity(MAX_ACTION_RECEIPTS);
     let mut drained_ready = false;
@@ -452,6 +459,42 @@ pub(crate) async fn drive(
                     continue;
                 }
             },
+            next = async { typed.as_mut().expect("typed receiver").recv().await }, if typed.is_some() && !events.is_closed() && !input.is_closed() => {
+                let Some(TypedText { text, reply }) = next else {
+                    typed = None;
+                    continue;
+                };
+                let result = async {
+                    let fact = fact_id(
+                        "speech",
+                        &format!(
+                            "{}:{:?}:typed:{typed_no}",
+                            call.execution.run_id,
+                            CallSpeaker::User
+                        ),
+                    );
+                    typed_no += 1;
+                    let sealed = call
+                        .finalize_at(
+                            fact,
+                            None,
+                            FinalSpeech::User {
+                                text: text.clone(),
+                                backchannel: false,
+                            },
+                            false,
+                        )
+                        .await?;
+                    let dropped = sidecar
+                        .as_ref()
+                        .map_or(0, sidecar_asr::SidecarDriver::dropped_turn);
+                    tracker.note_typed_user_text(sealed, dropped);
+                    append_context(&input, Context::UserText(text)).await
+                }
+                .await;
+                let _ = reply.send(result);
+                continue;
+            }
             result = changes.changed(), if background => {
                 result.map_err(failure)?;
                 let mut text = String::new();

@@ -5487,6 +5487,8 @@
   "Toggle live call": "通話の切り替え",
   "Start live call": "通話を開始",
   "End live call": "通話を終了",
+  "Type in live call": "通話中に入力",
+  "Message live call": "通話にメッセージを送信",
   "Listening": "聞き取り中",
   "Speaking": "発話中",
   "Mute microphone": "マイクをミュート",

@@ -92,7 +92,7 @@ export function desktopGlass(active: boolean) {
 
 function CallStatus() {
   const phase = computed(() => (live.muted() ? 'muted' : live.state().phase));
-  const caption = computed(() => (live.muted() ? '' : live.state().caption));
+  const caption = computed(() => live.state().caption);
   const label = () => {
     switch (phase()) {
       case 'muted':
@@ -196,10 +196,17 @@ function CallButton(props: { label: string; icon: IconName; disabled?: boolean; 
   );
 }
 
-function CallControls() {
+function CallControls(props: { onType?: (() => void) | undefined }) {
   const calling = () => live.session() === 'call';
   const caps = capabilities();
   const sharing = computed(() => live.state().screen);
+  const showType = computed(
+    () =>
+      calling() &&
+      !!props.onType &&
+      (live.state().userText ||
+        (live.state().phase === 'connecting' && caps[live.preferences().backend].userText)),
+  );
   return (
     <View focusable={false} style={{ flexDirection: 'row', gap: 4 }}>
       <If when={calling()}>
@@ -215,6 +222,14 @@ function CallControls() {
             icon={sharing() ? 'eye' : 'eyeOff'}
             disabled={live.state().phase === 'connecting'}
             onPress={() => live.change({ screen: !sharing() })}
+          />
+        </If>
+        <If when={showType()}>
+          <CallButton
+            label={tr('Type in live call')}
+            icon="keyboard"
+            disabled={live.state().phase === 'connecting' || !live.state().userText}
+            onPress={() => props.onType?.()}
           />
         </If>
       </If>
@@ -235,6 +250,7 @@ export function DesktopCapsule(props: {
   progress: number;
   notice: object | null;
   toggle?: (() => void) | undefined;
+  onType?: (() => void) | undefined;
   hide?: (() => void) | undefined;
   onContextMenu?: (() => void) | undefined;
   open(): void;
@@ -311,7 +327,7 @@ export function DesktopCapsule(props: {
       </If>
       <View focusable={false} style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
         <If when={live.preferences().enabled || calling()}>
-          <CallControls />
+          <CallControls onType={props.onType} />
         </If>
         <If when={props.toggle && props.progress > 0.35}>
           <Button

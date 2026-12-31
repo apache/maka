@@ -5487,6 +5487,8 @@
   "Toggle live call": "Alternar llamada",
   "Start live call": "Iniciar llamada",
   "End live call": "Finalizar llamada",
+  "Type in live call": "Escribir en la llamada",
+  "Message live call": "Enviar mensaje en la llamada",
   "Listening": "Escuchando",
   "Speaking": "Hablando",
   "Mute microphone": "Silenciar micrófono",

@@ -170,15 +170,15 @@ test('all nine positions and normalized points use the foreground work area and 
   let seq = 0;
   for (const [destination, x, y] of [
     ['top_left', 16, 16],
-    ['top_center', 584, 16],
-    ['top_right', 1152, 16],
+    ['top_center', 568, 16],
+    ['top_right', 1120, 16],
     ['left', 16, 422],
-    ['center', 584, 422],
-    ['right', 1152, 422],
+    ['center', 568, 422],
+    ['right', 1120, 422],
     ['bottom_left', 16, 828],
-    ['bottom_center', 584, 828],
-    ['bottom_right', 1152, 828],
-    [{ x: 0.3, y: 0.75 }, 284, 647],
+    ['bottom_center', 568, 828],
+    ['bottom_right', 1120, 828],
+    [{ x: 0.3, y: 0.75 }, 268, 647],
     [{ x: 0, y: 1 }, 16, 828],
   ]) {
     await move({

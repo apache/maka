@@ -316,6 +316,7 @@ async fn protocol_native_user_transcript_skips_sidecar_and_allows_voice_choices(
         &request,
         events_rx,
         mpsc::channel(1).1,
+        None,
         input_tx,
         watch::channel(0).1,
         spoken_at,
@@ -419,6 +420,7 @@ async fn minicpm_with_asr_waits_for_inflight_transcript_and_binds_current_uttera
             &request,
             events_rx,
             mpsc::channel(1).1,
+            None,
             input_tx,
             watch::channel(0).1,
             UnixMillis(shown_at),
@@ -561,6 +563,7 @@ async fn new_user_turn_clears_old_evidence_and_never_reuses_previous_utterance_i
             &request,
             events_rx,
             mpsc::channel(1).1,
+            None,
             input_tx,
             watch::channel(0).1,
             UnixMillis(shown_at),
@@ -717,6 +720,7 @@ async fn sidecar_asr_error_timeout_and_empty_keep_call_alive_with_actionable_ax(
             &request,
             events_rx,
             mpsc::channel(1).1,
+            None,
             input_tx,
             watch::channel(0).1,
             UnixMillis(shown_at),
@@ -982,6 +986,7 @@ async fn waiting_for_turn_1_rejects_old_choice_when_turn_2_preempts_and_finishes
             &request,
             events_rx,
             mpsc::channel(1).1,
+            None,
             input_tx,
             watch::channel(0).1,
             UnixMillis(shown_at),
@@ -1116,6 +1121,7 @@ async fn missing_start_dropped_turn_and_closed_channel_fail_safely_without_reusi
             &request,
             events_rx,
             mpsc::channel(1).1,
+            None,
             input_tx,
             watch::channel(0).1,
             UnixMillis(shown_at),
@@ -1238,5 +1244,262 @@ async fn missing_start_dropped_turn_and_closed_channel_fail_safely_without_reusi
 
     drop(events_tx);
     drive.await.unwrap().unwrap();
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn sidecar_speech_and_typed_text_interleave_preserves_evidence_attribution() {
+    use maka_agent_api::contract::BakaOutboxRead;
+    use tokio::sync::oneshot;
+
+    let settings = MockSettings::new(
+        ready_local_dictation_status(),
+        vec![
+            // Turn 1 sidecar ASR (after initial typed message)
+            TranscribeReply {
+                delay: Duration::from_millis(20),
+                result: Ok("confirm by voice".into()),
+            },
+            // Turn 2 sidecar ASR (slow, superseded by a newer typed message while in flight)
+            TranscribeReply {
+                delay: Duration::from_millis(160),
+                result: Ok("earlier spoken turn".into()),
+            },
+        ],
+    );
+    let (fx, session) = setup_fixture(settings).await;
+    let request = owner_request(&fx);
+
+    let caps = adapter(RealtimeProtocol::Minicpm, false).capabilities();
+    let resolved = UserTranscriptCapability::resolve(caps.emits_user_transcript, &request).await;
+    assert!(resolved.allows_voice_choices());
+    let target = resolved.into_sidecar_target().expect("sidecar target");
+
+    let (mut call, _) = driver::open(
+        &fx.owner,
+        &request,
+        RealtimeProtocol::Minicpm,
+        "MiniCPM-o-5.5".into(),
+        false,
+        true,
+        None,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let call_id = call.execution().run_id;
+
+    let (seq1, shown1) = post_choice_card(&mut call, &fx, "typed-first").await;
+    let (seq2, _) = post_choice_card(&mut call, &fx, "speech-after-type").await;
+    let (seq3, _) = post_choice_card(&mut call, &fx, "typed-over-inflight").await;
+
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let (typed_tx, typed_rx) = mpsc::channel(16);
+    let (input_tx, mut input_rx) = mpsc::channel(16);
+    let (sidecar_tx, sidecar_rx) = mpsc::channel(16);
+    let sidecar = SidecarConfig {
+        target,
+        input_rx: sidecar_rx,
+        dropped_turn: Arc::new(AtomicU64::new(0)),
+        wait_timeout: Duration::from_secs(2),
+        request_timeout: Duration::from_secs(2),
+    };
+
+    let drive = tokio::spawn(async move {
+        let result = driver::drive(
+            call,
+            &request,
+            events_rx,
+            mpsc::channel(1).1,
+            Some(typed_rx),
+            input_tx,
+            watch::channel(0).1,
+            UnixMillis(shown1),
+            ContextSupport::StandaloneEvent,
+            Some(sidecar),
+        )
+        .await;
+        request.finish().await.unwrap();
+        result
+    });
+
+    // Helper to wait for the next ToolResult while ignoring Background / UserText context frames.
+    async fn next_tool_result(rx: &mut mpsc::Receiver<Input>) -> (String, String, bool) {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("timed out waiting for tool result")
+                .expect("input channel closed")
+            {
+                Input::Context(DuplexContext::ToolResult { id, text, is_error }) => {
+                    return (id, text, is_error);
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    // 1. User types FIRST before any sidecar speech. Must NOT advance sidecar turn_id.
+    let (reply1, outcome1) = oneshot::channel();
+    typed_tx
+        .send(driver::TypedText {
+            text: "confirm option A".into(),
+            reply: reply1,
+        })
+        .await
+        .unwrap();
+    outcome1.await.unwrap().unwrap();
+
+    events_tx
+        .send(Event::Action(ActionRequest::ToolCall {
+            interrupt: 0,
+            id: "tc-1".into(),
+            name: "RespondBakaChoice".into(),
+            arguments: json!({
+                "sequence": seq1,
+                "choiceId": "typed-first",
+                "selectedOptionIds": ["yes"]
+            }),
+        }))
+        .await
+        .unwrap();
+    let (id1, text1, err1) = next_tool_result(&mut input_rx).await;
+    assert_eq!(id1, "tc-1");
+    assert!(
+        !err1,
+        "expected typed text evidence to confirm card 1: {text1}"
+    );
+    let res1: Value = serde_json::from_str(&text1).unwrap();
+    assert_eq!(res1["kind"], "resolved");
+    let utt1 = res1["resolution"]["utteranceId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. Subsequent sidecar speech turn_id=1 must be accepted (not rejected as stale) and confirm card 2.
+    let t1 = timestamp_after(shown1).await;
+    sidecar_tx
+        .send(SidecarInput::Started {
+            turn_id: 1,
+            occurred_at: t1,
+        })
+        .await
+        .unwrap();
+    sidecar_tx
+        .send(SidecarInput::Audio {
+            turn_id: 1,
+            audio: "UklGRg==".into(),
+        })
+        .await
+        .unwrap();
+    events_tx
+        .send(Event::Action(ActionRequest::ToolCall {
+            interrupt: 0,
+            id: "tc-2".into(),
+            name: "RespondBakaChoice".into(),
+            arguments: json!({
+                "sequence": seq2,
+                "choiceId": "speech-after-type",
+                "selectedOptionIds": ["yes"]
+            }),
+        }))
+        .await
+        .unwrap();
+    let (id2, text2, err2) = next_tool_result(&mut input_rx).await;
+    assert_eq!(id2, "tc-2");
+    assert!(!err2, "expected sidecar turn 1 to confirm card 2: {text2}");
+    let res2: Value = serde_json::from_str(&text2).unwrap();
+    assert_eq!(res2["kind"], "resolved");
+    let utt2 = res2["resolution"]["utteranceId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(utt2, utt1);
+
+    // 3. Sidecar speech turn_id=2 starts (slow ASR), then user types before ASR finishes.
+    //    Card 3 must resolve using the newer typed evidence (not turn 2).
+    let t2 = timestamp_after(t1.0).await;
+    sidecar_tx
+        .send(SidecarInput::Started {
+            turn_id: 2,
+            occurred_at: t2,
+        })
+        .await
+        .unwrap();
+    sidecar_tx
+        .send(SidecarInput::Audio {
+            turn_id: 2,
+            audio: "UklGRg==".into(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let (reply2, outcome2) = oneshot::channel();
+    typed_tx
+        .send(driver::TypedText {
+            text: "actually confirm typed".into(),
+            reply: reply2,
+        })
+        .await
+        .unwrap();
+    outcome2.await.unwrap().unwrap();
+
+    events_tx
+        .send(Event::Action(ActionRequest::ToolCall {
+            interrupt: 0,
+            id: "tc-3".into(),
+            name: "RespondBakaChoice".into(),
+            arguments: json!({
+                "sequence": seq3,
+                "choiceId": "typed-over-inflight",
+                "selectedOptionIds": ["no"]
+            }),
+        }))
+        .await
+        .unwrap();
+    let (id3, text3, err3) = next_tool_result(&mut input_rx).await;
+    assert_eq!(id3, "tc-3");
+    assert!(
+        !err3,
+        "expected newer typed text to confirm card 3: {text3}"
+    );
+    let res3: Value = serde_json::from_str(&text3).unwrap();
+    assert_eq!(res3["kind"], "resolved");
+    let utt3 = res3["resolution"]["utteranceId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(utt3, utt2);
+    assert_ne!(utt3, utt1);
+
+    // Wait for late turn 2 ASR to finish and close cleanly; verify all utterances persisted.
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    drop(sidecar_tx);
+    drop(typed_tx);
+    drop(events_tx);
+    drive.await.unwrap().unwrap();
+
+    let outbox = fx
+        .owner
+        .baka_outbox(&BakaOutboxRead {
+            session_id: Some(session),
+            call_id: Some(call_id),
+            after: 0,
+            before: None,
+            tail: false,
+            limit: 20,
+        })
+        .await
+        .unwrap();
+    let texts: Vec<&str> = outbox
+        .utterances
+        .iter()
+        .filter(|u| u.speaker == CallSpeaker::User)
+        .map(|u| u.text.as_str())
+        .collect();
+    assert!(texts.contains(&"confirm option A"), "{texts:?}");
+    assert!(texts.contains(&"confirm by voice"), "{texts:?}");
+    assert!(texts.contains(&"actually confirm typed"), "{texts:?}");
+    assert!(texts.contains(&"earlier spoken turn"), "{texts:?}");
     fx.shutdown().await;
 }

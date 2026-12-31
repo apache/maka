@@ -389,12 +389,20 @@ fn publish(
 /// never overflows its channel and `driver::drive` can never deadlock on `append_context`.
 /// When `reattach_buf` is `Some`, in-flight tool/commentary contexts matching `tool_epoch`
 /// are buffered (bounded) to be delivered once reattach succeeds; all other inputs are dropped.
+fn push_bounded<T>(queue: &mut VecDeque<T>, item: T) {
+    if queue.len() >= MAX_PENDING {
+        queue.pop_front();
+    }
+    queue.push_back(item);
+}
+
 async fn while_draining_input<F, T>(
     fut: F,
     input: &mut mpsc::Receiver<Input>,
     events: &mpsc::Sender<Event>,
     tool_epoch: u64,
     mut reattach_buf: Option<&mut VecDeque<Context>>,
+    deferred_user_text: &mut VecDeque<String>,
 ) -> DrainOutcome<T>
 where
     F: Future<Output = T>,
@@ -407,14 +415,14 @@ where
             _ = events.closed() => return DrainOutcome::ConsumerClosed,
             command = input.recv() => match command {
                 Some(Input::Close) | None => return DrainOutcome::Closed,
+                Some(Input::Context(Context::UserText(text))) => {
+                    push_bounded(deferred_user_text, text);
+                }
                 Some(Input::Context(ctx)) => {
                     if let Some(buf) = reattach_buf.as_deref_mut()
                         && let Some(raw) = untag_tool_context(tool_epoch, ctx)
                     {
-                        if buf.len() >= MAX_PENDING {
-                            buf.pop_front();
-                        }
-                        buf.push_back(raw);
+                        push_bounded(buf, raw);
                     }
                 }
                 Some(Input::Media(_) | Input::Playout(_)) => {}
@@ -438,7 +446,7 @@ fn untag_tool_context(tool_epoch: u64, ctx: Context) -> Option<Context> {
         Context::Thinking { id, text } => {
             untag_id(tool_epoch, id).map(|raw_id| Context::Thinking { id: raw_id, text })
         }
-        Context::Background(_) | Context::UserEndpoint { .. } => None,
+        Context::Background(_) | Context::UserText(_) | Context::UserEndpoint { .. } => None,
     }
 }
 
@@ -448,6 +456,7 @@ async fn flush_pending_draining(
     input: &mut mpsc::Receiver<Input>,
     tool_epoch: u64,
     mut reattach_buf: Option<&mut VecDeque<Context>>,
+    deferred_user_text: &mut VecDeque<String>,
 ) -> DrainOutcome<Result<(), String>> {
     while let Some(event) = pending.pop_front() {
         match while_draining_input(
@@ -456,6 +465,7 @@ async fn flush_pending_draining(
             events,
             tool_epoch,
             reattach_buf.as_deref_mut(),
+            deferred_user_text,
         )
         .await
         {
@@ -502,6 +512,7 @@ pub(super) async fn run(
         let mut init = first;
         let mut in_flight_actions = BTreeSet::<String>::new();
         let mut reattach_deferred_ctx: VecDeque<Context> = VecDeque::new();
+        let mut deferred_user_text: VecDeque<String> = VecDeque::new();
         let mut state = SupervisorState::Connecting {
             via_reattach: false,
         };
@@ -535,6 +546,7 @@ pub(super) async fn run(
                         &events,
                         tool_epoch,
                         is_reattach.then_some(&mut reattach_deferred_ctx),
+                        &mut deferred_user_text,
                     )
                     .await
                     {
@@ -553,6 +565,7 @@ pub(super) async fn run(
                     &mut input,
                     tool_epoch,
                     is_reattach.then_some(&mut reattach_deferred_ctx),
+                    &mut deferred_user_text,
                 )
                 .await
                 {
@@ -597,6 +610,7 @@ pub(super) async fn run(
                             &events,
                             tool_epoch,
                             None,
+                            &mut deferred_user_text,
                         )
                         .await
                         {
@@ -619,6 +633,7 @@ pub(super) async fn run(
                                 &events,
                                 tool_epoch,
                                 None,
+                                &mut deferred_user_text,
                             )
                             .await
                             {
@@ -656,6 +671,7 @@ pub(super) async fn run(
                     &events,
                     tool_epoch,
                     connecting_via_reattach.then_some(&mut reattach_deferred_ctx),
+                    &mut deferred_user_text,
                 )
                 .await
                 {
@@ -675,6 +691,7 @@ pub(super) async fn run(
                     &events,
                     tool_epoch,
                     connecting_via_reattach.then_some(&mut reattach_deferred_ctx),
+                    &mut deferred_user_text,
                 )
                 .await
                 {
@@ -709,6 +726,7 @@ pub(super) async fn run(
                     &events,
                     tool_epoch,
                     connecting_via_reattach.then_some(&mut reattach_deferred_ctx),
+                    &mut deferred_user_text,
                 )
                 .await
                 {
@@ -1163,6 +1181,20 @@ pub(super) async fn run(
                             } else {
                                 reattach_deferred_ctx.clear();
                             }
+                            while let Some(text) = deferred_user_text.pop_front() {
+                                match adapter.append_context(Context::UserText(text)) {
+                                    Ok(ctx_batch) => {
+                                        received.send.extend(ctx_batch.send);
+                                        received.events.extend(ctx_batch.events);
+                                        received.signals.extend(ctx_batch.signals);
+                                    }
+                                    Err(message) => {
+                                        received.events.push(Event::ActivityHint(
+                                            ActivityHint::Rejected(message),
+                                        ));
+                                    }
+                                }
+                            }
                         }
                         received
                     }
@@ -1215,6 +1247,12 @@ pub(super) async fn run(
                                 adapter.report_playout(report)
                             }
                             Some(Input::Context(update)) => {
+                                if !active
+                                    && let Context::UserText(text) = update
+                                {
+                                    push_bounded(&mut deferred_user_text, text);
+                                    continue 'session;
+                                }
                                 if matches!(state, SupervisorState::Connecting { via_reattach: true })
                                     || matches!(
                                         state,
@@ -1225,10 +1263,7 @@ pub(super) async fn run(
                                     )
                                 {
                                     if let Some(raw) = untag_tool_context(tool_epoch, update) {
-                                        if reattach_deferred_ctx.len() >= MAX_PENDING {
-                                            reattach_deferred_ctx.pop_front();
-                                        }
-                                        reattach_deferred_ctx.push_back(raw);
+                                        push_bounded(&mut reattach_deferred_ctx, raw);
                                     }
                                     continue 'session;
                                 }
