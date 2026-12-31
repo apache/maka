@@ -117,16 +117,29 @@ fn has_periodic_schedule_cue(text: &str) -> bool {
             && words[index + 1..].iter().take(3).any(|word| {
                 matches!(
                     *word,
-                    "minute"
+                    "second"
+                        | "seconds"
+                        | "minute"
                         | "minutes"
                         | "hour"
                         | "hours"
                         | "day"
                         | "days"
+                        | "weekday"
+                        | "weekdays"
+                        | "weekend"
+                        | "weekends"
                         | "week"
                         | "weeks"
                         | "month"
                         | "months"
+                        | "sunday"
+                        | "monday"
+                        | "tuesday"
+                        | "wednesday"
+                        | "thursday"
+                        | "friday"
+                        | "saturday"
                         | "morning"
                         | "evening"
                         | "night"
@@ -147,6 +160,10 @@ fn has_periodic_schedule_cue(text: &str) -> bool {
         let mut cursor = index + 1;
         let mut allowed = 0;
         while cursor < chars.len() && allowed < 6 {
+            if chars[cursor].is_whitespace() {
+                cursor += 1;
+                continue;
+            }
             let rest: String = chars[cursor..(cursor + 2).min(chars.len())]
                 .iter()
                 .collect();
@@ -2512,6 +2529,8 @@ impl Owner {
                 }
             }
         }
+        let pending_reply_unsent = pending_reply
+            .is_some_and(|reply| reply.messages.iter().any(|msg| !msg.text.trim().is_empty()));
 
         let Some(snapshot) = (match self
             .baka_turn_commitment_snapshot(context.execution.run_id, turn_id)
@@ -2575,7 +2594,7 @@ impl Owner {
                 )
                 .await;
             if verdict.is_some_and(|decision| decision.yes) {
-                let message = if already_sent_to_user {
+                let message = if already_sent_to_user && !pending_reply_unsent {
                     "Commitment check: The user requested recurring or periodic work, but no ScheduledTask was created, updated, or resumed in this turn. Create the ScheduledTask now (or ask the user to confirm) instead of ending with a manual watch, then call sleep."
                 } else {
                     "Commitment check: Your reply was not sent. The user requested recurring or periodic work, but no ScheduledTask was created, updated, or resumed in this turn. Create the ScheduledTask now (or revise your reply to ask the user to confirm), then call sleep."
@@ -2626,7 +2645,7 @@ impl Owner {
             )
             .await;
         if verdict.is_some_and(|decision| decision.yes) {
-            let message = if already_sent_to_user {
+            let message = if already_sent_to_user && !pending_reply_unsent {
                 "Commitment check: your reply to the user promises background work or follow-up, but no worker session, scheduled task, or room action was dispatched in this turn. Dispatch the work now (for example via SessionCreate, SessionSend, or ScheduledTask) or send a clarifying update, then call sleep."
             } else {
                 "Commitment check: Your reply was not sent. It promises background work or follow-up, but no worker session, scheduled task, or room action was dispatched in this turn. Dispatch the work now (for example via SessionCreate, SessionSend, or ScheduledTask) or revise your reply so it does not promise unstarted work, then call sleep."
@@ -3937,8 +3956,13 @@ mod prompt_tests {
         for text in [
             "帮我每半小时检查下 maka 的代码提交",
             "每30分钟检查一次",
+            "帮我每 30 分钟检查一次提交",
+            "每 2 小时同步一下",
             "每隔两小时同步一下",
             "Check the deployment every 30 minutes",
+            "Check every 30 seconds",
+            "Check the repository every Monday",
+            "Run the report every weekday",
             "Send a daily report",
             "Please keep this periodic",
         ] {
@@ -9641,6 +9665,81 @@ mod prompt_tests {
                 })),
             "periodic ScheduledTask must actually be created: {page}"
         );
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_periodic_nudge_marks_reply_unsent_after_send_user_progress() {
+        use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
+
+        let decisions = FakeDecisionsService::new(true, FakeDecisionReply::Probability(0.99));
+        let nudged = Arc::new(std::sync::Mutex::new(None::<String>));
+        let nudged_for_plan = nudged.clone();
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let nudged_for_plan = nudged_for_plan.clone();
+            async move {
+                let step = super::settings_test_support::tools_after_last_user(&req);
+                match step {
+                    0 => tool_call(
+                        format!("call-progress-{n}"),
+                        SEND_USER,
+                        serde_json::json!({
+                            "messageId": "m-progress",
+                            "messages": [{ "text": "我先确认一下定时检查的配置。" }]
+                        }),
+                    ),
+                    1 => tool_call(
+                        format!("call-progress-sleep-{n}"),
+                        SLEEP,
+                        serde_json::json!({
+                            "reply": {
+                                "messageId": "m-progress-final",
+                                "messages": [{ "text": "好的，我会每半小时检查并汇报。" }]
+                            }
+                        }),
+                    ),
+                    _ => {
+                        if let Some(output) = last_tool(&req) {
+                            *nudged_for_plan.lock().unwrap() = Some(output.to_owned());
+                        }
+                        tool_call(
+                            format!("call-progress-final-{n}"),
+                            SLEEP,
+                            serde_json::json!({}),
+                        )
+                    }
+                }
+            }
+        })
+        .await;
+        let fx = Boundary::open_baka_with_decisions(mock, Some(decisions.clone())).await;
+        let baka_id = open_baka_on(&fx).await;
+        let sent = send_baka(&fx, &baka_id, "帮我每半小时检查下 maka 的代码提交").await;
+        fx.wait_done(&baka_id, &sent).await;
+
+        let nudged = nudged
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("periodic sleep(reply) after SendUser progress must be nudged");
+        assert!(
+            nudged.contains("Commitment check: Your reply was not sent."),
+            "pending sleep(reply) must retain the unsent warning after earlier SendUser progress: {nudged}"
+        );
+        assert_eq!(
+            decisions
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let messages = fx.owner.baka.recent_messages(&baka_id, 10).await.unwrap();
+        assert_eq!(
+            messages.len(),
+            1,
+            "only the earlier progress update was sent"
+        );
+        assert_eq!(messages[0].text, "我先确认一下定时检查的配置。");
         fx.shutdown().await;
     }
 
