@@ -50,19 +50,19 @@ import { errorText, renderText } from './text';
 import { toast } from './toastStore';
 import {
   Button,
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  controlStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  isDark,
-  isTouchIdiom,
-  menuRowHoverStyle,
-  menuRowStyle,
-  menuSeparatorStyle,
-  textTooltip,
-} from './ui';
+  dropdownMotionConfig,
+  floatingSurfaceStyle,
+  FONT_SIZES,
+  resolveControlStyle,
+  resolveDisabledStyle,
+  resolveMenuRowStyle,
+  resolveMenuSeparatorStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  Tooltip,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
 
 export type MessageExportFormat = 'markdown' | 'text' | 'copy_image' | 'save_image';
 
@@ -294,7 +294,10 @@ export function createMessageExporter(
         return outcome;
       }
 
-      const exportTheme = resolveExportImageTheme(appearance.exportImageTheme(), isDark());
+      const exportTheme = resolveExportImageTheme(
+        appearance.exportImageTheme(),
+        useResolvedTheme().dark,
+      );
       const { renderMermaidSvg, renderMathSvg } = await prepareExportRenderers(
         messages,
         exportTheme,
@@ -422,67 +425,74 @@ function ExportMenuItems(props: {
   selectMultiple?: MessageExportSelectMultiple;
   onSelect(format: MessageExportFormat): void;
 }) {
+  const theme = () => useResolvedTheme();
   const minWidth = props.minWidth ?? 176;
-  const itemStyle = { ...menuRowStyle(), minWidth };
+  const itemStyle = () => ({ ...resolveMenuRowStyle(theme()), minWidth });
+  const hoverStyle = () => ({ backgroundColor: theme().surfaces.floating.states.hover });
+  const labelStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+    color: theme().surfaces.floating.foregrounds.text,
+  });
   return (
     <>
       <MenuItem
         accessibilityLabel={tr('Export as Markdown')}
         disabled={props.busy()}
         onSelect={() => props.onSelect('markdown')}
-        style={itemStyle}
-        hoverStyle={menuRowHoverStyle()}
-        focusStyle={menuRowHoverStyle()}
-        disabledStyle={controlDisabledStyle}
+        style={itemStyle()}
+        hoverStyle={hoverStyle()}
+        focusStyle={hoverStyle()}
+        disabledStyle={resolveDisabledStyle(theme())}
       >
-        <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Export as Markdown')}</Text>
+        <Text style={labelStyle()}>{tr('Export as Markdown')}</Text>
       </MenuItem>
       <MenuItem
         accessibilityLabel={tr('Export as plain text')}
         disabled={props.busy()}
         onSelect={() => props.onSelect('text')}
-        style={itemStyle}
-        hoverStyle={menuRowHoverStyle()}
-        focusStyle={menuRowHoverStyle()}
-        disabledStyle={controlDisabledStyle}
+        style={itemStyle()}
+        hoverStyle={hoverStyle()}
+        focusStyle={hoverStyle()}
+        disabledStyle={resolveDisabledStyle(theme())}
       >
-        <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Export as plain text')}</Text>
+        <Text style={labelStyle()}>{tr('Export as plain text')}</Text>
       </MenuItem>
-      <MenuSeparator style={menuSeparatorStyle()} />
+      <MenuSeparator style={resolveMenuSeparatorStyle(theme())} />
       <MenuItem
         accessibilityLabel={tr('Copy as image')}
         disabled={props.busy()}
         onSelect={() => props.onSelect('copy_image')}
-        style={itemStyle}
-        hoverStyle={menuRowHoverStyle()}
-        focusStyle={menuRowHoverStyle()}
-        disabledStyle={controlDisabledStyle}
+        style={itemStyle()}
+        hoverStyle={hoverStyle()}
+        focusStyle={hoverStyle()}
+        disabledStyle={resolveDisabledStyle(theme())}
       >
-        <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Copy as image')}</Text>
+        <Text style={labelStyle()}>{tr('Copy as image')}</Text>
       </MenuItem>
       <MenuItem
         accessibilityLabel={tr('Save as image')}
         disabled={props.busy()}
         onSelect={() => props.onSelect('save_image')}
-        style={itemStyle}
-        hoverStyle={menuRowHoverStyle()}
-        focusStyle={menuRowHoverStyle()}
-        disabledStyle={controlDisabledStyle}
+        style={itemStyle()}
+        hoverStyle={hoverStyle()}
+        focusStyle={hoverStyle()}
+        disabledStyle={resolveDisabledStyle(theme())}
       >
-        <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Save as image')}</Text>
+        <Text style={labelStyle()}>{tr('Save as image')}</Text>
       </MenuItem>
       <If when={Boolean(props.selectMultiple?.available())}>
-        <MenuSeparator style={menuSeparatorStyle()} />
+        <MenuSeparator style={resolveMenuSeparatorStyle(theme())} />
         <MenuItem
           accessibilityLabel={tr('Select messages')}
           disabled={props.busy()}
           onSelect={() => props.selectMultiple?.enter()}
-          style={itemStyle}
-          hoverStyle={menuRowHoverStyle()}
-          focusStyle={menuRowHoverStyle()}
-          disabledStyle={controlDisabledStyle}
+          style={itemStyle()}
+          hoverStyle={hoverStyle()}
+          focusStyle={hoverStyle()}
+          disabledStyle={resolveDisabledStyle(theme())}
         >
-          <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Select messages')}</Text>
+          <Text style={labelStyle()}>{tr('Select messages')}</Text>
         </MenuItem>
       </If>
     </>
@@ -490,7 +500,23 @@ function ExportMenuItems(props: {
 }
 
 export function MessageExportSubmenu(props: { exporter: MessageExporter; minWidth?: number }) {
+  const theme = () => useResolvedTheme();
   const minWidth = props.minWidth ?? 160;
+  const hoverStyle = () => ({ backgroundColor: theme().surfaces.floating.states.hover });
+  const labelStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+    color: theme().surfaces.floating.foregrounds.text,
+  });
+  const floatingMutedFg = () => {
+    const t = theme();
+    const bg = t.surfaces.floating.background;
+    const hoverBg = resolveOpaqueLayer(t.surfaces.floating.states.hover, bg);
+    return resolveReadableToneAcross(t.surfaces.floating.foregrounds.muted, [bg, hoverBg], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
   return (
     <Submenu
       offset={4}
@@ -499,37 +525,37 @@ export function MessageExportSubmenu(props: { exporter: MessageExporter; minWidt
         <View
           accessibilityLabel={props.exporter.busy() ? tr('Exporting…') : tr('Export')}
           style={{
-            ...menuRowStyle(),
+            ...resolveMenuRowStyle(theme()),
             minWidth,
             flexDirection: 'row',
             alignItems: 'center',
             justifyContent: 'space-between',
             gap: 12,
           }}
-          hoverStyle={menuRowHoverStyle()}
-          focusStyle={menuRowHoverStyle()}
-          disabledStyle={controlDisabledStyle}
+          hoverStyle={hoverStyle()}
+          focusStyle={hoverStyle()}
+          disabledStyle={resolveDisabledStyle(theme())}
         >
-          <Text style={{ ...captionTextStyle, color: C.text }}>
+          <Text style={labelStyle()}>
             {props.exporter.busy() ? tr('Exporting…') : tr('Export')}
           </Text>
-          <Icon name="right" size={14} color={C.muted} />
+          <Icon name="right" size={14} color={floatingMutedFg()} />
         </View>
       }
       back={
         <View
           accessibilityLabel={tr('Back')}
           style={{
-            ...menuRowStyle(),
+            ...resolveMenuRowStyle(theme()),
             flexDirection: 'row',
             alignItems: 'center',
             gap: 8,
           }}
-          hoverStyle={menuRowHoverStyle()}
-          focusStyle={menuRowHoverStyle()}
+          hoverStyle={hoverStyle()}
+          focusStyle={hoverStyle()}
         >
-          <Icon name="back" size={14} color={C.muted} />
-          <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Back')}</Text>
+          <Icon name="back" size={14} color={floatingMutedFg()} />
+          <Text style={labelStyle()}>{tr('Back')}</Text>
         </View>
       }
     >
@@ -547,25 +573,37 @@ export function MessageExportButton(props: {
   compact?: boolean;
   disabled?: boolean;
 }) {
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
   const label = () => (props.exporter.busy() ? tr('Exporting…') : tr('Export'));
-  const compactIcon = () =>
-    Boolean(props.compact) && platform.idiom !== 'terminal' && !isTouchIdiom();
+  const compactIcon = () => Boolean(props.compact) && !theme().terminal && !shared.isTouchIdiom();
+  const triggerIconFg = () => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    const hoverBg = resolveOpaqueLayer(t.states.hover, bg);
+    const pressBg = resolveOpaqueLayer(t.states.press, bg);
+    return resolveReadableToneAcross(t.colors.muted, [bg, hoverBg, pressBg], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
   cleanup(() => props.exporter.setMenuOpen(false));
   return (
     <Menu
       offset={4}
       margin={8}
       onOpenChange={({ open }) => props.exporter.setMenuOpen(open)}
-      {...dropdownMotionProps()}
-      popupStyle={floatingStyle()}
+      {...dropdownMotionConfig(theme())}
+      popupStyle={floatingSurfaceStyle(theme())}
       trigger={
         <Button
+          emphasis="quiet"
           pressScale="icon"
           accessibilityLabel={label()}
-          tooltip={textTooltip(label)}
+          tooltip={<Tooltip content={label()} />}
           disabled={props.disabled || props.exporter.busy()}
           style={{
-            ...controlStyle(),
+            ...resolveControlStyle(theme(), { touch: shared.isTouchIdiom() }),
             width: compactIcon() ? 24 : 32,
             minHeight: compactIcon() ? 24 : 32,
             paddingVertical: compactIcon() ? 4 : 8,
@@ -577,9 +615,9 @@ export function MessageExportButton(props: {
         >
           <If
             when={props.exporter.busy()}
-            else={<Icon name="download" size={compactIcon() ? 14 : 16} color={C.muted} />}
+            else={<Icon name="download" size={compactIcon() ? 14 : 16} color={triggerIconFg()} />}
           >
-            <LoadingIndicator size={14} color={C.muted} label={tr('Exporting…')} />
+            <LoadingIndicator size={14} color={triggerIconFg()} label={tr('Exporting…')} />
           </If>
         </Button>
       }

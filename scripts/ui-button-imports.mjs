@@ -60,6 +60,12 @@ const ALLOWED = new Set([
  * and 5 Workbench leaf primitives (BrandIcon, PluginIcon, ProfileAvatar, SourceText, codeBlockLook),
  * locking 6 complete plugin UI packages + complete `web-nsh/**` + 2 Workbench subdirectories
  * + 54 Workbench modules onto `@maka-agent/ui`.
+ * Wave 6 (PR 10) converged `resolveMenuSeparatorStyle`, `resolveFieldBoxStyle`,
+ * `resolveReadingTextStyle`, and `resolveComposerFieldStyle` in `@maka-agent/ui`, migrated 27
+ * production files across Message Display/Reply Actions/Quotes/Selection (15), Tool Cards/
+ * Indicators/Turn Usage (9), and Markdown Reading/Conversation Forwarding (3), locking 6 complete
+ * plugin UI packages + 1 plugin dialog + complete `web-nsh/**` + 2 Workbench subdirectories
+ * + 80 Workbench modules onto `@maka-agent/ui`.
  */
 export const LEGACY_SETTINGS_UI_ALLOWED = new Set([]);
 
@@ -72,16 +78,22 @@ const MIGRATED_PLUGIN_PACKAGES_RE =
 const MIGRATED_WEB_NSH_RE = /^products\/maka\/web-nsh\/.+\.tsx?$/u;
 const MIGRATED_WORKBENCH_SUBDIRS_RE =
   /^products\/maka\/workbench\/app\/(?:viewers|floating)\/.+\.tsx?$/u;
-const MIGRATED_PLUGIN_UI_FILES = new Set([]);
+const MIGRATED_PLUGIN_UI_FILES = new Set([
+  'plugins/agent/conversations/ui/ForwardMessagesDialog.tsx',
+]);
 const MIGRATED_WORKBENCH_UI_FILES = new Set([
+  'products/maka/workbench/app/AnswerSources.tsx',
   'products/maka/workbench/app/AppliedRoleDetails.tsx',
   'products/maka/workbench/app/Bootstrap.tsx',
   'products/maka/workbench/app/BrandIcon.tsx',
   'products/maka/workbench/app/BuiltinLocalModelsSection.tsx',
   'products/maka/workbench/app/CapabilityRequest.tsx',
   'products/maka/workbench/app/CatalogModelAssociation.tsx',
+  'products/maka/workbench/app/Checklist.tsx',
+  'products/maka/workbench/app/ChoiceIndicator.tsx',
   'products/maka/workbench/app/CommunityPlugins.tsx',
   'products/maka/workbench/app/CompactDialog.tsx',
+  'products/maka/workbench/app/CompactReplyFooter.tsx',
   'products/maka/workbench/app/CompactionDivider.tsx',
   'products/maka/workbench/app/ComputerPermissionSetupEntry.tsx',
   'products/maka/workbench/app/ConnectionForm.tsx',
@@ -90,29 +102,46 @@ const MIGRATED_WORKBENCH_UI_FILES = new Set([
   'products/maka/workbench/app/ConversationFindBar.tsx',
   'products/maka/workbench/app/DesktopLeaseDialog.tsx',
   'products/maka/workbench/app/FileDropHint.tsx',
+  'products/maka/workbench/app/FinalActions.tsx',
   'products/maka/workbench/app/FormRequest.tsx',
+  'products/maka/workbench/app/ForwardedMessages.tsx',
   'products/maka/workbench/app/GoalDialog.tsx',
   'products/maka/workbench/app/HostUpdates.tsx',
   'products/maka/workbench/app/ImageThumbnail.tsx',
   'products/maka/workbench/app/ImageViewer.tsx',
+  'products/maka/workbench/app/MarkdownBody.tsx',
   'products/maka/workbench/app/MarkdownImage.tsx',
+  'products/maka/workbench/app/MarkdownToc.tsx',
+  'products/maka/workbench/app/MemoryToolCard.tsx',
   'products/maka/workbench/app/MermaidView.tsx',
+  'products/maka/workbench/app/MessageCopy.tsx',
+  'products/maka/workbench/app/MessageEdit.tsx',
+  'products/maka/workbench/app/MessageExportMenu.tsx',
+  'products/maka/workbench/app/MessageQuote.tsx',
+  'products/maka/workbench/app/MessageQuotes.tsx',
+  'products/maka/workbench/app/MessageSelectionBar.tsx',
   'products/maka/workbench/app/MirrorBrowser.tsx',
   'products/maka/workbench/app/ModalDialog.tsx',
   'products/maka/workbench/app/PairingCode.tsx',
+  'products/maka/workbench/app/PendingMessage.tsx',
   'products/maka/workbench/app/PluginIcon.tsx',
   'products/maka/workbench/app/ProfileAvatar.tsx',
   'products/maka/workbench/app/ProjectMcpConsent.tsx',
   'products/maka/workbench/app/ProjectRestoreDialog.tsx',
   'products/maka/workbench/app/ProviderPicker.tsx',
+  'products/maka/workbench/app/ProviderSearchCard.tsx',
   'products/maka/workbench/app/RoomRemovalDialog.tsx',
+  'products/maka/workbench/app/RuntimeSnapshotToolCard.tsx',
   'products/maka/workbench/app/SelectionToolbar.tsx',
   'products/maka/workbench/app/SessionApprovalRequest.tsx',
   'products/maka/workbench/app/SessionCompactionPrompt.tsx',
+  'products/maka/workbench/app/SideQuestionCard.tsx',
   'products/maka/workbench/app/SidebarFoldRow.tsx',
   'products/maka/workbench/app/SidebarUpdateButton.tsx',
+  'products/maka/workbench/app/SkillMessage.tsx',
   'products/maka/workbench/app/SourceText.tsx',
   'products/maka/workbench/app/StartupProgressEntry.tsx',
+  'products/maka/workbench/app/StreamText.tsx',
   'products/maka/workbench/app/SystemPermissionRequest.tsx',
   'products/maka/workbench/app/Terminal.tsx',
   'products/maka/workbench/app/TerminalFindBar.tsx',
@@ -121,11 +150,16 @@ const MIGRATED_WORKBENCH_UI_FILES = new Set([
   'products/maka/workbench/app/ThemeCard.tsx',
   'products/maka/workbench/app/ThemeEditor.tsx',
   'products/maka/workbench/app/ThemeSpecimen.tsx',
+  'products/maka/workbench/app/TimelineDividers.tsx',
   'products/maka/workbench/app/TokenCount.tsx',
   'products/maka/workbench/app/ToolImage.tsx',
+  'products/maka/workbench/app/ToolSource.tsx',
+  'products/maka/workbench/app/TurnUsage.tsx',
   'products/maka/workbench/app/UpdateCountdownBanner.tsx',
   'products/maka/workbench/app/UsageLimits.tsx',
+  'products/maka/workbench/app/UserMessageBody.tsx',
   'products/maka/workbench/app/VideoViewCard.tsx',
+  'products/maka/workbench/app/VoiceCallCard.tsx',
   'products/maka/workbench/app/WhatsNew.tsx',
   'products/maka/workbench/app/codeBlockLook.tsx',
 ]);

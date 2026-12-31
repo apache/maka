@@ -29,7 +29,7 @@ import { Clipboard } from 'nsh';
 import { useHost } from './host';
 import { messageBytes, sameHistoryRow, type Row } from './history';
 import type { MessageMenu } from './messageMenu';
-import { IconButton } from './ui';
+import { IconButton } from '@maka-agent/ui';
 
 export async function writeClipboardText(text: string): Promise<void> {
   if ((await Clipboard.writeText(text)) === 'failed') {
@@ -218,7 +218,7 @@ export function MessageCopy(props: {
   });
   return (
     <IconButton
-      compact={props.compact}
+      size={props.compact ? 'sm' : 'md'}
       label={label()}
       tooltip={busy() ? tr('Reading original message…') : copied() ? tr('Copied') : undefined}
       icon={copied() ? 'check' : 'copy'}

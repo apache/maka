@@ -20,31 +20,56 @@
 import { tr } from './locale';
 import { Canvas, cleanup, effect, platform, Text, untracked, View, List, type ListRef } from 'nsh';
 import type { ComposerChecklistSource } from '../../../../packages/plugin-sdk/src/composer-view.js';
-import { C, captionTextStyle, fontSizes, fontWeights, lineWidth, secondaryTextStyle } from './ui';
+import {
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  resolveReadableToneAcross,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
 import { Icon } from './Icon';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { createChecklistState } from './checklistState';
 
-const itemHeight = secondaryTextStyle.lineHeight + 14;
+const secondaryLineHeight = platform.idiom === 'terminal' ? 16 : 20;
+const itemHeight = secondaryLineHeight + 14;
 const headerHeight = platform.idiom === 'terminal' ? 28 : 33;
+
+function checklistToneFg(
+  theme: ResolvedTheme,
+  tone: 'accentText' | 'success' | 'warning' | 'danger',
+): string {
+  return resolveReadableToneAcross(
+    theme.colors[tone],
+    [
+      theme.surfaces.sheet.background,
+      theme.surfaces.group.background,
+      theme.surfaces.floating.background,
+      theme.surfaces.panel.background,
+    ],
+    { dark: theme.dark, highContrast: theme.highContrast },
+  );
+}
 
 // How far the list has come: a circular ring filling clockwise from twelve o'clock.
 function ChecklistProgress(props: { share: () => number }) {
+  const theme = () => useResolvedTheme();
   return (
     <Canvas
       accessibilityElementsHidden
       style={[{ width: 16, height: 16, flexShrink: 0 }, { pointerEvents: 'none' }]}
       draw={(cx) => {
+        const t = theme();
         cx.lineWidth = 1.75;
         cx.globalAlpha = 0.32;
-        cx.strokeStyle = C.muted;
+        cx.strokeStyle = t.colors.muted;
         cx.beginPath();
         cx.arc(8, 8, 5.75, 0, Math.PI * 2);
         cx.stroke();
         cx.globalAlpha = 1;
         const share = Math.max(0, Math.min(1, props.share()));
         if (share <= 0) {
-          cx.fillStyle = C.accent;
+          cx.fillStyle = t.colors.accent;
           cx.beginPath();
           cx.arc(8, 8, 2, 0, Math.PI * 2);
           cx.fill();
@@ -52,7 +77,7 @@ function ChecklistProgress(props: { share: () => number }) {
         }
         const start = -Math.PI / 2;
         cx.lineCap = 'round';
-        cx.strokeStyle = C.accent;
+        cx.strokeStyle = t.colors.accent;
         cx.beginPath();
         cx.arc(8, 8, 5.75, start, start + share * Math.PI * 2);
         cx.stroke();
@@ -71,25 +96,28 @@ export function createChecklist(
   return {
     shown: state.shown,
     hide: state.hide,
-    mark: () => (
-      <If
-        when={!error() && !complete()}
-        else={
-          <Icon
-            name={error() ? 'statusError' : 'statusSuccess'}
-            color={error() ? C.warning : C.success}
-          />
-        }
-      >
-        {platform.idiom === 'terminal' ? (
-          <Icon name="activity" color={C.accentText} />
-        ) : (
-          <ChecklistProgress
-            share={() => (snapshot()?.total ? snapshot()!.completed / snapshot()!.total : 0)}
-          />
-        )}
-      </If>
-    ),
+    mark: () => {
+      const theme = () => useResolvedTheme();
+      return (
+        <If
+          when={!error() && !complete()}
+          else={
+            <Icon
+              name={error() ? 'statusError' : 'statusSuccess'}
+              color={checklistToneFg(theme(), error() ? 'warning' : 'success')}
+            />
+          }
+        >
+          {platform.idiom === 'terminal' ? (
+            <Icon name="activity" color={checklistToneFg(theme(), 'accentText')} />
+          ) : (
+            <ChecklistProgress
+              share={() => (snapshot()?.total ? snapshot()!.completed / snapshot()!.total : 0)}
+            />
+          )}
+        </If>
+      );
+    },
     summary: () => (snapshot()?.total ? `${snapshot()!.completed}/${snapshot()!.total}` : ''),
     preview: () =>
       error() ||
@@ -128,27 +156,32 @@ export function createChecklist(
           list?.scrollToIndex({ index: nextIndex, animated: false });
         }
       });
+      const theme = () => useResolvedTheme();
+      const secondaryStyle = () => ({
+        fontSize: FONT_SIZES.secondary,
+        lineHeight: theme().terminal ? 16 : 20,
+      });
       return (
         <View style={{ minHeight: 0, flexShrink: 1 }}>
           <View
             style={{
               minHeight: headerHeight,
               paddingHorizontal: 12,
-              paddingVertical: platform.idiom === 'terminal' ? 6 : 8,
+              paddingVertical: theme().terminal ? 6 : 8,
               flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'space-between',
               gap: 12,
-              borderBottomWidth: lineWidth(),
-              borderBottomColor: C.lineSoft,
+              borderBottomWidth: theme().geometry.lineWidth,
+              borderBottomColor: theme().colors.lineSoft,
             }}
           >
             <Text
               style={{
-                fontSize: fontSizes.small,
+                fontSize: FONT_SIZES.small,
                 lineHeight: 16,
-                fontWeight: fontWeights.medium,
-                color: C.secondary,
+                fontWeight: FONT_WEIGHTS.medium,
+                color: theme().colors.secondary,
               }}
             >
               {tr('Task Checklist')}
@@ -156,10 +189,10 @@ export function createChecklist(
             <If when={!!snapshot()?.total}>
               <Text
                 style={{
-                  fontSize: fontSizes.small,
+                  fontSize: FONT_SIZES.small,
                   lineHeight: 16,
-                  fontWeight: fontWeights.medium,
-                  color: complete() ? C.success : C.muted,
+                  fontWeight: FONT_WEIGHTS.medium,
+                  color: complete() ? checklistToneFg(theme(), 'success') : theme().colors.muted,
                   fontVariant: ['tabular-nums'],
                 }}
               >
@@ -203,32 +236,32 @@ export function createChecklist(
                   }}
                 >
                   {/* As tall as the first line, so the mark centres on it. */}
-                  <View style={{ height: secondaryTextStyle.lineHeight, justifyContent: 'center' }}>
+                  <View style={{ height: secondaryStyle().lineHeight, justifyContent: 'center' }}>
                     <If
                       when={item().status === 'in_progress'}
                       else={
                         <ChoiceIndicator kind="checkbox" checked={item().status === 'completed'} />
                       }
                     >
-                      <Icon name="activity" color={C.accentText} />
+                      <Icon name="activity" color={checklistToneFg(theme(), 'accentText')} />
                     </If>
                   </View>
                   <Text
                     style={[
                       {
-                        ...secondaryTextStyle,
+                        ...secondaryStyle(),
                         flex: 1,
                         minWidth: 0,
                         fontWeight:
                           item().status === 'in_progress'
-                            ? fontWeights.medium
-                            : fontWeights.regular,
+                            ? FONT_WEIGHTS.medium
+                            : FONT_WEIGHTS.regular,
                         color:
                           item().status === 'in_progress'
-                            ? C.text
+                            ? theme().colors.text
                             : item().status === 'completed'
-                              ? C.muted
-                              : C.secondary,
+                              ? theme().colors.muted
+                              : theme().colors.secondary,
                         textDecorationLine: item().status === 'completed' ? 'line-through' : 'none',
                       },
                       { userSelect: 'text' },
@@ -239,10 +272,10 @@ export function createChecklist(
                   <If when={item().status === 'in_progress'}>
                     <Text
                       style={{
-                        fontSize: fontSizes.small,
-                        lineHeight: secondaryTextStyle.lineHeight,
-                        fontWeight: fontWeights.medium,
-                        color: C.accentText,
+                        fontSize: FONT_SIZES.small,
+                        lineHeight: secondaryStyle().lineHeight,
+                        fontWeight: FONT_WEIGHTS.medium,
+                        color: checklistToneFg(theme(), 'accentText'),
                         flexShrink: 0,
                       }}
                     >
@@ -257,10 +290,10 @@ export function createChecklist(
             <Text
               style={[
                 {
-                  ...captionTextStyle,
+                  ...secondaryStyle(),
                   paddingHorizontal: 12,
                   paddingVertical: 8,
-                  color: C.danger,
+                  color: checklistToneFg(theme(), 'danger'),
                 },
                 { userSelect: 'text' },
               ]}

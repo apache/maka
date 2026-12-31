@@ -72,6 +72,8 @@ mod interaction_question_stepper;
 mod maka_ui_gallery;
 #[path = "workbench_ui/maka_ui_patterns.rs"]
 mod maka_ui_patterns;
+#[path = "workbench_ui/maka_ui_pr10_migration.rs"]
+mod maka_ui_pr10_migration;
 #[path = "workbench_ui/maka_ui_pr5_migration.rs"]
 mod maka_ui_pr5_migration;
 #[path = "workbench_ui/maka_ui_pr6_migration.rs"]

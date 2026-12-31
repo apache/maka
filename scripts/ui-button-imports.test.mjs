@@ -290,6 +290,40 @@ test('Wave 5 ratchet guards complete notes/**, web-nsh/**, and migrated Workbenc
   }
 });
 
+test('Wave 6 ratchet guards migrated Message/Reply, Tool Card/Indicator, Markdown & ForwardMessagesDialog modules', () => {
+  for (const guarded of [
+    'plugins/agent/conversations/ui/ForwardMessagesDialog.tsx',
+    'products/maka/workbench/app/AnswerSources.tsx',
+    'products/maka/workbench/app/Checklist.tsx',
+    'products/maka/workbench/app/ChoiceIndicator.tsx',
+    'products/maka/workbench/app/CompactReplyFooter.tsx',
+    'products/maka/workbench/app/FinalActions.tsx',
+    'products/maka/workbench/app/ForwardedMessages.tsx',
+    'products/maka/workbench/app/MarkdownBody.tsx',
+    'products/maka/workbench/app/MarkdownToc.tsx',
+    'products/maka/workbench/app/MemoryToolCard.tsx',
+    'products/maka/workbench/app/MessageCopy.tsx',
+    'products/maka/workbench/app/MessageEdit.tsx',
+    'products/maka/workbench/app/MessageExportMenu.tsx',
+    'products/maka/workbench/app/MessageQuote.tsx',
+    'products/maka/workbench/app/MessageQuotes.tsx',
+    'products/maka/workbench/app/MessageSelectionBar.tsx',
+    'products/maka/workbench/app/PendingMessage.tsx',
+    'products/maka/workbench/app/ProviderSearchCard.tsx',
+    'products/maka/workbench/app/RuntimeSnapshotToolCard.tsx',
+    'products/maka/workbench/app/SideQuestionCard.tsx',
+    'products/maka/workbench/app/SkillMessage.tsx',
+    'products/maka/workbench/app/StreamText.tsx',
+    'products/maka/workbench/app/TimelineDividers.tsx',
+    'products/maka/workbench/app/ToolSource.tsx',
+    'products/maka/workbench/app/TurnUsage.tsx',
+    'products/maka/workbench/app/UserMessageBody.tsx',
+    'products/maka/workbench/app/VoiceCallCard.tsx',
+  ]) {
+    assert.equal(isLegacyUiGuardedFile(guarded), true, guarded);
+  }
+});
+
 test('repository contains no unapproved bare nsh/base Button or ratcheted legacy ui.tsx imports', () => {
   assert.equal(LEGACY_SETTINGS_UI_ALLOWED.size, 0);
   assert.deepEqual(findViolations(), []);

@@ -22,14 +22,15 @@ import { Icon } from './Icon';
 import { tr } from './locale';
 import {
   Button,
-  C,
-  radius,
-  bodyTextStyle,
-  captionTextStyle,
-  quietHoverStyle,
-  quietActiveStyle,
-  singleLineText,
-} from './ui';
+  FONT_SIZES,
+  resolveFocusRingStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+
+const singleLineText = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
 
 function duration(call: VoiceCall) {
   if (call.endedAt == null) return '';
@@ -59,56 +60,84 @@ export function VoiceCallCard(props: {
       loading.set(false);
     }
   }
+  const theme = () => useResolvedTheme();
+  const bodyStyle = () => ({
+    fontSize: FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : 22,
+  });
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const secondaryOnGroupHover = () => {
+    const t = theme();
+    const bg = t.surfaces.group.background;
+    const hoverBg = resolveOpaqueLayer(t.surfaces.group.states.hover, bg);
+    const pressBg = resolveOpaqueLayer(t.surfaces.group.states.press, bg);
+    return resolveReadableToneAcross(t.colors.secondary, [bg, hoverBg, pressBg], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
   effect(() => {
     const count = props.call().count;
     if (expanded() && count > 0) untracked(() => void load());
   });
   return (
     <View
-      style={{ backgroundColor: C.card, borderRadius: radius(12), padding: 4, marginVertical: 4 }}
+      style={{
+        backgroundColor: theme().surfaces.group.background,
+        borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), 12),
+        padding: 4,
+        marginVertical: 4,
+      }}
     >
       <Button
+        emphasis="bare"
         accessibilityLabel={tr('Voice call')}
         onPress={() => expanded.set(!expanded())}
-        hoverStyle={quietHoverStyle()}
-        activeStyle={quietActiveStyle()}
+        hoverStyle={{ backgroundColor: theme().surfaces.group.states.hover }}
+        activeStyle={{ backgroundColor: theme().surfaces.group.states.press }}
+        focusStyle={resolveFocusRingStyle(theme())}
         style={{
           flexDirection: 'row',
           alignItems: 'center',
+          justifyContent: 'flex-start',
           minHeight: 36,
           paddingHorizontal: 12,
           gap: 8,
-          borderRadius: radius(8),
+          borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), 8),
         }}
       >
-        <Icon name="mic" size={16} color={C.secondary} />
-        <Text style={{ ...bodyTextStyle, ...singleLineText, color: C.text }}>
+        <Icon name="mic" size={16} color={secondaryOnGroupHover()} />
+        <Text style={{ ...bodyStyle(), ...singleLineText, color: theme().colors.text }}>
           {tr('Voice call')}
         </Text>
         <Text
           style={{
-            ...captionTextStyle,
+            ...captionStyle(),
             ...singleLineText,
             minWidth: 0,
             flex: 1,
             fontFamily: 'monospace',
-            color: C.secondary,
+            fontVariant: ['tabular-nums'],
+            color: secondaryOnGroupHover(),
           }}
         >
           {tr('messageExport.cardMessageCount', { count: props.call().count }) +
             duration(props.call())}
         </Text>
-        <Icon name={expanded() ? 'up' : 'down'} size={14} color={C.secondary} />
+        <Icon name={expanded() ? 'up' : 'down'} size={14} color={secondaryOnGroupHover()} />
       </Button>
       <If when={expanded()}>
         <View style={{ paddingHorizontal: 12, paddingTop: 8, paddingBottom: 12, gap: 12 }}>
           <Each of={lines()} key={(line) => String(line.sequence)}>
             {(line) => (
               <View style={{ gap: 4 }}>
-                <Text style={{ ...captionTextStyle, color: C.muted }}>
+                <Text style={{ ...captionStyle(), color: theme().colors.muted }}>
                   {line().speaker === 'user' ? tr('You') : 'Baka'}
                 </Text>
-                <Text style={{ ...bodyTextStyle, color: C.text }}>
+                <Text style={{ ...bodyStyle(), color: theme().colors.text }}>
                   {line().text}
                   {line().interrupted ? '…' : ''}
                 </Text>
@@ -116,17 +145,22 @@ export function VoiceCallCard(props: {
             )}
           </Each>
           <If when={error()}>
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>{error()}</Text>
+            <Text style={{ ...captionStyle(), color: theme().colors.secondary }}>{error()}</Text>
           </If>
           <If when={more()}>
             <Button
+              emphasis="bare"
               onPress={() => void load()}
               disabled={loading()}
-              hoverStyle={quietHoverStyle()}
-              activeStyle={quietActiveStyle()}
-              style={{ padding: 8, borderRadius: radius(8) }}
+              hoverStyle={{ backgroundColor: theme().surfaces.group.states.hover }}
+              activeStyle={{ backgroundColor: theme().surfaces.group.states.press }}
+              focusStyle={resolveFocusRingStyle(theme())}
+              style={{
+                padding: 8,
+                borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), 8),
+              }}
             >
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>
+              <Text style={{ ...captionStyle(), color: secondaryOnGroupHover() }}>
                 {loading() ? tr('Loading…') : tr('Load more messages')}
               </Text>
             </Button>
