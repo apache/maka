@@ -840,7 +840,8 @@ async fn execute_observed(
     if observation.retired.is_cancelled() {
         return fail_without_launch(&observation, owner, Error::ObservationRetired).await;
     }
-    let config = &external.commands[&runtime];
+    let runtimes = external.runtimes();
+    let config = &runtimes.commands[&runtime];
     let retained = bridge.clone();
     let running = &mut *journal;
     let result = match runtime {

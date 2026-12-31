@@ -1387,7 +1387,7 @@ export type ComputerElement =
   | {
       id?: string | null;
       role: string;
-      name: string;
+      name?: string;
       /**
        * @minItems 2
        * @maxItems 2
@@ -7278,6 +7278,7 @@ export interface ComputerReply {
   stop?: ComputerStop | null;
   unknownStep?: number | null;
   elements: ComputerElement[];
+  windows?: ComputerWindowSummary[] | null;
   frame?: ComputerFrame | null;
   results: unknown[];
   error?: string | null;
@@ -7285,6 +7286,11 @@ export interface ComputerReply {
 export interface ComputerStop {
   reason: string;
   nextStep: number;
+}
+export interface ComputerWindowSummary {
+  id: string;
+  app: string;
+  title?: string;
 }
 export interface ComputerFrame {
   width: number;

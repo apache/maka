@@ -542,8 +542,7 @@ function parseScalarSpan(
 function matchTopLevelField(line: string, keyLower: string) {
   const match = /^([\w"'-]+)[ \t]*:[ \t]*(.*)$/.exec(line);
   if (!match) return null;
-  // Native rename only rewrites bare title keys.
-  const key = keyLower === 'title' ? match[1]! : unquoteYamlScalar(match[1]!);
+  const key = unquoteYamlScalar(match[1]!);
   return key.toLowerCase() === keyLower ? match : null;
 }
 

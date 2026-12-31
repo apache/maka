@@ -74,19 +74,36 @@ impl BakaRealtimeCallTextHost {
         })
     }
 
+    pub fn realtime_cascade_supported(&self) -> bool {
+        true
+    }
+
     pub async fn start_realtime(this: Instance<Self>, input: Value) -> Result<(), String> {
         let (state, notify) = this.with(|host| (host.state.clone(), host.notify.clone()));
+        let is_cascade = input["config"]["mode"].as_str() == Some("cascade");
         let backend = input["config"]["backend"].as_str().unwrap_or("");
-        let user_text = backend != "gemini_live";
-        state.lock().unwrap().snapshots.push_back(json!({
-            "phase": "speaking",
-            "level": 0.2,
-            "latencyMs": 28,
-            "screen": false,
-            "userText": user_text,
-            "caption": "Live model caption stays visible while muted",
-            "error": null
-        }));
+        let user_text = is_cascade || backend != "gemini_live";
+        if is_cascade {
+            state.lock().unwrap().snapshots.push_back(json!({
+                "phase": "connecting",
+                "level": 0.0,
+                "latencyMs": null,
+                "screen": false,
+                "userText": false,
+                "caption": "",
+                "error": null
+            }));
+        } else {
+            state.lock().unwrap().snapshots.push_back(json!({
+                "phase": "speaking",
+                "level": 0.2,
+                "latencyMs": 28,
+                "screen": false,
+                "userText": user_text,
+                "caption": "Live model caption stays visible while muted",
+                "error": null
+            }));
+        }
         notify.notify_waiters();
         Ok(())
     }
@@ -406,6 +423,42 @@ fn muted_capsule_keeps_live_caption_and_routes_relay_bar_by_user_text_capability
         state.lock().unwrap().main_chat_sends,
         vec!["send to main baka".to_string()]
     );
+}
+
+#[test]
+fn cascade_call_hides_screen_share_keeps_realtime_screen_pref_and_shows_typing_while_connecting() {
+    let (mut app, _state) = build_app();
+    app.wait_for("text:fixture-ready:yes").unwrap();
+
+    // Start Cascade call while Realtime prefs hold gemini_live (vision=true, userText=false) and screen=true.
+    app.press("role:button[Start cascade call]").unwrap();
+    app.wait_for("text:call-state:call:live:text-off").unwrap();
+    app.wait_for("text:pref-screen:on").unwrap();
+
+    // Screen share button must be completely hidden in Cascade mode so Realtime's screen pref cannot be mutated.
+    assert!(
+        app.screen()
+            .accessibility_state("role:button[Share screen]")
+            .is_err(),
+        "Share screen button must be hidden during Cascade calls"
+    );
+    assert!(
+        app.screen()
+            .accessibility_state("role:button[Stop sharing screen]")
+            .is_err(),
+        "Stop sharing screen button must be hidden during Cascade calls"
+    );
+
+    // Even during connecting (and even though Realtime backend is gemini_live with userText=false),
+    // Cascade shows the disabled Type in live call button instead of consulting backend caps.
+    let type_btn = app
+        .screen()
+        .accessibility_state("role:button[Type in live call]")
+        .expect("Type in live call button should appear while connecting in Cascade mode");
+    assert!(type_btn.disabled);
+
+    // Realtime screen preference remains untouched.
+    assert!(app.shows("pref-screen:on"));
 }
 
 #[test]

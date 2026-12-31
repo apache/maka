@@ -286,10 +286,6 @@ pub(super) enum AdmissionError {
     /// Blocked until a Queue topic commit occurs (for example, restoring an
     /// archived session commits with `CommitTopic::Queue`).
     BlockedUntilQueueChange(String),
-    /// Cannot succeed for this request within the current activation (for
-    /// example, a disabled executor/runtime or an immutable persisted-state
-    /// mismatch). Only replacing/cancelling the request or starting a new
-    /// activation can unblock it.
     Permanent(String),
 }
 impl From<String> for AdmissionError {
@@ -640,8 +636,10 @@ impl Owner {
             crate::remote_inference::RemoteInference::new(inference_router.clone());
         let executors = crate::executor::Executors::capture_with_router(
             &context,
+            &root,
+            &data_source,
             &settings.executors,
-            settings.external.as_ref(),
+            settings.external.take(),
             inference_router.clone(),
         )?;
         let private_paths = resources.private_paths.into_iter().chain(
@@ -2066,6 +2064,35 @@ fn metadata_rejection(title: &str, labels: &[String]) -> Option<Rejection> {
 }
 
 impl Owner {
+    pub(crate) fn try_reconfigure(&self, next: &Value) -> bool {
+        if self.store.checkpoint_execution().is_some() || self.retiring.is_cancelled() {
+            return false;
+        }
+        let Ok(mut settings) = Configuration::deserialize(next) else {
+            return false;
+        };
+        let Some(external) = settings.external.take() else {
+            return false;
+        };
+        if settings != self.settings {
+            return false;
+        }
+        let Ok(root) = self.store.owned_root() else {
+            return false;
+        };
+        match self.executors.enable_runtimes(external) {
+            Ok(true) => {
+                root.capability_source_changed();
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                tracing::warn!(%error, "Agent external runtime update rejected");
+                false
+            }
+        }
+    }
+
     pub(crate) fn prepare_retirement(
         &self,
     ) -> Option<Box<dyn maka_host_runtime::application::NativeRetirement>> {

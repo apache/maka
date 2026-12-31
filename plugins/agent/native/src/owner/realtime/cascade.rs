@@ -729,7 +729,15 @@ pub(crate) async fn run_with_brain(
                             )
                             .await?;
                         }
-                        Some(Input::Context(Context::ToolResult { id, text, is_error })) => {
+                        Some(Input::Context(Context::ToolResult {
+                            id,
+                            text,
+                            is_error,
+                            background,
+                        })) => {
+                            if let Some(bg) = background {
+                                push_background_update(&mut pending_background, bg);
+                            }
                             if let Some(pos) = pending_tool_batches
                                 .iter()
                                 .position(|batch| batch.calls.iter().any(|c| c.id == id))
@@ -1464,6 +1472,8 @@ mod tests {
             connection_id: None,
             model: Some("gpt-5".into()),
             endpoint: None,
+            voice: None,
+            locale: None,
             screen: false,
             test: false,
         };
@@ -1475,6 +1485,8 @@ mod tests {
             connection_id: Some("conn-1".into()),
             model: Some("   ".into()),
             endpoint: None,
+            voice: None,
+            locale: None,
             screen: false,
             test: false,
         };
@@ -1486,6 +1498,8 @@ mod tests {
             connection_id: Some("conn-1".into()),
             model: Some("claude-sonnet".into()),
             endpoint: None,
+            voice: Some("com.apple.voice.compact.zh-CN.Tingting".into()),
+            locale: Some("zh-CN".into()),
             screen: true,
             test: false,
         };
@@ -1810,6 +1824,7 @@ mod tests {
                 id: "tc-1".into(),
                 text: "queued".into(),
                 is_error: false,
+                background: None,
             }))
             .await
             .unwrap();
@@ -2185,6 +2200,7 @@ mod tests {
                 id: "tc-slow".into(),
                 text: "benchmark_done".into(),
                 is_error: false,
+                background: None,
             }))
             .await
             .unwrap();

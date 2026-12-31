@@ -700,6 +700,8 @@
   "Download local model": "下載本地模型",
   "Offline Q&A, private summarization, and high-accuracy polishing": "離線問答、私密摘要及高精度本地潤飾",
   "Use {model}": "使用 {model}",
+  "Local speech recognition": "本機語音識別",
+  "Not available on this device.": "此裝置不支援。",
   "Qwen3-ASR 1.7B (Apple Silicon GPU · Highest accuracy)": "Qwen3-ASR 1.7B（Apple Silicon GPU · 旗艦高精準）",
   "Qwen3-ASR 1.7B (CPU · Highest accuracy, slower)": "Qwen3-ASR 1.7B（CPU · 旗艦高精準，速度較慢）",
   "Flagship highest-accuracy offline recognition accelerated by Apple Silicon Metal GPU.": "由 Apple Silicon Metal GPU 加速的旗艦高精準離線語音識別。",

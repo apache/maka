@@ -85,7 +85,6 @@ import {
   lookTokens,
   mix,
   PILL,
-  sideMarkPalette,
   presetLooks,
   sameLookColors,
   shapeValue,
@@ -207,8 +206,9 @@ function lookShape(look: () => Look | null, dark?: boolean) {
   };
 }
 /** The shape of the look in effect. */
-export const { radius, lineWidth, letterSpacing, raisedShadow, controlShadow, floatingShadow } =
-  lookShape(() => appearance.look());
+const activeLookShape = lookShape(() => appearance.look());
+const { letterSpacing } = activeLookShape;
+export const { radius, lineWidth, raisedShadow, controlShadow, floatingShadow } = activeLookShape;
 type Tone = keyof typeof DARK;
 // The desktop window's regions. The sidebar (`chrome`) and the content `panel` are the canvas; the
 // panel is framed by a line. On the panel, a container (a message, a tool's card, the composer's
@@ -594,64 +594,7 @@ export const readingTextStyle = () => {
   const body = chatBodyTextStyle();
   return spacing ? { ...body, letterSpacing: spacing } : body;
 };
-type SideMarkPartStyles = {
-  mark: {
-    backgroundColor?: string;
-    borderRadius?: number;
-    textDecorationStyle?: 'dashed';
-    textDecorationColor: string;
-    textDecorationThickness?: number;
-  };
-  activeMark: {
-    color: string;
-    backgroundColor?: string;
-    borderRadius?: number;
-    textDecorationStyle?: 'solid';
-    textDecorationColor: string;
-    textDecorationThickness?: number;
-  };
-};
-let sideMarkStylesCache: { key: string; value: SideMarkPartStyles } | null = null;
-/** Shared TextView part styles for side-question and draft-quote inline passage marks. */
-export const sideMarkStyles = (): SideMarkPartStyles => {
-  const background = C.background;
-  const foreground = C.text;
-  const primary = C.accent;
-  const look = appearance.look();
-  const high = highContrast();
-  const markRadius = radius(3);
-  const key = [platform.idiom, background, foreground, primary, high ? 1 : 0, markRadius].join('|');
-  if (sideMarkStylesCache?.key === key) return sideMarkStylesCache.value;
-  const palette = sideMarkPalette({ background, foreground, primary }, look);
-  const value: SideMarkPartStyles =
-    platform.idiom === 'terminal'
-      ? {
-          mark: { textDecorationColor: palette.activeUnderline },
-          activeMark: {
-            color: palette.activeUnderline,
-            textDecorationColor: palette.activeUnderline,
-          },
-        }
-      : {
-          mark: {
-            backgroundColor: palette.tint,
-            borderRadius: markRadius,
-            textDecorationStyle: 'dashed' as const,
-            textDecorationColor: palette.underline,
-            textDecorationThickness: 1.5,
-          },
-          activeMark: {
-            color: foreground,
-            backgroundColor: palette.activeTint,
-            borderRadius: markRadius,
-            textDecorationStyle: 'solid' as const,
-            textDecorationColor: palette.activeUnderline,
-            textDecorationThickness: 2,
-          },
-        };
-  sideMarkStylesCache = { key, value };
-  return value;
-};
+
 export const secondaryTextStyle = {
   fontSize: fontSizes.secondary,
   lineHeight: platform.idiom === 'terminal' ? 16 : 20,
@@ -750,10 +693,7 @@ export const disclosureContentInset = (terminal: number) =>
  * A switch or action row among labelled text fields. On the desktop it gets the
  * fields' box, so its inset text lines up with the text typed in them.
  */
-export const fieldBoxStyle = () =>
-  platform.idiom === 'terminal'
-    ? {}
-    : { borderWidth: lineWidth(), borderColor: C.line, backgroundColor: C.background };
+
 // State layers. Hover, press, selection and keyboard focus lay the ink over whatever the element
 // rests on, so a state reads alike on the sidebar, the panel, a sheet or a menu and no surface needs
 // a hover fill of its own. Dark layers are a little stronger so they look equal. A transparent

@@ -18,6 +18,7 @@
  */
 
 import {
+  platform,
   cleanup,
   effect,
   Image,
@@ -271,7 +272,9 @@ function NoteReader(props: { target: NotesConnection; id: string }) {
                 <Text style={{ ...type.body, color: token('muted-foreground') }}>
                   {entry().document
                     ? tr('Empty note')
-                    : tr('This note is too large to display on iPhone.')}
+                    : platform.os === 'android'
+                      ? tr('This note is too large to display on this device.')
+                      : tr('This note is too large to display on iPhone.')}
                 </Text>
               }
             >
@@ -372,7 +375,9 @@ function NotePicture(props: { target: NotesConnection; item: Picture; close: () 
               icon="file"
               title={
                 image()?.kind === 'tooLarge'
-                  ? tr('This image is too large to display on iPhone.')
+                  ? platform.os === 'android'
+                    ? tr('This image is too large to display on this device.')
+                    : tr('This image is too large to display on iPhone.')
                   : tr('Could not load attachment')
               }
               actionTitle={image()?.kind === 'tooLarge' ? undefined : tr('Retry')}

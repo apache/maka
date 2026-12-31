@@ -34,7 +34,7 @@ import type {
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import { createHost, uiHost } from './host';
 import { settingsValue } from './settingsReply';
-import { tr } from './locale';
+import { currentLocale, tr } from './locale';
 import { toast } from './toastStore';
 
 export const supportsRealtime = () =>
@@ -43,6 +43,54 @@ export const supportsRealtime = () =>
   (platform.os === 'macos' || platform.os === 'windows');
 
 export type Backend = RealtimeProtocol;
+export type CallMode = 'realtime' | 'cascade';
+
+export const supportsCascade = (): boolean => {
+  if (!supportsRealtime()) return false;
+  const nativeSupported = (host as { realtimeCascadeSupported?: () => boolean })
+    .realtimeCascadeSupported;
+  if (typeof nativeSupported === 'function') {
+    try {
+      return Boolean(nativeSupported.call(host));
+    } catch {
+      return false;
+    }
+  }
+  return platform.os === 'macos';
+};
+
+export const effectiveCallMode = (mode: CallMode): CallMode =>
+  mode === 'cascade' && supportsCascade() ? 'cascade' : 'realtime';
+
+export type SystemTtsVoice = {
+  id: string;
+  name: string;
+  language: string;
+};
+
+export function listSystemTtsVoices(): SystemTtsVoice[] {
+  const nativeList = (host as { realtimeTtsVoices?: () => unknown[] }).realtimeTtsVoices;
+  if (typeof nativeList !== 'function') return [];
+  try {
+    const raw = nativeList.call(host);
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set<string>();
+    const voices: SystemTtsVoice[] = [];
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const record = item as Record<string, unknown>;
+      const id = typeof record.id === 'string' ? record.id.trim() : '';
+      const name = typeof record.name === 'string' ? record.name.trim() : '';
+      const language = typeof record.language === 'string' ? record.language.trim() : '';
+      if (!id || !name || seen.has(id)) continue;
+      seen.add(id);
+      voices.push({ id, name, language });
+    }
+    return voices;
+  } catch {
+    return [];
+  }
+}
 
 export type RealtimeEndpointPreviewInput = {
   baseUrl: string;
@@ -97,10 +145,14 @@ export const capabilities = () => host.realtimeCapabilities() as Capabilities;
 
 type Preferences = {
   enabled: boolean;
+  callMode: CallMode;
   backend: Backend;
   connectionId?: string | null;
   model?: string;
   endpoint?: string;
+  cascadeConnectionId?: string | null;
+  cascadeModel?: string | null;
+  cascadeVoice?: string | null;
   screen: boolean;
   typing: string | null;
   hold: string | null;
@@ -134,7 +186,11 @@ export function isCallTextActive(
 const storageKey = 'maka.baka.realtime';
 const defaults: Preferences = {
   enabled: false,
+  callMode: 'realtime',
   backend: 'minicpm',
+  cascadeConnectionId: null,
+  cascadeModel: null,
+  cascadeVoice: null,
   screen: false,
   typing: typingShortcut,
   hold: null,
@@ -236,14 +292,24 @@ function parsePreferences(raw: string) {
         : value?.backend === 'gemini'
           ? 'gemini_live'
           : value?.backend;
+  const callMode: CallMode =
+    value?.callMode === undefined
+      ? 'realtime'
+      : value.callMode === 'realtime' || value.callMode === 'cascade'
+        ? value.callMode
+        : (undefined as unknown as CallMode);
   const hasTyping = value !== null && typeof value === 'object' && Object.hasOwn(value, 'typing');
   const typing = hasTyping ? value.typing : typingShortcut;
   if (
     typeof value?.enabled !== 'boolean' ||
+    (callMode !== 'realtime' && callMode !== 'cascade') ||
     !Object.hasOwn(protocols, backend) ||
     (value.connectionId != null && typeof value.connectionId !== 'string') ||
     (value.model != null && typeof value.model !== 'string') ||
     (value.endpoint != null && typeof value.endpoint !== 'string') ||
+    (value.cascadeConnectionId != null && typeof value.cascadeConnectionId !== 'string') ||
+    (value.cascadeModel != null && typeof value.cascadeModel !== 'string') ||
+    (value.cascadeVoice != null && typeof value.cascadeVoice !== 'string') ||
     typeof value.screen !== 'boolean' ||
     (typing !== null &&
       (typeof typing !== 'string' || !isRecordableShortcut(typing, apple, keys))) ||
@@ -259,10 +325,14 @@ function parsePreferences(raw: string) {
   return {
     value: {
       enabled: value.enabled,
+      callMode,
       backend,
       connectionId: value.connectionId,
       model: value.model ?? undefined,
       endpoint: value.endpoint ?? undefined,
+      cascadeConnectionId: value.cascadeConnectionId ?? null,
+      cascadeModel: value.cascadeModel ?? null,
+      cascadeVoice: value.cascadeVoice ?? null,
       screen: value.screen,
       typing,
       hold: value.hold,
@@ -297,6 +367,8 @@ export function desktopControl(screen: boolean, session: AgentSession | null) {
 
 function createRealtime() {
   const preferences = signal(defaults);
+  const callMode = () => effectiveCallMode(preferences().callMode);
+  const pendingCascadeConnection = signal<string | null>(null);
   const ready = signal(false);
   const state = signal(idle);
   const muted = signal(false);
@@ -370,7 +442,29 @@ function createRealtime() {
     }
   };
   const input = (test: boolean) => {
-    const { backend, connectionId, model, endpoint, screen } = preferences();
+    const {
+      backend,
+      connectionId,
+      model,
+      endpoint,
+      cascadeConnectionId,
+      cascadeModel,
+      cascadeVoice,
+      screen,
+    } = preferences();
+    if (callMode() === 'cascade') {
+      const trimmedVoice = cascadeVoice?.trim();
+      const trimmedLocale = currentLocale().trim();
+      return {
+        mode: 'cascade' as const,
+        connectionId: cascadeConnectionId?.trim() || null,
+        model: cascadeModel?.trim() || undefined,
+        ...(trimmedVoice ? { voice: trimmedVoice } : {}),
+        ...(trimmedLocale ? { locale: trimmedLocale } : {}),
+        screen: false,
+        test,
+      };
+    }
     const trimmedEndpoint = endpoint?.trim();
     return {
       backend,
@@ -383,14 +477,19 @@ function createRealtime() {
   };
   const run = async (test: boolean, silent: boolean) => {
     try {
-      if (preferences().connectionId === undefined) {
+      const mode = callMode();
+      if (mode === 'realtime' && preferences().connectionId === undefined) {
         await connections(preferences().backend);
         if (stopping()) return;
         await saving;
         if (stopping() || error()) return;
       }
       const config = input(test);
-      if (!config.connectionId) throw new Error(tr('Choose a model connection'));
+      if (mode === 'cascade') {
+        if (!config.connectionId || !config.model) throw new Error(tr('Choose a text model'));
+      } else if (!config.connectionId) {
+        throw new Error(tr('Choose a model connection'));
+      }
       if (!test && !(await openBaka())) throw new Error(tr('Baka could not be opened'));
       if (stopping()) return;
       await host.startRealtime({ config, muted: silent });
@@ -425,8 +524,14 @@ function createRealtime() {
     }
   };
   const start = (test: boolean, silent = false) => {
-    if (!preferences().enabled || session() || stopping()) return;
-    if (preferences().connectionId === null) {
+    const current = preferences();
+    if (!current.enabled || session() || stopping()) return;
+    if (callMode() === 'cascade') {
+      if (!current.cascadeConnectionId?.trim() || !current.cascadeModel?.trim()) {
+        error.set(report(tr('Choose a text model')));
+        return;
+      }
+    } else if (current.connectionId === null) {
       error.set(report(tr('Choose a model connection')));
       return;
     }
@@ -475,13 +580,21 @@ function createRealtime() {
         : connectionChanged && !Object.hasOwn(patch, 'endpoint')
           ? { ...previous, endpoint: undefined, ...patch }
           : { ...previous, ...patch };
+    const previousMode = effectiveCallMode(previous.callMode);
+    const nextMode = effectiveCallMode(next.callMode);
     const disconnect =
       !next.enabled ||
-      next.backend !== previous.backend ||
-      next.connectionId !== previous.connectionId ||
-      next.model !== previous.model ||
-      next.endpoint !== previous.endpoint;
-    if (disconnect || next.screen !== previous.screen) {
+      nextMode !== previousMode ||
+      (nextMode === 'realtime'
+        ? next.backend !== previous.backend ||
+          next.connectionId !== previous.connectionId ||
+          next.model !== previous.model ||
+          next.endpoint !== previous.endpoint
+        : next.cascadeConnectionId !== previous.cascadeConnectionId ||
+          next.cascadeModel !== previous.cascadeModel ||
+          next.cascadeVoice !== previous.cascadeVoice);
+    const screenChangedInRealtime = nextMode === 'realtime' && next.screen !== previous.screen;
+    if (disconnect || screenChangedInRealtime) {
       if (session() || stopping()) void stop(!disconnect && session() === 'call' && !stopping());
       else state.set(idle);
       error.set('');
@@ -549,6 +662,10 @@ function createRealtime() {
     initialize,
     ensureSession: () => openBaka(),
     preferences,
+    callMode,
+    pendingCascadeConnection: () => pendingCascadeConnection(),
+    setPendingCascadeConnection: (connectionId: string | null) =>
+      pendingCascadeConnection.set(connectionId),
     connections,
     ready,
     state,

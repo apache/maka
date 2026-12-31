@@ -49507,6 +49507,12 @@ export const contracts: {
               endpoint: {
                 type: ['string', 'null'],
               },
+              voice: {
+                type: ['string', 'null'],
+              },
+              locale: {
+                type: ['string', 'null'],
+              },
               screen: {
                 type: 'boolean',
               },
@@ -121392,6 +121398,12 @@ export const contracts: {
                   $ref: '#/$defs/ComputerElement',
                 },
               },
+              windows: {
+                type: ['array', 'null'],
+                items: {
+                  $ref: '#/$defs/ComputerWindowSummary',
+                },
+              },
               frame: {
                 anyOf: [
                   {
@@ -121472,7 +121484,7 @@ export const contracts: {
                         maxItems: 4,
                       },
                     },
-                    required: ['role', 'name', 'point'],
+                    required: ['role', 'point'],
                   },
                   {
                     type: 'object',
@@ -121491,6 +121503,22 @@ export const contracts: {
                     required: ['role', 'name', 'type'],
                   },
                 ],
+              },
+              ComputerWindowSummary: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  app: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                },
+                required: ['id', 'app'],
               },
               ComputerFrame: {
                 type: 'object',
@@ -122045,6 +122073,12 @@ export const contracts: {
                   $ref: '#/$defs/ComputerElement',
                 },
               },
+              windows: {
+                type: ['array', 'null'],
+                items: {
+                  $ref: '#/$defs/ComputerWindowSummary',
+                },
+              },
               frame: {
                 anyOf: [
                   {
@@ -122125,7 +122159,7 @@ export const contracts: {
                         maxItems: 4,
                       },
                     },
-                    required: ['role', 'name', 'point'],
+                    required: ['role', 'point'],
                   },
                   {
                     type: 'object',
@@ -122144,6 +122178,22 @@ export const contracts: {
                     required: ['role', 'name', 'type'],
                   },
                 ],
+              },
+              ComputerWindowSummary: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  app: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                },
+                required: ['id', 'app'],
               },
               ComputerFrame: {
                 type: 'object',

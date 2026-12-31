@@ -25,6 +25,7 @@ import type {
   QuoteRef,
   ServiceMethods,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import { appearance } from './appearance';
 import { historyRowKey, messageBytes } from './history';
 import { useHost } from './host';
 import { Icon } from './Icon';
@@ -34,15 +35,17 @@ import { readOriginalPage, type OriginalPagePosition } from './MessageCopy';
 import { DialogClose, DialogHeader, ModalDialog } from './ModalDialog';
 import { errorMessage, errorText, message, renderText, UiError, type UiText } from './text';
 import {
-  ActionButton,
   Button,
-  C,
-  captionTextStyle,
-  chatBodyTextStyle,
-  lineWidth,
-  radius,
-  textTooltip,
-} from './ui';
+  FONT_SIZES,
+  layeredColor,
+  resolveFocusRingStyle,
+  resolveReadableToneAcross,
+  resolveReadingTextStyle,
+  resolveSurfaceStatusForeground,
+  resolveThemeNominalRadius,
+  Tooltip,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 export type TranscriptLocation = Omit<
   ServiceMethods['agent']['historyTranscript']['input'],
@@ -78,41 +81,99 @@ export function ForwardedMessagesButton(props: {
   preview?: boolean;
   disabled?: boolean;
 }) {
+  const theme = () => useResolvedTheme();
   const open = signal<string | null>(null);
   const action = () =>
     props.preview
       ? tr('Preview {name}', { name: countLabel(props.card) })
       : tr('Expand {name}', { name: countLabel(props.card) });
+  const fill = () =>
+    props.preview ? theme().surfaces.panel.background : theme().surfaces.group.background;
+  const cardBgs = () => {
+    const t = theme();
+    const bg = fill();
+    return [
+      bg,
+      layeredColor(bg, t.colors.text, 'hover', t.dark, t.highContrast),
+      layeredColor(bg, t.colors.text, 'press', t.dark, t.highContrast),
+    ];
+  };
+  const cardAccentFg = () => {
+    const t = theme();
+    return resolveReadableToneAcross(t.colors.accentText, cardBgs(), {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
+  const cardSecondaryFg = () => {
+    const t = theme();
+    return resolveReadableToneAcross(t.colors.secondary, cardBgs(), {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
+  const cardMutedFg = () => {
+    const t = theme();
+    return resolveReadableToneAcross(t.colors.muted, cardBgs(), {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
   return (
     <>
       <Button
+        emphasis="bare"
         accessibilityLabel={action()}
         accessibilityDescription={nameOf(props.card)}
-        tooltip={textTooltip(() => nameOf(props.card))}
-        surface="filled"
-        fill={props.preview ? C.panel : C.card}
+        tooltip={<Tooltip content={nameOf(props.card)} />}
         disabled={props.disabled}
         onPress={() => open.set(identity(props.card))}
         style={{
           flexDirection: 'row',
           alignItems: 'center',
+          justifyContent: 'flex-start',
           alignSelf: props.preview ? 'stretch' : 'flex-start',
           maxWidth: '100%',
           minWidth: 0,
           gap: 7,
           paddingHorizontal: props.preview ? 12 : 9,
           paddingVertical: props.preview ? 11 : 6,
-          backgroundColor: props.preview ? C.panel : C.card,
-          borderRadius: radius(props.preview ? 9 : 8),
-          borderWidth: 1,
-          borderColor: C.lineSoft,
+          backgroundColor: fill(),
+          borderRadius: theme().terminal
+            ? 0
+            : resolveThemeNominalRadius(theme(), props.preview ? 9 : 8),
+          borderWidth: theme().geometry.lineWidth,
+          borderColor: theme().colors.lineSoft,
         }}
+        hoverStyle={{
+          backgroundColor: layeredColor(
+            fill(),
+            theme().colors.text,
+            'hover',
+            theme().dark,
+            theme().highContrast,
+          ),
+        }}
+        activeStyle={{
+          backgroundColor: layeredColor(
+            fill(),
+            theme().colors.text,
+            'press',
+            theme().dark,
+            theme().highContrast,
+          ),
+        }}
+        focusStyle={resolveFocusRingStyle(theme())}
       >
-        <Icon name="copy" color={C.accent} size={15} />
+        <Icon name="copy" color={cardAccentFg()} size={15} />
         <Text
           style={{
-            ...captionTextStyle,
-            color: C.text,
+            ...captionStyle(),
+            color: theme().colors.text,
             flexShrink: 1,
             minWidth: 0,
             numberOfLines: 1,
@@ -121,14 +182,21 @@ export function ForwardedMessagesButton(props: {
         >
           {nameOf(props.card)}
         </Text>
-        <Text style={{ ...captionTextStyle, color: C.muted, flexShrink: 0 }}>
+        <Text
+          style={{
+            ...captionStyle(),
+            color: cardMutedFg(),
+            flexShrink: 0,
+            fontVariant: ['tabular-nums'],
+          }}
+        >
           · {countLabel(props.card)}
         </Text>
         <If when={props.preview}>
           <View style={{ flex: 1 }} />
-          <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Preview')}</Text>
+          <Text style={{ ...captionStyle(), color: cardSecondaryFg() }}>{tr('Preview')}</Text>
         </If>
-        <Icon name="right" color={C.muted} size={14} />
+        <Icon name="right" color={cardMutedFg()} size={14} />
       </Button>
       <If when={open() !== null && open() === identity(props.card)}>
         <ForwardedMessagesDialog card={props.card} note={props.note} close={() => open.set(null)} />
@@ -186,10 +254,18 @@ function TranscriptBody(props: {
   const item = props.card.items[props.index];
   const key = `${props.card.id}/${props.index}/${props.offset}`;
   if (item.role === 'user') {
+    const theme = () => useResolvedTheme();
     return (
       <Text
         accessibilityDescription={speaker(item, props.index)}
-        style={{ ...chatBodyTextStyle(), color: C.text, userSelect: 'text' }}
+        style={{
+          ...resolveReadingTextStyle(theme(), {
+            chatLineSpacing: appearance.chatLineSpacing(),
+            includeLetterSpacing: false,
+          }),
+          color: theme().colors.text,
+          userSelect: 'text',
+        }}
       >
         {props.text}
       </Text>
@@ -282,6 +358,17 @@ function ForwardedMessagesDialog(props: { card: Card; note?: string | null; clos
     }
   };
 
+  const theme = () => useResolvedTheme();
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const chatBodyStyle = () =>
+    resolveReadingTextStyle(theme(), {
+      chatLineSpacing: appearance.chatLineSpacing(),
+      includeLetterSpacing: false,
+    });
+  const dangerFg = () => resolveSurfaceStatusForeground(theme(), 'modal', 'danger');
   const back = () => {
     state.set({ kind: 'idle' });
     page.set(null);
@@ -300,17 +387,29 @@ function ForwardedMessagesDialog(props: { card: Card; note?: string | null; clos
         }
         trailing={<DialogClose onPress={props.close} />}
       />
-      <View style={{ height: lineWidth(), backgroundColor: C.lineSoft, flexShrink: 0 }} />
+      <View
+        style={{
+          height: theme().geometry.lineWidth,
+          backgroundColor: theme().colors.lineSoft,
+          flexShrink: 0,
+        }}
+      />
       <If when={!detail()}>
         <If when={!unavailable()}>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Loading…')}</Text>
+          <Text style={{ ...captionStyle(), color: theme().colors.muted }}>{tr('Loading…')}</Text>
         </If>
         <If when={unavailable()}>
-          <Text style={{ ...chatBodyTextStyle(), color: C.secondary, userSelect: 'text' }}>
+          <Text
+            style={{
+              ...chatBodyStyle(),
+              color: theme().colors.secondary,
+              userSelect: 'text',
+            }}
+          >
             {'summary' in initial ? initial.summary : ''}
           </Text>
-          <Text style={{ ...captionTextStyle, color: C.danger }}>{renderText(unavailable()!)}</Text>
-          <ActionButton label={tr('Retry')} onPress={() => void load()} />
+          <Text style={{ ...captionStyle(), color: dangerFg() }}>{renderText(unavailable()!)}</Text>
+          <Button emphasis="default" label={tr('Retry')} onPress={() => void load()} />
         </If>
       </If>
       <If when={detail() && page() === null}>
@@ -332,7 +431,7 @@ function ForwardedMessagesDialog(props: { card: Card; note?: string | null; clos
                   >
                     <If when={!user}>
                       <View style={{ paddingTop: 3 }}>
-                        <Icon name="bot" color={C.muted} size={16} />
+                        <Icon name="bot" color={theme().colors.muted} size={16} />
                       </View>
                     </If>
                     <View
@@ -345,9 +444,13 @@ function ForwardedMessagesDialog(props: { card: Card; note?: string | null; clos
                               flexShrink: 1,
                               paddingHorizontal: 12,
                               paddingVertical: 8,
-                              backgroundColor: C.card,
-                              borderRadius: radius(12),
-                              borderBottomRightRadius: radius(4),
+                              backgroundColor: theme().surfaces.group.background,
+                              borderRadius: theme().terminal
+                                ? 0
+                                : resolveThemeNominalRadius(theme(), 12),
+                              borderBottomRightRadius: theme().terminal
+                                ? 0
+                                : resolveThemeNominalRadius(theme(), 4),
                             }
                           : { flex: 1 }),
                       }}
@@ -367,14 +470,14 @@ function ForwardedMessagesDialog(props: { card: Card; note?: string | null; clos
                             gap: 8,
                           }}
                         >
-                          <Text style={{ ...captionTextStyle, color: C.muted }}>
+                          <Text style={{ ...captionStyle(), color: theme().colors.muted }}>
                             {tr('Preview')}
                           </Text>
-                          <ActionButton
+                          <Button
+                            emphasis="quiet"
                             label={
                               failure()?.index === index() ? tr('Retry') : tr('Show message source')
                             }
-                            tone="quiet"
                             loading={pending()?.index === index()}
                             disabled={loading()}
                             onPress={() => void read(index(), { kind: 'start' })}
@@ -391,14 +494,19 @@ function ForwardedMessagesDialog(props: { card: Card; note?: string | null; clos
                 style={{
                   flexDirection: 'row',
                   gap: 8,
-                  borderTopWidth: 1,
-                  borderColor: C.lineSoft,
+                  borderTopWidth: theme().geometry.lineWidth,
+                  borderColor: theme().colors.lineSoft,
                   paddingTop: 12,
                 }}
               >
-                <Icon name="note" size={15} color={C.muted} />
+                <Icon name="note" size={15} color={theme().colors.muted} />
                 <Text
-                  style={{ ...captionTextStyle, color: C.secondary, flex: 1, userSelect: 'text' }}
+                  style={{
+                    ...captionStyle(),
+                    color: theme().colors.secondary,
+                    flex: 1,
+                    userSelect: 'text',
+                  }}
                 >
                   {detail()?.note}
                 </Text>
@@ -421,20 +529,17 @@ function ForwardedMessagesDialog(props: { card: Card; note?: string | null; clos
               </View>
             </Scroll>
             <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-              <ActionButton
-                label={tr('Go back')}
-                tone="quiet"
-                onPress={back}
-                disabled={loading()}
-              />
+              <Button emphasis="quiet" label={tr('Go back')} onPress={back} disabled={loading()} />
               <View style={{ flex: 1 }} />
-              <ActionButton
+              <Button
+                emphasis="default"
                 label={tr('Previous page')}
                 loading={pending()?.direction === 'before'}
                 disabled={part().offset === 0 || loading()}
                 onPress={() => void read(part().index, { kind: 'before', offset: part().offset })}
               />
-              <ActionButton
+              <Button
+                emphasis="default"
                 label={tr('Next page')}
                 loading={pending()?.direction === 'after'}
                 disabled={part().end === detail()!.card.items[part().index].totalBytes || loading()}
@@ -445,7 +550,7 @@ function ForwardedMessagesDialog(props: { card: Card; note?: string | null; clos
         )}
       </Each>
       <If when={failure()}>
-        <Text style={{ ...captionTextStyle, color: C.danger }}>
+        <Text style={{ ...captionStyle(), color: dangerFg() }}>
           {renderText(failure()!.reason)}
         </Text>
       </If>

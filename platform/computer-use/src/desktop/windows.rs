@@ -475,6 +475,9 @@ pub(super) fn elements(id: &Identity) -> Result<Vec<Element>> {
             let focused = focused_id
                 .as_ref()
                 .is_some_and(|focused| handle.as_ref() == Some(focused));
+            // Preserve any node exposing a UIA control pattern (including scroll,
+            // invoke, toggle, select, expand, set_value, text).
+            let has_interactive_action = !n.actions.is_empty();
             Some(Element {
                 handle,
                 bounds: [x, y, r - x, b - y],
@@ -485,6 +488,7 @@ pub(super) fn elements(id: &Identity) -> Result<Vec<Element>> {
                 secure: n.is_password == Some(true),
                 enabled: n.enabled != Some(false),
                 focused,
+                has_interactive_action,
             })
         })
         .collect())
