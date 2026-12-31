@@ -685,6 +685,45 @@ test('editing block tags across comments preserves the comments and the rest of 
   assert.equal(updateFrontmatterTags(raw, []), start + rest);
 });
 
+test('clearing priority keeps an indented comment out of a literal status', () => {
+  const start = '---\nstatus: |-\n  done\n';
+  const source = start + 'priority: high\n  # keep\n---\nBody\n';
+  const cleared = updateFrontmatterPriority(source, null);
+  assert.equal(extractFrontmatterStatus(cleared), 'done');
+  assert.equal(cleared, start + '# keep\n---\nBody\n');
+});
+
+test('clearing status keeps a comment after a blank line out of a folded title', () => {
+  const start = '\uFEFF---\r\ntitle: >2- # heading\r\n  Plan\r\n';
+  const end = '  # keep\r\n...\r\nBody\r\n';
+  const source = start + 'status: done\r\n\r\n' + end;
+  const cleared = updateFrontmatterStatus(source, null);
+  assert.equal(parseFrontmatterMeta(cleared).title, 'Plan');
+  assert.equal(cleared, start + '\r\n# keep\r\n...\r\nBody\r\n');
+  assert.equal(updateFrontmatterStatus(source, 'todo'), source.replace('done', 'todo'));
+  assert.equal(
+    updateFrontmatterStatus('---\ntitle: Plan\nstatus: done\n  # keep\n---\n', null),
+    '---\ntitle: Plan\n  # keep\n---\n',
+  );
+});
+
+test('clearing status respects quoted keys and nested block scalar boundaries', () => {
+  const end = '    # keep\n---\nBody\n';
+  for (const prefix of [
+    '"draft:title": |-\n  Plan\n',
+    'meta:\n  title: |-\n    Plan\n',
+    'meta:\n  - |-\n    Plan\n',
+  ]) {
+    const start = '---\n' + prefix;
+    assert.equal(
+      updateFrontmatterStatus(start + 'status: done\n' + end, null),
+      start + end.trimStart(),
+    );
+  }
+  const start = '---\nmeta:\n  title: |-\n    Plan\n  author: Zara\n';
+  assert.equal(updateFrontmatterStatus(start + 'status: done\n' + end, null), start + end);
+});
+
 test('clearing tags keeps standalone comments out of preceding block scalars', () => {
   for (const [key, header, value] of [
     ['status', '|-', 'done'],

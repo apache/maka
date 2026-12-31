@@ -633,6 +633,25 @@ function findTopLevelTagsSpans(lines: readonly FrontmatterLine[]) {
   return { spans, incomplete };
 }
 
+function textAfterRemoval(lines: readonly FrontmatterLine[], text: string): string {
+  if (!/^[ \t]+#/.test(text)) return text;
+  // YAML can absorb a newly adjacent indented comment into a block scalar, even in a nested mapping.
+  let indent = Infinity;
+  for (let i = lines.length - 1; i >= 0 && indent > 0; i -= 1) {
+    const line = lines[i]!.text;
+    const depth = line.search(/\S/);
+    if (depth < 0 || depth >= indent) continue;
+    indent = depth;
+    const { value } = splitYamlInlineComment(line.slice(depth));
+    const header = value
+      .slice(value.lastIndexOf(':') + 1)
+      .trim()
+      .replace(/^-\s+/, '');
+    if (YAML_BLOCK_SCALAR_RE.test(header) && depth < text.search(/\S/)) return text.trimStart();
+  }
+  return text;
+}
+
 function updateFrontmatterTopLevelScalar(
   markdown: string,
   keyLower: string,
@@ -668,17 +687,27 @@ function updateFrontmatterTopLevelScalar(
     }
 
     const nextLines: FrontmatterLine[] = [];
+    let afterRemoval = false;
     for (let i = 0; i < block.lines.length; i += 1) {
-      if (dropSet.has(i)) continue;
+      if (dropSet.has(i)) {
+        afterRemoval = true;
+        continue;
+      }
       if (clean !== null && i === lastSpan.startIdx) {
         nextLines.push({
           text: `${lastSpan.keyName}: ${formatYamlScalar(clean)}${formatInlineComment(lastSpan.comment)}`,
           eol: block.lines[lastSpan.endIdx]!.eol,
         });
         i = lastSpan.endIdx;
+        afterRemoval = false;
         continue;
       }
-      nextLines.push({ ...block.lines[i]! });
+      const line = { ...block.lines[i]! };
+      if (afterRemoval && line.text.trim()) {
+        line.text = textAfterRemoval(nextLines, line.text);
+        afterRemoval = false;
+      }
+      nextLines.push(line);
     }
 
     if (nextLines.length === 0) {
@@ -816,16 +845,10 @@ export function updateFrontmatterTags(markdown: string, nextTags: readonly strin
       }
       const line = { ...block.lines[i]! };
       line.text = replacement ?? line.text;
-      if (afterRemoval && /^[ \t]+#/.test(line.text)) {
-        // YAML treats an indented comment immediately after a block scalar as part of its value.
-        let prev = nextLines.length - 1;
-        while (prev >= 0 && !/^\S/.test(nextLines[prev]!.text)) prev -= 1;
-        const { value } = splitYamlInlineComment(nextLines[prev]?.text ?? '');
-        if (YAML_BLOCK_SCALAR_RE.test(value.slice(value.indexOf(':') + 1).trim())) {
-          line.text = line.text.trimStart();
-        }
+      if (afterRemoval && line.text.trim()) {
+        line.text = textAfterRemoval(nextLines, line.text);
+        afterRemoval = false;
       }
-      if (line.text.trim()) afterRemoval = false;
       nextLines.push(line);
     }
 
