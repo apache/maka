@@ -720,7 +720,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
           <Scroll style={{ maxHeight: 200 }}>
             <View style={{ gap: 2 }}>
               <Button
-                emphasis="subtle"
+                emphasis="quiet"
                 surface="panel"
                 selected={owner.cwdFilter() === null}
                 accessibilityLabel={tr('All folders')}
@@ -729,18 +729,25 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                   ...importMenuRowStyle(),
                   width: '100%',
                   justifyContent: 'space-between',
+                  backgroundColor: 'transparent',
                 }}
+                hoverStyle={{ backgroundColor: useResolvedTheme().surfaces.floating.states.hover }}
+                activeStyle={{ backgroundColor: useResolvedTheme().surfaces.floating.states.press }}
               >
                 <Text
                   style={{
                     fontSize: FONT_SIZES.secondary,
-                    color: useResolvedTheme().surfaces.panel.foregrounds.text,
+                    color: useResolvedTheme().surfaces.floating.foregrounds.text,
                   }}
                 >
                   {tr('All folders')}
                 </Text>
                 <If when={owner.cwdFilter() === null}>
-                  <Icon name="check" size={14} color={useResolvedTheme().colors.accent} />
+                  <Icon
+                    name="check"
+                    size={14}
+                    color={useResolvedTheme().surfaces.floating.foregrounds.accentText}
+                  />
                 </If>
               </Button>
               <Each of={owner.projects()} key={(project) => project.id}>
@@ -748,7 +755,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                   const active = () => owner.cwdFilter() === project().path;
                   return (
                     <Button
-                      emphasis="subtle"
+                      emphasis="quiet"
                       surface="panel"
                       selected={active()}
                       accessibilityLabel={project().name}
@@ -757,6 +764,13 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                         ...importMenuRowStyle(),
                         width: '100%',
                         justifyContent: 'space-between',
+                        backgroundColor: 'transparent',
+                      }}
+                      hoverStyle={{
+                        backgroundColor: useResolvedTheme().surfaces.floating.states.hover,
+                      }}
+                      activeStyle={{
+                        backgroundColor: useResolvedTheme().surfaces.floating.states.press,
                       }}
                     >
                       <Text
@@ -764,13 +778,17 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                           ...importSingleLineText,
                           flex: 1,
                           fontSize: FONT_SIZES.secondary,
-                          color: useResolvedTheme().surfaces.panel.foregrounds.text,
+                          color: useResolvedTheme().surfaces.floating.foregrounds.text,
                         }}
                       >
                         {project().name}
                       </Text>
                       <If when={active()}>
-                        <Icon name="check" size={14} color={useResolvedTheme().colors.accent} />
+                        <Icon
+                          name="check"
+                          size={14}
+                          color={useResolvedTheme().surfaces.floating.foregrounds.accentText}
+                        />
                       </If>
                     </Button>
                   );

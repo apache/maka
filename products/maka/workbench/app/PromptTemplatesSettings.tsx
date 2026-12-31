@@ -413,7 +413,7 @@ export function PromptTemplatesSettings(props: {
             </If>
           </SettingsSection>
           <If when={saveError() !== null}>
-            <SettingsProblem message={saveError() ?? undefined} />
+            <SettingsProblem message={saveError() ?? undefined} surface="modal" />
           </If>
           <DialogFooter>
             <If when={Boolean(editor()?.id)}>

@@ -277,7 +277,7 @@ export function MemorySettings(props: { owner: MemorySettingsOwner }) {
                 disabled={waiting()}
               />
               <If when={owner.problem()}>
-                <SettingsProblem message={owner.problem()} retry={owner.refresh} />
+                <SettingsProblem message={owner.problem()} retry={owner.refresh} surface="group" />
               </If>
               <If when={owner.draft()}>
                 <MemoryEditor owner={owner} />

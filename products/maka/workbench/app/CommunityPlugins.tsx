@@ -495,7 +495,7 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
             <SearchPlaceholder />
           </If>
           <If when={error() !== ''}>
-            <SettingsProblem message={error()} retry={reload} />
+            <SettingsProblem message={error()} retry={reload} surface="group" />
           </If>
           <If when={!busy() && !error() && !filtered().length && !more()}>
             <SettingsRow label={tr('No matching plugins.')} tone="muted" />

@@ -46,7 +46,7 @@ impl Pr6MigrationTestHost {
     }
 }
 
-fn start_pr6_migration_fixture() -> nsh_testing::Headless {
+fn start_pr6_migration_fixture(idiom: Idiom) -> nsh_testing::Headless {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut registry = maka_workbench::bindings::ui_registry();
     registry.value("host", || Instance::new(Pr6MigrationTestHost));
@@ -68,10 +68,10 @@ fn start_pr6_migration_fixture() -> nsh_testing::Headless {
     })
     .unwrap();
     let config = nsh_engine::EngineConfig {
-        viewport: Size::new(px(1240.0), px(1200.0)),
+        viewport: Size::new(px(1440.0), px(1200.0)),
         environment: Environment {
             os: Os::MacOs,
-            idiom: Idiom::Desktop,
+            idiom,
             ..Environment::default()
         },
         ui_sets: sets,
@@ -82,7 +82,7 @@ fn start_pr6_migration_fixture() -> nsh_testing::Headless {
 
 #[test]
 fn pr6_wave2_migrated_settings_and_plugin_surfaces_work_end_to_end_in_quickjs() {
-    let mut app = start_pr6_migration_fixture();
+    let mut app = start_pr6_migration_fixture(Idiom::Desktop);
     app.wait_for("id:pr6-migration-root").unwrap();
 
     // 1. Live theme switching under MakaUiProvider (Light -> Dark -> Paper Dark Sidebar -> High Contrast)
@@ -100,37 +100,49 @@ fn pr6_wave2_migrated_settings_and_plugin_surfaces_work_end_to_end_in_quickjs() 
     // 2. SettingsTabs + SettingsSwitch (UiSwitch) + SettingsSegmented (SegmentedControl) + SettingsStepper
     app.press("role:tab[Models]").unwrap();
     app.wait_for(
-        "text:tab:models|upd:1|den:balanced|ch:stable|step:4|q:|retry:0|confirm:idle|notes:0",
+        "text:tab:models|upd:1|den:balanced|ch:stable|step:4|q:|retry:0|sel:1|eff:1|confirm:idle|notes:0",
     )
     .unwrap();
 
     app.press("role:switch[Automatic updates]").unwrap();
     app.wait_for(
-        "text:tab:models|upd:0|den:balanced|ch:stable|step:4|q:|retry:0|confirm:idle|notes:0",
+        "text:tab:models|upd:0|den:balanced|ch:stable|step:4|q:|retry:0|sel:1|eff:1|confirm:idle|notes:0",
     )
     .unwrap();
 
     app.press("role:tab[Compact]").unwrap();
     app.wait_for(
-        "text:tab:models|upd:0|den:compact|ch:stable|step:4|q:|retry:0|confirm:idle|notes:0",
+        "text:tab:models|upd:0|den:compact|ch:stable|step:4|q:|retry:0|sel:1|eff:1|confirm:idle|notes:0",
     )
     .unwrap();
 
     app.press("role:button[Increase workers]").unwrap();
     app.wait_for(
-        "text:tab:models|upd:0|den:compact|ch:stable|step:5|q:|retry:0|confirm:idle|notes:0",
+        "text:tab:models|upd:0|den:compact|ch:stable|step:5|q:|retry:0|sel:1|eff:1|confirm:idle|notes:0",
+    )
+    .unwrap();
+
+    // 2b. Selected clickable SettingsRow (P1-1) & checkbox button (P1-2) toggle cleanly
+    app.press("role:button[Active workspace profile]").unwrap();
+    app.wait_for(
+        "text:tab:models|upd:0|den:compact|ch:stable|step:5|q:|retry:0|sel:0|eff:1|confirm:idle|notes:0",
+    )
+    .unwrap();
+    app.press("role:button[Support effort High]").unwrap();
+    app.wait_for(
+        "text:tab:models|upd:0|den:compact|ch:stable|step:5|q:|retry:0|sel:0|eff:0|confirm:idle|notes:0",
     )
     .unwrap();
 
     // 3. SettingsSearch type + Clear IconButton (scoped via label selector)
     app.type_text("label:Filter settings", "relay").unwrap();
     app.wait_for(
-        "text:tab:models|upd:0|den:compact|ch:stable|step:5|q:relay|retry:0|confirm:idle|notes:0",
+        "text:tab:models|upd:0|den:compact|ch:stable|step:5|q:relay|retry:0|sel:0|eff:0|confirm:idle|notes:0",
     )
     .unwrap();
     app.press("role:button[Clear] >> nth=0").unwrap();
     app.wait_for(
-        "text:tab:models|upd:0|den:compact|ch:stable|step:5|q:|retry:0|confirm:idle|notes:0",
+        "text:tab:models|upd:0|den:compact|ch:stable|step:5|q:|retry:0|sel:0|eff:0|confirm:idle|notes:0",
     )
     .unwrap();
 
@@ -139,23 +151,31 @@ fn pr6_wave2_migrated_settings_and_plugin_surfaces_work_end_to_end_in_quickjs() 
     app.wait_for("text:Canary").unwrap();
     app.press("text:Beta").unwrap();
     app.wait_for(
-        "text:tab:models|upd:0|den:compact|ch:beta|step:5|q:|retry:0|confirm:idle|notes:0",
+        "text:tab:models|upd:0|den:compact|ch:beta|step:5|q:|retry:0|sel:0|eff:0|confirm:idle|notes:0",
     )
     .unwrap();
 
     // 4. SettingsProblem Retry button
     app.press("role:button[Retry]").unwrap();
     app.wait_for(
-        "text:tab:models|upd:0|den:compact|ch:beta|step:5|q:|retry:1|confirm:idle|notes:0",
+        "text:tab:models|upd:0|den:compact|ch:beta|step:5|q:|retry:1|sel:0|eff:0|confirm:idle|notes:0",
     )
     .unwrap();
 
-    // 5. SettingsConfirm alertdialog open & cancel
+    // 5. SettingsConfirm alertdialog cancel AND destructive submit branches
     app.press("role:button[Reset defaults]").unwrap();
     app.wait_for("text:Reset settings to defaults?").unwrap();
     app.press("role:button[Cancel]").unwrap();
     app.wait_for(
-        "text:tab:models|upd:0|den:compact|ch:beta|step:5|q:|retry:1|confirm:cancelled|notes:0",
+        "text:tab:models|upd:0|den:compact|ch:beta|step:5|q:|retry:1|sel:0|eff:0|confirm:cancelled|notes:0",
+    )
+    .unwrap();
+
+    app.press("role:button[Reset defaults]").unwrap();
+    app.wait_for("text:Reset settings to defaults?").unwrap();
+    app.press("role:button[Reset settings]").unwrap();
+    app.wait_for(
+        "text:tab:models|upd:0|den:compact|ch:beta|step:5|q:|retry:1|sel:0|eff:0|confirm:confirmed|notes:0",
     )
     .unwrap();
 
@@ -168,7 +188,29 @@ fn pr6_wave2_migrated_settings_and_plugin_surfaces_work_end_to_end_in_quickjs() 
     // 7. QuickNoteCapturePanel plugin UI saves cleanly via migrated primary Button
     app.press("role:button[Save]").unwrap();
     app.wait_for(
-        "text:tab:models|upd:0|den:compact|ch:beta|step:5|q:|retry:1|confirm:cancelled|notes:1",
+        "text:tab:models|upd:0|den:compact|ch:beta|step:5|q:|retry:1|sel:0|eff:0|confirm:confirmed|notes:1",
+    )
+    .unwrap();
+}
+
+#[test]
+fn pr6_wave2_migrated_surfaces_render_and_interact_cleanly_in_terminal_idiom() {
+    let mut app = start_pr6_migration_fixture(Idiom::Terminal);
+    app.wait_for("id:pr6-migration-root").unwrap();
+    app.wait_for("text:Core Workbench Settings").unwrap();
+    app.wait_for("text:Sync probe timed out after 5s.").unwrap();
+    app.wait_for("text:The tool reported an incomplete search result.")
+        .unwrap();
+
+    app.press("role:switch[Automatic updates]").unwrap();
+    app.wait_for(
+        "text:tab:general|upd:0|den:balanced|ch:stable|step:4|q:|retry:0|sel:1|eff:1|confirm:idle|notes:0",
+    )
+    .unwrap();
+
+    app.press("role:button[Increase workers]").unwrap();
+    app.wait_for(
+        "text:tab:general|upd:0|den:balanced|ch:stable|step:5|q:|retry:0|sel:1|eff:1|confirm:idle|notes:0",
     )
     .unwrap();
 }

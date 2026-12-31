@@ -156,7 +156,7 @@ const plate = () => {
     alignItems: 'center',
     gap: 2,
     padding: PLATE_PADDING,
-    borderRadius: lookRadius(theme.look, 12),
+    borderRadius: theme.terminal ? 0 : lookRadius(theme.look, 12),
     borderWidth: theme.geometry.lineWidth,
     borderColor: theme.colors.lineSoft,
     backgroundColor: theme.surfaces.floating.background,
@@ -185,7 +185,7 @@ function CardButton(props: { label: string; primary?: boolean; onPress(): void }
         height: 28,
         paddingHorizontal: 12,
         paddingVertical: 0,
-        borderRadius: lookRadius(theme().look, PILL),
+        borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
         justifyContent: 'center',
         backgroundColor: props.primary ? theme().colors.action : raisedFill(),
       }}
@@ -257,7 +257,7 @@ function ToolButton(props: {
         height: TOOL_BUTTON,
         paddingHorizontal: 0,
         paddingVertical: 0,
-        borderRadius: lookRadius(theme().look, PILL),
+        borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
         alignItems: 'center',
         justifyContent: 'center',
         backgroundColor: props.primary ? theme().colors.action : 'transparent',
@@ -388,7 +388,9 @@ function Toolbar(props: {
                     height: SIZE_BUTTON,
                     paddingHorizontal: 0,
                     paddingVertical: 0,
-                    borderRadius: lookRadius(useResolvedTheme().look, PILL),
+                    borderRadius: useResolvedTheme().terminal
+                      ? 0
+                      : lookRadius(useResolvedTheme().look, PILL),
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
@@ -428,7 +430,9 @@ function Toolbar(props: {
                     height: 18,
                     paddingHorizontal: 0,
                     paddingVertical: 0,
-                    borderRadius: lookRadius(useResolvedTheme().look, PILL),
+                    borderRadius: useResolvedTheme().terminal
+                      ? 0
+                      : lookRadius(useResolvedTheme().look, PILL),
                     borderWidth: 2,
                     borderColor:
                       color() === hex
@@ -714,7 +718,7 @@ function Overlay(props: {
             width: 220,
             height: 60,
             padding: 8,
-            borderRadius: lookRadius(useResolvedTheme().look, 8),
+            borderRadius: useResolvedTheme().terminal ? 0 : lookRadius(useResolvedTheme().look, 8),
             borderWidth: useResolvedTheme().geometry.lineWidth,
             borderColor: useResolvedTheme().colors.line,
             backgroundColor: useResolvedTheme().surfaces.floating.background,
@@ -762,7 +766,9 @@ function Overlay(props: {
               maxWidth: 420,
               gap: 8,
               padding: 16,
-              borderRadius: lookRadius(useResolvedTheme().look, 24),
+              borderRadius: useResolvedTheme().terminal
+                ? 0
+                : lookRadius(useResolvedTheme().look, 24),
               borderWidth: useResolvedTheme().geometry.lineWidth,
               borderColor: useResolvedTheme().colors.lineSoft,
               backgroundColor: useResolvedTheme().surfaces.modal.background,

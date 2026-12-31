@@ -260,7 +260,10 @@ export function ConnectionModel(props: { settings: ModelSettingsOwner }) {
                     minHeight: platform.idiom === 'terminal' ? 16 : 28,
                     paddingHorizontal: platform.idiom === 'terminal' ? 0 : 8,
                     paddingVertical: 0,
-                    borderRadius: lookRadius(useResolvedTheme().look, 8),
+                    backgroundColor: 'transparent',
+                    borderRadius: useResolvedTheme().terminal
+                      ? 0
+                      : lookRadius(useResolvedTheme().look, 8),
                   }}
                   hoverStyle={{ backgroundColor: useResolvedTheme().states.hover }}
                   focusStyle={

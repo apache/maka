@@ -170,7 +170,7 @@ export function HostUpdates({
       />
       <Scroll style={{ flexShrink: 1, minHeight: 0 }} contentStyle={{ gap: 12 }}>
         <If when={error()}>
-          <SettingsProblem message={error()} />
+          <SettingsProblem message={error()} surface="modal" />
         </If>
         <If when={busy() && !status()}>
           <Text
@@ -197,7 +197,7 @@ export function HostUpdates({
                   .join(' · ')}
               />
               <If when={current().lastError}>
-                {(message) => <SettingsProblem message={message()} />}
+                {(message) => <SettingsProblem message={message()} surface="group" />}
               </If>
               <If
                 when={

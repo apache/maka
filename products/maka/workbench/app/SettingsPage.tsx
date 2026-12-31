@@ -138,7 +138,7 @@ const textGap = terminal ? 0 : 2;
 
 const themeRadius = (n: number) => {
   const theme = useResolvedTheme();
-  return theme.terminal ? lookRadius(theme.look, n) : lookRadius(theme.look, n);
+  return theme.terminal ? 0 : lookRadius(theme.look, n);
 };
 const inputBorderRadius = () => (terminal ? 0 : themeRadius(8));
 const themeShadow = (scale: number) => {
@@ -911,6 +911,7 @@ function renderSettingsRow(
       }
       style={{
         ...(hasBelow ? belowRowStyle : { ...rowStyle, justifyContent: 'flex-start' }),
+        backgroundColor: 'transparent',
         borderRadius: 0,
       }}
       focusVisibleStyle={themeQuietFocusStyle()}
@@ -1205,7 +1206,7 @@ function SettingsStepperButton(props: {
         props.onPress();
       }}
       style={{
-        width: terminal ? 32 : touch ? 34 : 26,
+        width: terminal ? 24 : touch ? 34 : 26,
         minHeight: terminal ? 16 : 0,
         paddingHorizontal: 0,
         paddingVertical: 0,
@@ -1823,6 +1824,7 @@ export function SettingsInput(props: {
                       minHeight: 16,
                       paddingHorizontal: 4,
                       paddingVertical: 0,
+                      backgroundColor: 'transparent',
                       alignItems: 'center',
                       justifyContent: 'center',
                       flexShrink: 0,
@@ -1833,6 +1835,7 @@ export function SettingsInput(props: {
                       height: 22,
                       paddingHorizontal: 0,
                       paddingVertical: 0,
+                      backgroundColor: 'transparent',
                       borderRadius: themeRadius(6),
                       alignItems: 'center',
                       justifyContent: 'center',
@@ -2121,7 +2124,11 @@ export function SettingsFormFooter(
 }
 
 /** A failed read, where its data would be, with the way back. */
-export function SettingsProblem(props: { message?: string; retry?: () => void }) {
+export function SettingsProblem(props: {
+  message?: string;
+  retry?: () => void;
+  surface?: 'panel' | 'group' | 'modal';
+}) {
   return (
     <View
       style={{
@@ -2137,7 +2144,11 @@ export function SettingsProblem(props: { message?: string; retry?: () => void })
           style={[
             {
               ...captionTextStyle,
-              color: resolveSurfaceStatusForeground(useResolvedTheme(), 'panel', 'danger'),
+              color: resolveSurfaceStatusForeground(
+                useResolvedTheme(),
+                props.surface ?? 'panel',
+                'danger',
+              ),
               flex: 1,
             },
             { userSelect: 'text' },
@@ -2195,7 +2206,7 @@ export function SettingsConfirm(props: {
           </Text>
         </If>
         <If when={props.error}>
-          <SettingsProblem message={props.error} />
+          <SettingsProblem message={props.error} surface="modal" />
         </If>
       </Scroll>
       <DialogFooter>

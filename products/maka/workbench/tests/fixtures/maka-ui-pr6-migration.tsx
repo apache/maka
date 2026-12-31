@@ -37,6 +37,7 @@ import {
   type CaptureSaveAction,
 } from '../../../../../plugins/application/quick-notes/notes';
 import { SearchCapture } from '../../../../../plugins/workspace/workspace-files/ui/SearchCapture';
+import { ChoiceIndicator } from '../../app/ChoiceIndicator';
 import { ComposerToolbarSettings } from '../../app/ComposerToolbarSettings';
 import type { Host } from '../../app/host';
 import { Icon, isIconName } from '../../app/Icon';
@@ -157,6 +158,8 @@ mount(() => {
   const endpointUrl = signal('https://api.example.com');
   const endpointError = signal('Endpoint requires HTTPS with a valid TLS certificate.');
   const problemRetried = signal(0);
+  const profileSelected = signal(true);
+  const highEffortChecked = signal(true);
   const confirmOpen = signal(false);
   const confirmResult = signal('idle');
 
@@ -285,7 +288,7 @@ mount(() => {
                 color: resolved().surfaces.canvas.foregrounds.secondary,
               }}
             >
-              {`tab:${activeTab()}|upd:${autoUpdates() ? '1' : '0'}|den:${density()}|ch:${updateChannel()}|step:${maxConcurrency()}|q:${searchQuery()}|retry:${problemRetried()}|confirm:${confirmResult()}|notes:${noteSavedCount()}`}
+              {`tab:${activeTab()}|upd:${autoUpdates() ? '1' : '0'}|den:${density()}|ch:${updateChannel()}|step:${maxConcurrency()}|q:${searchQuery()}|retry:${problemRetried()}|sel:${profileSelected() ? '1' : '0'}|eff:${highEffortChecked() ? '1' : '0'}|confirm:${confirmResult()}|notes:${noteSavedCount()}`}
             </Text>
           </View>
 
@@ -370,6 +373,13 @@ mount(() => {
                   onIncrement={() => maxConcurrency.set(Math.min(8, maxConcurrency() + 1))}
                 />
                 <SettingsRow
+                  label="Active workspace profile"
+                  description="Selected clickable row keeps transparent rest fill without grey bar."
+                  selected={profileSelected()}
+                  leading={<ChoiceIndicator kind="radio" checked={profileSelected()} />}
+                  onPress={() => profileSelected.set(!profileSelected())}
+                />
+                <SettingsRow
                   label="Remote relay certificate"
                   description="Verify TLS chain for external relay connections."
                   status="Expiring in 3 days"
@@ -394,7 +404,37 @@ mount(() => {
                     error={endpointError()}
                     hint="Used for remote workspace synchronization."
                   />
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    <Button
+                      emphasis="quiet"
+                      surface="group"
+                      selected={highEffortChecked()}
+                      accessibilityLabel="Support effort High"
+                      onPress={() => highEffortChecked.set(!highEffortChecked())}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 6,
+                        minHeight: 28,
+                        paddingHorizontal: 8,
+                        paddingVertical: 0,
+                        backgroundColor: 'transparent',
+                        borderRadius: resolved().terminal ? 0 : 8,
+                      }}
+                    >
+                      <ChoiceIndicator kind="checkbox" checked={highEffortChecked()} />
+                      <Text
+                        style={{
+                          fontSize: 13,
+                          color: resolved().surfaces.group.foregrounds.text,
+                        }}
+                      >
+                        Support effort High
+                      </Text>
+                    </Button>
+                  </View>
                   <SettingsProblem
+                    surface="group"
                     message="Sync probe timed out after 5s."
                     retry={() => problemRetried.set(problemRetried() + 1)}
                   />
@@ -440,8 +480,8 @@ mount(() => {
               </SettingsSection>
             </View>
 
-            {/* Column 2: ComposerToolbarSettings + QuickNoteCapturePanel */}
-            <View style={{ flex: 1, minWidth: 0, gap: 14 }}>
+            {/* Column 2: ComposerToolbarSettings + QuickNoteCapturePanel (wider for unclipped toolbar layout) */}
+            <View style={{ flex: 1.32, minWidth: 0, gap: 14 }}>
               <ComposerToolbarSettings />
 
               <View
@@ -488,8 +528,8 @@ mount(() => {
 
   const params = (host?.params ?? {}) as Record<string, unknown>;
   if (params.windowed === true) {
-    const width = typeof params.width === 'number' && params.width > 0 ? params.width : 1320;
-    const height = typeof params.height === 'number' && params.height > 0 ? params.height : 1080;
+    const width = typeof params.width === 'number' && params.width > 0 ? params.width : 1440;
+    const height = typeof params.height === 'number' && params.height > 0 ? params.height : 1120;
     return (
       <Window
         id="pr6-main"

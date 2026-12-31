@@ -38,7 +38,15 @@ import {
   SettingsSwitch,
   settingsInset,
 } from './SettingsPage';
-import { FONT_WEIGHTS, layeredColor, lookRadius, PILL, useResolvedTheme } from '@maka-agent/ui';
+import {
+  compositeOver,
+  FONT_WEIGHTS,
+  layeredColor,
+  lookRadius,
+  PILL,
+  resolveReadableToneForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 function widgetLabel(widget: ComposerToolbarWidget): string {
   switch (widget) {
@@ -260,8 +268,15 @@ export function ComposerToolbarSettings(props: { scrollTick?: () => number } = {
                               fontSize: theme().typography.fontSizes.caption,
                               lineHeight: 16,
                               color: overSpacer()
-                                ? theme().surfaces.panel.foregrounds.accentText
-                                : theme().surfaces.panel.foregrounds.muted,
+                                ? resolveReadableToneForeground(
+                                    theme().colors.accent,
+                                    compositeOver(
+                                      theme().states.selected,
+                                      theme().surfaces.panel.background,
+                                    ),
+                                    theme(),
+                                  )
+                                : theme().surfaces.group.foregrounds.muted,
                               flexShrink: 1,
                               minWidth: 0,
                             },

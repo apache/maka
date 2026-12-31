@@ -27,10 +27,12 @@ import { getToastStore } from '../../../../products/maka/workbench/app/toastStor
 import { WorkbenchInput as Input } from '../../../../products/maka/workbench/app/WorkbenchInput';
 import {
   Button,
+  compositeOver,
   FONT_SIZES,
   FONT_WEIGHTS,
   IconButton,
   lookRadius,
+  resolveReadableToneAcross,
   useResolvedTheme,
 } from '@maka-agent/ui';
 import {
@@ -203,7 +205,7 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
     backgroundColor: theme().surfaces.panel.background,
     borderWidth: theme().geometry.lineWidth,
     borderColor: theme().colors.lineSoft,
-    borderRadius: lookRadius(theme().look, 8),
+    borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
     paddingHorizontal: 10,
     color: theme().surfaces.panel.foregrounds.text,
   });
@@ -380,7 +382,7 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
                           height: 22,
                           paddingHorizontal: 8,
                           paddingVertical: 0,
-                          borderRadius: lookRadius(theme().look, 6),
+                          borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 6),
                           backgroundColor: selected()
                             ? theme().states.selected
                             : theme().surfaces.panel.background,
@@ -396,7 +398,20 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
                         style={{
                           fontSize: FONT_SIZES.small,
                           color: selected()
-                            ? theme().surfaces.panel.foregrounds.accentText
+                            ? resolveReadableToneAcross(
+                                theme().colors.accent,
+                                [
+                                  compositeOver(
+                                    theme().states.selected,
+                                    theme().surfaces.sheet.background,
+                                  ),
+                                  compositeOver(
+                                    theme().states.selected,
+                                    theme().surfaces.panel.background,
+                                  ),
+                                ],
+                                theme(),
+                              )
                             : theme().surfaces.panel.foregrounds.secondary,
                         }}
                       >

@@ -427,7 +427,7 @@ export function BakaRealtimeSettings(props: {
           />
         </If>
         <If when={error()}>
-          <SettingsProblem message={error()} />
+          <SettingsProblem message={error()} surface="group" />
         </If>
       </SettingsSection>
     </SettingsBody>

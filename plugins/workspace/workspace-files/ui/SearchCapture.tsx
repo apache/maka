@@ -36,7 +36,7 @@ function Section(props: { label: string; text: string; warning?: boolean }) {
         paddingHorizontal: 8,
         paddingVertical: 8,
         backgroundColor: theme().colors.background,
-        borderRadius: lookRadius(theme().look, 8),
+        borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
       }}
     >
       <Text

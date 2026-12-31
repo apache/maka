@@ -43,6 +43,8 @@ import {
   resolveMenuItemRecipe,
   resolveOpaqueLayer,
   resolvePillRecipe,
+  resolveReadableToneAcross,
+  resolveReadableToneForeground,
   resolveSegmentedRecipe,
   resolveSurfaceStatusForeground,
   resolveSurfaceStyle,
@@ -646,5 +648,49 @@ test('resolveSurfaceStatusForeground meets WCAG AA (>=4.5:1) and HC AAA (>=7.0:1
         }
       }
     }
+  }
+});
+
+test('PR 6 Wave 2 WCAG matrix: SettingsProblem (panel/group/modal) and QuickNoteCapturePanel selected chip meet AA/AAA across all 36 built-in themes', () => {
+  for (const { label, theme } of allBuiltInThemes()) {
+    const minRatio = theme.highContrast ? 7.0 : 4.5;
+
+    // P1-4: SettingsProblem danger foreground solved for panel, group, and modal surfaces.
+    for (const surface of ['panel', 'group', 'modal']) {
+      const fg = resolveSurfaceStatusForeground(theme, surface, 'danger');
+      const bg = theme.surfaces[surface].background;
+      const ratio = contrast(fg, bg);
+      assert.ok(
+        ratio >= minRatio,
+        `${label} SettingsProblem surface=${surface} contrast ${ratio.toFixed(2)} < ${minRatio}`,
+      );
+    }
+
+    // P1-5: QuickNoteCapturePanel selected folder chip foreground solved over composited selected fills.
+    const sheetSelectedBg = compositeOver(theme.states.selected, theme.surfaces.sheet.background);
+    const panelSelectedBg = compositeOver(theme.states.selected, theme.surfaces.panel.background);
+    const chipFg = resolveReadableToneAcross(
+      theme.colors.accent,
+      [sheetSelectedBg, panelSelectedBg],
+      theme,
+    );
+    for (const [bgName, bg] of [
+      ['sheet+selected', sheetSelectedBg],
+      ['panel+selected', panelSelectedBg],
+    ]) {
+      const ratio = contrast(chipFg, bg);
+      assert.ok(
+        ratio >= minRatio,
+        `${label} QuickNoteCapturePanel chip on ${bgName} contrast ${ratio.toFixed(2)} < ${minRatio}`,
+      );
+    }
+
+    // P2-4: ComposerToolbarSettings Spacer overSpacer accent foreground over composited panel+selected.
+    const spacerFg = resolveReadableToneForeground(theme.colors.accent, panelSelectedBg, theme);
+    const spacerRatio = contrast(spacerFg, panelSelectedBg);
+    assert.ok(
+      spacerRatio >= minRatio,
+      `${label} ComposerToolbarSettings overSpacer contrast ${spacerRatio.toFixed(2)} < ${minRatio}`,
+    );
   }
 });
