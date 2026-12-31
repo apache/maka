@@ -287,7 +287,7 @@ async fn evict_cache_if_not_and_wait(
     }
 }
 
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", windows))]
 fn local_engine_cache() -> &'static Mutex<Option<CachedLocalEngine>> {
     static CACHE: OnceLock<Mutex<Option<CachedLocalEngine>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
@@ -500,7 +500,7 @@ where
     })
 }
 
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", windows))]
 async fn resolve_cached_local_engine(
     model_id: String,
 ) -> Result<(VoiceAssetManager, CachedVoiceEngine), String> {
@@ -1143,6 +1143,7 @@ impl MessageDictation {
                 return Err("dictation.error.no_audio_recorded".into());
             }
 
+            #[cfg(any(target_os = "macos", windows))]
             let cancelled_for_batch = cancelled.clone();
             let transcribe_wav = |wav: Vec<u8>| async move {
                 if let Some((client, connection)) = model {
