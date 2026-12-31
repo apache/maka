@@ -714,7 +714,7 @@ impl RoomHome {
             .and_then(|slot| slot.read().unwrap().clone())
     }
     fn rooms(&self) -> RoomStore {
-        RoomStore::new(self.data.clone(), self.owner.clone())
+        RoomStore::new(self.data.clone(), self.owner.clone()).with_local_root(self.host.root_id())
     }
 
     pub async fn issue(

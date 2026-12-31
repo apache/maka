@@ -71,7 +71,8 @@ impl Owner {
                 .data_writer()
                 .map_err(|error| error.to_string())?,
             self.run_owner(),
-        ))
+        )
+        .with_local_root(&self.data_source.state_domain))
     }
 
     pub async fn room_state(

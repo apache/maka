@@ -175,7 +175,6 @@ pub enum DeliveryState {
 
 struct Project {
     store: RoomStore,
-    local_root: String,
     peer: String,
     membership: String,
     request: RoomRequest,
@@ -219,10 +218,8 @@ impl RoomStore {
         membership_id: &str,
         request: RoomRequest,
     ) -> Result<RoomProjection, StoreError> {
-        let local_root = self.data.root_id()?;
         let project = Project {
             store: self.clone(),
-            local_root,
             peer: peer_id.to_owned(),
             membership: membership_id.to_owned(),
             request,
@@ -278,7 +275,7 @@ impl Query for Project {
             RoomRequest::State => RoomProjection::load_with_items(
                 db,
                 &owner,
-                &self.local_root,
+                self.store.local_root.as_deref(),
                 room,
                 member.title,
                 active_roster,
@@ -305,7 +302,7 @@ impl Query for Project {
                 RoomProjection::load_with_items(
                     db,
                     &owner,
-                    &self.local_root,
+                    self.store.local_root.as_deref(),
                     room,
                     member.title,
                     active_roster,
@@ -331,7 +328,7 @@ impl Query for Project {
                 RoomProjection::load_with_items(
                     db,
                     &owner,
-                    &self.local_root,
+                    self.store.local_root.as_deref(),
                     room,
                     member.title,
                     active_roster,
@@ -394,7 +391,7 @@ impl Statement for Project {
             let mut view = RoomProjection::load(
                 db,
                 &owner,
-                &self.local_root,
+                self.store.local_root.as_deref(),
                 room,
                 updated.title,
                 members,
@@ -442,7 +439,7 @@ impl Statement for Project {
             let mut view = RoomProjection::load(
                 db,
                 &owner,
-                &self.local_root,
+                self.store.local_root.as_deref(),
                 room,
                 updated.title,
                 members,
@@ -543,7 +540,7 @@ impl Statement for Project {
         let mut view = RoomProjection::load_with_items(
             db,
             &owner,
-            &self.local_root,
+            self.store.local_root.as_deref(),
             room,
             member.title,
             members,
@@ -777,7 +774,7 @@ fn load_historical_guest_members(
 
 fn project_message(
     room: &str,
-    local_root: &str,
+    local_root: Option<&str>,
     message: RoomMessage,
     guest_avatars: &HashMap<String, String>,
 ) -> ProjectedMessage {
@@ -951,7 +948,7 @@ impl RoomProjection {
     fn load(
         db: &Connection,
         owner: &str,
-        local_root: &str,
+        local_root: Option<&str>,
         room: &str,
         title: String,
         members: Vec<RosterEntry>,
@@ -984,7 +981,7 @@ impl RoomProjection {
     fn load_with_items(
         db: &Connection,
         owner: &str,
-        local_root: &str,
+        local_root: Option<&str>,
         room: &str,
         title: String,
         members: Vec<RosterEntry>,
@@ -1105,7 +1102,10 @@ fn normalize_mentions(
     Ok(normalized)
 }
 
-fn normalize_local_root_mention<'a>(candidate: &'a str, local_root: &str) -> &'a str {
+fn normalize_local_root_mention<'a>(candidate: &'a str, local_root: Option<&str>) -> &'a str {
+    let Some(local_root) = local_root else {
+        return candidate;
+    };
     candidate
         .strip_prefix("maka://root/")
         .and_then(|rest| rest.strip_prefix(local_root))
@@ -1149,7 +1149,7 @@ mod tests {
             pinned: false,
         };
 
-        let projected = project_message(room, &local_root, message, &HashMap::new());
+        let projected = project_message(room, Some(&local_root), message, &HashMap::new());
         let local_projected = member_id(room, "s_local");
         let remote_projected = member_id(room, &remote_uri);
         assert_eq!(
@@ -1205,7 +1205,7 @@ mod tests {
             pinned: false,
         };
 
-        let projected = project_message(room, &local_root, message, &HashMap::new());
+        let projected = project_message(room, Some(&local_root), message, &HashMap::new());
         assert_eq!(projected.text, text);
         assert_eq!(projected.mentions, vec![member_id(room, "s_local")]);
     }
