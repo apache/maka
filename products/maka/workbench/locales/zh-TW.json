@@ -2520,7 +2520,7 @@
   "Reacted by": "回應成員",
   "Read": "讀取",
   "Read a pending request": "讀取待處理請求",
-  "Read and write within the workspace.": "在工作區內讀寫檔案。",
+  "Read and write within the workspace, with network access.": "在工作區內讀寫檔案，預設允許網路存取。",
   "Read checklist": "查看待辦",
   "Read confirmation rejected: {reason}": "已讀確認遭拒：{reason}",
   "Read conversation history": "讀取對話記錄",

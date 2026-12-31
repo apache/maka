@@ -2520,7 +2520,7 @@
   "Reacted by": "Reacted by",
   "Read": "Read",
   "Read a pending request": "Read a pending request",
-  "Read and write within the workspace.": "Read and write within the workspace.",
+  "Read and write within the workspace, with network access.": "Read and write within the workspace, with network access.",
   "Read checklist": "Read checklist",
   "Read confirmation rejected: {reason}": "Read confirmation rejected: {reason}",
   "Read conversation history": "Read conversation history",

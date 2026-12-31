@@ -2519,7 +2519,7 @@
   "Reacted by": "Отреагировали",
   "Read": "Чтение",
   "Read a pending request": "Прочитать ожидающий запрос",
-  "Read and write within the workspace.": "Чтение и запись в пределах рабочей области.",
+  "Read and write within the workspace, with network access.": "Чтение и запись в пределах рабочей области с сетевым доступом.",
   "Read checklist": "Прочитать список задач",
   "Read confirmation rejected: {reason}": "Подтверждение прочтения отклонено: {reason}",
   "Read conversation history": "Прочитать историю диалога",
