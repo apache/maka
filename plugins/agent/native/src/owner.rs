@@ -286,10 +286,6 @@ pub(super) enum AdmissionError {
     /// Blocked until a Queue topic commit occurs (for example, restoring an
     /// archived session commits with `CommitTopic::Queue`).
     BlockedUntilQueueChange(String),
-    /// Cannot succeed for this request within the current activation (for
-    /// example, a disabled executor/runtime or an immutable persisted-state
-    /// mismatch). Only replacing/cancelling the request or starting a new
-    /// activation can unblock it.
     Permanent(String),
 }
 impl From<String> for AdmissionError {
@@ -2068,6 +2064,32 @@ fn metadata_rejection(title: &str, labels: &[String]) -> Option<Rejection> {
 }
 
 impl Owner {
+    pub(crate) fn try_reconfigure(&self, next: &Value) -> bool {
+        if self.store.checkpoint_execution().is_some() || self.retiring.is_cancelled() {
+            return false;
+        }
+        let Ok(mut settings) = Configuration::deserialize(next) else {
+            return false;
+        };
+        let Some(external) = settings.external.take() else {
+            return false;
+        };
+        if settings != self.settings {
+            return false;
+        }
+        match self.executors.enable_runtimes(&self.data_source, external) {
+            Ok(true) => {
+                self.wake_notify.notify_one();
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                tracing::warn!(%error, "Agent external runtime update rejected");
+                false
+            }
+        }
+    }
+
     pub(crate) fn prepare_retirement(
         &self,
     ) -> Option<Box<dyn maka_host_runtime::application::NativeRetirement>> {

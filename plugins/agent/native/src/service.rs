@@ -901,9 +901,6 @@ impl Handler for Agent {
                 loop {
                     configuration.borrow_and_update();
                     remote.borrow_and_update();
-                    if let Some(changes) = changes.as_mut() {
-                        changes.borrow_and_update();
-                    }
                     context
                         .emit(encode(
                             owner
@@ -943,15 +940,7 @@ impl Handler for Agent {
                                 }
                             }
                         }
-                        result = async {
-                            match changes.as_mut() {
-                                Some(changes) => changes.changed().await.map_err(|_| "agent_model_observation_closed"),
-                                None => std::future::pending().await,
-                            }
-                        } => {
-                            result?;
-                            CatalogRead::Snapshot
-                        }
+                        result = changes.changed() => result.map_err(|_| "agent_model_observation_closed")?,
                     };
                 }
             }),
@@ -1895,6 +1884,9 @@ fn encode<T: Serialize>(value: T) -> Result<Value, String> {
 impl maka_host_runtime::application::NativeOwner for Agent {
     fn activated(&self) {
         self.0.activated();
+    }
+    fn try_reconfigure(&self, next: &Value) -> bool {
+        self.0.try_reconfigure(next)
     }
     fn retiring(&self) {
         self.0.retiring();

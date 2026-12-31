@@ -159,6 +159,15 @@ async fn room_agents_stay_hidden_until_direct_message_pin_or_explicit_move() {
 #[tokio::test]
 async fn activated_queue_parks_disabled_codex_without_blocking_and_unblocks_on_retract_or_reenable()
 {
+    check_parked_codex_followup(false).await;
+}
+
+#[tokio::test]
+async fn enabling_codex_in_place_releases_the_parked_followup() {
+    check_parked_codex_followup(true).await;
+}
+
+async fn check_parked_codex_followup(in_place: bool) {
     let held_calls = Arc::new(AtomicUsize::new(0));
     let release = CancellationToken::new();
     let (h, r) = (held_calls.clone(), release.clone());
@@ -228,10 +237,13 @@ async fn activated_queue_parks_disabled_codex_without_blocking_and_unblocks_on_r
     // activation 1 cannot admit codex; once released, activation 2's live
     // Owner::activated() scheduler completes the holds and parks both codex
     // follow-ups without consuming them or blocking unrelated sessions.
-    fx.reactivate_external(Some(json!({
+    let mut disabled = json!({
         "runtimes": { "claude": true, "codex": false }
-    })))
-    .await;
+    });
+    if in_place {
+        disabled["commands"] = codex_enabled["commands"].clone();
+    }
+    fx.reactivate_external(Some(disabled)).await;
     release.cancel();
 
     fx.wait_done(&s_retract, &hold_1).await;
@@ -268,9 +280,13 @@ async fn activated_queue_parks_disabled_codex_without_blocking_and_unblocks_on_r
     assert_eq!(edited["kind"], "committed", "{edited}");
     fx.wait_done(&s_retract, &follower).await;
 
-    // Re-enabling codex in a new activation automatically admits and drains
-    // the persisted codex follow-up via Owner::activated().
-    fx.reactivate_external(Some(codex_enabled)).await;
+    if in_place {
+        let mut configuration = serde_json::to_value(&fx.owner.settings).unwrap();
+        configuration["external"] = codex_enabled;
+        assert!(fx.owner.try_reconfigure(&configuration));
+    } else {
+        fx.reactivate_external(Some(codex_enabled)).await;
+    }
     let target = json!({ "kind": "message", "messageId": reopen_codex["messageId"] });
     wait_for_condition("re-enabled codex admission", || async {
         let q = fx.query("queue", json!({ "sessionId": s_reenable })).await;

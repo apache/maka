@@ -137,8 +137,19 @@ impl Executors {
             .then(|| self.external.clone())
     }
 
-    pub(crate) fn runtimes(&self) -> &external::Runtimes {
+    pub(crate) fn runtimes(&self) -> Arc<external::Runtimes> {
         self.external.runtimes()
+    }
+
+    pub(crate) fn enable_runtimes(
+        &self,
+        source: &maka_agent_api::contract::DataSource,
+        configuration: maka_agent_api::executor::ExternalConfiguration,
+    ) -> Result<bool, String> {
+        if self.backends.contains_key("external") {
+            return Ok(false);
+        }
+        self.external.enable(source, configuration)
     }
 
     pub(crate) fn memory_refresh(&self) -> Option<&external::ExternalMemoryRefresh> {
@@ -283,9 +294,8 @@ impl Executors {
         };
         owner.query(cwd, request, cancellation).await.map(Some)
     }
-    pub fn external_catalog_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
-        self.local_external_owner()
-            .map(|owner| owner.catalog_changes())
+    pub fn external_catalog_changes(&self) -> external::CatalogChanges {
+        self.external.changes()
     }
 
     pub async fn external_catalog(
@@ -309,6 +319,13 @@ impl Executors {
     }
 
     pub fn select(&self, selection: Selection) -> Result<Backend, String> {
+        self.select_with_basis(selection, None)
+    }
+    fn select_with_basis(
+        &self,
+        selection: Selection,
+        original: Option<&str>,
+    ) -> Result<Backend, String> {
         selection
             .settings
             .validate()
@@ -348,10 +365,10 @@ impl Executors {
                 if selection.settings.runtime.is_none() {
                     return Err("agent_executor_runtime_required".into());
                 }
-                runtimes
+                let runtime = runtimes
                     .require_runtime(selection.settings.runtime.as_deref())
                     .map_err(|error| error.to_string())?;
-                let basis = runtimes.basis.clone();
+                let basis = runtimes.basis_for(&runtime, original).to_owned();
                 return Ok(Backend {
                     accepted: Accepted {
                         selection,
@@ -377,7 +394,7 @@ impl Executors {
     }
     pub fn restore(&self, accepted: &Accepted) -> Result<Backend, RestoreError> {
         let backend = self
-            .select(accepted.selection.clone())
+            .select_with_basis(accepted.selection.clone(), Some(&accepted.basis))
             .map_err(RestoreError::Unavailable)?;
         if &backend.accepted != accepted {
             return Err(RestoreError::Changed);

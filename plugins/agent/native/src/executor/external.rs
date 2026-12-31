@@ -21,7 +21,7 @@ use super::*;
 use catalog::Catalog;
 use maka_agent_api::contract::DataSource;
 use maka_agent_api::executor::{
-    ExternalConfiguration, ExternalRuntime, NativeCommand, NativeRuntime,
+    ExternalConfiguration, ExternalRuntime, NativeCommand, NativeRuntime, NativeRuntimeSwitches,
 };
 use maka_agent_ports::executor::RootSettlementOwner;
 use maka_agent_ports::executor::{Outcome, Request};
@@ -326,7 +326,8 @@ pub(crate) struct Runtimes {
     pub(crate) configuration: Option<ExternalConfiguration>,
     commands: BTreeMap<ExternalRuntime, NativeCommand>,
     names: BTreeMap<ExternalRuntime, String>,
-    pub(super) basis: String,
+    basis: String,
+    prior_bases: BTreeMap<String, NativeRuntimeSwitches>,
 }
 
 impl Runtimes {
@@ -383,6 +384,7 @@ impl Runtimes {
             commands,
             names,
             basis,
+            prior_bases: BTreeMap::new(),
         })
     }
 
@@ -404,10 +406,66 @@ impl Runtimes {
     pub(crate) fn enabled(&self) -> bool {
         !self.commands.is_empty()
     }
+
+    pub(crate) fn native_switches(&self) -> NativeRuntimeSwitches {
+        self.configuration
+            .as_ref()
+            .map(|configuration| configuration.runtimes.clone())
+            .unwrap_or_default()
+    }
+
+    fn permits_addition(&self, next: &ExternalConfiguration) -> bool {
+        match &self.configuration {
+            Some(current) => {
+                current.commands == next.commands
+                    && current.acp_agents == next.acp_agents
+                    && current.runtimes != next.runtimes
+                    && current
+                        .enabled_runtimes()
+                        .all(|runtime| next.runtimes.enabled(runtime))
+            }
+            None => {
+                next.commands == Default::default()
+                    && next.acp_agents.is_empty()
+                    && next.has_enabled_runtime()
+            }
+        }
+    }
+
+    pub(super) fn basis_for(&self, runtime: &ExternalRuntime, original: Option<&str>) -> &str {
+        if let Some((basis, switches)) =
+            original.and_then(|key| self.prior_bases.get_key_value(key))
+            && match runtime {
+                ExternalRuntime::Native(runtime) => switches.enabled(*runtime),
+                ExternalRuntime::Acp(_) => true,
+            }
+        {
+            return basis;
+        }
+        &self.basis
+    }
+}
+
+pub(crate) struct CatalogChanges {
+    runtimes: tokio::sync::watch::Receiver<Arc<Runtimes>>,
+    probes: tokio::sync::watch::Receiver<()>,
+}
+
+impl CatalogChanges {
+    pub(crate) async fn changed(
+        &mut self,
+    ) -> Result<CatalogRead, tokio::sync::watch::error::RecvError> {
+        tokio::select! {
+            biased;
+            changed = self.runtimes.changed() => changed.map(|()| CatalogRead::Refresh),
+            changed = self.probes.changed() => changed.map(|()| CatalogRead::Snapshot),
+        }
+    }
 }
 
 pub(crate) struct External {
-    runtimes: Runtimes,
+    runtimes: tokio::sync::watch::Sender<Arc<Runtimes>>,
+    root_id: String,
     active_acp_protocols: std::sync::RwLock<BTreeMap<maka_agent_facts::durable::RunId, u8>>,
     queries: Arc<maka_plugin_core::work::resources::Resources>,
     catalog: tokio::sync::Mutex<Catalog>,
@@ -455,7 +513,8 @@ impl External {
             .map_err(|error| error.to_string())?,
         );
         Ok(Arc::new(Self {
-            runtimes,
+            root_id: root.root_id().to_owned(),
+            runtimes: tokio::sync::watch::channel(Arc::new(runtimes)).0,
             active_acp_protocols: std::sync::RwLock::new(BTreeMap::new()),
             sessions,
             queries: Arc::default(),
@@ -479,8 +538,37 @@ impl External {
         }))
     }
 
-    pub(super) fn runtimes(&self) -> &Runtimes {
-        &self.runtimes
+    pub(super) fn runtimes(&self) -> Arc<Runtimes> {
+        self.runtimes.borrow().clone()
+    }
+
+    pub(super) fn changes(&self) -> CatalogChanges {
+        CatalogChanges {
+            runtimes: self.runtimes.subscribe(),
+            probes: self.catalog_changes(),
+        }
+    }
+
+    pub(super) fn enable(
+        &self,
+        source: &DataSource,
+        next: ExternalConfiguration,
+    ) -> Result<bool, String> {
+        let current = self.runtimes();
+        if !current.permits_addition(&next) {
+            return Ok(false);
+        }
+        let mut updated = Runtimes::resolve(Some(next), &self.root_id, source, &self.package)?;
+        if let Some(previous) = &current.configuration
+            && current.enabled()
+        {
+            updated.prior_bases = current.prior_bases.clone();
+            updated
+                .prior_bases
+                .insert(current.basis.clone(), previous.runtimes.clone());
+        }
+        self.runtimes.send_replace(Arc::new(updated));
+        Ok(true)
     }
 
     pub(crate) fn source_identity(&self) -> maka_agent_facts::executor::Binding {
@@ -653,10 +741,11 @@ impl External {
         Ok(NativeTaskObservation::Known { outcome })
     }
     pub(super) fn has_runtime(&self, runtime: &ExternalRuntime) -> bool {
-        self.runtimes.commands.contains_key(runtime)
+        self.runtimes.borrow().commands.contains_key(runtime)
     }
     pub(super) fn display_name(&self, runtime: &ExternalRuntime) -> String {
         self.runtimes
+            .borrow()
             .names
             .get(runtime)
             .cloned()
@@ -692,7 +781,7 @@ impl External {
             .copied()
     }
     pub(super) fn require_runtime(&self, runtime: Option<&str>) -> Result<ExternalRuntime, Error> {
-        self.runtimes.require_runtime(runtime)
+        self.runtimes.borrow().require_runtime(runtime)
     }
     pub async fn query(
         self: &Arc<Self>,
@@ -2328,12 +2417,15 @@ mod probe_swr_tests {
                 .unwrap(),
             );
             Arc::new(External {
-                runtimes: Runtimes {
+                root_id: self.root_id.clone(),
+                runtimes: tokio::sync::watch::channel(Arc::new(Runtimes {
                     configuration: None,
                     commands,
                     names,
                     basis: "test-basis".into(),
-                },
+                    prior_bases: BTreeMap::new(),
+                }))
+                .0,
                 active_acp_protocols: std::sync::RwLock::new(BTreeMap::new()),
                 queries: Arc::default(),
                 catalog: tokio::sync::Mutex::new(Catalog::default()),

@@ -4943,6 +4943,226 @@ async fn antigravity_recovers_after_front_supervisor_sigkill_without_closure_rec
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enabling_runtimes_keeps_native_requests_and_the_original_external_process() {
+    use maka_mock_ai::{MockAiBuilder, TurnPlan};
+
+    let mut rig = Rig::new().await.expect("isolated Host and Codex fixture");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = phase("start Host", rig.start()).await?;
+        let source = phase(
+            "configure Codex command",
+            rig.configure(&mut anchor, &bootstrap, "codex"),
+        )
+        .await?;
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+        let catalogue: maka_plugin_core::deployment::management::UiCatalog =
+            serde_json::from_value(query(&sdk, "management", "readUi", json!({})).await?)
+                .map_err(|error| error.to_string())?;
+        let settings = catalogue
+            .instances
+            .into_iter()
+            .find(|instance| instance.package.id == "maka.agent.settings")
+            .ok_or("settings UI missing")?;
+        let external = query(&sdk, "agent", "externalAgents", json!({"inspect":true})).await?;
+        let target = &external["target"];
+        let toggle = async |revision: u64, runtime: &str, enabled: bool| -> Result<u64> {
+            let mut path = target["path"]
+                .as_array()
+                .ok_or("missing configuration path")?
+                .clone();
+            path.extend([json!("runtimes"), json!(runtime)]);
+            let changed = mutate(
+                &sdk,
+                "management",
+                "configureBatch",
+                json!({
+                    "expectedRevision": revision,
+                    "edits":[{"instance":target["source"]["namespace"],"changes":[
+                        {"path":path,"value":{"kind":"boolean","value":enabled}}
+                    ]}]
+                }),
+            )
+            .await?;
+            assert_eq!(changed["status"], "committed", "{changed}");
+            let committed: DeploymentRef = serde_json::from_value(changed["value"].clone())
+                .map_err(|error| error.to_string())?;
+            let (ui, imports) = sdk
+                .bind_ui(committed.clone(), settings.instance.clone())
+                .await?;
+            let current = query(
+                &ui,
+                &imports["agent"][0],
+                "externalAgents",
+                json!({"inspect":true}),
+            )
+            .await;
+            ui.close().await?;
+            let state = current?;
+            assert!(
+                state["runtimes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item["id"] == runtime && item["enabled"] == enabled),
+                "{state}"
+            );
+            Ok(committed.revision)
+        };
+
+        let (revision, epoch) = phase("disable the configured Codex runtime", async {
+            let first = anchor.catalogue().describe("agent")?.registration_epoch;
+            let revision = toggle(source.revision, "codex", false).await?;
+            sdk.refresh().await?;
+            anchor.refresh().await?;
+            let epoch = anchor.catalogue().describe("agent")?.registration_epoch;
+            assert!(epoch.is_some() && epoch != first);
+            let before = query(&sdk, "agent", "executors", json!({})).await?;
+            assert!(
+                !before["executors"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("external"))
+            );
+            Ok((revision, epoch))
+        })
+        .await?;
+
+        let release = CancellationToken::new();
+        let _release_on_exit = release.clone().drop_guard();
+        let gate = release.clone();
+        let tags = ["native-first", "native-second"];
+        let (started, mut requests) = mpsc::unbounded_channel();
+        let model = MockAiBuilder::new()
+            .handler_async(move |request, _| {
+                let gate = gate.clone();
+                let messages = request.raw_body["messages"].to_string();
+                let session = tags.into_iter().find(|tag| messages.contains(tag));
+                if let Some(tag) = session {
+                    started.send(tag).unwrap();
+                }
+                async move {
+                    if session.is_some() {
+                        gate.cancelled().await;
+                    }
+                    Some(TurnPlan::text("original completion"))
+                }
+            })
+            .start()
+            .await
+            .map_err(|error| error.to_string())?;
+        let active = phase("receive both original native requests", async {
+            let connection = crate::baka_watch::save_connection(&anchor, &model.base_url()).await;
+            let mut active = Vec::new();
+            for tag in tags {
+                let created = mutate(
+                    &sdk,
+                    "agent",
+                    "create",
+                    json!({
+                        "title":tag,"automaticTitle":false,"labels":[],"tools":[],
+                        "workspace":{"kind":"directory","path":rig.sandbox.workspace},
+                        "backend":{"kind":"model","connectionId":connection,"modelId":"gpt-4.1"}
+                    }),
+                )
+                .await?;
+                let session = created["session"]["id"]
+                    .as_str()
+                    .ok_or("native session missing")?;
+                let sent = mutate(
+                    &sdk,
+                    "agent",
+                    "send",
+                    json!({"sessionId":session,"message":tag}),
+                )
+                .await?;
+                let run = delivered_run(&sdk, session, &sent["messageId"]).await?;
+                assert_eq!(requests.recv().await, Some(tag));
+                active.push((session.to_owned(), run));
+            }
+            Ok(active)
+        })
+        .await?;
+
+        let (revision, session, run, ready) =
+            phase("enable Codex and start the external task", async {
+                let revision = toggle(revision, "codex", true).await?;
+                anchor.refresh().await?;
+                assert_eq!(
+                    anchor.catalogue().describe("agent")?.registration_epoch,
+                    epoch
+                );
+                let after = query(&sdk, "agent", "executors", json!({})).await?;
+                assert!(
+                    after["executors"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("external"))
+                );
+                let (session, run) = launch(
+                    &sdk,
+                    &rig.sandbox.workspace,
+                    "B",
+                    "New Codex session",
+                    false,
+                    "codex",
+                )
+                .await?;
+                let ready = rig.controller.event("B", "ready").await?;
+                Ok((revision, session, run, ready))
+            })
+            .await?;
+        phase(
+            "enable Claude and complete the original Codex task",
+            async {
+                toggle(revision, "claude", true).await?;
+                anchor.refresh().await?;
+                assert_eq!(
+                    anchor.catalogue().describe("agent")?.registration_epoch,
+                    epoch
+                );
+                let state = query(&sdk, "agent", "externalAgents", json!({"inspect":true})).await?;
+                for runtime in ["codex", "claude"] {
+                    assert!(
+                        state["runtimes"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|item| item["id"] == runtime && item["enabled"] == true)
+                    );
+                }
+                rig.controller.send(
+                    ready["pid"].as_u64().ok_or("missing Codex PID")?,
+                    json!({"action":"complete"}),
+                )?;
+                terminal_state(&sdk, &session, &run, "completed").await
+            },
+        )
+        .await?;
+        phase("complete both original native tasks", async {
+            release.cancel();
+            for (session, run) in active {
+                terminal_state(&sdk, &session, &run, "completed").await?;
+            }
+            assert!(requests.try_recv().is_err());
+            model.assert_no_panics();
+            model.shutdown().await;
+            Ok(())
+        })
+        .await
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn external_recovery_survives_unrelated_agent_configuration_change() {
     use maka_event_log::root::{RootNamespaces, RootOwner};
 
