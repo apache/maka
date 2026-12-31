@@ -320,8 +320,13 @@ export function BakaTitle(props: {
               </If>
               <Icon name="chevronDown" size={14} color={token('glass-muted')} />
             </View>
-            <View style={{ height: 14, maxWidth: '100%' }}>
-              <Text adjustsFontSizeToFit minimumFontScale={0.78} style={subtitle()}>
+            <View style={{ minHeight: 14, maxWidth: '100%' }}>
+              <Text
+                maxFontSizeMultiplier={hasLiquidGlass ? 1.2 : undefined}
+                adjustsFontSizeToFit
+                minimumFontScale={0.75}
+                style={subtitle()}
+              >
                 {label() ?? props.status ?? ''}
               </Text>
             </View>

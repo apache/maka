@@ -296,7 +296,7 @@ export function hostConnectionErrorDetail(error: string, failure?: string | null
     case 'unknown':
       return tr('Could not connect.');
     default:
-      return error;
+      return failure != null ? tr('Could not connect.') : error;
   }
 }
 

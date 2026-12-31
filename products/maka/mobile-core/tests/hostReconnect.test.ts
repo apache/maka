@@ -107,6 +107,7 @@ async function loadHostPool() {
           startHostPool,
           retryDisconnectedHosts,
           currentToastMessage,
+          hostConnectionErrorDetail,
           hostConnectionProgress,
           hostReconnectNotice,
           hostStatusText
@@ -271,4 +272,25 @@ test('a resolved retry without a connection reports its Host timeout instead of 
   assert.equal(await pool.retryDisconnectedHosts('mac'), false);
   assert.equal(pool.hostStatusText('mac'), 'Connection timed out.');
   assert.equal(pool.currentToastMessage(), 'Could not reconnect to Mac. Connection timed out.');
+});
+
+test('unrecognized serverConnectFailure values never leak raw error strings', async () => {
+  const raw = 'nsh/host: ios.hostQuery timed out after 30000 ms';
+  for (const failure of ['futureReason', '']) {
+    const failed = snapshot(
+      {
+        status: 'error',
+        error: raw,
+        serverConnectFailure: failure,
+        autoReconnect: false,
+      },
+      3,
+    );
+    const { pool } = await startPool(() => Promise.resolve(failed));
+
+    assert.equal(pool.hostConnectionErrorDetail(raw, failure), 'Could not connect.');
+    assert.equal(await pool.retryDisconnectedHosts('mac'), false);
+    assert.equal(pool.hostStatusText('mac'), failure ? 'Could not connect.' : 'Connection error');
+    assert.equal(pool.currentToastMessage(), 'Could not reconnect to Mac. Could not connect.');
+  }
 });
