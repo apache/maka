@@ -1192,7 +1192,7 @@ export function createRoomWorkspace(options: {
     );
   };
 
-  const roomRow = (room: () => RoomRow, shown: () => boolean) => {
+  const roomRow = (room: () => RoomRow, shown: () => boolean, pressing: (id: string) => void) => {
     const clipped = signal(false);
     const active = () => currentRoomId() === roomId(room());
     const waiting = () => room().activity === 'waiting';
@@ -1248,7 +1248,10 @@ export function createRoomWorkspace(options: {
             onPress={({ modifiers }) => {
               const id = roomId(room());
               if (modifiers.alt && options.openBeside && !active()) options.openBeside(id);
-              else options.openRoom(id);
+              else {
+                pressing(id);
+                options.openRoom(id);
+              }
             }}
             style={{
               flexDirection: 'row',
@@ -1382,10 +1385,10 @@ export function createRoomWorkspace(options: {
   const roomsHeight = () =>
     (roomRows().length + (browser.hasMore() ? 1 : 0) + (showRoomsLoading() ? 1 : 0)) *
     sidebarRowHeight();
-  const roomList = (shown: () => boolean) => (
+  const roomList = (shown: () => boolean, pressing: (id: string) => void) => (
     <>
       <Each of={roomRows()} key={roomId}>
-        {(room) => roomRow(room, shown)}
+        {(room) => roomRow(room, shown, pressing)}
       </Each>
       <If when={browser.hasMore()}>
         <SidebarFoldRow
@@ -1423,6 +1426,7 @@ export function createRoomWorkspace(options: {
     listMarginEnd?: number;
   }) => {
     const shown = () => layout?.visible?.() ?? true;
+    let pressedId: string | null = null;
     const list = () => (
       <>
         <If when={!appUpdater.isInstalling() && Boolean(browser.error())}>
@@ -1459,7 +1463,9 @@ export function createRoomWorkspace(options: {
             />
           </View>
         </If>
-        {roomList(shown)}
+        {roomList(shown, (id) => {
+          pressedId = id;
+        })}
       </>
     );
     const listHeight = () => {
@@ -1473,7 +1479,7 @@ export function createRoomWorkspace(options: {
       if (height === undefined) return true;
       const row = sidebarRowHeight();
       const top = noticesHeight() + index * row - offset();
-      return top + row * 0.75 > 0 && top + row * 0.25 < height;
+      return top + row * 0.25 >= 0 && top + row * 0.75 <= height;
     };
     const hiddenMark = computed<'blocked' | 'unread' | null>(() => {
       let mark: 'unread' | null = null;
@@ -1492,15 +1498,19 @@ export function createRoomWorkspace(options: {
       const id = currentRoomId();
       return roomRows().some((room) => roomId(room) === id) ? id : null;
     });
-    // A room opened from elsewhere comes into sight; one that was pressed here already is.
+    // A room opened from elsewhere comes into sight; one pressed here stays under the pointer.
     effect(() => {
       const id = listedRoomId();
+      const pressed = pressedId === id;
+      pressedId = null;
+      if (pressed) return;
       untracked(() => {
         const height = listHeight();
         const index = roomRows().findIndex((room) => roomId(room) === id);
         if (index < 0 || height === undefined || inView(index)) return;
         const middle = noticesHeight() + (index + 0.5) * sidebarRowHeight();
-        const y = Math.max(0, middle - height / 2);
+        const end = Math.max(0, noticesHeight() + roomsHeight() - height);
+        const y = Math.min(end, Math.max(0, middle - height / 2));
         if (scroll) scroll.scrollTo({ y, animated: !reduceMotion() });
         else offset.set(y);
       });
@@ -1554,7 +1564,11 @@ export function createRoomWorkspace(options: {
                 {tr('Rooms')}
               </Text>
               <SidebarSectionChevron open={expanded()} />
-              <If when={hiddenMark()}>{(kind) => <SidebarStatusMark kind={kind} size={14} />}</If>
+              <If when={hiddenMark()}>
+                {(kind) => (
+                  <SidebarStatusMark testID="sidebar-rooms-hidden-mark" kind={kind} size={14} />
+                )}
+              </If>
             </Button>
             <Menu
               align="end"
@@ -1595,6 +1609,10 @@ export function createRoomWorkspace(options: {
               <Scroll
                 ref={(node) => {
                   scroll = node;
+                  // NSH does not clear a ref when its element unmounts.
+                  cleanup(() => {
+                    scroll = undefined;
+                  });
                 }}
                 contentOffset={{ y: untracked(offset) }}
                 onScroll={(event) => offset.set(event.offset.y)}

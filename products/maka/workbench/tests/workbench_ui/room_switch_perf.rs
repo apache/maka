@@ -22,7 +22,7 @@ use std::{path::Path, time::Duration};
 use nsh_core::{
     Size,
     element::Instance,
-    geometry::px,
+    geometry::{Point, px},
     platform::{ColorScheme, Environment, Idiom, Os},
 };
 
@@ -574,4 +574,45 @@ fn hiding_room_mid_multipage_append_resumes_all_pages_without_unseen() {
         !app.screen().shows("100"),
         "resumed multi-page tail catch-up must finish with unseen === 0"
     );
+}
+
+#[test]
+fn room_list_reveals_rooms_opened_elsewhere_and_marks_the_unread_out_of_sight() {
+    const HIDDEN: &str = "id:sidebar-rooms-hidden-mark";
+    const UNSEEN: &str = "role:button[Room Unseen, unread]";
+    const GUEST: &str = "role:button[Guest Room on Remote Mac]";
+    let top = |app: &nsh_testing::Headless, row: &str| {
+        app.screen().layout(row).unwrap().unwrap().bounds.origin.y
+    };
+
+    let mut app = start_fixture(ColorScheme::Light);
+    app.wait_for(GUEST).unwrap();
+    // Four 32 pt rows out of eleven; the unread room is the ninth.
+    app.send_host_event("limit-rooms-height", 128.into())
+        .unwrap();
+    app.wait_for(HIDDEN).unwrap();
+
+    // Half of the unread row lies below the edge: it is not readable yet.
+    app.wheel("role:button[Room Alpha]", Point::new(px(0.0), px(144.0)))
+        .unwrap();
+    app.settle().unwrap();
+    assert!(app.screen().layout(UNSEEN).unwrap().unwrap().clipped);
+    assert!(app.screen().matches(HIDDEN).unwrap());
+
+    // A pressed row stays where it is, even a clipped one.
+    let before = top(&app, UNSEEN);
+    app.press(UNSEEN).unwrap();
+    app.settle().unwrap();
+    assert_eq!(top(&app, "role:button[Room Unseen]"), before);
+
+    // A room opened from elsewhere unfolds the list and comes into sight.
+    app.press("role:button[Rooms]").unwrap();
+    app.wait_for_gone(GUEST, Duration::from_secs(2)).unwrap();
+    app.send_host_event("open-room", GUEST_SESSION_ID.into())
+        .unwrap();
+    app.wait_for(GUEST).unwrap();
+    app.settle().unwrap();
+    assert!(!app.screen().layout(GUEST).unwrap().unwrap().clipped);
+    // The list ends there, so the unread room two rows above is in sight too.
+    assert!(!app.screen().matches(HIDDEN).unwrap());
 }
