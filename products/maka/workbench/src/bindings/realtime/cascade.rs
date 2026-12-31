@@ -352,12 +352,26 @@ fn utf16_offset_to_utf8_byte(text: &str, utf16_target: usize) -> usize {
 /// on Host `Event::StopAudio` rather than a sticky flag, so `Esc`, mid-call typed text
 /// (`RealtimeCommand::Text`), tool continuations, and noise/empty VAD triggers never leave
 /// Baka permanently muted.
+const MAX_UNPLAYED_DEDUP: usize = 128;
+
+fn unplayed_playout(output: Output, transcript_id: Option<String>) -> Playout {
+    Playout {
+        output,
+        transcript_id,
+        from_ms: 0,
+        through_ms: 0,
+        state: Playback::Interrupted,
+        aligned_prefix: Some(String::new()),
+    }
+}
+
 pub struct CascadeSharedState {
     inner: Mutex<CascadeInner>,
     suppressed_turn_atomic: Arc<AtomicU64>,
     highest_seen_turn_atomic: Arc<AtomicU64>,
     backpressure: Arc<PlayoutBackpressure>,
     clause_notify: Notify,
+    unplayed_notify: Notify,
     stop: CancellationToken,
 }
 
@@ -369,6 +383,8 @@ struct CascadeInner {
     baka_thinking_or_speaking: bool,
     clause_queue: VecDeque<ClauseJob>,
     queue_closed: bool,
+    unplayed_receipts: VecDeque<Playout>,
+    unplayed_sent: VecDeque<Output>,
     clause_meta: BTreeMap<Output, SynthesizedClauseMeta>,
     last_endpoint_at: Option<Instant>,
     first_audio_recorded_for_turn: u64,
@@ -397,6 +413,8 @@ impl CascadeSharedState {
                 baka_thinking_or_speaking: false,
                 clause_queue: VecDeque::new(),
                 queue_closed: false,
+                unplayed_receipts: VecDeque::new(),
+                unplayed_sent: VecDeque::new(),
                 clause_meta: BTreeMap::new(),
                 last_endpoint_at: None,
                 first_audio_recorded_for_turn: 0,
@@ -406,6 +424,7 @@ impl CascadeSharedState {
             highest_seen_turn_atomic: Arc::new(AtomicU64::new(0)),
             backpressure,
             clause_notify: Notify::new(),
+            unplayed_notify: Notify::new(),
             stop,
         }
     }
@@ -438,18 +457,83 @@ impl CascadeSharedState {
         Arc::clone(&self.backpressure)
     }
 
+    fn push_unplayed_locked(
+        inner: &mut CascadeInner,
+        output: Output,
+        transcript_id: Option<String>,
+    ) -> bool {
+        if inner.unplayed_sent.contains(&output) {
+            return false;
+        }
+        if inner.unplayed_sent.len() >= MAX_UNPLAYED_DEDUP {
+            inner.unplayed_sent.pop_front();
+        }
+        inner.unplayed_sent.push_back(output.clone());
+        inner
+            .unplayed_receipts
+            .push_back(unplayed_playout(output, transcript_id));
+        true
+    }
+
+    /// Records a deterministic 0 ms unplayed `Playback::Interrupted` receipt for a clause that
+    /// was cancelled before any PCM reached `PlaybackQueue`, waking `transmit` without blocking.
+    pub fn push_unplayed_receipt(&self, output: Output, transcript_id: Option<String>) {
+        let pushed = {
+            let mut inner = self.inner.lock().unwrap();
+            Self::push_unplayed_locked(&mut inner, output, transcript_id)
+        };
+        if pushed {
+            self.unplayed_notify.notify_one();
+        }
+    }
+
+    /// Pops the next deterministic unplayed `Playout` receipt for `transmit`, waiting
+    /// cancellably without missed wakeups. Cancellation-safe inside `tokio::select!`.
+    pub async fn next_unplayed_receipt(&self, stop: &CancellationToken) -> Option<Playout> {
+        loop {
+            if stop.is_cancelled() {
+                return None;
+            }
+            let notified = self.unplayed_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(report) = inner.unplayed_receipts.pop_front() {
+                    return Some(report);
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => return None,
+                _ = &mut notified => {}
+            }
+        }
+    }
+
     /// Synchronously validates turn watermarks and enqueues `job` in `receive` without ever
     /// blocking on TTS playout backpressure. Returns `false` if dropped by the stop-ack barrier
-    /// or a superseded turn watermark.
+    /// or a superseded turn watermark, emitting a deterministic unplayed receipt so Host never
+    /// pins `settling_turns`.
     pub fn enqueue_clause(&self, job: ClauseJob) -> bool {
         let mut inner = self.inner.lock().unwrap();
         let floor = self.sync_floor(&mut inner);
         if let Some(turn) = parse_stream_turn(&job.output) {
             if inner.pending_stop_acks > 0 {
                 self.store_floor(&mut inner, turn);
+                let pushed = Self::push_unplayed_locked(&mut inner, job.output, Some(job.id));
+                drop(inner);
+                if pushed {
+                    self.unplayed_notify.notify_one();
+                }
                 return false;
             }
             if turn <= floor {
+                let pushed = Self::push_unplayed_locked(&mut inner, job.output, Some(job.id));
+                drop(inner);
+                if pushed {
+                    self.unplayed_notify.notify_one();
+                }
                 return false;
             }
             let prev_highest = inner.highest_seen_turn;
@@ -462,6 +546,11 @@ impl CascadeSharedState {
                     .retain(|o, _| parse_stream_turn(o).is_none_or(|t| t > floor));
             }
         } else if inner.pending_stop_acks > 0 {
+            let pushed = Self::push_unplayed_locked(&mut inner, job.output, Some(job.id));
+            drop(inner);
+            if pushed {
+                self.unplayed_notify.notify_one();
+            }
             return false;
         }
         inner.baka_thinking_or_speaking = true;
@@ -477,6 +566,7 @@ impl CascadeSharedState {
         inner.queue_closed = true;
         drop(inner);
         self.clause_notify.notify_waiters();
+        self.unplayed_notify.notify_waiters();
     }
 
     /// Pops the next valid clause for `run_tts_loop`, waiting cancellably without missed wakeups.
@@ -491,21 +581,35 @@ impl CascadeSharedState {
             let notified = self.clause_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            {
+            let mut pushed_unplayed = false;
+            let popped = {
                 let mut inner = self.inner.lock().unwrap();
                 let floor = self.sync_floor(&mut inner);
+                let mut found = None;
                 while let Some(job) = inner.clause_queue.pop_front() {
                     let valid = match parse_stream_turn(&job.output) {
                         Some(turn) => inner.pending_stop_acks == 0 && turn > floor,
                         None => inner.pending_stop_acks == 0,
                     };
                     if valid {
-                        return Some((job, inner.active_tts_cancel.clone()));
+                        found = Some((job, inner.active_tts_cancel.clone()));
+                        break;
+                    }
+                    if Self::push_unplayed_locked(&mut inner, job.output, Some(job.id)) {
+                        pushed_unplayed = true;
                     }
                 }
-                if inner.queue_closed {
-                    return None;
+                if found.is_none() && inner.queue_closed {
+                    Some(None)
+                } else {
+                    found.map(Some)
                 }
+            };
+            if pushed_unplayed {
+                self.unplayed_notify.notify_one();
+            }
+            if let Some(result) = popped {
+                return result;
             }
             tokio::select! {
                 biased;
@@ -516,34 +620,59 @@ impl CascadeSharedState {
     }
 
     /// Arms the FIFO stop-ack barrier when sending `CancelSpeech` (voice barge-in or `Esc`).
-    /// Atomically flushes queued clauses, cancels active synthesis, resets backpressure, and
-    /// returns the updated `suppressed_through_turn` floor for `desktop-shell` draining.
+    /// Atomically flushes queued clauses (emitting unplayed receipts for each), cancels active
+    /// synthesis, resets backpressure, and returns the updated `suppressed_through_turn` floor
+    /// for `desktop-shell` draining.
     pub fn on_cancel_speech_sent(&self) -> u64 {
-        let mut inner = self.inner.lock().unwrap();
-        inner.active_tts_cancel.cancel();
-        inner.active_tts_cancel = self.stop.child_token();
-        inner.pending_stop_acks = inner.pending_stop_acks.saturating_add(1);
-        let highest = inner.highest_seen_turn;
-        let floor = self.store_floor(&mut inner, highest);
-        inner.clause_queue.clear();
-        inner.baka_thinking_or_speaking = false;
-        self.backpressure.reset();
+        let mut pushed_unplayed = false;
+        let floor = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.active_tts_cancel.cancel();
+            inner.active_tts_cancel = self.stop.child_token();
+            inner.pending_stop_acks = inner.pending_stop_acks.saturating_add(1);
+            let highest = inner.highest_seen_turn;
+            let floor = self.store_floor(&mut inner, highest);
+            let drained: Vec<ClauseJob> = inner.clause_queue.drain(..).collect();
+            for job in drained {
+                if Self::push_unplayed_locked(&mut inner, job.output, Some(job.id)) {
+                    pushed_unplayed = true;
+                }
+            }
+            inner.baka_thinking_or_speaking = false;
+            self.backpressure.reset();
+            floor
+        };
+        if pushed_unplayed {
+            self.unplayed_notify.notify_one();
+        }
         floor
     }
 
     /// Handles Host `Event::StopAudio` on the FIFO update stream.
-    /// Synchronously advances `suppressed_through_turn`, flushes any queued clauses, decrements
-    /// `pending_stop_acks`, and resets backpressure.
+    /// Synchronously advances `suppressed_through_turn`, flushes any queued clauses (emitting
+    /// unplayed receipts for each), decrements `pending_stop_acks`, and resets backpressure.
     pub fn on_stop_audio(&self) -> u64 {
-        let mut inner = self.inner.lock().unwrap();
-        inner.active_tts_cancel.cancel();
-        inner.active_tts_cancel = self.stop.child_token();
-        inner.pending_stop_acks = inner.pending_stop_acks.saturating_sub(1);
-        let highest = inner.highest_seen_turn;
-        let floor = self.store_floor(&mut inner, highest);
-        inner.clause_queue.clear();
-        inner.baka_thinking_or_speaking = false;
-        self.backpressure.reset();
+        let mut pushed_unplayed = false;
+        let floor = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.active_tts_cancel.cancel();
+            inner.active_tts_cancel = self.stop.child_token();
+            inner.pending_stop_acks = inner.pending_stop_acks.saturating_sub(1);
+            let highest = inner.highest_seen_turn;
+            let floor = self.store_floor(&mut inner, highest);
+            let drained: Vec<ClauseJob> = inner.clause_queue.drain(..).collect();
+            for job in drained {
+                if Self::push_unplayed_locked(&mut inner, job.output, Some(job.id)) {
+                    pushed_unplayed = true;
+                }
+            }
+            inner.baka_thinking_or_speaking = false;
+            self.backpressure.reset();
+            floor
+        };
+        if pushed_unplayed {
+            self.unplayed_notify.notify_one();
+        }
         floor
     }
 
@@ -581,6 +710,11 @@ impl CascadeSharedState {
             return inner.pending_stop_acks == 0;
         };
         inner.pending_stop_acks == 0 && turn > floor
+    }
+
+    /// Removes clause metadata for a clause aborted before its first PCM chunk reached `desktop-shell`.
+    pub fn remove_clause_meta(&self, output: &Output) {
+        self.inner.lock().unwrap().clause_meta.remove(output);
     }
 
     /// Registers clause metadata only once PCM has actually been submitted toward `PlaybackQueue`.
@@ -1104,6 +1238,9 @@ pub async fn run_tts_loop(
         };
 
         if turn_cancel.is_cancelled() || !shared.is_turn_still_active(&job.output) {
+            if !stop.is_cancelled() {
+                shared.push_unplayed_receipt(job.output, Some(job.id));
+            }
             continue;
         }
 
@@ -1130,7 +1267,8 @@ pub async fn run_tts_loop(
             word_boundaries: synthesized.word_boundaries,
         });
 
-        let mut pushed_any = false;
+        let mut registered_meta = false;
+        let mut sent_any = false;
         let mut aborted = false;
         for chunk in synthesized.pcm.chunks(TTS_CHUNK_SAMPLES) {
             let chunk_ms = ((chunk.len() as u64) * 1000).div_ceil(u64::from(rate));
@@ -1147,14 +1285,14 @@ pub async fn run_tts_loop(
             for &sample in chunk {
                 bytes.extend_from_slice(&sample.to_le_bytes());
             }
-            if !pushed_any {
+            if !registered_meta {
                 if let Some(latency_ms) = shared.record_first_audio_if_new_turn(&job.output) {
                     eprintln!("Cascade first-audio latency: {latency_ms} ms");
                 }
                 if let Some(meta) = pending_meta.take() {
                     shared.register_clause_meta(job.output.clone(), meta);
                 }
-                pushed_any = true;
+                registered_meta = true;
             }
             let sent = tokio::select! {
                 biased;
@@ -1176,9 +1314,21 @@ pub async fn run_tts_loop(
                 backpressure.release(chunk_ms);
                 return Ok(());
             }
+            sent_any = true;
         }
 
-        if aborted || !pushed_any {
+        if !sent_any {
+            if registered_meta {
+                shared.remove_clause_meta(&job.output);
+            }
+            if !stop.is_cancelled() {
+                shared.push_unplayed_receipt(job.output, Some(job.id));
+            }
+            continue;
+        }
+        if aborted {
+            // At least one PCM chunk was delivered to desktop-shell; desktop-shell will either
+            // emit Interrupted from PlaybackQueue or emit an unplayed receipt if dropped stale.
             continue;
         }
 
@@ -1825,5 +1975,134 @@ mod tests {
 
         drop(mic_tx);
         task.await.unwrap().unwrap();
+    }
+
+    struct BlockingFirstTurnTts {
+        entered: Arc<Notify>,
+    }
+
+    impl CascadeTts for BlockingFirstTurnTts {
+        fn synthesize(
+            &self,
+            text: String,
+            cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<SynthesizedClause, String>> + Send + '_>> {
+            Box::pin(async move {
+                if text == "mid-synth" {
+                    self.entered.notify_one();
+                    cancel.cancelled().await;
+                    return Ok(SynthesizedClause {
+                        pcm: Vec::new(),
+                        sample_rate: 24_000,
+                        word_boundaries: Vec::new(),
+                    });
+                }
+                Ok(SynthesizedClause {
+                    pcm: vec![1200; 480],
+                    sample_rate: 24_000,
+                    word_boundaries: Vec::new(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_queued_and_mid_synthesis_clauses_emit_deterministic_unplayed_receipts_without_duplicates_or_cross_turn_leak()
+     {
+        let stop = CancellationToken::new();
+        let shared = Arc::new(CascadeSharedState::new(stop.clone()));
+        let entered = Arc::new(Notify::new());
+        let tts: Arc<dyn CascadeTts> = Arc::new(BlockingFirstTurnTts {
+            entered: Arc::clone(&entered),
+        });
+        let (event_tx, mut event_rx) = mpsc::channel(16);
+        let (control_tx, _control_rx) = mpsc::channel(16);
+
+        let tts_task = tokio::spawn(run_tts_loop(
+            tts,
+            Arc::clone(&shared),
+            event_tx,
+            control_tx,
+            stop.clone(),
+        ));
+
+        // 1:0 starts synthesizing; 1:1 stays queued in clause_queue.
+        assert!(shared.enqueue_clause(clause("1:0", "mid-synth")));
+        assert!(shared.enqueue_clause(clause("1:1", "still-queued")));
+        entered.notified().await;
+
+        // Voice barge-in cancels 1:0 mid-synthesis and drains 1:1 from clause_queue.
+        let floor = shared.on_cancel_speech_sent();
+        assert_eq!(floor, 1);
+
+        // In-flight 1:2 arriving while pending_stop_acks > 0 is dropped in enqueue_clause.
+        assert!(!shared.enqueue_clause(clause("1:2", "dropped-at-barrier")));
+
+        // Host StopAudio clears the barrier.
+        let _ = shared.on_stop_audio();
+
+        // Turn 2 arrives and plays normally without cross-turn pollution.
+        assert!(shared.enqueue_clause(clause("2:0", "turn-two-normal")));
+
+        // Collect all 3 deterministic unplayed receipts for Turn 1.
+        let mut unplayed = Vec::new();
+        for _ in 0..3 {
+            let report = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                shared.next_unplayed_receipt(&stop),
+            )
+            .await
+            .expect("expected deterministic unplayed receipt")
+            .expect("unplayed stream stayed open");
+            assert_eq!(report.state, Playback::Interrupted);
+            assert_eq!(report.from_ms, 0);
+            assert_eq!(report.through_ms, 0);
+            assert_eq!(report.aligned_prefix.as_deref(), Some(""));
+            unplayed.push(report.output);
+        }
+        unplayed.sort();
+        assert_eq!(
+            unplayed,
+            vec![
+                Output::Stream("1:0".into()),
+                Output::Stream("1:1".into()),
+                Output::Stream("1:2".into()),
+            ]
+        );
+
+        // Duplicate push for already-reported 1:0 is ignored.
+        shared.push_unplayed_receipt(Output::Stream("1:0".into()), Some("b:1:0".into()));
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                shared.next_unplayed_receipt(&stop)
+            )
+            .await
+            .is_err(),
+            "must not emit duplicate unplayed receipt or emit one for active Turn 2"
+        );
+
+        // Event channel receives ONLY Turn 2's BakaAudio and AwaitPlayout.
+        let ev1 = tokio::time::timeout(std::time::Duration::from_secs(1), event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ev2 = tokio::time::timeout(std::time::Duration::from_secs(1), event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            ev1,
+            Event::BakaAudio { output: Output::Stream(ref tag), .. } if tag == "2:0"
+        ));
+        assert!(matches!(
+            ev2,
+            Event::ActivityHint(ActivityHint::AwaitPlayout { output: Output::Stream(ref tag), .. })
+                if tag == "2:0"
+        ));
+
+        shared.close_clause_queue();
+        stop.cancel();
+        tts_task.await.unwrap().unwrap();
     }
 }

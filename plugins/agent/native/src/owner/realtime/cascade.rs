@@ -58,10 +58,12 @@ const SOFT_CLAUSE_CHARS: usize = 16;
 const MAX_CLAUSE_CHARS: usize = 160;
 const MAX_BACKGROUND_UPDATES: usize = 8;
 /// Maximum wait for a superseded turn's `Playback::Interrupted` receipt before launching the
-/// next turn's LLM call. If this deadline expires under heavy load, `settling_turns` stays live
-/// so a delayed real `Interrupted + aligned_prefix` receipt still settles into `CallUtterance`
-/// and `history` rather than being dropped.
+/// next turn's LLM call. Once this deadline expires, waiting turns are marked timed out so they
+/// never block future turns, while remaining boundedly eligible for late-receipt reconciliation.
 const SETTLE_PLAYOUT_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+/// Upper bound on retained `SettlingTurn` entries awaiting late playout receipts so repeated
+/// interruptions with missing receipts can never grow unboundedly.
+const MAX_SETTLING_TURNS: usize = 16;
 
 /// Resolved explicit text model selection from `Connections` for Cascade mode.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -592,9 +594,12 @@ pub(crate) async fn run_with_brain(
                         None => std::future::pending().await,
                     }
                 }, if settle_deadline.is_some() => {
-                    // Start the deferred turn so UX does not stall, but keep `settling_turns`
-                    // intact so a delayed real `Interrupted + aligned_prefix` receipt still
-                    // settles into `CallUtterance` and `history` when it arrives.
+                    // Mark timed-out turns so they never stall subsequent turns with another
+                    // 500 ms wait, while keeping them boundedly eligible if a delayed real
+                    // `Interrupted + aligned_prefix` receipt arrives later.
+                    for settling in settling_turns.iter_mut() {
+                        settling.settle_timed_out = true;
+                    }
                     if let Some((mut turn, _)) = deferred_generation.take() {
                         start_generation(
                             brain,
@@ -682,7 +687,7 @@ pub(crate) async fn run_with_brain(
                                 &events,
                             )
                             .await?;
-                            if settling_turns.is_empty()
+                            if !has_active_settling_turns(&settling_turns)
                                 && let Some((mut turn, _)) = deferred_generation.take()
                             {
                                 start_generation(
@@ -1007,6 +1012,41 @@ async fn finish_generation_step(
 struct SettlingTurn {
     turn: ActiveTurn,
     history_insert_idx: usize,
+    settle_timed_out: bool,
+}
+
+fn has_active_settling_turns(settling_turns: &VecDeque<SettlingTurn>) -> bool {
+    settling_turns.iter().any(|s| !s.settle_timed_out)
+}
+
+async fn prune_excess_settling_turns(
+    settling_turns: &mut VecDeque<SettlingTurn>,
+    history: &mut Vec<Message>,
+    events: &mpsc::Sender<Event>,
+) -> Result<(), String> {
+    while settling_turns.len() > MAX_SETTLING_TURNS {
+        let evict_idx = settling_turns
+            .iter()
+            .position(|s| s.settle_timed_out)
+            .unwrap_or(0);
+        let mut evicted = settling_turns.remove(evict_idx).unwrap();
+        evicted.turn.pending_clauses.clear();
+        let inserted = finalize_turn_at_index(
+            &mut evicted.turn,
+            history,
+            evicted.history_insert_idx,
+            events,
+        )
+        .await?;
+        if inserted {
+            for later in settling_turns.iter_mut() {
+                if later.history_insert_idx >= evicted.history_insert_idx {
+                    later.history_insert_idx += 1;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn push_background_update(pending_background: &mut VecDeque<String>, text: String) {
@@ -1056,7 +1096,9 @@ async fn begin_user_turn(
             settling_turns.push_back(SettlingTurn {
                 turn: previous,
                 history_insert_idx: history.len(),
+                settle_timed_out: false,
             });
+            prune_excess_settling_turns(settling_turns, history, events).await?;
         }
     }
 
@@ -1089,13 +1131,18 @@ async fn begin_user_turn(
     history.push(Message::user(user_content));
 
     let mut turn = ActiveTurn::new(turn_id);
-    if settling_turns.is_empty() {
+    if !has_active_settling_turns(settling_turns) {
         *deferred_generation = None;
         start_generation(brain, system_message, history, tools, stop, &mut turn).await?;
         *active_turn = Some(turn);
     } else {
         // Defer LLM dispatch briefly so PlaybackQueue's Interrupted + aligned_prefix lands first.
-        *deferred_generation = Some((turn, tokio::time::Instant::now() + SETTLE_PLAYOUT_WAIT));
+        // Preserve any already-armed deadline so rapid back-to-back utterances do not extend it.
+        let deadline = deferred_generation
+            .as_ref()
+            .map(|(_, existing)| *existing)
+            .unwrap_or_else(|| tokio::time::Instant::now() + SETTLE_PLAYOUT_WAIT);
+        *deferred_generation = Some((turn, deadline));
     }
     Ok(())
 }
@@ -1199,7 +1246,14 @@ fn apply_playout_to_turn(turn: &mut ActiveTurn, pos: usize, report: Playout) -> 
             turn.cancel_generation();
             turn.interrupted = true;
             turn.generation_done = true;
-            let clause = turn.pending_clauses.remove(pos).unwrap();
+            if pos > 0 {
+                // A later unsubmitted/queued clause was cancelled before earlier clauses in
+                // PlaybackQueue reported their cut point. Drop `pos..` while keeping `0..pos`
+                // intact so the earlier playing clause still commits its spoken prefix.
+                turn.pending_clauses.truncate(pos);
+                return false;
+            }
+            let clause = turn.pending_clauses.remove(0).unwrap();
             let prefix = match report.aligned_prefix {
                 Some(prefix) => prefix.trim().to_owned(),
                 None => fallback_aligned_prefix(&clause.text, report.through_ms),
@@ -2305,6 +2359,245 @@ mod tests {
             ),
             "delayed Interrupted receipt must still settle into history before Turn 2: {turn3_prompt:?}"
         );
+
+        input_tx.send(Input::Close).await.unwrap();
+        runner.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn unreceived_interrupted_clause_does_not_pin_subsequent_turns_with_500ms_wait() {
+        let brain = ScriptedBrain::new(vec![
+            text_events(&["第一轮还没来得及播出来就被打断了。"]),
+            text_events(&["第二轮正常回复。"]),
+            text_events(&["第三轮立刻开始。"]),
+        ]);
+        let (interrupt_tx, _interrupt_rx) = tokio::sync::watch::channel(0u64);
+        let (input_tx, input_rx) = mpsc::channel(16);
+        let (events_tx, mut events_rx) = mpsc::channel(64);
+        let stop = CancellationToken::new();
+
+        let runner = tokio::spawn({
+            let stop = stop.clone();
+            let setup = make_setup(interrupt_tx);
+            async move { run_with_brain(&brain, setup, input_rx, events_tx, stop).await }
+        });
+
+        assert_eq!(
+            events_rx.recv().await,
+            Some(Event::ActivityHint(ActivityHint::Ready))
+        );
+
+        // Turn 1 emits clause 1:0, and client never sends any Playout receipt for it.
+        input_tx
+            .send(Input::UserUtterance {
+                text: "第一问".into(),
+                start_ms: 50,
+            })
+            .await
+            .unwrap();
+        loop {
+            if matches!(
+                events_rx.recv().await,
+                Some(Event::SpeakClause { ref output, .. }) if *output == Output::Stream("1:0".into())
+            ) {
+                break;
+            }
+        }
+
+        // Turn 2 preempts Turn 1; Turn 1 times out once after SETTLE_PLAYOUT_WAIT, then Turn 2 completes normally.
+        input_tx
+            .send(Input::UserUtterance {
+                text: "第二问".into(),
+                start_ms: 300,
+            })
+            .await
+            .unwrap();
+        loop {
+            if let Some(Event::SpeakClause { id, output, .. }) = events_rx.recv().await
+                && output == Output::Stream("2:0".into())
+            {
+                input_tx
+                    .send(Input::Playout(Playout {
+                        output,
+                        transcript_id: Some(id),
+                        from_ms: 0,
+                        through_ms: 300,
+                        state: Playback::Complete,
+                        aligned_prefix: None,
+                    }))
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+        loop {
+            if matches!(
+                events_rx.recv().await,
+                Some(Event::Transcript(TranscriptEvent::Finalized { ref id, .. })) if id == "b:2"
+            ) {
+                break;
+            }
+        }
+
+        // Turn 3 must NOT wait another 500 ms for the already timed-out Turn 1 entry.
+        let started = std::time::Instant::now();
+        input_tx
+            .send(Input::UserUtterance {
+                text: "第三问".into(),
+                start_ms: 1_500,
+            })
+            .await
+            .unwrap();
+        loop {
+            if matches!(
+                events_rx.recv().await,
+                Some(Event::SpeakClause { ref output, .. }) if *output == Output::Stream("3:0".into())
+            ) {
+                break;
+            }
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "timed-out settling turn must not add 500 ms latency to subsequent turns; elapsed={elapsed:?}"
+        );
+
+        input_tx.send(Input::Close).await.unwrap();
+        runner.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn repeated_unreceived_interruptions_bound_settling_turns() {
+        let (events_tx, mut events_rx) = mpsc::channel(64);
+        let mut settling_turns: VecDeque<SettlingTurn> = VecDeque::new();
+        let mut history: Vec<Message> = Vec::new();
+
+        for i in 1..=(MAX_SETTLING_TURNS as u64 + 6) {
+            history.push(Message::user(format!("u{i}")));
+            let mut turn = ActiveTurn::new(i);
+            turn.generation_done = true;
+            turn.interrupted = true;
+            if i == 1 {
+                turn.confirmed_text = "已播出的第一轮".into();
+            }
+            turn.pending_clauses.push_back(PendingClause {
+                output: Output::Stream(format!("{i}:0")),
+                text: format!("clause-{i}"),
+            });
+            settling_turns.push_back(SettlingTurn {
+                turn,
+                history_insert_idx: history.len(),
+                settle_timed_out: i <= MAX_SETTLING_TURNS as u64,
+            });
+            prune_excess_settling_turns(&mut settling_turns, &mut history, &events_tx)
+                .await
+                .unwrap();
+            assert!(
+                settling_turns.len() <= MAX_SETTLING_TURNS,
+                "settling_turns must stay bounded at MAX_SETTLING_TURNS"
+            );
+        }
+
+        assert_eq!(settling_turns.len(), MAX_SETTLING_TURNS);
+        // Evicted Turn 1 with confirmed_text finalized cleanly into transcript and history.
+        let mut finalized_b1 = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            if matches!(
+                ev,
+                Event::Transcript(TranscriptEvent::Finalized { ref id, ref text, interrupted: true, .. })
+                    if id == "b:1" && text == "已播出的第一轮"
+            ) {
+                finalized_b1 = true;
+            }
+        }
+        assert!(
+            finalized_b1,
+            "evicted turn with confirmed text must finalize"
+        );
+        // Remaining turns' insert indices shifted to stay valid within history.
+        assert!(
+            settling_turns
+                .iter()
+                .all(|s| s.history_insert_idx <= history.len())
+        );
+    }
+
+    #[tokio::test]
+    async fn out_of_order_unplayed_later_clause_preserves_earlier_playing_clause_prefix() {
+        let brain = ScriptedBrain::new(vec![text_events(&[
+            "第一句内容在这里。",
+            "第二句内容还没播。",
+        ])]);
+        let (interrupt_tx, _interrupt_rx) = tokio::sync::watch::channel(0u64);
+        let (input_tx, input_rx) = mpsc::channel(16);
+        let (events_tx, mut events_rx) = mpsc::channel(64);
+        let stop = CancellationToken::new();
+
+        let runner = tokio::spawn({
+            let stop = stop.clone();
+            let setup = make_setup(interrupt_tx);
+            async move { run_with_brain(&brain, setup, input_rx, events_tx, stop).await }
+        });
+
+        assert_eq!(
+            events_rx.recv().await,
+            Some(Event::ActivityHint(ActivityHint::Ready))
+        );
+
+        input_tx
+            .send(Input::UserUtterance {
+                text: "说两句".into(),
+                start_ms: 50,
+            })
+            .await
+            .unwrap();
+
+        let mut seen = 0usize;
+        while seen < 2 {
+            if matches!(events_rx.recv().await, Some(Event::SpeakClause { .. })) {
+                seen += 1;
+            }
+        }
+
+        // Unplayed receipt for queued 1:1 arrives BEFORE PlaybackQueue's Interrupted for playing 1:0.
+        input_tx
+            .send(Input::Playout(Playout {
+                output: Output::Stream("1:1".into()),
+                transcript_id: Some("b:1:1".into()),
+                from_ms: 0,
+                through_ms: 0,
+                state: Playback::Interrupted,
+                aligned_prefix: Some(String::new()),
+            }))
+            .await
+            .unwrap();
+        input_tx
+            .send(Input::Playout(Playout {
+                output: Output::Stream("1:0".into()),
+                transcript_id: Some("b:1:0".into()),
+                from_ms: 0,
+                through_ms: 250,
+                state: Playback::Interrupted,
+                aligned_prefix: Some("第一句".into()),
+            }))
+            .await
+            .unwrap();
+
+        loop {
+            if let Some(Event::Transcript(TranscriptEvent::Finalized {
+                id,
+                speaker: CallSpeaker::Baka,
+                text,
+                interrupted,
+                ..
+            })) = events_rx.recv().await
+                && id == "b:1"
+            {
+                assert_eq!(text, "第一句");
+                assert!(interrupted);
+                break;
+            }
+        }
 
         input_tx.send(Input::Close).await.unwrap();
         runner.await.unwrap().unwrap();

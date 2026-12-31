@@ -24,7 +24,8 @@ mod screen;
 use maka_audio_duplex::{FRAME_SAMPLES, Frame, SAMPLE_RATE, Subscription};
 use maka_computer_use::desktop::PhysicalStopMonitor;
 use maka_model::duplex::{
-    ActivityHint, Context, Event, Input, Media, RealtimeCapabilities, Vision,
+    ActivityHint, Context, Event, Input, Media, Output, Playback, Playout, RealtimeCapabilities,
+    Vision,
 };
 use maka_workbench::bindings::{CascadeMicFrame, DeviceSession, UserSpeech, cascade};
 use playback::PlaybackQueue;
@@ -94,6 +95,7 @@ async fn devices(mut config: DeviceSession) -> Result<(), String> {
         let mut sidecar = config.user_speech.take().map(SidecarCapture::new);
         let mut cascade = config.cascade.take();
         let mut cascade_barge_in_open = cascade.is_some();
+        let mut cascade_tracker = CascadePlayoutTracker::default();
         let mut deferred_event: Option<Event> = None;
         let mut played_sample_remainder: u64 = 0;
         let mut unmute = None;
@@ -110,7 +112,12 @@ async fn devices(mut config: DeviceSession) -> Result<(), String> {
                             false
                         }
                     });
-                    if !stale {
+                    if stale {
+                        cascade_tracker.emit_unplayed_if_never_submitted(&event, &config.input)?;
+                    } else {
+                        if cascade.is_some() {
+                            cascade_tracker.record_submitted(&event);
+                        }
                         audio.on_event(&event, config.caps);
                         let output = playback.as_mut().unwrap();
                         output.event(event, &config.input, audio.speaking(), fc.as_mut())?;
@@ -137,7 +144,12 @@ async fn devices(mut config: DeviceSession) -> Result<(), String> {
                         playback.as_mut().unwrap().interrupt(&config.input)?;
                         config.meter.send_replace((audio.level, false));
                         if let Some(floor) = cascade_esc_floor {
-                            deferred_event = drain_stale_cascade_events(&mut config.events, floor);
+                            deferred_event = drain_stale_cascade_events(
+                                &mut config.events,
+                                floor,
+                                &mut cascade_tracker,
+                                &config.input,
+                            )?;
                         }
                         if let Some(fc) = &mut fc {
                             fc.interrupt(&config.input)?;
@@ -161,8 +173,12 @@ async fn devices(mut config: DeviceSession) -> Result<(), String> {
                                 playback.as_mut().unwrap().interrupt(&config.input)?;
                                 c.backpressure.reset();
                                 played_sample_remainder = 0;
-                                deferred_event =
-                                    drain_stale_cascade_events(&mut config.events, floor);
+                                deferred_event = drain_stale_cascade_events(
+                                    &mut config.events,
+                                    floor,
+                                    &mut cascade_tracker,
+                                    &config.input,
+                                )?;
                                 config.meter.send_replace((audio.level, false));
                             }
                             None => {
@@ -177,12 +193,15 @@ async fn devices(mut config: DeviceSession) -> Result<(), String> {
                             if cascade_event_is_stale(&event, floor) {
                                 c.backpressure
                                     .release(cascade_event_audio_ms(&event, config.caps.output_hz));
+                                cascade_tracker
+                                    .emit_unplayed_if_never_submitted(&event, &config.input)?;
                                 continue;
                             }
                             if matches!(event, Event::StopAudio) {
                                 c.backpressure.reset();
                                 played_sample_remainder = 0;
                             }
+                            cascade_tracker.record_submitted(&event);
                         }
                         audio.on_event(&event, config.caps);
                         let output = playback.as_mut().unwrap();
@@ -306,16 +325,73 @@ fn cascade_event_audio_ms(event: &Event, output_hz: u32) -> u64 {
     (samples * 1000).div_ceil(u64::from(output_hz.max(1)))
 }
 
+#[derive(Default)]
+struct CascadePlayoutTracker {
+    submitted: VecDeque<Output>,
+    unplayed_emitted: VecDeque<Output>,
+}
+
+impl CascadePlayoutTracker {
+    const CAPACITY: usize = 64;
+
+    fn record_submitted(&mut self, event: &Event) {
+        let Event::BakaAudio { output, .. } = event else {
+            return;
+        };
+        if !self.submitted.contains(output) {
+            if self.submitted.len() >= Self::CAPACITY {
+                self.submitted.pop_front();
+            }
+            self.submitted.push_back(output.clone());
+        }
+    }
+
+    fn emit_unplayed_if_never_submitted(
+        &mut self,
+        event: &Event,
+        input: &mpsc::Sender<Input>,
+    ) -> Result<(), String> {
+        let (output, transcript_id) = match event {
+            Event::BakaAudio { output, .. } => (output, None),
+            Event::ActivityHint(ActivityHint::AwaitPlayout { id, output }) => {
+                (output, Some(id.clone()))
+            }
+            _ => return Ok(()),
+        };
+        if self.submitted.contains(output) || self.unplayed_emitted.contains(output) {
+            return Ok(());
+        }
+        if self.unplayed_emitted.len() >= Self::CAPACITY {
+            self.unplayed_emitted.pop_front();
+        }
+        self.unplayed_emitted.push_back(output.clone());
+        send(
+            input,
+            Input::Playout(Playout {
+                output: output.clone(),
+                transcript_id,
+                from_ms: 0,
+                through_ms: 0,
+                state: Playback::Interrupted,
+                aligned_prefix: Some(String::new()),
+            }),
+        )
+    }
+}
+
 fn drain_stale_cascade_events(
     events: &mut mpsc::Receiver<Event>,
     suppressed_through_turn: u64,
-) -> Option<Event> {
+    tracker: &mut CascadePlayoutTracker,
+    input: &mpsc::Sender<Input>,
+) -> Result<Option<Event>, String> {
     while let Ok(ev) = events.try_recv() {
         if !cascade_event_is_stale(&ev, suppressed_through_turn) {
-            return Some(ev);
+            return Ok(Some(ev));
         }
+        tracker.emit_unplayed_if_never_submitted(&ev, input)?;
     }
-    None
+    Ok(None)
 }
 
 #[derive(Default)]
@@ -521,48 +597,76 @@ mod tests {
     #[test]
     fn cascade_barge_in_drains_buffered_stale_pcm_and_preserves_newer_turn() {
         let (tx, mut rx) = mpsc::channel(8);
-        // Simulate Turn 1 clauses 1:0 and 1:1 already queued in config.events before barge-in,
-        // followed by a newer Turn 2 clause 2:0.
+        let (input_tx, mut input_rx) = mpsc::channel(8);
+        let mut tracker = CascadePlayoutTracker::default();
+        // Mark 1:0 as already submitted to PlaybackQueue (so PlaybackQueue::interrupt owns its
+        // receipt), while 1:1 has never reached PlaybackQueue yet.
+        tracker.record_submitted(&Event::BakaAudio {
+            bytes: vec![0, 0],
+            output: Output::Stream("1:0".into()),
+        });
+        // Simulate trailing stale chunks of 1:0 and unsubmitted 1:1 queued in config.events before
+        // barge-in, followed by a newer Turn 2 clause 2:0.
         tx.try_send(Event::BakaAudio {
             bytes: vec![1, 2, 3, 4],
-            output: maka_model::duplex::Output::Stream("1:0".into()),
+            output: Output::Stream("1:0".into()),
         })
         .unwrap();
         tx.try_send(Event::BakaAudio {
             bytes: vec![5, 6, 7, 8],
-            output: maka_model::duplex::Output::Stream("1:1".into()),
+            output: Output::Stream("1:1".into()),
         })
         .unwrap();
         tx.try_send(Event::ActivityHint(ActivityHint::AwaitPlayout {
             id: "b:1:1".into(),
-            output: maka_model::duplex::Output::Stream("1:1".into()),
+            output: Output::Stream("1:1".into()),
         }))
         .unwrap();
         tx.try_send(Event::BakaAudio {
             bytes: vec![9, 10, 11, 12],
-            output: maka_model::duplex::Output::Stream("2:0".into()),
+            output: Output::Stream("2:0".into()),
         })
         .unwrap();
 
-        let kept = drain_stale_cascade_events(&mut rx, 1);
+        let kept = drain_stale_cascade_events(&mut rx, 1, &mut tracker, &input_tx).unwrap();
         assert!(matches!(
             kept,
             Some(Event::BakaAudio {
-                output: maka_model::duplex::Output::Stream(ref tag),
+                output: Output::Stream(ref tag),
                 ..
             }) if tag == "2:0"
         ));
+        // Only never-submitted 1:1 gets a single deterministic 0 ms unplayed Interrupted receipt;
+        // already-submitted 1:0 gets no duplicate, and 1:1's AwaitPlayout does not double-emit.
+        let receipt = input_rx
+            .try_recv()
+            .expect("expected unplayed receipt for 1:1");
+        assert!(matches!(
+            receipt,
+            Input::Playout(Playout {
+                output: Output::Stream(ref tag),
+                from_ms: 0,
+                through_ms: 0,
+                state: Playback::Interrupted,
+                aligned_prefix: Some(ref prefix),
+                ..
+            }) if tag == "1:1" && prefix.is_empty()
+        ));
+        assert!(
+            input_rx.try_recv().is_err(),
+            "must not emit duplicate unplayed receipt for 1:0 or 1:1"
+        );
         assert!(cascade_event_is_stale(
             &Event::BakaAudio {
                 bytes: vec![1, 2],
-                output: maka_model::duplex::Output::Stream("1:2".into()),
+                output: Output::Stream("1:2".into()),
             },
             1
         ));
         assert!(!cascade_event_is_stale(
             &Event::BakaAudio {
                 bytes: vec![1, 2],
-                output: maka_model::duplex::Output::Stream("2:0".into()),
+                output: Output::Stream("2:0".into()),
             },
             1
         ));

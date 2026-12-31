@@ -733,6 +733,15 @@ async fn run(
                     Some(Input::Context(Context::UserEndpoint { through_ms })) => Command::UserEndpoint { through_ms },
                     None => break,
                     _ => return Err("Unexpected device command".into()),
+                },
+                unplayed = async {
+                    match transmit_shared.as_ref() {
+                        Some(shared) => shared.next_unplayed_receipt(&stop).await,
+                        None => std::future::pending().await,
+                    }
+                }, if transmit_shared.is_some() && !stop.is_cancelled() => match unplayed {
+                    Some(report) => Command::Playout { report },
+                    None => continue,
                 }
             };
             post(command).await?;
