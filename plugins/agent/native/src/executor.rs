@@ -143,13 +143,12 @@ impl Executors {
 
     pub(crate) fn enable_runtimes(
         &self,
-        source: &maka_agent_api::contract::DataSource,
         configuration: maka_agent_api::executor::ExternalConfiguration,
     ) -> Result<bool, String> {
         if self.backends.contains_key("external") {
             return Ok(false);
         }
-        self.external.enable(source, configuration)
+        self.external.enable(configuration)
     }
 
     pub(crate) fn memory_refresh(&self) -> Option<&external::ExternalMemoryRefresh> {
@@ -319,13 +318,6 @@ impl Executors {
     }
 
     pub fn select(&self, selection: Selection) -> Result<Backend, String> {
-        self.select_with_basis(selection, None)
-    }
-    fn select_with_basis(
-        &self,
-        selection: Selection,
-        original: Option<&str>,
-    ) -> Result<Backend, String> {
         selection
             .settings
             .validate()
@@ -368,7 +360,7 @@ impl Executors {
                 let runtime = runtimes
                     .require_runtime(selection.settings.runtime.as_deref())
                     .map_err(|error| error.to_string())?;
-                let basis = runtimes.basis_for(&runtime, original).to_owned();
+                let basis = runtimes.basis_for(&runtime).to_owned();
                 return Ok(Backend {
                     accepted: Accepted {
                         selection,
@@ -393,9 +385,17 @@ impl Executors {
         Ok(backend)
     }
     pub fn restore(&self, accepted: &Accepted) -> Result<Backend, RestoreError> {
-        let backend = self
-            .select_with_basis(accepted.selection.clone(), Some(&accepted.basis))
+        let mut backend = self
+            .select(accepted.selection.clone())
             .map_err(RestoreError::Unavailable)?;
+        if backend.accepted.basis != accepted.basis
+            && let Implementation::External(external) = &backend.implementation
+            && external
+                .matches_catalog_basis(accepted)
+                .map_err(RestoreError::Unavailable)?
+        {
+            backend.accepted.basis.clone_from(&accepted.basis);
+        }
         if &backend.accepted != accepted {
             return Err(RestoreError::Changed);
         }

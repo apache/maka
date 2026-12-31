@@ -2920,6 +2920,15 @@ async fn antigravity_accepts_steers_through_cancel_and_resume() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn antigravity_executor_change_releases_only_undelivered_steering() {
+    check_interrupted_antigravity_steering(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enabling_codex_keeps_the_antigravity_thread_for_undelivered_steering() {
+    check_interrupted_antigravity_steering(false).await;
+}
+
+async fn check_interrupted_antigravity_steering(replace_command: bool) {
     let mut rig = Rig::new().await.expect("isolated Host and ACP fixture");
     let work = async {
         let (mut anchor, bootstrap) = phase("start original Host", rig.start()).await?;
@@ -2971,8 +2980,6 @@ async fn antigravity_executor_change_releases_only_undelivered_steering() {
         rig.clients.pop();
         phase("kill original Host", rig.hosts[0].sigkill()).await?;
 
-        // Change the executor's basis without changing the AGY command that
-        // owns the conversation. Leave the old Run with pending steering.
         let directory = rig.sandbox.directory.path();
         let owner = RootOwner::open(
             &rig.sandbox.root,
@@ -3061,14 +3068,20 @@ async fn antigravity_executor_change_releases_only_undelivered_steering() {
             .ok_or("agent instance missing")?;
         let mut path: Vec<String> =
             serde_json::from_value(target["path"].clone()).map_err(|e| e.to_string())?;
-        path.extend(["runtimes", "codex"].map(str::to_owned));
+        let value = if replace_command {
+            path.extend(["commands", "antigravity", "env", "FAKE_GENERATION"].map(str::to_owned));
+            json!("2")
+        } else {
+            path.extend(["runtimes", "codex"].map(str::to_owned));
+            json!(true)
+        };
         source
             .input
             .configure(
                 &instance.path,
                 vec![ConfigurationField {
                     path,
-                    value: Some(json!(true)),
+                    value: Some(value),
                 }],
             )
             .map_err(|e| e.to_string())?;
@@ -3106,7 +3119,11 @@ async fn antigravity_executor_change_releases_only_undelivered_steering() {
             rig.controller.event("ACP-wake", "ready"),
         )
         .await?;
-        assert_eq!(resumed["thread"], original["thread"]);
+        if replace_command {
+            assert_ne!(resumed["thread"], original["thread"]);
+        } else {
+            assert_eq!(resumed["thread"], original["thread"]);
+        }
         let delivery = query(
             &recovery,
             "agent",
@@ -3149,10 +3166,16 @@ async fn antigravity_executor_change_releases_only_undelivered_steering() {
             .as_array()
             .unwrap();
         let task = blocks.last().unwrap()["text"].as_str().unwrap();
-        assert!(
-            task.contains("ACP-wake") && !task.contains("ACP-original"),
-            "{task}"
-        );
+        let current = if replace_command {
+            let (history, current) = task
+                .split_once("\n\n--- Current user message ---\n")
+                .expect("new Antigravity thread receives prior context");
+            assert!(history.contains("ACP-original"), "{history}");
+            current
+        } else {
+            task
+        };
+        assert_eq!(current, message);
         phase(
             "follow-up settles before Host quit",
             readiness(&recovery, &session, next),
@@ -3168,6 +3191,14 @@ async fn antigravity_executor_change_releases_only_undelivered_steering() {
         recovery.close().await?;
         rig.clients.pop();
         phase("quit upgraded Host", rig.hosts[1].quit(&mut reopened)).await?;
+        let facts = phase("inspect original run", rig.inspect(&session, &run)).await?;
+        assert_eq!(
+            facts
+                .iter()
+                .any(|fact| fact["diagnostic"] == maka_agent_state::queue::EXECUTOR_REPLACED),
+            replace_command,
+            "{facts:?}"
+        );
         Ok::<_, String>(())
     };
     let outcome = AssertUnwindSafe(work).catch_unwind().await;
@@ -5169,6 +5200,7 @@ async fn enabling_runtimes_keeps_native_requests_and_the_original_external_proce
 enum RecoveryChange {
     Locale,
     ReenableCodex,
+    EnableClaude,
 }
 
 async fn configure_offline(
@@ -5229,6 +5261,11 @@ async fn re_enabling_codex_resumes_an_admitted_run_waiting_for_authority() {
     check_external_recovery(RecoveryChange::ReenableCodex).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_recovery_survives_enabling_claude_before_host_crash() {
+    check_external_recovery(RecoveryChange::EnableClaude).await;
+}
+
 async fn check_external_recovery(change: RecoveryChange) {
     let mut rig = Rig::new()
         .await
@@ -5258,6 +5295,20 @@ async fn check_external_recovery(change: RecoveryChange) {
             checkpoint(&sdk, &session, &run, &ready["checkpoint"]),
         )
         .await?;
+        if matches!(change, RecoveryChange::EnableClaude) {
+            let epoch = anchor.catalogue().describe("agent")?.registration_epoch;
+            phase(
+                "enable Claude while Codex is running",
+                set_runtime_enabled(&sdk, deployment.revision, "claude", true),
+            )
+            .await?;
+            anchor.refresh().await?;
+            assert!(epoch.is_some());
+            assert_eq!(
+                anchor.catalogue().describe("agent")?.registration_epoch,
+                epoch
+            );
+        }
         sdk.close().await?;
         rig.clients.pop();
         phase("SIGKILL original Host", rig.hosts[0].sigkill()).await?;
@@ -5273,21 +5324,24 @@ async fn check_external_recovery(change: RecoveryChange) {
         let _ = phase("original helper closed", rig.transcript(pid)).await?;
 
         let field = match change {
-            RecoveryChange::Locale => ConfigurationField {
+            RecoveryChange::EnableClaude => None,
+            RecoveryChange::Locale => Some(ConfigurationField {
                 path: vec!["locale".into()],
                 value: Some(json!("zh-CN")),
-            },
+            }),
             RecoveryChange::ReenableCodex => {
                 let mut path: Vec<String> = serde_json::from_value(target["path"].clone())
                     .map_err(|error| error.to_string())?;
                 path.extend(["runtimes", "codex"].map(str::to_owned));
-                ConfigurationField {
+                Some(ConfigurationField {
                     path,
                     value: Some(json!(false)),
-                }
+                })
             }
         };
-        configure_offline(&rig.sandbox, &deployment, &target, field).await?;
+        if let Some(field) = field {
+            configure_offline(&rig.sandbox, &deployment, &target, field).await?;
+        }
         let (mut reopened, recovery) = phase("reopen Host", rig.start()).await?;
         if matches!(change, RecoveryChange::ReenableCodex) {
             let waiting = phase(

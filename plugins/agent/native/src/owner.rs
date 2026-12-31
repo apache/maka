@@ -2080,7 +2080,7 @@ impl Owner {
         let Ok(root) = self.store.owned_root() else {
             return false;
         };
-        match self.executors.enable_runtimes(&self.data_source, external) {
+        match self.executors.enable_runtimes(external) {
             Ok(true) => {
                 root.capability_source_changed();
                 true
