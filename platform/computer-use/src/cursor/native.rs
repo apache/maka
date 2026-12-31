@@ -35,6 +35,27 @@ const ENTRY: &str = "__maka-cua-cursor";
 const MAX_MESSAGE: u64 = 16 * 1024;
 static HOST_EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
 static NEXT_COLOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn register_external_overlay_pid(pid: u32) {
+    #[cfg(target_os = "macos")]
+    if let Ok(pid) = i32::try_from(pid) {
+        platform_macos::cursor::overlay::register_external_overlay_pid(pid);
+    }
+    #[cfg(target_os = "windows")]
+    platform_windows::overlay::register_external_overlay_pid(pid);
+    #[cfg(target_os = "linux")]
+    platform_linux::overlay::register_external_overlay_pid(pid);
+}
+
+fn unregister_external_overlay_pid(pid: u32) {
+    #[cfg(target_os = "macos")]
+    if let Ok(pid) = i32::try_from(pid) {
+        platform_macos::cursor::overlay::unregister_external_overlay_pid(pid);
+    }
+    #[cfg(target_os = "windows")]
+    platform_windows::overlay::unregister_external_overlay_pid(pid);
+    #[cfg(target_os = "linux")]
+    platform_linux::overlay::unregister_external_overlay_pid(pid);
+}
 
 /// Call at the executable entry point, before starting runtime threads.
 /// The private child hosts display surfaces.
@@ -306,6 +327,7 @@ struct Transport {
 }
 struct Process {
     child: Child,
+    registered_pid: Option<u32>,
     custody: ChildCustody,
     input: Option<ChildStdin>,
     output: BufReader<ChildStdout>,
@@ -318,6 +340,14 @@ enum ChildCustody {
     WaitUnconfirmed,
 }
 
+impl Process {
+    fn clear_registered_pid(&mut self) {
+        if let Some(pid) = self.registered_pid.take() {
+            unregister_external_overlay_pid(pid);
+        }
+    }
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
         if self.custody == ChildCustody::Owned
@@ -326,6 +356,7 @@ impl Drop for Process {
         {
             tracing::error!(%error, "cursor helper best-effort termination failed");
         }
+        self.clear_registered_pid();
     }
 }
 
@@ -487,8 +518,13 @@ impl Transport {
                 .take()
                 .ok_or_else(|| failed("cursor stdout unavailable"))?,
         );
+        let registered_pid = child.id();
+        if let Some(pid) = registered_pid {
+            register_external_overlay_pid(pid);
+        }
         self.process = Some(Process {
             child,
+            registered_pid,
             custody: ChildCustody::Owned,
             input: Some(input),
             output,
@@ -610,6 +646,9 @@ impl Transport {
                 }
             },
         };
+        if exited || process.custody == ChildCustody::WaitUnconfirmed {
+            process.clear_registered_pid();
+        }
         if exited && failures.is_empty() {
             self.process = None;
             Ok(())

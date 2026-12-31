@@ -20,7 +20,11 @@
 use maka_agent_facts::tools::ToolError;
 use maka_capabilities::computer::{BrowserConnection, Desktop as Destination};
 use std::{path::PathBuf, sync::OnceLock};
-#[cfg(any(target_os = "linux", all(windows, feature = "native-desktop")))]
+#[cfg(any(
+    all(test, feature = "native-desktop"),
+    target_os = "linux",
+    all(windows, feature = "native-desktop")
+))]
 mod bridge;
 #[cfg(any(test, feature = "native-desktop"))]
 mod compact;
@@ -164,6 +168,38 @@ impl InterruptState {
     fn get(&self) -> Option<PhysicalStop> {
         *self.reason.lock().unwrap()
     }
+}
+
+#[cfg(any(test, feature = "native-desktop"))]
+pub(crate) fn is_read_only_step(step: &maka_workspace_api::computer::DesktopStep) -> bool {
+    use maka_workspace_api::computer::DesktopStep as Step;
+    matches!(
+        step,
+        Step::Apps
+            | Step::Windows
+            | Step::Observe { .. }
+            | Step::Inspect { .. }
+            | Step::Wait { .. }
+    )
+}
+
+#[cfg(any(test, feature = "native-desktop"))]
+pub(crate) fn is_stale_observation<'a, I>(
+    requested_observation: Option<&str>,
+    same_target: bool,
+    current_observation: Option<&str>,
+    remaining_steps: I,
+) -> bool
+where
+    I: IntoIterator<Item = &'a maka_workspace_api::computer::DesktopStep>,
+{
+    let Some(requested) = requested_observation else {
+        return false;
+    };
+    if remaining_steps.into_iter().all(is_read_only_step) {
+        return false;
+    }
+    !same_target || current_observation != Some(requested)
 }
 
 #[cfg(any(test, all(windows, feature = "native-desktop")))]
@@ -356,6 +392,99 @@ mod interrupt_tests {
         assert_eq!(cancel_stop_reason(state.get(), true), Some("emergency"));
         assert!(!parent.is_cancelled());
         assert!(!background.is_cancelled());
+    }
+
+    #[test]
+    fn stale_observation_allows_read_only_requests_and_guards_mutations() {
+        use super::is_stale_observation;
+        use maka_workspace_api::computer::{DesktopObserve, DesktopStep as Step, Target};
+
+        let read_only_batches: Vec<Vec<Step>> = vec![
+            vec![],
+            vec![Step::Observe {
+                include: DesktopObserve::Auto,
+            }],
+            vec![Step::Windows],
+            vec![Step::Apps],
+            vec![Step::Inspect {
+                rect: [0, 0, 100, 100],
+            }],
+            vec![Step::Wait { ms: 50 }],
+            vec![
+                Step::Windows,
+                Step::Observe {
+                    include: DesktopObserve::Screenshot,
+                },
+            ],
+            vec![
+                Step::Wait { ms: 10 },
+                Step::Observe {
+                    include: DesktopObserve::Ax,
+                },
+            ],
+        ];
+        for steps in &read_only_batches {
+            assert!(!is_stale_observation(
+                Some("obs-old"),
+                true,
+                Some("obs-cur"),
+                steps.iter(),
+            ));
+            assert!(!is_stale_observation(
+                Some("obs-old"),
+                false,
+                Some("obs-cur"),
+                steps.iter(),
+            ));
+            assert!(!is_stale_observation(
+                Some("obs-old"),
+                false,
+                None,
+                steps.iter(),
+            ));
+        }
+
+        let click = Step::Click {
+            target: Target::Point([10.0, 20.0]),
+            button: Default::default(),
+            count: None,
+        };
+        let mixed = vec![
+            Step::Observe {
+                include: DesktopObserve::Auto,
+            },
+            click,
+        ];
+        assert!(is_stale_observation(
+            Some("obs-old"),
+            true,
+            Some("obs-cur"),
+            mixed.iter(),
+        ));
+        assert!(is_stale_observation(
+            Some("obs-cur"),
+            false,
+            Some("obs-cur"),
+            mixed.iter(),
+        ));
+        assert!(is_stale_observation(
+            Some("obs-old"),
+            true,
+            None,
+            mixed.iter(),
+        ));
+        assert!(!is_stale_observation(
+            Some("obs-cur"),
+            true,
+            Some("obs-cur"),
+            mixed.iter(),
+        ));
+        assert!(!is_stale_observation(
+            None,
+            false,
+            Some("obs-cur"),
+            mixed.iter(),
+        ));
     }
 }
 

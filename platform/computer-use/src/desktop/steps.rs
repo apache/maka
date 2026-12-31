@@ -248,6 +248,17 @@ impl Desktop {
     pub(super) fn emergency_stopped(&self) -> bool {
         self.input.as_ref().is_some_and(DesktopInput::stopped)
     }
+
+    #[cfg(test)]
+    pub(super) fn seed_observed_window_for_test(&mut self, window: u32, app: &str, obs: &str) {
+        self.source = Some(Source::for_target(Identity {
+            target: FrameTarget::Window(window),
+            pid: 42,
+            generation: None,
+            app: app.into(),
+        }));
+        self.observation = Some(obs.into());
+    }
 }
 fn visible_window_summaries() -> Vec<maka_workspace_api::computer::ComputerWindowSummary> {
     compact::summarize_windows(
@@ -816,8 +827,31 @@ impl Desktop {
             }
         };
         let mut key = id.key();
+        let same_target = self.source.as_ref().is_some_and(|s| s.id == id);
+        if stop.is_none()
+            && super::is_stale_observation(
+                request.observation.as_deref(),
+                same_target,
+                self.observation.as_deref(),
+                request.steps.iter(),
+            )
+        {
+            let executed = results.len();
+            let current_observation = same_target.then(|| self.observation.clone()).flatten();
+            return Ok(json!({
+                "target": key,
+                "executed": executed,
+                "results": results,
+                "stop": { "reason": "stale_observation", "nextStep": executed },
+                "unknownStep": Value::Null,
+                "observation": current_observation,
+                "frame": Value::Null,
+                "elements": [],
+                "error": Value::Null,
+            }));
+        }
         let mut source = Source::for_target(id.clone());
-        if self.source.as_ref().is_none_or(|s| s.id != id) {
+        if !same_target {
             self.refs.clear();
             self.observation = None;
             self.geometry = None
@@ -830,9 +864,6 @@ impl Desktop {
             id.app.clone(),
             Arc::new(frame::Window(source.clone())),
         );
-        if request.observation.is_some() && request.observation != self.observation {
-            stop = Some("stale_observation")
-        }
         let pixels = !matches!(include, Include::Ax | Include::None)
             || request.steps.iter().any(|s| {
                 matches!(
@@ -1248,4 +1279,198 @@ fn background_input_survives_the_same_motion_that_stops_drive() -> Result<()> {
     assert_eq!(stop.downcast_ref::<Stop>(), Some(&Stop::UserInput));
     assert!(!input.stopped());
     Ok(())
+}
+
+#[cfg(test)]
+mod stale_observation_tests {
+    use super::*;
+    use maka_workspace_api::computer::DesktopRequest as Request;
+
+    struct DenySafety;
+    impl Safety for DenySafety {
+        fn assess<'a>(
+            &'a self,
+            _evidence: &'a Evidence,
+        ) -> futures_util::future::BoxFuture<'a, Result<Decision, ToolError>> {
+            Box::pin(async { Ok(Decision::Deny) })
+        }
+        fn confirm<'a>(
+            &'a self,
+            _evidence: &'a Evidence,
+        ) -> futures_util::future::BoxFuture<'a, Result<bool, ToolError>> {
+            Box::pin(async { Ok(false) })
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_observation_does_not_rotate_and_read_only_observe_always_passes() {
+        tokio::task::spawn_blocking(|| {
+            let mut desktop = Desktop::default();
+            let preview = PreviewRegistry::default();
+            let epoch = NativeEpochId::new();
+            let cursor = crate::cursor::Spec::default();
+
+            let safety: Arc<dyn Safety> = Arc::new(DenySafety);
+            let initial_req: Request = serde_json::from_value(json!({
+                "target": "screen",
+                "observe": "ax"
+            }))
+            .unwrap();
+            let initial = desktop
+                .run(
+                    initial_req,
+                    safety.clone(),
+                    CancellationToken::new(),
+                    preview.clone(),
+                    epoch,
+                    &cursor,
+                )
+                .unwrap();
+            assert!(
+                initial["stop"].is_null(),
+                "initial observe failed: {initial}"
+            );
+            let obs_1 = initial["observation"]
+                .as_str()
+                .expect("initial observation ID")
+                .to_string();
+            assert_eq!(desktop.observation.as_deref(), Some(obs_1.as_str()));
+
+            // Repeated stale mutating calls must reject without rotating self.observation.
+            for stale in ["obs-stale-1", "obs-stale-2"] {
+                let stale_click: Request = serde_json::from_value(json!({
+                    "target": "screen",
+                    "observation": stale,
+                    "steps": [{"op": "click", "target": [10, 20]}]
+                }))
+                .unwrap();
+                let reply = desktop
+                    .run(
+                        stale_click,
+                        safety.clone(),
+                        CancellationToken::new(),
+                        preview.clone(),
+                        epoch,
+                        &cursor,
+                    )
+                    .unwrap();
+                assert_eq!(reply["executed"], 0);
+                assert_eq!(reply["stop"]["reason"], "stale_observation");
+                assert_eq!(reply["stop"]["nextStep"], 0);
+                assert_eq!(reply["observation"], obs_1);
+                assert!(reply["frame"].is_null());
+                assert_eq!(desktop.observation.as_deref(), Some(obs_1.as_str()));
+            }
+
+            // Mixed [observe, click] with a stale observation still aborts before any step runs.
+            let mixed_req: Request = serde_json::from_value(json!({
+                "target": "screen",
+                "observation": "obs-stale-mixed",
+                "steps": [
+                    {"op": "observe", "include": "ax"},
+                    {"op": "click", "target": [10, 20]}
+                ]
+            }))
+            .unwrap();
+            let mixed_reply = desktop
+                .run(
+                    mixed_req,
+                    safety.clone(),
+                    CancellationToken::new(),
+                    preview.clone(),
+                    epoch,
+                    &cursor,
+                )
+                .unwrap();
+            assert_eq!(mixed_reply["executed"], 0);
+            assert_eq!(mixed_reply["stop"]["reason"], "stale_observation");
+            assert_eq!(desktop.observation.as_deref(), Some(obs_1.as_str()));
+
+            // Pure read-only requests with a stale observation must never be blocked.
+            let bare_observe: Request = serde_json::from_value(json!({
+                "target": "screen",
+                "observation": "obs-stale-bare",
+                "observe": "ax"
+            }))
+            .unwrap();
+            let bare_reply = desktop
+                .run(
+                    bare_observe,
+                    safety.clone(),
+                    CancellationToken::new(),
+                    preview.clone(),
+                    epoch,
+                    &cursor,
+                )
+                .unwrap();
+            assert!(
+                bare_reply["stop"].is_null(),
+                "bare observe blocked: {bare_reply}"
+            );
+            let obs_2 = bare_reply["observation"]
+                .as_str()
+                .expect("fresh observation from bare observe")
+                .to_string();
+            assert_ne!(obs_2, obs_1);
+
+            let explicit_observe: Request = serde_json::from_value(json!({
+                "target": "screen",
+                "observation": "obs-stale-explicit",
+                "steps": [{"op": "windows"}, {"op": "observe", "include": "ax"}]
+            }))
+            .unwrap();
+            let explicit_reply = desktop
+                .run(
+                    explicit_observe,
+                    safety.clone(),
+                    CancellationToken::new(),
+                    preview.clone(),
+                    epoch,
+                    &cursor,
+                )
+                .unwrap();
+            assert!(
+                explicit_reply["stop"].is_null(),
+                "windows+observe blocked: {explicit_reply}"
+            );
+            assert_eq!(explicit_reply["executed"], 2);
+            let obs_3 = explicit_reply["observation"]
+                .as_str()
+                .expect("fresh observation from explicit observe")
+                .to_string();
+            assert_ne!(obs_3, obs_2);
+
+            // Cross-target stale click must not clobber the active source or observation.
+            let other_id = Identity {
+                target: FrameTarget::Window(999_999),
+                pid: 42,
+                generation: None,
+                app: "Other".into(),
+            };
+            desktop.source = Some(Source::for_target(other_id.clone()));
+            let cross_target_req: Request = serde_json::from_value(json!({
+                "target": "screen",
+                "observation": obs_3,
+                "steps": [{"op": "click", "target": [10, 20]}]
+            }))
+            .unwrap();
+            let cross_reply = desktop
+                .run(
+                    cross_target_req,
+                    safety,
+                    CancellationToken::new(),
+                    preview,
+                    epoch,
+                    &cursor,
+                )
+                .unwrap();
+            assert_eq!(cross_reply["executed"], 0);
+            assert_eq!(cross_reply["stop"]["reason"], "stale_observation");
+            assert!(cross_reply["observation"].is_null());
+            assert!(desktop.source.as_ref().is_some_and(|s| s.id == other_id));
+            assert_eq!(desktop.observation.as_deref(), Some(obs_3.as_str()));
+        })
+        .await
+        .unwrap();
+    }
 }
