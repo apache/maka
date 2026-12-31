@@ -355,6 +355,15 @@ fn check_transcript(transcript: &Transcript, ready: &Value, terminal: Option<&st
             .iter()
             .any(|v| matches!(v["method"].as_str(), Some("thread/resume" | "turn/steer")))
     );
+    let start = transcript
+        .input
+        .iter()
+        .find(|v| v["method"] == "thread/start")
+        .expect("original thread/start request");
+    assert_eq!(
+        start["params"]["config"]["features"]["sleep_tool"], false,
+        "Maka must disable Codex's built-in clock.sleep"
+    );
     let completed: Vec<_> = transcript
         .output
         .iter()
@@ -1248,6 +1257,11 @@ async fn run_case(crash: bool) {
                 assert!(b.input.iter().any(|row| row["method"] == "thread/inject_items"
                     && row["params"]["items"][0]["role"] == "user"
                     && row["params"]["items"][0]["content"][0]["text"].as_str().unwrap().contains("<maka_system_instructions>")));
+                let resume_request = resumed_wire.input.iter().find(|row| row["method"] == "thread/resume").unwrap();
+                assert_eq!(
+                    resume_request["params"]["config"]["features"]["sleep_tool"], false,
+                    "Maka must disable Codex's built-in clock.sleep on thread resume"
+                );
                 assert!(resumed_wire.input.iter().any(|row| row["method"] == "thread/resume"
                     && row["params"]["threadId"] == ready_b["thread"]));
                 assert!(!resumed_wire.input.iter().any(|row| matches!(row["method"].as_str(), Some("thread/start" | "thread/inject_items"))));

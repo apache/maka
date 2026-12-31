@@ -214,7 +214,7 @@ async fn run(
     io.notify("initialized", serde_json::json!({})).await?;
     let resume = journal.native_session();
     let fresh_thread = resume.is_none();
-    let mut params = serde_json::json!({"cwd":request["cwd"],"approvalPolicy":"never","sandbox":"danger-full-access","config":{"mcp_servers":{"maka":{"url":bridge.url,"http_headers":{"Authorization":format!("Bearer {}",bridge.bearer())},"enabled":true}}}});
+    let mut params = serde_json::json!({"cwd":request["cwd"],"approvalPolicy":"never","sandbox":"danger-full-access","config":{"features":{"sleep_tool":false},"mcp_servers":{"maka":{"url":bridge.url,"http_headers":{"Authorization":format!("Bearer {}",bridge.bearer())},"enabled":true}}}});
     if let Some(model) = request.get("model") {
         params["model"] = model.clone();
     }
