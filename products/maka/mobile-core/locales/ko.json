@@ -1474,7 +1474,9 @@
   "Could not open the image.": "이미지를 열 수 없습니다.",
   "Avatar image must be 1 MiB or smaller.": "프로필 이미지는 1 MiB 이하여야 합니다.",
   "Baka appearance": "Baka 외형",
-  "Choose photo": "사진 선택",
+  "Choose still photo": "정지 사진 선택",
+  "Choose original (keeps animation)": "원본 선택(애니메이션 유지)",
+  "Avatar images must be at most 2048 × 2048 pixels.": "아바타는 2048 × 2048픽셀 이하여야 합니다.",
   "Restore default avatar": "기본 아바타 복원",
   "Saving also updates Baka on {name}.": "저장하면 {name}의 Baka도 업데이트됩니다."
 }

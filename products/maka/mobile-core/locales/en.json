@@ -1474,7 +1474,9 @@
   "Could not open the image.": "Could not open the image.",
   "Avatar image must be 1 MiB or smaller.": "Avatar image must be 1 MiB or smaller.",
   "Baka appearance": "Baka appearance",
-  "Choose photo": "Choose photo",
+  "Choose still photo": "Choose still photo",
+  "Choose original (keeps animation)": "Choose original (keeps animation)",
+  "Avatar images must be at most 2048 × 2048 pixels.": "Avatar images must be at most 2048 × 2048 pixels.",
   "Restore default avatar": "Restore default avatar",
   "Saving also updates Baka on {name}.": "Saving also updates Baka on {name}."
 }

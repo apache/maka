@@ -139,17 +139,19 @@ export function BakaAppearanceScreen(props: SettingsPageProps) {
       props.onBack();
     });
   };
-  const pick = () =>
+  const pick = (original: boolean) =>
     void work.run(async () => {
-      const [picked] = await Picker.pickImages({
-        multiple: false,
-        maxDimension: 768,
-        format: 'compatible',
-        quality: 0.9,
-      });
+      // Resizing in PHPicker's preparation path encodes just one frame.
+      const [picked] = await Picker.pickImages(
+        original
+          ? { format: 'current' }
+          : { maxDimension: 768, format: 'compatible', quality: 0.9 },
+      );
       if (!picked || !work.canWrite()) return;
       if (picked.file.size > maxBakaAvatarBytes)
         throw new LocalizedSettingsError('Avatar image must be 1 MiB or smaller.');
+      if (Math.max(picked.size.width, picked.size.height) > 2048)
+        throw new LocalizedSettingsError('Avatar images must be at most 2048 × 2048 pixels.');
       const src = await readBakaAvatarImage({ file: picked.file, type: picked.file.type });
       await Image.getSize(src);
       if (work.canWrite()) draft.set(withPhoto(avatar(), slot(), src));
@@ -188,7 +190,12 @@ export function BakaAppearanceScreen(props: SettingsPageProps) {
           marginBottom: spacing.sectionGap,
         }}
       >
-        <BakaAvatar portrait={avatar()} size={104} state={slots[slot()].state} />
+        <BakaAvatar
+          active={() => ready() && props.active?.() !== false}
+          portrait={avatar()}
+          size={104}
+          state={slots[slot()].state}
+        />
         <Text style={{ ...type.footnote, color: token('muted-foreground'), textAlign: 'center' }}>
           {tr('Saving also updates Baka on {name}.', { name: computer() })}
         </Text>
@@ -263,25 +270,31 @@ export function BakaAppearanceScreen(props: SettingsPageProps) {
         </InsetGroup>
       </If>
       <InsetGroup>
-        <If when={avatar().kind === 'custom'}>
-          <SettingChoice
-            title={tr('Preview')}
-            value={slot()}
-            options={(Object.keys(slots) as PhotoSlot[]).map((id) => ({
-              id,
-              label: tr(slots[id].label),
-            }))}
-            change={slot.set}
-            disabled={work.busy()}
-            divider
-          />
-        </If>
+        <SettingChoice
+          title={tr('Preview')}
+          value={slot()}
+          options={(Object.keys(slots) as PhotoSlot[]).map((id) => ({
+            id,
+            label: tr(slots[id].label),
+          }))}
+          change={slot.set}
+          disabled={work.busy()}
+          divider
+        />
         <GroupRow
           leading={<Icon name="photo" color={token('primary')} size={21} />}
-          title={tr('Choose photo')}
+          title={tr('Choose still photo')}
           value={avatar().kind === 'custom' ? tr(slots[slot()].label) : undefined}
           disabled={work.busy()}
-          onPress={pick}
+          onPress={() => pick(false)}
+          divider
+        />
+        <GroupRow
+          leading={<Icon name="photo" color={token('primary')} size={21} />}
+          title={tr('Choose original (keeps animation)')}
+          value={avatar().kind === 'custom' ? tr(slots[slot()].label) : undefined}
+          disabled={work.busy()}
+          onPress={() => pick(true)}
           divider
         />
         <GroupRow

@@ -143,6 +143,7 @@ export function BakaTitle(props: {
   rootId: string;
   onOpenAutomations: (rootId: string) => void;
   avatarState: BakaAvatarState;
+  avatarActive?: () => boolean;
   portrait: ReturnType<typeof hostBakaAvatar>;
   status?: string | null;
   rightItems: number;
@@ -305,7 +306,12 @@ export function BakaTitle(props: {
                   class={`transition-opacity duration-${motion.connectionFade} motion-reduce:transition-none`}
                   style={{ opacity: avatarOpacity() }}
                 >
-                  <BakaAvatar portrait={props.portrait} state={props.avatarState} size={21} />
+                  <BakaAvatar
+                    active={props.avatarActive}
+                    portrait={props.portrait}
+                    state={props.avatarState}
+                    size={21}
+                  />
                 </View>
               </If>
               <If when={!hasLiquidGlass || titleWidth() >= 90 || savedHosts().length > 1}>
@@ -352,7 +358,12 @@ export function BakaTitle(props: {
               class={`transition-opacity duration-${motion.connectionFade} motion-reduce:transition-none`}
               style={{ opacity: avatarOpacity() }}
             >
-              <BakaAvatar portrait={props.portrait} state={props.avatarState} size={21} />
+              <BakaAvatar
+                active={props.avatarActive}
+                portrait={props.portrait}
+                state={props.avatarState}
+                size={21}
+              />
             </View>
             <Text
               style={{

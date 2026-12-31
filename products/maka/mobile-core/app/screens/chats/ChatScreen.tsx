@@ -1193,9 +1193,6 @@ export function ChatScreen(
       if (avatar || disconnected(feedback())) portrait.set(avatar);
     });
   }
-  const avatarState = computed(() =>
-    workbenchAvatar(bakaWork(), session(), false, choices().length),
-  );
   const workGroups = computed(() => groupBakaWorkItems(bakaWork()));
   const workMatch = computed(() =>
     !pending && !isBaka() && !ctrl.isRoom()
@@ -1346,6 +1343,15 @@ export function ChatScreen(
         },
         (cause) => console.warn('Could not watch Baka messages', cause),
       ),
+    );
+  });
+  const avatarState = computed(() => {
+    const outbox = baka()?.outbox;
+    return workbenchAvatar(
+      bakaWork(),
+      session(),
+      !!outbox && outbox.through > outbox.readThrough,
+      choices().length,
     );
   });
   const missingWorker = computed(() => {
@@ -4304,6 +4310,12 @@ export function ChatScreen(
             feedback={props.bakaHome.feedback()}
             onAppearance={props.bakaHome.onAppearance}
             rightItems={nativeHeader().headerRightItems.length}
+            avatarActive={() =>
+              !props.covered &&
+              props.bakaHome?.feedback() === 'online' &&
+              bakaConnection() !== undefined &&
+              !!baka()
+            }
             avatarState={avatarState()}
             portrait={portrait()}
             rootId={rootId}
