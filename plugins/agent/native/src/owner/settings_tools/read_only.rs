@@ -446,7 +446,7 @@ impl<'a> ReadOnlySettings<'a> {
                     .antigravity
                     .executable
                     .is_empty(),
-                external_runtime_configured: settings.external.is_some(),
+                external_runtime_configured: owner.executors.runtimes().configuration.is_some(),
             },
             baka_choice_auto_expire: policy.baka_choice_auto_expire,
             agent: AgentSummary::from_owner(owner),

@@ -100,8 +100,8 @@ pub(crate) enum RestoreError {
     #[error("agent_executor_changed")]
     Changed,
 }
-#[derive(Default)]
 pub(crate) struct Executors {
+    external: Arc<external::External>,
     backends: BTreeMap<String, Backend>,
     root_router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
     package_id: String,
@@ -114,19 +114,31 @@ pub(super) enum ActiveDelivery {
     Queue,
 }
 impl Executors {
+    fn setup_backend(&self, name: &str) -> Result<&Backend, &'static str> {
+        self.backends.get(name).ok_or_else(|| {
+            if name == "external" && self.external.runtimes().enabled() {
+                "agent_executor_setup_unavailable"
+            } else {
+                "agent_executor_unavailable"
+            }
+        })
+    }
+
     pub(crate) fn setup_binding(&self, executor: &str) -> Result<Binding, String> {
-        self.backends
-            .get(executor)
-            .ok_or("agent_executor_unavailable")?
+        self.setup_backend(executor)?
             .setup_binding()?
             .ok_or_else(|| "agent_executor_setup_unavailable".into())
     }
 
     pub(crate) fn local_external_owner(&self) -> Option<Arc<external::External>> {
-        match &self.backends.get("external")?.implementation {
-            Implementation::External(owner) => Some(owner.clone()),
-            _ => None,
-        }
+        self.external
+            .runtimes()
+            .enabled()
+            .then(|| self.external.clone())
+    }
+
+    pub(crate) fn runtimes(&self) -> &external::Runtimes {
+        self.external.runtimes()
     }
 
     pub(crate) fn memory_refresh(&self) -> Option<&external::ExternalMemoryRefresh> {
@@ -135,8 +147,10 @@ impl Executors {
 
     pub fn capture_with_router(
         context: &NativeContext,
+        root: &maka_event_log::root::RootOwner,
+        source: &maka_agent_api::contract::DataSource,
         selected: &[ServiceExecutor],
-        external: Option<&maka_agent_api::executor::ExternalConfiguration>,
+        external: Option<maka_agent_api::executor::ExternalConfiguration>,
         root_router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
     ) -> Result<Self, String> {
         let mut result = BTreeMap::new();
@@ -191,30 +205,13 @@ impl Executors {
                 return Err("agent_executor_name_ambiguous".into());
             }
         }
-        if let Some(configuration) =
-            external.filter(|configuration| configuration.has_enabled_runtime())
-        {
-            let owner = external::External::capture(context, configuration)?;
-            let backend = Backend {
-                accepted: Accepted {
-                    selection: Selection {
-                        host_root_id: None,
-                        executor: "external".into(),
-                        settings: Default::default(),
-                    },
-                    import: "external".into(),
-                    member: 0,
-                    basis: owner.basis.clone(),
-                },
-                host_tools: None,
-                implementation: Implementation::External(owner),
-            };
-            if result.insert("external".into(), backend).is_some() {
-                return Err("agent_executor_name_ambiguous".into());
-            }
+        let external = external::External::capture(context, root, source, external)?;
+        if external.runtimes().enabled() && result.contains_key("external") {
+            return Err("agent_executor_name_ambiguous".into());
         }
-        let memory_refresh = external::ExternalMemoryRefresh::from_context(context)?;
+        let memory_refresh = Some(external.memory_refresh());
         Ok(Self {
+            external,
             backends: result,
             root_router,
             package_id: context.package().id.clone(),
@@ -255,25 +252,24 @@ impl Executors {
     }
     pub fn contains(&self, executor: &str) -> bool {
         self.backends.contains_key(executor)
+            || (executor == "external" && self.external.runtimes().enabled())
     }
     pub fn names(&self) -> Vec<String> {
-        self.backends.keys().cloned().collect()
+        let mut names: Vec<_> = self.backends.keys().cloned().collect();
+        if self.external.runtimes().enabled() {
+            names.push("external".into());
+            names.sort();
+        }
+        names
     }
     pub async fn remove_sessions(&self, sessions: &[String]) -> Result<(), String> {
-        for backend in self.backends.values() {
-            if let Implementation::External(owner) = &backend.implementation {
-                owner.remove_sessions(sessions).await?;
-            }
+        if let Some(owner) = self.local_external_owner() {
+            owner.remove_sessions(sessions).await?;
         }
         Ok(())
     }
     pub async fn finish(&self) -> Result<(), String> {
-        for backend in self.backends.values() {
-            if let Implementation::External(owner) = &backend.implementation {
-                owner.finish().await?;
-            }
-        }
-        Ok(())
+        self.external.finish().await
     }
 
     pub async fn external_query(
@@ -282,20 +278,14 @@ impl Executors {
         request: Value,
         cancellation: CancellationToken,
     ) -> Result<Option<Value>, Error> {
-        let Some(Backend {
-            implementation: Implementation::External(owner),
-            ..
-        }) = self.backends.get("external")
-        else {
+        let Some(owner) = self.local_external_owner() else {
             return Ok(None);
         };
         owner.query(cwd, request, cancellation).await.map(Some)
     }
     pub fn external_catalog_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
-        match &self.backends.get("external")?.implementation {
-            Implementation::External(owner) => Some(owner.catalog_changes()),
-            _ => None,
-        }
+        self.local_external_owner()
+            .map(|owner| owner.catalog_changes())
     }
 
     pub async fn external_catalog(
@@ -305,11 +295,7 @@ impl Executors {
         read: CatalogRead,
         cancellation: CancellationToken,
     ) -> Result<(Vec<Value>, bool, bool), Error> {
-        let Some(Backend {
-            implementation: Implementation::External(owner),
-            ..
-        }) = self.backends.get("external")
-        else {
+        let Some(owner) = self.local_external_owner() else {
             return Ok((Vec::new(), false, false));
         };
         let selected = match runtime {
@@ -356,24 +342,35 @@ impl Executors {
                 implementation: Implementation::RemoteExternal(remote),
             });
         }
+        if selection.executor == "external" {
+            let runtimes = self.external.runtimes();
+            if runtimes.enabled() {
+                if selection.settings.runtime.is_none() {
+                    return Err("agent_executor_runtime_required".into());
+                }
+                runtimes
+                    .require_runtime(selection.settings.runtime.as_deref())
+                    .map_err(|error| error.to_string())?;
+                let basis = runtimes.basis.clone();
+                return Ok(Backend {
+                    accepted: Accepted {
+                        selection,
+                        import: "external".into(),
+                        member: 0,
+                        basis,
+                    },
+                    host_tools: None,
+                    implementation: Implementation::External(self.external.clone()),
+                });
+            }
+        }
         let mut backend = self
             .backends
             .get(&selection.executor)
             .cloned()
             .ok_or("agent_executor_unavailable")?;
-        match &backend.implementation {
-            Implementation::Service(_) if selection.settings.runtime.is_some() => {
-                return Err("agent_executor_runtime_unsupported".into());
-            }
-            Implementation::External(owner) => {
-                if selection.settings.runtime.is_none() {
-                    return Err("agent_executor_runtime_required".into());
-                }
-                owner
-                    .require_runtime(selection.settings.runtime.as_deref())
-                    .map_err(|error| error.to_string())?;
-            }
-            _ => {}
+        if selection.settings.runtime.is_some() {
+            return Err("agent_executor_runtime_unsupported".into());
         }
         backend.accepted.selection = selection;
         Ok(backend)

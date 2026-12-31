@@ -640,8 +640,10 @@ impl Owner {
             crate::remote_inference::RemoteInference::new(inference_router.clone());
         let executors = crate::executor::Executors::capture_with_router(
             &context,
+            &root,
+            &data_source,
             &settings.executors,
-            settings.external.as_ref(),
+            settings.external.take(),
             inference_router.clone(),
         )?;
         let private_paths = resources.private_paths.into_iter().chain(
