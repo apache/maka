@@ -405,28 +405,28 @@ impl NativeCallAccess for BoundCall {
         through: Option<u64>,
         before: Option<&'a str>,
         context: &'a Context,
-    ) -> BoxFuture<'a, Result<(String, Option<u64>), ToolError>> {
+    ) -> BoxFuture<'a, Result<maka_agent_authority::computer::RenderedSessionResource, ToolError>>
+    {
         Box::pin(async move {
             self.current().await?;
             let owner = self.access.owner().map_err(ToolError::Failed)?;
             owner
-                .render_session_markdown(session_id, through, before, None, context.scope())
+                .render_session_resource_snapshot(session_id, through, before, context.scope())
                 .await
                 .map_err(ToolError::Failed)
         })
     }
     fn claim_session_read_completion<'a>(
         &'a self,
-        root_id: Option<&'a str>,
         session_id: &'a str,
-        through: Option<u64>,
+        run: maka_agent_facts::durable::RunId,
         context: &'a Context,
     ) -> BoxFuture<'a, Result<(), ToolError>> {
         Box::pin(async move {
             self.current().await?;
             let owner = self.access.owner().map_err(ToolError::Failed)?;
             owner
-                .claim_completion_on_resource_read(root_id, session_id, through, context.scope())
+                .claim_completion_on_resource_read(session_id, run, context.scope())
                 .await
                 .map_err(ToolError::Failed)
         })

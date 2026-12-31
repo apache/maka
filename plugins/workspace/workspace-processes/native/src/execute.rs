@@ -915,8 +915,13 @@ mod tests {
                 _: Option<u64>,
                 _: Option<&'a str>,
                 _: &'a Context,
-            ) -> BoxFuture<'a, Result<(String, Option<u64>), ToolError>> {
-                Box::pin(async { Ok((String::new(), None)) })
+            ) -> BoxFuture<
+                'a,
+                Result<maka_agent_authority::computer::RenderedSessionResource, ToolError>,
+            > {
+                Box::pin(async {
+                    Ok(maka_agent_authority::computer::RenderedSessionResource::default())
+                })
             }
             fn read_external_history<'a>(
                 &'a self,

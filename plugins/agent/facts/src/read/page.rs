@@ -164,6 +164,21 @@ pub struct ReadPage {
     pub metadata: Option<super::ReadMetadata>,
 }
 
+impl ReadPage {
+    pub fn reached_source_end(&self, request: &ReadRequest) -> bool {
+        self.next.is_none()
+            && self.returned_lines > 0
+            && request.limit.is_none()
+            && self
+                .total_lines
+                .is_some_and(|total| self.offset.saturating_add(self.returned_lines) == total)
+            && (request.is_continuation()
+                || (!self.content.is_empty()
+                    && request.start_line().is_none_or(|line| line == 0)
+                    && !self.partial_line))
+    }
+}
+
 /// Serializes a ReadPage with continuation metadata before content without changing ReadPage's
 /// default wire order for non-compact consumers under workspace serde_json/preserve_order.
 pub(crate) struct CompactPage<'a>(pub(crate) &'a ReadPage);
