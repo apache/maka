@@ -552,3 +552,157 @@ fn notes_folder_filter_preserves_siblings_and_headingless_long_note_renders() {
         && r["input"]["endLine"] == 400));
     assert!(reqs.iter().all(|r| r["method"] != "readAssetChunk"));
 }
+
+
+#[test]
+fn notes_editor_preserves_frontmatter_revision_and_draft_across_generation_change() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let channel = HostChannel::new();
+    channel.handle("ios.bootstrap", |call| call.reply(Ok(snapshot(1))));
+    let (mutate_tx, mutate_rx) = mpsc::channel();
+    channel.handle("ios.hostQuery", move |mut call| {
+        let request = call.take_data();
+        let value = match request["method"].as_str().unwrap() {
+            "search" => json!({
+                "notes": [{"id":"trip.md", "title":"Trip plan", "updatedAt": 1_798_750_000_000u64}],
+                "folders": [],
+                "totalMatches": 1,
+                "truncated": false
+            }),
+            "read" => json!({
+                "note": {
+                    "id": "trip.md",
+                    "title": "Trip plan",
+                    "uri": "note://trip.md",
+                    "content": "---\ntags: private\n---\n# Trip plan\n\nOriginal body",
+                    "revision": "rev-1",
+                    "updatedAt": 1_798_750_000_000u64
+                }
+            }),
+            other => panic!("unexpected query {other}"),
+        };
+        call.reply(Ok(json!({"value": value})));
+    });
+    channel.handle("ios.hostMutate", move |mut call| {
+        let request = call.take_data();
+        mutate_tx.send(request.clone()).unwrap();
+        let content = request["input"]["content"].as_str().unwrap();
+        call.reply(Ok(json!({
+            "value": {
+                "kind": "updated",
+                "note": {
+                    "id": "trip.md",
+                    "title": "Trip plan",
+                    "uri": "note://trip.md",
+                    "content": content,
+                    "revision": "rev-2",
+                    "updatedAt": 1_798_750_000_100u64
+                }
+            }
+        })));
+    });
+    let mut config = engine_config(channel, runtime.handle().clone());
+    config.environment.tab_bar = false;
+    config.environment.os = Os::Windows;
+    config.environment.idiom = Idiom::Desktop;
+    config.pinned.languages = nsh_core::platform::Languages::parse(["en"]);
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("role:button[Settings]").unwrap();
+    app.press("role:button[Settings]").unwrap();
+    app.wait_for("role:button[Computer: Studio]").unwrap();
+    app.press("role:button[Computer: Studio]").unwrap();
+    app.wait_for("role:button[Notes]").unwrap();
+    app.press("role:button[Notes]").unwrap();
+    app.wait_for("Trip plan").unwrap();
+    app.press("Trip plan").unwrap();
+    app.wait_for("Original body").unwrap();
+    app.press("role:button[Edit]").unwrap();
+    app.wait_for("label:Start writing…").unwrap();
+    app.type_text("label:Start writing…", "# Trip plan\n\nUpdated draft")
+        .unwrap();
+
+    // Drop offline and reconnect on generation 2: draft must survive and not unmount!
+    let mut offline = snapshot(2);
+    offline["connections"]["studio"] = json!({"status":"offline"});
+    app.send_host_event("ios.hostState", offline).unwrap();
+    app.wait_for("Studio is offline · Draft kept on this device")
+        .unwrap();
+    let mut reconnected = snapshot(2);
+    reconnected["revision"] = json!(3);
+    app.send_host_event("ios.hostState", reconnected).unwrap();
+    app.wait_for("role:button[Done]").unwrap();
+    app.press("role:button[Done]").unwrap();
+
+    let req = mutate_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(req["method"], "edit");
+    assert_eq!(req["generation"], 2);
+    assert_eq!(req["input"]["id"], "trip.md");
+    assert_eq!(req["input"]["expectedRevision"], "rev-1");
+    let saved = req["input"]["content"].as_str().unwrap();
+    assert!(saved.starts_with("---\ntags: private\n---\n"));
+    assert!(saved.contains("Updated draft"));
+}
+
+#[test]
+fn notes_list_creates_new_note_via_compose_button() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let channel = HostChannel::new();
+    channel.handle("ios.bootstrap", |call| call.reply(Ok(snapshot(1))));
+    let (mutate_tx, mutate_rx) = mpsc::channel();
+    channel.handle("ios.hostQuery", move |mut call| {
+        let request = call.take_data();
+        let value = match request["method"].as_str().unwrap() {
+            "search" => json!({"notes": [], "folders": [], "totalMatches": 0, "truncated": false}),
+            "read" => json!({
+                "note": {
+                    "id": "created.md",
+                    "title": "Fresh note",
+                    "uri": "note://created.md",
+                    "content": "# Fresh note\n\nHello world",
+                    "revision": "r1",
+                    "updatedAt": 1_798_750_000_000u64
+                }
+            }),
+            other => panic!("unexpected query {other}"),
+        };
+        call.reply(Ok(json!({"value": value})));
+    });
+    channel.handle("ios.hostMutate", move |mut call| {
+        let request = call.take_data();
+        mutate_tx.send(request.clone()).unwrap();
+        call.reply(Ok(json!({
+            "value": {
+                "note": {
+                    "id": "created.md",
+                    "title": "Fresh note",
+                    "uri": "note://created.md",
+                    "content": request["input"]["content"],
+                    "revision": "r1",
+                    "updatedAt": 1_798_750_000_000u64
+                }
+            }
+        })));
+    });
+    let mut config = engine_config(channel, runtime.handle().clone());
+    config.environment.tab_bar = false;
+    config.environment.os = Os::Windows;
+    config.environment.idiom = Idiom::Desktop;
+    config.pinned.languages = nsh_core::platform::Languages::parse(["en"]);
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("role:button[Settings]").unwrap();
+    app.press("role:button[Settings]").unwrap();
+    app.wait_for("role:button[Computer: Studio]").unwrap();
+    app.press("role:button[Computer: Studio]").unwrap();
+    app.wait_for("role:button[Notes]").unwrap();
+    app.press("role:button[Notes]").unwrap();
+    app.wait_for("role:button[New note]").unwrap();
+    app.press("role:button[New note]").unwrap();
+    app.wait_for("text:Start writing…").unwrap();
+    app.type_text("text:Start writing…", "# Fresh note\n\nHello world")
+        .unwrap();
+    app.press("role:button[Done]").unwrap();
+    app.wait_for("Hello world").unwrap();
+    let req = mutate_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(req["method"], "create");
+    assert_eq!(req["input"]["content"], "# Fresh note\n\nHello world");
+}

@@ -24,6 +24,8 @@ import {
   effect,
   fontScale,
   Image,
+  keyboardFrame,
+  keymap,
   List,
   platform,
   reduceMotion,
@@ -38,7 +40,17 @@ import {
   type ScrollRef,
   type Signal,
 } from 'nsh';
-import { ContextMenu, Dialog, MenuButton, NavPage, TextView, type TextViewRef } from 'nsh/base';
+import {
+  AlertDialog,
+  ContextMenu,
+  Dialog,
+  Input,
+  MenuButton,
+  NavPage,
+  TextView,
+  type InputRef,
+  type TextViewRef,
+} from 'nsh/base';
 import { Share } from 'nsh-extra';
 import { formatCompactTime } from '../../../../../plugins/shared/makaServer';
 import { Markdown } from '../CodeBlockModal';
@@ -46,18 +58,28 @@ import { createTextCopy } from '../copyText';
 import { tr } from '../locale';
 import { activeHostInfo, hostById, openChatLink, showToast } from '../state/hostPool';
 import {
+  applyMarkdownShortcut,
+  clearNoteDraft,
   extractNoteOutline,
+  getNoteDraft,
   groupNotesByTime,
+  isNoteDraftDirty,
+  mutateNotes,
   normalizeNoteUriTarget,
   noteAssetId,
   noteDocument,
+  noteDraftKey,
   noteFolder,
   noteImage,
   noteTitle,
   noteTitleHighlightParts,
   noteUri,
   queryNotes,
+  setNoteDraft,
+  splitNoteFrontmatter,
   type LocalNoteHeading,
+  type MarkdownShortcutKind,
+  type NoteDraft,
   type NoteOutlineHeading,
   type NotesConnection,
   type NotesTarget,
@@ -178,6 +200,28 @@ function NotesListPage(props: {
   const refreshTick = signal(0);
   const reload = () => refreshTick.update((n) => n + 1);
   const copyNoteText = useNoteCopy();
+  const createKey = noteDraftKey(props.target.rootId);
+  const composingNew = () => getNoteDraft(createKey);
+  const startNewNote = () => {
+    if (!getNoteDraft(createKey)) {
+      setNoteDraft(createKey, {
+        mode: 'create',
+        frontmatter: '',
+        initialBody: '',
+        body: '',
+        expectedRevision: null,
+      });
+    }
+  };
+  cleanup(
+    keymap.bind(
+      'mod+n',
+      () => {
+        if (props.connected().length && !composingNew()) startNewNote();
+      },
+      { when: 'always', title: tr('New note') },
+    ),
+  );
 
   const menuActions = computed(() => {
     const list = folders();
@@ -216,7 +260,7 @@ function NotesListPage(props: {
   };
 
   const headerRightItems = computed(() => {
-    if (!props.connected().length) return [];
+    if (composingNew() || !props.connected().length) return [];
     const folderItems = menuActions()
       .filter((item) => item.folder)
       .map((item) => ({
@@ -248,7 +292,7 @@ function NotesListPage(props: {
   });
 
   const nonIosTrailing = () =>
-    props.connected().length ? (
+    !composingNew() && props.connected().length ? (
       <View style={{ flexDirection: 'row', alignItems: 'center' }}>
         <MenuButton
           accessibilityLabel={tr('More')}
@@ -266,59 +310,87 @@ function NotesListPage(props: {
       </View>
     ) : undefined;
 
+  const activeConn = () => {
+    const gens = props.connected();
+    return gens.length ? { rootId: props.target.rootId, generation: gens[0] } : null;
+  };
+
   return (
-    <NavPage
-      title={tr('Notes')}
-      headerBackTitle={tr('Notes')}
-      headerLargeTitle={platform.os !== 'android'}
-      headerTransparent={useLiquidGlass()}
-      headerBackgroundOnScroll={useLiquidGlass()}
-      headerShadowVisible={false}
-      hidesBottomBarWhenPushed
-      ios={{ headerRightItems: headerRightItems() }}
-      headerRight={platform.os === 'android' ? nonIosTrailing() : undefined}
-      header={
-        <ScreenHeader
+    <If
+      when={composingNew()}
+      else={
+        <NavPage
           title={tr('Notes')}
-          backLabel={props.backLabel()}
-          onBack={props.onBack}
-          trailing={nonIosTrailing()}
-        />
-      }
-      style={{ flex: 1 }}
-    >
-      <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
-        <If when={!activeHostInfo(props.target.rootId)}>
-          <View style={{ flex: 1, paddingTop: 12 }}>
-            <OfflineComputer rootId={props.target.rootId} />
-          </View>
-        </If>
-        <If when={activeHostInfo(props.target.rootId) && !props.connected().length}>
-          <View style={{ flex: 1, paddingTop: 12 }}>
-            <EmptyState icon="file" title={tr('Connection is unavailable')} />
-          </View>
-        </If>
-        <Each of={props.connected()} key={(generation) => generation}>
-          {(generation) => (
-            <NotesList
-              target={{ rootId: props.target.rootId, generation: generation() }}
-              search={props.search}
-              query={props.query}
-              folder={props.folder}
-              folders={folders}
-              refreshTick={refreshTick}
-              onReload={reload}
-              onChangeSearch={props.onChangeSearch}
-              onOpen={props.onOpen}
-              onCopy={copyNoteText}
+          headerBackTitle={tr('Notes')}
+          headerLargeTitle={platform.os !== 'android'}
+          headerTransparent={useLiquidGlass()}
+          headerBackgroundOnScroll={useLiquidGlass()}
+          headerShadowVisible={false}
+          hidesBottomBarWhenPushed
+          ios={{ headerRightItems: headerRightItems() }}
+          headerRight={platform.os === 'android' ? nonIosTrailing() : undefined}
+          header={
+            <ScreenHeader
+              title={tr('Notes')}
+              backLabel={props.backLabel()}
+              onBack={props.onBack}
+              trailing={nonIosTrailing()}
             />
-          )}
-        </Each>
-        <If when={platform.os === 'ios'}>
-          <CatalogSearchBridge search={props.search} onChange={props.onChangeSearch} />
-        </If>
-      </View>
-    </NavPage>
+          }
+          style={{ flex: 1 }}
+        >
+          <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
+            <If when={!activeHostInfo(props.target.rootId)}>
+              <View style={{ flex: 1, paddingTop: 12 }}>
+                <OfflineComputer rootId={props.target.rootId} />
+              </View>
+            </If>
+            <If when={activeHostInfo(props.target.rootId) && !props.connected().length}>
+              <View style={{ flex: 1, paddingTop: 12 }}>
+                <EmptyState icon="file" title={tr('Connection is unavailable')} />
+              </View>
+            </If>
+            <Each of={props.connected()} key={(generation) => generation}>
+              {(generation) => (
+                <NotesList
+                  target={{ rootId: props.target.rootId, generation: generation() }}
+                  search={props.search}
+                  query={props.query}
+                  folder={props.folder}
+                  folders={folders}
+                  refreshTick={refreshTick}
+                  onReload={reload}
+                  onChangeSearch={props.onChangeSearch}
+                  onOpen={props.onOpen}
+                  onCopy={copyNoteText}
+                  onNewNote={startNewNote}
+                />
+              )}
+            </Each>
+            <If when={platform.os === 'ios'}>
+              <CatalogSearchBridge
+                search={props.search}
+                onChange={props.onChangeSearch}
+              />
+            </If>
+          </View>
+        </NavPage>
+      }
+    >
+      <NoteEditorPage
+        draftKey={createKey}
+        rootId={props.target.rootId}
+        connection={activeConn}
+        backLabel={tr('Notes')}
+        onCopy={copyNoteText}
+        onClose={() => clearNoteDraft(createKey)}
+        onSaved={(saved) => {
+          clearNoteDraft(createKey);
+          reload();
+          props.onOpen(saved.id);
+        }}
+      />
+    </If>
   );
 }
 
@@ -352,6 +424,7 @@ function NotesList(props: {
   onChangeSearch: (value: string) => void;
   onOpen: (id: string) => void;
   onCopy: (text: string) => Promise<void>;
+  onNewNote: () => void;
 }) {
   const insets = safeAreaInsets();
   const { search, query, folder, refreshTick } = props;
@@ -489,6 +562,25 @@ function NotesList(props: {
     return count === 1 ? tr('1 note') : tr('{count} notes', { count });
   });
 
+  const deleteNote = async (id: string) => {
+    const { action } = await AlertDialog.show({
+      title: tr('Delete this note?'),
+      message: tr('This action cannot be undone.'),
+      actions: [
+        { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
+        { id: 'delete', label: tr('Delete note'), role: 'destructive' },
+      ],
+    });
+    if (action !== 'delete') return;
+    try {
+      await mutateNotes(props.target, 'delete', { id });
+      items.update((prev) => prev.filter((n) => n.id !== id));
+      totalMatches.update((c) => Math.max(0, c - 1));
+      announce(tr('Delete note'));
+    } catch {
+      showToast(tr('Could not save note.'));
+    }
+  };
   const hostName = () => hostById(props.target.rootId)?.hostName ?? '';
   const showColdSkeleton = () => !hasLoaded() && firstPage.loading();
   const showColdError = () => !hasLoaded() && firstPage.state() === 'errored';
@@ -602,8 +694,8 @@ function NotesList(props: {
               subtitle={
                 hostName() ? tr('No notes yet on {hostName}.', { hostName: hostName() }) : undefined
               }
-              actionTitle={tr('Refresh')}
-              onAction={props.onReload}
+              actionTitle={tr('New note')}
+              onAction={props.onNewNote}
             />
           </If>
         </View>
@@ -656,6 +748,7 @@ function NotesList(props: {
                   last={() => (row() as { kind: 'note'; last: boolean }).last}
                   onOpen={props.onOpen}
                   onCopy={props.onCopy}
+                  onDelete={(id) => void deleteNote(id)}
                 />
               </If>
               <If when={row().kind === 'footer'}>
@@ -706,21 +799,44 @@ function NotesList(props: {
         >
           <View
             style={{
-              minHeight: footerBaseHeight,
+              minHeight: Math.max(footerBaseHeight + 8, 56),
+              flexDirection: 'row',
               alignItems: 'center',
-              justifyContent: 'center',
+              justifyContent: 'space-between',
               paddingHorizontal: spacing.pageX,
+              paddingVertical: 6,
             }}
           >
+            <View style={{ width: 44, height: 44 }} />
             <Text
               style={{
                 ...type.footnote,
                 color: token('muted-foreground'),
                 fontVariant: ['tabular-nums'],
+                flex: 1,
+                textAlign: 'center',
               }}
             >
               {footerText()}
             </Text>
+            <If
+              when={!(showEmpty() && !activeQuery() && !folder())}
+              else={<View style={{ width: 44, height: 44 }} />}
+            >
+              <Button
+                accessibilityLabel={tr('New note')}
+                onPress={props.onNewNote}
+                style={{
+                  width: 44,
+                  height: 44,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  ...glassSurfaceStyle(22, { interactive: true }),
+                }}
+              >
+                <Icon name="compose" size={20} color={token('primary')} />
+              </Button>
+            </If>
           </View>
         </View>
       </If>
@@ -735,6 +851,7 @@ function NoteListRow(props: {
   last: () => boolean;
   onOpen: (id: string) => void;
   onCopy: (text: string) => Promise<void>;
+  onDelete: (id: string) => void;
 }) {
   const folderName = () => noteFolder(props.note().id);
   const compactTime = () =>
@@ -854,10 +971,12 @@ function NoteListRow(props: {
       items={[
         { id: 'open', label: tr('Open'), icon: 'doc.text' },
         { id: 'copy-link', label: tr('Copy note link'), icon: 'link' },
+        { id: 'delete', label: tr('Delete note…'), icon: 'trash', destructive: true },
       ]}
       onSelect={({ id }) => {
         if (id === 'open') props.onOpen(props.note().id);
         else if (id === 'copy-link') void props.onCopy(noteUri(props.note().id, props.note().uri));
+        else if (id === 'delete') props.onDelete(props.note().id);
       }}
       trigger={trigger}
     />
@@ -870,7 +989,9 @@ type ReaderState = {
   uri?: string;
   title: string;
   content: string;
+  revision: string | null;
   updatedAt?: number;
+  isLong: boolean;
   showInlineTitle: boolean;
   document: ReturnType<typeof noteDocument>;
   localOutline: LocalNoteHeading[];
@@ -889,6 +1010,9 @@ function NoteReaderPage(props: {
   const currentUri = signal<string | undefined>(undefined);
   const currentTitle = signal(tr('Notes'));
   const currentContent = signal<string | null>(null);
+  const currentRevision = signal<string | null>(null);
+  const currentIsLong = signal(false);
+  const reloadTick = signal(0);
   const localOutline = signal<LocalNoteHeading[]>([]);
   const remoteOutline = signal<NoteOutlineHeading[]>([]);
   const outlineOpen = signal(false);
@@ -901,6 +1025,8 @@ function NoteReaderPage(props: {
     currentUri.set(undefined);
     currentTitle.set(tr('Notes'));
     currentContent.set(null);
+    currentRevision.set(null);
+    currentIsLong.set(false);
     localOutline.set([]);
     remoteOutline.set([]);
     outlineOpen.set(false);
@@ -911,6 +1037,58 @@ function NoteReaderPage(props: {
     }
   };
 
+  const editKey = noteDraftKey(props.target.rootId, props.noteId);
+  const editingDraft = () => getNoteDraft(editKey);
+  const activeConn = () => {
+    const gens = props.connected();
+    return gens.length ? { rootId: props.target.rootId, generation: gens[0] } : null;
+  };
+  const canEdit = () => Boolean(activeConn()) && currentContent() !== null && !currentIsLong();
+  const startEdit = () => {
+    const raw = currentContent();
+    if (raw === null || currentIsLong()) return;
+    if (!getNoteDraft(editKey)) {
+      const { frontmatter, body } = splitNoteFrontmatter(raw);
+      setNoteDraft(editKey, {
+        mode: 'edit',
+        noteId: props.noteId,
+        frontmatter,
+        initialBody: body,
+        body,
+        expectedRevision: currentRevision(),
+      });
+    }
+  };
+  const deleteCurrent = async () => {
+    const conn = activeConn();
+    if (!conn) return;
+    const { action } = await AlertDialog.show({
+      title: tr('Delete this note?'),
+      message: tr('This action cannot be undone.'),
+      actions: [
+        { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
+        { id: 'delete', label: tr('Delete note'), role: 'destructive' },
+      ],
+    });
+    if (action !== 'delete') return;
+    try {
+      await mutateNotes(conn, 'delete', { id: props.noteId });
+      clearNoteDraft(editKey);
+      props.onBack();
+    } catch {
+      showToast(tr('Could not save note.'));
+    }
+  };
+  cleanup(
+    keymap.bind(
+      'mod+e',
+      () => {
+        if (!editingDraft() && canEdit()) startEdit();
+      },
+      { when: 'always', title: tr('Edit') },
+    ),
+  );
+
   const copyNoteText = useNoteCopy();
   const hasOutline = () => localOutline().length >= 2 || remoteOutline().length >= 2;
 
@@ -919,7 +1097,9 @@ function NoteReaderPage(props: {
       id: string;
       label: string;
       symbol: string;
-      group: 1 | 2;
+      group: 1 | 2 | 3;
+      destructive?: boolean;
+      disabled?: boolean;
     }> = [];
     if (hasOutline()) {
       sections.push({ id: 'outline', label: tr('Outline'), symbol: 'list.bullet', group: 1 });
@@ -953,6 +1133,22 @@ function NoteReaderPage(props: {
         group: 2,
       });
     }
+    if (currentIsLong()) {
+      sections.push({
+        id: 'long-hint',
+        label: tr('Long notes can only be edited on your computer.'),
+        symbol: 'desktopcomputer',
+        group: 3,
+        disabled: true,
+      });
+    }
+    sections.push({
+      id: 'delete',
+      label: tr('Delete note…'),
+      symbol: 'trash',
+      group: 3,
+      destructive: true,
+    });
     return sections;
   });
 
@@ -975,6 +1171,8 @@ function NoteReaderPage(props: {
           showToast(tr('Could not share link.'));
         });
       }
+    } else if (id === 'delete') {
+      void deleteCurrent();
     }
   };
 
@@ -987,108 +1185,161 @@ function NoteReaderPage(props: {
     const g2 = actions
       .filter((a) => a.group === 2)
       .map((a) => ({ label: a.label, symbol: a.symbol, onSelect: () => handleAction(a.id) }));
+    const g3 = actions
+      .filter((a) => a.group === 3)
+      .map((a) => ({
+        label: a.label,
+        symbol: a.symbol,
+        destructive: a.destructive,
+        disabled: a.disabled,
+        onSelect: () => handleAction(a.id),
+      }));
     return [
       {
         key: 'note-more',
         symbol: 'ellipsis.circle',
         label: tr('More'),
-        menu: [...g1, ...(g1.length && g2.length ? [{ type: 'separator' as const }] : []), ...g2],
+        menu: [
+          ...g1,
+          ...(g1.length && g2.length ? [{ type: 'separator' as const }] : []),
+          ...g2,
+          ...(g3.length ? [{ type: 'separator' as const }, ...g3] : []),
+        ],
+      },
+      {
+        key: 'note-edit',
+        label: tr('Edit'),
+        disabled: !canEdit(),
+        onPress: startEdit,
       },
     ];
   });
 
-  const nonIosTrailing = () =>
-    props.connected().length ? (
-      <MenuButton
-        accessibilityLabel={tr('More')}
-        items={menuActions().map(({ id, label }) => ({ id, label }))}
-        onSelect={({ id }) => handleAction(id)}
-        style={{
-          minWidth: 44,
-          minHeight: 44,
-          alignItems: 'center',
-          justifyContent: 'center',
-        }}
-      >
-        <Icon name="more" size={20} color={token('primary')} />
-      </MenuButton>
-    ) : undefined;
+  const nonIosTrailing = () => (
+    <If when={props.connected().length > 0}>
+      <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+        <If when={canEdit()}>
+          <ActionButton variant="quiet" compact minHeight={44} title={tr('Edit')} onPress={startEdit} />
+        </If>
+        <MenuButton
+          accessibilityLabel={tr('More')}
+          items={menuActions().map(({ id, label, disabled, destructive }) => ({
+            id,
+            label,
+            disabled,
+            destructive,
+          }))}
+          onSelect={({ id }) => handleAction(id)}
+          style={{
+            minWidth: 44,
+            minHeight: 44,
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <Icon name="more" size={20} color={token('primary')} />
+        </MenuButton>
+      </View>
+    </If>
+  );
 
   return (
-    <NavPage
-      title={showNavTitle() ? currentTitle() : ''}
-      headerBackTitle={compactBackTitle(currentTitle())}
-      headerLargeTitle={false}
-      headerTransparent={useLiquidGlass()}
-      headerBackgroundOnScroll={useLiquidGlass()}
-      headerShadowVisible={false}
-      hidesBottomBarWhenPushed
-      ios={{ headerRightItems: headerRightItems() }}
-      headerRight={platform.os === 'android' ? nonIosTrailing() : undefined}
-      header={
-        <ScreenHeader
-          title={showNavTitle() ? currentTitle() : tr('Notes')}
-          backLabel={props.backLabel()}
-          onBack={props.onBack}
-          trailing={nonIosTrailing()}
-        />
-      }
-      style={{ flex: 1 }}
-    >
-      <View style={{ flex: 1, backgroundColor: token('canvas') }}>
-        <If when={!activeHostInfo(props.target.rootId)}>
-          <View
-            style={{ flex: 1, paddingTop: (useLiquidGlass() ? safeAreaInsets()().top : 0) + 12 }}
-          >
-            <OfflineComputer rootId={props.target.rootId} />
-          </View>
-        </If>
-        <If when={activeHostInfo(props.target.rootId) && !props.connected().length}>
-          <View
-            style={{ flex: 1, paddingTop: (useLiquidGlass() ? safeAreaInsets()().top : 0) + 12 }}
-          >
-            <EmptyState icon="file" title={tr('Connection is unavailable')} />
-          </View>
-        </If>
-        <Each of={props.connected()} key={(generation) => generation}>
-          {(generation) => (
-            <NoteReader
-              target={{ rootId: props.target.rootId, generation: generation() }}
-              id={props.noteId}
-              onOpen={props.onOpen}
-              onOpenAllNotes={props.onOpenAllNotes}
-              onScrollPastTitle={(past) => showNavTitle.set(past)}
-              onReset={resetReaderState}
-              onLoaded={(info) => {
-                currentUri.set(info.uri);
-                currentTitle.set(info.title);
-                currentContent.set(info.content);
-                localOutline.set(info.localOutline);
-              }}
-              onRemoteOutline={(headings) => remoteOutline.set(headings)}
-              onBindJumpLocal={(fn) => {
-                jumpLocalFn = fn;
-              }}
-              onBindJumpRemote={(fn) => {
-                jumpRemoteFn = fn;
-              }}
-              onSelectLocal={(h) => jumpLocalFn?.(h)}
-              onSelectRemote={(h) => jumpRemoteFn?.(h)}
-              outlineOpen={outlineOpen}
-              backlinksOpen={backlinksOpen}
-              localOutline={localOutline}
-              remoteOutline={remoteOutline}
+    <If
+      when={editingDraft()}
+      else={
+        <NavPage
+          title={showNavTitle() ? currentTitle() : ''}
+          headerBackTitle={compactBackTitle(currentTitle())}
+          headerLargeTitle={false}
+          headerTransparent={useLiquidGlass()}
+          headerBackgroundOnScroll={useLiquidGlass()}
+          headerShadowVisible={false}
+          hidesBottomBarWhenPushed
+          ios={{ headerRightItems: headerRightItems() }}
+          headerRight={platform.os === 'android' ? nonIosTrailing() : undefined}
+          header={
+            <ScreenHeader
+              title={showNavTitle() ? currentTitle() : tr('Notes')}
+              backLabel={props.backLabel()}
+              onBack={props.onBack}
+              trailing={nonIosTrailing()}
             />
-          )}
-        </Each>
-      </View>
-    </NavPage>
+          }
+          style={{ flex: 1 }}
+        >
+          <View style={{ flex: 1, backgroundColor: token('canvas') }}>
+            <If when={!activeHostInfo(props.target.rootId)}>
+              <View style={{ flex: 1, paddingTop: (useLiquidGlass() ? safeAreaInsets()().top : 0) + 12 }}>
+                <OfflineComputer rootId={props.target.rootId} />
+              </View>
+            </If>
+            <If when={activeHostInfo(props.target.rootId) && !props.connected().length}>
+              <View style={{ flex: 1, paddingTop: (useLiquidGlass() ? safeAreaInsets()().top : 0) + 12 }}>
+                <EmptyState icon="file" title={tr('Connection is unavailable')} />
+              </View>
+            </If>
+            <Each of={props.connected()} key={(generation) => generation}>
+              {(generation) => (
+                <NoteReader
+                  target={{ rootId: props.target.rootId, generation: generation() }}
+                  id={props.noteId}
+                  reloadTick={reloadTick}
+                  onOpen={props.onOpen}
+                  onOpenAllNotes={props.onOpenAllNotes}
+                  onScrollPastTitle={(past) => showNavTitle.set(past)}
+                  onReset={resetReaderState}
+                  onLoaded={(info) => {
+                    currentUri.set(info.uri);
+                    currentTitle.set(info.title);
+                    currentContent.set(info.content);
+                    currentRevision.set(info.revision);
+                    currentIsLong.set(info.isLong);
+                    localOutline.set(info.localOutline);
+                  }}
+                  onRemoteOutline={(headings) => remoteOutline.set(headings)}
+                  onBindJumpLocal={(fn) => {
+                    jumpLocalFn = fn;
+                  }}
+                  onBindJumpRemote={(fn) => {
+                    jumpRemoteFn = fn;
+                  }}
+                  onSelectLocal={(h) => jumpLocalFn?.(h)}
+                  onSelectRemote={(h) => jumpRemoteFn?.(h)}
+                  outlineOpen={outlineOpen}
+                  backlinksOpen={backlinksOpen}
+                  localOutline={localOutline}
+                  remoteOutline={remoteOutline}
+                />
+              )}
+            </Each>
+          </View>
+        </NavPage>
+      }
+    >
+      <NoteEditorPage
+        draftKey={editKey}
+        rootId={props.target.rootId}
+        connection={activeConn}
+        backLabel={compactBackTitle(currentTitle())}
+        onCopy={copyNoteText}
+        onClose={() => clearNoteDraft(editKey)}
+        onSaved={(saved) => {
+          clearNoteDraft(editKey);
+          currentContent.set(saved.content);
+          currentRevision.set(saved.revision);
+          currentTitle.set(noteTitle(saved.title));
+          reloadTick.update((n) => n + 1);
+          if (saved.id !== props.noteId) props.onOpen(saved.id);
+        }}
+      />
+    </If>
   );
 }
 
 function NoteReader(props: {
   target: NotesConnection;
   id: string;
+  reloadTick: Signal<number>;
   onOpen: (id: string) => void;
   onOpenAllNotes?: () => void;
   onScrollPastTitle: (past: boolean) => void;
@@ -1097,6 +1348,8 @@ function NoteReader(props: {
     uri?: string;
     title: string;
     content: string;
+    revision: string | null;
+    isLong: boolean;
     localOutline: LocalNoteHeading[];
   }) => void;
   onRemoteOutline: (headings: NoteOutlineHeading[]) => void;
@@ -1116,7 +1369,7 @@ function NoteReader(props: {
   let scrollRef: ScrollRef | undefined;
   cleanup(props.onReset);
 
-  const note = resource<ReaderState | null>(async ({ signal: abort }) => {
+  const note = resource<ReaderState | null>(props.reloadTick, async (_tick, { signal: abort }) => {
     try {
       const { note: doc } = await queryNotes(props.target, 'read', { id: props.id });
       if (!doc || abort.aborted) {
@@ -1132,12 +1385,16 @@ function NoteReader(props: {
         (first.type === 'heading' || first.type === 'paragraph') &&
         TextView.plainText({ blocks: [first] }) === title;
       const localOutline = document ? extractNoteOutline(document.blocks) : [];
-      props.onLoaded({ uri: doc.uri, title, content: doc.content, localOutline });
+      const revision = doc.revision ?? null;
+      const isLong = document === null;
+      props.onLoaded({ uri: doc.uri, title, content: doc.content, revision, isLong, localOutline });
       return {
         uri: doc.uri,
         title,
         content: doc.content,
+        revision,
         updatedAt: doc.updatedAt,
+        isLong,
         showInlineTitle: !hasHeadingTitle,
         document,
         localOutline,
@@ -1781,3 +2038,327 @@ function NotePicture(props: { target: NotesConnection; item: Picture; close: () 
     </Dialog>
   );
 }
+
+const editorShortcuts: Array<{ kind: MarkdownShortcutKind; label: string; a11y: () => string }> = [
+  { kind: 'heading', label: 'H', a11y: () => tr('Heading') },
+  { kind: 'task', label: '- [ ]', a11y: () => tr('Task list') },
+  { kind: 'bullet', label: '•', a11y: () => tr('Bullet list') },
+  { kind: 'bold', label: 'B', a11y: () => tr('Bold') },
+  { kind: 'code', label: '`', a11y: () => tr('Code') },
+  { kind: 'quote', label: '>', a11y: () => tr('Quote') },
+];
+
+function NoteEditorPage(props: {
+  draftKey: string;
+  rootId: string;
+  connection: () => NotesConnection | null;
+  backLabel: string;
+  onCopy: (text: string) => Promise<void>;
+  onClose: () => void;
+  onSaved: (note: { id: string; title: string; content: string; revision: string }) => void;
+}) {
+  const insets = safeAreaInsets();
+  const saving = signal(false);
+  const composing = signal(false);
+  const errorText = signal<string | null>(null);
+  const selection = signal({ start: 0, end: 0 });
+  let inputRef: InputRef | undefined;
+
+  const draft = () => getNoteDraft(props.draftKey);
+  const dirty = () => isNoteDraftDirty(draft());
+  const online = () => props.connection() !== null;
+  const hostName = () => hostById(props.rootId)?.hostName ?? '';
+
+  const updateBody = (body: string) => {
+    const current = draft();
+    if (!current) return;
+    errorText.set(null);
+    setNoteDraft(props.draftKey, { ...current, body });
+  };
+
+  const applyShortcut = (kind: MarkdownShortcutKind) => {
+    if (composing()) return;
+    const current = draft();
+    if (!current) return;
+    const next = applyMarkdownShortcut(current.body, selection(), kind);
+    setNoteDraft(props.draftKey, { ...current, body: next.body });
+    selection.set({ start: next.start, end: next.end });
+    setTimeout(() => inputRef?.setSelection(next.start, next.end), 0);
+  };
+
+  const save = async (overrideRevision?: string | null): Promise<boolean> => {
+    const current = draft();
+    if (!current || saving()) return false;
+    if (current.mode === 'create' && !current.body.trim()) {
+      props.onClose();
+      return true;
+    }
+    const conn = props.connection();
+    if (!conn) {
+      errorText.set(tr('{hostName} is offline · Draft kept on this device', { hostName: hostName() }));
+      return false;
+    }
+    inputRef?.commitComposition();
+    saving.set(true);
+    errorText.set(null);
+    try {
+      const fullContent = current.frontmatter + current.body;
+      if (current.mode === 'create') {
+        const res = await mutateNotes(conn, 'create', { content: fullContent });
+        props.onSaved(res.note);
+        return true;
+      }
+      const res = await mutateNotes(conn, 'edit', {
+        id: current.noteId!,
+        content: fullContent,
+        expectedRevision: overrideRevision !== undefined ? overrideRevision : current.expectedRevision,
+      });
+      if (res.kind === 'updated') {
+        props.onSaved(res.note);
+        return true;
+      }
+      if (res.kind === 'conflict') {
+        const { action } = await AlertDialog.show({
+          title: tr('Note was updated on {hostName}.', { hostName: hostName() }),
+          actions: [
+            { id: 'copy_load', label: tr('Copy draft and load latest') },
+            { id: 'overwrite', label: tr('Overwrite with mine'), role: 'destructive' },
+            { id: 'cancel', label: tr('Keep editing'), role: 'cancel' },
+          ],
+        });
+        if (action === 'copy_load') {
+          await props.onCopy(fullContent);
+          const latest = splitNoteFrontmatter(res.current.content);
+          setNoteDraft(props.draftKey, {
+            ...current,
+            frontmatter: latest.frontmatter,
+            initialBody: latest.body,
+            body: latest.body,
+            expectedRevision: res.current.revision,
+          });
+        } else if (action === 'overwrite') {
+          saving.set(false);
+          return await save(res.current.revision);
+        }
+        return false;
+      }
+      if (res.kind === 'not_found') {
+        const { action } = await AlertDialog.show({
+          title: tr('Note was deleted on {hostName}.', { hostName: hostName() }),
+          actions: [
+            { id: 'create_copy', label: tr('Save as new note') },
+            { id: 'copy', label: tr('Copy draft') },
+            { id: 'cancel', label: tr('Keep editing'), role: 'cancel' },
+          ],
+        });
+        if (action === 'create_copy') {
+          const created = await mutateNotes(conn, 'create', { content: fullContent });
+          props.onSaved(created.note);
+          return true;
+        }
+        if (action === 'copy') await props.onCopy(fullContent);
+        return false;
+      }
+      return false;
+    } catch {
+      errorText.set(tr('Could not save note.'));
+      return false;
+    } finally {
+      saving.set(false);
+    }
+  };
+
+  const leave = async () => {
+    if (!dirty()) {
+      props.onClose();
+      return;
+    }
+    const { action } = await AlertDialog.show({
+      title: tr('Save changes?'),
+      message: tr('Your changes have not been saved to {hostName}.', { hostName: hostName() }),
+      actions: [
+        { id: 'save', label: tr('Save') },
+        { id: 'discard', label: tr('Discard changes'), role: 'destructive' },
+        { id: 'cancel', label: tr('Keep editing'), role: 'cancel' },
+      ],
+    });
+    if (action === 'discard') props.onClose();
+    else if (action === 'save') await save();
+  };
+
+  cleanup(keymap.bind('mod+s', () => void save(), { when: 'always', title: tr('Save') }));
+  cleanup(keymap.bind('escape', () => void leave(), { when: 'always' }));
+
+  const kbHeight = () => keyboardFrame().height;
+  const navTopPadding = () => 0;
+
+  return (
+    <NavPage
+      title={saving() ? tr('Saving…') : ''}
+      headerLargeTitle={false}
+      headerTransparent={false}
+      headerShadowVisible={false}
+      hidesBottomBarWhenPushed
+      popOnBack={!dirty()}
+      onBackPress={() => void leave()}
+      ios={{
+        headerRightItems: [
+          {
+            key: 'note-done',
+            label: tr('Done'),
+            disabled: saving() || !online(),
+            onPress: () => void save(),
+          },
+        ],
+      }}
+      header={
+        <ScreenHeader
+          title={saving() ? tr('Saving…') : ''}
+          backLabel={props.backLabel}
+          onBack={() => void leave()}
+          trailing={
+            <ActionButton
+              variant="quiet"
+              compact
+              minHeight={44}
+              title={tr('Done')}
+              disabled={saving() || !online()}
+              onPress={() => void save()}
+            />
+          }
+        />
+      }
+      style={{ flex: 1 }}
+    >
+      <View style={{ flex: 1, backgroundColor: token('canvas') }}>
+        <View style={{ paddingTop: navTopPadding() }}>
+          <If when={!online()}>
+            <View style={{ paddingHorizontal: spacing.pageX, paddingTop: 8 }}>
+              <BannerNotice
+                tone="warning"
+                title={tr('{hostName} is offline · Draft kept on this device', {
+                  hostName: hostName(),
+                })}
+              />
+            </View>
+          </If>
+          <If when={online() && errorText()}>
+            {(msg) => (
+              <View style={{ paddingHorizontal: spacing.pageX, paddingTop: 8 }}>
+                <BannerNotice tone="destructive" title={msg()} />
+              </View>
+            )}
+          </If>
+        </View>
+        <Scroll
+          style={{ flex: 1 }}
+          keyboardDismissMode="interactive"
+          keyboardShouldPersistTaps="handled"
+          contentStyle={{
+            flexGrow: 1,
+            paddingHorizontal: spacing.pageX,
+            paddingTop: 12,
+            paddingBottom: kbHeight() > 0 ? kbHeight() + 44 + 16 : insets().bottom + 24,
+          }}
+        >
+          <Input
+            ref={(ref) => (inputRef = ref)}
+            multiline
+            autoFocus={draft()?.mode === 'create'}
+            accessibilityLabel={tr('Start writing…')}
+            placeholder={tr('Start writing…')}
+            value={draft()?.body ?? ''}
+            onChange={({ value }) => updateBody(value)}
+            onSelectionChange={({ start, end }) => selection.set({ start, end })}
+            onCompositionChange={({ composing: active }) => composing.set(active)}
+            style={{
+              flex: 1,
+              minHeight: 320,
+              ...type.body,
+              lineHeight: 24,
+              color: token('foreground'),
+              backgroundColor: token('canvas'),
+            }}
+          />
+        </Scroll>
+        <If when={kbHeight() > 0}>
+          <View
+            style={{
+              position: 'absolute',
+              left: 0,
+              right: 0,
+              bottom: kbHeight(),
+              height: 44,
+              flexDirection: 'row',
+              alignItems: 'center',
+              backgroundColor: token('surface'),
+              borderTopWidth: spacing.hairline,
+              borderTopColor: token('separator'),
+            }}
+          >
+            <Scroll
+              horizontal
+              scrollbar={false}
+              keyboardShouldPersistTaps="always"
+              style={{ flex: 1 }}
+              contentStyle={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                paddingHorizontal: 8,
+                gap: 2,
+              }}
+            >
+              <Each of={editorShortcuts} key={(item) => item.kind}>
+                {(item) => (
+                  <Button
+                    accessibilityLabel={item().a11y()}
+                    onPress={() => applyShortcut(item().kind)}
+                    activeStyle={{ backgroundColor: token('row-pressed') }}
+                    style={{
+                      minWidth: 44,
+                      height: 44,
+                      paddingHorizontal: 10,
+                      borderRadius: 8,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <Text
+                      style={{
+                        ...type.subheadlineMedium,
+                        fontWeight: item().kind === 'bold' ? '700' : '600',
+                        color: token('foreground'),
+                      }}
+                    >
+                      {item().label}
+                    </Text>
+                  </Button>
+                )}
+              </Each>
+            </Scroll>
+            <View
+              style={{
+                width: spacing.hairline,
+                height: 24,
+                backgroundColor: token('separator'),
+              }}
+            />
+            <Button
+              accessibilityLabel={tr('Hide keyboard')}
+              onPress={() => inputRef?.blur()}
+              style={{
+                width: 44,
+                height: 44,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Icon name="keyboardDown" size={20} color={token('muted-foreground')} />
+            </Button>
+          </View>
+        </If>
+      </View>
+    </NavPage>
+  );
+}
+

@@ -18,7 +18,8 @@
  */
 
 import { TextView, type TextViewBlock } from 'nsh/base';
-import { hostQuery, type ServiceMethods } from '../bridge';
+import { hostMutate, hostQuery, type ServiceMethods } from '../bridge';
+import { signal } from 'nsh';
 import { currentLocale, tr } from '../locale';
 import { isPreviewableImage } from './attachments';
 
@@ -44,6 +45,165 @@ export function queryNotes<M extends 'search' | 'read' | 'readAssetChunk' | 'bac
   input: Notes[M]['input'],
 ) {
   return hostQuery<Notes[M]['output']>('notes', method, input, target.rootId, target.generation);
+}
+
+export function mutateNotes<M extends 'create' | 'edit' | 'delete'>(
+  target: NotesConnection,
+  method: M,
+  input: Notes[M]['input'],
+) {
+  return hostMutate<Notes[M]['output']>(
+    'notes',
+    method,
+    input as Record<string, unknown>,
+    { rootId: target.rootId, generation: target.generation },
+  );
+}
+
+export type NoteDraft = {
+  mode: 'create' | 'edit';
+  noteId?: string;
+  frontmatter: string;
+  initialBody: string;
+  body: string;
+  expectedRevision: string | null;
+};
+
+const noteDrafts = signal<Record<string, NoteDraft>>({});
+
+export function noteDraftKey(rootId: string, noteId?: string) {
+  return `${rootId}:${noteId ?? '__new__'}`;
+}
+
+export function getNoteDraft(key: string): NoteDraft | null {
+  return noteDrafts()[key] ?? null;
+}
+
+export function setNoteDraft(key: string, draft: NoteDraft) {
+  noteDrafts.update((prev) => ({ ...prev, [key]: draft }));
+}
+
+export function clearNoteDraft(key: string) {
+  noteDrafts.update((prev) => {
+    if (!(key in prev)) return prev;
+    const next = { ...prev };
+    delete next[key];
+    return next;
+  });
+}
+
+export function isNoteDraftDirty(draft: NoteDraft | null) {
+  if (!draft) return false;
+  if (draft.mode === 'create') return draft.body.trim().length > 0;
+  return draft.body !== draft.initialBody;
+}
+
+/**
+ * Matches plugins/application/notes/native/src/lib.rs split_frontmatter byte-for-byte
+ * so editing the body preserves YAML frontmatter (and optional UTF-8 BOM) losslessly.
+ */
+export function splitNoteFrontmatter(raw: string): { frontmatter: string; body: string } {
+  const bom = raw.startsWith('\uFEFF') ? '\uFEFF' : '';
+  const normalized = bom ? raw.slice(1) : raw;
+  const prefix = normalized.startsWith('---\r\n')
+    ? '---\r\n'
+    : normalized.startsWith('---\n')
+      ? '---\n'
+      : '';
+  if (!prefix) return { frontmatter: bom, body: normalized };
+  let offset = prefix.length;
+  while (offset < normalized.length) {
+    const nl = normalized.indexOf('\n', offset);
+    const lineEnd = nl === -1 ? normalized.length : nl + 1;
+    const trimmed = normalized.slice(offset, lineEnd).replace(/[\r\n]+$/, '');
+    if (trimmed === '---' || trimmed === '...') {
+      return {
+        frontmatter: bom + normalized.slice(0, lineEnd),
+        body: normalized.slice(lineEnd),
+      };
+    }
+    offset = lineEnd;
+  }
+  return { frontmatter: bom, body: normalized };
+}
+
+export type MarkdownShortcutKind = 'heading' | 'task' | 'bullet' | 'bold' | 'code' | 'quote';
+
+export function applyMarkdownShortcut(
+  text: string,
+  selection: { start: number; end: number },
+  kind: MarkdownShortcutKind,
+): { body: string; start: number; end: number } {
+  const start = Math.max(0, Math.min(selection.start, text.length));
+  const end = Math.max(start, Math.min(selection.end, text.length));
+
+  if (kind === 'bold') {
+    const selected = text.slice(start, end);
+    if (selected) {
+      const wrapped = `**${selected}**`;
+      return {
+        body: text.slice(0, start) + wrapped + text.slice(end),
+        start: start + 2,
+        end: end + 2,
+      };
+    }
+    return {
+      body: text.slice(0, start) + '****' + text.slice(end),
+      start: start + 2,
+      end: start + 2,
+    };
+  }
+
+  if (kind === 'code') {
+    const selected = text.slice(start, end);
+    if (selected.includes('\n')) {
+      const wrapped = `\`\`\`\n${selected}\n\`\`\``;
+      return {
+        body: text.slice(0, start) + wrapped + text.slice(end),
+        start: start + 4,
+        end: start + 4 + selected.length,
+      };
+    }
+    if (selected) {
+      const wrapped = `\`${selected}\``;
+      return {
+        body: text.slice(0, start) + wrapped + text.slice(end),
+        start: start + 1,
+        end: end + 1,
+      };
+    }
+    return {
+      body: text.slice(0, start) + '\`\`' + text.slice(end),
+      start: start + 1,
+      end: start + 1,
+    };
+  }
+
+  const lineStart = text.lastIndexOf('\n', start > 0 ? start - 1 : 0) + 1;
+  const lineEndRaw = text.indexOf('\n', lineStart);
+  const lineEnd = lineEndRaw === -1 ? text.length : lineEndRaw;
+  const line = text.slice(lineStart, lineEnd);
+
+  let nextLine = line;
+  if (kind === 'heading') {
+    if (line.startsWith('### ')) nextLine = line.slice(4);
+    else if (line.startsWith('## ')) nextLine = '### ' + line.slice(3);
+    else if (line.startsWith('# ')) nextLine = '## ' + line.slice(2);
+    else nextLine = '# ' + line;
+  } else if (kind === 'task') {
+    nextLine = line.startsWith('- [ ] ') ? line.slice(6) : '- [ ] ' + line;
+  } else if (kind === 'bullet') {
+    nextLine = line.startsWith('- ') ? line.slice(2) : '- ' + line;
+  } else if (kind === 'quote') {
+    nextLine = line.startsWith('> ') ? line.slice(2) : '> ' + line;
+  }
+
+  const delta = nextLine.length - line.length;
+  return {
+    body: text.slice(0, lineStart) + nextLine + text.slice(lineEnd),
+    start: Math.max(lineStart, start + delta),
+    end: Math.max(lineStart, end + delta),
+  };
 }
 
 export function noteTitle(title: string) {
