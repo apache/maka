@@ -66,6 +66,20 @@ function decisionSummary(answer: SessionApprovalAnswer): string {
   }
 }
 
+/**
+ * Returns true when a parent `session_approval` interaction is eligible for approval:
+ * the child request must exist, remain open (no `outcome`), and (for `service_approval`)
+ * have complete validated arguments.
+ */
+export function isSessionApprovalReady(
+  child: InteractionRecord | null | undefined,
+  serviceApprovalReady = true,
+): boolean {
+  return (
+    !!child && !child.outcome && (child.request.kind !== 'service_approval' || serviceApprovalReady)
+  );
+}
+
 export function SessionApprovalRequest(props: {
   child: InteractionRecord;
   answer: SessionApprovalAnswer;

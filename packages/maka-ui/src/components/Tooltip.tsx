@@ -26,6 +26,7 @@ import {
 import { proportionalLineHeight } from '../tokens/index.ts';
 import { resolveThemeCornerRadius } from '../runtime/contract.ts';
 import { useResolvedTheme } from '../runtime/context.tsx';
+import { resolveTooltipBody } from './recipes.ts';
 
 const TOOLTIP_MAX_WIDTH = 280;
 
@@ -34,7 +35,7 @@ export type TooltipPlacement = Placement;
 export type TooltipProps = Omit<BaseTooltipProps, 'children'> & {
   /** Plain text or custom rich content rendered inside the tooltip bubble. */
   content?: string | JSX.Element;
-  children?: JSX.Element;
+  children?: string | JSX.Element;
   /** Uses larger padding/radius for structured multi-line tooltip content. */
   rich?: boolean;
   textStyle?: TextStyle;
@@ -69,9 +70,8 @@ export function Tooltip(props: TooltipProps): JSX.Element {
     'delay',
   ]);
   const theme = () => useResolvedTheme();
-  const isEmpty = () =>
-    own.children === undefined &&
-    (own.content === undefined || (typeof own.content === 'string' && own.content.length === 0));
+  const resolvedBody = () => resolveTooltipBody({ content: own.content, children: own.children });
+  const isEmpty = () => resolvedBody().kind === 'empty';
 
   const bubbleStyle = (): ViewStyle => {
     const t = theme();
@@ -127,13 +127,11 @@ export function Tooltip(props: TooltipProps): JSX.Element {
       delay={own.delay ?? theme().motion.tooltipDelay}
       style={[bubbleStyle(), own.style]}
     >
-      {own.children !== undefined ? (
-        own.children
-      ) : typeof own.content === 'string' ? (
-        <Text style={labelStyle()}>{own.content}</Text>
-      ) : (
-        own.content
-      )}
+      {resolvedBody().kind === 'text' ? (
+        <Text style={labelStyle()}>{resolvedBody().text}</Text>
+      ) : resolvedBody().kind === 'element' ? (
+        (own.children ?? own.content)
+      ) : null}
     </BaseTooltip>
   );
 }

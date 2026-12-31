@@ -503,7 +503,7 @@ export function UsageLimitsList(props: {
                         accessibilityElementsHidden={resetAt() === null}
                         tooltip={
                           resetAt() !== null ? (
-                            <Tooltip>{formatResetTooltip(resetAt()!)}</Tooltip>
+                            <Tooltip content={formatResetTooltip(resetAt()!)} />
                           ) : undefined
                         }
                         style={[

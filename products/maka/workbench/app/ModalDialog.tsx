@@ -363,7 +363,7 @@ export function DialogClose(props: { disabled?: boolean; onPress(): void }) {
       icon="close"
       label={tr('Close')}
       emphasis="quiet"
-      tooltip={<Tooltip>{tr('Close · Esc')}</Tooltip>}
+      tooltip={<Tooltip content={tr('Close · Esc')} />}
       disabled={props.disabled}
       onPress={props.onPress}
       style={{ flexShrink: 0 }}

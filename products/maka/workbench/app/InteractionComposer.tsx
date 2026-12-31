@@ -79,7 +79,11 @@ import {
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { Icon } from './Icon';
 import { CapabilityRequest, computerCapability } from './CapabilityRequest';
-import { SessionApprovalRequest, interactionPermissions } from './SessionApprovalRequest';
+import {
+  SessionApprovalRequest,
+  interactionPermissions,
+  isSessionApprovalReady,
+} from './SessionApprovalRequest';
 import { FormRequest } from './FormRequest';
 import { SystemPermissionRequest } from './SystemPermissionRequest';
 import {
@@ -251,15 +255,8 @@ export function InteractionComposer({
   };
   const detailRequest = () => (sessionApprovalRequest() ? child()?.request : request());
   const detailSessionId = () => sessionApprovalRequest()?.sessionId ?? sessionId;
-  const sessionApprovalReady = () => {
-    const current = child();
-    return (
-      !!current &&
-      !current.outcome &&
-      (current.request.kind !== 'service_approval' ||
-        (completeArguments() && !argumentBusy() && !argumentError()))
-    );
-  };
+  const sessionApprovalReady = () =>
+    isSessionApprovalReady(child(), completeArguments() && !argumentBusy() && !argumentError());
   const approvalRequest = () => {
     const current = detailRequest();
     return current?.kind === 'service_approval' ? current : null;

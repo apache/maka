@@ -196,7 +196,7 @@ function BrowserStageViewBody(props: BrowserStageViewProps) {
     };
   };
   const maybeTooltip = (label: () => string) =>
-    isTerminal() ? undefined : <Tooltip>{label()}</Tooltip>;
+    isTerminal() ? undefined : <Tooltip content={label()} />;
 
   const renderIcon = (name: IconName, size: number, color: string | (() => string)) => {
     if (context.ui) {
@@ -524,7 +524,7 @@ function BrowserStageViewBody(props: BrowserStageViewProps) {
                     <Button
                       emphasis="quiet"
                       size="sm"
-                      surface="canvas"
+                      surface={isSelected() ? 'panel' : 'canvas'}
                       accessibilityLabel={t('closeTabAction')}
                       tooltip={maybeTooltip(() => t('closeTabAction'))}
                       onPress={() => handleCloseTab(tab().id)}
@@ -538,7 +538,11 @@ function BrowserStageViewBody(props: BrowserStageViewProps) {
                         borderRadius: rad(4),
                       }}
                     >
-                      {renderIcon('close', 11, () => colors.muted)}
+                      {renderIcon('close', 11, () =>
+                        isSelected()
+                          ? resolved().surfaces.panel.foregrounds.muted
+                          : resolved().surfaces.canvas.foregrounds.muted,
+                      )}
                     </Button>
                   </View>
                 );

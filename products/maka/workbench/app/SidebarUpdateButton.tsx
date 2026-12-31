@@ -30,14 +30,16 @@ import {
   FONT_WEIGHTS,
   lookRadius,
   PILL,
+  resolveButtonRecipe,
   resolveSurfaceStatusForeground,
   Tooltip,
   useResolvedTheme,
 } from '@maka-agent/ui';
 import { extractPreUpdateHighlights, extractPreUpdateReleaseUrl } from './whatsNewCore';
 import { openReleaseNotesUrl } from './whatsNewState';
-export function SidebarUpdateButton() {
-  appUpdater.init();
+export function SidebarUpdateButton(props: { updater?: typeof appUpdater } = {}) {
+  const updater = props.updater ?? appUpdater;
+  updater.init();
   const open = signal(false);
   let alive = true;
   const setOpen = (next: boolean) => {
@@ -48,21 +50,21 @@ export function SidebarUpdateButton() {
     alive = false;
   });
   effect(() => {
-    if (!appUpdater.sidebarVisible() || appUpdater.snapshot()?.status === 'installing') {
+    if (!updater.sidebarVisible() || updater.snapshot()?.status === 'installing') {
       if (open()) setOpen(false);
     }
   });
 
-  const version = () => appUpdater.snapshot()?.available?.version ?? '';
-  const installing = () => appUpdater.snapshot()?.status === 'installing';
+  const version = () => updater.snapshot()?.available?.version ?? '';
+  const installing = () => updater.snapshot()?.status === 'installing';
   const highlights = () =>
-    extractPreUpdateHighlights(appUpdater.snapshot()?.available, 2, currentLocale()).map(
+    extractPreUpdateHighlights(updater.snapshot()?.available, 2, currentLocale()).map(
       (text, index) => ({
         id: `${index}:${text}`,
         text,
       }),
     );
-  const releaseUrl = () => extractPreUpdateReleaseUrl(appUpdater.snapshot()?.available);
+  const releaseUrl = () => extractPreUpdateReleaseUrl(updater.snapshot()?.available);
   const openReleaseNotes = () => {
     const url = releaseUrl();
     if (!url) return;
@@ -85,6 +87,13 @@ export function SidebarUpdateButton() {
         : tr('Restart to update');
 
   const theme = () => useResolvedTheme();
+  const triggerIconColor = () =>
+    resolveButtonRecipe(theme(), {
+      emphasis: 'primary',
+      size: 'sm',
+      surface: 'canvas',
+      disabled: installing(),
+    }).iconColor;
   const captionStyle = () => ({
     fontSize: FONT_SIZES.secondary,
     lineHeight: theme().terminal ? 16 : 20,
@@ -92,19 +101,19 @@ export function SidebarUpdateButton() {
 
   const restart = () => {
     setOpen(false);
-    void appUpdater.installAndRestart().then(() => {
-      const state = appUpdater.snapshot();
+    void updater.installAndRestart().then(() => {
+      const state = updater.snapshot();
       if (state?.status === 'ready' && state.error) setOpen(true);
     });
   };
 
   return (
-    <If when={platform.idiom !== 'terminal' && appUpdater.sidebarVisible()}>
+    <If when={platform.idiom !== 'terminal' && updater.sidebarVisible()}>
       <Popover
         open={open()}
         onOpenChange={({ open: next }) => {
           setOpen(next);
-          if (next) appUpdater.refreshReady();
+          if (next) updater.refreshReady();
         }}
         closeOnEscape
         closeOnPressOutside
@@ -123,7 +132,7 @@ export function SidebarUpdateButton() {
             size="sm"
             surface="canvas"
             accessibilityLabel={label()}
-            tooltip={tooltip() ? <Tooltip>{tooltip()!}</Tooltip> : undefined}
+            tooltip={tooltip() ? <Tooltip content={tooltip()!} /> : undefined}
             disabled={installing()}
             style={{
               width: 28,
@@ -137,11 +146,11 @@ export function SidebarUpdateButton() {
           >
             <If
               when={installing()}
-              else={<Icon name="download" size={15} color={theme().colors.onAction} />}
+              else={<Icon name="download" size={15} color={triggerIconColor()} />}
             >
               <LoadingIndicator
                 size={15}
-                color={theme().colors.onAction}
+                color={triggerIconColor()}
                 label={tr('Stopping Maka Host and applying update…')}
               />
             </If>
@@ -170,7 +179,7 @@ export function SidebarUpdateButton() {
           >
             {version() ? `Maka ${version()}` : tr('Restart to update')}
           </Text>
-          <If when={appUpdater.snapshot()?.channel === 'nightly'}>
+          <If when={updater.snapshot()?.channel === 'nightly'}>
             <Text
               style={{
                 fontSize: FONT_SIZES.caption,
@@ -257,14 +266,14 @@ export function SidebarUpdateButton() {
             </Button>
           </View>
         </If>
-        <If when={!!appUpdater.snapshot()?.error}>
+        <If when={!!updater.snapshot()?.error}>
           <Text
             style={{
               ...captionStyle(),
               color: resolveSurfaceStatusForeground(theme(), 'floating', 'danger'),
             }}
           >
-            {appUpdater.snapshot()?.error ?? ''}
+            {updater.snapshot()?.error ?? ''}
           </Text>
         </If>
         <View

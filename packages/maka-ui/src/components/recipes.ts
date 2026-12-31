@@ -1630,4 +1630,22 @@ export function resolveSegmentedThumbStyle(theme: ResolvedTheme): {
   };
 }
 
+export type TooltipBodyKind = 'empty' | 'text' | 'element';
+
+/**
+ * Classifies `Tooltip` `children` / `content` so string `children` receive the same
+ * theme-aware `<Text>` styling as string `content`, and empty strings stay disabled.
+ */
+export function resolveTooltipBody(input: {
+  readonly content?: unknown;
+  readonly children?: unknown;
+}): { readonly kind: TooltipBodyKind; readonly text?: string } {
+  const body = input.children !== undefined ? input.children : input.content;
+  if (body === undefined || body === null) return { kind: 'empty' };
+  if (typeof body === 'string') {
+    return body.length === 0 ? { kind: 'empty' } : { kind: 'text', text: body };
+  }
+  return { kind: 'element' };
+}
+
 export { STATUS_DOT_RADIUS, STATUS_DOT_SIZE, alphaHex };

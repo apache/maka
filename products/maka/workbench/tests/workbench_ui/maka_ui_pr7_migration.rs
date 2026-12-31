@@ -99,36 +99,55 @@ fn pr7_wave3_migrated_dialogs_theme_usage_and_browser_work_end_to_end_in_quickjs
     app.wait_for("text:theme:light|dark:0|hc:0|term:0").unwrap();
 
     // 2. Shared DisclosureChevron toggles PairingCode active & expired views
-    app.wait_for("text:disc:0|mcp:idle|chan:stable|modal:0|tabs:1")
+    app.wait_for("text:disc:0|mcp:idle|chan:stable|modal:0|ready:0|app:0|can:0|tabs:1")
         .unwrap();
     app.press("id:toggle-disclosure").unwrap();
-    app.wait_for("text:disc:1|mcp:idle|chan:stable|modal:0|tabs:1")
+    app.wait_for("text:disc:1|mcp:idle|chan:stable|modal:0|ready:0|app:0|can:0|tabs:1")
         .unwrap();
     app.wait_for("text:Code expired").unwrap();
 
     // 3. ProjectMcpConsent trust button fires cleanly
     app.press("role:button[Trust configuration]").unwrap();
-    app.wait_for("text:disc:1|mcp:trusted|chan:stable|modal:0|tabs:1")
+    app.wait_for("text:disc:1|mcp:trusted|chan:stable|modal:0|ready:0|app:0|can:0|tabs:1")
         .unwrap();
 
     // 4. FormRequest choice switches channel cleanly
     app.press("role:button[Nightly]").unwrap();
-    app.wait_for("text:disc:1|mcp:trusted|chan:nightly|modal:0|tabs:1")
+    app.wait_for("text:disc:1|mcp:trusted|chan:nightly|modal:0|ready:0|app:0|can:0|tabs:1")
         .unwrap();
 
     // 5. BrowserStageView opens a second tab cleanly
     app.press("role:button[New tab]").unwrap();
-    app.wait_for("text:disc:1|mcp:trusted|chan:nightly|modal:0|tabs:2")
+    app.wait_for("text:disc:1|mcp:trusted|chan:nightly|modal:0|ready:0|app:0|can:0|tabs:2")
         .unwrap();
 
-    // 6. ModalDialog + DialogHeader + DialogClose + SessionApprovalRequest + CapabilityRequest
+    // 5b. SidebarUpdateButton mounts inside canvas surface preview when updater snapshot is ready
+    app.wait_for("role:button[Restart to update to 0.4.1]")
+        .unwrap();
+
+    // 6. ModalDialog + real isSessionApprovalReady() gate:
+    //    (a) closed child disables Approve; pressing Approve does not submit; Cancel increments can:1
     app.press("id:open-approval-modal").unwrap();
     app.wait_for("text:Review child session capability")
         .unwrap();
-    app.wait_for("text:Browser access for this session")
+    app.wait_for("text:The child request is already closed. Refresh the parent request.")
         .unwrap();
-    app.press("role:button[Close]").unwrap();
-    app.wait_for("text:disc:1|mcp:trusted|chan:nightly|modal:0|tabs:2")
+    app.wait_for("text:disc:1|mcp:trusted|chan:nightly|modal:1|ready:0|app:0|can:0|tabs:2")
+        .unwrap();
+    let _ = app.press("id:approve-child-decision");
+    app.wait_for("text:disc:1|mcp:trusted|chan:nightly|modal:1|ready:0|app:0|can:0|tabs:2")
+        .unwrap();
+    app.press("role:button[Cancel]").unwrap();
+    app.wait_for("text:disc:1|mcp:trusted|chan:nightly|modal:0|ready:0|app:0|can:1|tabs:2")
+        .unwrap();
+
+    //    (b) re-open modal, refresh child to open pending state -> isSessionApprovalReady enables Approve -> Submit increments app:1
+    app.press("id:open-approval-modal").unwrap();
+    app.press("id:refresh-child-request").unwrap();
+    app.wait_for("text:disc:1|mcp:trusted|chan:nightly|modal:1|ready:1|app:0|can:1|tabs:2")
+        .unwrap();
+    app.press("id:approve-child-decision").unwrap();
+    app.wait_for("text:disc:1|mcp:trusted|chan:nightly|modal:0|ready:1|app:1|can:1|tabs:2")
         .unwrap();
 }
 
@@ -140,6 +159,6 @@ fn pr7_wave3_migrated_surfaces_render_cleanly_in_terminal_idiom() {
     app.wait_for("text:Trust project MCP configuration?")
         .unwrap();
     app.press("id:toggle-disclosure").unwrap();
-    app.wait_for("text:disc:1|mcp:idle|chan:stable|modal:0|tabs:1")
+    app.wait_for("text:disc:1|mcp:idle|chan:stable|modal:0|ready:0|app:0|can:0|tabs:1")
         .unwrap();
 }

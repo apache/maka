@@ -67,8 +67,10 @@ import { Icon, isIconName } from '../../app/Icon';
 import type { FormDraft, FormRequest as FormReq } from '../../app/interaction-form';
 import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from '../../app/ModalDialog';
 import { PairingCode } from '../../app/PairingCode';
+import { createAppUpdater } from '../../app/appUpdater';
 import { ProjectMcp } from '../../app/ProjectMcpConsent';
-import { SessionApprovalRequest } from '../../app/SessionApprovalRequest';
+import { isSessionApprovalReady, SessionApprovalRequest } from '../../app/SessionApprovalRequest';
+import { SidebarUpdateButton } from '../../app/SidebarUpdateButton';
 import { MiniWindow } from '../../app/ThemeSpecimen';
 import { UsageLimitsList, type UsageLimit } from '../../app/UsageLimits';
 
@@ -258,7 +260,7 @@ const SAMPLE_FORM: FormReq = {
   ],
 };
 
-const SAMPLE_CHILD_RECORD: InteractionRecord = {
+const SAMPLE_OPEN_CHILD_RECORD: InteractionRecord = {
   id: 'int-child-wave3',
   execution: {
     sessionId: 'sess-wave3-child',
@@ -283,17 +285,21 @@ const SAMPLE_CHILD_RECORD: InteractionRecord = {
       },
     },
   },
+  createdAt: '2026-12-31T00:00:00Z',
+} as unknown as InteractionRecord;
+
+const SAMPLE_CLOSED_CHILD_RECORD: InteractionRecord = {
+  ...SAMPLE_OPEN_CHILD_RECORD,
   outcome: {
     kind: 'cancelled',
     reason: 'superseded',
   },
-  createdAt: '2026-12-31T00:00:00Z',
 } as unknown as InteractionRecord;
 
 const SAMPLE_CHILD_ANSWER: SessionApprovalAnswer = {
   kind: 'client_capability',
-  decision: { allow: true },
-} as unknown as SessionApprovalAnswer;
+  decision: 'allow',
+};
 
 mount(() => {
   const mode = signal<ThemePresetId>('light');
@@ -302,6 +308,47 @@ mount(() => {
   const disclosureOpen = signal(false);
   const mcpAction = signal<'idle' | 'trusted' | 'declined'>('idle');
   const modalOpen = signal(false);
+  const childPending = signal(false);
+  const approvalSubmitted = signal(0);
+  const approvalCancelled = signal(0);
+  const activeChild = () =>
+    childPending() ? SAMPLE_OPEN_CHILD_RECORD : SAMPLE_CLOSED_CHILD_RECORD;
+  const approvalReady = () => isSessionApprovalReady(activeChild());
+  const cancelApprovalModal = () => {
+    approvalCancelled.set(approvalCancelled() + 1);
+    modalOpen.set(false);
+  };
+  const submitApprovalModal = () => {
+    if (!approvalReady()) return;
+    approvalSubmitted.set(approvalSubmitted() + 1);
+    modalOpen.set(false);
+  };
+
+  const demoUpdater = createAppUpdater(
+    {
+      call: async (method) => {
+        if (method === 'updater.state') {
+          return {
+            status: 'ready',
+            channel: 'release',
+            currentVersion: '0.4.0',
+            canInstall: true,
+            available: {
+              version: '0.4.1',
+              url: 'https://github.com/apache/maka/releases/tag/v0.4.1',
+              notes: 'Improved contrast and shared UI recipes.',
+              releaseUrl: 'https://github.com/apache/maka/releases',
+            },
+            error: null,
+          };
+        }
+        return null;
+      },
+      on: () => () => {},
+      openUrl: async () => {},
+    },
+    platform.idiom !== 'terminal',
+  );
   const formDrafts = signal<FormDraft[]>([
     { included: true, value: 'stable', hidden: false },
     { included: true, value: true, hidden: false },
@@ -338,6 +385,7 @@ mount(() => {
       seq?: number;
       interactiveOverlay?: boolean;
       showDisclosure?: boolean;
+      approvalReady?: boolean;
     } | null;
     const next = data?.mode;
     if (next === 'light' || next === 'dark' || next === 'paper-mixed' || next === 'high-contrast') {
@@ -345,6 +393,9 @@ mount(() => {
     }
     if (typeof data?.showDisclosure === 'boolean') {
       disclosureOpen.set(data.showDisclosure);
+    }
+    if (typeof data?.approvalReady === 'boolean') {
+      childPending.set(data.approvalReady);
     }
     modalOpen.set(Boolean(data?.interactiveOverlay));
     if (typeof data?.seq === 'number') {
@@ -422,6 +473,30 @@ mount(() => {
                 emphasis="default"
                 onPress={() => modalOpen.set(true)}
               />
+              <View
+                testID="sidebar-canvas-preview"
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                  paddingHorizontal: 8,
+                  paddingVertical: 3,
+                  borderRadius: resolved().terminal ? 0 : 8,
+                  backgroundColor: resolved().surfaces.canvas.background,
+                  borderWidth: resolved().geometry.lineWidth,
+                  borderColor: resolved().colors.lineSoft,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: FONT_SIZES.caption,
+                    color: resolved().surfaces.canvas.foregrounds.secondary,
+                  }}
+                >
+                  Sidebar
+                </Text>
+                <SidebarUpdateButton updater={demoUpdater} />
+              </View>
             </View>
             <Text
               testID="pr7-theme-probe"
@@ -439,7 +514,7 @@ mount(() => {
                 color: resolved().surfaces.panel.foregrounds.muted,
               }}
             >
-              {`disc:${disclosureOpen() ? 1 : 0}|mcp:${mcpAction()}|chan:${String(formDrafts()[0]?.value)}|modal:${modalOpen() ? 1 : 0}|tabs:${browserState().tabs.length}`}
+              {`disc:${disclosureOpen() ? 1 : 0}|mcp:${mcpAction()}|chan:${String(formDrafts()[0]?.value)}|modal:${modalOpen() ? 1 : 0}|ready:${approvalReady() ? 1 : 0}|app:${approvalSubmitted()}|can:${approvalCancelled()}|tabs:${browserState().tabs.length}`}
             </Text>
           </View>
 
@@ -567,24 +642,34 @@ mount(() => {
             <ModalDialog
               size="form"
               accessibilityLabel="Child session approval"
-              onCancel={() => modalOpen.set(false)}
+              onCancel={cancelApprovalModal}
             >
               <DialogHeader
                 title="Review child session capability"
                 detail="Approve or inspect the requested browser origin permission."
-                trailing={<DialogClose onPress={() => modalOpen.set(false)} />}
+                trailing={<DialogClose onPress={cancelApprovalModal} />}
               />
               <SessionApprovalRequest
-                child={SAMPLE_CHILD_RECORD}
+                child={activeChild()}
                 answer={SAMPLE_CHILD_ANSWER}
                 surface="modal"
               />
               <DialogFooter>
-                <Button emphasis="quiet" label="Cancel" onPress={() => modalOpen.set(false)} />
+                <If when={!approvalReady()}>
+                  <Button
+                    testID="refresh-child-request"
+                    emphasis="default"
+                    label="Refresh child request"
+                    onPress={() => childPending.set(true)}
+                  />
+                </If>
+                <Button emphasis="quiet" label="Cancel" onPress={cancelApprovalModal} />
                 <Button
+                  testID="approve-child-decision"
                   emphasis="primary"
-                  label="Approve capability"
-                  onPress={() => modalOpen.set(false)}
+                  label="Approve child decision"
+                  disabled={!approvalReady()}
+                  onPress={submitApprovalModal}
                 />
               </DialogFooter>
             </ModalDialog>
