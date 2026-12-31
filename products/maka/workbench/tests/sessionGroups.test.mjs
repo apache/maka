@@ -114,14 +114,21 @@ test('group mode surfaces empty ungrouped drop target when showEmptyUngrouped is
   );
 });
 
-test('custom groups respect the 5-row fold limit, keep unread rows visible, and support projectUnreadSessions', () => {
+test('custom groups fold to 5 rows from nine on, keep unread rows visible, and support projectUnreadSessions', () => {
   const customGroups = [{ id: 'g-1', name: 'Sprint' }];
-  const sessions = Array.from({ length: 8 }, (_, index) =>
+  const sessions = Array.from({ length: 9 }, (_, index) =>
     makeSession(`s-${index + 1}`, {
       groupId: 'g-1',
       hasUnread: index === 7,
     }),
   );
+  const [short] = desktopSidebarGroups(sessions.slice(0, 8), [], [], {
+    mode: 'group',
+    customGroups,
+    withEmpty: false,
+    attachBubbles: false,
+  });
+  assert.equal(projectSessionLimit(short), 8);
 
   const [group] = desktopSidebarGroups(sessions, [], [], {
     mode: 'group',
@@ -169,10 +176,10 @@ test('explicitly grouped unpinned child session appears in its custom group with
 
 test('mergeGroupedSessions preserves recency order so newer grouped child stays above the 5-row fold', () => {
   const customGroups = [{ id: 'g-1', name: 'Work' }];
-  const loadedRoots = Array.from({ length: 6 }, (_, index) =>
+  const loadedRoots = Array.from({ length: 8 }, (_, index) =>
     makeSession(`root-${index + 1}`, {
       groupId: 'g-1',
-      updatedAt: 600 - index * 100,
+      updatedAt: 800 - index * 100,
     }),
   );
   const newestChild = makeSession('child-new', {

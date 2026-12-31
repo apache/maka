@@ -57,6 +57,8 @@ export type ConversationGroup<Project> = {
 };
 
 const PROJECT_SESSION_LIMIT = 5;
+/** A fold that hides fewer than four rows costs more than it saves. */
+const PROJECT_UNFOLDED_MAX = 8;
 
 /** Pinned conversations, registered projects in catalog order, then other workspaces. */
 export function groupConversations<Project extends Listable>(
@@ -219,7 +221,8 @@ export function desktopSidebarGroups<Project extends Listable>(
 }
 
 export function projectSessionLimit(group: ConversationGroup<unknown>): number {
-  return group.key.startsWith('project:') || group.key.startsWith('custom:')
+  return (group.key.startsWith('project:') || group.key.startsWith('custom:')) &&
+    topLevelCount(group) > PROJECT_UNFOLDED_MAX
     ? PROJECT_SESSION_LIMIT
     : group.sessions.length;
 }

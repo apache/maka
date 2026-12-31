@@ -175,7 +175,7 @@ test('withinLimit keeps unread sessions past the project fold visible along with
 
 test('withinLimit leaves zero hidden rows when all overflow rows are unread', () => {
   const projects = [makeProject('proj-1', 'Maka')];
-  const sessions = Array.from({ length: 8 }, (_, index) =>
+  const sessions = Array.from({ length: 9 }, (_, index) =>
     makeSession(`s-${index + 1}`, { hasUnread: index >= 5 }),
   );
   const [group] = desktopSidebarGroups(sessions, projects, [], {
@@ -188,7 +188,7 @@ test('withinLimit leaves zero hidden rows when all overflow rows are unread', ()
     group,
     group.sessions,
     projectSessionLimit(group),
-    new Set(['s-6', 's-7', 's-8']),
+    new Set(['s-6', 's-7', 's-8', 's-9']),
   );
   assert.equal(shown.length, group.sessions.length);
 });
@@ -196,7 +196,7 @@ test('withinLimit leaves zero hidden rows when all overflow rows are unread', ()
 test('browserOrder steps through unread rows above the fold but still skips collapsed groups', () => {
   const projects = [makeProject('proj-1', 'Maka'), makeProject('proj-2', 'Other')];
   const sessions = [
-    ...Array.from({ length: 8 }, (_, index) => makeSession(`a-${index + 1}`)),
+    ...Array.from({ length: 9 }, (_, index) => makeSession(`a-${index + 1}`)),
     makeSession('b-1', { workspace: { projectId: 'proj-2', path: '/work/proj-2' } }),
   ];
   const groups = desktopSidebarGroups(sessions, projects, [], {
@@ -237,7 +237,7 @@ test('mergeUnreadSessions appends off-page unread sessions without duplicating l
 
 test('withinLimit surfaces an older parent when its nested waiting child is unread without unnesting it', () => {
   const projects = [makeProject('proj-1', 'Maka')];
-  const sessions = Array.from({ length: 8 }, (_, index) => makeSession(`s-${index + 1}`));
+  const sessions = Array.from({ length: 9 }, (_, index) => makeSession(`s-${index + 1}`));
   const bubbles = [
     {
       id: 'child-8',

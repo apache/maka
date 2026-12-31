@@ -180,6 +180,7 @@ import {
   identityColor,
   type IdentityColors,
   SidebarRoomTile,
+  SIDEBAR_STATUS_SLOT,
   SidebarStatusMark,
 } from './SidebarStatusMark';
 import { RoomSeats } from './RoomAvatar';
@@ -1316,49 +1317,54 @@ export function createRoomWorkspace(options: {
             <If when={muted()}>
               <Icon name="mute" size={12} color={C.muted} />
             </If>
-            <If
-              when={!waiting() && unread() && !muted() && unreadCount() > 0}
-              else={
-                <View
-                  style={{
-                    width: 6,
-                    height: 6,
-                    borderRadius: 3,
-                    backgroundColor: waiting()
-                      ? C.warning
-                      : unread()
-                        ? muted()
-                          ? C.danger
-                          : C.accent
-                        : 'transparent',
-                  }}
-                />
-              }
-            >
-              <View
-                style={{
-                  minWidth: 16,
-                  height: 16,
-                  paddingHorizontal: 4,
-                  borderRadius: 8,
-                  backgroundColor: C.accent,
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
+            <View style={{ minWidth: SIDEBAR_STATUS_SLOT, alignItems: 'center' }}>
+              <If
+                when={waiting()}
+                else={
+                  <If when={unread()}>
+                    <If
+                      when={!muted() && unreadCount() > 0}
+                      else={
+                        <View
+                          style={{
+                            width: 8,
+                            height: 8,
+                            borderRadius: 4,
+                            backgroundColor: muted() ? C.danger : C.accent,
+                          }}
+                        />
+                      }
+                    >
+                      <View
+                        style={{
+                          minWidth: 16,
+                          height: 16,
+                          paddingHorizontal: 4,
+                          borderRadius: 8,
+                          backgroundColor: C.accent,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                      >
+                        <Text
+                          style={{
+                            ...captionTextStyle,
+                            fontSize: 10,
+                            lineHeight: 12,
+                            color: C.onAccent,
+                            fontVariant: ['tabular-nums'],
+                          }}
+                        >
+                          {unreadCount() > 99 ? '99+' : String(unreadCount())}
+                        </Text>
+                      </View>
+                    </If>
+                  </If>
+                }
               >
-                <Text
-                  style={{
-                    ...captionTextStyle,
-                    fontSize: 10,
-                    lineHeight: 12,
-                    color: C.onAccent,
-                    fontVariant: ['tabular-nums'],
-                  }}
-                >
-                  {unreadCount() > 99 ? '99+' : String(unreadCount())}
-                </Text>
-              </View>
-            </If>
+                <SidebarStatusMark kind={() => 'blocked'} />
+              </If>
+            </View>
           </View>
         }
       >

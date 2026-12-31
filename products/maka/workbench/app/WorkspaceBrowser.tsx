@@ -93,9 +93,6 @@ import { allocateSidebarSectionHeights, canHandOff } from './bakaWorkbenchCore';
 import { createSidebarWorkSection } from './BakaTaskBoard';
 import { SidebarFoldRow, SidebarSectionChevron } from './SidebarFoldRow';
 import {
-  assignIdentityColors,
-  identityColor,
-  type IdentityColors,
   SIDEBAR_MARK_GAP,
   SIDEBAR_MARK_SLOT,
   SidebarStatusMark,
@@ -381,15 +378,10 @@ function ConversationSortSelect() {
   );
 }
 
-function GroupFolder(props: { open: boolean; color: string | null }) {
+function GroupFolder(props: { open: boolean }) {
   return (
     <View style={{ width: SIDEBAR_MARK_SLOT, alignItems: 'center', flexShrink: 0 }}>
-      <Icon
-        name={props.open ? 'folderOpen' : 'folder'}
-        size={sidebarIconSize()}
-        color={props.color ?? C.muted}
-        filled={props.color !== null}
-      />
+      <Icon name={props.open ? 'folderOpen' : 'folder'} size={sidebarIconSize()} color={C.muted} />
     </View>
   );
 }
@@ -1060,10 +1052,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     }
     return map;
   });
-  const groupColors = computed((known?: IdentityColors) =>
-    assignIdentityColors([...groupsById().keys()], known),
-  );
-  const groupColor = (key: string) => identityColor(groupColors(), key);
   const sessionKind = (id: string): SidebarStatusKind | null => {
     const entry = entriesByKey().get(id);
     const session = entry?.session ?? sessionsById().get(id);
@@ -1077,11 +1065,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   /** The most pressing thing folded groups hold. */
   const foldedKind = (...folded: UnifiedSidebarGroup[]): SidebarStatusKind | null => {
     const kinds = new Set(folded.flatMap((group) => group.sessions.map(sessionKind)));
-    return (['blocked', 'unread', 'working'] as const).find((kind) => kinds.has(kind)) ?? null;
+    return (['blocked', 'working', 'unread'] as const).find((kind) => kinds.has(kind)) ?? null;
   };
-  /** A folder takes its color only while something goes on inside. */
-  const liveColor = (group: UnifiedSidebarGroup): string | null =>
-    group.sessions.some((id) => sessionKind(id) !== null) ? groupColor(group.key) : null;
   const groupCreationCache = createSessionGroupCreationCache();
   cleanup(() => groupCreationCache.clear());
   const hostForRoot = async (targetRootId: string | null): Promise<Host> => {
@@ -1472,6 +1457,21 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       ? []
       : rowIds().flatMap((id, index) => (id.startsWith('group:') ? [index] : [])),
   );
+  /** The group whose name stays at the top while it covers rows of its own. */
+  const coveringGroup = signal<string | null>(null);
+  const findCoveringGroup = (visible: readonly { index: number }[]) => {
+    const ids = rowIds();
+    const first = Math.min(
+      ...visible.map((row) => row.index).filter((index) => !ids[index]?.startsWith('group:')),
+    );
+    const above = Number.isFinite(first) ? ids.slice(0, first) : [];
+    const covered = above.at(-1);
+    coveringGroup.set(
+      covered === undefined || covered.startsWith('group:') || covered.startsWith('gap:')
+        ? null
+        : (above.findLast((id) => id.startsWith('group:')) ?? null),
+    );
+  };
   const toggleGroup = (key: string) => {
     animateDisclosure();
     const next = new Set(collapsed());
@@ -2405,6 +2405,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 }}
                 each={rowIds()}
                 stickyHeaderIndices={stickyGroups()}
+                viewabilityConfig={{
+                  itemVisibleThreshold: 1,
+                  viewportInset: { top: navigationRowHeight() },
+                }}
+                onViewableItemsChange={({ viewableItems }) => findCoveringGroup(viewableItems)}
                 fadingEdgeLength={platform.idiom === 'terminal' ? undefined : { end: 24 }}
                 header={platform.idiom === 'terminal' ? chatsHeader : undefined}
                 footer={() => (
@@ -2682,6 +2687,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     });
                     const showCreateAction = () =>
                       isTouchIdiom() || groupHovered() || groupFocusedWithin() || createMenuOpen();
+                    // The status gives way to the button that comes up in its place.
+                    const createCovers = () => canCreate() && showCreateAction();
+                    const markShown = () => isTouchIdiom() || !createCovers();
                     const duplicateParent = () =>
                       projectRow() &&
                       computerPlacement() === 'none' &&
@@ -2730,7 +2738,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             alignItems: 'stretch',
                             justifyContent: 'center',
                             gap: 1,
-                            paddingHorizontal: 8,
+                            paddingStart: 8,
+                            paddingEnd: createCovers()
+                              ? Math.max(32, sidebarActionStyle().width)
+                              : 8,
                             borderRadius: radius(CONTROL_RADIUS),
                           }}
                           surface="subtle"
@@ -2744,7 +2755,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             }}
                           >
                             <If when={projectRow()}>
-                              <GroupFolder open={open()} color={liveColor(group())} />
+                              <GroupFolder open={open()} />
                             </If>
                             <Text
                               role={pinned ? 'header' : undefined}
@@ -2753,7 +2764,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   ? {
                                       ...sidebarLabelStyle,
                                       fontWeight: fontWeights.medium,
-                                      color: liveColor(group()) || open() ? C.text : C.secondary,
+                                      color: foldedKind(group()) || open() ? C.text : C.secondary,
                                     }
                                   : sectionHeaderTextStyle(),
                                 { ...singleLineText, flexShrink: 1, minWidth: 0 },
@@ -2769,14 +2780,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             <If when={!projectRow() && !open()}>
                               <Icon name="right" size={12} color={C.muted} />
                             </If>
-                            <If when={!open() ? foldedKind(group()) : null}>
+                            <If when={!open() && markShown() ? foldedKind(group()) : null}>
                               {(kind) => (
-                                <SidebarStatusMark
-                                  kind={kind}
-                                  color={() => groupColor(group().key)}
-                                  visible={browserVisible}
-                                  size={14}
-                                />
+                                <>
+                                  <View style={{ flex: 1 }} />
+                                  <SidebarStatusMark kind={kind} visible={browserVisible} />
+                                </>
                               )}
                             </If>
                           </View>
@@ -2815,57 +2824,21 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           </If>
                         </Button>
                         <If when={canCreate()}>
-                          <If
-                            when={connectedCheckouts().length > 1 && props.fleet !== undefined}
-                            else={
-                              <Button
-                                accessibilityLabel={tr('New conversation in {name}', {
-                                  name: group().name,
-                                })}
-                                tooltip={textTooltip(() =>
-                                  tr('New conversation in {name}', { name: group().name }),
-                                )}
-                                disabled={props.switching()}
-                                onPress={() => {
-                                  const localWs = workspace();
-                                  if (localWs) {
-                                    inputAction(createWorkspace, {
-                                      workspace: localWs,
-                                      origin: props.selected(),
-                                      label: group().project?.path ?? group().name,
-                                    })();
-                                    return;
-                                  }
-                                  const remoteCheckout = connectedCheckouts()[0];
-                                  if (remoteCheckout) {
-                                    props.fleet?.newConversationOn(
-                                      remoteCheckout.rootId,
-                                      remoteCheckout,
-                                    );
-                                  }
-                                }}
-                                style={{
-                                  ...sidebarActionStyle(),
-                                  opacity: showCreateAction() ? 1 : 0,
-                                  transitionProperty: 'opacity',
-                                  transitionDuration: reduceMotion() ? 0 : 120,
-                                  transitionTimingFunction: 'ease-out',
-                                }}
-                                surface="subtle"
-                                focusStyle={quietFocusStyle()}
-                                disabledStyle={controlDisabledStyle}
-                              >
-                                <Icon name="squarePen" size={14} color={C.muted} />
-                              </Button>
-                            }
+                          <View
+                            style={[
+                              {
+                                position: 'absolute',
+                                end: isTouchIdiom() ? 0 : 3,
+                                top: 0,
+                                bottom: 0,
+                                justifyContent: 'center',
+                              },
+                              { pointerEvents: showCreateAction() ? 'box-none' : 'none' },
+                            ]}
                           >
-                            <Menu
-                              offset={4}
-                              margin={8}
-                              align="end"
-                              popupStyle={floatingStyle()}
-                              onOpenChange={({ open: menuOpen }) => createMenuOpen.set(menuOpen)}
-                              trigger={
+                            <If
+                              when={connectedCheckouts().length > 1 && props.fleet !== undefined}
+                              else={
                                 <Button
                                   accessibilityLabel={tr('New conversation in {name}', {
                                     name: group().name,
@@ -2874,6 +2847,24 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                     tr('New conversation in {name}', { name: group().name }),
                                   )}
                                   disabled={props.switching()}
+                                  onPress={() => {
+                                    const localWs = workspace();
+                                    if (localWs) {
+                                      inputAction(createWorkspace, {
+                                        workspace: localWs,
+                                        origin: props.selected(),
+                                        label: group().project?.path ?? group().name,
+                                      })();
+                                      return;
+                                    }
+                                    const remoteCheckout = connectedCheckouts()[0];
+                                    if (remoteCheckout) {
+                                      props.fleet?.newConversationOn(
+                                        remoteCheckout.rootId,
+                                        remoteCheckout,
+                                      );
+                                    }
+                                  }}
                                   style={{
                                     ...sidebarActionStyle(),
                                     opacity: showCreateAction() ? 1 : 0,
@@ -2889,70 +2880,103 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                 </Button>
                               }
                             >
-                              <Each
-                                of={connectedCheckouts()}
-                                key={(item) => `${item.rootId}:${item.path}`}
+                              <Menu
+                                offset={4}
+                                margin={8}
+                                align="end"
+                                popupStyle={floatingStyle()}
+                                onOpenChange={({ open: menuOpen }) => createMenuOpen.set(menuOpen)}
+                                trigger={
+                                  <Button
+                                    accessibilityLabel={tr('New conversation in {name}', {
+                                      name: group().name,
+                                    })}
+                                    tooltip={textTooltip(() =>
+                                      tr('New conversation in {name}', { name: group().name }),
+                                    )}
+                                    disabled={props.switching()}
+                                    style={{
+                                      ...sidebarActionStyle(),
+                                      opacity: showCreateAction() ? 1 : 0,
+                                      transitionProperty: 'opacity',
+                                      transitionDuration: reduceMotion() ? 0 : 120,
+                                      transitionTimingFunction: 'ease-out',
+                                    }}
+                                    surface="subtle"
+                                    focusStyle={quietFocusStyle()}
+                                    disabledStyle={controlDisabledStyle}
+                                  >
+                                    <Icon name="squarePen" size={14} color={C.muted} />
+                                  </Button>
+                                }
                               >
-                                {(checkout) => {
-                                  const root = () =>
-                                    props.fleet
-                                      ?.roots()
-                                      .find((r) => r.rootId === checkout().rootId);
-                                  const label = () => {
-                                    const base =
-                                      root()?.kind === 'local'
-                                        ? tr('This computer')
-                                        : (root()?.name ?? checkout().rootId);
-                                    const sameRootCount = connectedCheckouts().filter(
-                                      (c) => c.rootId === checkout().rootId,
-                                    ).length;
-                                    if (sameRootCount <= 1) return base;
-                                    const segments = checkout().path.split(/[\\/]/).filter(Boolean);
-                                    const tail = segments.slice(-2).join('/') || checkout().path;
-                                    return `${base} · ${tail}`;
-                                  };
-                                  return (
-                                    <MenuItem
-                                      onSelect={() => {
-                                        if (
-                                          checkout().rootId === props.fleet?.localRootId &&
-                                          workspace()
-                                        ) {
-                                          inputAction(createWorkspace, {
-                                            workspace: workspace()!,
-                                            origin: props.selected(),
-                                            label: group().project?.path ?? group().name,
-                                          })();
-                                        } else {
-                                          props.fleet?.newConversationOn(
-                                            checkout().rootId,
-                                            checkout(),
-                                          );
-                                        }
-                                      }}
-                                      style={menuRowStyle()}
-                                      hoverStyle={menuRowHoverStyle()}
-                                    >
-                                      <Icon
-                                        name={
-                                          root()?.kind === 'wsl'
-                                            ? 'terminal'
-                                            : root()?.kind === 'remote'
-                                              ? 'globe'
-                                              : 'app'
-                                        }
-                                        size={14}
-                                        color={C.secondary}
-                                      />
-                                      <Text style={{ fontSize: fontSizes.body, color: C.text }}>
-                                        {label()}
-                                      </Text>
-                                    </MenuItem>
-                                  );
-                                }}
-                              </Each>
-                            </Menu>
-                          </If>
+                                <Each
+                                  of={connectedCheckouts()}
+                                  key={(item) => `${item.rootId}:${item.path}`}
+                                >
+                                  {(checkout) => {
+                                    const root = () =>
+                                      props.fleet
+                                        ?.roots()
+                                        .find((r) => r.rootId === checkout().rootId);
+                                    const label = () => {
+                                      const base =
+                                        root()?.kind === 'local'
+                                          ? tr('This computer')
+                                          : (root()?.name ?? checkout().rootId);
+                                      const sameRootCount = connectedCheckouts().filter(
+                                        (c) => c.rootId === checkout().rootId,
+                                      ).length;
+                                      if (sameRootCount <= 1) return base;
+                                      const segments = checkout()
+                                        .path.split(/[\\/]/)
+                                        .filter(Boolean);
+                                      const tail = segments.slice(-2).join('/') || checkout().path;
+                                      return `${base} · ${tail}`;
+                                    };
+                                    return (
+                                      <MenuItem
+                                        onSelect={() => {
+                                          if (
+                                            checkout().rootId === props.fleet?.localRootId &&
+                                            workspace()
+                                          ) {
+                                            inputAction(createWorkspace, {
+                                              workspace: workspace()!,
+                                              origin: props.selected(),
+                                              label: group().project?.path ?? group().name,
+                                            })();
+                                          } else {
+                                            props.fleet?.newConversationOn(
+                                              checkout().rootId,
+                                              checkout(),
+                                            );
+                                          }
+                                        }}
+                                        style={menuRowStyle()}
+                                        hoverStyle={menuRowHoverStyle()}
+                                      >
+                                        <Icon
+                                          name={
+                                            root()?.kind === 'wsl'
+                                              ? 'terminal'
+                                              : root()?.kind === 'remote'
+                                                ? 'globe'
+                                                : 'app'
+                                          }
+                                          size={14}
+                                          color={C.secondary}
+                                        />
+                                        <Text style={{ fontSize: fontSizes.body, color: C.text }}>
+                                          {label()}
+                                        </Text>
+                                      </MenuItem>
+                                    );
+                                  }}
+                                </Each>
+                              </Menu>
+                            </If>
+                          </View>
                         </If>
                       </View>
                     );
@@ -3048,6 +3072,22 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           : undefined
                       }
                     >
+                      <If when={platform.idiom !== 'terminal' && key().startsWith('group:')}>
+                        <View
+                          style={{
+                            position: 'absolute',
+                            start: 0,
+                            end: 0,
+                            top: '100%',
+                            height: 18,
+                            backgroundImage: `linear-gradient(180deg, ${C.chrome}, ${C.chrome}00)`,
+                            opacity: coveringGroup() === key() ? 1 : 0,
+                            transitionProperty: 'opacity',
+                            transitionDuration: reduceMotion() ? 0 : 120,
+                            pointerEvents: 'none',
+                          }}
+                        />
+                      </If>
                       <If when={rowKind() === 'gap'}>
                         <View style={{ height: sidebarGroupGap, pointerEvents: 'none' }} />
                       </If>
@@ -3352,11 +3392,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   </If>
                                   <If when={!open() ? foldedKind(group()) : null}>
                                     {(kind) => (
-                                      <SidebarStatusMark
-                                        kind={kind}
-                                        visible={browserVisible}
-                                        size={14}
-                                      />
+                                      <>
+                                        <View style={{ flex: 1 }} />
+                                        <SidebarStatusMark kind={kind} visible={browserVisible} />
+                                      </>
                                     )}
                                   </If>
                                 </Button>
@@ -3476,7 +3515,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   surface="subtle"
                                   focusStyle={quietFocusStyle()}
                                 >
-                                  <GroupFolder open={open()} color={liveColor(group())} />
+                                  <GroupFolder open={open()} />
                                   <Text
                                     style={[
                                       {
@@ -3493,12 +3532,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   </Text>
                                   <If when={!open() ? foldedKind(group()) : null}>
                                     {(kind) => (
-                                      <SidebarStatusMark
-                                        kind={kind}
-                                        color={() => groupColor(group().key)}
-                                        visible={browserVisible}
-                                        size={14}
-                                      />
+                                      <SidebarStatusMark kind={kind} visible={browserVisible} />
                                     )}
                                   </If>
                                 </Button>
@@ -3574,8 +3608,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             if (target.session.id === key()) openActions(target);
                           };
                           // On the desktop the More button sits inside the row and shows on
-                          // the selected row, while the pointer is on the row, while keyboard
-                          // focus is inside the row, or while its menu is open.
+                          // the selected row without a status, while the pointer is on the row,
+                          // while keyboard focus is inside the row, or while its menu is open.
                           const hovered = signal(false);
                           const focusedWithin = signal(false);
                           const menuOpen = signal(false);
@@ -3816,7 +3850,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               hovered() ||
                               focusedWithin() ||
                               menuOpen() ||
-                              highlightedId() === key() ||
+                              (highlightedId() === key() && kind() === null) ||
                               actions()?.session.id === key() ||
                               (isRemote() &&
                                 remoteActions()?.ref.rootId === entry()?.ref.rootId &&
@@ -4019,26 +4053,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                       ]}
                                     >
                                       <If when={platform.idiom !== 'terminal'}>
-                                        <View
-                                          style={{
-                                            width: SIDEBAR_MARK_SLOT,
-                                            alignItems: 'center',
-                                            flexShrink: 0,
-                                          }}
-                                        >
-                                          <If when={kind()}>
-                                            {(shape) => (
-                                              <SidebarStatusMark
-                                                testID={`sidebar-session-status-${key()}`}
-                                                kind={shape}
-                                                color={() =>
-                                                  groupColor(enclosingGroup()?.key ?? '')
-                                                }
-                                                visible={browserVisible}
-                                              />
-                                            )}
-                                          </If>
-                                        </View>
+                                        <View style={{ width: SIDEBAR_MARK_SLOT, flexShrink: 0 }} />
                                       </If>
                                       <Text
                                         style={[
@@ -4074,6 +4089,21 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                       </Text>
                                       <If when={platform.idiom !== 'terminal' && branch()}>
                                         <Icon name="fork" size={12} color={C.muted} />
+                                      </If>
+                                      <If
+                                        when={
+                                          platform.idiom !== 'terminal' && !actionsShown()
+                                            ? kind()
+                                            : null
+                                        }
+                                      >
+                                        {(shape) => (
+                                          <SidebarStatusMark
+                                            testID={`sidebar-session-status-${key()}`}
+                                            kind={shape}
+                                            visible={browserVisible}
+                                          />
+                                        )}
                                       </If>
                                       <If
                                         when={platform.idiom === 'terminal' && session()?.hasUnread}
