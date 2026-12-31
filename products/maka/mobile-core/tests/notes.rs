@@ -298,8 +298,14 @@ fn chat_note_link_not_found_offers_view_all_notes() {
     assert!(!app.shows("Previous page"));
     assert!(!app.shows("Next page"));
     let reqs: Vec<_> = rx.try_iter().collect();
-    assert!(reqs.iter().any(|r| r["method"] == "read" && r["input"]["id"] == "missing.md"));
-    assert!(reqs.iter().any(|r| r["method"] == "search" && r["rootId"] == "studio"));
+    assert!(
+        reqs.iter()
+            .any(|r| r["method"] == "read" && r["input"]["id"] == "missing.md")
+    );
+    assert!(
+        reqs.iter()
+            .any(|r| r["method"] == "search" && r["rootId"] == "studio")
+    );
     assert!(reqs.iter().all(|r| r["method"] != "readAssetChunk"));
 }
 
@@ -389,17 +395,26 @@ fn notes_reader_follows_links_and_loads_long_note_outline_without_asset_fetches(
     app.wait_for("Long spec").unwrap();
     assert!(!app.screen().texts().join(" ").contains("SECRET_SNIPPET"));
     app.press("Long spec").unwrap();
-    app.wait_for("This note is long; showing by section.").unwrap();
+    app.wait_for("This note is long; showing by section.")
+        .unwrap();
     app.wait_for("text:Target").unwrap();
     assert!(app.screen().opened_urls().is_empty());
     app.press("text:Target").unwrap();
     app.wait_for("Arrived via internal link.").unwrap();
     assert!(app.screen().opened_urls().is_empty());
     let reqs: Vec<_> = rx.try_iter().collect();
-    assert!(reqs.iter().any(|r| r["method"] == "read" && r["input"]["mode"] == "outline"));
-    assert!(reqs.iter().any(|r| r["method"] == "read" && r["input"]["startLine"] == 1));
-    assert!(reqs.iter().any(|r| r["method"] == "read" && r["input"]["id"] == "target.md"));
+    assert!(
+        reqs.iter()
+            .any(|r| r["method"] == "read" && r["input"]["mode"] == "outline")
+    );
+    assert!(
+        reqs.iter()
+            .any(|r| r["method"] == "read" && r["input"]["startLine"] == 1)
+    );
+    assert!(
+        reqs.iter()
+            .any(|r| r["method"] == "read" && r["input"]["id"] == "target.md")
+    );
     assert!(reqs.iter().all(|r| r["method"] != "readAssetChunk"));
     assert!(reqs.iter().all(|r| r["method"] != "backlinks"));
 }
-
