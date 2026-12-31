@@ -1068,7 +1068,7 @@ function MainTabShell() {
               name: 'notes',
               rootId: request.main.rootId,
               noteId,
-              backLabel: request.main.session.title,
+              backLabel: tr('Side Question'),
             })
           }
           pendingSide={{
@@ -1159,7 +1159,7 @@ function MainTabShell() {
               name: 'notes',
               rootId: route.item.rootId,
               noteId,
-              backLabel: route.item.session.title,
+              backLabel: tr('Chat'),
             })
           }
           active={() => activeTab() === tab && nav.routes().at(-1) === route}

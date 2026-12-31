@@ -73,7 +73,7 @@ export function NotesScreen(props: {
     timer = setTimeout(() => request.set({ query, offset: 0 }), query ? 300 : 0);
   };
   const back = () =>
-    props.backLabel ?? (target.noteId ? tr('Notes') : hostById(target.rootId)?.hostName);
+    props.backLabel?.trim() || (target.noteId ? tr('Notes') : hostById(target.rootId)?.hostName);
   return (
     <NavPage
       title={tr('Notes')}

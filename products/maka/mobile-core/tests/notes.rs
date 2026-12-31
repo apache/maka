@@ -20,6 +20,7 @@
 #![cfg(all(not(target_os = "ios"), not(target_os = "android")))]
 
 use maka_mobile_core::engine_config;
+use nsh_core::platform::{Idiom, Os};
 use nsh_engine::HostChannel;
 use nsh_testing::Headless;
 use serde_json::{Value, json};
@@ -139,6 +140,12 @@ fn reads_notes_on_the_selected_connection_and_only_fetches_images_on_request() {
 
 #[test]
 fn chat_note_link_opens_the_reader_without_handling_the_uri_to_the_os() {
+    for os in [Os::Ios, Os::Android, Os::Windows] {
+        assert_chat_note_link(os);
+    }
+}
+
+fn assert_chat_note_link(os: Os) {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let channel = HostChannel::new();
     let mut connected = snapshot(1);
@@ -147,7 +154,7 @@ fn chat_note_link_opens_the_reader_without_handling_the_uri_to_the_os() {
         call.reply(Ok(connected.clone()))
     });
     let session = json!({
-        "id":"chat-1", "title":"iOS checklist chat", "kind":"agent", "activity":"idle",
+        "id":"chat-1", "title":"", "kind":"agent", "activity":"idle",
         "parentSessionId":null, "branch":null, "labels":[],
         "dataSource":{"stateDomain":"test","deployment":"test","namespace":[]},
         "permissions":{"access":"read_only","requestPermissions":false},
@@ -192,6 +199,10 @@ fn chat_note_link_opens_the_reader_without_handling_the_uri_to_the_os() {
     });
     let mut config = engine_config(channel, runtime.handle().clone());
     config.environment.tab_bar = false;
+    config.environment.os = os;
+    if os == Os::Windows {
+        config.environment.idiom = Idiom::Desktop;
+    }
     config.pinned.languages = nsh_core::platform::Languages::parse(["en"]);
     let mut app = Headless::start(config).unwrap();
     app.wait_for("role:button[Settings]").unwrap();
@@ -199,6 +210,9 @@ fn chat_note_link_opens_the_reader_without_handling_the_uri_to_the_os() {
     app.wait_for("text:iOS 清单").unwrap();
     app.press("text:iOS 清单").unwrap();
     app.wait_for("Opened from chat.").unwrap();
+    if os == Os::Windows {
+        app.wait_for("role:button[Chat]").unwrap();
+    }
     let read = read_rx.recv_timeout(Duration::from_secs(1)).unwrap();
     assert_eq!(read["rootId"], "studio");
     assert_eq!(read["generation"], 1);

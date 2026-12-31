@@ -158,6 +158,7 @@ export const suites = {
           'scripts/rust/package-android.mjs',
           'plugins/agent/conversations/navigationTriggers.ts',
           'plugins/agent/composer/ui/composerCompletionSyntax.ts',
+          'plugins/application/notes/ui/noteLinks.ts',
           'plugins/shared/MirrorBrowser.tsx',
           'plugins/shared/ServerEnrollmentForm.tsx',
           'plugins/shared/makaServer.ts',
