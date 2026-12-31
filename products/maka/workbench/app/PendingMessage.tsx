@@ -17,27 +17,30 @@
  * under the License.
  */
 
-import { inputAction, platform, Text, View } from 'nsh';
+import { inputAction, Text, View } from 'nsh';
 import type {
   ComposerSendStatus,
   ComposerSession,
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
+import { appearance } from './appearance';
 import { MessageQuotes } from './MessageQuotes';
 import { Icon } from './Icon';
 import { AgentLoader } from './Loading';
 import { tr } from './locale';
 import {
   Button,
-  C,
-  captionTextStyle,
-  controlStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  readingTextStyle,
-  textTooltip,
-  radius,
+  FONT_SIZES,
   PILL,
-} from './ui';
+  resolveControlStyle,
+  resolveFocusRingStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadingTextStyle,
+  resolveThemeNominalRadius,
+  Tooltip,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
 
 export function PendingMessage(props: {
   session: Pick<
@@ -46,7 +49,36 @@ export function PendingMessage(props: {
   >;
   message: ComposerSendStatus;
 }) {
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
   const session = props.session;
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const warningFg = () => {
+    const t = theme();
+    return resolveReadableToneAcross(
+      t.colors.warning,
+      [t.surfaces.panel.background, t.surfaces.group.background],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
+  const accentActionFg = () => {
+    const t = theme();
+    const panelBg = t.surfaces.panel.background;
+    const groupBg = t.surfaces.group.background;
+    return resolveReadableToneAcross(
+      t.colors.accentText,
+      [
+        panelBg,
+        resolveOpaqueLayer(t.surfaces.panel.states.hover, panelBg),
+        groupBg,
+        resolveOpaqueLayer(t.surfaces.group.states.hover, groupBg),
+      ],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
   const canEditInComposer = () =>
     props.message.retryable &&
     (props.message.text !== '' ||
@@ -55,15 +87,20 @@ export function PendingMessage(props: {
   return (
     <View
       style={{
-        padding: platform.idiom === 'terminal' ? 16 : 12,
-        gap: platform.idiom === 'terminal' ? 8 : 6,
+        padding: theme().terminal ? 16 : 12,
+        gap: theme().terminal ? 8 : 6,
       }}
     >
       <MessageQuotes quotes={() => props.message.quotes ?? []} />
       <If when={props.message.text !== ''}>
         <Text
           style={[
-            { ...readingTextStyle(), color: C.text },
+            {
+              ...resolveReadingTextStyle(theme(), {
+                chatLineSpacing: appearance.chatLineSpacing(),
+              }),
+              color: theme().colors.text,
+            },
             { numberOfLines: 4, userSelect: 'text' },
           ]}
         >
@@ -73,7 +110,7 @@ export function PendingMessage(props: {
       <If when={props.message.attachments.length > 0}>
         <Text
           style={[
-            { ...captionTextStyle, color: C.secondary },
+            { ...captionStyle(), color: theme().colors.secondary },
             { numberOfLines: 2, userSelect: 'text' },
           ]}
         >
@@ -88,71 +125,80 @@ export function PendingMessage(props: {
           <AgentLoader
             state={() => 'waiting'}
             size={14}
-            surface={() => C.card}
-            color={() => C.muted}
+            surface={() => theme().surfaces.group.background}
+            color={() => theme().colors.muted}
             nudgeY={0}
           />
         </If>
         <Text
           style={{
-            ...captionTextStyle,
+            ...captionStyle(),
             flex: 1,
             minWidth: 160,
             color:
               props.message.state === 'failed' || props.message.state === 'unknown'
-                ? C.warning
-                : C.muted,
+                ? warningFg()
+                : theme().colors.muted,
           }}
         >
           {props.message.detail}
         </Text>
         <If when={canEditInComposer()}>
           <Button
+            emphasis="quiet"
             accessibilityLabel={tr('Edit message in composer')}
             onPress={inputAction(session.editSend, props.message.id)}
-            style={controlStyle()}
-            focusStyle={quietFocusStyle()}
+            style={resolveControlStyle(theme(), { touch: shared.isTouchIdiom() })}
+            focusStyle={resolveFocusRingStyle(theme())}
           >
-            <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Edit in composer')}</Text>
+            <Text style={{ ...captionStyle(), color: theme().colors.text }}>
+              {tr('Edit in composer')}
+            </Text>
           </Button>
         </If>
         <If when={props.message.retryable}>
           <Button
+            emphasis="quiet"
             accessibilityLabel={tr('Retry message')}
             onPress={inputAction(session.retrySend, props.message.id)}
             disabled={!session.connected() || props.message.busy}
-            style={controlStyle()}
-            focusStyle={quietFocusStyle()}
+            style={resolveControlStyle(theme(), { touch: shared.isTouchIdiom() })}
+            focusStyle={resolveFocusRingStyle(theme())}
           >
-            <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Retry')}</Text>
+            <Text style={{ ...captionStyle(), color: accentActionFg() }}>{tr('Retry')}</Text>
           </Button>
         </If>
         <If when={props.message.state === 'unknown'}>
           <Button
+            emphasis="quiet"
             accessibilityLabel={tr('Check message status')}
             onPress={inputAction(session.checkSend, props.message.id)}
             disabled={!session.connected() || props.message.busy}
-            style={controlStyle()}
-            focusStyle={quietFocusStyle()}
+            style={resolveControlStyle(theme(), { touch: shared.isTouchIdiom() })}
+            focusStyle={resolveFocusRingStyle(theme())}
           >
-            <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Check status')}</Text>
+            <Text style={{ ...captionStyle(), color: accentActionFg() }}>{tr('Check status')}</Text>
           </Button>
         </If>
         <If when={!props.message.busy}>
           <Button
+            emphasis="quiet"
             accessibilityLabel={tr('Dismiss message status')}
-            tooltip={textTooltip(() => tr('Dismiss message status'))}
+            tooltip={<Tooltip content={tr('Dismiss message status')} />}
             onPress={inputAction(session.dismissSend, props.message.id)}
             style={{
               width: 32,
               height: 32,
+              minHeight: 32,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               alignItems: 'center',
               justifyContent: 'center',
-              borderRadius: radius(PILL),
+              borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), PILL),
             }}
-            focusStyle={quietFocusStyle()}
+            focusStyle={resolveFocusRingStyle(theme())}
           >
-            <Icon name="close" color={C.muted} />
+            <Icon name="close" color={theme().colors.muted} />
           </Button>
         </If>
       </View>

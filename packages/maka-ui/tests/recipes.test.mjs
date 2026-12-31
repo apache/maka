@@ -40,7 +40,11 @@ import {
   resolveFocusRingStyle,
   resolveInteractiveTransition,
   resolveControlStyle,
+  resolveComposerFieldStyle,
+  resolveFieldBoxStyle,
   resolveMenuRowStyle,
+  resolveMenuSeparatorStyle,
+  resolveReadingTextStyle,
   resolveSegmentedThumbStyle,
   resolveSelectedRowStyle,
   resolveSheetStyle,
@@ -239,4 +243,42 @@ test('shared focus, disabled, transition, floating, menu-row, and thumb recipes 
   assert.equal(sheetTerm.backgroundColor, term.surfaces.sheet.background);
   assert.equal(sheetTerm.borderRadius, 0);
   assert.equal(sheetTerm.boxShadow, undefined);
+
+  // Wave 6 shared recipes: menu separator, field box, reading text, composer field
+  const sep = resolveMenuSeparatorStyle(gui);
+  assert.equal(sep.height, 1);
+  assert.equal(sep.backgroundColor, gui.colors.lineSoft);
+  assert.equal(sep.marginVertical, 4);
+  assert.equal(sep.marginHorizontal, 8);
+
+  const fieldGui = resolveFieldBoxStyle(gui);
+  assert.equal(fieldGui.borderWidth, gui.geometry.lineWidth);
+  assert.equal(fieldGui.borderColor, gui.colors.line);
+  assert.equal(fieldGui.backgroundColor, gui.colors.background);
+  assert.deepEqual(resolveFieldBoxStyle(term), {});
+
+  const readingStd = resolveReadingTextStyle(gui, { chatLineSpacing: 'standard' });
+  assert.equal(readingStd.fontSize, 14);
+  assert.equal(readingStd.lineHeight, 22.4);
+  assert.equal(readingStd.fontWeight, '400');
+  const readingCompact = resolveReadingTextStyle(gui, { chatLineSpacing: 'compact' });
+  assert.equal(readingCompact.lineHeight, 20);
+  const readingNoTrack = resolveReadingTextStyle(gui, {
+    chatLineSpacing: 'standard',
+    includeLetterSpacing: false,
+  });
+  assert.equal(readingNoTrack.letterSpacing, undefined);
+  const readingTerm = resolveReadingTextStyle(term);
+  assert.equal(readingTerm.fontSize, 14);
+  assert.equal(readingTerm.lineHeight, 16);
+
+  const compRest = resolveComposerFieldStyle(gui, { focused: false, standalone: true });
+  assert.equal(compRest.backgroundColor, gui.surfaces.sheet.background);
+  assert.equal(compRest.borderColor, gui.colors.lineSoft);
+  const compFocused = resolveComposerFieldStyle(gui, { focused: true, standalone: false });
+  assert.equal(compFocused.borderColor, gui.states.focusRing);
+  const compHcNested = resolveComposerFieldStyle(hc, { focused: false, standalone: false });
+  assert.equal(compHcNested.borderColor, 'transparent');
+  const compTerm = resolveComposerFieldStyle(term, { focused: false, standalone: true });
+  assert.equal(compTerm.boxShadow, undefined);
 });

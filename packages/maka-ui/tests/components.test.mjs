@@ -27,10 +27,13 @@ import {
   SURFACE_LEVELS,
   compositeOver,
   contrast,
+  darkBackground,
+  layeredColor,
   outerConcentricRadius,
   presetLooks,
   proportionalLineHeight,
   resolveTheme,
+  withAlpha,
 } from '@maka-agent/ui/tokens';
 import {
   BADGE_ANCHOR_OFFSETS,
@@ -40,12 +43,15 @@ import {
   resolveButtonRecipe,
   resolveCalloutRecipe,
   resolveListRowDangerRecipe,
+  resolveComposerFieldStyle,
   resolveMenuItemRecipe,
+  resolveOnSolidColor,
   resolveOpaqueLayer,
   resolvePillRecipe,
   resolveReadableToneAcross,
   resolveReadableToneForeground,
   resolveSegmentedRecipe,
+  resolveSelectedRowStyle,
   resolveSheetStyle,
   resolveStatusDotColor,
   resolveSurfaceStatusForeground,
@@ -1229,5 +1235,275 @@ test('PR 9 Wave 5 contrast matrix holds across all 36 themes + Paper Light dark 
         `${label}: NotesReviewBar Discard ${stateName} contrast below ${minText}`,
       );
     }
+  }
+});
+
+test('PR 10 Wave 6 contrast matrix holds across all 40 themes (36 built-in + 4 Paper Light dark sidebars)', () => {
+  const themes = [];
+  for (const [id, look] of Object.entries(presetLooks)) {
+    for (const appearance of ['light', 'dark']) {
+      for (const highContrast of [false, true]) {
+        themes.push({
+          label: `${id} ${appearance}${highContrast ? ' HC' : ''}`,
+          theme: resolveTheme({
+            look,
+            environment: { systemColorScheme: appearance, os: 'macos', idiom: 'desktop' },
+            accessibility: { highContrast },
+          }),
+        });
+      }
+    }
+  }
+  for (const sidebarHex of ['#101010', '#333333']) {
+    const customPaper = {
+      ...presetLooks.paper,
+      cssVars: {
+        ...presetLooks.paper.cssVars,
+        light: { ...presetLooks.paper.cssVars.light, card: sidebarHex },
+      },
+    };
+    for (const highContrast of [false, true]) {
+      themes.push({
+        label: `Paper Light dark-sidebar ${sidebarHex}${highContrast ? ' HC' : ''}`,
+        theme: resolveTheme({
+          look: customPaper,
+          environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+          accessibility: { highContrast },
+        }),
+      });
+    }
+  }
+  assert.equal(themes.length, 40);
+
+  for (const { label, theme } of themes) {
+    const minText = theme.highContrast ? 7.0 : 4.5;
+    const minUi = theme.highContrast ? 4.5 : 3.0;
+    const panelBg = theme.surfaces.panel.background;
+    const groupBg = theme.surfaces.group.background;
+    const sheetBg = theme.surfaces.sheet.background;
+    const inlineBg = theme.surfaces.inline.background;
+    const floatingBg = theme.surfaces.floating.background;
+    const modalBg = theme.surfaces.modal.background;
+
+    // 1. AnswerSources chip (secondary on raised + layered hover) & link (accentText on panel + hover)
+    const raisedHover = layeredColor(
+      theme.colors.raised,
+      theme.colors.text,
+      'hover',
+      theme.dark,
+      theme.highContrast,
+    );
+    const chipFg = resolveReadableToneAcross(
+      theme.colors.secondary,
+      [theme.colors.raised, raisedHover],
+      { dark: theme.dark, highContrast: theme.highContrast },
+    );
+    for (const bg of [theme.colors.raised, raisedHover]) {
+      assert.ok(contrast(chipFg, bg) >= minText, `${label}: AnswerSources chip below ${minText}`);
+    }
+    const panelHover = resolveOpaqueLayer(theme.surfaces.panel.states.hover, panelBg);
+    const linkFg = resolveReadableToneAcross(theme.colors.accentText, [panelBg, panelHover], {
+      dark: theme.dark,
+      highContrast: theme.highContrast,
+    });
+    for (const bg of [panelBg, panelHover]) {
+      assert.ok(contrast(linkFg, bg) >= minText, `${label}: AnswerSources link below ${minText}`);
+    }
+
+    // 2. PendingMessage warning status & Retry/Check accent actions across panel/group + hover
+    const groupHover = resolveOpaqueLayer(theme.surfaces.group.states.hover, groupBg);
+    const pendingWarn = resolveReadableToneAcross(theme.colors.warning, [panelBg, groupBg], {
+      dark: theme.dark,
+      highContrast: theme.highContrast,
+    });
+    for (const bg of [panelBg, groupBg]) {
+      assert.ok(
+        contrast(pendingWarn, bg) >= minText,
+        `${label}: PendingMessage warning below ${minText}`,
+      );
+    }
+    const pendingAccent = resolveReadableToneAcross(
+      theme.colors.accentText,
+      [panelBg, panelHover, groupBg, groupHover],
+      { dark: theme.dark, highContrast: theme.highContrast },
+    );
+    for (const bg of [panelBg, panelHover, groupBg, groupHover]) {
+      assert.ok(
+        contrast(pendingAccent, bg) >= minText,
+        `${label}: PendingMessage action below ${minText}`,
+      );
+    }
+
+    // 3. SkillMessage tinted skill token pill over panel & group
+    const pillTint = withAlpha(theme.colors.accent, 0.14);
+    const pillOnPanel = resolveOpaqueLayer(pillTint, panelBg);
+    const pillOnGroup = resolveOpaqueLayer(pillTint, groupBg);
+    const pillFg = resolveReadableToneAcross(theme.colors.accentText, [pillOnPanel, pillOnGroup], {
+      dark: darkBackground(pillOnPanel),
+      highContrast: theme.highContrast,
+    });
+    for (const bg of [pillOnPanel, pillOnGroup]) {
+      assert.ok(
+        contrast(pillFg, bg) >= minText,
+        `${label}: SkillMessage token pill below ${minText}`,
+      );
+    }
+
+    // 4. MessageSelectionBar & ChoiceIndicator checkbox check glyph on solved solid accent + composer field bar text
+    const checkColors = resolveOnSolidColor(theme.colors.accent, theme);
+    assert.ok(
+      contrast(checkColors.foreground, checkColors.fill) >= minText,
+      `${label}: MessageSelectCheckbox check icon contrast below ${minText}`,
+    );
+    const selectionBarField = resolveComposerFieldStyle(theme, {
+      focused: false,
+      standalone: true,
+    });
+    assert.ok(
+      contrast(theme.colors.text, selectionBarField.backgroundColor) >= minText,
+      `${label}: MessageSelectionBar count text contrast below ${minText}`,
+    );
+
+    // 5. SideQuestionCard: SideCardFrame uses surfaces.group (immune to Paper Light #101010 dark sidebar)
+    assert.ok(
+      contrast(theme.colors.text, groupBg) >= minText,
+      `${label}: SideCardFrame text on surfaces.group below ${minText}`,
+    );
+    assert.ok(
+      contrast(theme.colors.secondary, groupBg) >= minText,
+      `${label}: SideCardFrame secondary on surfaces.group below ${minText}`,
+    );
+    const sideCardDanger = resolveSurfaceStatusForeground(theme, 'group', 'danger');
+    assert.ok(
+      contrast(sideCardDanger, groupBg) >= minText,
+      `${label}: SideAskCard danger on surfaces.group below ${minText}`,
+    );
+
+    // 5b. SideNotes row (selected/hover/press) arrow, secondary title, waiting status, and unread dot
+    const panelSelected = resolveOpaqueLayer(
+      resolveSelectedRowStyle(theme, 'panel').backgroundColor,
+      panelBg,
+    );
+    const panelPress = resolveOpaqueLayer(theme.states.press, panelBg);
+    const sideRowBgs = [panelBg, panelSelected, panelHover, panelPress];
+    for (const [roleName, base] of [
+      ['arrow', theme.colors.accentText],
+      ['secondary', theme.colors.secondary],
+      ['waiting', theme.colors.warning],
+    ]) {
+      const solved = resolveReadableToneAcross(base, sideRowBgs, {
+        dark: theme.dark,
+        highContrast: theme.highContrast,
+      });
+      for (const bg of sideRowBgs) {
+        assert.ok(
+          contrast(solved, bg) >= minText,
+          `${label}: SideNotes ${roleName} contrast below ${minText}`,
+        );
+      }
+    }
+    const unreadDot = resolveStatusDotColor(theme, 'accent', 'panel');
+    assert.ok(
+      contrast(unreadDot, panelBg) >= minUi,
+      `${label}: SideNotes unread dot contrast below ${minUi}`,
+    );
+
+    // 6. MemoryToolCard, RuntimeSnapshotToolCard, Checklist, ToolSource status & show-more pills
+    const inlineHover = layeredColor(
+      inlineBg,
+      theme.colors.text,
+      'hover',
+      theme.dark,
+      theme.highContrast,
+    );
+    const inlinePress = layeredColor(
+      inlineBg,
+      theme.colors.text,
+      'press',
+      theme.dark,
+      theme.highContrast,
+    );
+    const showMoreFg = resolveReadableToneAcross(
+      theme.colors.secondary,
+      [inlineBg, inlineHover, inlinePress],
+      { dark: theme.dark, highContrast: theme.highContrast },
+    );
+    for (const bg of [inlineBg, inlineHover, inlinePress]) {
+      assert.ok(
+        contrast(showMoreFg, bg) >= minText,
+        `${label}: MemoryToolCard pill below ${minText}`,
+      );
+    }
+    for (const tone of ['success', 'warning', 'danger']) {
+      const checklistFg = resolveReadableToneAcross(
+        theme.colors[tone],
+        [sheetBg, groupBg, floatingBg, panelBg],
+        { dark: theme.dark, highContrast: theme.highContrast },
+      );
+      for (const bg of [sheetBg, groupBg, floatingBg, panelBg]) {
+        assert.ok(
+          contrast(checklistFg, bg) >= minText,
+          `${label}: Checklist ${tone} contrast below ${minText}`,
+        );
+      }
+    }
+
+    // 7. MarkdownToc active & inactive rows on both panel and floating surfaces
+    for (const surface of ['panel', 'floating']) {
+      const s = theme.surfaces[surface];
+      const sHover = resolveOpaqueLayer(s.states.hover, s.background);
+      const sSelected = resolveOpaqueLayer(s.states.selected, s.background);
+      const activeFg = resolveReadableToneAcross(
+        s.foregrounds.text,
+        [s.background, sSelected, sHover],
+        {
+          dark: theme.dark,
+          highContrast: theme.highContrast,
+        },
+      );
+      const inactiveFg = resolveReadableToneAcross(s.foregrounds.muted, [s.background, sHover], {
+        dark: theme.dark,
+        highContrast: theme.highContrast,
+      });
+      for (const bg of [s.background, sSelected, sHover]) {
+        assert.ok(
+          contrast(activeFg, bg) >= minText,
+          `${label}: MarkdownToc active (${surface}) below ${minText}`,
+        );
+      }
+      for (const bg of [s.background, sHover]) {
+        assert.ok(
+          contrast(inactiveFg, bg) >= minText,
+          `${label}: MarkdownToc inactive (${surface}) below ${minText}`,
+        );
+      }
+    }
+
+    // 8. ForwardMessagesDialog modal danger, floating select check accent, and group plus icon
+    const modalDanger = resolveSurfaceStatusForeground(theme, 'modal', 'danger');
+    assert.ok(
+      contrast(modalDanger, modalBg) >= minText,
+      `${label}: ForwardMessagesDialog modal danger below ${minText}`,
+    );
+    const floatingHover = resolveOpaqueLayer(theme.surfaces.floating.states.hover, floatingBg);
+    const checkAccent = resolveReadableToneAcross(
+      theme.colors.accentText,
+      [floatingBg, floatingHover],
+      { dark: theme.dark, highContrast: theme.highContrast },
+    );
+    for (const bg of [floatingBg, floatingHover]) {
+      assert.ok(
+        contrast(checkAccent, bg) >= minText,
+        `${label}: ForwardMessagesDialog select check below ${minText}`,
+      );
+    }
+    const plusAccent = resolveReadableToneAcross(theme.colors.accentText, [groupBg], {
+      dark: theme.dark,
+      highContrast: theme.highContrast,
+    });
+    assert.ok(
+      contrast(plusAccent, groupBg) >= minText,
+      `${label}: ForwardMessagesDialog plus icon below ${minText}`,
+    );
   }
 });

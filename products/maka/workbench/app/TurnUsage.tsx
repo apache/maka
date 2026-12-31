@@ -35,16 +35,17 @@ import type {
 import { useHost } from './host';
 import {
   Button,
-  C,
-  captionTextStyle,
-  controlStyle,
-  fontSizes,
-  fontWeights,
-  lineWidth,
-  prettyTextClass,
-  quietFocusStyle,
-  radius,
-} from './ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  resolveControlStyle,
+  resolveFocusRingStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveSurfaceStatusForeground,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
 import { DialogClose, DialogHeader, ModalDialog } from './ModalDialog';
 
 type Reading =
@@ -248,10 +249,27 @@ export function TurnUsage(props: {
       ? withCoverage(`$${sum.value.toFixed(6)}`, sum.reported, requests.length)
       : tr('Unavailable');
   };
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const prettyTextClass = () => (theme().terminal ? undefined : 'text-pretty');
+  const retryFg = () => {
+    const t = theme();
+    const bg = t.surfaces.modal.background;
+    const hoverBg = resolveOpaqueLayer(t.surfaces.modal.states.hover, bg);
+    const pressBg = resolveOpaqueLayer(t.surfaces.modal.states.press, bg);
+    return resolveReadableToneAcross(t.colors.accentText, [bg, hoverBg, pressBg], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
   const metricValueStyle = () => ({
-    ...captionTextStyle,
-    color: C.text,
-    fontWeight: fontWeights.medium,
+    ...captionStyle(),
+    color: theme().colors.text,
+    fontWeight: FONT_WEIGHTS.medium,
     fontVariant: ['tabular-nums'] as ['tabular-nums'],
   });
   const renderMetricRow = (row: {
@@ -265,12 +283,14 @@ export function TurnUsage(props: {
         flexDirection: 'row',
         alignItems: 'center',
         justifyContent: 'space-between',
-        minHeight: platform.idiom === 'terminal' ? 16 : 34,
+        minHeight: theme().terminal ? 16 : 34,
         gap: 16,
-        ...(row.index() > 0 ? { borderTopWidth: lineWidth(), borderTopColor: C.lineSoft } : {}),
+        ...(row.index() > 0
+          ? { borderTopWidth: theme().geometry.lineWidth, borderTopColor: theme().colors.lineSoft }
+          : {}),
       }}
     >
-      <Text style={{ ...captionTextStyle, flex: 1, minWidth: 0, color: C.secondary }}>
+      <Text style={{ ...captionStyle(), flex: 1, minWidth: 0, color: theme().colors.secondary }}>
         {row.label()}
       </Text>
       <View style={{ flexShrink: 0, alignItems: 'flex-end' }}>
@@ -337,11 +357,11 @@ export function TurnUsage(props: {
           <If when={showReportedCard()}>
             <View
               style={{
-                backgroundColor: C.card,
-                borderRadius: radius(10),
-                borderWidth: lineWidth(),
-                borderColor: C.lineSoft,
-                paddingHorizontal: platform.idiom === 'terminal' ? 8 : 12,
+                backgroundColor: theme().surfaces.group.background,
+                borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), 10),
+                borderWidth: theme().geometry.lineWidth,
+                borderColor: theme().colors.lineSoft,
+                paddingHorizontal: theme().terminal ? 8 : 12,
               }}
             >
               <Each of={reportedRows()} key={(row) => row.key}>
@@ -357,33 +377,51 @@ export function TurnUsage(props: {
             </View>
           </If>
           <If when={!props.reported && reading().kind === 'loading'}>
-            <Text style={{ ...captionTextStyle, color: C.muted, fontVariant: ['tabular-nums'] }}>
+            <Text
+              style={{
+                ...captionStyle(),
+                color: theme().colors.muted,
+                fontVariant: ['tabular-nums'],
+              }}
+            >
               {tr('Reading original usage… {count} records checked', {
                 count: (reading() as Extract<Reading, { kind: 'loading' }>).checked,
               })}
             </Text>
           </If>
           <If when={reading().kind === 'failed'}>
-            <Text style={[{ ...captionTextStyle, color: C.danger }, { userSelect: 'text' }]}>
+            <Text
+              style={[
+                {
+                  ...captionStyle(),
+                  color: resolveSurfaceStatusForeground(theme(), 'modal', 'danger'),
+                },
+                { userSelect: 'text' },
+              ]}
+            >
               {reading().kind === 'failed'
                 ? renderText((reading() as Extract<Reading, { kind: 'failed' }>).message)
                 : ''}
             </Text>
             <Button
+              emphasis="quiet"
               accessibilityLabel={tr('Retry original turn usage')}
-              style={controlStyle()}
-              focusStyle={quietFocusStyle()}
+              style={resolveControlStyle(theme(), { touch: shared.isTouchIdiom() })}
+              focusStyle={resolveFocusRingStyle(theme())}
               onPress={inputAction(read, {
                 sessionId: props.sessionId,
                 turnId: props.turnId,
                 through,
               })}
             >
-              <Text style={{ color: C.accentText }}>{tr('Retry')}</Text>
+              <Text style={{ color: retryFg() }}>{tr('Retry')}</Text>
             </Button>
           </If>
           <If when={reading().kind === 'ready' && attempts().length === 0}>
-            <Text class={prettyTextClass} style={{ ...captionTextStyle, color: C.muted }}>
+            <Text
+              class={prettyTextClass()}
+              style={{ ...captionStyle(), color: theme().colors.muted }}
+            >
               {tr(
                 'No model usage is recorded for this turn in this conversation. Copied and imported history does not add model charges.',
               )}
@@ -392,9 +430,9 @@ export function TurnUsage(props: {
           <If when={reading().kind === 'ready' && attempts().length > 0}>
             <Text
               style={{
-                fontSize: fontSizes.small,
+                fontSize: FONT_SIZES.small,
                 lineHeight: 16,
-                color: C.muted,
+                color: theme().colors.muted,
                 fontVariant: ['tabular-nums'],
               }}
             >
@@ -404,11 +442,11 @@ export function TurnUsage(props: {
             </Text>
             <View
               style={{
-                backgroundColor: C.card,
-                borderRadius: radius(10),
-                borderWidth: lineWidth(),
-                borderColor: C.lineSoft,
-                paddingHorizontal: platform.idiom === 'terminal' ? 8 : 12,
+                backgroundColor: theme().surfaces.group.background,
+                borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), 10),
+                borderWidth: theme().geometry.lineWidth,
+                borderColor: theme().colors.lineSoft,
+                paddingHorizontal: theme().terminal ? 8 : 12,
               }}
             >
               <If when={props.promptCache}>
@@ -445,8 +483,8 @@ export function TurnUsage(props: {
               })}
             </View>
             <Text
-              class={prettyTextClass}
-              style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}
+              class={prettyTextClass()}
+              style={{ fontSize: FONT_SIZES.caption, lineHeight: 16, color: theme().colors.muted }}
             >
               {tr('Auxiliary requests and tools are counted separately.')}
             </Text>

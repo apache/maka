@@ -21,21 +21,22 @@ import { computed, signal, Text, View } from 'nsh';
 import type { QuoteRef, HistoryQuote } from '../../../../packages/plugin-sdk/src/index.js';
 import { summarizeTextExcerpt } from './bakaTranscriptCore';
 import { ForwardedMessagesButton, type TranscriptLocation } from './ForwardedMessages';
+import { appearance } from './appearance';
 import { Icon } from './Icon';
 import {
   Button,
-  C,
-  chatBodyTextStyle,
-  captionTextStyle,
-  fontSizes,
-  isTouchIdiom,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  singleLineText,
-  textTooltip,
-} from './ui';
+  FONT_SIZES,
+  resolveFocusRingStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadingTextStyle,
+  resolveThemeNominalRadius,
+  Tooltip,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
+
+const singleLineText = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
 
 const noteOf = (quote: QuoteRef | HistoryQuote): { text: string; truncated: boolean } | null => {
   const note = quote.note;
@@ -49,6 +50,23 @@ export function MessageQuotes(props: {
   history?: () => TranscriptLocation | null;
   onJumpToQuote?(quote: QuoteRef | HistoryQuote): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
+  const chatBodyStyle = () =>
+    resolveReadingTextStyle(theme(), {
+      chatLineSpacing: appearance.chatLineSpacing(),
+      includeLetterSpacing: false,
+    });
+  const replyHoverFg = () => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    const hoverBg = resolveOpaqueLayer(t.states.hover, bg);
+    const pressBg = resolveOpaqueLayer(t.states.press, bg);
+    return resolveReadableToneAcross(t.colors.secondary, [bg, hoverBg, pressBg], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
   const label = (quote: QuoteRef | HistoryQuote) =>
     quote.label || ('source' in quote ? quote.source?.sessionName : undefined);
   return (
@@ -97,7 +115,12 @@ export function MessageQuotes(props: {
                     style={
                       card()
                         ? { gap: 4 }
-                        : { borderLeftWidth: 2, borderColor: C.line, paddingLeft: 12, gap: 4 }
+                        : {
+                            borderLeftWidth: 2,
+                            borderColor: theme().colors.line,
+                            paddingLeft: 12,
+                            gap: 4,
+                          }
                     }
                   >
                     <If when={card()}>
@@ -105,13 +128,19 @@ export function MessageQuotes(props: {
                     </If>
                     <If when={!card()}>
                       <If when={label(quote())}>
-                        <Text style={{ ...captionTextStyle, color: C.muted }}>
+                        <Text
+                          style={{
+                            fontSize: FONT_SIZES.secondary,
+                            lineHeight: theme().terminal ? 16 : 20,
+                            color: theme().colors.muted,
+                          }}
+                        >
                           {label(quote())}
                         </Text>
                       </If>
                       <Text
                         style={[
-                          { ...chatBodyTextStyle(), color: C.secondary },
+                          { ...chatBodyStyle(), color: theme().colors.secondary },
                           { userSelect: 'text' },
                           note() ? { numberOfLines: 3, textOverflow: 'ellipsis' } : undefined,
                         ]}
@@ -121,7 +150,10 @@ export function MessageQuotes(props: {
                     </If>
                     <If when={!card() && note() !== null}>
                       <Text
-                        style={[{ ...chatBodyTextStyle(), color: C.text }, { userSelect: 'text' }]}
+                        style={[
+                          { ...chatBodyStyle(), color: theme().colors.text },
+                          { userSelect: 'text' },
+                        ]}
                       >
                         {note()!.text}
                         {note()!.truncated ? '…' : ''}
@@ -133,7 +165,7 @@ export function MessageQuotes(props: {
                 <View
                   style={{
                     borderLeftWidth: 2,
-                    borderLeftColor: C.line,
+                    borderLeftColor: theme().colors.line,
                     paddingLeft: 8,
                     minWidth: 0,
                     maxWidth: '100%',
@@ -148,18 +180,18 @@ export function MessageQuotes(props: {
                           alignItems: 'center',
                           gap: 4,
                           minWidth: 0,
-                          minHeight: isTouchIdiom() ? 32 : 24,
+                          minHeight: shared.isTouchIdiom() ? 32 : 24,
                         }}
                       >
-                        <Icon name="reply" size={12} color={C.muted} />
+                        <Icon name="reply" size={12} color={theme().colors.muted} />
                         <Text
                           onTextLayout={onReplyTextLayout}
-                          tooltip={textTooltip(() => (replyClipped() ? replyText() : undefined))}
+                          tooltip={<Tooltip content={replyClipped() ? replyText() : undefined} />}
                           style={[
                             {
-                              fontSize: fontSizes.small,
+                              fontSize: FONT_SIZES.small,
                               lineHeight: 16,
-                              color: C.secondary,
+                              color: theme().colors.secondary,
                               flexShrink: 1,
                               minWidth: 0,
                             },
@@ -172,33 +204,35 @@ export function MessageQuotes(props: {
                     }
                   >
                     <Button
+                      emphasis="bare"
                       accessibilityLabel={replyText()}
-                      tooltip={textTooltip(() => (replyClipped() ? replyText() : undefined))}
+                      tooltip={<Tooltip content={replyClipped() ? replyText() : undefined} />}
                       onPress={() => props.onJumpToQuote?.(quote())}
                       style={{
                         flexDirection: 'row',
                         alignItems: 'center',
+                        justifyContent: 'flex-start',
                         gap: 4,
                         minWidth: 0,
                         maxWidth: '100%',
-                        minHeight: isTouchIdiom() ? 32 : 24,
+                        minHeight: shared.isTouchIdiom() ? 32 : 24,
                         paddingHorizontal: 4,
                         marginHorizontal: -4,
-                        paddingVertical: isTouchIdiom() ? 6 : 3,
-                        borderRadius: radius(4),
+                        paddingVertical: shared.isTouchIdiom() ? 6 : 3,
+                        borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), 4),
                       }}
-                      hoverStyle={quietHoverStyle()}
-                      activeStyle={quietActiveStyle()}
-                      focusStyle={quietFocusStyle()}
+                      hoverStyle={{ backgroundColor: theme().states.hover }}
+                      activeStyle={{ backgroundColor: theme().states.press }}
+                      focusStyle={resolveFocusRingStyle(theme())}
                     >
-                      <Icon name="reply" size={12} color={C.muted} />
+                      <Icon name="reply" size={12} color={theme().colors.muted} />
                       <Text
                         onTextLayout={onReplyTextLayout}
                         style={[
                           {
-                            fontSize: fontSizes.small,
+                            fontSize: FONT_SIZES.small,
                             lineHeight: 16,
-                            color: C.secondary,
+                            color: replyHoverFg(),
                             flexShrink: 1,
                             minWidth: 0,
                           },

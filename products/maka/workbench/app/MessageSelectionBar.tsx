@@ -37,20 +37,25 @@ import {
   type MessageExportSelectionState,
 } from './messageExportSelectionCore';
 import {
-  ActionButton,
   Button,
-  C,
-  captionTextStyle,
-  COMPOSER_CORNER,
-  composerColumnStyle,
-  composerFieldStyle,
-  controlDisabledStyle,
-  fontWeights,
-  interactiveTransition,
-  lineWidth,
-  quietFocusStyle,
-  radius,
-} from './ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  resolveComposerFieldStyle,
+  resolveDisabledStyle,
+  resolveFocusRingStyle,
+  resolveInteractiveTransition,
+  resolveOnSolidColor,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+
+const COMPOSER_CORNER = 18;
+const COMPOSER_COLUMN_STYLE = {
+  width: '100%',
+  maxWidth: 800,
+  alignSelf: 'center',
+  paddingHorizontal: 16,
+} as const;
 
 const EMPTY_SELECTED_IDS: ReadonlySet<string> = new Set();
 
@@ -239,7 +244,9 @@ export function MessageSelectCheckbox(props: {
   onToggle(): void;
   style?: ViewStyle;
 }) {
+  const theme = () => useResolvedTheme();
   const label = () => (props.selected() ? tr('Deselect message') : tr('Select message'));
+  const checkColors = () => resolveOnSolidColor(theme().colors.accent, theme());
   return (
     <>
       <View
@@ -256,36 +263,41 @@ export function MessageSelectCheckbox(props: {
           style={{
             width: 18,
             height: 18,
-            borderRadius: radius(5),
-            borderWidth: props.selected() ? 0 : Math.max(1.5, lineWidth()),
-            borderColor: props.selected() ? C.accent : C.line,
-            backgroundColor: props.selected() ? C.accent : C.surface,
+            borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), 5),
+            borderWidth: props.selected() ? 0 : Math.max(1.5, theme().geometry.lineWidth),
+            borderColor: props.selected() ? checkColors().fill : theme().colors.line,
+            backgroundColor: props.selected()
+              ? checkColors().fill
+              : theme().surfaces.group.background,
             alignItems: 'center',
             justifyContent: 'center',
           }}
         >
           <If when={props.selected()}>
-            <Icon name="check" size={12} color={C.onAction} />
+            <Icon name="check" size={12} color={checkColors().foreground} />
           </If>
         </View>
       </View>
       <Button
-        surface="subtle"
+        emphasis="bare"
         accessibilityLabel={label()}
         disabled={props.disabled}
         selected={props.selected()}
         onPress={props.onToggle}
-        focusVisibleStyle={quietFocusStyle()}
-        disabledStyle={controlDisabledStyle}
+        hoverStyle={{ backgroundColor: theme().states.hover }}
+        activeStyle={{ backgroundColor: theme().states.press }}
+        focusVisibleStyle={resolveFocusRingStyle(theme())}
+        disabledStyle={resolveDisabledStyle(theme())}
         style={{
-          ...interactiveTransition(),
+          ...resolveInteractiveTransition(theme()),
           position: 'absolute',
           top: 0,
           right: 0,
           bottom: 0,
           left: 0,
           zIndex: 1,
-          borderRadius: radius(12),
+          backgroundColor: props.selected() ? theme().states.selected : undefined,
+          borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), 12),
         }}
       />
     </>
@@ -297,14 +309,17 @@ export function MessageSelectionBar(props: {
   onForward?(): void;
   style?: ViewStyle;
 }) {
+  const theme = () => useResolvedTheme();
   const disabled = () => props.controller.selectedCount() === 0 || props.controller.busy();
   return (
     <If when={isMessageExportSupported() && props.controller.active()}>
-      <View style={{ ...composerColumnStyle, flexShrink: 0, marginBottom: 12, ...props.style }}>
+      <View style={{ ...COMPOSER_COLUMN_STYLE, flexShrink: 0, marginBottom: 12, ...props.style }}>
         <View
           style={{
-            ...composerFieldStyle(false, true),
-            borderRadius: radius(COMPOSER_CORNER),
+            ...resolveComposerFieldStyle(theme(), { focused: false, standalone: true }),
+            borderRadius: theme().terminal
+              ? 0
+              : resolveThemeNominalRadius(theme(), COMPOSER_CORNER),
             paddingHorizontal: 10,
             paddingVertical: 9,
             flexDirection: 'row',
@@ -323,30 +338,34 @@ export function MessageSelectionBar(props: {
             }}
           >
             <If when={props.controller.busy()}>
-              <LoadingIndicator size={13} color={C.muted} label={tr('Exporting…')} />
+              <LoadingIndicator size={13} color={theme().colors.muted} label={tr('Exporting…')} />
             </If>
             <Text
               style={{
-                ...captionTextStyle,
-                fontWeight: fontWeights.medium,
-                color: C.text,
+                fontSize: FONT_SIZES.secondary,
+                lineHeight: theme().terminal ? 16 : 20,
+                fontWeight: FONT_WEIGHTS.medium,
+                color: theme().colors.text,
+                fontVariant: ['tabular-nums'],
               }}
             >
               {tr('messageExport.selectedCount', { count: props.controller.selectedCount() })}
             </Text>
             <If when={props.controller.selectedCount() > 0}>
-              <ActionButton
+              <Button
+                emphasis="quiet"
+                surface="sheet"
                 label={tr('Clear selection')}
-                tone="quiet"
                 disabled={props.controller.busy()}
                 onPress={() => props.controller.clear()}
               />
             </If>
-            <ActionButton
+            <Button
               ref={props.controller.cancelRef}
               autoFocus
+              emphasis="quiet"
+              surface="sheet"
               label={tr('Cancel')}
-              tone="quiet"
               disabled={props.controller.busy()}
               onPress={() => props.controller.exit()}
             />
@@ -361,43 +380,48 @@ export function MessageSelectionBar(props: {
               gap: 6,
             }}
           >
-            <ActionButton
+            <Button
+              emphasis="quiet"
+              surface="sheet"
               label={tr('Markdown')}
               accessibilityLabel={tr('Export as Markdown')}
               icon="markdown"
-              tone="quiet"
               disabled={disabled()}
               onPress={() => void props.controller.run('markdown')}
             />
-            <ActionButton
+            <Button
+              emphasis="quiet"
+              surface="sheet"
               label={tr('Plain text')}
               accessibilityLabel={tr('Export as plain text')}
               icon="text"
-              tone="quiet"
               disabled={disabled()}
               onPress={() => void props.controller.run('text')}
             />
-            <ActionButton
+            <Button
+              emphasis="quiet"
+              surface="sheet"
               label={tr('Copy image')}
               accessibilityLabel={tr('Copy as image')}
               icon="copy"
-              tone="quiet"
               disabled={disabled()}
               onPress={() => void props.controller.run('copy_image')}
             />
-            <ActionButton
+            <Button
+              emphasis={props.onForward ? 'quiet' : 'primary'}
+              surface="sheet"
               label={tr('Save image')}
               accessibilityLabel={tr('Save as image')}
               icon="download"
-              tone={props.onForward ? 'quiet' : 'primary'}
               disabled={disabled()}
               onPress={() => void props.controller.run('save_image')}
             />
             <If when={props.onForward}>
-              <ActionButton
+              <Button
+                emphasis="primary"
+                surface="sheet"
                 label={tr('Forward to conversation')}
                 icon="arrow"
-                tone="primary"
                 disabled={disabled()}
                 onPress={() => props.onForward?.()}
               />

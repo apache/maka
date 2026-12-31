@@ -39,17 +39,18 @@ import { forkTitle, type SessionAction } from './sessionLifecycle';
 import { Icon } from './Icon';
 import {
   Button,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  controlFocusStyle,
-  controlHoverStyle,
-  controlStyle,
+  FONT_SIZES,
   IconButton,
-  lineWidth,
-  radius,
-} from './ui';
+  resolveControlFocusStyle,
+  resolveControlStyle,
+  resolveDisabledStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveSurfaceStatusForeground,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
 
 type Target = OriginalMessage & { turnId?: string };
 const sameTarget = (left: Target | null, right: Target | null) =>
@@ -116,7 +117,7 @@ export function MessageEdit(
   return (
     <If when={!props.menuOnly && target() !== null}>
       <IconButton
-        compact
+        size="sm"
         label={tr('Edit message')}
         icon="edit"
         onPress={inputAction(edit, target())}
@@ -190,7 +191,7 @@ export function RegenerateInFork(
   return (
     <If when={!props.menuOnly && target() !== null}>
       <IconButton
-        compact
+        size="sm"
         label={tr('Regenerate in a fork')}
         tooltip={pending() ? tr('Creating fork…') : undefined}
         icon="refresh"
@@ -279,6 +280,37 @@ export function MessageEditor(
     if (failure === null) props.state.set(null);
     else props.state.set({ ...current, notice: failure });
   };
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
+  const bodyStyle = () => ({
+    fontSize: FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : 22,
+  });
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const btnControlStyle = () => resolveControlStyle(theme(), { touch: shared.isTouchIdiom() });
+  const accentActionFg = () => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    const hoverBg = resolveOpaqueLayer(t.surfaces.panel.states.hover, bg);
+    const pressBg = resolveOpaqueLayer(t.surfaces.panel.states.press, bg);
+    return resolveReadableToneAcross(t.colors.accentText, [bg, hoverBg, pressBg], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
+  const cancelActionFg = () => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    const hoverBg = resolveOpaqueLayer(t.surfaces.panel.states.hover, bg);
+    return resolveReadableToneAcross(t.colors.secondary, [bg, hoverBg], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
+  const dangerFg = () => resolveSurfaceStatusForeground(theme(), 'panel', 'danger');
   const focused = signal(false);
   effect(() => {
     if (!focused() || hasOpenModalSurface()) return;
@@ -302,16 +334,16 @@ export function MessageEditor(
             style={{
               paddingHorizontal: 16,
               paddingVertical: 12,
-              borderRadius: radius(20),
-              backgroundColor: C.sheet,
-              borderWidth: lineWidth(),
-              borderColor: C.accent,
+              borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), 20),
+              backgroundColor: theme().surfaces.sheet.background,
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: theme().colors.accent,
             }}
           >
             <If
               when={current().text !== null}
               else={
-                <Text style={{ ...bodyTextStyle, color: C.muted }}>
+                <Text style={{ ...bodyStyle(), color: theme().colors.muted }}>
                   {current().notice !== '' ? '' : tr('Loading…')}
                 </Text>
               }
@@ -334,7 +366,7 @@ export function MessageEditor(
                   props.state.set({ ...latest, text });
                   send(target());
                 }}
-                style={{ ...bodyTextStyle, color: C.text, minHeight: 24 }}
+                style={{ ...bodyStyle(), color: theme().colors.text, minHeight: 24 }}
               />
             </If>
           </View>
@@ -349,8 +381,8 @@ export function MessageEditor(
             <Text
               style={[
                 {
-                  ...captionTextStyle,
-                  color: current().notice !== '' ? C.danger : C.muted,
+                  ...captionStyle(),
+                  color: current().notice !== '' ? dangerFg() : theme().colors.muted,
                   flexShrink: 1,
                 },
                 { userSelect: 'text' },
@@ -365,24 +397,26 @@ export function MessageEditor(
                   : tr('Sends a correction here. The original stays in the conversation.')}
             </Text>
             <Button
+              emphasis="quiet"
               accessibilityLabel={tr('Cancel')}
               onPress={inputAction(cancel, null)}
-              style={controlStyle()}
-              focusStyle={controlFocusStyle()}
-              disabledStyle={controlDisabledStyle}
+              style={btnControlStyle()}
+              focusStyle={resolveControlFocusStyle(theme())}
+              disabledStyle={resolveDisabledStyle(theme())}
             >
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Cancel')}</Text>
+              <Text style={{ ...captionStyle(), color: cancelActionFg() }}>{tr('Cancel')}</Text>
             </Button>
             <Button
+              emphasis="quiet"
               accessibilityLabel={tr('Send correction')}
               disabled={!sendable()}
               onPress={inputAction(send, target())}
-              style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 4 }}
-              focusStyle={controlFocusStyle()}
-              disabledStyle={controlDisabledStyle}
+              style={{ ...btnControlStyle(), flexDirection: 'row', alignItems: 'center', gap: 4 }}
+              focusStyle={resolveControlFocusStyle(theme())}
+              disabledStyle={resolveDisabledStyle(theme())}
             >
-              <Icon name="send" color={C.accentText} />
-              <Text style={{ ...captionTextStyle, color: C.accentText }}>
+              <Icon name="send" color={accentActionFg()} />
+              <Text style={{ ...captionStyle(), color: accentActionFg() }}>
                 {tr('Send correction')}
               </Text>
             </Button>
@@ -457,6 +491,19 @@ export function TurnRetry(props: {
       if (alive) pending.set(false);
     }
   };
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
+  const btnControlStyle = () => resolveControlStyle(theme(), { touch: shared.isTouchIdiom() });
+  const accentActionFg = () => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    const hoverBg = resolveOpaqueLayer(t.surfaces.panel.states.hover, bg);
+    const pressBg = resolveOpaqueLayer(t.surfaces.panel.states.press, bg);
+    return resolveReadableToneAcross(t.colors.accentText, [bg, hoverBg, pressBg], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
   return (
     <If when={target() !== null}>
       <View
@@ -466,19 +513,28 @@ export function TurnRetry(props: {
           gap: 8,
           minWidth: 0,
           // The glyph starts where the failure above it does.
-          marginLeft: -controlStyle().paddingHorizontal,
+          marginLeft: -btnControlStyle().paddingHorizontal,
         }}
       >
         <Button
+          emphasis="quiet"
           accessibilityLabel={tr('Retry')}
           disabled={pending()}
           onPress={inputAction(retry, target())}
-          style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 4 }}
-          focusStyle={controlFocusStyle()}
-          disabledStyle={controlDisabledStyle}
+          style={{ ...btnControlStyle(), flexDirection: 'row', alignItems: 'center', gap: 4 }}
+          focusStyle={resolveControlFocusStyle(theme())}
+          disabledStyle={resolveDisabledStyle(theme())}
         >
-          <Icon name="refresh" color={C.accentText} />
-          <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Retry')}</Text>
+          <Icon name="refresh" color={accentActionFg()} />
+          <Text
+            style={{
+              fontSize: FONT_SIZES.secondary,
+              lineHeight: theme().terminal ? 16 : 20,
+              color: accentActionFg(),
+            }}
+          >
+            {tr('Retry')}
+          </Text>
         </Button>
       </View>
     </If>

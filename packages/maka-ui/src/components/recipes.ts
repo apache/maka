@@ -18,6 +18,8 @@
  */
 
 import {
+  FONT_SIZES,
+  FONT_WEIGHTS,
   PILL,
   STATUS_DOT_RADIUS,
   STATUS_DOT_SIZE,
@@ -1691,6 +1693,116 @@ export function resolveSheetStyle(
     borderColor: surface.borderColor ?? theme.colors.lineSoft,
     borderRadius: surface.borderRadius,
     ...(surface.boxShadow ? { boxShadow: surface.boxShadow } : {}),
+  };
+}
+
+/**
+ * Canonical horizontal hairline separator inside floating menus and action popovers.
+ */
+export function resolveMenuSeparatorStyle(theme: Pick<ResolvedTheme, 'colors'>): {
+  readonly height: number;
+  readonly backgroundColor: string;
+  readonly marginVertical: number;
+  readonly marginHorizontal: number;
+} {
+  return {
+    height: 1,
+    backgroundColor: theme.colors.lineSoft,
+    marginVertical: 4,
+    marginHorizontal: 8,
+  };
+}
+
+/**
+ * Canonical bordered field box recipe for search boxes and inline inputs (flat in terminal mode).
+ */
+export function resolveFieldBoxStyle(
+  theme: Pick<ResolvedTheme, 'terminal' | 'geometry' | 'colors'>,
+): {
+  readonly borderWidth?: number;
+  readonly borderColor?: string;
+  readonly backgroundColor?: string;
+} {
+  if (theme.terminal) return {};
+  return {
+    borderWidth: theme.geometry.lineWidth,
+    borderColor: theme.colors.line,
+    backgroundColor: theme.colors.background,
+  };
+}
+
+/**
+ * Canonical conversation reading/body text recipe combining chat line spacing and look tracking.
+ */
+export function resolveReadingTextStyle(
+  theme: Pick<ResolvedTheme, 'terminal' | 'typography'>,
+  options: {
+    readonly chatLineSpacing?: 'standard' | 'comfortable' | 'compact';
+    readonly includeLetterSpacing?: boolean;
+  } = {},
+): {
+  readonly fontSize: number;
+  readonly lineHeight: number;
+  readonly fontWeight?: '400';
+  readonly letterSpacing?: number;
+} {
+  const base = theme.terminal
+    ? { fontSize: FONT_SIZES.body, lineHeight: 16 }
+    : {
+        fontSize: FONT_SIZES.body,
+        fontWeight: FONT_WEIGHTS.regular,
+        lineHeight: options.chatLineSpacing === 'compact' ? 20 : 22.4,
+      };
+  const spacing = options.includeLetterSpacing === false ? 0 : theme.typography.letterSpacing;
+  return spacing ? { ...base, letterSpacing: spacing } : base;
+}
+
+/**
+ * Pure composer/selection-bar sheet field recipe with focus ring, high-contrast border fallback,
+ * lifted top highlight or standalone sheet elevation, and terminal-safe zero-shadow degradation.
+ */
+export function resolveComposerFieldStyle(
+  theme: ResolvedTheme,
+  options: { readonly focused?: boolean; readonly standalone?: boolean } = {},
+): {
+  readonly backgroundColor: string;
+  readonly borderWidth: number;
+  readonly borderColor: string;
+  readonly boxShadow?: string;
+} {
+  const focused = Boolean(options.focused);
+  const standalone = Boolean(options.standalone);
+  const lineW = theme.geometry.lineWidth;
+  const borderStyle =
+    lineW > 1 || theme.highContrast
+      ? {
+          borderWidth: standalone ? lineW : 1,
+          borderColor: focused
+            ? theme.states.focusRing
+            : standalone
+              ? theme.colors.lineSoft
+              : 'transparent',
+        }
+      : {
+          borderWidth: lineW,
+          borderColor: focused ? theme.states.focusRing : theme.colors.lineSoft,
+        };
+  let boxShadow: string | undefined;
+  if (!theme.terminal) {
+    if (standalone) {
+      boxShadow =
+        resolveElevationShadow(1, theme.look, theme.colors, theme.dark, false) ?? undefined;
+    } else if (theme.geometry.elevation === 'lifted') {
+      const highlight = darkBackground(theme.colors.background)
+        ? '#ffffff0d'
+        : theme.colors.highlight;
+      if (highlight) boxShadow = `inset 0 1px 0 ${highlight}`;
+    }
+  }
+  return {
+    backgroundColor: theme.surfaces.sheet.background,
+    ...borderStyle,
+    ...(boxShadow ? { boxShadow } : {}),
   };
 }
 

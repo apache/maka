@@ -47,23 +47,21 @@ import type { MessageSelection } from './messageSelection';
 import { executorCompactTokenSummary, executorUsageSummary, TurnUsage } from './TurnUsage';
 import {
   Button,
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  fontSizes,
+  dropdownMotionConfig,
+  floatingSurfaceStyle,
+  FONT_SIZES,
   IconButton,
-  isTouchIdiom,
-  menuRowHoverStyle,
-  menuRowStyle,
   PILL,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  textTooltip,
-} from './ui';
+  resolveDisabledStyle,
+  resolveFocusRingStyle,
+  resolveMenuRowStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveThemeNominalRadius,
+  Tooltip,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
 
 type Target = {
   sessionId: string;
@@ -325,6 +323,18 @@ export function FinalActions(props: {
   effect(() => {
     if (!hasOverflowMenu()) props.onMenuOpenChange?.(false);
   });
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
+  const metricsFg = () => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    const hoverBg = resolveOpaqueLayer(t.states.hover, bg);
+    const pressBg = resolveOpaqueLayer(t.states.press, bg);
+    return resolveReadableToneAcross(t.colors.muted, [bg, hoverBg, pressBg], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
   const canOpenUsage = () =>
     target()?.position.kind !== 'imported' &&
     (target()?.position.kind === 'live' || Boolean(reportedUsage())) &&
@@ -336,7 +346,7 @@ export function FinalActions(props: {
           flexDirection: 'row',
           flexWrap: 'wrap',
           alignItems: 'center',
-          gap: platform.idiom === 'terminal' ? 8 : isTouchIdiom() ? 4 : 2,
+          gap: theme().terminal ? 8 : shared.isTouchIdiom() ? 4 : 2,
         }}
       >
         {copy()}
@@ -344,7 +354,7 @@ export function FinalActions(props: {
         {quote()}
         <If when={canAskBeside()}>
           <IconButton
-            compact
+            size="sm"
             label={askLabel()}
             icon="ask"
             focusable={props.selection?.current()?.trim() ? false : undefined}
@@ -359,28 +369,32 @@ export function FinalActions(props: {
             offset={4}
             margin={8}
             onOpenChange={({ open }) => props.onMenuOpenChange?.(open)}
-            {...dropdownMotionProps()}
-            popupStyle={{ ...floatingStyle(), minWidth: 168 }}
+            {...dropdownMotionConfig(theme())}
+            popupStyle={{ ...floatingSurfaceStyle(theme()), minWidth: 168 }}
             trigger={
               <Button
+                emphasis="quiet"
                 pressScale="icon"
                 accessibilityLabel={tr('More')}
-                tooltip={textTooltip(() => tr('More'))}
+                tooltip={<Tooltip content={tr('More')} />}
                 disabled={target() === null}
                 style={{
-                  width: platform.idiom === 'terminal' || isTouchIdiom() ? 32 : 24,
-                  height: platform.idiom === 'terminal' || isTouchIdiom() ? 32 : 24,
-                  borderRadius: radius(PILL),
+                  width: theme().terminal || shared.isTouchIdiom() ? 32 : 24,
+                  height: theme().terminal || shared.isTouchIdiom() ? 32 : 24,
+                  minHeight: theme().terminal || shared.isTouchIdiom() ? 32 : 24,
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
+                  borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), PILL),
                   alignItems: 'center',
                   justifyContent: 'center',
                   flexShrink: 0,
                 }}
-                disabledStyle={controlDisabledStyle}
+                disabledStyle={resolveDisabledStyle(theme())}
               >
                 <Icon
                   name="more"
-                  size={platform.idiom === 'terminal' || isTouchIdiom() ? 16 : 14}
-                  color={C.muted}
+                  size={theme().terminal || shared.isTouchIdiom() ? 16 : 14}
+                  color={theme().colors.muted}
                 />
               </Button>
             }
@@ -390,12 +404,23 @@ export function FinalActions(props: {
                 accessibilityLabel={tr('Fork from this turn')}
                 disabled={pending() || target() === null}
                 onSelect={inputAction(fork, target())}
-                style={menuRowStyle()}
-                hoverStyle={menuRowHoverStyle()}
-                focusStyle={menuRowHoverStyle()}
+                style={resolveMenuRowStyle(theme())}
+                hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+                focusStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
               >
-                <Icon name="fork" size={14} color={C.secondary} />
-                <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
+                <Icon
+                  name="fork"
+                  size={14}
+                  color={theme().surfaces.floating.foregrounds.secondary}
+                />
+                <Text
+                  style={{
+                    fontSize: FONT_SIZES.secondary,
+                    lineHeight: theme().terminal ? 16 : 20,
+                    color: theme().surfaces.floating.foregrounds.text,
+                    flex: 1,
+                  }}
+                >
                   {pending() ? tr('Creating fork…') : tr('Fork from this turn')}
                 </Text>
               </MenuItem>
@@ -413,12 +438,12 @@ export function FinalActions(props: {
             target()?.position.kind === 'imported'
           }
         >
-          <If when={platform.idiom !== 'terminal'}>
+          <If when={!theme().terminal}>
             <View
               style={{
                 width: 1,
                 height: 12,
-                backgroundColor: C.lineSoft,
+                backgroundColor: theme().colors.lineSoft,
                 marginHorizontal: 4,
               }}
             />
@@ -427,25 +452,26 @@ export function FinalActions(props: {
             when={target()?.position.kind === 'imported'}
             else={
               <Button
+                emphasis="bare"
                 accessibilityLabel={tr("View this turn's model usage")}
-                tooltip={textTooltip(fullMetricsTooltip)}
+                tooltip={<Tooltip content={fullMetricsTooltip()} />}
                 disabled={!canOpenUsage()}
                 onPress={inputAction(showUsage, target())}
                 style={{
-                  minHeight: platform.idiom === 'terminal' ? 16 : 24,
+                  minHeight: theme().terminal ? 16 : 24,
                   paddingHorizontal: 6,
-                  borderRadius: radius(6),
+                  borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), 6),
                   justifyContent: 'center',
                 }}
-                hoverStyle={quietHoverStyle()}
-                activeStyle={quietActiveStyle()}
-                focusStyle={quietFocusStyle()}
-                disabledStyle={controlDisabledStyle}
+                hoverStyle={{ backgroundColor: theme().states.hover }}
+                activeStyle={{ backgroundColor: theme().states.press }}
+                focusStyle={resolveFocusRingStyle(theme())}
+                disabledStyle={resolveDisabledStyle(theme())}
               >
                 <Text
                   style={{
-                    color: C.muted,
-                    fontSize: fontSizes.caption,
+                    color: metricsFg(),
+                    fontSize: FONT_SIZES.caption,
                     lineHeight: 16,
                     fontVariant: ['tabular-nums'],
                   }}
@@ -459,8 +485,8 @@ export function FinalActions(props: {
           >
             <Text
               style={{
-                color: C.muted,
-                fontSize: fontSizes.caption,
+                color: theme().colors.muted,
+                fontSize: FONT_SIZES.caption,
                 lineHeight: 16,
                 paddingHorizontal: 4,
                 fontVariant: ['tabular-nums'],

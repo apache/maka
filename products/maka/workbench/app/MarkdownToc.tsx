@@ -32,29 +32,24 @@ import {
   type ListRef,
   type ViewRef,
 } from 'nsh';
-import { Popover, Tooltip } from 'nsh/base';
+import { Popover } from 'nsh/base';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import type { TocHeadingItem, TocLayoutMode } from './markdownTocModel';
 import {
   Button,
-  C,
-  captionTextStyle,
-  compact,
-  dropdownMotionProps,
-  floatingStyle,
-  isTouchIdiom,
-  quietActiveStyle,
-  quietHoverStyle,
-  textTooltip,
-  tooltipMotionProps,
-  quietFocusStyle,
-  radius,
-  stateLayer,
-  tooltipStyle,
-  tooltipTextStyle,
-  fontWeights,
-} from './ui';
+  dropdownMotionConfig,
+  floatingSurfaceStyle,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  resolveFocusRingStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveThemeNominalRadius,
+  Tooltip,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
 
 const ROW_HEIGHT = platform.idiom === 'terminal' ? 16 : 26;
 const FADE_HEIGHT = 24;
@@ -174,7 +169,28 @@ function TurnHeadingList(props: TurnHeadingListProps) {
     });
   });
 
-  const surface = () => (props.floating ? C.floating : C.panel);
+  const theme = () => useResolvedTheme();
+  const hostSurface = () => (props.floating ? theme().surfaces.floating : theme().surfaces.panel);
+  const surface = () => hostSurface().background;
+  const inactiveFg = () => {
+    const t = theme();
+    const s = hostSurface();
+    const hoverBg = resolveOpaqueLayer(s.states.hover, s.background);
+    return resolveReadableToneAcross(s.foregrounds.muted, [s.background, hoverBg], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
+  const activeFg = () => {
+    const t = theme();
+    const s = hostSurface();
+    const selBg = resolveOpaqueLayer(s.states.selected, s.background);
+    const hoverBg = resolveOpaqueLayer(s.states.hover, s.background);
+    return resolveReadableToneAcross(s.foregrounds.text, [s.background, selBg, hoverBg], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
 
   return (
     <View
@@ -209,27 +225,28 @@ function TurnHeadingList(props: TurnHeadingListProps) {
                   ? props.firstRef
                   : undefined
               }
+              emphasis="quiet"
+              surface={props.floating ? 'floating' : 'panel'}
               accessibilityLabel={tr('Jump to section: {title}', { title: item().title })}
               selected={isActive()}
               tooltip={
-                props.floating || platform.idiom === 'terminal' ? undefined : (
+                props.floating || theme().terminal ? undefined : (
                   <Tooltip
                     placement="right"
-                    {...tooltipMotionProps('right')}
                     delay={350}
                     offset={8}
                     margin={16}
-                    style={tooltipStyle()}
-                  >
-                    <Text style={tooltipTextStyle()}>{item().title}</Text>
-                  </Tooltip>
+                    content={item().title}
+                  />
                 )
               }
               onPress={() => props.select(item())}
               style={{
                 width: '100%',
                 height: ROW_HEIGHT,
-                borderRadius: platform.idiom === 'terminal' ? 0 : radius(6),
+                minHeight: ROW_HEIGHT,
+                paddingVertical: 0,
+                borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), 6),
                 paddingLeft: 8 + depth() * 10,
                 paddingRight: 8,
                 flexDirection: 'row',
@@ -237,9 +254,9 @@ function TurnHeadingList(props: TurnHeadingListProps) {
                 gap: 6,
                 justifyContent: 'flex-start',
               }}
-              focusVisibleStyle={quietFocusStyle()}
+              focusVisibleStyle={resolveFocusRingStyle(theme())}
             >
-              <If when={platform.idiom !== 'terminal'}>
+              <If when={!theme().terminal}>
                 <View
                   accessibilityElementsHidden
                   style={{
@@ -247,7 +264,7 @@ function TurnHeadingList(props: TurnHeadingListProps) {
                     height: 12,
                     borderRadius: 1,
                     flexShrink: 0,
-                    backgroundColor: isActive() ? C.text : C.pressed,
+                    backgroundColor: isActive() ? theme().colors.text : theme().colors.pressed,
                     opacity: isActive() ? 1 : 0.45,
                   }}
                 />
@@ -255,11 +272,12 @@ function TurnHeadingList(props: TurnHeadingListProps) {
               <Text
                 style={[
                   {
-                    ...captionTextStyle,
+                    fontSize: FONT_SIZES.secondary,
+                    lineHeight: theme().terminal ? 16 : 20,
                     flex: 1,
                     minWidth: 0,
-                    color: isActive() ? C.text : C.muted,
-                    fontWeight: isActive() ? fontWeights.medium : fontWeights.regular,
+                    color: isActive() ? activeFg() : inactiveFg(),
+                    fontWeight: isActive() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
                   },
                   { numberOfLines: 1, textOverflow: 'ellipsis' },
                 ]}
@@ -317,15 +335,34 @@ export function InlineSections(props: {
   align?: 'start' | 'end';
   iconOnly?: boolean | (() => boolean);
 }) {
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
   const open = signal(false);
-  const terminal = platform.idiom === 'terminal';
-  const touch = isTouchIdiom();
+  const terminal = () => theme().terminal;
+  const touch = () => shared.isTouchIdiom();
   const align = props.align ?? 'start';
   const showIconOnly = () =>
-    !terminal &&
-    (compact() ||
+    !terminal() &&
+    (windowSize().height < 480 ||
       (typeof props.iconOnly === 'function' ? props.iconOnly() : Boolean(props.iconOnly)));
-  const buttonHeight = touch ? 34 : 24;
+  const buttonHeight = () => (touch() ? 34 : 24);
+  const triggerFg = () => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    const hoverBg = resolveOpaqueLayer(t.states.hover, bg);
+    const selBg = resolveOpaqueLayer(t.states.selected, bg);
+    if (t.terminal) {
+      return resolveReadableToneAcross(t.colors.accentText, [bg, selBg], {
+        dark: t.dark,
+        highContrast: t.highContrast,
+      });
+    }
+    return resolveReadableToneAcross(
+      open() ? t.colors.text : t.colors.muted,
+      [bg, hoverBg, selBg],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
   return (
     <View
       style={{
@@ -342,47 +379,54 @@ export function InlineSections(props: {
         align={align}
         offset={6}
         margin={8}
-        {...dropdownMotionProps('bottom', align)}
-        popupStyle={{ ...floatingStyle(), padding: 6 }}
+        {...dropdownMotionConfig(theme(), 'bottom', align)}
+        popupStyle={{ ...floatingSurfaceStyle(theme()), padding: 6 }}
         trigger={
           <Button
+            emphasis="quiet"
             accessibilityLabel={tr('Table of contents')}
-            tooltip={showIconOnly() ? textTooltip(() => tr('Table of contents')) : undefined}
+            tooltip={showIconOnly() ? <Tooltip content={tr('Table of contents')} /> : undefined}
             selected={open()}
             style={
-              terminal
-                ? { padding: 8 }
+              terminal()
+                ? { padding: 8, minHeight: 0 }
                 : showIconOnly()
                   ? {
-                      width: buttonHeight,
-                      height: buttonHeight,
-                      borderRadius: radius(6),
+                      width: buttonHeight(),
+                      height: buttonHeight(),
+                      minHeight: buttonHeight(),
+                      paddingHorizontal: 0,
+                      paddingVertical: 0,
+                      borderRadius: resolveThemeNominalRadius(theme(), 6),
                       alignItems: 'center',
                       justifyContent: 'center',
                     }
                   : {
-                      height: buttonHeight,
-                      paddingHorizontal: touch ? 10 : 8,
-                      borderRadius: radius(6),
+                      height: buttonHeight(),
+                      minHeight: buttonHeight(),
+                      paddingHorizontal: touch() ? 10 : 8,
+                      paddingVertical: 0,
+                      borderRadius: resolveThemeNominalRadius(theme(), 6),
                       flexDirection: 'row',
                       alignItems: 'center',
                       gap: 4,
                       maxWidth: '100%',
                     }
             }
-            hoverStyle={terminal ? undefined : quietHoverStyle()}
-            activeStyle={terminal ? undefined : quietActiveStyle()}
-            focusVisibleStyle={terminal ? undefined : quietFocusStyle()}
+            hoverStyle={terminal() ? undefined : { backgroundColor: theme().states.hover }}
+            activeStyle={terminal() ? undefined : { backgroundColor: theme().states.press }}
+            focusVisibleStyle={terminal() ? undefined : resolveFocusRingStyle(theme())}
           >
-            <If when={!terminal}>
-              <Icon name="inspector" size={touch ? 14 : 12} color={open() ? C.text : C.muted} />
+            <If when={!terminal()}>
+              <Icon name="inspector" size={touch() ? 14 : 12} color={triggerFg()} />
             </If>
             <If when={!showIconOnly()}>
               <Text
                 style={[
                   {
-                    ...captionTextStyle,
-                    color: terminal ? C.accentText : open() ? C.text : C.muted,
+                    fontSize: FONT_SIZES.secondary,
+                    lineHeight: terminal() ? 16 : 20,
+                    color: triggerFg(),
                     flexShrink: 1,
                     minWidth: 0,
                   },
@@ -458,7 +502,7 @@ function CompactTocRail(props: {
     >
       <Popover
         open={mode() !== 'closed'}
-        {...dropdownMotionProps('right', 'center')}
+        {...dropdownMotionConfig(useResolvedTheme(), 'right', 'center')}
         onOpenChange={({ reason }) => {
           if (reason !== 'triggerPress') return;
           clearClose();
@@ -475,9 +519,10 @@ function CompactTocRail(props: {
         placement="right"
         align="center"
         offset={8}
-        popupStyle={{ ...floatingStyle(), padding: 6 }}
+        popupStyle={{ ...floatingSurfaceStyle(useResolvedTheme()), padding: 6 }}
         trigger={
           <Button
+            emphasis="quiet"
             testID="markdown-toc-rail"
             accessibilityLabel={tr('Table of contents')}
             selected={mode() === 'pinned'}
@@ -488,14 +533,18 @@ function CompactTocRail(props: {
             onMouseLeave={scheduleHoverClose}
             style={{
               width: RAIL_WIDTH,
+              minHeight: 0,
+              flexDirection: 'column',
               paddingVertical: 8,
               paddingHorizontal: 4,
-              borderRadius: radius(6),
+              borderRadius: useResolvedTheme().terminal
+                ? 0
+                : resolveThemeNominalRadius(useResolvedTheme(), 6),
               alignItems: 'flex-start',
               justifyContent: 'center',
               gap: 6,
             }}
-            focusVisibleStyle={quietFocusStyle()}
+            focusVisibleStyle={resolveFocusRingStyle(useResolvedTheme())}
           >
             <Each of={visibleMarks()} key={(item) => item.id}>
               {(item) => {
@@ -512,7 +561,9 @@ function CompactTocRail(props: {
                         width: isActive() ? 12 : width(),
                         height: 2,
                         borderRadius: 1,
-                        backgroundColor: isActive() ? C.text : C.secondary,
+                        backgroundColor: isActive()
+                          ? useResolvedTheme().colors.text
+                          : useResolvedTheme().colors.secondary,
                         opacity: isActive() ? 1 : 0.38,
                       },
                       { pointerEvents: 'none' },
