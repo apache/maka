@@ -76,6 +76,7 @@ import {
   selectedScopeRootId,
   selectScope,
 } from '../../state/hostPool';
+import { mergeHostSyncError } from '../../state/hostNotices';
 import { parseRoomInviteUri, type RoomComputer } from '../../state/roomInvite';
 import { CatalogSearch } from '../../ui/CatalogSearch';
 import { hapticSelection } from '../../state/preferences';
@@ -1494,24 +1495,41 @@ export function ChatListScreen(props: {
         hosts: scopedHosts().filter(({ rootId }) => hasAgentEndpoint(activeHostInfo(rootId))),
       };
     },
-    async ({ query, hosts }) =>
-      (
-        await Promise.all(
-          hosts.map(async ({ rootId, hostName }) => {
+    async ({ query, hosts }) => {
+      const results = await Promise.all(
+        hosts.map(async ({ rootId, hostName }) => {
+          try {
             const sessions = await findRoomAgents(
               rootId,
               query,
               activeHostInfo(rootId)!.generation,
             );
-            return sessions.map((session) => ({
+            return {
               rootId,
-              hostName,
-              session,
-              key: rootId + '::' + session.id,
-            }));
-          }),
-        )
-      ).flat(),
+              error: undefined,
+              rows: sessions.map((session) => ({
+                rootId,
+                hostName,
+                session,
+                key: rootId + '::' + session.id,
+              })),
+            };
+          } catch (cause) {
+            return {
+              rootId,
+              error: cause instanceof Error ? cause.message : String(cause),
+              rows: [],
+            };
+          }
+        }),
+      );
+      return {
+        rows: results.flatMap(({ rows }) => rows),
+        errors: Object.fromEntries(
+          results.flatMap(({ rootId, error }) => (error === undefined ? [] : [[rootId, error]])),
+        ),
+      };
+    },
   );
   const filtered = computed(() => {
     const rows = filteredSessions(inbox.rows(), (item) => {
@@ -1521,7 +1539,7 @@ export function ChatListScreen(props: {
     if (showingArchivedSessions()) return rows;
     const agents = sessionSearchQuery().trim()
       ? matches.state() === 'ready'
-        ? matches()!
+        ? matches()!.rows
         : []
       : scopedHosts().flatMap(({ rootId, hostName }) =>
           waitingRoomAgents(rootId).map((session) => ({
@@ -2378,9 +2396,6 @@ export function ChatListScreen(props: {
               />
             </If>
 
-            <If when={matches.error()}>
-              <BannerNotice tone="destructive" title={String(matches.error())} />
-            </If>
             <ChatTabs
               scroll={catalogOffset}
               onHeight={stickyTabsHeight.set}
@@ -2635,7 +2650,16 @@ export function ChatListScreen(props: {
 
           <HostListNotices
             hosts={scopedHosts()}
-            sync={unreadView() ? inbox.sync : hostSessionSync}
+            sync={(rootId) => {
+              const sync = (unreadView() ? inbox.sync : hostSessionSync)(rootId);
+              const searchError =
+                !unreadView() && sessionSearchQuery().trim() && matches.state() === 'ready'
+                  ? matches()!.errors[rootId]
+                  : undefined;
+              const room = scopedJoinedRooms().find((group) => group.rootId === rootId);
+              const roomError = room && 'error' in room ? room.error : undefined;
+              return mergeHostSyncError(sync, roomError, searchError);
+            }}
             syncErrorTitle={tr('Could not sync chats')}
             onRetry={unreadView() ? inbox.retry : retryHostSessions}
             showSyncProgress={
@@ -2705,21 +2729,6 @@ export function ChatListScreen(props: {
             onDelete={onDelete}
             onRequestRename={openRename}
           />
-          <Each of={scopedJoinedRooms()} key={(group) => group.rootId}>
-            {(group) => {
-              const problem = () => {
-                const current = group();
-                return 'error' in current ? current.error : undefined;
-              };
-              return (
-                <If when={problem()}>
-                  {(message) => (
-                    <BannerNotice tone="destructive" title={message()} source={group().hostName} />
-                  )}
-                </If>
-              );
-            }}
-          </Each>
           <If when={joinedRows().length}>
             <InsetGroup header={tr('Joined Rooms')}>
               <Each

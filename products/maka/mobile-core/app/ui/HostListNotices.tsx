@@ -20,23 +20,32 @@
 import { Text, View, token, type JSX } from 'nsh';
 import { hasAgentEndpoint, type SavedHostItem } from '../bridge';
 import { tr } from '../locale';
+import type { HostSyncStatus } from '../state/hostNotices';
 import {
   activeHostInfo,
   connectSavedHost,
-  hostConnectionErrorDetail,
   hostConnectionProgress,
+  hostStatusText,
   isHostConnected,
   manualHostConnection,
 } from '../state/hostPool';
 import { spacing, type } from '../theme/tokens';
-import { BannerNotice } from './BannerNotice';
+import { BannerNotice, type NoticeTone } from './BannerNotice';
 import { ShimmerText } from './ThinkingMark';
 
-type SyncStatus = { kind: 'idle' | 'syncing' } | { kind: 'failed'; error?: string };
+type Notice = {
+  title: string;
+  source?: string;
+  detail: string;
+  tone: NoticeTone;
+  actionLabel?: string;
+  actionDisabled?: boolean;
+  onAction?: () => void;
+};
 
 export function HostListNotices(props: {
   hosts: SavedHostItem[];
-  sync: (rootId: string) => SyncStatus;
+  sync: (rootId: string) => HostSyncStatus;
   syncErrorTitle: string;
   onRetry: (rootId: string) => void;
   showSyncProgress: boolean;
@@ -46,52 +55,64 @@ export function HostListNotices(props: {
       {(host) => {
         const rootId = host().rootId;
         const name = () => (props.hosts.length > 1 ? host().hostName : undefined);
-        const sync = () => props.sync(rootId);
-        const error = () => {
-          const connection = manualHostConnection(rootId);
-          return connection?.status === 'error'
-            ? hostConnectionErrorDetail(connection.error, connection.serverConnectFailure)
-            : undefined;
-        };
-        const syncError = () => {
-          const status = sync();
-          return status.kind === 'failed' ? status.error : undefined;
-        };
         const reconnect = () => void connectSavedHost(rootId);
+        const notice = (): Notice | undefined => {
+          const progress = hostConnectionProgress(rootId);
+          if (progress || manualHostConnection(rootId)) {
+            return {
+              title: progress
+                ? hostStatusText(rootId)
+                : tr('{name} is offline', { name: host().hostName }),
+              source: name(),
+              detail: progress
+                ? tr('Previously loaded chats remain visible.')
+                : tr('Check the connection and try again.'),
+              tone: 'warning',
+              actionLabel: progress ? tr('Reconnecting…') : tr('Connect'),
+              actionDisabled: !!progress,
+              onAction: reconnect,
+            };
+          }
+          const sync = props.sync(rootId);
+          if (sync.kind === 'failed') {
+            return {
+              title: props.syncErrorTitle,
+              source: name(),
+              detail: tr('Previously loaded chats remain visible.'),
+              tone: 'warning',
+              actionLabel: tr('Retry'),
+              onAction: () => props.onRetry(rootId),
+            };
+          }
+          if (isHostConnected(rootId) && !hasAgentEndpoint(activeHostInfo(rootId))) {
+            return {
+              title: tr('{name} · Online', { name: host().hostName }),
+              detail: tr(
+                'This computer is connected, and Agent conversations are not enabled on it.',
+              ),
+              tone: 'info',
+            };
+          }
+        };
         return (
           <>
-            <If when={manualHostConnection(rootId)}>
-              <BannerNotice
-                tone="warning"
-                title={tr('{name} is offline', { name: host().hostName })}
-                detail={error()}
-                actionLabel={hostConnectionProgress(rootId) ? tr('Reconnecting…') : tr('Connect')}
-                actionDisabled={!!hostConnectionProgress(rootId)}
-                onAction={reconnect}
-              />
+            <If when={notice()}>
+              {(current) => (
+                <BannerNotice
+                  tone={current().tone}
+                  title={current().title}
+                  source={current().source}
+                  detail={current().detail}
+                  actionLabel={current().actionLabel}
+                  actionDisabled={current().actionDisabled}
+                  onAction={current().onAction}
+                />
+              )}
             </If>
-            <If when={isHostConnected(rootId) && !hasAgentEndpoint(activeHostInfo(rootId))}>
-              <BannerNotice
-                title={tr('{name} · Online', { name: host().hostName })}
-                detail={tr(
-                  'This computer is connected, and Agent conversations are not enabled on it.',
-                )}
-              />
-            </If>
-            <If when={props.showSyncProgress && sync().kind === 'syncing'}>
+            <If when={!notice() && props.showSyncProgress && props.sync(rootId).kind === 'syncing'}>
               <SourceProgress hostName={name()}>
                 <ShimmerText text={tr('Syncing…')} style={type.footnote} />
               </SourceProgress>
-            </If>
-            <If when={sync().kind === 'failed'}>
-              <BannerNotice
-                tone="warning"
-                title={props.syncErrorTitle}
-                source={name()}
-                detail={syncError()}
-                actionLabel={tr('Retry')}
-                onAction={() => props.onRetry(rootId)}
-              />
             </If>
           </>
         );

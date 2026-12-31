@@ -201,6 +201,8 @@
   "Connecting…": "Connessione in corso…",
   "Contacting Maka Server…": "Connessione a Maka Server…",
   "Could not reconnect to {name}. {reason}": "Impossibile riconnettere {name}. {reason}",
+  "Check the connection and try again.": "Controlla la connessione e riprova.",
+  "Previously loaded chats remain visible.": "Le chat già caricate restano visibili.",
   "{name} disconnected. History and drafts are preserved.": "{name} disconnesso. Cronologia e bozze sono conservate.",
   "You’re offline. Connect to a network and try again.": "Sei offline. Connettiti a una rete e riprova.",
   "Connection": "Connessione",

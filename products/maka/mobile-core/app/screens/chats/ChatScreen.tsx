@@ -5860,14 +5860,19 @@ export function ChatScreen(
                 )}
               </If>
               <If when={sideDraft?.error() ?? ctrl.error() ?? ctrl.roomError()}>
-                {(message) => (
-                  <BannerNotice
-                    tone={sideDraft?.uncertain() ? 'warning' : 'destructive'}
-                    title={message()}
-                    actionLabel={sideDraft?.uncertain() ? tr('View All Side Questions') : undefined}
-                    onAction={showAllSides}
-                  />
-                )}
+                <BannerNotice
+                  tone={sideDraft?.uncertain() ? 'warning' : 'destructive'}
+                  title={
+                    sideDraft?.uncertain()
+                      ? tr('Could not open the conversation.')
+                      : ctrl.roomError()
+                        ? tr('Could not send the message.')
+                        : tr('Could not sync chats')
+                  }
+                  detail={tr('Refresh and try again.')}
+                  actionLabel={sideDraft?.uncertain() ? tr('View All Side Questions') : undefined}
+                  onAction={showAllSides}
+                />
               </If>
               <If when={!searching() && !ctrl.roomWindow() && loadingEarlier()}>
                 <Text
