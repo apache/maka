@@ -415,6 +415,22 @@ impl NativeCallAccess for BoundCall {
                 .map_err(ToolError::Failed)
         })
     }
+    fn claim_session_read_completion<'a>(
+        &'a self,
+        root_id: Option<&'a str>,
+        session_id: &'a str,
+        through: Option<u64>,
+        context: &'a Context,
+    ) -> BoxFuture<'a, Result<(), ToolError>> {
+        Box::pin(async move {
+            self.current().await?;
+            let owner = self.access.owner().map_err(ToolError::Failed)?;
+            owner
+                .claim_completion_on_resource_read(root_id, session_id, through, context.scope())
+                .await
+                .map_err(ToolError::Failed)
+        })
+    }
     fn read_external_history<'a>(
         &'a self,
         task_id: &'a str,

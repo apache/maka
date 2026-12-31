@@ -1057,7 +1057,11 @@ fn project_with_encoding(
                     if check
                         && !matches!(
                             report_entry(c, session, &request.0, false)?,
-                            Some(ReportEntry::Pending | ReportEntry::RetiredReader)
+                            Some(
+                                ReportEntry::Pending
+                                    | ReportEntry::RetiredReader
+                                    | ReportEntry::FailedReader
+                            )
                         )
                     {
                         return Err(invalid("completion is no longer claimable"));
@@ -1386,7 +1390,7 @@ pub(super) fn entry(
 enum ReportEntry {
     Pending,
     SteeringOrphan,
-    FailedReview,
+    FailedReader,
     RetiredReader,
     Occupied,
 }
@@ -1395,7 +1399,7 @@ impl ReportEntry {
     fn recoverable(self) -> bool {
         matches!(
             self,
-            Self::SteeringOrphan | Self::FailedReview | Self::RetiredReader
+            Self::SteeringOrphan | Self::FailedReader | Self::RetiredReader
         )
     }
 }
@@ -1420,10 +1424,20 @@ const REPORT_ENTRY_SQL: &str = "SELECT q.state='pending' AND q.lane<>'held',
         WHERE r.run=json_extract(q.entry_json,'$.placement.caller')
           AND json_extract(maka_content_text(b.payload,b.encoding),'$.fact.diagnostic')=?3
     ) ELSE 0 END,
-    CASE WHEN ?5 AND q.state='delivered' THEN EXISTS(
+    CASE WHEN q.accepted_run IS NOT NULL THEN EXISTS(
         SELECT 1 FROM agent_runs r
         WHERE r.run=q.accepted_run AND r.session=q.session AND r.stop_request IS NULL
-          AND r.terminal IN (json_quote('failed'), json_quote('cancelled'))
+          AND (
+              (?5 AND r.terminal IN (json_quote('failed'), json_quote('cancelled')))
+              OR (
+                  r.terminal = json_quote('failed')
+                  AND EXISTS(
+                      SELECT 1 FROM agent_runs later
+                      WHERE later.session=r.session
+                        AND later.admission_sequence>r.admission_sequence
+                  )
+              )
+          )
           AND NOT EXISTS(SELECT 1 FROM agent_continuation_successors WHERE source_run=r.run)
           AND NOT EXISTS(SELECT 1 FROM agent_queue_items h
               WHERE h.session=q.session AND h.interrupted_run=r.run)
@@ -1453,7 +1467,7 @@ fn report_entry(
                     (true, _, _) => ReportEntry::Pending,
                     (_, true, true) => ReportEntry::RetiredReader,
                     (_, false, true) => ReportEntry::SteeringOrphan,
-                    (_, true, false) if row.get(3)? => ReportEntry::FailedReview,
+                    (_, true, false) if row.get(3)? => ReportEntry::FailedReader,
                     _ => ReportEntry::Occupied,
                 })
             },
@@ -1478,7 +1492,7 @@ fn worker_report(
     wake: RequestId,
     older_review: bool,
 ) -> Result<WorkerReport, StoreError> {
-    use ReportEntry::{FailedReview, Occupied, Pending, RetiredReader, SteeringOrphan};
+    use ReportEntry::{FailedReader, Occupied, Pending, RetiredReader, SteeringOrphan};
     let finished = report_entry(c, session, &completion.0, older_review)?;
     if matches!(finished, Some(Occupied)) {
         return Ok(WorkerReport::Occupied);
@@ -1486,24 +1500,26 @@ fn worker_report(
     let wake_entry = report_entry(c, session, &wake.0, older_review)?;
     Ok(match (finished, wake_entry) {
         (None, None) => WorkerReport::New(wake),
-        (None, Some(FailedReview)) => WorkerReport::Recover {
-            retry: completion,
-            claim: None,
-        },
-        (Some(SteeringOrphan | FailedReview), None) => WorkerReport::Recover {
+        (Some(SteeringOrphan), None) => WorkerReport::Recover {
             retry: wake,
             claim: None,
         },
-        (Some(RetiredReader), None) => WorkerReport::Recover {
+        (Some(RetiredReader | FailedReader), None) => WorkerReport::Recover {
             retry: wake,
             claim: Some(completion),
         },
-        (None, Some(RetiredReader)) => WorkerReport::Recover {
+        (None, Some(RetiredReader | FailedReader)) => WorkerReport::Recover {
             retry: completion,
             claim: Some(wake),
         },
-        (Some(Pending), None | Some(RetiredReader)) => WorkerReport::Claim(completion),
-        (Some(RetiredReader), Some(Pending | RetiredReader)) => WorkerReport::Claim(wake),
+        (Some(Pending), None | Some(RetiredReader | FailedReader)) => {
+            WorkerReport::Claim(completion)
+        }
+        (
+            Some(RetiredReader | FailedReader | SteeringOrphan),
+            Some(Pending | RetiredReader | FailedReader),
+        ) => WorkerReport::Claim(wake),
+        (None, Some(Pending)) => WorkerReport::Claim(wake),
         _ => WorkerReport::Occupied,
     })
 }

@@ -96,6 +96,15 @@ pub trait NativeCallAccess: Access {
         before: Option<&'a str>,
         context: &'a Context,
     ) -> BoxFuture<'a, Result<(String, Option<u64>), ToolError>>;
+    fn claim_session_read_completion<'a>(
+        &'a self,
+        _root_id: Option<&'a str>,
+        _session_id: &'a str,
+        _through: Option<u64>,
+        _context: &'a Context,
+    ) -> BoxFuture<'a, Result<(), ToolError>> {
+        Box::pin(async { Ok(()) })
+    }
     fn read_external_history<'a>(
         &'a self,
         task_id: &'a str,

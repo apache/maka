@@ -1492,6 +1492,75 @@ impl Owner {
         Ok((out, Some(pinned_through)))
     }
 
+    pub async fn claim_completion_on_resource_read(
+        self: &Arc<Self>,
+        root_id: Option<&str>,
+        session_id: &str,
+        through: Option<u64>,
+        scope: &Scope,
+    ) -> Result<(), String> {
+        let Some(caller) = scope.identity.agent() else {
+            return Ok(());
+        };
+        if let Some(remote_root) = root_id {
+            if remote_root == self.data_source.state_domain {
+                return Box::pin(
+                    self.claim_completion_on_resource_read(None, session_id, through, scope),
+                )
+                .await;
+            }
+            if !self.baka.is(&caller.session_id) {
+                return Ok(());
+            }
+            let qualified = WorkMemberRef {
+                root_id: remote_root.to_owned(),
+                session_id: session_id.to_owned(),
+            }
+            .qualified_id();
+            let Some(run) = self
+                .baka
+                .remote_terminal_run(&caller.session_id, &qualified)
+                .await?
+            else {
+                return Ok(());
+            };
+            return self
+                .claim_completion_on_session_read(&qualified, caller, run)
+                .await
+                .map_err(humanize_agent_error);
+        }
+        if caller.session_id == session_id {
+            return Ok(());
+        }
+        let observed = service::history_observation_for_tool(
+            self,
+            scope,
+            SessionRead {
+                session_id: session_id.to_owned(),
+            },
+        )
+        .await
+        .map_err(humanize_agent_error)?;
+        if matches!(observed.session.kind, SessionKind::Room) {
+            return Ok(());
+        }
+        if through.is_some_and(|pinned| pinned < observed.through) {
+            return Ok(());
+        }
+        let Some((_, Some((run, _)))) = Box::pin(self.session_run_overview_with_terminal(
+            session_id,
+            observed.run.as_ref(),
+            scope,
+        ))
+        .await?
+        else {
+            return Ok(());
+        };
+        self.claim_completion_on_session_read(session_id, caller, run)
+            .await
+            .map_err(humanize_agent_error)
+    }
+
     pub async fn session_create_tool(
         self: &Arc<Self>,
         mut input: SessionCreateInput,

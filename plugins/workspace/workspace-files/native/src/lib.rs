@@ -436,8 +436,31 @@ async fn execute(
                         .await
                         .map_err(failed)?;
                     }
-                    return resource::routed_read(router, address.root_id(), read, cancellation)
-                        .await;
+                    let output =
+                        resource::routed_read(router, address.root_id(), read, cancellation)
+                            .await?;
+                    if let Output::Json(ref value) = output
+                        && value.get("next").is_none_or(Value::is_null)
+                    {
+                        let (remote_root, inner) = address.into_parts();
+                        if let ResourceAddress::Session {
+                            session_id,
+                            through,
+                            before: None,
+                        } = inner
+                            && (through.is_none() || request.is_continuation())
+                        {
+                            access
+                                .claim_session_read_completion(
+                                    Some(&remote_root),
+                                    &session_id,
+                                    through,
+                                    context,
+                                )
+                                .await?;
+                        }
+                    }
+                    return Ok(output);
                 }
                 ResourceAddress::RootSession(address) => address.into_parts().1,
                 local => local,
@@ -542,12 +565,13 @@ async fn execute(
                     let (rendered, pinned_through) = access
                         .render_session_resource(&session_id, through, before.as_deref(), context)
                         .await?;
-                    if !request.is_continuation() {
+                    let is_continuation = request.is_continuation();
+                    if !is_continuation {
                         request
                             .bind_resource(&ResourceAddress::Session {
-                                session_id,
+                                session_id: session_id.clone(),
                                 through: pinned_through,
-                                before,
+                                before: before.clone(),
                             })
                             .map_err(failed)?;
                     }
@@ -555,6 +579,19 @@ async fn execute(
                         .page_with_budget(&rendered, read_page_budget())
                         .map_err(failed)?;
                     cancelled(cancellation)?;
+                    if before.is_none()
+                        && (through.is_none() || is_continuation)
+                        && page.next.is_none()
+                    {
+                        access
+                            .claim_session_read_completion(
+                                None,
+                                &session_id,
+                                pinned_through,
+                                context,
+                            )
+                            .await?;
+                    }
                     return serde_json::to_value(page).map(Output::Json).map_err(failed);
                 }
                 ResourceAddress::ExternalHistory(task_id) => {
