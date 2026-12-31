@@ -39,6 +39,7 @@ import {
   Button,
   FONT_SIZES,
   lookRadius,
+  resolveDisabledStyle,
   resolveSurfaceStatusForeground,
   useResolvedTheme,
 } from '@maka-agent/ui';
@@ -239,11 +240,7 @@ function CatalogModelPicker(props: {
             }}
             hoverStyle={{ backgroundColor: useResolvedTheme().states.hover }}
             activeStyle={{ backgroundColor: useResolvedTheme().states.press }}
-            disabledStyle={
-              useResolvedTheme().terminal
-                ? { backgroundColor: useResolvedTheme().colors.background }
-                : { opacity: 0.5 }
-            }
+            disabledStyle={resolveDisabledStyle(useResolvedTheme())}
           >
             <Text
               style={{

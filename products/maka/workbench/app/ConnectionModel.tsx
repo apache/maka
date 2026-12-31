@@ -44,7 +44,14 @@ import {
   SettingsSwitch,
   settingsInset,
 } from './SettingsPage';
-import { Button, FONT_SIZES, lookRadius, useResolvedTheme } from '@maka-agent/ui';
+import {
+  Button,
+  FONT_SIZES,
+  lookRadius,
+  resolveDisabledStyle,
+  resolveFocusRingStyle,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 const tools = [
   { key: 'codeMode', label: 'Code Mode' },
@@ -266,22 +273,9 @@ export function ConnectionModel(props: { settings: ModelSettingsOwner }) {
                       : lookRadius(useResolvedTheme().look, 8),
                   }}
                   hoverStyle={{ backgroundColor: useResolvedTheme().states.hover }}
-                  focusStyle={
-                    useResolvedTheme().terminal
-                      ? { backgroundColor: useResolvedTheme().colors.raised }
-                      : {
-                          outlineStyle: 'solid',
-                          outlineWidth: 2,
-                          outlineColor: useResolvedTheme().states.focusRing,
-                          outlineOffset: -2,
-                        }
-                  }
+                  focusStyle={resolveFocusRingStyle(useResolvedTheme())}
                   activeStyle={{ backgroundColor: useResolvedTheme().states.press }}
-                  disabledStyle={
-                    useResolvedTheme().terminal
-                      ? { backgroundColor: useResolvedTheme().colors.background }
-                      : { opacity: 0.5 }
-                  }
+                  disabledStyle={resolveDisabledStyle(useResolvedTheme())}
                 >
                   <ChoiceIndicator
                     kind="checkbox"

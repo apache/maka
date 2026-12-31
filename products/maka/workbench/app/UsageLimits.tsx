@@ -44,7 +44,13 @@ import {
   type UsageObservation,
   type UsageTarget,
 } from './usageLimitsReading';
-import { C, captionTextStyle, textTooltip, fontWeights } from './ui';
+import {
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  resolveSurfaceStatusForeground,
+  Tooltip,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { SkeletonBlock, SkeletonGroup } from './Loading';
 import { TokenCount } from './TokenCount';
 
@@ -61,15 +67,31 @@ const DURATION_UNITS = [
 
 const singleLine = { numberOfLines: 1 } as const;
 const truncate = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
-const mutedCaption = () => ({ ...captionTextStyle, color: C.muted });
-const secondaryCaption = () => ({ ...captionTextStyle, color: C.secondary });
-const numericRight = {
-  ...captionTextStyle,
+const usageCaptionStyle = () => ({
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: useResolvedTheme().terminal ? 16 : 20,
+});
+const mutedCaption = () => ({
+  ...usageCaptionStyle(),
+  color: useResolvedTheme().surfaces.group.foregrounds.muted,
+});
+const secondaryCaption = () => ({
+  ...usageCaptionStyle(),
+  color: useResolvedTheme().surfaces.group.foregrounds.secondary,
+});
+const numericRight = () => ({
+  ...usageCaptionStyle(),
   fontVariant: ['tabular-nums'] as ['tabular-nums'],
   textAlign: 'right' as const,
+});
+export const usageToneColor = (tone: UsageTone | undefined) => {
+  const theme = useResolvedTheme();
+  return tone === 'danger'
+    ? resolveSurfaceStatusForeground(theme, 'group', 'danger')
+    : tone === 'warning'
+      ? resolveSurfaceStatusForeground(theme, 'group', 'warning')
+      : theme.surfaces.group.foregrounds.secondary;
 };
-export const usageToneColor = (tone: UsageTone | undefined) =>
-  tone === 'danger' ? C.danger : tone === 'warning' ? C.warning : C.secondary;
 
 function formatUnitDuration(seconds: number) {
   const [unit, size] = DURATION_UNITS.find(([, step]) => seconds % step === 0) ?? DURATION_UNITS[4];
@@ -286,7 +308,9 @@ export function UsageLimitsList(props: {
               const valueColor = () => {
                 const l = limit();
                 if (l.kind === 'window') return usageToneColor(usageSeverity(l.usedPercent));
-                return l.kind === 'balance' ? C.secondary : C.muted;
+                return l.kind === 'balance'
+                  ? useResolvedTheme().surfaces.group.foregrounds.secondary
+                  : useResolvedTheme().surfaces.group.foregrounds.muted;
               };
               return (
                 <>
@@ -296,7 +320,7 @@ export function UsageLimitsList(props: {
                     </Text>
                     <Text
                       style={[
-                        { ...captionTextStyle, color: valueColor(), flexShrink: 0 },
+                        { ...usageCaptionStyle(), color: valueColor(), flexShrink: 0 },
                         singleLine,
                       ]}
                     >
@@ -348,7 +372,10 @@ export function UsageLimitsList(props: {
               summary()?.label ||
               (summary()?.kind === 'balance' ? tr('Balance') : tr('Usage limit'));
             const summaryValue = () => (summary() ? formatSummaryValue(summary()!) : '');
-            const summaryColor = () => (summary()?.kind === 'balance' ? C.secondary : C.muted);
+            const summaryColor = () =>
+              summary()?.kind === 'balance'
+                ? useResolvedTheme().surfaces.group.foregrounds.secondary
+                : useResolvedTheme().surfaces.group.foregrounds.muted;
             const metric = () => {
               const r = entry();
               return r.kind === 'metric' ? r : null;
@@ -372,7 +399,7 @@ export function UsageLimitsList(props: {
                       {
                         gridColumn: '1 / -1',
                         ...secondaryCaption(),
-                        fontWeight: fontWeights.medium,
+                        fontWeight: FONT_WEIGHTS.medium,
                         marginTop: index() > 0 ? 4 : 0,
                       },
                       truncate,
@@ -398,7 +425,7 @@ export function UsageLimitsList(props: {
                     <Text
                       style={[
                         {
-                          ...numericRight,
+                          ...numericRight(),
                           color: summaryColor(),
                           flexShrink: 0,
                         },
@@ -413,8 +440,11 @@ export function UsageLimitsList(props: {
                   <Text
                     style={[
                       {
-                        ...captionTextStyle,
-                        color: group() !== null ? C.muted : C.secondary,
+                        ...usageCaptionStyle(),
+                        color:
+                          group() !== null
+                            ? useResolvedTheme().surfaces.group.foregrounds.muted
+                            : useResolvedTheme().surfaces.group.foregrounds.secondary,
                         maxWidth: mode() === 'compact' ? 112 : undefined,
                       },
                       truncate,
@@ -450,7 +480,7 @@ export function UsageLimitsList(props: {
                         width: '100%',
                         height: 4,
                         borderRadius: 2,
-                        backgroundColor: C.pressed,
+                        backgroundColor: useResolvedTheme().colors.pressed,
                         overflow: 'hidden',
                       }}
                     >
@@ -463,16 +493,26 @@ export function UsageLimitsList(props: {
                         }}
                       />
                     </View>
-                    <Text style={[{ ...numericRight, color: usageToneColor(tone()) }, singleLine]}>
+                    <Text
+                      style={[{ ...numericRight(), color: usageToneColor(tone()) }, singleLine]}
+                    >
                       {`${Math.round(remaining())}%`}
                     </Text>
                     <If when={layout().hasResetColumn}>
                       <Text
                         accessibilityElementsHidden={resetAt() === null}
-                        tooltip={textTooltip(() =>
-                          resetAt() !== null ? formatResetTooltip(resetAt()!) : undefined,
-                        )}
-                        style={[{ ...numericRight, color: C.muted }, truncate]}
+                        tooltip={
+                          resetAt() !== null ? (
+                            <Tooltip>{formatResetTooltip(resetAt()!)}</Tooltip>
+                          ) : undefined
+                        }
+                        style={[
+                          {
+                            ...numericRight(),
+                            color: useResolvedTheme().surfaces.group.foregrounds.muted,
+                          },
+                          truncate,
+                        ]}
                       >
                         {resetAt() !== null ? formatResetText(resetAt()!) : ''}
                       </Text>

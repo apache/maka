@@ -19,7 +19,13 @@
 import { cleanup, effect, signal, Text, View } from 'nsh';
 import { tr } from './locale';
 import { errorText, renderText } from './text';
-import { ActionButton, bodyTextStyle, C, fontWeights } from './ui';
+import {
+  Button,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { useHost } from './host';
 import { computerPermissionClient } from './computerPermissionClient';
 import { ComputerPermissionSetup } from './ComputerPermissionSetup';
@@ -40,6 +46,8 @@ export function SystemPermissionRequest(props: {
   onOutcome(outcome: NonNullable<ComputerPermissionStatus['outcome']>): void;
 }) {
   const host = useHost();
+  const theme = () => useResolvedTheme();
+  const bodyStyle = () => ({ fontSize: FONT_SIZES.body, lineHeight: theme().terminal ? 16 : 24 });
   const client = computerPermissionClient(host, props.sessionId, props.requestId);
   const error = signal<unknown | null>(null);
   const opening = signal(false);
@@ -77,25 +85,37 @@ export function SystemPermissionRequest(props: {
       }
     >
       <View class="gap-3">
-        <Text style={{ ...bodyTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
+        <Text
+          style={{
+            ...bodyStyle(),
+            fontWeight: FONT_WEIGHTS.medium,
+            color: theme().surfaces.panel.foregrounds.text,
+          }}
+        >
           {tr('permissionSetup.waiting')}
         </Text>
-        <Text style={{ ...bodyTextStyle, color: C.secondary }}>
+        <Text style={{ ...bodyStyle(), color: theme().surfaces.panel.foregrounds.secondary }}>
           {tr('permissionSetup.windowHint')}
         </Text>
         <If when={error()}>
-          <Text style={{ ...bodyTextStyle, color: C.danger }}>
+          <Text
+            style={{
+              ...bodyStyle(),
+              color: resolveSurfaceStatusForeground(theme(), 'panel', 'danger'),
+            }}
+          >
             {renderText(errorText(error(), 'Could not update the computer permission request.'))}
           </Text>
         </If>
         <DialogFooter>
-          <ActionButton
+          <Button
+            emphasis="quiet"
             label={tr('permissionSetup.cancel')}
-            tone="quiet"
             disabled={props.disabled}
             onPress={props.onCancel}
           />
-          <ActionButton
+          <Button
+            emphasis="default"
             label={tr('permissionSetup.reopen')}
             disabled={props.disabled || opening()}
             onPress={() => void open()}

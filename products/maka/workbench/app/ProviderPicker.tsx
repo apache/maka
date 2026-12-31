@@ -44,7 +44,7 @@ import {
   SettingsSearch,
   SettingsSection,
 } from './SettingsPage';
-import { C, captionTextStyle } from './ui';
+import { FONT_SIZES, useResolvedTheme } from '@maka-agent/ui';
 
 export function CatalogProviderRow(p: {
   e: ProviderCatalogEntry;
@@ -53,10 +53,19 @@ export function CatalogProviderRow(p: {
   disabled: boolean;
   onPress: () => void;
 }) {
+  const theme = () => useResolvedTheme();
   const st = () => (p.opening ? tr('Opening…') : p.linked ? tr('Connected') : '');
   const trail = (
     <If when={!!st()}>
-      <Text style={{ ...captionTextStyle, color: C.secondary }}>{st()}</Text>
+      <Text
+        style={{
+          fontSize: FONT_SIZES.secondary,
+          lineHeight: theme().terminal ? 16 : 20,
+          color: theme().surfaces.group.foregrounds.secondary,
+        }}
+      >
+        {st()}
+      </Text>
     </If>
   );
   return (
@@ -155,7 +164,9 @@ export function ProviderPicker(props: {
           <SettingsRow
             label={tr('Add shared models')}
             description={tr('Paste a maka://model/… link from another Maka server')}
-            leading={<Icon name="link" color={C.secondary} />}
+            leading={
+              <Icon name="link" color={useResolvedTheme().surfaces.group.foregrounds.secondary} />
+            }
             opens
             disabled={dis()}
             onPress={() => props.modelShares!.openConnect(null)}
@@ -179,7 +190,12 @@ export function ProviderPicker(props: {
                 <SettingsRow
                   label={tr('Add shared models')}
                   description={tr('Paste a maka://model/… link from another Maka server')}
-                  leading={<Icon name="link" color={C.secondary} />}
+                  leading={
+                    <Icon
+                      name="link"
+                      color={useResolvedTheme().surfaces.group.foregrounds.secondary}
+                    />
+                  }
                   opens
                   disabled={dis()}
                   onPress={() => {

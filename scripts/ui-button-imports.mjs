@@ -48,6 +48,9 @@ const ALLOWED = new Set([
  * down to 10 workbench-only files.
  * Wave 2 (PR 6) zeroed out the remaining 10 Workbench Settings files (10 -> 0), plus locked
  * 7 Settings companion modules and 4 complete plugin UI packages onto `@maka-agent/ui`.
+ * Wave 3 (PR 7) converged shared focus/floating/menu-row/disclosure primitives in `@maka-agent/ui`,
+ * migrated 23 Workbench Dialog/Prompt/Theme/Account/Update/Usage modules plus `stage-browser`,
+ * and locked 30 Workbench modules and 5 complete plugin UI packages onto `@maka-agent/ui`.
  */
 export const LEGACY_SETTINGS_UI_ALLOWED = new Set([]);
 
@@ -56,18 +59,39 @@ const PLUGIN_SETTINGS_RE =
   /^plugins\/(?:(?:.+\/)?(?:[^/]*[Ss]ettings[^/]*\.tsx?|ChannelSettingsKit\.tsx)|(?:.+\/)?settings\/.+\.tsx?)$/u;
 const WORKBENCH_SETTINGS_RE = /^products\/maka\/workbench\/app\/[^/]*Settings[^/]*\.tsx$/u;
 const MIGRATED_PLUGIN_PACKAGES_RE =
-  /^plugins\/(?:workspace\/workspace-files|application\/(?:quick-qa|quick-notes|screenshot))\/.+\.tsx?$/u;
-const MIGRATED_PLUGIN_UI_FILES = new Set([
-  'plugins/application/stage-browser/ui/BrowserToolCard.tsx',
-]);
+  /^plugins\/(?:workspace\/workspace-files|application\/(?:quick-qa|quick-notes|screenshot|stage-browser))\/.+\.tsx?$/u;
+const MIGRATED_PLUGIN_UI_FILES = new Set([]);
 const MIGRATED_WORKBENCH_UI_FILES = new Set([
   'products/maka/workbench/app/AppliedRoleDetails.tsx',
   'products/maka/workbench/app/BuiltinLocalModelsSection.tsx',
+  'products/maka/workbench/app/CapabilityRequest.tsx',
   'products/maka/workbench/app/CatalogModelAssociation.tsx',
   'products/maka/workbench/app/CommunityPlugins.tsx',
+  'products/maka/workbench/app/CompactDialog.tsx',
+  'products/maka/workbench/app/ComputerPermissionSetupEntry.tsx',
   'products/maka/workbench/app/ConnectionForm.tsx',
+  'products/maka/workbench/app/ConnectionLogin.tsx',
   'products/maka/workbench/app/ConnectionModel.tsx',
+  'products/maka/workbench/app/DesktopLeaseDialog.tsx',
+  'products/maka/workbench/app/FormRequest.tsx',
+  'products/maka/workbench/app/GoalDialog.tsx',
   'products/maka/workbench/app/HostUpdates.tsx',
+  'products/maka/workbench/app/ModalDialog.tsx',
+  'products/maka/workbench/app/PairingCode.tsx',
+  'products/maka/workbench/app/ProjectMcpConsent.tsx',
+  'products/maka/workbench/app/ProjectRestoreDialog.tsx',
+  'products/maka/workbench/app/ProviderPicker.tsx',
+  'products/maka/workbench/app/RoomRemovalDialog.tsx',
+  'products/maka/workbench/app/SessionApprovalRequest.tsx',
+  'products/maka/workbench/app/SessionCompactionPrompt.tsx',
+  'products/maka/workbench/app/SidebarUpdateButton.tsx',
+  'products/maka/workbench/app/SystemPermissionRequest.tsx',
+  'products/maka/workbench/app/ThemeCard.tsx',
+  'products/maka/workbench/app/ThemeEditor.tsx',
+  'products/maka/workbench/app/ThemeSpecimen.tsx',
+  'products/maka/workbench/app/UpdateCountdownBanner.tsx',
+  'products/maka/workbench/app/UsageLimits.tsx',
+  'products/maka/workbench/app/WhatsNew.tsx',
 ]);
 
 /** Returns true if `relPath` is inside a migrated/ratcheted domain forbidden from importing legacy `ui.tsx`. */

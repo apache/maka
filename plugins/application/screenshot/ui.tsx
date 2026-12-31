@@ -38,6 +38,8 @@ import {
   FONT_WEIGHTS,
   lookRadius,
   PILL,
+  resolveFloatingSurfaceStyle,
+  resolveFocusRingStyle,
   Tooltip,
   useResolvedTheme,
   useUiShared,
@@ -115,55 +117,25 @@ const EDGE = 8;
 const barHeight = () => TOOL_BUTTON + PLATE_PADDING * 2 + useResolvedTheme().geometry.lineWidth * 2;
 const inkBarHeight = () =>
   SIZE_BUTTON + PLATE_PADDING * 2 + useResolvedTheme().geometry.lineWidth * 2;
-const quietFocus = () => {
-  const theme = useResolvedTheme();
-  return theme.terminal
-    ? { backgroundColor: theme.colors.raised }
-    : {
-        outlineStyle: 'solid' as const,
-        outlineWidth: 2,
-        outlineColor: theme.states.focusRing,
-        outlineOffset: -2,
-      };
-};
+const quietFocus = () => resolveFocusRingStyle(useResolvedTheme());
 const actionFocus = () => {
   const theme = useResolvedTheme();
   return theme.terminal
     ? { backgroundColor: theme.colors.actionHover }
-    : {
-        outlineStyle: 'solid' as const,
-        outlineWidth: 2,
-        outlineColor: theme.states.focusRing,
-        outlineOffset: 2,
-      };
+    : resolveFocusRingStyle(theme, { offset: 2 });
 };
 const swatchFocus = () => {
   const theme = useResolvedTheme();
   return theme.terminal
     ? { borderColor: theme.colors.accent }
-    : {
-        outlineStyle: 'solid' as const,
-        outlineWidth: 2,
-        outlineColor: theme.states.focusRing,
-        outlineOffset: 2,
-      };
+    : resolveFocusRingStyle(theme, { offset: 2 });
 };
-const plate = () => {
-  const theme = useResolvedTheme();
-  return {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 2,
-    padding: PLATE_PADDING,
-    borderRadius: theme.terminal ? 0 : lookRadius(theme.look, 12),
-    borderWidth: theme.geometry.lineWidth,
-    borderColor: theme.colors.lineSoft,
-    backgroundColor: theme.surfaces.floating.background,
-    ...(theme.terminal || !theme.surfaces.floating.boxShadow
-      ? {}
-      : { boxShadow: theme.surfaces.floating.boxShadow ?? undefined }),
-  } as const;
-};
+const plate = () => ({
+  flexDirection: 'row' as const,
+  alignItems: 'center' as const,
+  gap: 2,
+  ...resolveFloatingSurfaceStyle(useResolvedTheme(), { padding: PLATE_PADDING }),
+});
 const hint = () => ({
   fontSize: FONT_SIZES.small,
   lineHeight: 16,
