@@ -49,6 +49,9 @@ import { Button } from './Button';
 import { Icon } from './Icon';
 import { GroupDivider } from './InsetGroup';
 
+// The same choice can be mounted in both Baka home and the chat stack.
+let nextAccessoryId = 0;
+
 export function BakaChoiceCard(props: {
   rootId: string;
   sessionId: string;
@@ -61,7 +64,7 @@ export function BakaChoiceCard(props: {
   const { generation, choices } = props.card;
   const prompt = () => props.card.choices;
   const ios = platform.os === 'ios';
-  const accessory = 'baka-choice-' + props.card.sequence;
+  const accessory = 'baka-choice-' + ++nextAccessoryId;
   const draft = signal(createChoiceDraft());
   const expanded = signal(true);
   const busy = signal(false);
@@ -270,9 +273,7 @@ export function BakaChoiceCard(props: {
     const showEditor = () =>
       !prompt().options.length || editor() !== 'idle' || !!draft().note || composing();
     // An attached hardware keyboard can leave the accessory visible with no keyboard inset.
-    const submitInAccessory = computed(
-      () => editor() === 'focused' && keyboardFrame().height > 0 && !submitDisabled(),
-    );
+    const submitInAccessory = computed(() => editor() === 'focused' && keyboardFrame().height > 0);
     const submit = () => (
       <ActionButton
         title={tr('Submit Answer')}
@@ -280,7 +281,7 @@ export function BakaChoiceCard(props: {
         pill
         fitTitle
         minHeight={spacing.rowMinHeight}
-        variant={submitDisabled() ? 'glassSecondary' : 'glassPrimary'}
+        variant="glassPrimary"
         disabled={submitDisabled()}
         onPress={() => void act('submit')}
       />
@@ -355,8 +356,10 @@ export function BakaChoiceCard(props: {
           />
         </Button>
         <If when={expanded()}>
-          <GroupDivider inset={0} />
-          {options()}
+          <If when={prompt().options.length > 0}>
+            <GroupDivider inset={0} />
+            {options()}
+          </If>
           <If when={prompt().allowOther}>
             <GroupDivider inset={0} />
             <If
@@ -420,7 +423,7 @@ export function BakaChoiceCard(props: {
                 flexDirection: 'row',
                 alignItems: 'center',
                 justifyContent: 'space-between',
-                backgroundColor: token('grouped-bg'),
+                backgroundColor: token('inline-card'),
                 paddingHorizontal: spacing.pageX,
                 paddingVertical: 4,
                 gap: 8,
