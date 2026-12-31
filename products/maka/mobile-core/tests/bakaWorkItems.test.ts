@@ -19,6 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { isHiddenWorker, isUnreadChat } from '../app/state/sessionCatalogCore.ts';
 import type { AgentWorkItem, AgentWorkMember } from '../app/bridge.ts';
 import {
   activeBakaWorkError,
@@ -336,6 +337,27 @@ test('replaceMemberRoutes switches cleanly across side-question members without 
     { name: 'chat', item: M },
     { name: 'chat', item: S2, main: M },
   ]);
+});
+
+test('a delegated worker on another host contributes no unread chat until handoff', () => {
+  const members = [member('worker'), member('existing', { adopted: true })];
+  const chats = ['worker', 'existing', 'ordinary'].map((id) => ({
+    id,
+    hasUnread: true,
+    pinned: false,
+  }));
+  for (const mode of ['delegated', 'direct'] as const) {
+    const work = indexManagedWorkItems([
+      { managerRootId: 'host-b', items: [workItem('task', { mode, members })] },
+    ]);
+    const unread = chats.filter(
+      (chat) => !isHiddenWorker(work.get(workMemberKey('host-a', chat.id))) && isUnreadChat(chat),
+    );
+    assert.deepEqual(
+      unread.map((chat) => chat.id),
+      mode === 'delegated' ? ['existing', 'ordinary'] : ['worker', 'existing', 'ordinary'],
+    );
+  }
 });
 
 test('indexManagedWorkItems builds an O(1) lookup with precomputed availability and local manager precedence', () => {

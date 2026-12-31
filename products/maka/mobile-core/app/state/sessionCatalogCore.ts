@@ -17,7 +17,11 @@
  * under the License.
  */
 
+import { isNativeWorker } from '../../../workbench/app/bakaWorkbenchCore.ts';
+import type { CatalogSession } from '../../../workbench/app/scopedRoots';
+import { hiddenInConversations } from '../../../workbench/app/sessionNesting.ts';
 import type { AgentSession, AgentSessionPage, ServiceMethods } from '../bridge';
+import type { BakaWorkSessionMatch } from './bakaWorkItems';
 
 type List = ServiceMethods['agent']['list']['input'];
 export type CatalogFilter = List['filter'];
@@ -59,15 +63,22 @@ export async function searchConversations(
   }
 }
 
+export function isHiddenWorker(work: BakaWorkSessionMatch | undefined) {
+  return !!work && isNativeWorker(work.item, work.member);
+}
+
 export function chatTabMembership(
-  session: Pick<AgentSession, 'kind' | 'activity' | 'archived' | 'homeRoom' | 'hasUnread'>,
+  session: Pick<
+    AgentSession,
+    'id' | 'kind' | 'activity' | 'archived' | 'pinned' | 'homeRoom' | 'hasUnread'
+  >,
   searching: boolean,
 ) {
-  const hidden = !session.archived && !!session.homeRoom;
+  const hidden = !session.archived && hiddenInConversations(session);
   return {
     all: searching || !hidden,
     attention: session.kind === 'agent' && session.activity === 'waiting',
-    unread: !hidden && session.hasUnread,
+    unread: isUnreadChat(session),
     room: session.kind === 'room',
   };
 }
@@ -85,12 +96,10 @@ export function mergeUnreadRows<
   return [...rows.values()];
 }
 
-export function isUnreadProjectSession(session: {
-  hasUnread?: boolean;
-  archived?: boolean;
-  homeRoom?: unknown;
-}) {
-  return Boolean(session.hasUnread && !session.archived && !session.homeRoom);
+export function isUnreadChat(
+  session: Pick<CatalogSession, 'id' | 'hasUnread' | 'archived' | 'homeRoom' | 'pinned'>,
+) {
+  return !!session.hasUnread && !session.archived && !hiddenInConversations(session);
 }
 
 export function unreadCatalogReady(

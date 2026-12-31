@@ -189,6 +189,7 @@ export function watchNotificationPress(open: (rootId: string, sessionId: string)
 
 export function watchNotifications(props: {
   sessions(): readonly BrowserSession[] | null;
+  nativeWorkers(): ReadonlySet<string> | undefined;
   baka(): BakaHead | null;
   viewing(sessionId: string): boolean;
   rootId: string;
@@ -298,8 +299,9 @@ export function watchNotifications(props: {
       return;
     }
     const rawSessions = props.sessions();
+    const nativeWorkers = props.nativeWorkers();
     const sessions = rawSessions
-      ? filterNotificationSessions(rawSessions, head.sessionId ?? null)
+      ? filterNotificationSessions(rawSessions, head.sessionId ?? null, nativeWorkers)
       : null;
     const previous = seen;
     const queued = pending;
@@ -318,7 +320,10 @@ export function watchNotifications(props: {
 
     if (seen && previous) {
       for (const [id, before] of previous) {
-        if (!shouldCompleteWorkingExit(before, seen, head.sessionId ?? null, props.viewing)) {
+        if (
+          nativeWorkers?.has(id) ||
+          !shouldCompleteWorkingExit(before, seen, head.sessionId ?? null, props.viewing)
+        ) {
           continue;
         }
         pending.set(id, { kind: 'idle', fallback: before });
@@ -350,7 +355,7 @@ export function watchNotifications(props: {
     const through = Math.max(prior?.through ?? 0, head.through);
     const readThrough = Math.max(prior?.readThrough ?? 0, head.readThrough);
     const bakaState = { ...head, through, readThrough };
-    const { count: unread } = collectUnread(rawSessions, bakaState);
+    const { count: unread } = collectUnread(rawSessions, bakaState, nativeWorkers);
     if (head.isBaka && head.sessionId && through > readThrough) {
       if (head.enabled && !props.viewing(head.sessionId)) {
         if (connected && head.through > (prior?.through ?? 0)) {

@@ -21,8 +21,11 @@ import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js'
 
 type RoomMember = Partial<Pick<AgentSession, 'homeRoom' | 'pinned'>>;
 
-export function hiddenInConversations(session: RoomMember): boolean {
-  return !session.pinned && session.homeRoom != null;
+export function hiddenInConversations(
+  session: { id: string } & RoomMember,
+  nativeWorkers?: ReadonlySet<string>,
+): boolean {
+  return (!session.pinned && session.homeRoom != null) || !!nativeWorkers?.has(session.id);
 }
 
 /**
@@ -77,11 +80,9 @@ export function workspaceSessions<T extends { id: string } & RoomMember>(
   desktop: boolean,
   nativeWorkers?: ReadonlySet<string>,
 ): T[] {
-  const hidden = desktop && filter === 'all' ? nativeWorkers : undefined;
+  const hidden = desktop ? nativeWorkers : undefined;
   return sessions.filter(
     (session) =>
-      session.id !== baka &&
-      !hidden?.has(session.id) &&
-      (filter !== 'all' || !hiddenInConversations(session)),
+      session.id !== baka && (filter !== 'all' || !hiddenInConversations(session, hidden)),
   );
 }

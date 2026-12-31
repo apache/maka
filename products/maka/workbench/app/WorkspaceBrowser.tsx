@@ -438,12 +438,16 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const sidebarWork = work ? createSidebarWorkSection(work, hovered, browserVisible) : null;
   const unreadSummary = computed<UnreadSummary>(() => {
     if (props.unread) return props.unread();
-    return collectUnread(browser.sessions(), {
-      isBaka: false,
-      sessionId: props.bakaSession?.() ?? null,
-      through: 0,
-      readThrough: 0,
-    });
+    return collectUnread(
+      browser.sessions(),
+      {
+        isBaka: false,
+        sessionId: props.bakaSession?.() ?? null,
+        through: 0,
+        readThrough: 0,
+      },
+      work?.nativeWorkers(host.rootId),
+    );
   });
   const multiComputerUnread = computed(() => {
     const fleet = props.fleet;
