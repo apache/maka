@@ -135,10 +135,11 @@ fn line(part: &ExactPart) -> String {
             format!("asks: {}{files}", content.text)
         }
         ExactPart::Model {
-            part: ModelPart::Text {
+            part: part @ ModelPart::Text {
                 text, text_kind, ..
             },
         } => match text_kind {
+            TextKind::Text if part.is_display_only() => format!("only shows: {text}"),
             TextKind::Text => format!("says: {text}"),
             TextKind::Thinking => format!("thinks: {text}"),
         },
@@ -339,7 +340,7 @@ async fn says_whether_an_unfinished_call_had_started() {
             "0 calls maka02_0_0_1: Bash {}",
             "0 maka02_0_0_0 failed: TOOL_NOT_STARTED: The session was interrupted before the tool started.",
             "0 maka02_0_0_1 failed: TOOL_OUTCOME_UNKNOWN: The session was interrupted. The tool may have run, but its result was not recorded.",
-            "0 says: Both\n\n[Response stream ended before completion]",
+            "0 only shows: Both\n\n[Response stream ended before completion]",
             "0 says: Both ran",
         ]
     );

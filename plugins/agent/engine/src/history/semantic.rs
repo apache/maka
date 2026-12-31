@@ -23,6 +23,7 @@ use maka_model::prompt::{AssistantPart, ToolOutput};
 pub(crate) fn assistant_part(part: &ModelPart) -> Option<AssistantPart> {
     Some(match part {
         ModelPart::Source { .. } => return None,
+        ModelPart::Text { .. } if part.is_display_only() => return None,
         ModelPart::Text {
             text_kind,
             text,

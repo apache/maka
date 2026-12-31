@@ -1406,7 +1406,7 @@ async fn continued_opencode_session_skips_legacy_tool_metadata() {
         durable::{RunOrigin, UnixMillis},
         history_snapshot::{HistoricalRole, ImportedTurnOrdinal, SnapshotId},
         input::RunInput,
-        model::{ModelPart, ModelToolCall, ToolInput},
+        model::{ModelPart, ModelToolCall, TextKind, ToolInput},
         tool_output::ToolOutput,
     };
     use maka_agent_state::{ContentBlob, session_history::snapshot::ImportedCaptureRequest};
@@ -1539,6 +1539,22 @@ async fn continued_opencode_session_skips_legacy_tool_metadata() {
                         projection: vec![ExactContent::Text("legacy chart".into())],
                     },
                 ),
+                message(
+                    HistoricalRole::Assistant,
+                    ExactPart::Model {
+                        part: ModelPart::display_only("Broken off"),
+                    },
+                ),
+                message(
+                    HistoricalRole::Assistant,
+                    ExactPart::Model {
+                        part: ModelPart::Text {
+                            text_kind: TextKind::Text,
+                            text: "Full answer".into(),
+                            provider_options: None,
+                        },
+                    },
+                ),
             ],
         })
         .await
@@ -1620,7 +1636,9 @@ async fn continued_opencode_session_skips_legacy_tool_metadata() {
         ),
         "{messages}"
     );
-    assert!(!messages.to_string().contains("YWFhYWFh"));
+    let messages = messages.to_string();
+    assert!(!messages.contains("YWFhYWFh"));
+    assert!(messages.contains("Full answer") && !messages.contains("Broken off"));
     fixture.shutdown().await;
 }
 

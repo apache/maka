@@ -222,6 +222,20 @@ pub enum ModelPart {
     },
 }
 
+impl ModelPart {
+    pub fn display_only(text: impl Into<body::TextBody>) -> Self {
+        Self::Text {
+            text_kind: TextKind::Text,
+            text: text.into(),
+            provider_options: Some(serde_json::json!({"maka":{"displayOnly":true}}).into()),
+        }
+    }
+    pub fn is_display_only(&self) -> bool {
+        matches!(self, Self::Text { provider_options: Some(options), .. }
+            if options["maka"]["displayOnly"] == true)
+    }
+}
+
 mod compaction;
 pub use compaction::NativeCompaction;
 
